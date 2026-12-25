@@ -268,3 +268,83 @@ test "the file route accepts one full MiB plus bounded browser framing" {
         }
     }
 }
+
+priv fn operator_attachment(op: Operation,q: Doc,status: u16 = 200) -> http.TestRes needs { http.App,std.test.Asserts } {
+    let req = http.TestReq.post("/rpc/${op.wire()}").body_json(std.json.encode(q))
+    exchange(move req,status,"staff-account")
+}
+
+priv fn controller_request(name: str,data: [u8]) -> Doc {
+    let q = field("work_item_id","INC-1")
+    q.set("filename",name)
+    q.set("visibility","TENANT_INTERNAL")
+    q.set("content_type","text/plain")
+    q.number("byte_size",data.len())
+    q.set("sha256_digest",std.enc.hex_32(std.crypto.sha256(data)))
+    q
+}
+
+test "operators verify both controller logs over HTTP through atomic and staged uploads" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(move s) } {
+            let work = field("work_item_id","INC-1")
+            for pair in [
+                ("control.log","Controller reset completed successfully.\nPower supply healthy."),
+                ("controller.log","BMC reset completed successfully.\nPower supply healthy.")
+            ] {
+                let (name,data) = pair
+                let q = controller_request(name,data)
+                let direct = q.clone()
+                direct.set("data",std.enc.base64_str(data,.Standard))
+                let uploaded = operator_attachment(.UploadAttachment,direct).json<Doc>()?
+                assert uploaded.text("upload_status") == "VERIFIED"
+                let staged = operator_attachment(.CreateAttachmentUploadUrl,q).json<Doc>()?
+                let put = staged.require("presigned_put_url")?
+                let _ = exchange(http.TestReq.new(.Put,put).body_bytes(data),204,"staff-account")
+                let confirmed = operator_attachment(.ConfirmAttachmentUpload,staged.only("attachment_id")).json<Doc>()?
+                assert confirmed.child("attachment").text("upload_status") == "VERIFIED"
+                let list = operator_attachment(.ListAttachments,work).json<Doc>()?.items("attachments")
+                let found = 0u64
+                for row in list {
+                    if row.text("filename") != name { continue }
+                    assert row.text("upload_status") == "VERIFIED" && row.text("content_type") == "text/plain"
+                    assert row.num("byte_size") == data.len() && row.text("sha256_digest") == q.text("sha256_digest")
+                    let url = row.require("presigned_get_url")?
+                    let file = exchange(http.TestReq.get(url),200,"staff-account")
+                    assert file.body_text()? == data
+                    found += 1
+                }
+                assert found == 2
+            }
+        }
+    }
+}
+
+priv fn reject_controller_input(data: [u8]) needs { http.App,std.test.Asserts } fails { Fault,std.Malformed,std.json.Bad } {
+    let work = field("work_item_id","INC-1")
+    let q = controller_request("controller.log",data)
+    let before = operator_attachment(.ListAttachments,work).json<Doc>()?.ordered()
+    let direct = q.clone()
+    direct.set("data",std.enc.base64_str(data,.Standard))
+    let _ = operator_attachment(.UploadAttachment,direct,400)
+    assert operator_attachment(.ListAttachments,work).json<Doc>()?.ordered() == before
+    let intent = operator_attachment(.CreateAttachmentUploadUrl,q).json<Doc>()?
+    let pending = operator_attachment(.ListAttachments,work).json<Doc>()?
+    let put = intent.require("presigned_put_url")?
+    let _ = exchange(http.TestReq.new(.Put,put).body_bytes(data),400,"staff-account")
+    let _ = operator_attachment(.ConfirmAttachmentUpload,intent.only("attachment_id"),404)
+    assert operator_attachment(.ListAttachments,work).json<Doc>()?.ordered() == pending.ordered()
+}
+
+test "bitmap and invalid controller payloads cannot publish a file or confirm an intent over HTTP" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(move s) } {
+            reject_controller_input(sample_bitmap())?
+            reject_controller_input(b"BMC \xff")?
+            reject_controller_input(b"BMC \x00")?
+            reject_controller_input("BMC <script>invalid</script>")?
+        }
+    }
+}
