@@ -1,0 +1,157 @@
+namespace openmsp
+
+/// Independent page expectations. Exercise navigation and direct links with
+/// a missing scope, a selected organization and another organization.
+@derive(Copy)
+priv struct NavigationModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Selection { Implicit, Own, Other }
+
+@derive(Copy, Eq, Hash, Show)
+priv struct PageVisit {
+    priv role: Role
+    priv screen: Screen
+    priv scope: Selection
+}
+
+priv fn expected_page(role: Role, screen: Screen) -> bool {
+    match role {
+        .Owner => true
+        .Admin => screen != .Organizations
+        .Operator | .Client => !(screen is .Organizations | .Directory | .Integrations | .Audit)
+        .Requester => screen is .Queue | .Detail | .New | .Catalog | .Knowledge
+        .Auditor => screen == .Audit
+        .Scim | .Worker | .Edge | .Unknown => false
+    }
+}
+
+impl verify.Named<Selection> for NavigationModel {
+    fn action_name(_m: Self, a: Selection) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PageVisit,Selection> for NavigationModel {
+    fn init(_m: Self, mut out: Vec<PageVisit>) {
+        for role in [Role.Owner,Role.Admin,Role.Operator,Role.Client,Role.Requester,Role.Auditor,Role.Scim,Role.Worker,Role.Edge,Role.Unknown] {
+            for screen in screens() { out.push(PageVisit { role, screen, scope:.Implicit }) }
+        }
+    }
+    fn actions(_m: Self,s: PageVisit,mut out: Vec<Selection>) {
+        if s.scope == .Implicit { out.push(.Own); out.push(.Other) }
+    }
+    fn step(_m: Self,s: PageVisit,a: Selection) -> Option<PageVisit> {
+        .Some(PageVisit { role:s.role, screen:s.screen, scope:a })
+    }
+    fn check(_m: Self,s: PageVisit,mut broken: Vec<verify.FailureId>) {
+        let owner = s.role == .Owner
+        let p = Principal { actor:"operator", tenant:if owner { "*" } else { "north" }, role:s.role }
+        let input = Doc {}
+        if s.scope != .Implicit { input.set("tenant", if s.scope == .Own { "north" } else { "south" }) }
+        let path = destination(s.screen).path
+        let actual = (try choose_screen(path,p)).ok() == .Some(s.screen) && (try workspace_scope(p,input,s.screen)).is_ok()
+        let expected_scope = if owner { s.screen == .Organizations || s.scope != .Implicit } else { s.scope != .Other }
+        if actual != (expected_page(s.role,s.screen) && expected_scope) {
+            broken.push(verify.FailureId.invariant(path,.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: all workspace page links respect membership, role and tenant selection" {
+    let spec = verify.spec<NavigationModel,PageVisit,Selection>(NavigationModel {})
+    let run = spec.try_explore(.{ name:"workspace navigation" })
+    run.verdict.assert_proved()
+    assert screens().len() == 13
+    assert run.space.states_len() == 390 && run.space.generated_edges() == 260
+}
+
+@derive(Copy)
+priv struct FormModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum WorkView { Empty, Unassigned, Owned, Resolved, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum InputEvent { Submit, Retry, Take, Finish, Outdated, MissingToken, WrongTenant }
+
+impl verify.Named<InputEvent> for FormModel {
+    fn action_name(_m: Self, a: InputEvent) -> str { std.text.show(a) }
+}
+
+priv fn apply_event(cookie: str, csrf: str, a: InputEvent) -> u16 needs { http.App } {
+    let path = if a is .Submit | .Retry | .WrongTenant | .MissingToken { "/app/new" } else { "/app/item" }
+    let token = if a == .MissingToken { "" } else { csrf.clone() }
+    let tenant = if a == .WrongTenant { "other" } else { "acme" }
+    let input = match a {
+        .Submit | .Retry | .MissingToken | .WrongTenant => "action=create&action_key=order&kind=TROUBLE_TICKET&title=Print+job&priority=2"
+        .Take => "action=take&action_key=take&id=INC-1&version=1"
+        .Finish => "action=edit&action_key=finish&id=INC-1&version=2&assignee=Operator&priority=2&state=RESOLVED"
+        .Outdated => "action=edit&action_key=bad&id=INC-1&version=8&priority=1"
+    }
+    http.call_req(form_request(path,"tenant=$tenant&csrf=$token&$input",cookie)).status
+}
+
+priv fn form_step(s: WorkView, a: InputEvent) -> WorkView needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault, std.Malformed } {
+    let server = transport_fixture("/forms/app.db")?
+    server.keys.insert("agent",Principal { actor:"Operator",tenant:"acme",role:.Operator })
+    provide { Web(move server) } {
+        let login = http.call_req(form_request("/login","key=agent"))
+        let cookie = form_cookie(login)?
+        let form = visit("/app/new",cookie).body_text()?
+        let csrf = hidden_value(form,"csrf")?
+        if s != .Empty && apply_event(cookie,csrf,.Submit) != 303 { return .Broken }
+        if s is .Owned | .Resolved && apply_event(cookie,csrf,.Take) != 303 { return .Broken }
+        if s == .Resolved && apply_event(cookie,csrf,.Finish) != 303 { return .Broken }
+        let response = apply_event(cookie,csrf,a)
+        let valid = match a {
+            .MissingToken | .WrongTenant => response == 403
+            .Outdated => response == 409
+            _ => response == 303
+        }
+        if !valid { return .Broken }
+        let next = match a {
+            .Submit => WorkView.Unassigned
+            .Take => .Owned
+            .Finish => .Resolved
+            _ => s
+        }
+        for tab in ["open","mine","unassigned","closed"] {
+            let res = visit("/app/queue?tab=$tab",cookie)
+            let page = res.body_text()?
+            let shown = match next {
+                .Unassigned => tab == "open" || tab == "unassigned"
+                .Owned => tab == "open" || tab == "mine"
+                .Resolved => tab == "closed"
+                _ => false
+            }
+            if res.status != 200 || page.contains("Print job") != shown || page.contains("INC-2") { return .Broken }
+        }
+        next
+    }
+}
+
+impl verify.Model<WorkView,InputEvent> for FormModel {
+    fn init(_m: Self,mut out: Vec<WorkView>) { out.push(.Empty) }
+    fn actions(_m: Self,s: WorkView,mut out: Vec<InputEvent>) {
+        out.push(.WrongTenant)
+        out.push(.MissingToken)
+        if s == .Empty { out.push(.Submit) } else { out.push(.Retry); out.push(.Outdated) }
+        if s == .Unassigned { out.push(.Take) }
+        if s == .Owned { out.push(.Finish) }
+    }
+    fn step(_m: Self,s: WorkView,a: InputEvent) -> Option<WorkView> {
+        let next = provide { std.sim.SimClockStore, std.sim.SimClock, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            form_step(s,a) ?? WorkView.Broken
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkView,mut broken: Vec<verify.FailureId>) {
+        if s == .Broken { broken.push(verify.FailureId.invariant("form",.Custom("unexpected status or queue"))) }
+    }
+}
+
+test "model: form submissions, stale writes, replay and role-scoped tabs use the real server and SQLite" {
+    let spec = verify.spec<FormModel,WorkView,InputEvent>(FormModel {})
+    let run = spec.try_explore(.{ name:"workspace transitions", deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 17
+}
