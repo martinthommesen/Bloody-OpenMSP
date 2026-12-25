@@ -1,0 +1,140 @@
+namespace openmsp.transport
+
+/// Only the deployment selects peer identities. There is no request field
+/// for a trust store, certificate, suite, algorithm or verification mode.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct Identity {
+    pub trust_root: str
+    pub certificate: str
+    pub private_key: str
+    pub peer_name: str
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Side { Client, Server }
+
+@derive(Copy, Eq, Hash, Show)
+pub enum Problem {
+    Provider, Allocation, Name, File, Certificate, Key, Profile, Handshake, Chain,
+    Negotiation, Timeout, Socket, Truncated, Closed, Protocol, Limit
+}
+
+pub linear struct Context {
+    priv native: CtxPtr
+    priv peer: str
+    priv side: Side
+}
+
+pub fn Context.close(move c: Context) needs { NativeTls } {
+    let Context { native, peer: _name, side: _side } = c
+    NativeTls.context_free(native)
+}
+
+pub fn supported() -> bool needs { NativeTls } {
+    let version = NativeTls.version()
+    version >= 0x30500000 && version < 0x40000000
+}
+
+pub fn exact_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 253 || !name.contains(".") { return false }
+    let suffix_is_name = false
+    for part in name.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        suffix_is_name = false
+        for i in 0..part.len() {
+            let char = part.byte(i)
+            if std.text.is_ascii_lower(char) { suffix_is_name = true }
+            else if char != '-' && (char < '0' || char > '9') { return false }
+        }
+    }
+    suffix_is_name
+}
+
+priv fn memory_bio() -> BioPtr needs { NativeTls } fails { Problem } {
+    let kind = NativeTls.bio_method() ?? fail Problem.Allocation
+    NativeTls.bio_new(kind) ?? fail Problem.Allocation
+}
+
+priv fn release_bio(b: BioPtr) needs { NativeTls } {
+    let _ = NativeTls.bio_free(b)
+}
+
+priv fn load_der(path: str, bio: BioPtr) needs { NativeTls, std.sys.Fs } fails { Problem } {
+    if path.is_empty() { fail Problem.File }
+    let data = std.sys.Fs.read_regular_bounded_nofollow(path,65536) ?? fail Problem.File
+    defer data.zeroize()
+    if data.len() == 0 || data.len() > 65536 { fail Problem.File }
+    let size = data.len().to_i32()
+    if NativeTls.bio_write(bio,data.view_of(),size) != size { fail Problem.Allocation }
+}
+
+priv fn check_certificate(cert: CertPtr) needs { NativeTls } fails { Problem } {
+    let key = NativeTls.public_key(cert) ?? fail Problem.Certificate
+    let algorithm = NativeTls.object_id(c"id-ml-dsa-87")
+    if algorithm <= 0 || NativeTls.signature_type(cert) != algorithm ||
+        NativeTls.key_is(key,c"ML-DSA-87") != 1 { fail Problem.Certificate }
+}
+
+priv fn configure_certificate(ctx: CtxPtr, path: str, root: bool) needs { NativeTls, std.sys.Fs } fails { Problem } {
+    let bio = memory_bio()?
+    defer release_bio(bio)
+    load_der(path,bio)?
+    let cert = NativeTls.read_cert(bio,.None) ?? fail Problem.Certificate
+    defer NativeTls.free_cert(cert)
+    if NativeTls.bio_pending(bio).to_u64() != 0 { fail Problem.Certificate }
+    check_certificate(cert)?
+    if root {
+        let store = NativeTls.trust_store(ctx) ?? fail Problem.Allocation
+        if NativeTls.add_trust(store,cert) != 1 { fail Problem.Certificate }
+    } else if NativeTls.use_cert(ctx,cert) != 1 { fail Problem.Certificate }
+}
+
+priv fn configure_key(ctx: CtxPtr, path: str) needs { NativeTls, std.sys.Fs } fails { Problem } {
+    let bio = memory_bio()?
+    defer release_bio(bio)
+    load_der(path,bio)?
+    let key = NativeTls.read_key(bio,.None) ?? fail Problem.Key
+    defer NativeTls.free_key(key)
+    if NativeTls.bio_pending(bio).to_u64() != 0 || NativeTls.key_is(key,c"ML-DSA-87") != 1 ||
+        NativeTls.use_key(ctx,key) != 1 || NativeTls.check_pair(ctx) != 1 { fail Problem.Key }
+}
+
+// OpenSSL public SSL_CTRL constants, see openssl/ssl.h.
+priv const MIN_VERSION: i32 = 123
+priv const MAX_VERSION: i32 = 124
+priv const TLS13: i64 = 0x0304
+priv const GROUPS: i32 = 92
+priv const SIGNATURES: i32 = 98
+priv const CLIENT_SIGNATURES: i32 = 102
+priv const CACHE_MODE: i32 = 44
+priv const VERIFY_MUTUAL: i32 = 3
+
+priv fn set_profile(ctx: CtxPtr) needs { NativeTls } fails { Problem } {
+    if NativeTls.configure(ctx,MIN_VERSION,TLS13,.None) != 1 ||
+        NativeTls.configure(ctx,MAX_VERSION,TLS13,.None) != 1 ||
+        NativeTls.configure(ctx,GROUPS,0,.Some(c"MLKEM1024")) != 1 ||
+        NativeTls.configure(ctx,SIGNATURES,0,.Some(c"mldsa87")) != 1 ||
+        NativeTls.configure(ctx,CLIENT_SIGNATURES,0,.Some(c"mldsa87")) != 1 ||
+        NativeTls.suites(ctx,c"TLS_AES_256_GCM_SHA384") != 1 ||
+        NativeTls.tickets(ctx,std.ffi.CSize.from_u64(0)) != 1 { fail Problem.Profile }
+    let _ = NativeTls.configure(ctx,CACHE_MODE,0,.None)
+    NativeTls.verify(ctx,VERIFY_MUTUAL,.None)
+}
+
+pub fn context(identity: Identity, side: Side) -> Context needs { NativeTls, std.sys.Fs } fails { Problem } {
+    if !exact_name(identity.peer_name) { fail Problem.Name }
+    if !supported() { fail Problem.Provider }
+    NativeTls.clear_errors()
+    let method = NativeTls.method() ?? fail Problem.Provider
+    let ctx = NativeTls.context_new(method) ?? fail Problem.Allocation
+    try {
+        set_profile(ctx)?
+        configure_certificate(ctx,identity.trust_root,true)?
+        configure_certificate(ctx,identity.certificate,false)?
+        configure_key(ctx,identity.private_key)?
+    } catch {
+        cause => { NativeTls.context_free(ctx); fail cause }
+    }
+    Context { native:ctx, peer:identity.peer_name.clone(), side }
+}

@@ -1,6 +1,6 @@
 # Local execution model
 
-A command moves from a bearer-bound principal through the route table and scope checks to one Blood handler. The CLI is a trusted local operator with direct database access. HTTP clients cannot set their role or actor in a command. An application can invoke the same handlers without the network.
+A command moves from a bearer-bound principal through the route table and scope checks to one Blood handler. The `call` command is a trusted local operator with direct database access. The `request` command uses [mutual TLS](transport.md) and a scoped bearer to reach the same application as local development HTTP. HTTP clients cannot set their role or actor in a command. An application can invoke the same handlers without the network.
 
 Each tenant owns a separate SQLite row. The reserved provider row contains the tenant directory and published blueprints. The storage adapter opens a pinned read snapshot for queries. A writer acquires a transaction before reading either row. A command gets a mutable tenant partition and a read-only copy of its directory. An error discards the transaction. One SQL commit includes all resulting records, their audit journal, and any replay receipt.
 

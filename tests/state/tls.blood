@@ -1,0 +1,118 @@
+namespace openmsp.transport
+
+priv struct PeerModel { priv observations: Vec<Observation> }
+@derive(Copy)
+priv struct Observation {
+    priv state: Pair
+    priv action: PeerAction
+    priv result: Pair
+}
+
+priv fn peer_actions() -> Vec<PeerAction> { [.Verify,.OtherClient,.Send,.Close,.Restart] }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Pair { Fresh, Ready, Ended, Refused, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum PeerAction { Verify, OtherClient, Send, Close, Restart }
+
+impl verify.Named<PeerAction> for PeerModel {
+    fn action_name(_m: Self, a: PeerAction) -> str { std.text.show(a) }
+}
+
+// Each step reconstructs a pair of real OpenSSL endpoints. The projection
+// checks the server's permission to send a reply, not the TLS algorithms.
+priv fn peer_step(dir: str, s: Pair, action: PeerAction) -> Pair
+    needs { NativeTls, std.sys.Fs } fails { Problem } {
+    let identity = test_identity(dir,.Server)
+    if s == .Refused || (s == .Fresh && action == .OtherClient) { identity.peer_name = "other.test" }
+    let client = context(test_identity(dir,.Client),.Client)?
+    defer client.close()
+    let server = context(identity,.Server)?
+    defer server.close()
+    let a = channel(client)?
+    defer end_channel(move a)
+    let b = channel(server)?
+    defer end_channel(move b)
+    let next = s
+    if s == .Ready || s == .Ended {
+        pair_ready(mut a,mut b)?
+        if s == .Ended { finish(mut b)? }
+    } else if s == .Refused && (try pair_ready(mut a,mut b)).is_ok() { return .Broken }
+    match action {
+        .Verify | .OtherClient => {
+            if s == .Fresh {
+                let valid = (try pair_ready(mut a,mut b)).is_ok()
+                if valid != (action == .Verify) { return .Broken }
+                next = if valid { .Ready } else { .Refused }
+            } else if (try negotiate(mut b)).is_ok() { return .Broken }
+        }
+        .Send => {
+            let sent = (try protect(mut b,"ok")).is_ok()
+            if sent != (s == .Ready) { return .Broken }
+            if sent {
+                transfer(b,a)?
+                let out = std.bytes.Bytes.new()
+                if unprotect(mut a,mut out)? != .Data || (out.to_str() ?? "") != "ok" { return .Broken }
+            }
+        }
+        .Close => {
+            if (try finish(mut b)).is_ok() != (s == .Ready) { return .Broken }
+            if s == .Ready {
+                transfer(b,a)?
+                let out = std.bytes.Bytes.new()
+                if unprotect(mut a,mut out)? != .End || out.len() != 0 { return .Broken }
+                next = .Ended
+            }
+        }
+        .Restart => {
+            let replacement = channel(server)?
+            defer end_channel(move replacement)
+            if replacement.phase != .Negotiating { return .Broken }
+            return .Fresh
+        }
+    }
+    match b.phase {
+        .Negotiating => if next == .Fresh { next } else { .Broken }
+        .Ready => if next == .Ready { next } else { .Broken }
+        .Closed => if next == .Ended { next } else { .Broken }
+        .Failed => if next == .Refused { next } else { .Broken }
+    }
+}
+
+impl verify.Model<Pair, PeerAction> for PeerModel {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(.Fresh) }
+    fn actions(_m: Self,_s: Pair,mut out: Vec<PeerAction>) {
+        for a in peer_actions() { out.push(a) }
+    }
+    fn step(m: Self,s: Pair,a: PeerAction) -> Option<Pair> {
+        for row in m.observations {
+            if row.state == s && row.action == a { return .Some(row.result) }
+        }
+        .Some(.Broken)
+    }
+    fn check(_m: Self,s: Pair,mut failures: Vec<verify.FailureId>) {
+        if s == .Broken { failures.push(verify.FailureId.invariant("mutual TLS",.Custom("invalid peer transition"))) }
+    }
+}
+
+test "model: application replies require a live mutually authenticated channel" {
+    provide { std.sys.Host, NativeTls } {
+        let dir = std.r#test.TempDir.with_prefix("mtls-state")?
+        defer dir.close_quiet()
+        generate_identities(dir.path())?
+        // The model is pure. Gather every transition through the native
+        // service here, where Blood permits granting the external capability.
+        let observations: Vec<Observation> = []
+        for state in [Pair.Fresh,Pair.Ready,Pair.Ended,Pair.Refused] {
+            for action in peer_actions() {
+                let result = peer_step(dir.path(),state,action)?
+                observations.push(Observation { state, action, result })
+            }
+        }
+        let spec = verify.spec<PeerModel,Pair,PeerAction>(PeerModel { observations })
+        let run = spec.try_explore(.{ name:"peer", deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 4 && run.space.generated_edges() == 20
+    }
+}

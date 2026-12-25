@@ -1,6 +1,6 @@
 # Service integrations
 
-Use the same tenant, identity, transaction, audit and retry rules as a local command. The HTTP listener is for trusted loopback development. No external identity provider or live notification destination is required for the tests.
+Use the same tenant, identity, transaction, audit and retry rules as a local command. Use `serve` for trusted loopback development or the [post-quantum gateway](transport.md) for provisioned remote peers. No external identity provider or live notification destination is required for the tests.
 
 ## Provision people and groups
 
