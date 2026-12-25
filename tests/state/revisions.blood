@@ -1,0 +1,109 @@
+namespace openmsp
+
+/// One work item and two competing version-1 edits. The snapshot contains
+/// real rows, receipt and audit entries, so an extra write is observable even
+/// if a retry returns the expected title.
+@derive(Copy)
+priv struct RevisionModel {}
+
+@derive(Copy, Eq, Hash)
+priv enum Edit { East, West, Suspended, DifferentTenant, BadPriority }
+
+@derive(Eq, Hash)
+priv struct Revision {
+    priv snapshot: str
+    priv title: str
+    priv broken: str = ""
+}
+
+impl verify.Named<Edit> for RevisionModel {
+    fn action_name(_m: Self, action: Edit) -> str {
+        match action {
+            .East => "set east"
+            .West => "set west"
+            .Suspended => "replay after suspension"
+            .DifferentTenant => "replay under different tenant"
+            .BadPriority => "submit invalid priority"
+        }
+    }
+}
+
+priv fn trial_tx() -> Tx {
+    let t = fixture()
+    t.directory.rows.insert("tenant/acme", field("status", "ACTIVE"))
+    t
+}
+
+priv fn model_edit(s: Revision, action: Edit) -> Revision fails { Fault } {
+    let t = trial_tx()
+    t.op = "UpdateWorkItem"
+    t.data = std.json.decode<Partition>(s.snapshot) ?? fail conflict("corrupt snapshot")
+    let initial = s.title == "Initial"
+    let title = if action == .West { "West" } else { "East" }
+    let input = field("work_item_id", "INC-1")
+    input.set("title", title)
+    input.set("idempotency_key", title)
+    input.number("expected_version", 1)
+    match action {
+        .Suspended => { t.directory.rows.insert("tenant/acme", field("status", "SUSPENDED")) }
+        .DifferentTenant => { t.who.tenant = "other" }
+        .BadPriority => { input.number("priority", 8) }
+        .East | .West => {}
+    }
+    let allowed = (action is .East | .West) && (initial || s.title == title)
+    let result = execute(mut t, input) catch {
+        e => {
+            if allowed { fail conflict("rejected valid edit or replay") }
+            if action is .DifferentTenant | .Suspended {
+                if e.status != 403 { fail conflict("incorrect access verdict") }
+            } else if e.status != 409 && e.status != 400 { fail conflict("incorrect edit verdict") }
+            return s.clone()
+        }
+    }
+    if !allowed { fail conflict("accepted stale, invalid or unauthorized edit") }
+    let w = result.child("work_item")
+    if w.text("title") != title || w.num("version") != 2 { fail conflict("reply changed on replay") }
+    let snapshot = std.json.encode(t.data)
+    if !initial && s.snapshot != snapshot { fail conflict("replay changed data") }
+    if t.seq() != 2 || t.data.receipts.len() != 1 || !verify_journal(t).flag("chain_intact") {
+        fail conflict("audit or receipt count changed")
+    }
+    let row = work_by_ref(t, "INC-1")?
+    if row.text("title") != title || row.num("version") != 2 { fail conflict("unexpected stored version") }
+    Revision { snapshot, title }
+}
+
+impl verify.Model<Revision, Edit> for RevisionModel {
+    fn init(_m: Self, mut out: Vec<Revision>) {
+        let t = trial_tx()
+        t.op = "CreateWorkItem"
+        let input = field("kind", "TROUBLE_TICKET")
+        input.set("title", "Initial")
+        let _ = execute(mut t, input) ?? return
+        out.push(Revision { title: "Initial", snapshot: std.json.encode(t.data) })
+    }
+    fn actions(_m: Self, _s: Revision, mut out: Vec<Edit>) {
+        out.push(.East)
+        out.push(.West)
+        out.push(.BadPriority)
+        out.push(.Suspended)
+        out.push(.DifferentTenant)
+    }
+    fn step(_m: Self, s: Revision, a: Edit) -> Option<Revision> {
+        let next = model_edit(s, a) catch {
+            e => Revision { snapshot: s.snapshot.clone(), title: s.title.clone(), broken: e.message.clone() }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Revision, mut broken: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() { broken.push(verify.FailureId.invariant("revision", .Custom(s.broken.clone()))) }
+    }
+}
+
+test "model: any order of competing edits, retries and authorization changes has at most one winner" {
+    let model = verify.spec<RevisionModel, Revision, Edit>(RevisionModel {})
+    let run = model.try_explore(.{ name: "work revision", deadlock: true, max_states: .Some(8) })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3
+    assert run.space.generated_edges() == 15
+}
