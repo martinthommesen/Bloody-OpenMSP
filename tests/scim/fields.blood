@@ -1,0 +1,126 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DirectoryView { Default, Single, Pair, Nested, Exclude, Subtract, Mandatory, Combined, Empty, Unknown, Long }
+
+priv fn requested_fields(full: Doc,group: bool,view: DirectoryView) -> (str,Doc) {
+    let selected = full.only("id schemas")
+    let collection = if group { "members" } else { "emails" }
+    let label = if group { "displayName" } else { "userName" }
+    match view {
+        .Default => ("",full.clone())
+        .Single => {
+            selected.merge(full,label)
+            ("attributes=$label",selected)
+        }
+        .Pair => {
+            selected.merge(full,label)
+            if group {
+                selected.merge(full,"members")
+                ("attributes=displayName,members.value",selected)
+            } else {
+                selected.put("name",full.child("name").only("givenName"))
+                ("attributes=userName,name.givenName",selected)
+            }
+        }
+        .Nested => {
+            let kind = if group { "Group" } else { "User" }
+            let sub = if group { "VALUE" } else { "TYPE" }
+            let fields: Vec<Doc> = []
+            for d in full.items(collection) { fields.push(d.only(if group { "value" } else { "type" })) }
+            selected.put(collection,fields)
+            selected.put("meta",full.child("meta").only("lastModified"))
+            ("ATTRIBUTES=urn:ietf:params:scim:schemas:core:2.0:${kind}:${collection}.${sub},meta.LASTMODIFIED",selected)
+        }
+        .Exclude => {
+            let out = full.clone()
+            out.remove(collection)
+            ("excludedAttributes=$collection",out)
+        }
+        .Subtract => {
+            let out = full.clone()
+            if group {
+                out.remove("members")
+                ("excludedAttributes=members.value",out)
+            } else {
+                out.put("name",full.child("name").only("givenName formatted"))
+                let emails: Vec<Doc> = []
+                for d in full.items("emails") { emails.push(d.only("value primary")) }
+                out.put("emails",emails)
+                ("excludedAttributes=name.familyName,emails.type",out)
+            }
+        }
+        .Mandatory => ("EXCLUDEDATTRIBUTES=id,schemas",full.clone())
+        .Combined => ("attributes=$label&excludedAttributes=$collection",Doc {})
+        .Empty => ("excludedAttributes=",Doc {})
+        .Unknown => ("attributes=missing",Doc {})
+        .Long => {
+            let repeated = std.text.repeat("id,",1365)
+            ("attributes=${repeated}id",Doc {})
+        }
+    }
+}
+
+priv fn selected_resource(group: bool,list: bool,view: DirectoryView) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let s = transport_fixture("/scim/attributes")?
+    let token = directory_client(s)?
+    provide { Web(s.clone()) } {
+        let (user,team) = directory_seed(token)?
+        let original = if group { team.clone() } else { user.clone() }
+        let path = original.child("meta").require("location")?
+        let (fields,want) = requested_fields(original,group,view)
+        let uri = path.clone()
+        if list {
+            let base = if group { "/scim/v2/Groups" } else { "/scim/v2/Users" }
+            let next = if group { field("displayName","Desk") } else { field("userName","lreed") }
+            let _ = scim_result(http.TestReq.post(base).json(next),token,201)?
+            let page = scim_result(http.TestReq.get("$base?count=1&startIndex=2"),token)?
+            if page.num("totalResults") != 2 || page.num("startIndex") != 2 || page.items("Resources").len() != 1 { return false }
+            let narrow = scim_result(http.TestReq.get("$base?count=1&startIndex=2&attributes=id"),token)?
+            let next_rows = narrow.items("Resources")
+            if narrow.num("totalResults") != 2 || narrow.num("startIndex") != 2 || next_rows.len() != 1 ||
+                next_rows[0].ordered() != page.items("Resources")[0].only("id schemas").ordered() { return false }
+            uri = "$base?count=1&filter=externalId%20eq%20%22${original.text("externalId")}%22"
+        }
+        if !fields.is_empty() {
+            uri.push(if list { "&" } else { "?" })
+            uri.push(fields)
+        }
+        let seq = directory_count(s)?
+        let rejected = view is .Combined | .Empty | .Unknown | .Long
+        let result = scim_result(http.TestReq.get(uri),token,if rejected { 400 } else { 200 })?
+        if scim_result(http.TestReq.get(path),token)?.ordered() != original.ordered() || directory_count(s)? != seq { return false }
+        if rejected { return !result.has("Resources") && !result.has("id") }
+        if !list { return result.ordered() == want.ordered() }
+        let rows = result.items("Resources")
+        result.num("totalResults") == 1 && result.num("startIndex") == 1 && result.num("itemsPerPage") == 1 &&
+            rows.len() == 1 && rows[0].ordered() == want.ordered()
+    }
+}
+
+test "SCIM selectors shape users and groups after filtering and leave full reads unchanged" {
+    for group in [false,true] {
+        for list in [false,true] {
+            for view in DirectoryView.values() {
+                provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                    assert selected_resource(group,list,view)?
+                }
+            }
+        }
+    }
+}
+
+test "SCIM rejects invalid selection paths before an empty directory can conceal them" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/scim/invalid-fields")?
+        let token = directory_client(s)?
+        provide { Web(move s) } {
+            for query in ["attributes=", "attributes=userName,,id", "attributes=members.value", "excludedAttributes=meta.missing",
+                "attributes=urn:ietf:params:scim:schemas:core:2.0:Group:id", "attributes=id&ATTRIBUTES=userName"] {
+                let error = scim_result(http.TestReq.get("/scim/v2/Users?$query"),token,400)?
+                assert !error.has("Resources")
+            }
+        }
+    }
+}

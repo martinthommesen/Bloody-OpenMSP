@@ -12,15 +12,55 @@ Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_second
 | `/scim/v2/Users`, `/scim/v2/Groups` | GET list, POST provision |
 | `/scim/v2/Users/{id}`, `/scim/v2/Groups/{id}` | GET, PUT replacement, PATCH operations, DELETE |
 
-The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. User names are independent of primary email addresses. Only an explicit `emails` attribute supplies contact information. Omitting it in a PUT, replacing it with an empty list or removing `emails` with PATCH clears the address. Removing `userName` rejects the whole patch. A configuration probe validates a scoped token without opening individual profiles. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization is ambiguous and returns 400. External user identity is immutable. A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Adding a group member again preserves the member order, revision, team and `meta.lastModified` unless another change in the same request requires a write. Independent role grants survive a directory change. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
+### Read only the fields you need
 
-The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Adding a secondary address with or without a path preserves the current primary. An explicit new primary demotes the old one. A replacement supplies the complete set. With no primary, the first address becomes primary. An exact repeat after case folding keeps its place. A user can have up to 64 addresses. Only the primary is indexed for subject lookups. Secondary addresses remain inside the encrypted profile and are visible through SCIM.
+For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/scim.blood). Combining them returns HTTP 400.
 
-[Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. An add can supply a new label. An ambiguous selector rejects the patch. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
+| Example | Fields in each resource |
+| --- | --- |
+| `GET /scim/v2/Users?attributes=userName,name.givenName` | `id`, `schemas`, login and given name when present |
+| `GET /scim/v2/Users?excludedAttributes=emails` | Default user fields except email addresses |
+| `GET /scim/v2/Groups?attributes=displayName` | `id`, `schemas` and the group label |
+| `GET /scim/v2/Groups?excludedAttributes=members` | Default group fields except members |
 
-A PATCH to `name.givenName`, `name.familyName` or the corresponding fields of a `name` object keeps omitted components. A component edit recomposes the display label, falling back to the login when both parts are gone. An explicit formatted name or display name can override the label. A PUT replaces the profile. Both components support string filters and remain inside the encrypted profile.
+The [field selector](../domains/directory/read.blood) accepts comma-separated core paths up to 4,096 UTF-8 bytes. Names ignore ASCII case. You can qualify a path with its core User or Group schema. An empty or unsupported path returns 400. Every resource includes `id` and `schemas`, even if excluded. Select `emails.type` to receive the address type without its value. Select `name` to receive all stored name parts. Empty projected objects and arrays are omitted.
 
-Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. Negative counts request zero items. A start below one begins at one. The result count describes all matches before pagination. Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. Each `emails.value` comparison, including `ne`, needs a matching element. To find people with no address use `not (emails.value pr)`. Invalid expressions return HTTP 400 with `scimType` set to `invalidFilter`. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Combine with `and`, `or`, `not` and parentheses. The [filter compiler](../domains/scim_filter.blood) rejects unsupported paths or operators, length above 4096 bytes and nesting beyond 32. There is no bulk endpoint, password storage, nested groups or general SCIM extension processing.
+### Filter and page a collection
+
+Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. Negative counts request zero items. A start below one begins at one. Filtering sees the complete resource even when you omit the comparison field from the response. `totalResults` counts every match before pagination. Field selection affects only the returned resources.
+
+Omit `filter` for an unfiltered list. An empty, blank or malformed expression returns HTTP 400 with `scimType` set to `invalidFilter`, even for an empty collection. The [filter compiler](../domains/scim_filter.blood) limits the decoded expression to 4,096 UTF-8 bytes including whitespace. Parentheses and negation consume up to 32 nesting levels. A chain of `and` or `or` terms consumes none. Negation binds first, then `and`, then `or`.
+
+Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Each `emails.value` comparison, including `ne`, needs a matching element. To find people without an address use `not (emails.value pr)`.
+
+### Provision or edit a profile
+
+The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token without opening profiles.
+
+The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization returns 400.
+
+A PATCH to `name.givenName`, `name.familyName` or the corresponding fields of a `name` object keeps omitted components. Adding the stored value again preserves the label, `name.formatted`, profile version and modification time. A genuine change recomposes the label, falling back to the login when both parts are gone. An explicit formatted name or display name can override the label. A PUT replaces the profile. Both components support string filters and remain inside the encrypted profile.
+
+A user’s external identity is immutable. Creating a duplicate login or external identity returns 409 with `scimType` set to `uniqueness`. Removing `userName` rejects the whole patch. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
+
+### Manage email addresses
+
+User names are independent of primary email addresses. Only an explicit `emails` attribute supplies contact information. Omitting it in a PUT, replacing it with an empty list or removing `emails` with PATCH clears the address. Adding a secondary address with or without a path preserves the current primary. An explicit new primary demotes the old one. A replacement supplies the complete set. With no primary, the first address becomes primary. An exact repeat after case folding keeps its place. A user can have up to 64 addresses. Only the primary is indexed for subject lookups. Secondary addresses remain inside the encrypted profile and are visible through SCIM.
+
+[Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. A valid selector with no match returns 400 with `scimType` set to `noTarget`. A malformed or ambiguous selector rejects the patch. An add can supply a new label. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
+
+### Maintain groups
+
+A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Adding a group member again preserves member order, revision, team and `meta.lastModified` unless another operation in the same request requires a write.
+
+To clear a group’s optional external ID, PATCH its `meta.location` with `{"Operations":[{"op":"remove","path":"externalId"}]}`. The group ID, display name and membership remain intact. You can assign another external ID later in the same PATCH. Removing the required `displayName` rejects the entire batch.
+
+The [SCIM checks](verification.md) exercise these operations through HTTP with simulated storage.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test domains/scim_filter.blood tests/scim \
+  tests/state/scim_*.blood tests/state/directory.blood tests/transport.blood --engine native
+```
 
 ## Report an alarm
 
