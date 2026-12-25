@@ -1,0 +1,107 @@
+namespace openmsp
+
+priv struct Span {
+    priv day: u64
+    priv start: u64
+    priv end: u64
+}
+
+priv struct Calendar {
+    priv zone: time.TimeZone
+    priv spans: Vec<Span> = []
+    priv holidays: Vec<str> = []
+}
+
+priv fn clock_value(s: str) -> u64 fails { Fault } {
+    let parts = s.split(":")
+    if parts.len() != 2 || parts[0].len() != 2 || parts[1].len() != 2 { fail invalid("expected HH:MM") }
+    let h = std.num.parse_u64(parts[0]) ?? fail invalid("invalid hour")
+    let m = std.num.parse_u64(parts[1]) ?? fail invalid("invalid minute")
+    if h > 24 || m >= 60 || (h == 24 && m != 0) { fail invalid("invalid clock") }
+    h * 3600 + m * 60
+}
+
+priv fn zone_for(t: Tx, name: str) -> time.TimeZone fails { Fault } {
+    if name == "UTC" { return time.TimeZone.utc() }
+    t.zones.get(name) ?? fail invalid("invalid time zone")
+}
+
+priv fn calendar(t: Tx, d: Doc) -> Calendar fails { Fault } {
+    if d.fields.len() == 0 { return Calendar { zone: time.TimeZone.utc() } }
+    let zone = zone_for(t, d.require("iana_timezone")?)?
+    let holidays = d.strings("holiday_iso_dates")
+    for day in holidays {
+        let _ = std.time.parse_rfc3339("${day}T00:00:00Z") ?? fail invalid("invalid holiday")
+    }
+    let s = d.text("weekly_windows_json")
+    let rows: Vec<Doc> = if s.is_empty() { [] } else { std.json.decode<Vec<Doc>>(s) ?? fail invalid("invalid windows") }
+    let spans: Vec<Span> = []
+    if rows.len() > 100 { fail invalid("too many weekly windows") }
+    for row in rows {
+        let start = clock_value(row.text("start"))?
+        let end = clock_value(row.text("end"))?
+        let days = row.read<Vec<u64>>("days")?
+        if start == end || start == 86400 || days.is_empty() || days.len() > 7 { fail invalid("empty window") }
+        for day in days {
+            if day == 0 || day > 7 { fail invalid("weekday must be 1 to 7") }
+            spans.push(Span { day, start, end: if end < start { 86400 } else { end } })
+            if end < start && end > 0 { spans.push(Span { day: day % 7 + 1, start: 0, end }) }
+        }
+    }
+    spans.sort_by { a, b =>
+        if a.start < b.start { .Less } else if a.start > b.start { .Greater } else { .Equal }
+    }
+    Calendar { zone, spans, holidays }
+}
+
+priv struct Elapsed {
+    priv used: u64
+    priv until: u64
+}
+
+/// Split the real-time walk at offset changes. Both hours of a fold count,
+/// nonexistent times never count and intersecting shifts count only once.
+priv fn elapsed(c: Calendar, from: u64, end: u64, budget: u64) -> Elapsed {
+    let at = from
+    let used: u64 = 0
+    if c.holidays.is_empty() && c.spans.is_empty() {
+        let delta = std.num.min(budget, std.num.max(end, from) - from)
+        return Elapsed { used: delta, until: at + delta }
+    }
+    while at < end && used < budget {
+        let offset = c.zone.offset_at(at.to_i64()).offset_secs.to_i64()
+        let local = at.to_i64() + offset
+        let seconds = ((local % 86400 + 86400) % 86400).to_u64()
+        let day = (((local - seconds.to_i64()) / 86400 + 3) % 7 + 1).to_u64()
+        let bound = std.num.min(at + 86400 - seconds, end)
+        if c.zone.offset_at((bound - 1).to_i64()).offset_secs.to_i64() != offset {
+            let lo = at
+            while bound > lo + 1 {
+                let mid = (bound + lo) / 2
+                if c.zone.offset_at(mid.to_i64()).offset_secs.to_i64() == offset { lo = mid } else { bound = mid }
+            }
+        }
+        let date = stamp(std.num.max(local, 0).to_u64())
+        if !c.holidays.contains(date[0..10]) {
+            let cursor = seconds
+            let limit = seconds + (bound - at)
+            if c.spans.is_empty() {
+                let n = std.num.min(bound - at, budget - used)
+                used += n
+                if used == budget { return Elapsed { used, until: at + n } }
+            }
+            for span in c.spans {
+                if span.day != day { continue }
+                let left = std.num.max(cursor, span.start)
+                let right = std.num.min(limit, span.end)
+                if right <= left { continue }
+                let n = std.num.min(right - left, budget - used)
+                used += n
+                if used == budget { return Elapsed { used, until: at + (left - seconds) + n } }
+                cursor = right
+            }
+        }
+        at = bound
+    }
+    Elapsed { used, until: at }
+}

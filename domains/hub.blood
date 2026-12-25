@@ -1,0 +1,156 @@
+namespace openmsp
+
+priv fn event_api(kind: str, row: Doc) -> str {
+    match kind {
+        "work_item" => match row.text("kind") {
+            "TROUBLE_TICKET" => "TMF621"
+            "SERVICE_ORDER" => "TMF641"
+            "CHANGE" => "TMF655"
+            "PROBLEM" => "TMF656"
+            _ => ""
+        }
+        "alarm" => "TMF642"
+        "statement" => "TMF635"
+        "node" | "assertion" => match (if kind == "node" { row.text("sid_layer") } else { row.text("subject_layer") }) {
+            "CUSTOMER_FACING_SERVICE" => "TMF638"
+            "RESOURCE" | "RESOURCE_FACING_SERVICE" => "TMF639"
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn query_params(raw: str) -> Doc fails { Fault } {
+    let out = Doc {}
+    if raw.is_empty() { return out }
+    let pairs = http.parse_query_pairs(raw) ?? fail invalid("invalid query string")
+    for pair in pairs {
+        let (k, v) = pair
+        if out.has(k) { fail invalid("duplicate parameter $k") }
+        out.set(k, v)
+    }
+    out
+}
+
+/// Fan out only domain changes observed before the outbox pass. Delivery
+/// bookkeeping cannot recursively enqueue itself.
+priv fn outbox(mut t: Tx, from: u64) {
+    let subscriptions = t.all("subscription")
+    if subscriptions.is_empty() { return }
+    let end = t.seq()
+    for i in from..end {
+        let c = t.data.journal[i].change.clone()
+        let row = t.get(c.collection, c.entity_id) ?? continue
+        let code = event_api(c.collection, row)
+        if code.is_empty() { continue }
+        let suffix = match c.collection {
+            "statement" => "metering.usage_statement.generated"
+            "assertion" | "node" => "topology.assertion"
+            "alarm" => if row.num("version") > 1 { "alarm.updated" } else { "alarm.upserted" }
+            _ => "work_item.upserted"
+        }
+        let event = "io.openmsp.v1.$suffix"
+        let body = field("eventType", event)
+        body.set("eventId", t.data.journal[i].hash)
+        body.set("eventTime", stamp(t.now))
+        body.put("event", row)
+        let payload = std.json.encode(body)
+        for s in subscriptions {
+            if !s.flag("active") || s.text("tmf_api_code") != code { continue }
+            let filter = s.child("filter")
+            if filter.has("eventType") && filter.text("eventType") != event { continue }
+            if filter.has("contains") && !std.text.lower(payload).contains(std.text.lower(filter.text("contains"))) { continue }
+            let delivery = field("subscription_id", s.text("id"))
+            delivery.number("jetstream_seq", c.tenant_seq)
+            delivery.number("attempt_count", 0)
+            delivery.set("status", "pending")
+            delivery.set("payload", payload)
+            delivery.number("next_attempt_at", t.now)
+            let _ = t.add("delivery", delivery)
+        }
+    }
+}
+
+priv fn claim_delivery(mut t: Tx) -> Doc fails { Fault } {
+    for original in t.all("delivery") {
+        if !among(original.text("status"), "pending sending") || original.num("next_attempt_at") > t.now { continue }
+        let s = t.get("subscription", original.text("subscription_id")) ?? continue
+        if !s.flag("active") { continue }
+        let row = original.clone()
+        row.set("status", "sending")
+        row.number("next_attempt_at", t.now + 60)
+        row.number("attempt_count", original.num("attempt_count") + 1)
+        let lease = t.sign("delivery", t.id("lease"))
+        row.set("lease_hash", digest(lease))
+        let _ = t.save("delivery", row.text("id"), row)
+        row.remove("lease_hash")
+        row.set("lease", lease)
+        row.merge(s, "callback_url hmac_secret_ref_uri")
+        return field("delivery", row)
+    }
+    field("idle", true)
+}
+
+priv fn hub(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let id = q.text("subscription_id")
+    if t.op == "ClaimDelivery" { return claim_delivery(mut t)? }
+    if t.op == "CompleteDelivery" {
+        let row = t.get("delivery", q.require("delivery_id")?)?
+        if row.text("status") != "sending" || row.num("next_attempt_at") <= t.now ||
+            !std.crypto.ct_eq(row.text("lease_hash"), digest(q.require("lease")?)) { fail denied() }
+        let status = q.num("http_status")
+        row.number("last_http_status", status)
+        row.remove("lease_hash")
+        if status >= 200 && status < 300 { row.set("status", "delivered") }
+        else if row.num("attempt_count") >= 5 { row.set("status", "dead_letter") }
+        else {
+            row.set("status", "pending")
+            row.number("next_attempt_at", t.now + 5 * row.num("attempt_count") * row.num("attempt_count"))
+        }
+        let _ = t.save("delivery", row.text("id"), row)
+        return field("status", row.text("status"))
+    }
+    if t.op == "RegisterHubSubscription" {
+        let url = q.require("callback_url")?
+        if !url.starts_with("https://") || url.contains("@") || url.contains("#") { fail invalid("HTTPS callback required") }
+        if !among(q.require("tmf_api_code")?, "TMF621 TMF635 TMF638 TMF639 TMF641 TMF642 TMF655 TMF656") { fail invalid("unknown event API") }
+        let filter = query_params(q.text("query_filter"))?
+        for k in filter.fields.keys_view() { if !among(k, "eventType contains") || filter.text(k).is_empty() { fail invalid("invalid event filter") } }
+        check_secret_ref(t, q.text("hmac_secret_ref_uri"), false)?
+        let row = q.only("tmf_api_code callback_url query_filter hmac_secret_ref_uri")
+        row.put("filter", filter)
+        row.toggle("active", true)
+        return field("subscription", t.add("subscription", row))
+    }
+    if t.op == "ListHubSubscriptions" {
+        return page("subscriptions", t.all("subscription").filter { s => matches(s, q, "tmf_api_code") && s.flag("active") }, q)?
+    }
+    if t.op == "ListWebhookDeliveries" {
+        let rows: Vec<Doc> = []
+        for d in t.all("delivery") {
+            if matches(d, q, "subscription_id status") {
+                rows.push(d.only("id subscription_id jetstream_seq attempt_count status last_http_status next_attempt_at"))
+            }
+        }
+        return page("deliveries", rows, q)?
+    }
+    let s = t.get("subscription", id)?
+    if t.op == "GetHubSubscription" { return field("subscription", s) }
+    if t.op == "UnregisterHubSubscription" {
+        s.toggle("active", false)
+        let _ = t.save("subscription", id, s)
+        return Doc {}
+    }
+    if !s.flag("active") { fail conflict("inactive subscription") }
+    let n: u64 = 0
+    for d in t.all("delivery") {
+        if d.text("status") != "dead_letter" || d.text("subscription_id") != id { continue }
+        let row = d.clone()
+        row.set("status", "pending")
+        row.number("attempt_count", 0)
+        row.number("next_attempt_at", t.now)
+        let _ = t.save("delivery", row.text("id"), row)
+        n += 1
+    }
+    field("requeued_count", n)
+}

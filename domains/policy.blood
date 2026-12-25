@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy, Eq)
+priv enum Risk { Read, Catalog, Mutation, Blocked }
+
+priv fn classify(name: str) -> Risk {
+    match name {
+        "openmsp.discoverTopology" | "prometheus.queryRange" | "grafana.inspectSloBurn" |
+        "datadog.queryMetrics" | "cloudevents.verifyEndpoint" | "argocd.inspectAppDiff" |
+        "opentofu.inspectDrift" | "k8s.discoverTopology" | "k8s.describeWorkload" | "k8s.getPodLogs" => .Read
+        "catalog.createRollbackPullRequest" | "catalog.createRevertMergeRequest" |
+        "catalog.provisionNamespace" | "catalog.grantTimeBoxedRole" | "k8s.deletePod" => .Catalog
+        "argocd.rollbackToRevision" | "k8s.scaleDeployment" | "k8s.scaleWorkload" |
+        "k8s.rolloutRestart" | "k8s.rolloutUndo" => .Mutation
+        _ => .Blocked
+    }
+}
+
+priv fn targets(input: Doc) -> Vec<str> fails { Fault } {
+    let result: Vec<str> = []
+    for key in ["target_sid_uri","target_resource_uri","affected_resource_uri","sid_uri"] {
+        if input.has(key) { result.push(input.require(key)?) }
+    }
+    if input.has("target_uris") {
+        for uri in input.read<Vec<str>>("target_uris")? {
+            if uri.trim().is_empty() { fail invalid("empty target") }
+            result.push(uri.trim())
+        }
+    }
+    result
+}
+
+priv fn effective_tier(t: Tx, w: Doc) -> str fails { Fault } {
+    let rank = tier_rank(t.settings()?.text("default_autonomy_tier"))?
+    if w.has("pinned_spec") {
+        let pinned = w.child("pinned_spec")
+        let live = effective_spec(t, pinned.text("id"))?
+        rank = std.num.min(rank, tier_rank(pinned.text("max_autonomy_tier"))?)
+        rank = std.num.min(rank, tier_rank(live.text("max_autonomy_tier"))?)
+    }
+    TIERS.split(" ")[rank].clone()
+}
+
+priv fn budget_used(t: Tx) -> u64 fails { Fault } {
+    let used: u64 = 0
+    for r in t.all("charge") {
+        if r.time("created_at")? + 3600 > t.now { used += r.num("units") }
+    }
+    used
+}
+
+/// Facts come from the tenant, pinned work, execution and live graph.
+/// Requesters cannot supply a mutation class, blast count or current spend.
+priv fn evaluate_policy(t: Tx, ex: Doc, tool: str, input: Doc, confidence: f64) -> Doc fails { Fault } {
+    let settings = t.settings()?
+    let gov = settings.child("autonomy_governance")
+    let w = t.get("work_item", ex.text("work_item_id"))?
+    let cap = std.num.min(tier_rank(effective_tier(t, w)?)?, tier_rank(ex.text("effective_tier"))?)
+    let risk = classify(tool)
+    let ids = targets(input)?
+    let denial: Vec<str> = []
+    if !settings.value("autonomy_governance").is_object() { denial.push("missing_tenant_autonomy_governance") }
+    if settings.text("status") != "ACTIVE" { denial.push("tenant_not_active") }
+    if terminal(w.text("lifecycle_state")) || ex.text("status") != "RUNNING" { denial.push("execution_inactive") }
+    if ex.text("tenant_id") != t.tenant { denial.push("agent_tenant_mismatch") }
+    if ids.is_empty() { denial.push("tool_missing_resolved_targets") }
+    if input.has("target_tenant_id") && input.text("target_tenant_id") != t.tenant { denial.push("cross_tenant_target_forbidden") }
+    if risk == .Blocked { denial.push("unregistered_or_destructive") }
+    if cap == 0 { denial.push("autonomy_disabled") }
+    if cap == 1 && risk != .Read { denial.push("tier_0_forbids_mutations") }
+    if gov.strings("denied_mcp_tools").contains(tool) { denial.push("tool_explicitly_denied") }
+    let review = ex.flag("tainted_untrusted_input")
+    for uri in ids {
+        let target = canonical(t, uri)
+        let protected = gov.strings("protected_resource_uris")
+        if protected.contains(uri) || protected.contains(target) { denial.push("protected_resource_denied") }
+        if !active_window(t, "CHANGE_FREEZE", target)?.is_empty() { review = true }
+    }
+    let report = blast_radius(t, ids)?
+    if report.flag("target_is_stale") || report.child("redacted_summary").num("unresolved_target_count") != 0 { review = true }
+    let services = report.items("authorized_impacted_services")
+    let production: Vec<str> = []
+    let cosign = false
+    for s in services {
+        let env = std.text.lower(s.text("environment").trim())
+        let sla = std.text.lower(s.text("sla_tier").trim())
+        if env.is_empty() || among(env, "production prod live") {
+            production.push(s.text("cfs_uri"))
+            if gov.flag("require_client_production_signoff") || s.flag("require_client_prod_cosign") { cosign = true }
+            if sla.is_empty() || sla == "unmapped" { review = true }
+        }
+        if s.flag("vip_subscriber") || among(sla, "platinum gold") || s.flag("has_stale_topology_hop") { review = true }
+    }
+    let quorum = field("all_production_cfs_uris", production)
+    quorum.toggle("require_client_prod_cosign", cosign)
+    quorum.toggle("enforce_four_eyes", true)
+    let units = std.num.max(1, services.len())
+    let threshold = gov.read<f64>(if cap == 4 { "min_tier3_confidence" } else { "min_auto_confidence" }) ?? 0.0
+    let size_limit = gov.num(if cap == 4 { "tier3_max_impacted_cfs_per_call" } else { "tier2_max_impacted_cfs" })
+    let fits = budget_used(t)? + units <= gov.num("tier3_hourly_cfs_blast_budget")
+    let eligible = cap == 4 || (cap == 3 && risk == .Catalog && production.is_empty())
+    let auto = eligible && !review && !cosign && fits && services.len() <= size_limit &&
+        threshold > 0.0 && confidence >= threshold && confidence <= 1.0
+    let outcome = if !denial.is_empty() { "DENY" } else if risk == .Read || auto { "ALLOW_AUTO" } else { "REQUIRE_HUMAN_APPROVAL" }
+    let result = field("outcome", outcome)
+    result.set("effective_tier", TIERS.split(" ")[cap])
+    result.number("blast_units_to_charge", if outcome == "ALLOW_AUTO" && risk != .Read { units } else { 0 })
+    result.put("required_quorum", quorum)
+    result.put("deny_reasons", denial)
+    result.put("authorized_blast_radius", services)
+    result.put("redacted_blast_summary", report.child("redacted_summary"))
+    result
+}

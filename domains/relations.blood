@@ -1,0 +1,107 @@
+namespace openmsp
+
+priv fn links(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "ListWorkItemLinks" {
+        let id = work_by_ref(t, q.require("work_item_id")?)?.text("id")
+        let rows: Vec<Doc> = []
+        for link in t.all("link") {
+            let a = link.text("source_work_item_id")
+            let b = link.text("target_work_item_id")
+            if (a == id || b == id) && (try work_by_ref(t, a)).is_ok() && (try work_by_ref(t, b)).is_ok() { rows.push(link.clone()) }
+        }
+        return field("links", rows)
+    }
+    let remove = t.op == "UnlinkWorkItems"
+    let row = if remove { t.get("link", q.require("link_id")?)? } else { q.only("source_work_item_id target_work_item_id link_kind") }
+    let a = work_by_ref(t, row.require("source_work_item_id")?)?
+    let b = work_by_ref(t, row.require("target_work_item_id")?)?
+    if remove { t.delete("link", row.text("id"))?; return Doc {} }
+    if a.text("id") == b.text("id") || !among(row.text("link_kind"), "caused_by mitigated_by duplicate_of known_error_for blocks") { fail invalid("invalid link") }
+    row.set("source_work_item_id", a.text("id"))
+    row.set("target_work_item_id", b.text("id"))
+    for link in t.all("link") {
+        if matches(link, row, "source_work_item_id target_work_item_id link_kind") { return field("link", link) }
+    }
+    row.set("source_display_key", a.text("display_key"))
+    row.set("target_display_key", b.text("display_key"))
+    field("link", t.add("link", row))
+}
+
+priv fn child_work(t: Tx, membership: Doc) -> Doc fails { Fault } {
+    let tenant = membership.text("child_tenant_id")
+    let id = membership.text("child_work_item_id")
+    if tenant == t.tenant { return work_by_ref(t, id)? }
+    if t.who.role != "owner" { fail denied() }
+    let peer = t.peers.get(tenant) ?? fail denied()
+    peer.get("work_item", id)?
+}
+
+priv fn deliver_update(mut t: Tx, child: Doc, q: Doc) fails { Fault } {
+    let body = q.require("sanitized_public_message_md")?
+    if body.contains("@") { fail invalid("remove email addresses from broadcast") }
+    let _ = entry(mut t, child, body, "PUBLIC_REQUESTER", "", Doc {})?
+    if q.flag("resolve_all_children") && !terminal(child.text("lifecycle_state")) {
+        guard(child, "RESOLVED")?
+        let w = child.clone()
+        w.set("lifecycle_state", "RESOLVED")
+        w.set("resolved_at", stamp(t.now))
+        resolve_pages(mut t, "work_item_id", w.text("id"))
+        let _ = t.save("work_item", w.text("id"), w)
+    }
+}
+
+priv fn swarm(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if !t.internal() { fail denied() }
+    let master = t.get("work_item", q.require("master_work_item_id")?)?
+    if master.text("kind") != "TROUBLE_TICKET" { fail invalid("master must be an incident") }
+    let master_id = master.text("id")
+    if t.op == "ListSwarmChildren" || t.op == "BroadcastSwarmUpdate" {
+        let listing = t.op == "ListSwarmChildren"
+        let rows: Vec<Doc> = []
+        let count: u64 = 0
+        for m in t.all("swarm") {
+            if m.text("master_work_item_id") != master_id { continue }
+            let tenant = m.text("child_tenant_id")
+            if tenant != t.tenant && t.who.role != "owner" { continue }
+            let child = child_work(t, m)?
+            let out = m.only("child_tenant_id child_work_item_id propagate_sanitized_updates")
+            out.set("membership_id", m.text("id"))
+            out.set("child_display_key", child.text("display_key"))
+            out.set("lifecycle_state", child.text("lifecycle_state"))
+            if !listing && m.flag("propagate_sanitized_updates") {
+                if tenant == t.tenant { deliver_update(mut t, child, q)? }
+                else {
+                    let data = t.peers.get(tenant) ?? fail denied()
+                    let peer = Tx { tenant: tenant.clone(), who: t.who.clone(), secret: t.secret.clone(), now: t.now, op: t.op.clone(), data }
+                    deliver_update(mut peer, child, q)?
+                    t.peers.insert(tenant.clone(), peer.data)
+                    let _ = t.changed_peers.insert(tenant.clone())
+                }
+                out.set("status", "UPDATED")
+                count += 1
+            } else if !listing { out.set("status", "SKIPPED") }
+            rows.push(out)
+        }
+        if listing { return page("children", rows, q)? }
+        let result = field("outcomes", rows)
+        result.number("updated_child_ticket_count", count)
+        result.set("operation_id", t.id("broadcast"))
+        let _ = t.add("broadcast", result)
+        return result
+    }
+    let row = q.only("master_work_item_id child_tenant_id child_work_item_id propagate_sanitized_updates")
+    if !row.has("child_tenant_id") { row.set("child_tenant_id", t.tenant) }
+    let child = child_work(t, row)?
+    if child.text("kind") != "TROUBLE_TICKET" || child.text("id") == master_id { fail invalid("invalid child") }
+    let attaching = t.op == "AttachToMajorIncidentSwarm"
+    let expected = q.text(if attaching { "expected_membership_id" } else { "membership_id" })
+    let old = t.find("swarm", "child_work_item_id", child.text("id")) ?? Doc {}
+    if old.text("id") != expected || (old.has("id") && old.text("master_work_item_id") != master_id) { fail conflict("membership changed") }
+    if !expected.is_empty() { t.delete("swarm", expected)? }
+    if !attaching { return Doc {} }
+    field("membership_id", t.add("swarm", row).text("id"))
+}
+
+priv fn relations(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op.contains("Swarm") { swarm(mut t, q)? } else { links(mut t, q)? }
+}
