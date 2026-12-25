@@ -1,0 +1,110 @@
+namespace openmsp
+
+priv fn pager_team(mut t: Tx) -> Doc fails { Fault } {
+    let q = parse(r#"{"slug":"desk","display_name":"Service desk","paging_webhook":"https://server.test:4533/events","paging_webhook_secret_ref_uri":"openbao://tenants/acme/events"}"#)?
+    commit_test(mut t,.UpsertTeam,q)?.child("team")
+}
+
+priv fn pager_policy(mut t: Tx, team: str, unassigned: bool) -> Doc fails { Fault } {
+    let q = parse(r#"{"name":"Desk escalation","steps":[{"target_kind":"subject","target_id":"first"},{"target_kind":"subject","target_id":"backup","delay_seconds":10}],"auto_trigger_max_priority":2,"final_step_timeout_seconds":20}"#)?
+    q.set("team_id",team)
+    q.toggle("include_unassigned",unassigned)
+    commit_test(mut t,.UpsertEscalationPolicy,q)?.child("policy")
+}
+
+priv fn priority_case(mut t: Tx, team: str, priority: u64, internal: bool) -> Doc fails { Fault } {
+    let q = parse(r#"{"title":"Unpublished ticket title","kind":"TROUBLE_TICKET"}"#)?
+    if internal { q.set("visibility","MSP_INTERNAL") }
+    if !team.is_empty() { q.set("assigned_team_id",team) }
+    q.number("priority",priority)
+    commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+}
+
+priv fn acknowledge_page(mut t: Tx, target: Doc, resolve: bool) -> Doc fails { Fault } {
+    let q = field("page_id",target.text("id"))
+    q.number("expected_version",target.num("version"))
+    q.toggle("resolve",resolve)
+    q.set("note","Private on-call detail")
+    commit_test(mut t,.AcknowledgeIncidentPage,q)?.child("page")
+}
+
+priv fn listed_page(mut t: Tx, id: str) -> Doc fails { Fault } {
+    for page in commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages") {
+        if page.text("id") == id { return page.clone() }
+    }
+    fail missing("page")
+}
+
+priv fn pager_fixture(mut t: Tx) -> Doc fails { Fault } {
+    let team = pager_team(mut t)?
+    let policy = pager_policy(mut t,team.text("id"),false)?
+    let w = priority_case(mut t,team.text("id"),4,false)?
+    let q = field("work_item_id",w.text("id"))
+    q.set("escalation_policy_id",policy.text("id"))
+    commit_test(mut t,.TriggerIncidentPage,q)?.child("page")
+}
+
+test "only a new or newly urgent assigned incident pages its team" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.text("id"),false)?
+    let _ = priority_case(mut t,"",1,false)?
+    let w = priority_case(mut t,team.text("id"),3,false)?
+    assert t.all("page").is_empty()
+    let edit = field("work_item_id",w.text("id"))
+    edit.number("expected_version",1)
+    edit.number("priority",2)
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    assert t.all("page").len() == 1
+    let page = t.all("page")[0].clone()
+    assert page.text("trigger_reason") == "priority_2" && page.text("current_responder_pseudonym_id") == "first"
+    let _ = acknowledge_page(mut t,page,true)?
+    edit.number("expected_version",2)
+    edit.set("title","Updated")
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    assert t.all("page").len() == 1
+    edit.number("expected_version",3)
+    edit.number("priority",1)
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    assert t.all("page").len() == 2
+    let _ = priority_case(mut t,team.text("id"),1,false)?
+    assert t.all("page").len() == 3
+}
+
+test "an exhausted or acknowledged page cannot be revived by a late acknowledgement" {
+    let t = trial_tx()
+    let page = pager_fixture(mut t)?
+    let id = page.text("id")
+    assert (try commit_test(mut t,.AcknowledgeIncidentPage,field("page_id",id))).is_err()
+    let _ = run_deadlines(mut t,10)?
+    let _ = run_deadlines(mut t,20)?
+    let expired = listed_page(mut t,id)?
+    assert expired.text("status") == "EXHAUSTED"
+    let before = std.json.encode(t.data)
+    assert (try acknowledge_page(mut t,expired,false)).is_err()
+    assert before == std.json.encode(t.data)
+    assert acknowledge_page(mut t,expired,true)?.text("status") == "RESOLVED"
+    t = trial_tx()
+    let second = pager_fixture(mut t)?
+    let ack = acknowledge_page(mut t,second,false)?
+    assert (try acknowledge_page(mut t,ack,false)).is_err()
+    assert acknowledge_page(mut t,ack,true)?.text("status") == "RESOLVED"
+}
+
+test "an alarm crossing a severity threshold pages once and clearing closes the page" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.text("id"),true)?
+    let alarm = parse(r#"{"external_alarm_id":"disk","perceived_severity":"WARNING","affected_resource_uri":"sid:volume","specific_problem":"Full"}"#)?
+    let first = commit_test(mut t,.IngestAlarm,alarm)?.child("alarm")
+    assert t.all("page").is_empty()
+    alarm.set("perceived_severity","MAJOR")
+    let _ = commit_test(mut t,.IngestAlarm,alarm)?
+    let _ = commit_test(mut t,.IngestAlarm,alarm)?
+    assert t.all("page").len() == 1
+    let page = t.all("page")[0].clone()
+    assert page.text("alarm_id") == first.text("id") && page.text("work_item_id") == first.text("work_item_id")
+    alarm.set("perceived_severity","CLEARED")
+    let _ = commit_test(mut t,.IngestAlarm,alarm)?
+    assert listed_page(mut t,page.text("id"))?.text("status") == "RESOLVED"
+}

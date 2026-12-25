@@ -1,6 +1,6 @@
 # Service deadlines
 
-An SLA policy sets the time a team has to respond and resolve an item. Its calendar says which seconds count. A hold can stop the clock. A page calls the on-call responder when the remaining budget becomes urgent.
+An SLA policy sets the time a team has to respond and resolve an item. Its calendar says which seconds count. A hold can stop the clock. A [page](on-call.md) calls the on-call responder when the remaining budget becomes urgent.
 
 ## Start with one incident
 

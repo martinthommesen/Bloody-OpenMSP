@@ -1,0 +1,80 @@
+namespace openmsp
+
+/// Validate registration against the same path and DNS rules as the
+/// worker profile. A numeric address is only supplied by the operator.
+priv fn paging_url(url: str) -> str fails { Fault } {
+    if url.is_empty() { return "" }
+    if !url.starts_with("https://") || url.len() <= 8 { fail invalid("HTTPS paging URL required") }
+    let rest = url[8..url.len()].clone()
+    let authority = rest.split("/")[0].clone()
+    let parts = authority.split(":")
+    if parts.len() > 2 || !openmsp.transport.exact_name(parts[0]) { fail invalid("invalid paging host") }
+    if parts.len() == 2 {
+        let port = std.num.parse_u64(parts[1]) ?? fail invalid("invalid paging port")
+        if port == 0 || port > 65535 || port == 443 || "$port" != parts[1] { fail invalid("omit the default HTTPS port") }
+    }
+    let start = 8 + authority.len()
+    if start == url.len() { return "$url/" }
+    if !safe_target(url[start..url.len()]) { fail invalid("invalid paging path") }
+    url.clone()
+}
+
+priv fn cancel_delivery(mut t: Tx, original: Doc) fails { Fault } {
+    match original.read<DeliveryStatus>("status")? {
+        .Delivered | .Cancelled => return
+        .Pending | .Sending | .DeadLetter => {}
+    }
+    // A valid reply already in flight may observe cancellation. It must
+    // not overwrite a newer delivery or grant another attempt.
+    let row = original.clone()
+    row.put("status",DeliveryStatus.Cancelled)
+    let _ = t.save("delivery",row.text("id"),row)
+}
+
+priv fn retire_paging_route(mut t: Tx, team: Doc) fails { Fault } {
+    if !team.has("paging_subscription_id") { return }
+    let id = team.require("paging_subscription_id")?
+    let sub = t.get("subscription",id)?
+    sub.toggle("active",false)
+    let _ = t.save("subscription",id,sub)
+    for row in t.all("delivery") {
+        if row.text("subscription_id") == id { cancel_delivery(mut t,row)? }
+    }
+}
+
+/// Keep delivery coordinates immutable. Replacing a route retires its
+/// queue, then issues a new subscription that needs separate approval.
+priv fn configure_paging_route(mut t: Tx, mut team: Doc, id: str, input: Doc) fails { Fault } {
+    if !input.has("paging_webhook") && !input.has("paging_webhook_secret_ref_uri") && !input.has("paging_delivery_policy") { return }
+    let previous = team.text("paging_webhook")
+    let url = if input.has("paging_webhook") { paging_url(input.read<str>("paging_webhook")?)? } else { previous.clone() }
+    let secret = if input.has("paging_webhook_secret_ref_uri") { input.read<str>("paging_webhook_secret_ref_uri")? }
+        else if previous != url { "" } else { team.text("paging_webhook_secret_ref_uri") }
+    let policy = if input.has("paging_delivery_policy") {
+        delivery_policy(field("delivery_policy",input.read<DeliveryPolicy>("paging_delivery_policy")?))?
+    } else if team.has("paging_delivery_policy") { team.read<DeliveryPolicy>("paging_delivery_policy")? } else { DeliveryPolicy {} }
+    if url.is_empty() {
+        if !secret.is_empty() || input.has("paging_delivery_policy") { fail invalid("paging delivery requires a URL") }
+        retire_paging_route(mut t,team)?
+        for key in ["paging_subscription_id","paging_webhook","paging_webhook_secret_ref_uri","paging_delivery_policy"] { team.remove(key) }
+        return
+    }
+    if !secret.is_empty() {
+        let prefix = "openbao://tenants/${t.tenant}"
+        if !secret.starts_with("$prefix/") || secret.len() <= prefix.len()+1 || !safe_target(secret[prefix.len()..secret.len()]) {
+            fail invalid("invalid paging secret reference")
+        }
+    }
+    if previous == url && secret == team.text("paging_webhook_secret_ref_uri") &&
+        team.has("paging_subscription_id") && policy == team.read<DeliveryPolicy>("paging_delivery_policy")? { return }
+    retire_paging_route(mut t,team)?
+    let sub = field("paging_team_id",id)
+    sub.toggle("active",true)
+    sub.set("callback_url",url)
+    sub.set("hmac_secret_ref_uri",secret)
+    sub.put("delivery_policy",policy)
+    team.set("paging_subscription_id",t.add("subscription",sub).text("id"))
+    team.set("paging_webhook",url)
+    team.set("paging_webhook_secret_ref_uri",secret)
+    team.put("paging_delivery_policy",policy)
+}

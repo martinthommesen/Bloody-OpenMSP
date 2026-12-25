@@ -1,0 +1,116 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PageDeliveryModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum NoticeProgress { Queued, Reserved, Delivered }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PageCase {
+    priv phase: PageStatus = .Triggered
+    priv backup: bool = false
+    priv notice: NoticeProgress = .Queued
+    priv broken: Option<PageAction> = .None
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PageAction { Claim, Complete, Advance, Acknowledge, Resolve, Stale }
+
+impl verify.Named<PageAction> for PageDeliveryModel {
+    fn action_name(_m: Self,a: PageAction) -> str { std.text.show(a) }
+}
+
+priv fn page_matches(mut t: Tx, id: str, s: PageCase) -> bool fails { Fault } {
+    let page = listed_page(mut t,id)?
+    let expected = match s.notice { .Queued => "QUEUED", .Reserved => "SENDING", .Delivered => "DELIVERED" }
+    if page.text("delivery_status") != expected || page.read<PageStatus>("status")? != s.phase ||
+        page.text("current_responder_pseudonym_id") != (if s.backup { "backup" } else { "first" }) { return false }
+    if page.has("deadline") != (s.phase == .Triggered) { return false }
+    let pending = 0u64
+    for row in t.all("delivery") {
+        if row.text("status") == "cancelled" || row.text("status") == "delivered" { continue }
+        if !current_notice(t,row) { return false }
+        let body = parse(row.require("payload")?)?.child("data")
+        if body.num("revision") != page.num("version") || body.text("status") != page.text("status") { return false }
+        pending += 1
+    }
+    pending == (if s.notice == .Delivered { 0 } else { 1 })
+}
+
+/// Rebuild via public commands. Restore between lease and completion.
+/// A reply to a superseded attempt can never deliver a newer notice.
+priv fn page_step(s: PageCase,a: PageAction) -> PageCase fails { Fault } {
+    let t = trial_tx()
+    let broken = s
+    broken.broken = .Some(a)
+    let first = pager_fixture(mut t)?
+    let id = first.require("id")?
+    let sub = t.all("team")[0].require("paging_subscription_id")?
+    if s.backup { let _ = run_deadlines(mut t,10)? }
+    if s.phase == .Exhausted { let _ = run_deadlines(mut t,20)? }
+    if s.phase is .Acknowledged | .Resolved {
+        let current = listed_page(mut t,id)?
+        let _ = acknowledge_page(mut t,current,s.phase == .Resolved)?
+    }
+    let grant = if s.notice == .Queued { Doc {} } else { pager_claim(mut t,sub)?.child("delivery") }
+    if s.notice == .Delivered { let _ = pager_reply(mut t,grant,201)? }
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot) ?? return broken
+    if !page_matches(mut t,id,s)? { return broken }
+    let p = listed_page(mut t,id)?
+    let next = s
+    match a {
+        .Claim => {
+            let result = pager_claim(mut t,sub)?
+            if result.flag("idle") != (s.notice != .Queued) { return broken }
+            if s.notice == .Queued { next.notice = .Reserved }
+        }
+        .Complete => {
+            let ok = (try pager_reply(mut t,grant,204)).is_ok()
+            if ok != (s.notice == .Reserved) { return broken }
+            if ok { next.notice = .Delivered }
+        }
+        .Advance => {
+            let _ = run_deadlines(mut t,if s.backup { 20 } else { 10 })?
+            if s.phase == .Triggered {
+                if s.backup { next.phase = .Exhausted } else { next.backup = true }
+            }
+        }
+        .Acknowledge | .Resolve | .Stale => {
+            if a == .Stale { p.number("version",p.num("version")+1) }
+            let accepted = (try acknowledge_page(mut t,p,a == .Resolve)).is_ok()
+            let expected = if a == .Resolve { s.phase != .Resolved } else { a == .Acknowledge && s.phase == .Triggered }
+            if accepted != expected { return broken }
+            if accepted { next.phase = if a == .Resolve { .Resolved } else { .Acknowledged } }
+        }
+    }
+    if s.phase != next.phase || s.backup != next.backup {
+        next.notice = .Queued
+        if s.notice == .Reserved && pager_reply(mut t,grant,204)? != "cancelled" { return broken }
+    }
+    if next == s && snapshot != std.json.encode(t.data) { return broken }
+    if page_matches(mut t,id,next)? { next } else { broken }
+}
+
+impl verify.Model<PageCase,PageAction> for PageDeliveryModel {
+    fn init(_m: Self,mut out: Vec<PageCase>) { out.push(PageCase {}) }
+    fn actions(_m: Self,_s: PageCase,mut out: Vec<PageAction>) {
+        for a in PageAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: PageCase,a: PageAction) -> Option<PageCase> {
+        let broken = s
+        broken.broken = .Some(a)
+        .Some(page_step(s,a) ?? broken)
+    }
+    fn check(_m: Self,s: PageCase,mut errors: Vec<verify.FailureId>) {
+        if s.broken.is_some() { errors.push(verify.FailureId.invariant("page lifecycle",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only the latest page revision can be delivered or acknowledged" {
+    let spec = verify.spec<PageDeliveryModel,PageCase,PageAction>(PageDeliveryModel {})
+    let run = spec.try_explore(.{ name:"responder notification",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 21 && run.space.generated_edges() == 126
+}

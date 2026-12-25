@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AutomaticPageModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PageSource { Incident, Alarm, Suppressed }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssignmentRoute { Assigned, Elsewhere, Unassigned, Default }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SignalCase {
+    priv source: PageSource = .Incident
+    priv route: AssignmentRoute = .Assigned
+    priv priority: u64 = 1
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SignalEdit { Source, Route, Severity }
+
+impl verify.Named<SignalEdit> for AutomaticPageModel {
+    fn action_name(_m: Self,a: SignalEdit) -> str { std.text.show(a) }
+}
+
+priv fn auto_page_case(s: SignalCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.text("id"),s.route == .Default || s.route == .Elsewhere)?
+    let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Service offline","primary_resource_uri":"sid:desk"}"#)?
+    match s.route {
+        .Assigned => incident.set("assigned_team_id",team.text("id"))
+        .Elsewhere => {
+            let q = parse(r#"{"slug":"network","display_name":"Network"}"#)?
+            let other = commit_test(mut t,.UpsertTeam,q)?.child("team")
+            incident.set("assigned_team_id",other.text("id"))
+        }
+        .Default | .Unassigned => {}
+    }
+    incident.number("priority",if s.source == .Incident { s.priority } else { 5 })
+    incident.set("idempotency_key","open")
+    let work = commit_test(mut t,.CreateWorkItem,incident)?.child("work_item")
+    let _ = commit_test(mut t,.CreateWorkItem,incident)?
+    let alarm = parse(r#"{"external_alarm_id":"ping","affected_resource_uri":"sid:desk","specific_problem":"Packet loss"}"#)?
+    let severities = ["CRITICAL","MAJOR","MINOR","WARNING","INDETERMINATE"]
+    alarm.set("perceived_severity",severities[s.priority-1])
+    if s.source == .Suppressed {
+        let window = parse(r#"{"title":"Maintenance","window_kind":"SUPPRESS_ALARMS","affected_sid_uris":["sid:desk"]}"#)?
+        window.set("starts_at",stamp(t.now))
+        window.set("ends_at",stamp(t.now+15))
+        let _ = commit_test(mut t,.UpsertMaintenanceWindow,window)?
+    }
+    if s.source != .Incident {
+        let _ = commit_test(mut t,.IngestAlarm,alarm)?
+        let _ = commit_test(mut t,.IngestAlarm,alarm)?
+    }
+    let routes = (s.route is .Assigned | .Default) && s.priority <= 2
+    if s.source == .Suppressed {
+        if !t.all("page").is_empty() || !t.all("notification").is_empty() { return false }
+        t.now += 15
+        let _ = commit_test(mut t,.IngestAlarm,alarm)?
+    }
+    let pages = t.all("page")
+    if pages.len() != (if routes { 1 } else { 0 }) || t.all("notification").len() != pages.len() ||
+        t.all("delivery").len() != pages.len() { return false }
+    if !routes { return true }
+    if pages[0].text("work_item_id") != work.text("id") || pages[0].has("alarm_id") != (s.source != .Incident) { return false }
+    let _ = request_move(mut t,"INC-1","RESOLVED","Recovered")?
+    let current = listed_page(mut t,pages[0].text("id"))?
+    current.text("status") == "RESOLVED" && t.all("delivery")[0].text("status") == "cancelled"
+}
+
+impl verify.Model<SignalCase,SignalEdit> for AutomaticPageModel {
+    fn init(_m: Self,mut out: Vec<SignalCase>) { out.push(SignalCase {}) }
+    fn actions(_m: Self,_s: SignalCase,mut out: Vec<SignalEdit>) {
+        for action in SignalEdit.values() { out.push(action) }
+    }
+    fn step(_m: Self,s: SignalCase,a: SignalEdit) -> Option<SignalCase> {
+        let next = s
+        match a {
+            .Severity => next.priority = s.priority % 5 + 1
+            .Source => next.source = match s.source {
+                .Incident => .Alarm
+                .Alarm => .Suppressed
+                .Suppressed => .Incident
+            }
+            .Route => next.route = match s.route {
+                .Assigned => .Elsewhere
+                .Elsewhere => .Unassigned
+                .Unassigned => .Default
+                .Default => .Assigned
+            }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SignalCase,mut errors: Vec<verify.FailureId>) {
+        if !(auto_page_case(s) ?? false) { errors.push(verify.FailureId.invariant("automatic page",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: priority calls follow assignment and suppression across repeated incident and alarm events" {
+    let spec = verify.spec<AutomaticPageModel,SignalCase,SignalEdit>(AutomaticPageModel {})
+    let run = spec.try_explore(.{ name:"priority signals",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 180
+}

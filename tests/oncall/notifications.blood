@@ -1,0 +1,86 @@
+namespace openmsp
+
+priv fn pager_claim(mut t: Tx, sub: str) -> Doc fails { Fault } {
+    let role = t.who.role
+    t.who.role = .Worker
+    defer { t.who.role = role }
+    let result = commit_test(mut t,.ClaimDelivery,field<Vec<str>>("subscription_ids",[sub.clone()]))?
+    result
+}
+
+priv fn pager_reply(mut t: Tx, claim: Doc, status: u64) -> str fails { Fault } {
+    let role = t.who.role
+    t.who.role = .Worker
+    defer { t.who.role = role }
+    let data = delivery_report(claim,status)
+    let result = commit_test(mut t,.CompleteDelivery,data)?
+    result.require("status")?
+}
+
+test "team paging replaces a stale call and delivers only minimal status events" {
+    let t = trial_tx()
+    let p = pager_fixture(mut t)?
+    let id = p.text("id")
+    let sub = t.all("team")[0].require("paging_subscription_id")?
+    assert commit_test(mut t,.ListHubSubscriptions,Doc {})?.items("subscriptions").is_empty()
+    assert (try commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",sub))).is_err()
+    let first = pager_claim(mut t,sub)?.child("delivery")
+    let call = parse(first.require("payload")?)?
+    assert call.text("type") == "io.openmsp.oncall.page.triggered.v1" && call.child("data").text("responder") == "first"
+    assert call.child("data").num("revision") == 1
+    let _ = run_deadlines(mut t,10)?
+    assert pager_reply(mut t,first,204)? == "cancelled"
+    let next = listed_page(mut t,id)?
+    assert next.text("current_responder_pseudonym_id") == "backup"
+    assert next.text("delivery_status") == "QUEUED" && next.num("version") == 2
+    let ack = acknowledge_page(mut t,next,false)?
+    let claim = pager_claim(mut t,sub)?.child("delivery")
+    let payload = claim.require("payload")?
+    assert !payload.contains("Unpublished") && !payload.contains("Private") && !payload.contains("secret_ref")
+    let event = parse(payload)?
+    assert event.text("type") == "io.openmsp.oncall.page.acknowledged.v1"
+    assert event.child("data").num("revision") == 3 && event.child("data").text("responder") == "backup"
+    assert pager_reply(mut t,claim,204)? == "delivered"
+    assert listed_page(mut t,id)?.text("delivery_status") == "DELIVERED"
+    let _ = acknowledge_page(mut t,ack,true)?
+    let resolution = pager_claim(mut t,sub)?.child("delivery")
+    assert parse(resolution.require("payload")?)?.text("type") == "io.openmsp.oncall.page.resolved.v1"
+    assert pager_reply(mut t,resolution,200)? == "delivered"
+    assert pager_claim(mut t,sub)?.flag("idle")
+}
+
+test "route changes retire pending events without sending them to a different peer" {
+    let t = trial_tx()
+    let p = pager_fixture(mut t)?
+    let team = t.all("team")[0].clone()
+    let id = team.require("paging_subscription_id")?
+    let q = team.only("slug display_name")
+    q.set("team_id",team.text("id"))
+    q.set("paging_webhook","https://other.test/new")
+    q.number("expected_version",team.num("version"))
+    let changed = commit_test(mut t,.UpsertTeam,q)?.child("team")
+    let next = changed.require("paging_subscription_id")?
+    assert next != id && !t.get("subscription",id)?.flag("active")
+    assert pager_claim(mut t,id)?.flag("idle") && pager_claim(mut t,next)?.flag("idle")
+    assert listed_page(mut t,p.text("id"))?.text("delivery_status") == "CANCELLED"
+    let _ = acknowledge_page(mut t,p,false)?
+    assert pager_claim(mut t,next)?.child("delivery").text("callback_url") == "https://other.test/new"
+}
+
+test "provider-only incidents never create external notifications and narrowing access cancels queued events" {
+    let t = trial_tx()
+    let page = pager_fixture(mut t)?
+    let id = t.all("team")[0].require("paging_subscription_id")?
+    let q = field("work_item_id",page.text("work_item_id"))
+    q.set("visibility","MSP_INTERNAL")
+    q.number("expected_version",1)
+    let _ = commit_test(mut t,.UpdateWorkItem,q)?
+    assert pager_claim(mut t,id)?.flag("idle")
+    let _ = run_deadlines(mut t,10)?
+    assert pager_claim(mut t,id)?.flag("idle")
+    let team = t.all("team")[0].text("id")
+    let _ = priority_case(mut t,team,1,true)?
+    assert t.all("page").len() == 2 && pager_claim(mut t,id)?.flag("idle")
+    t.who.role = .Client
+    assert commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages").is_empty()
+}

@@ -1,0 +1,166 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum PageStatus { Triggered, Acknowledged, Resolved, Exhausted }
+
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all: "snake_case")
+pub enum PageEvent { Triggered, Escalated, Acknowledged, Resolved, Exhausted }
+
+pub fn PageStatus.permits(status: PageStatus, resolve: bool) -> bool {
+    match status {
+        .Triggered => true
+        .Acknowledged | .Exhausted => resolve
+        .Resolved => false
+    }
+}
+
+/// Steps and timeouts come from the page's pinned policy. A schedule
+/// chooses from currently available staff when its turn arrives.
+priv fn escalate(t: Tx, mut p: Doc) -> PageEvent fails { Fault } {
+    let policy = p.child("policy")
+    let steps = policy.read<Vec<EscalationStep>>("steps")?
+    let i = p.num("current_step")
+    if steps.is_empty() || i > steps.len() { fail conflict("invalid pinned steps") }
+    let first = i == 0
+    if i == steps.len() {
+        if p.num("current_cycle") > policy.num("repeat_cycles") {
+            p.put("status",PageStatus.Exhausted)
+            p.remove("deadline")
+            return .Exhausted
+        }
+        i = 0
+        p.number("current_cycle",p.num("current_cycle") + 1)
+    }
+    let actor = responder(t,steps[i])?
+    let delay = if i + 1 < steps.len() { steps[i+1].delay_seconds } else { policy.num("final_step_timeout_seconds") }
+    p.number("current_step",i+1)
+    p.number("deadline",t.now + (if delay == 0 { 300 } else { delay }))
+    p.set("current_responder_pseudonym_id",actor)
+    if first { .Triggered } else { .Escalated }
+}
+
+priv fn page_visible(t: Tx, p: Doc) -> bool {
+    if !t.visible(p) { return false }
+    if !p.has("work_item_id") { return true }
+    let w = t.get("work_item",p.text("work_item_id")) ?? return false
+    t.visible(w)
+}
+
+priv fn page_view(t: Tx, p: Doc) -> Doc {
+    let row = p.clone()
+    row.set("delivery_status",page_delivery_status(t,p))
+    row.remove("notice_delivery_id")
+    if !t.internal() { row.remove("policy") }
+    row
+}
+
+priv fn page_inbox(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let statuses: Vec<PageStatus> = if q.has("statuses") { q.read<Vec<PageStatus>>("statuses")? } else { [] }
+    let rows: Vec<Doc> = []
+    for p in t.all("page") {
+        if !page_visible(t,p) || !matches(p,q,"team_id work_item_id alarm_id escalation_policy_id") { continue }
+        if q.flag("only_mine") && p.text("current_responder_pseudonym_id") != t.who.actor { continue }
+        if !statuses.is_empty() && !statuses.contains(p.read<PageStatus>("status")?) { continue }
+        rows.push(page_view(t,p))
+    }
+    rows.reverse()
+    page("pages",rows,q)?
+}
+
+priv fn respond_page(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let p = t.get("page",q.require("page_id")?)?
+    if !page_visible(t,p) { fail missing("page") }
+    p.check_version(q)?
+    let resolve = q.has("resolve") && q.read<bool>("resolve")?
+    if !p.read<PageStatus>("status")?.permits(resolve) { fail conflict("page cannot accept this response") }
+    p.remove("deadline")
+    if resolve {
+        p.put("status",PageStatus.Resolved)
+        p.set("resolved_at",stamp(t.now))
+    } else {
+        p.put("status",PageStatus.Acknowledged)
+        p.set("acknowledged_at",stamp(t.now))
+        p.set("acknowledged_by_pseudonym_id",t.who.actor)
+    }
+    p.set("note",tokenize(t,q.text("note")))
+    let event = if resolve { PageEvent.Resolved } else { PageEvent.Acknowledged }
+    let saved = save_page(mut t,move p,event)?
+    field("page",page_view(t,saved))
+}
+
+priv fn incident_pages(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == .ListIncidentPages { return page_inbox(t,q)? }
+    if t.op == .AcknowledgeIncidentPage { return respond_page(mut t,q)? }
+    let policy = t.get("policy",q.require("escalation_policy_id")?)?
+    let team = t.get("team",policy.text("team_id"))?
+    if (q.has("expected_policy_version") && policy.num("version") != q.num("expected_policy_version")) ||
+        (q.has("expected_team_version") && team.num("version") != q.num("expected_team_version")) { fail conflict("page target changed") }
+    if q.has("work_item_id") == q.has("alarm_id") { fail invalid("choose either a work item or an alarm") }
+    let p = q.only("work_item_id alarm_id escalation_policy_id summary")
+    p.set("trigger_reason","manual")
+    if p.has("work_item_id") {
+        let w = work_by_ref(t,p.require("work_item_id")?)?
+        if terminal(w.text("lifecycle_state")) { fail conflict("work ended") }
+        p.set("work_item_id",w.text("id"))
+        p.set("visibility",w.text("visibility"))
+    } else {
+        let alarm = t.get("alarm",p.require("alarm_id")?)?
+        if alarm.text("alarm_state") == "CLEARED" { fail conflict("alarm cleared") }
+        p.set("visibility","TENANT_INTERNAL")
+        if !alarm.text("work_item_id").is_empty() {
+            let w = work_by_ref(t,alarm.text("work_item_id"))?
+            if terminal(w.text("lifecycle_state")) { fail conflict("work ended") }
+            p.set("work_item_id",w.text("id"))
+            if w.text("visibility") == "MSP_INTERNAL" { p.set("visibility","MSP_INTERNAL") }
+        }
+    }
+    open_page(mut t,policy,move p)?
+}
+
+priv fn open_page(mut t: Tx, policy: Doc, move p: Doc) -> Doc fails { Fault } {
+    for old in t.all("page") {
+        if old.text("escalation_policy_id") != policy.text("id") || !among(old.text("status"),"TRIGGERED ACKNOWLEDGED") { continue }
+        if old.text("alarm_id") != p.text("alarm_id") || old.text("work_item_id") != p.text("work_item_id") { continue }
+        if !page_visible(t,old) {
+            if t.op == .TriggerIncidentPage { fail denied() }
+            return field("reused_active_page",true)
+        }
+        let reused = field("page",page_view(t,old))
+        reused.toggle("reused_active_page",true)
+        return reused
+    }
+    p.set("id",t.id("page"))
+    p.set("team_id",policy.text("team_id"))
+    p.put("status",PageStatus.Triggered)
+    p.set("triggered_at",stamp(t.now))
+    p.number("current_cycle",1)
+    p.number("pinned_policy_version",policy.num("version"))
+    p.put("policy",policy)
+    let event = escalate(t,mut p)?
+    let saved = save_page(mut t,move p,event)?
+    field("page",page_view(t,saved))
+}
+
+priv fn tick_pages(mut t: Tx) fails { Fault } {
+    for old in t.all("page") {
+        if old.text("status") == "TRIGGERED" && old.num("deadline") <= t.now {
+            let p = old.clone()
+            let event = escalate(t,mut p)?
+            let _ = save_page(mut t,move p,event)?
+        }
+    }
+}
+
+priv fn resolve_pages(mut t: Tx, key: str, id: str) fails { Fault } {
+    for p in t.all("page") {
+        if p.text(key) == id && p.text("status") != "RESOLVED" {
+            let updated = p.clone()
+            updated.put("status",PageStatus.Resolved)
+            updated.set("resolved_at",stamp(t.now))
+            updated.remove("deadline")
+            let _ = save_page(mut t,move updated,.Resolved)?
+        }
+    }
+}

@@ -1,0 +1,92 @@
+namespace openmsp
+
+priv fn external_notice_allowed(t: Tx, page: Doc) -> bool {
+    if page.text("visibility") == "MSP_INTERNAL" { return false }
+    if !page.has("work_item_id") { return true }
+    let work = t.get("work_item",page.text("work_item_id")) ?? return false
+    work.text("visibility") != "MSP_INTERNAL"
+}
+
+priv fn current_notice(t: Tx, delivery: Doc) -> bool {
+    let page = t.get("page",delivery.text("page_id")) ?? return false
+    if page.text("notice_delivery_id") != delivery.text("id") || !external_notice_allowed(t,page) { return false }
+    if page.text("status") == "TRIGGERED" && page.num("deadline") <= t.now { return false }
+    if !available(t,page.text("current_responder_pseudonym_id")) { return false }
+    let team = t.get("team",page.text("team_id")) ?? return false
+    team.text("paging_subscription_id") == delivery.text("subscription_id")
+}
+
+priv fn page_delivery_status(t: Tx, page: Doc) -> str {
+    if !page.has("notice_delivery_id") { return page.text("delivery_status") }
+    let delivery = t.get("delivery",page.text("notice_delivery_id")) ?? return "UNAVAILABLE"
+    let state = delivery.read<DeliveryStatus>("status") ?? return "UNAVAILABLE"
+    match state {
+        .Pending => if delivery.num("attempt_count") == 0 { "QUEUED" } else { "RETRYING" }
+        .Sending => "SENDING"
+        .Delivered => "DELIVERED"
+        .Cancelled => "CANCELLED"
+        .DeadLetter => "DEAD_LETTER"
+    }
+}
+
+priv fn paging_event(t: Tx, p: Doc, notice: Doc, event: PageEvent) -> Doc {
+    let envelope = field("specversion","1.0")
+    envelope.set("id",notice.text("id"))
+    envelope.set("source","urn:openmsp:tenant:${t.tenant}")
+    envelope.set("time",stamp(t.now))
+    envelope.set("type","io.openmsp.oncall.page.${event.name()}.v1")
+    envelope.set("datacontenttype","application/json")
+    let data = notice.only("tenant_id page_id team_id responder revision")
+    data.merge(p,"work_item_id alarm_id status current_step current_cycle")
+    envelope.put("data",data)
+    envelope
+}
+
+priv fn save_page(mut t: Tx, move p: Doc, event: PageEvent) -> Doc fails { Fault } {
+    if p.has("notice_delivery_id") {
+        let previous = t.get("delivery",p.require("notice_delivery_id")?)?
+        cancel_delivery(mut t,previous)?
+        p.remove("notice_delivery_id")
+    }
+    let actor = p.text("current_responder_pseudonym_id")
+    let page_id = p.require("id")?
+    let team = t.get("team",p.require("team_id")?) ?? Doc {}
+    let internal = !external_notice_allowed(t,p)
+    let notice = field("page_id",page_id)
+    notice.set("responder",actor)
+    notice.set("team_id",p.text("team_id"))
+    notice.put("event",event)
+    notice.number("revision",p.num("version") + 1)
+    let saved = t.add("notification",notice)
+    if actor.is_empty() || !available(t,actor) { p.set("delivery_status","UNAVAILABLE") }
+    else if internal || !team.has("paging_subscription_id") { p.set("delivery_status","INTERNAL_ONLY") }
+    else {
+        let delivery = field("subscription_id",team.require("paging_subscription_id")?)
+        delivery.set("page_id",page_id)
+        delivery.number("jetstream_seq",t.seq())
+        delivery.number("attempt_count",0)
+        delivery.number("next_attempt_at",t.now)
+        delivery.put("status",DeliveryStatus.Pending)
+        delivery.set("payload",paging_event(t,p,saved,event).ordered())
+        let queued = t.add("delivery",delivery)
+        p.set("notice_delivery_id",queued.text("id"))
+        p.set("delivery_status","QUEUED")
+    }
+    t.save("page",page_id,p)
+}
+
+/// An audience can narrow between claim attempts. Keep the old visibility
+/// as an upper bound, including after a later change makes work public.
+priv fn restrict_incident_pages(mut t: Tx, work: Doc) fails { Fault } {
+    if work.text("visibility") != "MSP_INTERNAL" { return }
+    for old in t.all("page") {
+        if old.text("work_item_id") != work.text("id") || old.text("visibility") == "MSP_INTERNAL" { continue }
+        let p = old.clone()
+        p.set("visibility","MSP_INTERNAL")
+        if p.has("notice_delivery_id") {
+            let d = t.get("delivery",p.text("notice_delivery_id"))?
+            cancel_delivery(mut t,d)?
+        }
+        let _ = t.save("page",p.text("id"),p)
+    }
+}
