@@ -18,7 +18,9 @@ A time-boxed role grant accepts exactly 1 through 24 whole hours. `2`, `2.0` and
 
 ## Submit a catalog form
 
-The [workspace](../workspace/catalog.blood) submits a single `catalog_request` object to `CreateWorkItem`. It contains the selected `blueprint_id`, `expected_spec_digest`, a `values` map from field names to text and optional `description_md`. The hidden `revision` field holds the digest, the hex SHA-256 of the [ordered JSON](../kernel/record_json.blood) for the effective specification. A control named `field.quantity` contributes the key `quantity` to `values`.
+The [workspace](../workspace/catalog.blood) submits a single `catalog_request` object to `CreateWorkItem`. It contains the selected `blueprint_id`, `expected_spec_digest`, a `values` map from field names to text and optional `description_md`. The workspace sets `"value_mode": "browser_form"` for rendered controls. The hidden `revision` field holds the digest, the hex SHA-256 of the [ordered JSON](../kernel/record_json.blood) for the effective specification. A control named `field.quantity` contributes the key `quantity` to `values`.
+
+A JSON `catalog_request` defaults to `"explicit"` mode. [Confirmed selections](knowledge.md#confirm-a-recommendation) always use explicit values and reject a `value_mode` field. Every supplied value must satisfy the field schema. An empty string stays present if valid. Omit a field to leave it unset. Only `"browser_form"` interprets a **Choose…** placeholder or an unfilled text control as absent.
 
 The only other allowed command fields are `tenant_id`, `consistency` and `idempotency_key`. For multi-line orders, use the [expanded order contract](orders.md).
 
