@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecoveryCounts {
+    priv moved: u64 = 0
+    priv resolved: u64 = 0
+    priv blocked: u64 = 0
+    priv events: u64 = 0
+}
+
+priv fn recovery_frame(mut t: Tx,action: Doc,phase: str,summary: str) fails { Fault } {
+    let id = action.require("id")?
+    let frame = field("frame_id","openmsp.recovery/$id/$phase")
+    frame.set("phase",phase)
+    frame.set("summary",summary)
+    frame.set("timestamp",stamp(t.now))
+    frame.set("tokenized_detail_json",field("agent_action_id",id).ordered())
+    let q = field("agent_execution_id",action.require("agent_execution_id")?)
+    q.put<Vec<Doc>>("frames",[frame])
+    let _ = trace(mut t,q)?
+}
+
+priv fn complete_recovery(mut t: Tx,action: Doc,plan: RecoveryPlan) fails { Fault } {
+    for other in t.all("action") {
+        if other.text("work_item_id") == action.text("work_item_id") && (action_status(other,t.now)? is .Leased | .Review) {
+            fail conflict("another provider outcome is outstanding")
+        }
+    }
+    let execution_id = action.require("agent_execution_id")?
+    let q = field("agent_execution_id",execution_id)
+    q.number("expected_version",t.get("execution",execution_id)?.num("version"))
+    q.set("reason","Verified incident recovery")
+    let _ = finish_execution(mut t,q,.Completed)?
+    for pin in plan.alarms {
+        let alarm = t.get("alarm",pin.id)?
+        close_condition(mut t,mut alarm)?
+        let _ = t.save("alarm",pin.id,alarm)
+    }
+}
+
+/// The caller owns an isolated transaction. Publish the final action
+/// state first so completion can enforce its outstanding-action check.
+priv fn settle_recovery(mut t: Tx,action: Doc,next: RecoveryStatus) -> RecoveryCounts fails { Fault } {
+    reauthorize(t,action)?
+    let plan = action.read<RecoveryPlan>("recovery")?
+    let work = t.get("work_item",action.require("work_item_id")?)?
+    let summary = match next {
+        .Resolved => "Verified recovery of the incident target"
+        .WaitingChange => "Waiting for a provider change and a fresh verification"
+        .NeedsVerification => "Tool finished without current confirmation of recovery"
+        _ => fail conflict("invalid recovery transition")
+    }
+    let phase = match next {
+        .Resolved => "RECOVERY_RESOLVED"
+        .WaitingChange => "RECOVERY_WAITING_CHANGE"
+        _ => "RECOVERY_NEEDS_VERIFICATION"
+    }
+    recovery_frame(mut t,action,phase,summary)?
+    let totals = RecoveryCounts {}
+    let updated = action.clone()
+    plan.status = next
+    if next == .Resolved {
+        updated.put("recovery",plan)
+        let _ = t.save("action",updated.text("id"),updated)
+        complete_recovery(mut t,action,plan)?
+        totals.resolved = 1
+    }
+    if next == .Resolved || (next == .WaitingChange && work.text("lifecycle_state") != "WAITING_CHANGE") {
+        let target: WorkStatus = if next == .Resolved { .Resolved } else { .WaitingChange }
+        let prior = work.text("sla_policy_id")
+        move_work(mut t,mut work,target,.Recovery,field("status_change_reason",summary))?
+        let change = settle_deadlines(mut t,mut work,prior)?
+        let saved = t.save("work_item",work.text("id"),work)
+        plan.work_version = saved.num("version")
+        totals.moved = 1
+        totals.events = change.events.len()
+    }
+    if next != .Resolved {
+        updated.put("recovery",plan)
+        let _ = t.save("action",updated.text("id"),updated)
+    }
+    totals
+}
+
+priv fn tick_recoveries(mut t: Tx) -> RecoveryCounts fails { Fault } {
+    let counts = RecoveryCounts {}
+    for candidate in t.all("action") {
+        if !candidate.has("recovery") || candidate.read<RecoveryPlan>("recovery")?.status != .Reported { continue }
+        // Another recovery in this tick may have cancelled this execution.
+        let action = t.get("action",candidate.require("id")?)?
+        let plan = action.read<RecoveryPlan>("recovery")?
+        if plan.status != .Reported { continue }
+        let outcome = recovery_disposition(t,action)?
+        let before = t.data.clone()
+        let delta = settle_recovery(mut t,action,outcome) catch {
+            fault => {
+                t.data = before
+                if fault.status >= 500 { fail fault }
+                plan.status = .Blocked
+                action.put("recovery",plan)
+                action.set("recovery_blocked_at",stamp(t.now))
+                action.set("recovery_block_reason",fault.message)
+                let _ = t.save("action",action.text("id"),action)
+                counts.blocked += 1
+                continue
+            }
+        }
+        counts.resolved += delta.resolved
+        counts.moved += delta.moved
+        counts.events += delta.events
+    }
+    counts
+}

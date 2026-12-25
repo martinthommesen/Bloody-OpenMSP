@@ -1,0 +1,92 @@
+namespace openmsp
+
+priv fn confirmation(t: Tx) -> Doc {
+    let action = t.all("action")[0].clone()
+    let work = t.all("work_item")[0].clone()
+    let q = field("agent_action_id",action.text("id"))
+    q.number("expected_version",action.num("version"))
+    q.set("work_item_id",work.text("id"))
+    q.number("expected_work_version",work.num("version"))
+    q.set("target_uri","sid:db")
+    q.set("observed_revision","verified-v3")
+    q.set("reason","Readiness and queue depth returned to target")
+    q.set("evidence_reference","checks/45")
+    q.set("idempotency_key","confirmation-1")
+    q
+}
+
+priv fn waiting_recovery(edge: bool,change: bool) -> Tx fails { Fault } {
+    let t = recovery_fixture(edge)?
+    let lease = recovery_lease(mut t,edge)?
+    let report = recovery_evidence(lease,if change { "WAITING_CHANGE" } else { "" })
+    let _ = commit_test(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },report)?
+    let _ = recovery_tick(mut t)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed")
+    t.who = Principal { actor:"oncall",tenant:"acme",role:.Admin }
+    t
+}
+
+test "recovery confirmation pins both records, requires independent evidence and replays exactly once" {
+    for change in [false,true] {
+        let t = waiting_recovery(true,change)?
+        let q = confirmation(t)
+        let before = std.json.encode(t.data)
+        for actor in ["ada","west","planner"] {
+            t.who.actor = actor.clone()
+            assert (try commit_test(mut t,.ConfirmIncidentRecovery,q)).is_err()
+            assert before == std.json.encode(t.data)
+        }
+        t.who.actor = "oncall"
+        for field_name in ["expected_version","expected_work_version","evidence_reference","reason",
+            "idempotency_key","work_item_id","target_uri","observed_revision"] {
+            let missing = q.clone()
+            missing.remove(field_name)
+            assert (try commit_test(mut t,.ConfirmIncidentRecovery,missing)).is_err()
+            assert std.json.encode(t.data) == before
+        }
+        let ok = commit_test(mut t,.ConfirmIncidentRecovery,q)?
+        let saved = ok.child("action")
+        assert saved.child("recovery").text("status") == "RESOLVED"
+        assert saved.child("recovery_confirmation").text("verified_by") == "oncall"
+        assert t.all("work_item")[0].text("lifecycle_state") == "RESOLVED"
+        assert t.all("execution")[0].text("status") == "COMPLETED"
+        assert t.all("trace").len() == 2 && t.all("trace")[1].num("step_index") == 2
+        let done = std.json.encode(t.data)
+        let again = commit_test(mut t,.ConfirmIncidentRecovery,q)?
+        assert again.child("action").ordered() == saved.ordered() && done == std.json.encode(t.data)
+        q.set("evidence_reference","new-observation")
+        assert (try commit_test(mut t,.ConfirmIncidentRecovery,q)).is_err()
+        assert done == std.json.encode(t.data)
+    }
+}
+
+test "provider uncertainty and invalid recovery observations never advance a ticket or trigger another dispatch" {
+    let t = recovery_fixture(false)?
+    let lease = recovery_lease(mut t,false)?
+    let before = std.json.encode(t.data)
+    for bad in ["target_uri","reference","status"] {
+        let invalid = recovery_evidence(lease,"CONVERGED")
+        let receipt = invalid.child("receipt")
+        let observation = receipt.child("recovery")
+        observation.set(bad,if bad == "reference" { "secret@example.invalid" } else { "other" })
+        receipt.put("recovery",observation)
+        invalid.put("receipt",receipt)
+        assert (try commit_test(mut t,.ReportAgentAction,invalid)).is_err()
+        assert before == std.json.encode(t.data)
+    }
+    let unknown = lease.clone()
+    unknown.put("receipt",ToolReceipt { agent_action_id:lease.require("agent_action_id")?,outcome:.Unknown })
+    let _ = commit_test(mut t,.ReportAgentAction,unknown)?
+    let _ = recovery_tick(mut t)?
+    assert t.all("action")[0].text("status") == "REVIEW" && t.all("trace").is_empty()
+    let claim = action_claim(t)
+    assert !commit_test(mut t,.ClaimAgentAction,claim)?.flag("has_action")
+    let evidence = recovery_evidence(lease,"CONVERGED")
+    evidence.remove("lease")
+    evidence.number("expected_version",t.all("action")[0].num("version"))
+    evidence.set("reason","Observed the provider's recorded change")
+    t.who = Principal { actor:"oncall",tenant:"acme",role:.Admin }
+    let _ = commit_test(mut t,.ReconcileAgentAction,evidence)?
+    assert recovery_tick(mut t)?.num("recoveries") == 1
+    assert t.all("action")[0].child("initial_receipt").text("outcome") == "UNKNOWN"
+}

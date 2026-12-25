@@ -1,0 +1,162 @@
+namespace openmsp
+
+priv fn raise_condition(mut t: Tx,key: str) -> Doc fails { Fault } {
+    let alarm = field("affected_resource_uri","sid:db")
+    alarm.set("perceived_severity","MAJOR")
+    alarm.set("dedup_fingerprint",key)
+    alarm.set("specific_problem",key)
+    commit_test(mut t,.IngestAlarm,alarm)?.child("alarm")
+}
+
+priv fn recovery_fixture(edge: bool) -> Tx fails { Fault } {
+    let t = action_fixture(edge,false,true)?
+    let work = t.all("work_item")[0].clone()
+    work.set("primary_resource_uri","sid:db")
+    let _ = t.save("work_item",work.require("id")?,work)
+    let _ = raise_condition(mut t,"timeouts")?
+    let _ = raise_condition(mut t,"latency")?
+    let settings = t.settings()?
+    let rules = settings.child("autonomy_governance")
+    rules.set("incident_recovery","SUPERVISED")
+    settings.put("autonomy_governance",rules)
+    t.directory.rows.insert("tenant/acme",settings)
+    t
+}
+
+priv fn request_recovery(t: Tx) -> Doc {
+    let q = proposal(t,"sid:db")
+    let input = q.child("tool_input")
+    input.number("recover_incident_version",t.all("work_item")[0].num("version"))
+    q.put("tool_input",input)
+    q.set("idempotency_key","incident-1-attempt-1")
+    q
+}
+
+priv fn admit_recovery(mut t: Tx) -> Doc fails { Fault } {
+    t.who = Principal { actor:"planner",role:.Worker,tenant:"acme" }
+    let q = request_recovery(t)
+    let offer = commit_test(mut t,.EvaluateAgentAction,q)?
+    t.who = Principal { actor:"reviewer",role:.Admin,tenant:"acme" }
+    let vote = t.get("approval",offer.require("approval_request_id")?)?
+    let _ = decide_action(mut t,vote,true)?
+    offer
+}
+
+priv fn recovery_lease(mut t: Tx,edge: bool) -> Doc fails { Fault } {
+    let offer = admit_recovery(mut t)?
+    t.who = if edge { Principal { actor:"west",role:.Edge,tenant:"acme" } }
+        else { Principal { actor:"worker",role:.Worker,tenant:"acme" } }
+    let pin = action_claim(t)
+    let entry = commit_test(mut t,if edge { .PollEdgeTask } else { .ClaimAgentAction },pin)?
+    let q = field("lease",entry.require("lease")?)
+    q.set("agent_action_id",offer.require("agent_action_id")?)
+    q
+}
+
+priv fn recovery_evidence(lease: Doc,condition: str,target: str = "sid:db") -> Doc {
+    let report = lease.clone()
+    let receipt = field("agent_action_id",lease.text("agent_action_id"))
+    receipt.set("outcome","SUCCEEDED")
+    receipt.set("evidence_reference","runs/28")
+    if !condition.is_empty() {
+        let observed = field("status",condition)
+        observed.set("target_uri",target)
+        observed.set("reference",if condition == "CONVERGED" { "v2" } else { "changes/482" })
+        receipt.put("recovery",observed)
+    }
+    report.put("receipt",receipt)
+    report
+}
+
+priv fn recovery_tick(mut t: Tx) -> Doc fails { Fault } {
+    t.who = Principal { actor:"clock",role:.Worker,tenant:"acme" }
+    commit_test(mut t,.Tick,Doc {})?
+}
+
+test "only an explicit convergence finding resolves reviewed work once and clears both alarms" {
+    for edge in [false,true] {
+        let t = recovery_fixture(edge)?
+        let lease = recovery_lease(mut t,edge)?
+        let report = recovery_evidence(lease,"CONVERGED")
+        let _ = commit_test(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },report)?
+        let original = t.all("work_item")[0].clone()
+        assert t.all("alarm").len() == 2 && !terminal(original.text("lifecycle_state"))
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed")
+        let tick = recovery_tick(mut t)?
+        let work = t.all("work_item")[0].clone()
+        assert tick.num("changes") == 1 && tick.num("recoveries") == 1
+        assert work.num("version") == original.num("version")+1 && work.text("lifecycle_state") == "RESOLVED"
+        assert t.all("execution")[0].text("status") == "COMPLETED"
+        assert t.all("trace").len() == 1 && t.all("trace")[0].text("phase") == "RECOVERY_RESOLVED"
+        for alarm in t.all("alarm") {
+            assert alarm.text("alarm_state") == "CLEARED" && alarm.text("perceived_severity") == "CLEARED"
+        }
+        let before = std.json.encode(t.data)
+        assert recovery_tick(mut t)?.num("changes") == 0 && before == std.json.encode(t.data)
+        assert verify_journal(t).flag("chain_intact")
+    }
+}
+
+test "a pending change or unverified success keeps the incident and alarms live" {
+    for status in ["WAITING_CHANGE",""] {
+        let t = recovery_fixture(false)?
+        let original = t.all("work_item")[0].clone()
+        let lease = recovery_lease(mut t,false)?
+        let _ = commit_test(mut t,.ReportAgentAction,recovery_evidence(lease,status))?
+        let _ = recovery_tick(mut t)?
+        let expected = if status.is_empty() { original.text("lifecycle_state") } else { "WAITING_CHANGE" }
+        assert t.all("work_item")[0].text("lifecycle_state") == expected
+        assert t.all("execution")[0].text("status") == "RUNNING"
+        for alarm in t.all("alarm") { assert alarm.text("perceived_severity") == "MAJOR" && !alarm.has("cleared_at") }
+        let before = std.json.encode(t.data)
+        assert recovery_tick(mut t)?.num("changes") == 0 && before == std.json.encode(t.data)
+    }
+}
+
+test "recovery finishes the resolution clock, resolves open pages and queues one event for each committed change" {
+    let t = recovery_fixture(false)?
+    let w = t.all("work_item")[0].clone()
+    let sla = service_target(mut t,"Resolve",120,"")?
+    let edit = field("work_item_id",w.text("id"))
+    edit.number("expected_version",w.num("version"))
+    edit.set("sla_policy_id",sla.text("id"))
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    let team = pager_team(mut t)?
+    let policy = pager_policy(mut t,team.text("id"),false)?
+    for field_name in ["work_item_id","alarm_id"] {
+        let q = field("escalation_policy_id",policy.text("id"))
+        q.set(field_name,if field_name == "alarm_id" { t.all("alarm")[0].text("id") } else { w.text("id") })
+        let _ = commit_test(mut t,.TriggerIncidentPage,q)?
+    }
+    assert t.all("page").len() == 2
+    for api in ["TMF642","TMF621"] {
+        let registration = field("tmf_api_code",api)
+        registration.set("callback_url","https://receiver.example.test/$api")
+        let _ = commit_test(mut t,.RegisterHubSubscription,registration)?
+    }
+    let lease = recovery_lease(mut t,false)?
+    t.now += 4
+    let _ = commit_test(mut t,.ReportAgentAction,recovery_evidence(lease,"CONVERGED"))?
+    let seq = t.seq()
+    let pending = t.all("delivery").len()
+    let result = recovery_tick(mut t)?
+    assert result.num("recoveries") == 1 && result.num("journal_changes") == t.seq()-seq
+    for p in t.all("page") { assert p.text("status") == "RESOLVED" && p.has("resolved_at") }
+    let timer = t.all("work_item")[0].items("sla_timers")[0].clone()
+    assert timer.has("completed_at") && !timer.flag("breached") && timer.num("accumulated_active_secs") == 4
+    let events: u64 = 0
+    let notices: u64 = 0
+    let cancelled: u64 = 0
+    for d in t.all("delivery") {
+        if !d.has("page_id") { events += 1 }
+        else if d.text("status") == "cancelled" { cancelled += 1 }
+        else {
+            assert d.text("status") == "pending" && d.text("payload").contains(".resolved.")
+            notices += 1
+        }
+    }
+    assert events == 3 && notices == 2 && cancelled == pending && pending == 2
+    t.now += 300
+    assert recovery_tick(mut t)?.num("recoveries") == 0
+    assert t.all("delivery").len() == pending + 5 && verify_journal(t).flag("chain_intact")
+}

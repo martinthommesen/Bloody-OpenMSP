@@ -2,6 +2,8 @@
 
 Use `CreateWorkItem` to start work. A ticket, problem or service order starts open. A change starts scheduled. The response contains the stable `id`, the readable `display_key` and the reviewed `version`. Supply either identifier as `work_item_id` and a positive `expected_version` for every operator edit. A stale edit returns 409. To retry after a lost response, use the [same request and key](commands.md#retry-a-command).
 
+For an incident with a verified connector and a single primary target, [request recovery](recovery.md) to keep the tool receipt separate from resolution.
+
 ## Complete and reopen an incident
 
 Each command below uses the version returned by the last one in a fresh tenant.

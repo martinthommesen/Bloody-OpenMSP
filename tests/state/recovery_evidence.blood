@@ -1,0 +1,110 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecoveryEvidenceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EvidenceClock { Planner, Worker, Requester, Unknown, LateReport, StaleResource, LastSecond, Boundary, AfterExpiry }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecoveryEvidenceCase {
+    priv change: EvidenceClock = .Planner
+    priv edge: bool = false
+    priv reconcile: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecoveryEvidenceStep { Edge, Reconcile, Edit(EvidenceClock) }
+
+impl verify.Named<RecoveryEvidenceStep> for RecoveryEvidenceModel {
+    fn action_name(_m: Self,a: RecoveryEvidenceStep) -> str { std.text.show(a) }
+}
+
+
+priv fn ensured_recovery_deadline(s: RecoveryEvidenceCase) -> bool fails { Fault } {
+    let t = short_recovery(s.edge)?
+    let lease = recovery_lease(mut t,s.edge)?
+    let a = t.all("action")[0].clone()
+    let expiry = a.time("expires_at")?
+    let method: Operation = if s.edge { .CompleteEdgeTask } else { .ReportAgentAction }
+    let q = recovery_evidence(lease,"CONVERGED")
+    t.now += 1
+    if s.reconcile {
+        if s.change == .Unknown {
+            let lost = lease.clone()
+            lost.put("receipt",ToolReceipt { agent_action_id:lease.require("agent_action_id")?,outcome:.Unknown })
+            let _ = commit_test(mut t,method,lost)?
+        } else { t.now = a.num("leased_until") }
+        method = .ReconcileAgentAction
+        let actor = match s.change {
+            .Planner => "planner"
+            .Worker => if s.edge { "west" } else { "worker" }
+            .Requester => "ada"
+            _ => "reconciler"
+        }
+        t.who = Principal { actor:actor.clone(),role:.Admin,tenant:"acme" }
+        q.remove("lease")
+        q.number("expected_version",t.all("action")[0].num("version"))
+        q.set("reason","Confirmed in the provider ledger")
+        if s.change == .LateReport { t.now = expiry }
+    }
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,method,q)
+    if s.reconcile && (s.change is .Worker | .Planner | .Requester) {
+        if result is .Err(fault) { return fault.status == 403 && std.json.encode(t.data) == before }
+        return false
+    }
+    if result.is_err() { return false }
+    match s.change {
+        .StaleResource => t.now = expiry + 4
+        .LastSecond => t.now = expiry - 1
+        .Boundary => t.now = expiry
+        .LateReport | .AfterExpiry => t.now = expiry + 1
+        _ => {}
+    }
+    let tick = recovery_tick(mut t)?
+    let saved = t.all("action")[0].clone()
+    let resolved = terminal(t.all("work_item")[0].text("lifecycle_state"))
+    if s.change == .StaleResource {
+        return saved.child("recovery").text("status") == "BLOCKED" && !resolved && t.all("trace").is_empty()
+    }
+    if s.change is .Boundary | .LateReport | .AfterExpiry {
+        if saved.child("recovery").text("status") != "NEEDS_VERIFICATION" || resolved || tick.num("recoveries") != 0 { return false }
+        let proof = confirmation(t)
+        let prior = std.json.encode(t.data)
+        t.who = Principal { tenant:"acme",role:.Admin,actor:saved.text("recorded_by") }
+        if (try commit_test(mut t,.ConfirmIncidentRecovery,proof)).is_ok() || std.json.encode(t.data) != prior { return false }
+        t.who.actor = "independent"
+        let _ = commit_test(mut t,.ConfirmIncidentRecovery,proof)?
+        return t.all("work_item")[0].text("lifecycle_state") == "RESOLVED"
+    }
+    resolved && tick.num("recoveries") == 1 && saved.child("recovery").text("status") == "RESOLVED"
+}
+
+impl verify.Model<RecoveryEvidenceCase,RecoveryEvidenceStep> for RecoveryEvidenceModel {
+    fn init(_m: Self,mut out: Vec<RecoveryEvidenceCase>) { out.push(RecoveryEvidenceCase {}) }
+    fn actions(_m: Self,_s: RecoveryEvidenceCase,mut out: Vec<RecoveryEvidenceStep>) {
+        out.push(.Edge)
+        out.push(.Reconcile)
+        for change in EvidenceClock.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: RecoveryEvidenceCase,a: RecoveryEvidenceStep) -> Option<RecoveryEvidenceCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .Reconcile => next.reconcile = !s.reconcile
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecoveryEvidenceCase,mut errors: Vec<verify.FailureId>) {
+        if !(ensured_recovery_deadline(s) ?? false) { errors.push(verify.FailureId.invariant("RecoveryEvidence",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: reconciliation cannot renew the window or act as its own independent verification" {
+    let spec = verify.spec<RecoveryEvidenceModel,RecoveryEvidenceCase,RecoveryEvidenceStep>(RecoveryEvidenceModel {})
+    let run = spec.try_explore(.{ name:"RecoveryEvidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 396
+}

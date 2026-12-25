@@ -1,0 +1,141 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct IncidentRecoveryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecoveryScenario { Unchanged, Added, Revised, Withdrawn, Retargeted, Changed, Guarded, Cancelled, Denied, Unverified, Uncertain, Failed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct IncidentRecoveryCase {
+    priv change: RecoveryScenario = .Unchanged
+    priv edge: bool = false
+    priv changePending: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum IncidentRecoveryStep { Edge, ChangePending, Edit(RecoveryScenario) }
+
+impl verify.Named<IncidentRecoveryStep> for IncidentRecoveryModel {
+    fn action_name(_m: Self,a: IncidentRecoveryStep) -> str { std.text.show(a) }
+}
+
+
+priv fn guard_incident(mut t: Tx) fails { Fault } {
+    let spec = field("key","service.recovery")
+    spec.set("kind","WORK_ITEM_EXTENSION")
+    spec.set("title","Guard every transition")
+    spec.set("json_schema",r#"{"type":"object","properties":{}}"#)
+    spec.put("cel_rules",field("transition_guard_expr","false"))
+    let pinned = publish(mut t,spec)?.child("blueprint")
+    t.directory.rows.insert("blueprint/${pinned.text("id")}",pinned.clone())
+    let work = t.all("work_item")[0].clone()
+    work.put("pinned_spec",pinned)
+    let _ = t.save("work_item",work.text("id"),work)
+}
+
+priv fn recovery_scenario_holds(s: IncidentRecoveryCase) -> bool fails { Fault } {
+    let t = recovery_fixture(s.edge)?
+    if s.change == .Guarded { guard_incident(mut t)? }
+    let lease = recovery_lease(mut t,s.edge)?
+    let signal = if s.change is .Unverified | .Uncertain | .Failed { "" }
+        else if s.changePending { "WAITING_CHANGE" } else { "CONVERGED" }
+    let report = recovery_evidence(lease,signal)
+    if s.change is .Uncertain | .Failed {
+        let raw = report.child("receipt")
+        raw.set("outcome",if s.change == .Failed { "FAILED" } else { "UNKNOWN" })
+        report.put("receipt",raw)
+    }
+    let _ = commit_test(mut t,if s.edge { .CompleteEdgeTask } else { .ReportAgentAction },report)?
+    t.who = Principal { actor:"operator",tenant:"acme",role:.Admin }
+    match s.change {
+        .Added => { let _ = raise_condition(mut t,"new observation")? }
+        .Revised => { let _ = raise_condition(mut t,"timeouts")? }
+        .Withdrawn => {
+            let binding = t.all("binding")[0].clone()
+            binding.toggle("enabled",false)
+            let _ = t.save("binding",binding.text("id"),binding)
+        }
+        .Changed | .Retargeted => {
+            let w = t.all("work_item")[0].clone()
+            if s.change == .Changed { w.set("title","Edited by duty operator") }
+            else { w.set("primary_resource_uri","sid:test") }
+            let _ = t.save("work_item",w.text("id"),w)
+        }
+        .Cancelled => {
+            let q = field("agent_execution_id",t.all("execution")[0].text("id"))
+            q.number("expected_version",1)
+            let _ = commit_test(mut t,.CancelAgentExecution,q)?
+        }
+        .Denied => {
+            let settings = t.settings()?
+            let rules = governance(settings)?
+            rules.incident_recovery = .Disabled
+            settings.put("autonomy_governance",rules)
+            t.directory.rows.insert("tenant/acme",settings)
+        }
+        _ => {}
+    }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let alarms = std.json.encode(t.all("alarm"))
+    let work = t.all("work_item")[0].clone()
+    let frames = t.all("trace").len()
+    let timeline = t.all("timeline").len()
+    let executions = std.json.encode(t.all("execution"))
+    let tick = recovery_tick(mut t)?
+    let saved = t.all("work_item")[0].clone()
+    let next = t.all("action")[0].child("recovery").text("status")
+    let before = std.json.encode(t.data)
+    let again = recovery_tick(mut t)?
+    if again.num("journal_changes") != 0 || std.json.encode(t.data) != before || !verify_journal(t).flag("chain_intact") { return false }
+    let resolves = s.change == .Unchanged && !s.changePending
+    if !resolves && (alarms != std.json.encode(t.all("alarm")) || executions != std.json.encode(t.all("execution"))) { return false }
+    if s.change == .Unchanged {
+        let expected = if resolves { "RESOLVED" } else { "WAITING_CHANGE" }
+        if saved.text("lifecycle_state") != expected || next != expected || saved.num("version") != work.num("version")+1 { return false }
+        if tick.num("changes") != 1 || t.all("timeline").len() != timeline+1 || t.all("trace").len() != frames+1 { return false }
+        if resolves {
+            for a in t.all("alarm") {
+                if a.text("perceived_severity") != "CLEARED" || a.text("alarm_state") != "CLEARED" { return false }
+            }
+            if t.all("execution")[0].text("status") != "COMPLETED" || tick.num("recoveries") != 1 { return false }
+        }
+        return true
+    }
+    if saved.ordered() != work.ordered() || t.all("timeline").len() != timeline || tick.num("changes") != 0 { return false }
+    if s.change == .Unverified { return next == "NEEDS_VERIFICATION" && t.all("trace").len() == frames+1 }
+    if t.all("trace").len() != frames { return false }
+    match s.change {
+        .Cancelled | .Failed => next == "ABANDONED"
+        .Uncertain => t.all("action")[0].text("status") == "REVIEW"
+        _ => next == "BLOCKED" && tick.num("recovery_reviews") == 1
+    }
+}
+
+impl verify.Model<IncidentRecoveryCase,IncidentRecoveryStep> for IncidentRecoveryModel {
+    fn init(_m: Self,mut out: Vec<IncidentRecoveryCase>) { out.push(IncidentRecoveryCase {}) }
+    fn actions(_m: Self,_s: IncidentRecoveryCase,mut out: Vec<IncidentRecoveryStep>) {
+        out.push(.Edge)
+        out.push(.ChangePending)
+        for change in RecoveryScenario.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: IncidentRecoveryCase,a: IncidentRecoveryStep) -> Option<IncidentRecoveryCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .ChangePending => next.changePending = !s.changePending
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: IncidentRecoveryCase,mut errors: Vec<verify.FailureId>) {
+        if !(recovery_scenario_holds(s) ?? false) { errors.push(verify.FailureId.invariant("IncidentRecovery",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: verified recovery commits one current decision or preserves all active conditions" {
+    let spec = verify.spec<IncidentRecoveryModel,IncidentRecoveryCase,IncidentRecoveryStep>(IncidentRecoveryModel {})
+    let run = spec.try_explore(.{ name:"IncidentRecovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}
