@@ -1,6 +1,6 @@
 # Define a catalog offering
 
-Publish a versioned contract with `ApplyBlueprint` as the provider owner. The catalog [example](orders.md) uses a local fulfillment step. Choose the delivery workflow and approved connector separately from the order inputs. Publish changes as a new revision. A published revision accepts the same contract again, including equivalent defaults and reordered object members, without a second write.
+As the provider owner, [validate and review a structured blueprint release](blueprint-releases.md) or use `ApplyBlueprint` for an unmanaged key. Source ownership covers every major version of that key for the selected owner. The catalog [example](orders.md) uses a local fulfillment step. Choose the delivery workflow and approved connector separately from the order inputs. Publish changes as a new revision. Equivalent defaults and reordered object members leave the stored blueprint revision unchanged.
 
 A key is 3–64 characters, begins with a lowercase ASCII letter and uses lowercase letters, digits, dots, underscores or hyphens. Surrounding whitespace is removed before validation, storage and revision ID construction. A key selects the latest visible published revision. An explicit revision ID selects that exact offering. Orders retain their effective specification and [provider plan](orders.md#connector-changes).
 

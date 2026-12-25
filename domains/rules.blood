@@ -9,6 +9,7 @@ priv fn boundary(s: str, op: str, seek: Separator = .First) -> u64 fails { Fault
     let quote = false
     let escaped = false
     let depth: u64 = 0
+    let conditional: u64 = 0
     for i in 0..s.len() {
         let b = s.byte(i)
         if escaped { escaped = false; continue }
@@ -19,6 +20,10 @@ priv fn boundary(s: str, op: str, seek: Separator = .First) -> u64 fails { Fault
         if b == 41 {
             if depth == 0 { fail invalid("unmatched parenthesis") }
             depth -= 1
+        }
+        if depth == 0 && op == ":" {
+            if b == 63 { conditional += 1; continue }
+            if b == 58 && conditional > 0 { conditional -= 1; continue }
         }
         if depth == 0 && b == op.byte(0) && s[i..s.len()].starts_with(op) {
             if seek == .First { return i }
@@ -53,40 +58,91 @@ priv fn truth(v: std.json.Value) -> bool fails { Fault } {
     v.as_bool() ?? fail invalid("expected boolean rule result")
 }
 
-/// Restricted, effect-free CEL expression interpreter for the starter catalog.
-/// Unsupported expressions fail closed. Each recursive step consumes depth.
-priv fn evaluate(raw: str, ctx: Doc, depth: u64) -> std.json.Value fails { Fault } {
+@derive(Copy,Eq)
+priv enum RuleOperator { And, Or, Equal, Different, Less, AtMost, Greater, AtLeast }
+
+priv enum RuleNode {
+    Literal(std.json.Value), Name(str), Field(str), Nested(str), Not(str),
+    Conditional(str,str,str), Binary(RuleOperator,str,str)
+}
+
+priv fn rule_operator(token: str) -> RuleOperator fails { Fault } {
+    match token {
+        "&&" => .And
+        "||" => .Or
+        "==" => .Equal
+        "!=" => .Different
+        "<" => .Less
+        "<=" => .AtMost
+        ">" => .Greater
+        ">=" => .AtLeast
+        _ => fail invalid("unsupported operator")
+    }
+}
+
+/// Validation visits every branch. Evaluation keeps short-circuit behavior.
+/// Both paths must agree on operators, names, quoting and nesting depth.
+priv fn rule_node(raw: str,depth: u64) -> RuleNode fails { Fault } {
     let s = raw.trim()
     if depth > 24 || s.len() > 2048 || s.is_empty() { fail invalid("expression outside bounds") }
     let (at,op) = rule_split(s)?
     if at < s.len() {
-        let left = evaluate(s[0..at], ctx, depth + 1)?
+        let left = s[0..at].clone()
         let rest: str = s[(at + op.len())..s.len()]
         if op == "?" {
-            let mid = boundary(rest, ":")?
+            let mid = boundary(rest,":")?
             if mid == rest.len() { fail invalid("missing false branch") }
-            return if truth(left)? { evaluate(rest[0..mid], ctx, depth + 1)? } else { evaluate(rest[(mid + 1)..rest.len()], ctx, depth + 1)? }
+            return .Conditional(left,rest[0..mid].clone(),rest[(mid+1)..rest.len()].clone())
         }
-        if op == "||" && truth(left)? { return .Bool(true) }
-        if op == "&&" && !truth(left)? { return .Bool(false) }
-        let right = evaluate(rest, ctx, depth + 1)?
-        if op == "==" { return .Bool(same_choice(left,right)?) }
-        if op == "!=" { return .Bool(!same_choice(left,right)?) }
-        if op == "||" || op == "&&" { return .Bool(truth(right)?) }
-        let a = catalog_number(left)?
-        let b = catalog_number(right)?
-        return .Bool(match op { ">" => a.gt(b), "<" => a.lt(b), ">=" => a.ge(b), _ => a.le(b) })
+        return .Binary(rule_operator(op)?,left,rest.clone())
     }
-    if s.starts_with("(") && s.ends_with(")") { return evaluate(s[1..(s.len() - 1)], ctx, depth + 1)? }
-    if s.starts_with("!") { return .Bool(!truth(evaluate(s[1..s.len()], ctx, depth + 1)?)?) }
-    if ctx.has(s) { return ctx.value(s) }
+    if s.starts_with("(") && s.ends_with(")") { return .Nested(s[1..(s.len()-1)].clone()) }
+    if s.starts_with("!") { return .Not(s[1..s.len()].clone()) }
     if s.starts_with("fields[") && s.ends_with("]") {
-        let name = std.json.decode<str>(s[7..(s.len() - 1)]) ?? fail invalid("invalid field reference")
-        let fields = ctx.child("fields")
-        if !fields.has(name) { fail invalid("missing field $name") }
-        return fields.value(name)
+        let name = std.json.decode<str>(s[7..(s.len()-1)]) ?? fail invalid("invalid field reference")
+        return .Field(name)
     }
-    std.json.decode<std.json.Value>(s) ?? fail invalid("unsupported expression")
+    let literal = std.json.decode<std.json.Value>(s) ?? return .Name(s.clone())
+    .Literal(literal)
+}
+
+priv fn rule_binary(left: std.json.Value,op: RuleOperator,right: std.json.Value) -> bool fails { Fault } {
+    match op {
+        .Equal => same_choice(left,right)?
+        .Different => !same_choice(left,right)?
+        .And | .Or => truth(right)?
+        .Greater => catalog_number(left)?.gt(catalog_number(right)?)
+        .Less => catalog_number(left)?.lt(catalog_number(right)?)
+        .AtLeast => catalog_number(left)?.ge(catalog_number(right)?)
+        .AtMost => catalog_number(left)?.le(catalog_number(right)?)
+    }
+}
+
+priv fn evaluate(raw: str,ctx: Doc,depth: u64) -> std.json.Value fails { Fault } {
+    match rule_node(raw,depth)? {
+        .Literal(value) => value.clone()
+        .Name(name) => {
+            if !ctx.has(name) { fail invalid("unsupported expression") }
+            ctx.value(name)
+        }
+        .Field(name) => {
+            let fields = ctx.child("fields")
+            if !fields.has(name) { fail invalid("missing field $name") }
+            fields.value(name)
+        }
+        .Nested(text) => evaluate(text,ctx,depth+1)?
+        .Not(text) => .Bool(!truth(evaluate(text,ctx,depth+1)?)?)
+        .Conditional(condition,yes,no) => {
+            if truth(evaluate(condition,ctx,depth+1)?)? { evaluate(yes,ctx,depth+1)? }
+            else { evaluate(no,ctx,depth+1)? }
+        }
+        .Binary(op,a,b) => {
+            let left = evaluate(a,ctx,depth+1)?
+            if op == .Or && truth(left)? { return .Bool(true) }
+            if op == .And && !truth(left)? { return .Bool(false) }
+            .Bool(rule_binary(left,op,evaluate(b,ctx,depth+1)?)?)
+        }
+    }
 }
 
 priv fn field_input(w: Doc) -> Doc fails { Fault } {

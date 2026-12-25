@@ -1,0 +1,214 @@
+namespace openmsp
+
+test "planning and validation work offline without creating a database" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("release-plan")?
+        defer dir.close_quiet()
+        let path = dir.join("dry.db")?
+        let owner = Principal { tenant:"*",actor:"reviewer",role:.Owner }
+        let request = release_request(service_manifest()?)
+        let preview = run_command(path,STORE_TEST_KEY,owner,operation("PlanBlueprintRelease")?,request)?
+        let normalized = run_command(path,STORE_TEST_KEY,owner,operation("ValidateBlueprintManifest")?,request.only("manifest"))?
+        assert preview.require("manifest_sha256")? == normalized.require("manifest_sha256")?
+        assert preview.text("action") == "CREATE" && !std.sys.Fs.exists(path)?
+    }
+}
+
+test "a release round trip through HTTP retains the source across reopen without exposing it to tenants" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("blueprints")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("publication.db")?)?
+        let m = service_manifest()?
+        let q = release_request(m)
+        let source = Doc {}
+        provide { Web(s.clone()) } {
+            let valid = exchange(http.TestReq.post("/rpc/ValidateBlueprintManifest").json(field("manifest",m)),200).json<Doc>()?
+            let plan = exchange(http.TestReq.post("/rpc/PlanBlueprintRelease").json(q),200).json<Doc>()?
+            assert valid.text("manifest_sha256") == plan.text("manifest_sha256")
+            let _ = exchange(http.TestReq.post("/rpc/PlanBlueprintRelease").json(q),403,TEST_CLIENT)
+            q.set("expected_plan_digest",plan.require("plan_digest")?)
+            q.set("idempotency_key","initial-publication")
+            let saved = exchange(http.TestReq.post("/rpc/PublishBlueprintRelease").json(q),200).json<Doc>()?
+            source = saved.read<Doc>("source")?
+            let current = field("key","access.desk")
+            let out = exchange(http.TestReq.post("/rpc/ExportBlueprintManifest").json(current),200).json<Doc>()?
+            assert out.child("manifest").ordered() == valid.child("manifest").ordered()
+            assert source.flag("active") && source.ordered() == out.child("source").ordered()
+            let get = field("blueprint_id",saved.child("blueprint").text("id"))
+            let visible = exchange(http.TestReq.post("/rpc/GetBlueprint").json(get),200,TEST_CLIENT).json<Doc>()?
+            assert !visible.ordered().contains(RELEASE_SOURCE)
+            let _ = exchange(http.TestReq.post("/rpc/ReleaseBlueprintSource").json(field("expected_source",source)),403,TEST_CLIENT)
+        }
+        let owner = Principal { tenant:"*",actor:"tester",role:.Owner }
+        let retry = run_command(s.path,s.secret,owner,operation("PublishBlueprintRelease")?,q)?
+        assert retry.child("source").ordered() == source.ordered()
+        let out = run_command(s.path,s.secret,owner,operation("ExportBlueprintManifest")?,field("key","access.desk"))?
+        assert out.child("source").ordered() == source.ordered()
+        let released = run_command(s.path,s.secret,owner,operation("ReleaseBlueprintSource")?,field("expected_source",source))?
+        assert !released.child("source").flag("active") && released.child("source").num("version") == 2
+    }
+}
+
+test "plan details name edited fields and a separate edition invalidates the reviewed change" {
+    let t = catalog_provider()
+    let original = service_manifest()?
+    let first = reviewed_release(mut t,original)?
+    let changed = original.clone()
+    changed.number("minor_version",1)
+    let old = "9007199254740993"
+    changed.put("schema",parse(original.child("schema").ordered().replace(old,"9007199254740992"))?)
+    let q = release_request(changed)
+    let plan = run_blueprint(mut t,"PlanBlueprintRelease",q)?
+    let paths: Vec<str> = []
+    for change in plan.read<Vec<Doc>>("changes")? { paths.push(change.require("path")?) }
+    assert paths == ["/minor_version","/schema/properties/seats/maximum"]
+    q.set("expected_plan_digest",plan.require("plan_digest")?)
+    let separate = original.clone()
+    separate.number("major_version",2)
+    let _ = reviewed_release(mut t,separate)?
+    assert check_blueprint_rejection(mut t,"PublishBlueprintRelease",q,409)
+    let _ = reviewed_release(mut t,changed)?
+    let key = field("key","access.desk")
+    key.number("major_version",1)
+    key.number("minor_version",0)
+    let old_revision = run_blueprint(mut t,"ExportBlueprintManifest",key)?
+    assert old_revision.text("manifest_sha256") == first.text("manifest_sha256")
+    key.number("minor_version",1)
+    assert run_blueprint(mut t,"ExportBlueprintManifest",key)?.text("manifest_sha256") == plan.text("manifest_sha256")
+    key.number("minor_version",4)
+    assert check_blueprint_rejection(mut t,"ExportBlueprintManifest",key,404)
+}
+
+test "changing and then restoring source ownership invalidates a previous plan" {
+    let t = catalog_provider()
+    let original = service_manifest()?
+    let first = reviewed_release(mut t,original)?
+    let q = release_request(original)
+    let current = run_blueprint(mut t,"PlanBlueprintRelease",q)?
+    assert current.flag("in_sync") && current.read<Vec<Doc>>("changes")?.is_empty()
+    q.set("expected_plan_digest",current.require("plan_digest")?)
+    let _ = run_blueprint(mut t,"ReleaseBlueprintSource",field("expected_source",first.child("source")))?
+    let _ = reviewed_release(mut t,original)?
+    assert check_blueprint_rejection(mut t,"PublishBlueprintRelease",q,409)
+}
+
+test "the release uses the same catalog schema and rules as an actual service order" {
+    let provider = catalog_provider()
+    let manifest = service_manifest()?
+    let _ = reviewed_release(mut provider,manifest)?
+    let t = trial_tx()
+    t.directory = provider.data
+    t.directory.rows.insert("tenant/acme",field("status","ACTIVE"))
+    let team = field("slug","urgent")
+    team.set("display_name","Urgent")
+    let id = commit_test(mut t,.UpsertTeam,team)?.child("team").require("id")?
+    let urgent = desk_order(mut t,r#"{"environment":"production"}"#)?
+    assert urgent.num("priority") == 1 && urgent.text("assigned_team_id") == id
+    let ordinary = desk_order(mut t,r#"{"environment":"staging"}"#)?
+    assert ordinary.num("priority") == 3 && !ordinary.has("assigned_team_id")
+    let before = std.json.encode(t.data)
+    assert (try desk_order(mut t,r#"{"environment":"unknown"}"#)).is_err()
+    assert before == std.json.encode(t.data)
+}
+
+test "each shipped catalog example validates and exports the identical structured manifest" {
+    provide { std.sys.Host } {
+        let t = catalog_provider()
+        for path in ["catalog/gitops.argocd.rollback.json","catalog/iam.zitadel.jit-group.json","catalog/k8s.namespace.provision.json"] {
+            let q = parse(std.sys.Fs.read_text(path)?)?
+            let valid = run_blueprint(mut t,"ValidateBlueprintManifest",q)?
+            let plan = run_blueprint(mut t,"PlanBlueprintRelease",q)?
+            assert plan.text("manifest_sha256") == valid.text("manifest_sha256")
+            q.set("expected_plan_digest",plan.require("plan_digest")?)
+            let published = run_blueprint(mut t,"PublishBlueprintRelease",q)?
+            let key = published.child("blueprint").require("key")?
+            let exported = run_blueprint(mut t,"ExportBlueprintManifest",field("key",key))?
+            assert exported.child("manifest").ordered() == valid.child("manifest").ordered()
+        }
+    }
+}
+
+test "an earlier immutable release never reports a newer live minor as synchronized" {
+    let t = catalog_provider()
+    let original = service_manifest()?
+    let first = reviewed_release(mut t,original)?
+    let changed = original.clone()
+    changed.set("title","Updated service")
+    changed.number("minor_version",1)
+    let next = reviewed_release(mut t,changed)?
+    let previous = run_blueprint(mut t,"PlanBlueprintRelease",release_request(original))?
+    assert !previous.flag("in_sync") && previous.text("action") == "UNCHANGED"
+    assert previous.text("current_blueprint_id") == next.child("blueprint").text("id")
+    assert previous.text("target_blueprint_id") == first.child("blueprint").text("id")
+    assert previous.items("changes").len() == 2
+}
+
+test "export lets an owner inspect an unmanaged edition that needs changes before adopting a source" {
+    let t = catalog_provider()
+    let direct = item_spec(r#"{"type":"object","properties":{"seats":{"type":"integer","multipleOf":2}}}"#)
+    let _ = commit_test(mut t,.ApplyBlueprint,direct)?
+    let before = std.json.encode(t.data)
+    let result = run_blueprint(mut t,"ExportBlueprintManifest",field("key","access.desk"))?
+    assert !result.child("source").flag("active")
+    let manifest = result.read<Doc>("manifest")?
+    assert manifest.child("schema").child("properties").child("seats").num("multipleOf") == 2
+    assert result.text("manifest_sha256") == digest(manifest.ordered())
+    assert check_blueprint_rejection(mut t,"PlanBlueprintRelease",release_request(manifest),400)
+    assert before == std.json.encode(t.data)
+}
+
+test "planning tracks only editions under the reviewed owner and key" {
+    let t = catalog_provider()
+    let _ = commit_test(mut t,.CreateTenant,parse(r#"{"slug":"acme","display_name":"Acme"}"#)?)?
+    let manifest = service_manifest()?
+    let request = release_request(manifest)
+    let initial = run_blueprint(mut t,"PlanBlueprintRelease",request)?
+    let manual = item_spec(manifest.child("schema").ordered())
+    manual.set("owner_tenant_id","acme")
+    let _ = commit_test(mut t,.ApplyBlueprint,manual)?
+    let reviewed = run_blueprint(mut t,"PlanBlueprintRelease",request)?
+    assert reviewed.text("plan_digest") == initial.text("plan_digest")
+    manual.remove("owner_tenant_id")
+    manual.number("major_version",3)
+    let _ = commit_test(mut t,.ApplyBlueprint,manual)?
+    request.set("expected_plan_digest",reviewed.require("plan_digest")?)
+    assert check_blueprint_rejection(mut t,"PublishBlueprintRelease",request,409)
+}
+
+test "a plan shows the exact target changes when a newer minor is already live" {
+    let t = catalog_provider()
+    let draft = service_manifest()?
+    draft.set("status","DRAFT")
+    let _ = reviewed_release(mut t,draft)?
+    let newer = service_manifest()?
+    newer.number("minor_version",2)
+    let _ = reviewed_release(mut t,newer)?
+    draft.set("title","Review desk")
+    let plan = run_blueprint(mut t,"PlanBlueprintRelease",release_request(draft))?
+    assert plan.text("action") == "REVISE_DRAFT"
+    let target = plan.read<Vec<Doc>>("target_changes")?
+    assert target.len() == 1 && target[0].text("path") == "/title"
+    assert target[0].text("before") == "Shared desk" && target[0].text("after") == "Review desk"
+    assert plan.items("changes").len() == 3
+}
+
+test "manifest changes use unambiguous JSON pointers and preserve object member order independence" {
+    let t = catalog_provider()
+    let draft = service_manifest()?
+    draft.set("status","DRAFT")
+    let schema = draft.child("schema")
+    let props = schema.child("properties")
+    props.put("x~/y",field("type","string"))
+    schema.put("properties",props)
+    draft.put("schema",schema)
+    let _ = reviewed_release(mut t,draft)?
+    let ordered = parse(draft.ordered())?
+    assert run_blueprint(mut t,"PlanBlueprintRelease",release_request(ordered))?.flag("in_sync")
+    props.put("x~/y",field("type","boolean"))
+    schema.put("properties",props)
+    draft.put("schema",schema)
+    let plan = run_blueprint(mut t,"PlanBlueprintRelease",release_request(draft))?
+    let changes = plan.read<Vec<Doc>>("changes")?
+    assert changes.len() == 1 && changes[0].text("path") == "/schema/properties/x~0~1y/type"
+}
