@@ -1,0 +1,104 @@
+namespace openmsp
+
+/// The scheduler receives narrowly scoped capabilities. Tests replace the
+/// sender and credential resolver without putting a fallback on the wire.
+priv service WorkerCredentials {
+    fn read(name: str) -> str fails { Fault };
+}
+
+priv layer WorkerEnvironment: WorkerCredentials needs { std.sys.Env } {
+    fn read(name: str) -> str fails { Fault } {
+        if !credential_source(name) { fail denied() }
+        std.sys.Env.var(name) ?? fail invalid("worker credential unavailable")
+    }
+}
+
+priv service WorkerChannel {
+    fn submit(peer: WorkerPeer, method: http.Method, headers: str, body: str) -> http.Reply fails { Fault };
+}
+
+priv layer SecureChannel: WorkerChannel needs {
+    openmsp.transport.NativeTls, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock
+} {
+    fn submit(peer: WorkerPeer, method: http.Method, headers: str, body: str) -> http.Reply fails { Fault } {
+        peer.client.send(method,peer.path,headers,body) catch {
+            reason => fail network_failure(reason)
+        }
+    }
+}
+
+priv fn check_credential(peer: WorkerPeer) needs { WorkerCredentials } fails { Fault } {
+    if peer.credential_env.is_empty() { return }
+    let token = WorkerCredentials.read(peer.credential_env)?
+    defer std.text.zeroize(mut token)
+    match peer.kind {
+        .Order => if !valid_bearer(token) { fail invalid("invalid worker bearer") }
+        .Event => std.crypto.Secret.wipe(root_key(token)?)
+    }
+}
+
+/// Only a response with the original operation ID and an explicit, valid
+/// disposition counts as evidence. Distinguish refusal from no answer.
+priv fn observed_receipt(id: str, reply: http.Reply) -> ProviderReceipt {
+    let unknown = ProviderReceipt { operation_id:id.clone(), outcome:.Unknown }
+    if reply.body.len() > 16384 { return unknown }
+    let body = std.text.from_utf8(reply.body) ?? return unknown
+    let json = parse(body) ?? return unknown
+    let receipt = std.json.decode<ProviderReceipt>(json.ordered()) ?? return unknown
+    if receipt.operation_id != id || (try validate_observation(receipt)).is_err() { return unknown }
+    if reply.status >= 200 && reply.status < 300 && (receipt.outcome is .Applied | .Partial) { return receipt }
+    if reply.status >= 400 && reply.status < 500 && receipt.outcome == .Rejected { return receipt }
+    unknown
+}
+
+priv fn dispatch_order(p: WorkerProfile, task: Doc) -> ProviderReceipt
+    needs { WorkerCredentials, WorkerChannel, std.sys.Clock } fails { Fault } {
+    let id = task.require("operation_id")?
+    let peer = p.find_peer(.Order,task.require("connector_binding_id")?)?
+    let config = parse(task.require("config_payload_json")?)?
+    let payload = task.read<Doc>("payload")?
+    if peer.url()? != config.text("endpoint_url") || peer.version != task.num("connector_binding_version") ||
+        peer.secret_ref_uri != task.text("secret_ref_uri") || payload.text("tenant_id") != p.tenant_id ||
+        payload.text("operation_id") != id || !safe_segment(id) { fail denied() }
+    let method: http.Method = match payload.require("action")? {
+        "add" => http.Method.Post
+        "modify" => .Patch
+        "delete" => .Delete
+        _ => fail invalid("unknown provider action")
+    }
+    let token = WorkerCredentials.read(peer.credential_env)?
+    defer std.text.zeroize(mut token)
+    if !valid_bearer(token) { fail invalid("invalid provider bearer") }
+    let headers = "Content-Type: application/json\r\nAuthorization: Bearer $token\r\nX-OpenMSP-Idempotency-Key: $id\r\n"
+    defer std.text.zeroize(mut headers)
+    let body = payload.ordered()
+    defer std.text.zeroize(mut body)
+    if task.time("deadline")? <= wall_seconds() + (peer.client.timeout_ms + 999) / 1000 { fail conflict("order deadline too close") }
+    let reply = WorkerChannel.submit(peer,method,headers,body) ?? return ProviderReceipt { operation_id:id.clone(),outcome:.Unknown }
+    observed_receipt(id,reply)
+}
+
+priv fn dispatch_event(p: WorkerProfile, delivery: Doc) -> u16
+    needs { WorkerCredentials, WorkerChannel, std.sys.Clock } fails { Fault } {
+    let id = delivery.require("id")?
+    let sub = delivery.require("subscription_id")?
+    let peer = p.find_peer(.Event,sub)?
+    if !safe_segment(id) || peer.url()? != delivery.text("callback_url") ||
+        delivery.text("tenant_id") != p.tenant_id || peer.version != delivery.num("subscription_version") ||
+        peer.secret_ref_uri != delivery.text("hmac_secret_ref_uri") { fail denied() }
+    let payload = delivery.require("payload")?
+    let now = wall_seconds()
+    if delivery.num("next_attempt_at") <= now + (peer.client.timeout_ms + 999) / 1000 { fail conflict("event lease too short") }
+    let headers = "Content-Type: application/json\r\nX-OpenMSP-Tenant-Id: ${p.tenant_id}\r\nX-OpenMSP-Subscription-Id: $sub\r\nX-OpenMSP-Delivery-Timestamp: $now\r\nX-OpenMSP-Idempotency-Key: $id\r\n"
+    defer std.text.zeroize(mut headers)
+    if !peer.credential_env.is_empty() {
+        let secret = WorkerCredentials.read(peer.credential_env)?
+        defer std.text.zeroize(mut secret)
+        let key = root_key(secret)?
+        defer std.crypto.Secret.wipe(move key)
+        let mac = std.enc.hex_32(std.crypto.hmac_sha256(key.expose_bytes(),"$now.$payload"))
+        headers.push("X-OpenMSP-Signature-256: sha256=$mac\r\n")
+    }
+    let reply = WorkerChannel.submit(peer,.Post,headers,payload) ?? return 0
+    reply.status
+}

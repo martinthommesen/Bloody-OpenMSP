@@ -1,0 +1,114 @@
+namespace openmsp
+
+priv fn webhook_ticket(mut t: Tx) -> str fails { Fault } {
+    t.who.role = .Admin
+    let sub = parse(r#"{"callback_url":"https://notify.test/events","tmf_api_code":"TMF621"}"#)?
+    let s = order_call(mut t,"RegisterHubSubscription",sub)?.child("subscription")
+    let _ = order_call(mut t,"CreateWorkItem",parse(r#"{"kind":"TROUBLE_TICKET","title":"Accounts"}"#)?)?
+    t.who.role = .Worker
+    s.require("id")?
+}
+
+priv fn pickup(mut t: Tx, sub: str) -> Doc fails { Fault } {
+    order_call(mut t,"ClaimDelivery",field<Vec<str>>("subscription_ids",[sub.clone()]))?
+}
+
+test "the configured route list controls which deliveries a worker may acquire" {
+    let t = trial_tx()
+    let id = webhook_ticket(mut t)?
+    let before = std.json.encode(t.data)
+    assert pickup(mut t,"another")?.flag("idle")
+    assert order_call(mut t,"ClaimDelivery",field<Vec<str>>("subscription_ids",[]))?.flag("idle")
+    assert order_call(mut t,"ClaimDelivery",Doc {})?.flag("idle")
+    assert before == std.json.encode(t.data)
+    let ticket = pickup(mut t,id)?.child("delivery")
+    assert !ticket.text("lease").is_empty() && ticket.num("attempt_count") == 1
+}
+
+test "a delivery lease belongs to the worker that reserved it" {
+    let t = trial_tx()
+    let id = webhook_ticket(mut t)?
+    let ticket = pickup(mut t,id)?.child("delivery")
+    let report = field("delivery_id",ticket.text("id"))
+    report.set("lease",ticket.require("lease")?)
+    report.number("http_status",202)
+    t.who.actor = "other"
+    let before = std.json.encode(t.data)
+    assert (try order_call(mut t,"CompleteDelivery",report)).is_err()
+    assert before == std.json.encode(t.data)
+    t.who.actor = "ada"
+    assert order_call(mut t,"CompleteDelivery",report)?.text("status") == "delivered"
+}
+
+test "abandoned event attempts exhaust the same budget as failed replies" {
+    let t = trial_tx()
+    let id = webhook_ticket(mut t)?
+    for i in 0..5 {
+        assert pickup(mut t,id)?.child("delivery").num("attempt_count") == i + 1
+        t.now += 60
+    }
+    assert pickup(mut t,id)?.flag("idle")
+    let d = t.all("delivery")[0]
+    assert d.text("status") == "dead_letter" && !d.has("lease_hash") && !d.has("lease_actor")
+}
+
+test "idle polling preserves operator revisions until an SLA threshold changes" {
+    let t = trial_tx()
+    let policy = invoke(mut t,.UpsertSlaPolicy,r#"{"name":"standard","target_rules":[{"resolution_target_secs":100}]}"#)?.child("sla_policy")
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"VPN"}"#)?
+    q.set("sla_policy_id",policy.text("id"))
+    let w = create_work(mut t,q)?
+    let before = std.json.encode(t.data)
+    t.who.role = .Worker
+    t.now += 74
+    assert order_call(mut t,"Tick",Doc {})?.num("changes") == 0
+    assert std.json.encode(t.data) == before
+    for delta in [1u64,15,10] {
+        t.now += delta
+        assert order_call(mut t,"Tick",Doc {})?.num("changes") == 1
+        assert order_call(mut t,"Tick",Doc {})?.num("changes") == 0
+    }
+    let after = t.get("work_item",w.text("id"))?
+    assert after.flag("sla_breached") && after.num("version") == 4
+    t.now += 100
+    assert order_call(mut t,"Tick",Doc {})?.num("changes") == 0
+}
+test "subscription policy bounds retries, lease duration and replay" {
+    let t = trial_tx()
+    let q = parse(r#"{"tmf_api_code":"TMF621","callback_url":"https://example.test/events","delivery_policy":{"max_attempts":2,"lease_seconds":45,"retry_base_seconds":7,"retry_limit_seconds":10}}"#)?
+    let sub = order_call(mut t,"RegisterHubSubscription",q)?.child("subscription")
+    let id = sub.require("id")?
+    let _ = order_call(mut t,"CreateWorkItem",parse(r#"{"kind":"TROUBLE_TICKET","title":"Accounts"}"#)?)?
+    t.who.role = .Worker
+    let grant = pickup(mut t,id)?.child("delivery")
+    assert grant.num("next_attempt_at") == t.now + 45
+    let report = field("delivery_id",grant.text("id"))
+    report.set("lease",grant.require("lease")?)
+    report.number("http_status",500)
+    assert order_call(mut t,"CompleteDelivery",report)?.text("status") == "pending"
+    t.now += 6
+    assert pickup(mut t,id)?.flag("idle")
+    t.now += 1
+    assert pickup(mut t,id)?.child("delivery").num("attempt_count") == 2
+    t.now += 45
+    assert pickup(mut t,id)?.num("expired_deliveries") == 1
+    t.who.role = .Admin
+    assert order_call(mut t,"ReplayDeadLetterDeliveries",field("subscription_id",id))?.num("requeued_count") == 1
+    t.who.role = .Worker
+    assert pickup(mut t,id)?.child("delivery").num("attempt_count") == 1
+    assert (try order_call(mut t,"CompleteDelivery",report)).is_err()
+}
+
+test "invalid delivery limits are rejected before any subscription is saved" {
+    let t = trial_tx()
+    let q = parse(r#"{"tmf_api_code":"TMF621","callback_url":"https://example.test/events"}"#)?
+    for raw in [
+        r#"{"max_attempts":0}"#,r#"{"max_attempts":26}"#,r#"{"lease_seconds":30}"#,
+        r#"{"lease_seconds":301}"#,r#"{"retry_base_seconds":0}"#,r#"{"retry_base_seconds":250,"retry_limit_seconds":12}"#,
+        r#"{"retry_limit_seconds":86401}"#,r#"{"unknown":true}"#
+    ] {
+        q.put("delivery_policy",parse(raw)?)
+        assert (try order_call(mut t,"RegisterHubSubscription",q)).is_err()
+    }
+    assert t.all("subscription").is_empty()
+}

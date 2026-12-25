@@ -35,7 +35,7 @@ ClaimOrderStep
   idle     → no eligible step
 ```
 
-Use a worker principal. Include an `order_work_item_id` to inspect one request or omit it to find eligible work. Provide the IDs of permitted connectors in `connector_binding_ids`. The default permits only local actions. Local actions, including a verification, commit in one transaction. An active reservation blocks a second claim. A recorded receipt lets any worker finish publication without sending the external request again.
+The [operations worker](worker.md) handles this loop. For a separate integration, use a worker principal. Include an `order_work_item_id` to inspect one request or omit it to find eligible work. Provide the IDs of permitted connectors in `connector_binding_ids`. The default permits only local actions. Local actions, including a verification, commit in one transaction. An active reservation blocks a second claim. A recorded receipt lets any worker finish publication without sending the external request again.
 
 A dispatch response is confidential. Keep the lease in memory. Send only the `payload` to the approved provider, with its stable `operation_id`. Use the [required transport](transport.md). Require the same operation ID in the response. Do not redirect, retry an uncertain change or print credentials. The lease belongs to one worker actor for 120 seconds.
 

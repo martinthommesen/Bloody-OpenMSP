@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv const PROVIDER_TEST_KEY: str = "provider-demo-value-1111111111"
+
+priv layer TestWorkerKeys: WorkerCredentials {
+    fn read(name: str) -> str fails { Fault } {
+        match name {
+            "OPENMSP_WORKER_KEY_ORDERS" => PROVIDER_TEST_KEY.clone()
+            "OPENMSP_WORKER_KEY_EVENTS" => STORE_TEST_KEY
+            _ => fail denied()
+        }
+    }
+}
+
+priv fn worker_identity() -> openmsp.transport.Identity {
+    openmsp.transport.Identity { trust_root:"root.der",certificate:"client.der",private_key:"client.key",peer_name:"server.test" }
+}
+
+priv fn worker_endpoint() -> openmsp.transport.Endpoint {
+    openmsp.transport.Endpoint { address:"127.0.0.1:4533",identity:worker_identity(),timeout_ms:5000 }
+}
+
+priv fn test_owner(s: Server, op: Operation, data: Doc) -> Doc needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Fault } {
+    let q = data.clone()
+    q.set("tenant_id","acme")
+    let owner = Principal { tenant:"*",actor:"operator",role:.Owner }
+    run_command(s.path,s.secret,owner,op,q)?
+}
+
+priv fn worker_fixture(s: Server, client: openmsp.transport.Endpoint) -> Worker
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Fault } {
+    let provider = WorkerPeer {
+        id:"orders",kind:.Order,path:"/orders",secret_ref_uri:"openbao://tenants/acme/orders",
+        credential_env:"OPENMSP_WORKER_KEY_ORDERS",client:client.clone()
+    }
+    let event = WorkerPeer {
+        id:"events",kind:.Event,path:"/events",secret_ref_uri:"openbao://tenants/acme/events",
+        credential_env:"OPENMSP_WORKER_KEY_EVENTS",client:client.clone()
+    }
+    let spec = field("key","example.trial")
+    spec.set("title","Trial")
+    spec.set("json_schema",r#"{"type":"object","properties":{}}"#)
+    spec.set("fulfillment_workflow_name","provisionWebhookWorkflow")
+    let _ = test_owner(s,.ApplyBlueprint,spec)?
+    let binding = parse(r#"{"connector_type":"catalog.webhook","name":"Test","execution_plane":"CONTROL_PLANE"}"#)?
+    let config = field("endpoint_url",provider.url()?)
+    config.put<Vec<str>>("catalog_keys",["example.trial"])
+    binding.set("config_payload_json",std.json.encode(config))
+    binding.set("secret_ref_uri",provider.secret_ref_uri)
+    provider.id = test_owner(s,.RegisterConnectorBinding,binding)?.child("binding").require("id")?
+    let sub = field("callback_url",event.url()?)
+    sub.set("tmf_api_code","TMF621")
+    sub.set("hmac_secret_ref_uri",event.secret_ref_uri)
+    event.id = test_owner(s,.RegisterHubSubscription,sub)?.child("subscription").require("id")?
+    let _ = test_owner(s,.CreateWorkItem,order_request([request_line("example.trial","trial")]))?
+    let _ = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"File permissions"}"#)?)?
+    let p = WorkerProfile { actor:"worker-a",tenant_id:"acme",peers:[provider,event] }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(p))? }
+}
+
+priv fn worker_result(s: Server, key: str) -> Doc needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    test_owner(s,.GetWorkItem,field("id_or_display_key",key))?.child("work_item")
+}
+
+priv fn worker_events(s: Server) -> Vec<Doc> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    test_owner(s,.ListWebhookDeliveries,Doc {})?.items("deliveries")
+}
+
+priv fn receipt_reply(payload: Doc) -> Doc {
+    let receipt = field("operation_id",payload.text("operation_id"))
+    receipt.set("outcome","applied")
+    receipt.set("reference","trial-731")
+    receipt
+}
+
+priv layer SyntheticProvider: WorkerChannel {
+    fn submit(peer: WorkerPeer, action: http.Method, headers: str, body: str) -> http.Reply fails { Fault } {
+        if action != .Post { fail invalid("unexpected method") }
+        let payload = parse(body)?
+        if peer.kind == .Order {
+            if !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") { fail denied() }
+            return http.Reply { status:201,headers:"",body:std.bytes.of_str(std.json.encode(receipt_reply(payload))) }
+        }
+        if !headers.contains("X-OpenMSP-Signature-256: sha256=") || headers.contains(PROVIDER_TEST_KEY) { fail denied() }
+        http.Reply { status:202,headers:"",body:[] }
+    }
+}
+
+test "one worker cycle processes a provider request, a signed event and the receipt" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,SyntheticProvider,TestWorkerKeys } {
+        let s = transport_fixture("/worker/store.db")?
+        let worker = worker_fixture(s,worker_endpoint())?
+        let first = run_cycle(worker)?
+        assert first.submitted == 1 && first.order_changes == 1 && first.delivered == 1
+        assert first.blocked == 0 && first.deferred == 0 && first.reviewed_later == 0
+        assert worker_result(s,"ORD-1")?.text("lifecycle_state") == "COMPLETED"
+        assert worker_events(s)?[0].text("status") == "delivered"
+        let idle = run_cycle(worker)?
+        assert idle.submitted == 0 && idle.order_changes == 0 && idle.delivered == 0
+        assert !std.json.encode(first).contains(PROVIDER_TEST_KEY)
+    }
+}
+test "an unavailable credential stops only its destination before any claim" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,SyntheticProvider,TestWorkerKeys } {
+        let s = transport_fixture("/worker/store.db")?
+        let worker = worker_fixture(s,worker_endpoint())?
+        worker.profile.peers[0].credential_env = "OPENMSP_WORKER_KEY_OFFLINE"
+        let first = run_cycle(worker)?
+        assert first.submitted == 0 && first.delivered == 1 && first.missing_credentials == 1
+        assert worker_result(s,"ORD-1")?.text("lifecycle_state") == "OPEN"
+        let second = run_cycle(worker)?
+        assert second.submitted == 0 && second.delivered == 0
+        worker.profile.peers[0].credential_env = "OPENMSP_WORKER_KEY_ORDERS"
+        assert run_cycle(worker)?.submitted == 1
+    }
+}
