@@ -1,123 +1,106 @@
 namespace openmsp
 
-priv fn publish_inventory(mut t: Tx, item: Doc, mut op: Doc, reverse: bool) fails { Fault } {
-    let target = item.text("target_cfs_uri")
-    let current = t.get("node", target) ?? Doc {}
-    let action = item.text("order_action")
-    if action == "NO_CHANGE" { return }
-    if reverse {
-        if current.has("id") && current.text("operation_id") != op.text("operation_id") { fail conflict("inventory changed after execution") }
-        let prior = op.child("prior")
-        if prior.has("id") { let _ = t.save("node", target, prior) }
-        else if current.has("id") { t.delete("node", target)? }
-    } else {
-        if (action == "ADD") == current.has("id") { fail conflict("target state changed") }
-        op.put("prior", current)
-        if action == "DELETE" { t.delete("node", target)? } else {
-            let node = field("sid_uri", target)
-            node.set("sid_layer", "CUSTOMER_FACING_SERVICE")
-            node.set("display_name", item.text("item_code"))
-            node.set("operation_id", op.text("operation_id"))
-            let _ = t.save("node", target, node)
+priv fn progress_order(mut t: Tx, mut w: Doc, permitted: Vec<str>) -> Doc fails { Fault } {
+    let current = lifecycle(w)?
+    if current.kind != .ServiceOrder { fail invalid("service order required") }
+    let idle = field("action","idle")
+    if current.state.terminal() { return idle }
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    if lines.is_empty() { fail conflict("order has no lines") }
+
+    if w.has("active_operation_id") {
+        let step = load_step(t,w.require("active_operation_id")?)?
+        match step.phase {
+            .Sending => {
+                if t.now < step.deadline { return idle }
+                return freeze_order(mut t,mut w,mut step,"provider response deadline elapsed")?
+            }
+            .Review => return idle
+            .Recorded => return publish_step(mut t,mut w,mut lines,mut step)?
+            .Published => fail conflict("published step is still active")
         }
     }
+
+    if cancellation_pending(w) {
+        let index = reversal_index(lines) ?? return settle_order(mut t,mut w,mut lines)?
+        if !dispatchable(lines[index],permitted) { return idle }
+        return dispatch_line(mut t,mut w,mut lines,index,.Reverse)?
+    }
+    if !(current.state is .Open | .Acknowledged | .InProgress) { return idle }
+    for i in 0..lines.len() {
+        if lines[i].item_state == .Completed { continue }
+        if lines[i].item_state != .Acknowledged { fail conflict("line awaiting resolution") }
+        if !dispatchable(lines[i],permitted) { return idle }
+        if current.state != .InProgress {
+            if !lock_order(mut t,w,lines)? { return idle }
+            for line in lines {
+                if target_snapshot(t,line.target_cfs_uri) != line.target_digest {
+                    return reject_order(mut t,mut w,mut lines,"The target changed after submission")?
+                }
+                if !local_line(line) && (try active_binding(t,line.plan.connector_binding_id,line.plan.connector_binding_version)).is_err() {
+                    return reject_order(mut t,mut w,mut lines,"The approved provider configuration changed")?
+                }
+            }
+            order_move_to(mut t,mut w,.InProgress,"Fulfillment started")?
+        }
+        return dispatch_line(mut t,mut w,mut lines,i,.Apply)?
+    }
+    settle_order(mut t,mut w,mut lines)?
 }
 
-priv fn advance(mut t: Tx, item: Doc, q: Doc) -> Doc fails { Fault } {
-    let id = item.text("id")
-    let op = t.get("order_operation", id) ?? item.child("plan")
-    op.set("operation_id", id)
-    if !op.has("phase") { op.set("phase", "READY") }
-    let phase = op.text("phase")
-    let reverse = q.flag("compensate")
-    let command = q.require("command")?
-    if command == "INSPECT" { return op }
-    let attempt = q.require("attempt_id")?
-    if op.has("connector_binding_id") { let _ = active_binding(t, op.text("connector_binding_id"), op.num("connector_binding_version"))? }
-    let submitting = if reverse { "REVERSING" } else { "SUBMITTING" }
-    let applied = if reverse { "REVERSED" } else { "APPLIED" }
-    let completed = if reverse { "COMPENSATED" } else { "FULFILLED" }
-    if command == "RESERVE" {
-        if (reverse && among(phase, "APPLIED PARTIAL FULFILLED")) || (!reverse && phase == "READY") {
-            op.set("attempt_id", attempt)
-            op.set("phase", submitting)
-        } else {
-            op.toggle("admitted", false)
-            return op
-        }
-    } else {
-        if op.text("attempt_id") != attempt { fail conflict("another attempt owns this operation") }
-        if command == "PUBLISH" {
-            if phase == completed { return op }
-            if phase != applied { fail conflict("provider outcome required") }
-            if !reverse || op.flag("inventory_published") { publish_inventory(mut t, item, mut op, reverse)? }
-            op.set("phase", completed)
-            op.toggle("inventory_published", !reverse)
-        } else if among(command, "RECORD CHECKPOINT") {
-            let receipt = q.read<Doc>("receipt")?.only("reference resources rejected partial")
-            if phase != submitting {
-                if op.value("receipt") == q.value("receipt") { return op }
-                fail conflict("operation is not in flight")
-            }
-            op.put("receipt", receipt)
-            if command == "RECORD" {
-                op.set("phase", if receipt.flag("rejected") { "REJECTED" } else if receipt.flag("partial") { "PARTIAL" } else { applied })
-            }
-        } else { fail invalid("invalid operation command") }
+priv fn dispatch_line(mut t: Tx, mut w: Doc, mut lines: Vec<OrderLine>, index: u64, dir: OrderDirection) -> Doc fails { Fault } {
+    let line = lines[index].clone()
+    let next = begin_step(mut t,mut w,line,dir)?
+    line.item_state = if dir == .Apply { .InProgress } else { .Reversing }
+    lines[index] = line.clone()
+    if local_line(line) {
+        let step = load_step(t,line.operation(dir))?
+        return publish_step(mut t,mut w,mut lines,mut step)?
     }
-    let saved = t.save("order_operation", id, op)
-    saved.toggle("admitted", command == "RESERVE")
-    saved.put("item", item)
-    saved
+    let _ = save_order(mut t,w,lines)
+    next
+}
+
+priv fn claim_order(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let allowed = if q.has("connector_binding_ids") { q.read<Vec<str>>("connector_binding_ids")? } else { [] }
+    if q.has("order_work_item_id") {
+        let w = work_by_ref(t,q.require("order_work_item_id")?)?
+        return progress_order(mut t,mut w,allowed)?
+    }
+    let fallback = field("action","idle")
+    for item in t.all("work_item") {
+        if item.text("kind") != "SERVICE_ORDER" || terminal(item.text("lifecycle_state")) { continue }
+        if item.flag("order_needs_review") { continue }
+        let w = item.clone()
+        // A rejected guard or stale connector can follow provisional writes.
+        // Roll back this candidate before looking at another order.
+        let before = t.data.clone()
+        let result = progress_order(mut t,mut w,allowed) catch {
+            e => {
+                t.data = before
+                if !fallback.has("order_work_item_id") {
+                    fallback.set("action","blocked")
+                    fallback.set("order_work_item_id",item.text("id"))
+                    fallback.set("cause",e.code)
+                }
+                continue
+            }
+        }
+        if result.text("action") != "idle" { return result }
+    }
+    fallback
 }
 
 priv fn orders(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let w = t.get("work_item", q.require("order_work_item_id")?)?
-    let items = w.items("order_items")
-    let code = q.require("item_code")?
-    for i in 0..items.len() {
-        if items[i].text("item_code") != code { continue }
-        let item = items[i].clone()
-        let current = lifecycle(w)?
-        if current.kind != .ServiceOrder { fail invalid("order required") }
-        if t.op == .AdvanceServiceOrderOperation {
-            let reserve = q.text("command") == "RESERVE" && !q.flag("compensate")
-            if reserve {
-                for other in items {
-                    if item.strings("relies_on_item_codes").contains(other.text("item_code")) && other.text("item_state") != "COMPLETED" {
-                        fail conflict("incomplete dependency")
-                    }
-                }
-                if current.state != .InProgress {
-                    move_work(mut t,mut w,.InProgress,.Fulfillment,Doc {})?
-                    update_timers(t,mut w)?
-                    let _ = t.save("work_item",w.text("id"),w)
-                }
-            }
-            return advance(mut t, item, q)?
+    match t.op {
+        .ClaimOrderStep => claim_order(mut t,q)?
+        .ReportOrderStep | .ReconcileOrderStep => report_order(mut t,q,t.op == .ReconcileOrderStep)?
+        .GetOrderJournal | .CancelServiceOrder => {
+            let w = work_by_ref(t,q.require("order_work_item_id")?)?
+            if lifecycle(w)?.kind != .ServiceOrder { fail invalid("service order required") }
+            if t.op == .GetOrderJournal { return inspect_fulfillment(t,w)? }
+            cancel_request(mut t,mut w,q)?
         }
-        let state = q.read<ItemStatus>("target_item_state")?
-        if state == .Rejected {
-            if !(current.state is .Open | .Acknowledged) { fail conflict("only unstarted orders can be rejected") }
-            for other in mut items { other.put("item_state",ItemStatus.Cancelled) }
-        } else if current.state != .InProgress { fail conflict("order is not in progress") }
-        let phase = (t.get("order_operation",item.text("id")) ?? Doc {}).text("phase")
-        if state == .Completed && phase != "FULFILLED" { fail conflict("publication required") }
-        if state == .Compensated && phase != "COMPENSATED" { fail conflict("reversal required") }
-        if (state is .Failed | .Cancelled) && among(phase,"APPLIED PARTIAL FULFILLED REVERSING REVERSED") {
-            fail conflict("reverse provider changes first")
-        }
-        item.put("item_state",state)
-        items[i] = item.clone()
-        w.put("order_items", items)
-        let states: Vec<ItemStatus> = []
-        for other in items { states.push(other.read<ItemStatus>("item_state")?) }
-        if settled_order(states) is .Some(outcome) {
-            move_work(mut t,mut w,outcome,.Fulfillment,Doc {})?
-            update_timers(t, mut w)?
-        }
-        let _ = t.save("work_item", w.text("id"), w)
-        return field("item", item)
+        _ => fail missing("order method")
     }
-    fail missing("order item")
 }

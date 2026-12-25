@@ -1,0 +1,92 @@
+namespace openmsp
+
+test "modify, verify and delete are scoped to the original offering" {
+    let t = trial_tx()
+    let order = ordered_fixture(mut t,false,1)?
+    let _ = reserve_next(mut t,order.text("id"))?
+    let target = order.items("order_items")[0].text("target_cfs_uri")
+    let item = request_line("access.vpn","update")
+    item.set("target_cfs_uri",target)
+    for action in ["MODIFY","NO_CHANGE","DELETE"] {
+        t.who.role = .Operator
+        item.set("order_action",action)
+        let explicit = if action == "MODIFY" { r#"{"office":"Oslo"}"# } else { "{}" }
+        item.set("service_characteristics_json",explicit)
+        let w = order_call(mut t,"CreateWorkItem",order_request([item.clone()]))?.child("work_item")
+        assert reserve_next(mut t,w.text("id"))?.text("action") == "progress"
+        assert work_by_ref(t,w.text("id"))?.text("lifecycle_state") == "COMPLETED"
+        if action != "DELETE" {
+            assert t.get("order_target",target)?.text("characteristics") == r#"{"office":"Oslo"}"#
+        }
+    }
+    assert t.all("order_target").is_empty() && t.all("node").is_empty() && t.all("order_lock").is_empty()
+}
+
+test "a grant is fixed to the original requester and expires on the provider clock" {
+    let t = trial_tx()
+    let id = offering_fixture(mut t,"access.role","grantTimeBoxedRoleWorkflow")?
+    let b = parse(r#"{"name":"Provider","connector_type":"catalog.webhook","execution_plane":"CONTROL_PLANE","secret_ref_uri":"openbao://tenants/acme/catalog"}"#)?
+    b.set("config_payload_json",r#"{"catalog_keys":["access.role"],"endpoint_url":"https://provider.test/roles"}"#)
+    let _ = order_call(mut t,"RegisterConnectorBinding",b)?
+    let line = request_line(id,"role")
+    line.set("service_characteristics_json",r#"{"role_slug":"report","duration_hours":2}"#)
+    t.who.role = .Requester
+    t.who.actor = "new-starter"
+    let w = order_call(mut t,"CreateWorkItem",order_request([line]))?.child("work_item")
+    t.who.actor = "worker"
+    let job = reserve_next(mut t,w.text("id"))?
+    let payload = job.child("payload")
+    assert payload.text("requester_pseudonym_id") == "new-starter"
+    assert payload.time("expires_at")? == t.now + 7200
+    let report = provider_report(job,"applied")
+    let _ = order_call(mut t,"ReportOrderStep",report)?
+    let _ = reserve_next(mut t,w.text("id"))?
+    assert t.all("node").is_empty()
+    assert work_by_ref(t,w.text("id"))?.text("lifecycle_state") == "PENDING_CANCELLATION"
+    let undo = reserve_next(mut t,w.text("id"))?
+    assert undo.child("payload").text("action") == "delete"
+}
+
+test "worker journal omits lease material and denies requester reads" {
+    let t = trial_tx()
+    let w = ordered_fixture(mut t,true,1)?
+    let grant = reserve_next(mut t,w.text("id"))?
+    let q = field("order_work_item_id",w.text("id"))
+    t.who.role = .Requester
+    assert (try order_call(mut t,"GetOrderJournal",q)).is_err()
+    t.who.role = .Admin
+    let journal = order_call(mut t,"GetOrderJournal",q)?
+    assert journal.items("steps").len() == 1
+    assert !std.json.encode(journal).contains(grant.text("lease"))
+    assert !std.json.encode(journal).contains("lease_hash")
+}
+test "one blocked order cannot starve the tenant queue or leave target locks behind" {
+    let t = trial_tx()
+    let first = ordered_fixture(mut t,false,1)?
+    let pinned = first.child("pinned_spec")
+    pinned.put("cel_rules",field("transition_guard_expr","false"))
+    first.put("pinned_spec",pinned)
+    let _ = t.save("work_item",first.text("id"),first)
+    let next = order_call(mut t,"CreateWorkItem",order_request([request_line("access.vpn","another")]))?.child("work_item")
+    t.who.role = .Worker
+    let progress = order_call(mut t,"ClaimOrderStep",Doc {})?
+    assert progress.text("order_work_item_id") == next.text("id")
+    assert t.all("order_lock").is_empty()
+    assert work_by_ref(t,first.text("id"))?.text("lifecycle_state") == "OPEN"
+    assert work_by_ref(t,next.text("id"))?.text("lifecycle_state") == "COMPLETED"
+    let before = std.json.encode(t.data)
+    let result = order_call(mut t,"ClaimOrderStep",Doc {})?
+    assert result.text("action") == "blocked" && result.text("order_work_item_id") == first.text("id")
+    assert std.json.encode(t.data) == before
+}
+
+test "private target selection is reserved to provider staff" {
+    let t = trial_tx()
+    let _ = offering_fixture(mut t,"access.vpn","recordInventoryWorkflow")?
+    let line = request_line("access.vpn","a")
+    line.set("target_cfs_uri","sid:cfs:claimed")
+    t.who.role = .Requester
+    let result = try order_call(mut t,"CreateWorkItem",order_request([line]))
+    assert result is .Err(e) && e.status == 403
+    assert t.all("work_item").is_empty()
+}

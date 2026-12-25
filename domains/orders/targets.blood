@@ -1,0 +1,97 @@
+namespace openmsp
+
+// Reserve every target before the first dispatch. Whole-order ownership
+// prevents two orders taking each other's next lock in opposite orders.
+priv fn lock_order(mut t: Tx, w: Doc, lines: Vec<OrderLine>) -> bool fails { Fault } {
+    let owner = w.require("id")?
+    for line in lines {
+        if (try t.get("order_lock",line.target_cfs_uri)).is_ok() { return false }
+    }
+    for line in lines {
+        let _ = t.save("order_lock",line.target_cfs_uri,field("work_item_id",owner))
+    }
+    true
+}
+
+priv fn unlock_order(mut t: Tx, w: Doc, lines: Vec<OrderLine>) fails { Fault } {
+    for line in lines {
+        let target = line.target_cfs_uri
+        if (try t.get("order_lock",target)).ok() is .Some(lock) {
+            if lock.text("work_item_id") == w.text("id") { t.delete("order_lock",target)? }
+        }
+    }
+}
+
+priv fn target_snapshot(t: Tx, target: str) -> str {
+    let prior = t.get("order_target",target) ?? Doc {}
+    let node = t.get("node",target) ?? Doc {}
+    t.sign("order-target",encode_parts([target.clone(),prior.ordered(),node.ordered()]))
+}
+
+/// Check ownership both at submission and immediately before reservation.
+/// An arbitrary resource identifier is never enough to change a service.
+priv fn check_order_target(t: Tx, action: OrderAction, target: str, plan: FulfillmentPlan) fails { Fault } {
+    let current = t.get("node",target) ?? Doc {}
+    let prior = t.get("order_target",target) ?? Doc {}
+    if action == .Add {
+        if current.has("id") || prior.has("id") { fail conflict("target already exists") }
+        return
+    }
+    if !current.has("id") || !prior.has("id") || current.text("operation_id") != prior.text("operation_id") {
+        fail conflict("order target is not managed by this offering")
+    }
+    let origin = prior.read<FulfillmentPlan>("plan")?
+    if plan.catalog_key != origin.catalog_key || plan.provisioner != origin.provisioner ||
+        plan.connector_binding_id != origin.connector_binding_id || plan.connector_binding_version != origin.connector_binding_version {
+        fail conflict("offering or provider changed")
+    }
+}
+
+priv fn restore_target(mut t: Tx, line: OrderLine, apply: OrderStep) fails { Fault } {
+    let target = line.target_cfs_uri
+    if line.order_action == .Delete {
+        if (try t.get("node",target)).is_ok() || (try t.get("order_target",target)).is_ok() {
+            fail conflict("deleted target has been replaced")
+        }
+    } else {
+        if t.get("node",target)?.text("operation_id") != apply.operation_id ||
+            t.get("order_target",target)?.text("operation_id") != apply.operation_id { fail conflict("target changed after execution") }
+    }
+    if line.order_action == .Add {
+        t.delete("order_target",target)?
+        t.delete("node",target)?
+    } else {
+        let _ = t.save("order_target",target,apply.prior)
+        let _ = t.save("node",target,apply.prior_node)
+    }
+}
+
+/// Keep the provider reference and accepted characteristics in the private
+/// journal projection. Only the original service link goes into the graph.
+priv fn publish_target(mut t: Tx, line: OrderLine, step: OrderStep, receipt: ProviderReceipt) fails { Fault } {
+    if line.order_action == .NoChange { return }
+    let target = line.target_cfs_uri
+    if t.get("order_lock",target)?.text("work_item_id") != step.work_item_id { fail conflict("target reservation changed") }
+    if step.direction == .Reverse {
+        let apply = load_step(t,line.operation(.Apply))?
+        let grant = apply.receipt ?? fail conflict("missing apply receipt")
+        if grant.outcome == .Applied { restore_target(mut t,line,apply)? }
+        return
+    }
+    if target_snapshot(t,target) != line.target_digest { fail conflict("target changed during fulfillment") }
+    if line.order_action == .Delete {
+        t.delete("node",target)?
+        t.delete("order_target",target)?
+        return
+    }
+    let record = field("operation_id",step.operation_id)
+    record.set("reference",receipt.reference)
+    record.set("characteristics",line.service_characteristics_json)
+    record.put("plan",line.plan)
+    let _ = t.save("order_target",target,record)
+    let node = field("sid_uri",target)
+    node.set("sid_layer","CUSTOMER_FACING_SERVICE")
+    node.set("display_name",line.item_code)
+    node.set("operation_id",step.operation_id)
+    let _ = t.save("node",target,node)
+}

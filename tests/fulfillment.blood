@@ -1,0 +1,196 @@
+namespace openmsp
+
+priv fn order_call(mut t: Tx, method: str, input: Doc) -> Doc fails { Fault } {
+    t.op = operation(method)?
+    execute(mut t,input)?
+}
+
+priv fn ordered_fixture(mut t: Tx, remote: bool, size: u64) -> Doc fails { Fault } {
+    let workflow = if remote { "provisionWebhookWorkflow" } else { "recordInventoryWorkflow" }
+    let _ = offering_fixture(mut t,"access.vpn",workflow)?
+    if remote {
+        let binding = parse(r#"{"name":"Provider","connector_type":"catalog.webhook","execution_plane":"CONTROL_PLANE","secret_ref_uri":"openbao://tenants/acme/catalog"}"#)?
+        binding.set("config_payload_json",r#"{"catalog_keys":["access.vpn"],"endpoint_url":"https://provider.test/orders"}"#)
+        let _ = order_call(mut t,"RegisterConnectorBinding",binding)?
+    }
+    let lines: Vec<Doc> = []
+    for i in 0..size {
+        let line = request_line("access.vpn","access-$i")
+        if i > 0 { line.put<Vec<str>>("relies_on_item_codes",["access-${i - 1}"]) }
+        lines.push(line)
+    }
+    order_call(mut t,"CreateWorkItem",order_request(lines))?.child("work_item")
+}
+
+priv fn reserve_next(mut t: Tx, id: str) -> Doc fails { Fault } {
+    t.who.role = .Worker
+    let q = field("order_work_item_id",id)
+    let allowed: Vec<str> = []
+    for b in t.all("binding") { allowed.push(b.text("id")) }
+    q.put("connector_binding_ids",allowed)
+    order_call(mut t,"ClaimOrderStep",q)?
+}
+
+priv fn provider_report(grant: Doc, outcome: str) -> Doc {
+    let receipt = field("operation_id",grant.text("operation_id"))
+    receipt.set("outcome",outcome)
+    if among(outcome,"applied partial") { receipt.set("reference","receipt-${grant.text("item_code")}") }
+    let q = field("receipt",receipt)
+    q.set("lease",grant.text("lease"))
+    q
+}
+
+priv fn stop_order(mut t: Tx, id: str) -> Doc fails { Fault } {
+    t.who.role = .Admin
+    let q = field("order_work_item_id",id)
+    q.number("expected_version",work_by_ref(t,id)?.num("version"))
+    q.set("reason","Changed plans")
+    order_call(mut t,"CancelServiceOrder",q)?.child("work_item")
+}
+
+test "a committed local line can be reversed without finishing its dependent" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,false,2)?.text("id")
+    let progress = reserve_next(mut t,id)?
+    assert progress.text("action") == "progress" && !progress.has("lease")
+    assert t.all("node").len() == 1
+    let w = work_by_ref(t,id)?
+    assert w.items("order_items")[0].text("item_state") == "COMPLETED"
+    assert w.items("order_items")[1].text("item_state") == "ACKNOWLEDGED"
+    assert stop_order(mut t,id)?.text("lifecycle_state") == "PENDING_CANCELLATION"
+    let _ = reserve_next(mut t,id)?
+    assert t.all("node").is_empty() && t.all("order_lock").is_empty()
+    let final_order = work_by_ref(t,id)?
+    assert final_order.text("lifecycle_state") == "CANCELLED"
+    assert final_order.items("order_items")[0].text("item_state") == "COMPENSATED"
+    assert final_order.items("order_items")[1].text("item_state") == "CANCELLED"
+    assert t.all("order_step").len() == 2
+}
+
+test "a recorded provider result survives restart and publishes exactly once" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,1)?.text("id")
+    let grant = reserve_next(mut t,id)?
+    assert grant.text("action") == "dispatch" && grant.text("operation_id").ends_with("-apply")
+    assert grant.text("item_code") == "access-0" && grant.has("lease")
+    assert !std.json.encode(t.data).contains(grant.require("lease")?)
+    assert reserve_next(mut t,id)?.text("action") == "idle"
+    let report = provider_report(grant,"applied")
+    let before = std.json.encode(t.data)
+    t.who.actor = "another"
+    assert (try order_call(mut t,"ReportOrderStep",report)).is_err()
+    assert std.json.encode(t.data) == before
+    t.who.actor = "ada"
+    let _ = order_call(mut t,"ReportOrderStep",report)?
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot)?
+    let _ = order_call(mut t,"ReportOrderStep",report)?
+    assert std.json.encode(t.data) == snapshot
+    assert t.all("node").is_empty()
+    assert reserve_next(mut t,id)?.text("action") == "progress"
+    assert work_by_ref(t,id)?.text("lifecycle_state") == "COMPLETED"
+    assert t.all("node").len() == 1 && t.all("order_step").len() == 1
+    assert reserve_next(mut t,id)?.text("action") == "idle"
+}
+
+test "an unanswered remote write freezes dependencies until reviewed evidence arrives" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,2)?.text("id")
+    let grant = reserve_next(mut t,id)?
+    t.now += 121
+    assert reserve_next(mut t,id)?.text("action") == "review"
+    assert reserve_next(mut t,id)?.text("action") == "idle"
+    assert (try order_call(mut t,"ReportOrderStep",provider_report(grant,"applied"))).is_err()
+    assert t.all("order_step").len() == 1 && t.all("order_lock").len() == 2
+    let evidence = provider_report(grant,"applied")
+    evidence.remove("lease")
+    evidence.set("evidence_reference","provider-check-712")
+    evidence.number("expected_version",t.get("order_step",grant.text("operation_id"))?.num("version"))
+    assert (try order_call(mut t,"ReconcileOrderStep",evidence)).is_err()
+    t.who.role = .Admin
+    t.who.actor = "audrey"
+    let _ = order_call(mut t,"ReconcileOrderStep",evidence)?
+    assert (try order_call(mut t,"ReconcileOrderStep",evidence)).is_err()
+    assert reserve_next(mut t,id)?.text("action") == "progress"
+    let next = reserve_next(mut t,id)?
+    assert next.text("action") == "dispatch" && next.text("item_code") == "access-1"
+}
+
+test "a rejected dependent reverses earlier provider changes in reverse order" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,3)?.text("id")
+    for i in 0..3 {
+        let g = reserve_next(mut t,id)?
+        assert g.text("item_code") == "access-$i"
+        let outcome = if i < 2 { "applied" } else { "rejected" }
+        let _ = order_call(mut t,"ReportOrderStep",provider_report(g,outcome))?
+        let _ = reserve_next(mut t,id)?
+    }
+    for i in 0..2 {
+        let undo = reserve_next(mut t,id)?
+        assert undo.text("item_code") == "access-${1-i}" && undo.text("operation_id").ends_with("-reverse")
+        assert undo.child("payload").text("reverses").ends_with("-apply")
+        let _ = order_call(mut t,"ReportOrderStep",provider_report(undo,"applied"))?
+        let _ = reserve_next(mut t,id)?
+    }
+    assert t.all("node").is_empty() && t.all("order_lock").is_empty()
+    assert work_by_ref(t,id)?.text("lifecycle_state") == "CANCELLED"
+}
+test "only an independent administrator can confirm a failed reversal and retain live changes" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,2)?.text("id")
+    let grant = reserve_next(mut t,id)?
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,"applied"))?
+    let _ = reserve_next(mut t,id)?
+    let _ = stop_order(mut t,id)?
+    let undo = reserve_next(mut t,id)?
+    let rejection = provider_report(undo,"rejected")
+    let _ = order_call(mut t,"ReportOrderStep",rejection)?
+    let w = work_by_ref(t,id)?
+    assert w.flag("order_needs_review") && w.items("order_items")[0].text("item_state") == "REVIEW"
+    assert reserve_next(mut t,id)?.text("action") == "idle"
+    let evidence = rejection.clone()
+    evidence.remove("lease")
+    evidence.toggle("retain_applied",true)
+    evidence.set("evidence_reference","provider-case-12")
+    evidence.number("expected_version",t.get("order_step",undo.text("operation_id"))?.num("version"))
+    t.who.role = .Admin
+    assert (try order_call(mut t,"ReconcileOrderStep",evidence)).is_err()
+    t.who.actor = "audrey"
+    let _ = order_call(mut t,"ReconcileOrderStep",evidence)?
+    let failed = work_by_ref(t,id)?
+    assert failed.text("lifecycle_state") == "COMPENSATION_FAILED"
+    assert !failed.has("active_operation_id") && !failed.flag("order_needs_review")
+    assert t.all("node").len() == 1 && t.all("order_lock").is_empty()
+    assert reserve_next(mut t,id)?.text("action") == "idle"
+}
+
+test "a partial provider result reverses without publishing a new service" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,1)?.text("id")
+    let grant = reserve_next(mut t,id)?
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,"partial"))?
+    let _ = reserve_next(mut t,id)?
+    assert t.all("node").is_empty() && work_by_ref(t,id)?.items("order_items")[0].text("item_state") == "PARTIAL"
+    let undo = reserve_next(mut t,id)?
+    assert undo.text("operation_id").ends_with("-reverse")
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(undo,"applied"))?
+    let _ = reserve_next(mut t,id)?
+    assert t.all("node").is_empty() && work_by_ref(t,id)?.text("lifecycle_state") == "CANCELLED"
+}
+
+test "two orders for the same target cannot both acquire a grant" {
+    let t = trial_tx()
+    let w = ordered_fixture(mut t,true,1)?
+    let target = w.items("order_items")[0].text("target_cfs_uri")
+    let item = request_line("access.vpn","second")
+    item.set("target_cfs_uri",target)
+    let second = order_call(mut t,"CreateWorkItem",order_request([item]))?.child("work_item")
+    let grant = reserve_next(mut t,w.text("id"))?
+    assert reserve_next(mut t,second.text("id"))?.text("action") == "idle"
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,"applied"))?
+    let _ = reserve_next(mut t,w.text("id"))?
+    assert reserve_next(mut t,second.text("id"))?.text("action") == "progress"
+    assert work_by_ref(t,second.text("id"))?.text("lifecycle_state") == "REJECTED"
+    assert t.all("order_step").len() == 1
+}

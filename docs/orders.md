@@ -1,0 +1,52 @@
+# Order fulfillment
+
+An order requests one or more changes. Each line has its own offering, inputs and dependencies. OpenMSP admits at most one provider submission for each line and direction. A human checks uncertain effects before work can continue. Remote providers must keep their own durable operation records.
+
+## Run an order without an external account
+
+Use a new private database and key from the [setup guide](../README.md). The example uses the existing local service reference and makes no network calls.
+
+```sh
+./openmsp call ApplyBlueprint '{"key":"access.demo","title":"Trial access","json_schema":"{\"type\":\"object\",\"properties\":{}}","fulfillment_workflow_name":"recordInventoryWorkflow"}'
+./openmsp call CreateWorkItem '{"tenant_id":"acme","title":"Start a trial","kind":"SERVICE_ORDER","order_items":[{"item_code":"trial","blueprint_id":"access.demo","order_action":"ADD"}]}'
+./openmsp call ClaimOrderStep '{"tenant_id":"acme","order_work_item_id":"ORD-1"}'
+./openmsp call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"ORD-1"}'
+./openmsp call GetOrderJournal '{"tenant_id":"acme","order_work_item_id":"ORD-1"}'
+```
+
+Use the display key from creation if this tenant already has work. The order should be `COMPLETED`, the line should be `COMPLETED` and its single step should be `published`.
+
+## Submit and route
+
+- Send 1 to 128 lines. `item_code` is unique. Supply `relies_on_item_codes` for prerequisites. Unknown dependencies, cycles and duplicate destinations reject the whole request.
+- Supply a published `blueprint_id` or key on each line. The first submitted line selects the parent rules. A top-level `blueprint_id` may select another offering in this submission. If several lines match, the first submitted match supplies the rule inputs. Execution order can differ.
+- `service_characteristics_json` is an object encoded as text, up to 64 KiB before normalization. Each line pins its offering revision, effective specification digest, override identity, provisioner and connector version. A request can include an `expected_spec_digest` from its form.
+- Requesters order an `ADD` with an assigned destination. Provider staff may specify the target or use `MODIFY`, `DELETE` or `NO_CHANGE` for a service previously established by that offering and binding. Verification checks existence. Role, namespace and GitOps requests support additions only.
+- The first reservation takes all destinations in the tenant transaction. A second order waits while conflicting work is active. The target must still match the accepted snapshot after waiting.
+
+## Process one step
+
+```text
+ClaimOrderStep
+  progress → local step or recorded outcome committed
+  dispatch → send the supplied operation once → ReportOrderStep
+  review   → keep locks and ask for independent evidence
+  blocked  → inspect the named order and its guard or binding
+  idle     → no eligible step
+```
+
+Use a worker principal. Include an `order_work_item_id` to inspect one request or omit it to find eligible work. Provide the IDs of permitted connectors in `connector_binding_ids`. The default permits only local actions. Local actions, including a verification, commit in one transaction. An active reservation blocks a second claim. A recorded receipt lets any worker finish publication without sending the external request again.
+
+A dispatch response is confidential. Keep the lease in memory. Send only the `payload` to the approved provider, with its stable `operation_id`. Use the [required transport](transport.md). Require the same operation ID in the response. Do not redirect, retry an uncertain change or print credentials. The lease belongs to one worker actor for 120 seconds.
+
+Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for applied or partial changes, an opaque `reference`. The outcomes are `applied`, `partial`, `rejected` (confirmed no change) and `unknown`. A time-boxed role must echo the requester and exact expiry. A mismatch initiates reversal. After reporting, claim again to publish the result. The system stores references and receipts separately from requester-visible records.
+
+## Cancel and reconcile
+
+`CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public `reason`. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
+
+Use `GetOrderJournal` as an administrator to inspect a frozen order. Compare the operation ID, receipt and live state at the provider. A **different actor** with administrator authority submits `ReconcileOrderStep` with the step's `expected_version`, an `evidence_reference` and a confirmed `receipt`. Keep unresolved work frozen. A confirmed reversal publishes on the following claim. If reversal of a fully published change was refused and the administrator has independently confirmed retention, a rejected reversal receipt with `retain_applied: true` records `COMPENSATION_FAILED`. The original effect remains visible. This option cannot clear an uncertain partial effect.
+
+## Code map
+
+[Input and planning](../domains/orders/intake.blood) → [selection](../domains/orders.blood) → [dispatch](../domains/orders/dispatch.blood) → [observation](../domains/orders/observations.blood) → [publication and reversal](../domains/orders/settle.blood). [The journal](../domains/orders/journal.blood) defines typed receipts. [Target ownership](../domains/orders/targets.blood) isolates the existing service link from private provider data. Start with [the scenarios](../tests/fulfillment.blood) and [finite model](../tests/state/fulfillment.blood).

@@ -1,0 +1,120 @@
+namespace openmsp
+
+/// One remote line and one worker reservation. Rebuild each representative
+/// from commands and reopen its serialized snapshot before acting on it.
+@derive(Copy)
+priv struct FulfillmentModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Job { Waiting, Sending, Review, Confirmed, Refused, Completed, Failed, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum JobAction { Claim, Expire, Accept, Reject, Lost, OtherWorker, VerifyApply, VerifyRefusal }
+
+impl verify.Named<JobAction> for FulfillmentModel {
+    fn action_name(_m: Self,a: JobAction) -> str { std.text.show(a) }
+}
+
+priv fn job_invariant(t: Tx, id: str, state: Job) -> bool fails { Fault } {
+    let w = work_by_ref(t,id)?
+    let expected = match state {
+        .Waiting => "OPEN"
+        .Sending | .Review | .Confirmed | .Refused => "IN_PROGRESS"
+        .Completed => "COMPLETED"
+        .Failed => "FAILED"
+        .Broken => return false
+    }
+    let pending = state is .Sending | .Review | .Confirmed | .Refused
+    if w.text("lifecycle_state") != expected || w.flag("order_needs_review") != (state == .Review) { return false }
+    if w.has("active_operation_id") != pending || t.all("order_lock").len() != (if pending { 1 } else { 0 }) { return false }
+    if t.all("order_step").len() != (if state == .Waiting { 0 } else { 1 }) { return false }
+    if t.all("node").len() != (if state == .Completed { 1 } else { 0 }) { return false }
+    true
+}
+
+priv fn job_step(s: Job,a: JobAction) -> Job fails { Fault } {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,1)?.text("id")
+    let grant = if s == .Waiting { Doc {} } else { reserve_next(mut t,id)? }
+    if !(s is .Waiting | .Sending) {
+        let result = if s == .Review { "unknown" } else if s is .Confirmed | .Completed { "applied" } else { "rejected" }
+        let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,result))?
+        if s is .Completed | .Failed { let _ = reserve_next(mut t,id)? }
+    }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return .Broken
+    if !job_invariant(t,id,s)? { return .Broken }
+    let next = s
+    match a {
+        .Claim => {
+            let task = reserve_next(mut t,id)?
+            match s {
+                .Waiting => {
+                    if task.text("action") != "dispatch" || !task.has("lease") { return .Broken }
+                    next = .Sending
+                }
+                .Confirmed => { next = .Completed }
+                .Refused => { next = .Failed }
+                _ => if task.text("action") != "idle" || task.has("lease") { return .Broken }
+            }
+        }
+        .Expire => {
+            t.now += 120
+            if reserve_next(mut t,id)?.text("action") != "review" { return .Broken }
+            if (try order_call(mut t,"ReportOrderStep",provider_report(grant,"applied"))).is_ok() { return .Broken }
+            next = .Review
+        }
+        .Accept | .Reject | .Lost => {
+            let result = if a == .Accept { "applied" } else if a == .Reject { "rejected" } else { "unknown" }
+            let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,result))?
+            next = if a == .Accept { .Confirmed } else if a == .Reject { .Refused } else { .Review }
+        }
+        .OtherWorker => {
+            t.who.actor = "other"
+            if (try order_call(mut t,"ReportOrderStep",provider_report(grant,"applied"))).is_ok() { return .Broken }
+        }
+        .VerifyApply | .VerifyRefusal => {
+            let evidence = provider_report(grant,if a == .VerifyApply { "applied" } else { "rejected" })
+            evidence.remove("lease")
+            evidence.set("evidence_reference","case-42")
+            evidence.number("expected_version",t.get("order_step",grant.text("operation_id"))?.num("version"))
+            t.who.role = .Admin
+            if (try order_call(mut t,"ReconcileOrderStep",evidence)).is_ok() { return .Broken }
+            t.who.actor = "reviewer"
+            let _ = order_call(mut t,"ReconcileOrderStep",evidence)?
+            next = if a == .VerifyApply { .Confirmed } else { .Refused }
+        }
+    }
+    if next == s && before != std.json.encode(t.data) { return .Broken }
+    if !job_invariant(t,id,next)? { return .Broken }
+    next
+}
+
+impl verify.Model<Job,JobAction> for FulfillmentModel {
+    fn init(_m: Self,mut out: Vec<Job>) { out.push(.Waiting) }
+    fn actions(_m: Self,s: Job,mut out: Vec<JobAction>) {
+        out.push(.Claim)
+        if s != .Waiting { out.push(.OtherWorker) }
+        if s == .Sending {
+            out.push(.Expire)
+            out.push(.Accept)
+            out.push(.Reject)
+            out.push(.Lost)
+        }
+        if s == .Review {
+            out.push(.VerifyApply)
+            out.push(.VerifyRefusal)
+        }
+    }
+    fn step(_m: Self,s: Job,a: JobAction) -> Option<Job> { .Some(job_step(s,a) ?? Job.Broken) }
+    fn check(_m: Self,s: Job,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("fulfillment",.Custom("unexpected admission, outcome or mutation"))) }
+    }
+}
+
+test "model: accepted, refused and uncertain writes never grant a second submission" {
+    let spec = verify.spec<FulfillmentModel,Job,JobAction>(FulfillmentModel {})
+    let run = spec.try_explore(.{ name:"order execution",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 7 && run.space.generated_edges() == 19
+}
