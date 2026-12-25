@@ -1,0 +1,123 @@
+namespace openmsp
+
+priv fn order_plan(t: Tx, b: Doc) -> FulfillmentPlan fails { Fault } {
+    if b.text("kind") != "CATALOG_SPEC" { fail invalid("order requires a catalog specification") }
+    let provider = provisioner(b.text("fulfillment_workflow_name"))?
+    let plan = FulfillmentPlan {
+        provisioner:provider, catalog_key:b.require("key")?, spec_digest:digest(b.ordered()),
+        pinned_override_id:b.text("pinned_override_id"), pinned_override_version:b.num("pinned_override_version")
+    }
+    if provider == .InventoryLedger { return plan }
+    for binding in t.all("binding") {
+        if binding.text("connector_type") != provider.connector() || !binding.flag("enabled") { continue }
+        let config = parse(binding.require("config_payload_json")?)?
+        if !config.strings("catalog_keys").contains(plan.catalog_key) { continue }
+        if binding.text("execution_plane") != "CONTROL_PLANE" { fail invalid("choose a control-plane order connector") }
+        if !plan.connector_binding_id.is_empty() { fail conflict("ambiguous catalog connector") }
+        plan.connector_binding_id = binding.require("id")?
+        plan.connector_binding_version = binding.read<u64>("version")?
+    }
+    if plan.connector_binding_id.is_empty() { fail conflict("no connector opted into this offering") }
+    plan
+}
+
+priv fn prepare_line(t: Tx, line: RequestedLine, code: str, position: u64) -> OrderLine fails { Fault } {
+    let action = line.order_action
+    if (action != .Add || !line.target_cfs_uri.is_empty()) && !t.internal() { fail denied() }
+    let id = t.id("order-$code")
+    let target = if action == .Add && line.target_cfs_uri.is_empty() { "sid:cfs:$id" } else { line.target_cfs_uri.clone() }
+    let b = effective_spec(t,line.blueprint_id)?
+    let plan = order_plan(t,b)?
+    if !line.expected_spec_digest.is_empty() && plan.spec_digest != line.expected_spec_digest {
+        fail conflict("Offering changed during submission.")
+    }
+    if line.service_characteristics_json.len() > 65536 { fail invalid("order inputs exceed 64 KiB") }
+    let fields = parse(line.service_characteristics_json)?
+    if action is .Add | .Modify {
+        check_fields(parse(b.text("json_schema"))?,fields)?
+    } else if !fields.fields.is_empty() { fail invalid("this action does not take characteristics") }
+    if plan.provisioner is .RoleGrant | .Kubernetes | .Gitops {
+        if action != .Add { fail invalid("provider supports add only") }
+    }
+    if plan.provisioner == .RoleGrant {
+        let hours = fields.read<u64>("duration_hours")?
+        if hours == 0 || hours > 24 { fail invalid("role duration must be 1 to 24 hours") }
+        let _ = fields.require("role_slug")?
+    }
+    check_order_target(t,action,target,plan)?
+    let revision = target_snapshot(t,target)
+    let deps = Set.new<str>()
+    for dep in line.relies_on_item_codes {
+        if !deps.insert(dep.clone()) { fail invalid("duplicate dependency") }
+    }
+    OrderLine {
+        id, item_code:code.clone(), position, order_action:action, blueprint_id:b.require("id")?,
+        target_cfs_uri:target, target_digest:revision, service_characteristics_json:fields.ordered(),
+        relies_on_item_codes:line.relies_on_item_codes.clone(), plan
+    }
+}
+
+priv fn order_items(t: Tx, q: Doc) -> Vec<OrderLine> fails { Fault } {
+    let input = q.read<Vec<RequestedLine>>("order_items")?
+    if input.is_empty() || input.len() > 128 { fail invalid("orders need 1 to 128 items") }
+    let pending: Vec<OrderLine> = []
+    let codes = Set.new<str>()
+    let targets = Set.new<str>()
+    let code_pattern = pattern("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")?
+    let uri_pattern = pattern("^sid:cfs:[a-zA-Z0-9._:/-]{1,504}$")?
+    for raw in input {
+        let pos = pending.len() + 1
+        let code = if raw.item_code.is_empty() { "item-$pos" } else { raw.item_code.clone() }
+        if !regex.is_match(code_pattern,code) || !codes.insert(code.clone()) { fail invalid("invalid or repeated item code") }
+        let item = prepare_line(t,raw,code,pos)?
+        if !regex.is_match(uri_pattern,item.target_cfs_uri) || !targets.insert(item.target_cfs_uri.clone()) {
+            fail invalid("invalid or repeated target")
+        }
+        pending.push(item)
+    }
+    dependency_order(pending)?
+}
+
+/// Stable topological order. The inverse is a safe compensation order.
+priv fn dependency_order(pending: Vec<OrderLine>) -> Vec<OrderLine> fails { Fault } {
+    let done = Set.new<str>()
+    let ordered: Vec<OrderLine> = []
+    while ordered.len() < pending.len() {
+        let before = ordered.len()
+        for item in pending {
+            if done.contains(item.item_code) { continue }
+            let ready = true
+            for dep in item.relies_on_item_codes { if !done.contains(dep) { ready = false } }
+            if ready {
+                let _ = done.insert(item.item_code.clone())
+                ordered.push(item.clone())
+            }
+        }
+        if before == ordered.len() { fail invalid("unknown or cyclic dependency") }
+    }
+    ordered
+}
+
+/// Submission order determines the rule context. Dependency order determines
+/// execution. A caller cannot inject a different set of fields for the guard.
+priv fn prepare_order(t: Tx, mut w: Doc, q: Doc) fails { Fault } {
+    if q.has("custom_fields_json") { fail invalid("submit order characteristics on the selected line") }
+    let lines = order_items(t,q)?
+    let selected = if w.has("blueprint_id") { effective_spec(t,w.require("blueprint_id")?)?.require("id")? } else { "" }
+    let first: u64 = 0
+    for line in lines {
+        if !selected.is_empty() && line.blueprint_id != selected { continue }
+        if first == 0 || line.position < first {
+            first = line.position
+            w.set("blueprint_id",line.blueprint_id)
+            // Reading or deleting has no new fields. Evaluate the rules on
+            // the managed service without altering the provider payload.
+            let fields = if line.order_action is .Delete | .NoChange {
+                t.get("order_target",line.target_cfs_uri)?.require("characteristics")?
+            } else { line.service_characteristics_json.clone() }
+            w.set("custom_fields_json",fields)
+        }
+    }
+    if first == 0 { fail invalid("select a blueprint used by this order") }
+    w.put("order_items",lines)
+}

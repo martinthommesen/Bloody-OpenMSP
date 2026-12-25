@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv const ORDER_DEADLINE: u64 = 120
+
+priv fn local_line(line: OrderLine) -> bool {
+    line.order_action == .NoChange || line.plan.provisioner == .InventoryLedger
+}
+
+priv fn dispatchable(line: OrderLine, permitted: Vec<str>) -> bool {
+    local_line(line) || permitted.contains(line.plan.connector_binding_id)
+}
+
+priv fn matching_line(w: Doc, step: OrderStep) -> OrderLine fails { Fault } {
+    for line in w.read<Vec<OrderLine>>("order_items")? {
+        if line.item_code == step.item_code && line.operation(step.direction) == step.operation_id { return line.clone() }
+    }
+    fail conflict("provider result does not match order line")
+}
+
+priv fn order_payload(t: Tx, w: Doc, line: OrderLine, step: OrderStep) -> Doc fails { Fault } {
+    let data = field("operation_id",step.operation_id)
+    data.set("tenant_id",t.tenant)
+    data.set("work_item_id",step.work_item_id)
+    data.set("item_code",line.item_code)
+    data.set("blueprint_id",line.blueprint_id)
+    data.set("target_cfs_uri",line.target_cfs_uri)
+    let action = line.order_action
+    let fields = parse(line.service_characteristics_json)?
+    let reference = step.prior.text("reference")
+    if step.direction == .Reverse {
+        let apply = load_step(t,line.operation(.Apply))?
+        let receipt = apply.receipt ?? fail conflict("missing provider receipt")
+        data.set("reverses",apply.operation_id)
+        reference = receipt.reference.clone()
+        action = match line.order_action {
+            .Add => OrderAction.Delete
+            .Delete => .Add
+            .Modify => .Modify
+            .NoChange => fail invalid("verification has no reversal")
+        }
+        fields = if apply.prior.has("characteristics") { parse(apply.prior.require("characteristics")?)? } else { Doc {} }
+        if !receipt.resources.is_empty() { data.put("resources",receipt.resources) }
+    }
+    data.set("action",action.name())
+    data.put("characteristics",fields)
+    if !reference.is_empty() { data.set("reference",reference) }
+    if line.plan.provisioner == .RoleGrant {
+        data.set("requester_pseudonym_id",w.require("requester_pseudonym_id")?)
+        if step.direction == .Apply { data.set("expires_at",step.expires_at) }
+    }
+    data
+}
+
+priv fn begin_step(mut t: Tx, mut w: Doc, line: OrderLine, dir: OrderDirection) -> Doc fails { Fault } {
+    let operation_id = line.operation(dir)
+    if (try t.get("order_step",operation_id)).is_ok() { fail conflict("operation already reserved") }
+    let target = line.target_cfs_uri
+    if t.get("order_lock",target)?.text("work_item_id") != w.text("id") { fail conflict("target is not reserved") }
+    let local = local_line(line)
+    let step = OrderStep {
+        operation_id:operation_id.clone(), work_item_id:w.require("id")?, item_code:line.item_code.clone(),
+        direction:dir, actor:t.who.actor.clone(), phase:.Sending, started:t.now, deadline:t.now + ORDER_DEADLINE,
+        prior:t.get("order_target",target) ?? Doc {}, prior_node:t.get("node",target) ?? Doc {}
+    }
+    if line.plan.provisioner == .RoleGrant && dir == .Apply {
+        let hours = parse(line.service_characteristics_json)?.read<u64>("duration_hours")?
+        if hours == 0 || hours > 24 { fail invalid("invalid grant duration") }
+        step.expires_at = stamp(t.now + hours * 3600)
+    }
+    let out = field("action",if local { "progress" } else { "dispatch" })
+    out.set("operation_id",operation_id)
+    out.set("item_code",line.item_code)
+    out.set("order_work_item_id",step.work_item_id)
+    if local {
+        step.receipt = .Some(ProviderReceipt { operation_id:operation_id.clone(), outcome:.Applied, reference:target.clone() })
+        step.phase = .Recorded
+        step.observed_at = t.now
+    } else {
+        let b = active_binding(t,line.plan.connector_binding_id,line.plan.connector_binding_version)?
+        if b.text("execution_plane") != "CONTROL_PLANE" { fail conflict("order requires a control-plane connector") }
+        let payload = order_payload(t,w,line,step)?
+        let key = t.sign("order-lease",encode_parts([operation_id.clone(),t.who.actor.clone(),t.entropy.clone(),t.head()]))
+        step.lease_hash = digest(key)
+        out.set("lease",key)
+        out.set("deadline",stamp(step.deadline))
+        out.put("payload",payload)
+        out.put("provisioner",line.plan.provisioner)
+        out.set("connector_binding_id",b.require("id")?)
+        out.number("connector_binding_version",b.num("version"))
+        out.set("secret_ref_uri",b.text("secret_ref_uri"))
+        out.set("config_payload_json",b.text("config_payload_json"))
+    }
+    w.set("active_operation_id",operation_id)
+    let _ = write_step(mut t,step)
+    out
+}

@@ -1,0 +1,104 @@
+namespace openmsp
+
+/// A missing answer is an unknown effect. Only reviewed evidence can
+/// resolve it. Never turn expiry into permission to send the write again.
+priv fn freeze_order(mut t: Tx, mut w: Doc, mut step: OrderStep, reason: str) -> Doc fails { Fault } {
+    step.phase = .Review
+    step.review_reason = reason.clone()
+    let _ = write_step(mut t,step)
+    w.toggle("order_needs_review",true)
+    update_review_line(mut w,step,.Review)?
+    let _ = t.save("work_item",step.work_item_id,w)
+    let out = field("action","review")
+    out.set("operation_id",step.operation_id)
+    out.set("order_work_item_id",step.work_item_id)
+    out
+}
+
+priv fn verify_receipt(w: Doc, line: OrderLine, step: OrderStep, mut receipt: ProviderReceipt) fails { Fault } {
+    validate_observation(receipt)?
+    if receipt.operation_id != step.operation_id { fail conflict("provider operation mismatch") }
+    if step.direction == .Reverse && receipt.outcome != .Applied { return }
+    if line.plan.provisioner == .RoleGrant && step.direction == .Apply && receipt.outcome == .Applied {
+        if receipt.requester_pseudonym_id != w.text("requester_pseudonym_id") || receipt.expires_at != step.expires_at {
+            // A confirmed grant with the wrong subject or expiry must be reversed.
+            receipt.outcome = .Partial
+        }
+    }
+}
+
+priv fn report_order(mut t: Tx, q: Doc, manual: bool) -> Doc fails { Fault } {
+    let receipt = q.read<ProviderReceipt>("receipt")?
+    let row = t.get("order_step",receipt.operation_id)?
+    let step = row.read<OrderStep>("step")?
+    let w = work_by_ref(t,step.work_item_id)?
+    let line = matching_line(w,step)?
+    verify_receipt(w,line,step,mut receipt)?
+    if manual {
+        if step.actor == t.who.actor { fail denied() }
+        row.check_version(q)?
+        if step.phase != .Review { fail conflict("step does not require reconciliation") }
+        let reference = q.require("evidence_reference")?
+        if reference.len() > 512 { fail invalid("evidence reference too long") }
+        step.reviewed_by = t.who.actor.clone()
+        step.evidence_reference = reference
+        if q.flag("retain_applied") {
+            return record_retention(mut t,mut w,mut step,line,receipt)?
+        }
+        if receipt.outcome == .Unknown || (step.direction == .Reverse && receipt.outcome != .Applied) {
+            fail invalid("confirm the provider effect or leave it under review")
+        }
+    } else {
+        if step.actor != t.who.actor || step.lease_hash.is_empty() ||
+            !std.crypto.ct_eq(step.lease_hash,digest(q.require("lease")?)) { fail denied() }
+        if !step.reviewed_by.is_empty() || step.deadline <= t.now { fail conflict("reservation expired") }
+        if step.phase != .Sending {
+            if step.receipt == .Some(receipt) { return field("phase",step.phase) }
+            fail conflict("provider outcome already recorded")
+        }
+    }
+    if w.text("active_operation_id") != step.operation_id { fail conflict("order moved on") }
+    step.receipt = .Some(receipt.clone())
+    step.observed_at = t.now
+    if receipt.outcome == .Unknown || (step.direction == .Reverse && receipt.outcome != .Applied) {
+        return freeze_order(mut t,mut w,mut step,"provider outcome needs independent evidence")?
+    }
+    step.phase = .Recorded
+    let _ = write_step(mut t,step)
+    if manual {
+        w.remove("order_needs_review")
+        update_review_line(mut w,step,if step.direction == .Apply { .InProgress } else { .Reversing })?
+        let _ = t.save("work_item",step.work_item_id,w)
+    }
+    field("phase",step.phase)
+}
+priv fn update_review_line(mut w: Doc, step: OrderStep, state: ItemStatus) fails { Fault } {
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    for line in mut lines {
+        if line.operation(step.direction) == step.operation_id { line.item_state = state }
+    }
+    w.put("order_items",lines)
+}
+
+/// Accepting a known, retained effect is distinct from confirming a reversal.
+/// Unknown outcomes keep their reservation until independent evidence arrives.
+priv fn record_retention(mut t: Tx, mut w: Doc, mut step: OrderStep, line: OrderLine, receipt: ProviderReceipt) -> Doc fails { Fault } {
+    if step.direction != .Reverse || receipt.outcome != .Rejected ||
+        w.text("active_operation_id") != step.operation_id || !cancellation_pending(w) {
+        fail conflict("require a confirmed refusal to reverse the active operation")
+    }
+    let apply = load_step(t,line.operation(.Apply))?
+    let original = apply.receipt ?? fail conflict("missing apply receipt")
+    if apply.phase != .Published || original.outcome != .Applied { fail conflict("partial effects need recovery") }
+    step.phase = .Published
+    step.receipt = .Some(receipt.clone())
+    step.observed_at = t.now
+    step.published_at = t.now
+    let _ = write_step(mut t,step)
+    update_review_line(mut w,step,.CompensationFailed)?
+    w.remove("order_needs_review")
+    w.remove("active_operation_id")
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    finish_order(mut t,mut w,lines,.CompensationFailed,"Provider could not reverse all changes")?
+    field("phase",step.phase)
+}

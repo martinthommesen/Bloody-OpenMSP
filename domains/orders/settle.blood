@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv fn order_move_to(mut t: Tx, mut w: Doc, state: WorkStatus, reason: str) fails { Fault } {
+    move_work(mut t,mut w,state,.Fulfillment,field("status_change_reason",reason))?
+    update_timers(t,mut w)?
+}
+
+priv fn save_order(mut t: Tx, w: Doc, lines: Vec<OrderLine>) -> Doc {
+    let row = w.clone()
+    row.put("order_items",lines)
+    t.save("work_item",w.text("id"),row)
+}
+
+priv fn finish_order(mut t: Tx, mut w: Doc, lines: Vec<OrderLine>, result: WorkStatus, reason: str) fails { Fault } {
+    order_move_to(mut t,mut w,result,reason)?
+    unlock_order(mut t,w,lines)?
+    let _ = save_order(mut t,w,lines)
+}
+
+priv fn cancellation_pending(w: Doc) -> bool {
+    w.text("lifecycle_state") == "PENDING_CANCELLATION"
+}
+
+priv fn stop_unstarted(mut lines: Vec<OrderLine>) {
+    for line in mut lines {
+        if line.item_state == .Acknowledged { line.item_state = .Cancelled }
+    }
+}
+
+priv fn cancel_request(mut t: Tx, mut w: Doc, q: Doc) -> Doc fails { Fault } {
+    w.check_version(q)?
+    let reason = q.require("reason")?
+    let state = lifecycle(w)?.state
+    if state.terminal() || cancellation_pending(w) { fail conflict("order has ended or is already cancelling") }
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    stop_unstarted(mut lines)
+    if state == .InProgress {
+        order_move_to(mut t,mut w,.PendingCancellation,reason)?
+        return field("work_item",save_order(mut t,w,lines))
+    }
+    finish_order(mut t,mut w,lines,.Cancelled,reason)?
+    field("work_item",t.get("work_item",w.text("id"))?)
+}
+
+priv fn progress_result(w: Doc) -> Doc {
+    let result = field("action","progress")
+    result.set("order_work_item_id",w.text("id"))
+    result
+}
+
+priv fn reject_order(mut t: Tx, mut w: Doc, mut lines: Vec<OrderLine>, reason: str) -> Doc fails { Fault } {
+    for line in mut lines { line.item_state = .Rejected }
+    finish_order(mut t,mut w,lines,.Rejected,reason)?
+    progress_result(w)
+}
+
+priv fn reversal_index(lines: Vec<OrderLine>) -> Option<u64> {
+    for n in 0..lines.len() {
+        let index = lines.len() - 1 - n
+        let line = lines[index]
+        if (line.item_state is .Completed | .Partial) && line.order_action != .NoChange { return .Some(index) }
+    }
+    .None
+}
+
+priv fn settle_order(mut t: Tx, mut w: Doc, mut lines: Vec<OrderLine>) -> Doc fails { Fault } {
+    if cancellation_pending(w) {
+        stop_unstarted(mut lines)
+        if reversal_index(lines).is_none() && !w.has("active_operation_id") {
+            finish_order(mut t,mut w,lines,.Cancelled,"No outstanding provider changes")?
+            return progress_result(w)
+        }
+    } else {
+        let statuses: Vec<ItemStatus> = []
+        for line in lines { statuses.push(line.item_state) }
+        if settled_order(statuses) is .Some(outcome) {
+            finish_order(mut t,mut w,lines,outcome,"Fulfillment finished")?
+            return progress_result(w)
+        }
+    }
+    let _ = save_order(mut t,w,lines)
+    progress_result(w)
+}
+
+priv fn publish_step(mut t: Tx, mut w: Doc, mut lines: Vec<OrderLine>, mut step: OrderStep) -> Doc fails { Fault } {
+    if step.phase != .Recorded || w.text("active_operation_id") != step.operation_id { fail conflict("outcome is not ready") }
+    let receipt = step.receipt ?? fail conflict("missing provider outcome")
+    let line = matching_line(w,step)?
+    let next = ItemStatus.Completed
+    match receipt.outcome {
+        .Applied => {
+            publish_target(mut t,line,step,receipt)?
+            if step.direction == .Reverse { next = .Compensated }
+        }
+        .Partial => {
+            next = .Partial
+            if !cancellation_pending(w) { order_move_to(mut t,mut w,.PendingCancellation,"Provider could not fulfill the complete request")? }
+        }
+        .Rejected => {
+            next = .Failed
+            if reversal_index(lines).is_some() && !cancellation_pending(w) {
+                order_move_to(mut t,mut w,.PendingCancellation,"Provider declined a dependent request")?
+            }
+            stop_unstarted(mut lines)
+        }
+        .Unknown => fail conflict("unknown outcome requires review")
+    }
+    for item in mut lines {
+        if item.item_code == line.item_code { item.item_state = next }
+    }
+    step.phase = .Published
+    step.published_at = t.now
+    let _ = write_step(mut t,step)
+    w.remove("active_operation_id")
+    settle_order(mut t,mut w,mut lines)?
+}
