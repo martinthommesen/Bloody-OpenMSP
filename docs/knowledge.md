@@ -29,7 +29,7 @@ Set one weight to zero to disable that channel. Keep at least one positive. For 
 1. Check article ownership, reader audience and any kind filter before scoring. Split text at non-alphanumeric Unicode scalars, apply simple case folding and ignore a [small English stop list](../domains/knowledge/features.blood).
 2. Count distinct matching words in the title and body. Separately count distinct three-scalar sequences within words. Each field needs at least 35% of the query's distinct triples and at least two matches, or one if the query has only one. Both channels multiply title evidence by four and add body evidence.
 3. Rank each channel independently. Tied strengths share a rank. For each positive rank, add `floor(1,000,000,000 × weight / (rank_constant + rank))` to `similarity_score`. A zero rank contributes nothing. The score orders results for one query. It has no probability interpretation.
-4. Sort by descending score, then ascending article ID before limiting. Quote near the strongest matching body word. A title-only match can return the beginning of the body.
+4. Sort by descending score, then ascending article ID before limiting. Quote near the longest exact body match in UTF-8 bytes when the lexical channel finds one. Otherwise, if the body meets the spelling threshold, choose the word with the most distinct matching triples. The first word wins a tie. Count each triple once per word for this choice and once per field for ranking. A title-only match can return the beginning of the body.
 
 A query may contain up to 1,024 UTF-8 bytes. Search defaults to 20 results for omitted or zero `top_k` and caps it at 50. An empty search returns recent articles by update time, then ID, with zero scores. Intent requires a nonempty utterance and returns up to three citations.
 
@@ -44,6 +44,8 @@ Staff can write `runbook`, `known_error`, `faq` and `postmortem` entries. The li
 | `PUBLIC_REQUESTER` | Requesters and staff |
 | `TENANT_INTERNAL` | Client staff, operators, administrators and the owner |
 | `MSP_INTERNAL` | Operators, administrators and the owner |
+
+To detach a source ticket, include `"source_work_item_id": null` with the article ID, current `expected_version` and edited content. The editor must still be able to read the linked ticket. Omitting the field preserves the link. An empty string is invalid. Replace the link with another visible ticket ID or clear the service list separately with `"related_cfs_uris": []`. A stale edit leaves the article unchanged.
 
 1. As the owner, use `GetKnowledgeEntry` on a local runbook or postmortem. Inspect `provider_draft` alongside the source. It replaces some lines containing private references with `[redacted]`.
 2. Manually remove customer names, infrastructure details, identifiers and secrets. The guard recognizes some markers such as `@`, `[subject:`, `{{pii:` and bearer tokens. A passing guard cannot establish that the text is safe.
@@ -74,7 +76,9 @@ The response recommends `SERVICE_ORDER` and includes `recommended_blueprint_id`,
 }
 ```
 
-Supply the full set of confirmed values as text at each step. The [catalog form parser](../domains/catalog/submission.blood) validates each one and returns the typed JSON object as `prefilled_fields_json`. Missing required fields remain in `remaining_required_fields`. Once complete, the response includes a `catalog_request` after read-only order checks. Review it with the requester. Submit that object separately to `CreateWorkItem` alongside `tenant_id` and a new `idempotency_key`. Normal authorization, revision checks, admission and [order processing](orders.md) still apply.
+Supply the full set of confirmed values as text at each step. Omit the key for an unselected optional field. For a choice between `""` and `"east"`, both strings are explicit values. A dash is invalid unless the schema lists it. Browser placeholders have no special meaning in `confirmed_selection`. Supplying `value_mode` there returns 400.
+
+The [catalog parser](../domains/catalog/submission.blood) validates each one and returns the typed JSON object as `prefilled_fields_json`. Missing required fields remain in `remaining_required_fields`. Once complete, the response includes a `catalog_request` after read-only order checks. Review it with the requester. Submit that object separately to `CreateWorkItem` alongside `tenant_id` and a new `idempotency_key`. Normal authorization, revision checks, admission and [order processing](orders.md) still apply.
 
 The router matches visible published offerings by exact key, title words, key words, a small alias list, then description overlap. A candidate must still be listed and have a supported fulfillment plan. The router examines up to 256 in-scope published catalog revisions with up to 2 MiB of titles and descriptions. If it reports that limit, browse the catalog directly.
 
@@ -89,7 +93,7 @@ After [setting up Blood](../README.md#build), run the focused native tests and [
 ```sh
 blood check --all-errors
 blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/knowledge tests/state/knowledge_*.blood tests/workspace/article.blood tests/state/workspace.blood --engine native
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/knowledge tests/state/knowledge_*.blood tests/workspace/article.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
 ```
 
 The models call the production commands, require exhaustive `Proved` verdicts and assert exact counts for their finite inputs.
@@ -98,8 +102,10 @@ The models call the production commands, require exhaustive `Proved` verdicts an
 | --- | --- | ---: | ---: |
 | [ArticleBoundary](../tests/state/knowledge_access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
 | [ArticlePublication](../tests/state/knowledge_publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
-| [ArticleRanking](../tests/state/knowledge_ranking.blood) | Four weight choices × spelling × script × result limit. Search and intent agree on bounded UTF-8 citations. | 32 | 224 |
+| [ArticleRanking](../tests/state/knowledge_ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
 | [RetrievalBoundary](../tests/state/knowledge_settings.blood) | Ten request shapes × two commands. Both validate settings without changing data. | 20 | 220 |
-| [Recommendation](../tests/state/knowledge_intent.blood) | Ten offering states × four utterances × confirmation. Only a current, supported, unambiguous choice accepts the pinned input. | 80 | 1,200 |
+| [Recommendation](../tests/state/knowledge_intent.blood) | Ten offering states × four utterances × five confirmation cases. Only a current, supported, unambiguous choice accepts valid pinned input. | 200 | 3,600 |
+| [ConfirmedChoices](../tests/state/knowledge_choices.blood) | Four choice lists × six supplied or omitted values × required or optional. Ready drafts retain each explicit value through ordering and retry. | 48 | 432 |
+| [ArticleSource](../tests/state/knowledge_detach.blood) | Seven source edits × two roles × current or stale version. Only a current, authorized edit can unlink a ticket. Omitted service links survive. | 28 | 224 |
 
 These proofs cover the declared data and actions. They do not measure retrieval accuracy on real customer text, guarantee removal of sensitive details or prove correctness for arbitrary languages and catalogs.
