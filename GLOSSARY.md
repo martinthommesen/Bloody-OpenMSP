@@ -12,7 +12,11 @@ A provider operates services for separate tenants. The same terms apply to the c
 | Assertion | A sourced observation about a graph node or relation with a validity interval |
 | Blueprint | A versioned catalog or process definition. Orders retain their selected revision |
 | Work item | A ticket, service order, change or problem with its own lifecycle, audience and revision |
-| Lease | A time-limited claim on a task that can expire or be reassigned |
+| Execution | One agent run gathering evidence and proposing actions for one work item |
+| Action | A proposed tool call whose exact input, authority and destination are reviewed together |
+| Review | A time-limited request for an independent decision on an action or temporary support access |
+| Lease | A time-limited right to process a task. A lost mutation lease requires reconciliation |
+| Reconciliation | Recording what an external provider actually did after an uncertain outcome |
 | Receipt | A saved outcome bound to a command, caller and idempotency key |
 | Audit seal | A sequence and entry hash identifying a committed change in a tenant journal |
 

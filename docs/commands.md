@@ -25,6 +25,7 @@ Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` fie
 | --- | --- |
 | `read_only` | No receipt. Repeat the query to get current data. |
 | `no_receipt` | Keys are rejected. Check the state of the lease, provisioning record or action first. |
+| `require_key` | A key is mandatory. Retrying a tool proposal returns its original decision. Use `GetAgentAction` for the current state. |
 | `replay` | A matching key and body recover the saved result, including the original version and consistency position. |
 | `omit_secret` | Same replay behavior. One-time credentials are omitted and `secret_omitted` is true when that happened. Revoke or replace a lost credential. |
 

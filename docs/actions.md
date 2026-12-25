@@ -1,0 +1,43 @@
+# Authorize an agent action
+
+An execution gathers evidence for one ticket. A worker proposes a tool, a typed input and an optional confidence. OpenMSP decides whether to refuse, wait for a person or allow automatic dispatch. A vote never carries a worker credential. A single durable action moves from review to one tenant-bound worker or edge zone.
+
+## Try a supervised change
+
+Use an empty, private database with `OPENMSP_DB` and `OPENMSP_SECRET` as described in [setup](../README.md#try-a-private-local-database). Stop before creating a tenant. These commands require `jq`. The local operator plays both requester and proposer. The example uses synthetic targets. It cannot send a remote change without an independently configured worker.
+
+```sh
+./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme","default_autonomy_tier":"TIER_1_SUPERVISED","autonomy_governance":{}}'
+./openmsp call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Queue delays"}'
+binding=$(./openmsp call RegisterConnectorBinding '{"tenant_id":"acme","connector_type":"cloud.kubernetes","name":"Staging","execution_plane":"CONTROL_PLANE","action_scope":{"tools":["k8s.scaleDeployment"],"target_uris":["sid:staging:queue"]}}' | jq -r .binding.id)
+run=$(./openmsp call CreateAgentExecution '{"tenant_id":"acme","work_item_id":"INC-1"}' | jq -r .execution.id)
+proposal=$(jq -nc --arg id "$run" --arg binding "$binding" '{tenant_id:"acme",agent_execution_id:$id,connector_binding_id:$binding,mcp_tool_name:"k8s.scaleDeployment",tool_input:{target_uris:["sid:staging:queue"],expected_revision:"4501",parameters:{replicas:3}},idempotency_key:"change-1"}')
+./openmsp call EvaluateAgentAction "$proposal"
+./openmsp call ListApprovalRequests '{"tenant_id":"acme","status":"PENDING"}'
+```
+
+Start the [private workspace](../README.md#try-a-private-local-database) with the separate `ada` administrator. Open **Approvals**. Inspect the input, connector version, review reasons and unresolved target count. The example target has no projected impact, so independently verify it before acting. Supply a reason to approve or reject. Amending the replica count clears prior votes and disqualifies the editor. Another eligible person must vote.
+
+`ListAgentActions` returns the visible state. `GetAgentAction` takes an `agent_action_id` and lets the worker recover status after restart. Replay the exact proposal with its original key to recover the original result and action ID. A replay never claims the action.
+
+## Policy and amendments
+
+- [Tool registry](../domains/actions/tools.blood) associates every accepted name with its risk and exact connector family. A binding must opt into an `action_scope` with nonempty unique tools and exact target URIs. No wildcards. The provider must derive the physical target from the authorized URI, ignore any alternative selectors and enforce the expected revision atomically. Only provision peers that honor that contract. Never put credentials in tool parameters, traces or evidence.
+- [Governance](../domains/actions/governance.blood) defines the tenant limits. The live tenant, pinned and current blueprint, and execution caps can only reduce authority. A missing governance object refuses all tools. `DISABLED` permits none, `TIER_0_OBSERVE` permits reads, and `TIER_1_SUPERVISED` requires human review for mutations. `TIER_2_CATALOG_AUTOPILOT` can automate eligible catalog changes outside production. `TIER_3_AUTONOMOUS` can automate eligible state changes. Pod deletion always requires human review.
+- [Policy decisions](../domains/policy.blood) use impact, sensitive services, protected targets, freezes, model confidence, trust and hourly spend. An execution starts with untrusted input by default. Explicit denials take precedence. A missing confidence threshold or budget disables unattended writes. Each automatic mutation reserves at least one unit for an hour, even if cancelled. A claim excludes its own reservation when rechecking the limit.
+- [Approval](../domains/approvals.blood) requires an independent actor, `expected_version` and `expected_payload_digest`. Supply `approved` and `decision_reason`, or only `modified_input` to amend. The payload digest covers OpenMSP's ordered JSON representation, including the target revision. The stored proposal separately pins the tool, binding, impact and quorum. A production cosign requires distinct provider and client voters. A client or tenant administrator counts as the client. An operator or owner counts as the provider.
+- Default windows are 3,600 seconds for review, 300 seconds for dispatch and 60 seconds per lease. Set `review_seconds`, `dispatch_seconds` and `lease_seconds` on `autonomy_governance`. All end instants are exclusive. Changes in reviewed policy facts or binding revision require a fresh proposal. Cancel the obsolete execution if a pending vote can no longer succeed.
+
+## Worker contract
+
+A control worker uses `ClaimAgentAction`, `HeartbeatAgentAction` and `ReportAgentAction`. A zone principal uses `PollEdgeTask`, `HeartbeatEdgeTask` and `CompleteEdgeTask`. Pass a `bindings` array of objects with `id` and `version` on claim. Both planes use the [same queue](../domains/actions/dispatch.blood). `openmsp.discoverTopology` is the sole local lookup. It requires targets only, completes in the claim transaction and returns no lease.
+
+Only the authenticated holder receives a remote lease. Keep it private. Heartbeat and report require `agent_action_id` and `lease`. A report also carries a `receipt` with the matching `agent_action_id`, an `outcome` of `SUCCEEDED`, `FAILED` or `UNKNOWN`, an evidence reference and an optional safe summary. Stop work if the heartbeat requests cancellation. Already transmitted changes can still take effect.
+
+An expired lease, unknown outcome or cancellation in flight means `REVIEW`. Never resend it automatically. A different administrator verifies the provider log and calls `ReconcileAgentAction` with the action ID, expected version, reason and definitive receipt. The requester and reporting worker cannot reconcile their own operation. See [evidence handling](../domains/actions/evidence.blood).
+
+## Temporary support access
+
+When `require_jit_for_msp` is true, owners and operators need an active lease. `RequestJitElevation` takes a `verified_work_item_id`, `duration_seconds` and `justification`. The default `CLIENT_CUSTOMER_LOCKBOX` needs a client decision. `MSP_PEER_DUAL_CONTROL` requires an independent internal reviewer. An administrator can review a request when no other provider has access. `SELF_SERVICE_TICKET_VERIFIED` immediately grants the requested period for an active ticket. Set a shorter `max_jit_duration_secs` than the default hour where possible.
+
+Elevation permits the actor's usual tenant-wide role while the ticket is active. The ticket is the justification. It does not restrict access to just that row. Revoke with `RevokeJitElevation`. Closing work cancels pending requests and removes its leases, even after a reopen. Live policy and expiry are checked on reads, writes and cross-tenant swarm access.
