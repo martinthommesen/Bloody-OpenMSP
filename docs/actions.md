@@ -4,6 +4,8 @@ An execution gathers evidence for one ticket. A worker proposes a tool, a typed 
 
 A tool can resolve its incident only through a [reviewed recovery](recovery.md) that pins the current work and alarms.
 
+Pass a visible incident’s stable ID or display key such as `INC-1` as `work_item_id` when creating an execution or filtering executions, actions and approvals. Omit the filter to list all visible records. To check the link on a detail read or cancellation, supply the reference alongside `agent_execution_id`. A cancellation also requires that execution’s current `expected_version`. Returned records always use the stable work ID.
+
 ## Try a supervised change
 
 Use an empty, private database with `OPENMSP_DB` and `OPENMSP_SECRET` as described in [setup](../README.md#try-a-private-local-database). Stop before creating a tenant. These commands require `jq`. The local operator plays both requester and proposer. The example uses synthetic targets. It cannot send a remote change without an independently configured worker.
