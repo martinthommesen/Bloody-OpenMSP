@@ -26,7 +26,11 @@ POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For e
 
 Omitting `data.severity` selects warning. Explicit values must be known. In descending order the accepted labels are `critical|p1|page`, `major|high|error|p2`, `minor|medium|p3`, `warning|warn|low|p4|p5`, `indeterminate` and `cleared|ok|resolved`. Unknown values return 400 without an alarm or notification.
 
-A successful ingestion returns 202 and an alarm id. A retry from the same principal with the same source and event id reuses its receipt. A different payload that changes the command with the same id conflicts. To clear the condition, send a **new** event id, retain the source and subject and set `data.cleared` to true. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
+A successful ingestion returns 202 and an alarm id. A retry from the same principal with the same source and event id reuses its receipt. A different payload that changes the command with the same id conflicts. To clear the condition, send a **new** event id, retain the source and subject and set `data.cleared` to true. A missing `data.sidUri` selects the subject. Repeating that same value in `data.sidUri` identifies the [same condition](../tests/state/condition_identity.blood). For a distinct resource, send the same `data.sidUri` again when clearing. A supplied subject or resource must be a nonempty string. Without either, the event type distinguishes conditions at a source. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
+
+For direct `IngestAlarm` calls, an active fingerprint is scoped to its source. Keep its resource and connector fixed until it clears. Use a different fingerprint for an independent condition. A known resource alias and its canonical name select the same maintenance window and active incident. Clear all linked alarms before retargeting a ticket.
+
+`ClearAlarm`, a report of state `CLEARED` and a report of severity `CLEARED` set both alarm fields to `CLEARED` and resolve its open pages. The incident retains its own severity and lifecycle. To change either, review and edit the ticket itself.
 
 ## Integrate a service client
 

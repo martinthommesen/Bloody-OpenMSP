@@ -18,7 +18,12 @@ priv fn maintenance(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         if row.flag("tenant_wide") {
             if kind != "CHANGE_FREEZE" || !targets.is_empty() { fail invalid("only untargeted freezes may be tenant wide") }
         } else if targets.is_empty() { fail invalid("targets required") }
-        for uri in targets { if !uri.starts_with("sid:") || uri.contains(" ") { fail invalid("invalid SID URI") } }
+        for i in 0..targets.len() {
+            let uri = canonical(t,targets[i])
+            if !uri.starts_with("sid:") || uri.contains(" ") { fail invalid("invalid SID URI") }
+            targets[i] = uri.clone()
+        }
+        row.put("affected_sid_uris",targets)
         if id.is_empty() {
             id = t.id("window")
             row.set("created_by_pseudonym_id", t.who.actor)
@@ -30,7 +35,7 @@ priv fn maintenance(mut t: Tx, q: Doc) -> Doc fails { Fault } {
 priv fn active_window(t: Tx, kind: str, uri: str) -> str fails { Fault } {
     for w in t.all("window") {
         if w.has("cancelled_at") || w.text("window_kind") != kind || t.now < w.time("starts_at")? || t.now >= w.time("ends_at")? { continue }
-        if w.flag("tenant_wide") || w.strings("affected_sid_uris").contains(uri) { return w.text("id") }
+        if w.flag("tenant_wide") || w.strings("affected_sid_uris").contains(canonical(t,uri)) { return w.text("id") }
     }
     ""
 }
@@ -39,7 +44,7 @@ priv fn correlate_alarm(mut t: Tx, alarm: Doc) -> str fails { Fault } {
     let resource = alarm.text("affected_resource_uri")
     let best = Doc {}
     for w in t.all("work_item") {
-        if w.text("kind") == "TROUBLE_TICKET" && !resource.is_empty() && w.text("primary_resource_uri") == resource && !terminal(w.text("lifecycle_state")) {
+        if w.text("kind") == "TROUBLE_TICKET" && !resource.is_empty() && canonical(t,w.text("primary_resource_uri")) == resource && !terminal(w.text("lifecycle_state")) {
             if !best.has("id") || w.num("priority") < best.num("priority") { best = w.clone() }
         }
     }
@@ -53,7 +58,26 @@ priv fn correlate_alarm(mut t: Tx, alarm: Doc) -> str fails { Fault } {
     insert_work(mut t,ticket)?.text("id")
 }
 
-priv fn ingest_alarm(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+priv fn close_condition(mut t: Tx,mut a: Doc) fails { Fault } {
+    a.set("cleared_at",stamp(t.now))
+    a.set("alarm_state","CLEARED")
+    a.set("perceived_severity","CLEARED")
+    if a.has("id") { resolve_pages(mut t,"alarm_id",a.text("id"))? }
+}
+
+/// Normalize a target once, before choosing its fingerprint or checking a
+/// maintenance window. Omitted targets on an update keep their current value.
+priv fn alarm_input(t: Tx,input: Doc) -> Doc fails { Fault } {
+    let q = input.clone()
+    if q.has("affected_resource_uri") {
+        let uri = canonical(t,q.require("affected_resource_uri")?)
+        q.set("affected_resource_uri",uri)
+    }
+    q
+}
+
+priv fn ingest_alarm(mut t: Tx, input: Doc) -> Doc fails { Fault } {
+    let q = alarm_input(t,input)?
     let source = q.text("source_connector_binding_id")
     for id in [source.clone(), q.text("connector_binding_id")] {
         if !id.is_empty() && !t.get("binding", id)?.flag("enabled") { fail conflict("disabled connector") }
@@ -72,18 +96,21 @@ priv fn ingest_alarm(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     }
     let previous = a.clone()
     let existing = a.has("id")
-    if !existing {
+    if existing {
+        for key in ["connector_binding_id","affected_resource_uri"] {
+            if q.has(key) && q.text(key) != a.text(key) { fail conflict("active alarm target changed") }
+        }
+    } else {
         a.set("raised_at", stamp(t.now))
         a.set("ack_state", "UNACKNOWLEDGED")
         a.set("dedup_fingerprint", fp)
     }
     a.merge(q, "external_alarm_id connector_binding_id source_connector_binding_id alarm_type perceived_severity probable_cause specific_problem affected_resource_uri")
+    a.set("perceived_severity",severity)
     let window = active_window(t,"SUPPRESS_ALARMS",a.text("affected_resource_uri"))?
     a.set("suppressed_by_maint_id", window)
     if severity == "CLEARED" || q.text("alarm_state") == "CLEARED" {
-        a.set("cleared_at", stamp(t.now))
-        a.set("alarm_state", "CLEARED")
-        if existing { resolve_pages(mut t,"alarm_id",a.text("id"))? }
+        close_condition(mut t,mut a)?
     } else {
         a.set("alarm_state", if existing { "UPDATED" } else { "RAISED" })
         let linked = t.get("work_item",a.text("work_item_id")) ?? Doc {}
@@ -105,7 +132,8 @@ priv fn alarms(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if t.op == .IngestAlarm { return ingest_alarm(mut t, q)? }
     if t.op == .ListAlarms {
         let states = q.strings("states")
-        let rows = t.all("alarm").filter { a => matches(a, q, "work_item_id affected_resource_uri") && (states.is_empty() || states.contains(a.text("alarm_state"))) }
+        let filter = alarm_input(t,q)?
+        let rows = t.all("alarm").filter { a => matches(a, filter, "work_item_id affected_resource_uri") && (states.is_empty() || states.contains(a.text("alarm_state"))) }
         return page("alarms", rows, q)?
     }
     let id = q.require("alarm_id")?
@@ -113,10 +141,8 @@ priv fn alarms(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let a = t.review("alarm", id, q)?
     if a.text("alarm_state") == "CLEARED" { fail conflict("alarm already cleared") }
     if t.op == .ClearAlarm {
-        a.set("alarm_state", "CLEARED")
-        a.set("cleared_at", stamp(t.now))
+        close_condition(mut t,mut a)?
         a.set("clear_reason", q.text("clear_reason"))
-        resolve_pages(mut t,"alarm_id",id)?
     } else if q.read<bool>("acknowledged")? {
         a.set("ack_state", "ACKNOWLEDGED")
         a.set("ack_actor_pseudonym_id", t.who.actor)

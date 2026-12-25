@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AlarmResolutionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ConditionUpdate { Repeat, Retarget, Distinct, State, Severity, Command }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmResolutionCase {
+    priv change: ConditionUpdate = .Repeat
+    priv aliased: bool = false
+    priv window: bool = false
+    priv expired: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmResolutionStep { Aliased, Window, Expired, Edit(ConditionUpdate) }
+
+impl verify.Named<AlarmResolutionStep> for AlarmResolutionModel {
+    fn action_name(_m: Self,a: AlarmResolutionStep) -> str { std.text.show(a) }
+}
+
+
+priv fn check_alarm_target(s: AlarmResolutionCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    if s.window { let _ = database_window(mut t,s.aliased)? }
+    else { let _ = apply_mapping(mut t,"sid:database")? }
+    if s.expired { t.now += 30 }
+    let suppressed = s.window && !s.expired
+    let uri = if s.aliased { "db-alias" } else { "sid:database" }
+    let input = disk_issue(uri,"site")
+    let first = commit_test(mut t,.IngestAlarm,input)?
+    let alarm = first.child("alarm")
+    let id = alarm.require("id")?
+    if first.flag("suppressed_by_maintenance") != suppressed || alarm.text("affected_resource_uri") != "sid:database" { return false }
+    if suppressed != t.all("work_item").is_empty() { return false }
+    let prior = std.json.encode(t.data)
+    if !suppressed {
+        let wrong = field("work_item_id",alarm.require("work_item_id")?)
+        wrong.set("primary_resource_uri","sid:different")
+        wrong.number("expected_version",1)
+        if (try commit_test(mut t,.UpdateWorkItem,wrong)).is_ok() || prior != std.json.encode(t.data) { return false }
+    }
+    let updated = input.clone()
+    updated.set("affected_resource_uri",if s.aliased { "sid:database" } else { "db-alias" })
+    match s.change {
+        .State => updated.set("alarm_state","CLEARED")
+        .Severity => updated.set("perceived_severity","CLEARED")
+        .Command => {
+            updated = field("alarm_id",id)
+            updated.number("expected_version",alarm.num("version"))
+        }
+        .Retarget | .Distinct => {
+            updated.set("affected_resource_uri","sid:other")
+            if s.change == .Distinct { updated.set("dedup_fingerprint","other") }
+        }
+        .Repeat => {}
+    }
+    let op = if s.change == .Command { Operation.ClearAlarm } else { Operation.IngestAlarm }
+    let result = commit_test(mut t,op,updated) catch {
+        e => return s.change == .Retarget && e.status == 409 && prior == std.json.encode(t.data)
+    }
+    if s.change == .Retarget { return false }
+    let saved = result.read<Doc>("alarm")?
+    if s.change == .Distinct {
+        return saved.text("id") != id && saved.text("work_item_id") != alarm.text("work_item_id") && t.all("alarm").len() == 2
+    }
+    if saved.text("id") != id || saved.text("work_item_id") != alarm.text("work_item_id") { return false }
+    let clear = s.change != .Repeat
+    if !suppressed {
+        let work = t.get("work_item",alarm.require("work_item_id")?)?
+        if work.text("severity") != "CRITICAL" || work.text("primary_resource_uri") != "sid:database" { return false }
+    }
+    saved.has("cleared_at") == clear && (saved.text("alarm_state") == "CLEARED") == clear &&
+        saved.text("perceived_severity") == (if clear { "CLEARED" } else { "CRITICAL" })
+}
+
+impl verify.Model<AlarmResolutionCase,AlarmResolutionStep> for AlarmResolutionModel {
+    fn init(_m: Self,mut out: Vec<AlarmResolutionCase>) { out.push(AlarmResolutionCase {}) }
+    fn actions(_m: Self,_s: AlarmResolutionCase,mut out: Vec<AlarmResolutionStep>) {
+        out.push(.Aliased)
+        out.push(.Window)
+        out.push(.Expired)
+        for change in ConditionUpdate.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: AlarmResolutionCase,a: AlarmResolutionStep) -> Option<AlarmResolutionCase> {
+        let next = s
+        match a {
+            .Aliased => next.aliased = !s.aliased
+            .Window => next.window = !s.window
+            .Expired => next.expired = !s.expired
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmResolutionCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_alarm_target(s) ?? false) { errors.push(verify.FailureId.invariant("AlarmResolution",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an active alarm retains its incident and a clear retires its severity" {
+    let spec = verify.spec<AlarmResolutionModel,AlarmResolutionCase,AlarmResolutionStep>(AlarmResolutionModel {})
+    let run = spec.try_explore(.{ name:"AlarmResolution",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 432
+}
