@@ -23,4 +23,6 @@ Each command below uses the version returned by the last one in a fresh tenant.
 
 The reason is visible to anyone who can read the item by default. Use `comment_visibility` to restrict a reason or comment. It is required for a nonempty `comment_md`. Restricted explanations stay on the scoped timeline. The workspace uses a public reason and offers a separate note field for internal conversation.
 
+An order with one failed or cancelled line ends when there is no remaining work. A worker can reject an order before starting it. Mixed completed and unsuccessful lines produce a partial result. A failed rollback stops the order for intervention. Finishing an order records the outcome, stops active clocks and resolves pages.
+
 See the [transition model](../tests/state/lifecycle.blood) and [operator scenarios](../tests/lifecycle.blood) to change these rules.
