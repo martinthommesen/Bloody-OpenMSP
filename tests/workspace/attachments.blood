@@ -1,0 +1,270 @@
+namespace openmsp
+
+priv const FILE_DETAIL: str = "/app/item?tenant=acme&id=INC-1"
+priv const TEST_BOUNDARY: str = "----test.Form-data_567"
+
+priv struct UploadExample {
+    priv csrf: str
+    priv key: str
+    priv filename: str = "report.log"
+    priv mime: str = "text/plain"
+    priv visibility: str = "PUBLIC_REQUESTER"
+    priv tenant: str = "acme"
+    priv item: str = "INC-1"
+    priv extra: str = ""
+    priv close: bool = true
+}
+
+priv fn multipart_example(example: UploadExample, data: [u8]) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    for (name,value) in [("action","upload"),("action_key",example.key.clone()),("id",example.item.clone()),
+        ("tenant",example.tenant.clone()),("visibility",example.visibility.clone()),("csrf",example.csrf.clone())] {
+        body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"$name\"\r\n\r\n$value\r\n")
+    }
+    body.push_str(example.extra)
+    body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${example.filename}\"\r\n")
+    body.push_str("Content-Type: ${example.mime}\r\n\r\n")
+    body.push_bytes(data)
+    if example.close { body.push_str("\r\n--$TEST_BOUNDARY--\r\n") }
+    body.into_vec()
+}
+
+priv fn send_file(cookie: str,example: UploadExample,data: [u8],origin: str = LOCAL_SITE) -> http.TestRes needs { http.App } {
+    let req = http.TestReq.post("/files").header("Origin",origin).header("Cookie",cookie)
+        .header("Content-Type","multipart/form-data; boundary=$TEST_BOUNDARY")
+        .body_bytes(multipart_example(example,data))
+    http.call_req(req)
+}
+
+priv fn file_server() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/workspace/files.db")?
+    s.keys.insert("staff-account",Principal { actor:"operator",tenant:"acme",role:.Operator })
+    s.keys.insert("other-account",Principal { actor:"another",tenant:"acme",role:.Requester })
+    let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Printer jam","requester_pseudonym_id":"client"}"#)?
+    let _ = test_owner(s,.CreateWorkItem,ticket)?
+    ticket.set("requester_pseudonym_id","another")
+    let _ = test_owner(s,.CreateWorkItem,ticket)?
+    s
+}
+
+priv fn file_example(page: str) -> UploadExample fails { Fault } {
+    let upload = page.split("id=\"attachment-upload\"").get(1) ?? fail missing("attachment form")
+    UploadExample { csrf:hidden_value(upload,"csrf")?,key:hidden_value(upload,"action_key")? }
+}
+
+priv fn file_href(page: str) -> str fails { Fault } {
+    let suffix = page.split("href=\"/files/objects/").get(1) ?? fail missing("download link")
+    "/files/objects/${suffix.split("\"")[0]}"
+}
+
+test "a requester uploads once, downloads under their identity and deletes the verified file" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+            let before = visit(FILE_DETAIL,cookie).body_text()?
+            assert before.contains("multipart/form-data") && !before.contains("MSP_INTERNAL")
+            let upload = file_example(before)?
+            upload.filename = "résumé & status.log"
+            let payload = "First line\r\n--${TEST_BOUNDARY}X\r\nLast line"
+            let saved = send_file(cookie,upload,payload)
+            assert saved.status == 303 && saved.header("location") == .Some(FILE_DETAIL)
+            assert send_file(cookie,upload,payload).status == 303
+            assert send_file(cookie,upload,"changed").status == 409
+            let after = visit(FILE_DETAIL,cookie).body_text()?
+            assert after.contains("résumé &amp; status.log")
+            let href = file_href(after)?
+            let file = visit(href,cookie)
+            assert file.status == 200 && file.body_text()? == payload
+            assert file.header("content-type") == .Some("application/octet-stream")
+            assert file.header("cache-control") == .Some("no-store")
+            assert file.header("x-content-type-options") == .Some("nosniff")
+            assert file.header("content-disposition") == .Some("attachment; filename*=UTF-8''r%C3%A9sum%C3%A9%20%26%20status.log")
+            let query = field("work_item_id","INC-1")
+            let rows = test_owner(s,.ListAttachments,query)?.items("attachments")
+            assert rows.len() == 1 && rows[0].text("upload_status") == "VERIFIED"
+            assert rows[0].num("byte_size") == payload.len() && rows[0].text("sha256_digest") == digest(payload)
+            assert rows[0].text("uploaded_by_pseudonym_id") == "client"
+            let staff = form_cookie(http.call_req(form_request("/login","key=staff-account")))?
+            assert visit(href,staff).status == 403
+            let public = file_href(visit(FILE_DETAIL,staff).body_text()?)?
+            assert visit(public,staff).body_text()? == payload
+            std.sim.ClockCtrl.advance(299000000000)
+            assert visit(href,cookie).status == 200
+            std.sim.ClockCtrl.advance(1000000000)
+            assert visit(href,cookie).status == 403
+            let page = visit(FILE_DETAIL,cookie).body_text()?
+            let refreshed = file_href(page)?
+            assert refreshed != href && visit(refreshed,cookie).body_text()? == payload
+            let remove = page.split("action=\"/files/delete\"").get(1) ?? fail missing("delete form")
+            let key = hidden_value(remove,"action_key")?
+            let id = hidden_value(remove,"id")?
+            let body = "action=delete&tenant=acme&id=$id&work_item_id=INC-1&csrf=${upload.csrf}&action_key=$key"
+            let deleted = http.call_req(form_request("/files/delete",body,cookie))
+            assert deleted.status == 303 && deleted.header("location") == .Some(FILE_DETAIL)
+            assert http.call_req(form_request("/files/delete",body,cookie)).status == 303
+            assert visit(refreshed,cookie).status == 404
+            assert test_owner(s,.ListAttachments,query)?.items("attachments").is_empty()
+            assert !visit(FILE_DETAIL,cookie).body_text()?.contains("résumé")
+            assert send_file(cookie,upload,payload).status == 404
+        }
+    }
+}
+
+test "signed object grants bind role and an expired staged upload cannot be confirmed" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Logs"}"#)?)?
+    let q = parse(r#"{"work_item_id":"INC-1","visibility":"PUBLIC_REQUESTER","filename":"a.txt","byte_size":3}"#)?
+    q.set("sha256_digest",digest("abc"))
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,q)?
+    let parts = intent.require("presigned_put_url")?.split("/")
+    let request = intent.only("attachment_id")
+    request.set("signature",parts[5])
+    request.set("expires",parts[4])
+    request.set("data","YWJj")
+    let role = t.who.role
+    t.who.role = .Operator
+    let before = std.json.encode(t.data)
+    assert (try commit_test(mut t,.PutAttachment,request)).is_err()
+    assert std.json.encode(t.data) == before
+    t.who.role = role
+    let _ = commit_test(mut t,.PutAttachment,request)?
+    t.now += 300
+    let pending = std.json.encode(t.data)
+    assert (try commit_test(mut t,.ConfirmAttachmentUpload,request)).is_err()
+    assert std.json.encode(t.data) == pending
+}
+
+test "multipart form rejects invalid fields, files and scopes before any attachment commits" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+            let example = file_example(visit(FILE_DETAIL,cookie).body_text()?)?
+            let q = field("work_item_id","INC-1")
+            let before = test_owner(s,.ListAttachments,q)?.ordered()
+            assert send_file(cookie,example,"ok","https://other.invalid").status == 403
+            let invalid = example.clone()
+            invalid.csrf = "wrong"
+            assert send_file(cookie,invalid,"ok").status == 403
+            invalid = example.clone()
+            invalid.tenant = "other"
+            assert send_file(cookie,invalid,"ok").status == 403
+            invalid = example.clone()
+            invalid.item = "INC-2"
+            assert send_file(cookie,invalid,"ok").status == 404
+            invalid = example.clone()
+            invalid.visibility = "TENANT_INTERNAL"
+            assert send_file(cookie,invalid,"ok").status == 403
+            invalid = example.clone()
+            invalid.close = false
+            assert send_file(cookie,invalid,"truncated").status == 400
+            invalid = example.clone()
+            invalid.extra = "--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"csrf\"\r\n\r\nextra\r\n"
+            assert send_file(cookie,invalid,"ok").status == 400
+            invalid = example.clone()
+            for name in ["../a.txt","x\\y.txt","bad%0D.txt","malformed\r\n.txt","active.html","unknown.exe","a.png"] {
+                invalid.filename = name.clone()
+                assert send_file(cookie,invalid,"ok").status == 400
+            }
+            invalid.filename = "a.png"
+            invalid.mime = "image/png"
+            assert send_file(cookie,invalid,"not a PNG").status == 400
+            assert send_file(cookie,example,"").status == 400
+            assert send_file(cookie,example,b"a\x00b").status == 400
+            assert send_file(cookie,example,b"ab\xffc").status == 400
+            assert send_file(cookie,example,"<script>example</script>").status == 400
+            assert send_file(cookie,example,std.text.repeat("x",1048577)).status == 400
+            assert test_owner(s,.ListAttachments,q)?.ordered() == before
+            assert send_file(cookie,example,"valid").status == 303
+        }
+    }
+}
+
+test "staff files respect the selected audience and linked ticket permissions on every download" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(s.clone()) } {
+            let staff = form_cookie(http.call_req(form_request("/login","key=staff-account")))?
+            let client = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+            let other = form_cookie(http.call_req(form_request("/login","key=other-account")))?
+            let page = visit(FILE_DETAIL,staff).body_text()?
+            assert page.contains("MSP_INTERNAL") && page.contains("TENANT_INTERNAL")
+            let upload = file_example(page)?
+            upload.filename = "diagram.png"
+            upload.mime = "image/png"
+            upload.visibility = "MSP_INTERNAL"
+            let binary = b"\x89PNG\r\n\x1a\n\x00\xff"
+            assert send_file(staff,upload,binary).status == 303
+            let own = visit(FILE_DETAIL,staff).body_text()?
+            let private_file = visit(file_href(own)?,staff)
+            assert private_file.status == 200 && private_file.body.view_of() == binary
+            assert !visit(FILE_DETAIL,client).body_text()?.contains("diagram.png")
+            let shared = file_example(own)?
+            assert send_file(staff,shared,"for requester").status == 303
+            let visible = visit(FILE_DETAIL,client).body_text()?
+            assert visible.contains("report.log") && !visible.contains("/files/delete")
+            let url = file_href(visible)?
+            assert visit(url,client).body_text()? == "for requester"
+            assert visit(url,other).status == 404
+            assert visit(url,"").status == 401
+            let id = test_owner(s,.ListAttachments,field("work_item_id","INC-1"))?.items("attachments")[1].require("id")?
+            let input = "action=delete&id=$id&work_item_id=INC-1&action_key=remove&csrf=${file_example(visible)?.csrf}"
+            assert http.call_req(form_request("/files/delete",input,client)).status == 403
+            let edit = parse(r#"{"work_item_id":"INC-1","expected_version":1,"visibility":"TENANT_INTERNAL"}"#)?
+            let _ = test_owner(s,.UpdateWorkItem,edit)?
+            assert visit(url,client).status == 404
+            assert visit(FILE_DETAIL,client).status == 404
+            assert visit(FILE_DETAIL,staff).body_text()?.contains("report.log")
+        }
+    }
+}
+
+test "staged transfers preserve binary bytes and require the matching authenticated principal" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(move s) } {
+            let bytes = b"\x89PNG\r\n\x1a\n\x00\xff"
+            let q = parse(r#"{"tenant_id":"acme","work_item_id":"INC-1","filename":"chart.png","visibility":"PUBLIC_REQUESTER","content_type":"image/png","idempotency_key":"stage"}"#)?
+            q.number("byte_size",bytes.len())
+            q.set("sha256_digest",std.enc.hex_32(std.crypto.sha256(bytes)))
+            let upload = http.TestReq.post("/rpc/CreateAttachmentUploadUrl").body_json(std.json.encode(q))
+            let intent = exchange(move upload,200).json<Doc>()?
+            let put = intent.require("presigned_put_url")?
+            let _ = exchange(http.TestReq.new(.Put,put).body_bytes(b"bad"),400)
+            let _ = exchange(http.TestReq.new(.Put,put).body_bytes(bytes),204)
+            let link = intent.only("attachment_id")
+            link.set("tenant_id","acme")
+            let body = std.json.encode(link)
+            let _ = exchange(http.TestReq.post("/rpc/CreateAttachmentDownloadUrl").body_json(body),404,TEST_CLIENT)
+            let _ = exchange(http.TestReq.post("/rpc/ConfirmAttachmentUpload").body_json(body),200)
+            let get = exchange(http.TestReq.post("/rpc/CreateAttachmentDownloadUrl").body_json(body),200).json<Doc>()?.require("presigned_get_url")?
+            let _ = exchange(http.TestReq.get(get),403,TEST_CLIENT)
+            let _ = exchange(http.TestReq.get(put),403)
+            assert http.call_req(http.TestReq.get(get)).status == 401
+            let out = exchange(http.TestReq.get(get),200)
+            assert out.header("Content-Type") == .Some("application/octet-stream")
+            assert out.header("Content-Disposition") == .Some("attachment; filename*=UTF-8''chart.png")
+            assert out.header("X-Content-Type-Options") == .Some("nosniff")
+            assert out.header("Cross-Origin-Resource-Policy") == .Some("same-origin")
+            assert out.header("Cache-Control") == .Some("no-store")
+            assert out.body.view_of() == bytes
+        }
+    }
+}
+
+test "the file route accepts one full MiB plus bounded browser framing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let s = file_server()?
+        provide { Web(move s) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+            let form = file_example(visit(FILE_DETAIL,cookie).body_text()?)?
+            let content = std.text.repeat("a",1048576)
+            let upload = send_file(cookie,form,content)
+            assert upload.status == 303
+            let href = file_href(visit(FILE_DETAIL,cookie).body_text()?)?
+            let file = visit(href,cookie)
+            assert file.status == 200 && file.body_text()? == content
+        }
+    }
+}

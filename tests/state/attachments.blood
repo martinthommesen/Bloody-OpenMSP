@@ -1,0 +1,123 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct FileAccessModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FileViewer { Uploader, Provider, TenantStaff, Requester, Stranger, NewRole, OtherTenant }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FileWindow { Live, LastSecond, Expired, PrivateWork, Removed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FileAccessCase {
+    priv audience: AttachmentAudience = .PublicRequester
+    priv viewer: FileViewer = .Uploader
+    priv window: FileWindow = .Live
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FileAccessStep { Share(AttachmentAudience), Switch(FileViewer), Change(FileWindow) }
+
+impl verify.Named<FileAccessStep> for FileAccessModel {
+    fn action_name(_m: Self,a: FileAccessStep) -> str { std.text.show(a) }
+}
+
+priv fn file_reader(v: FileViewer) -> Principal {
+    match v {
+        .Uploader => Principal { tenant:"acme",actor:"ada",role:.Admin }
+        .Provider => Principal { tenant:"acme",actor:"sam",role:.Operator }
+        .TenantStaff => Principal { tenant:"acme",actor:"lee",role:.Client }
+        .Requester => Principal { tenant:"acme",actor:"pat",role:.Requester }
+        .Stranger => Principal { tenant:"acme",actor:"someone",role:.Requester }
+        .NewRole => Principal { tenant:"acme",actor:"ada",role:.Operator }
+        .OtherTenant => Principal { tenant:"other",actor:"ada",role:.Admin }
+    }
+}
+
+priv fn file_request(path: str) -> Doc fails { Fault } {
+    let parts = path.split("/")
+    if parts.len() != 6 || parts[1] != "objects" { fail invalid("expected a signed object link") }
+    let q = field("tenant_id",parts[2])
+    q.set("attachment_id",parts[3])
+    q.set("expires",parts[4])
+    q.set("signature",parts[5])
+    q
+}
+
+priv fn check_file_access(s: FileAccessCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Files","requester_pseudonym_id":"pat"}"#)?)?
+    let upload = parse(r#"{"work_item_id":"INC-1","filename":"work.log","data":"YWJj","idempotency_key":"upload"}"#)?
+    upload.put("visibility",s.audience)
+    let result = commit_test(mut t,.UploadAttachment,upload)?
+    let file = result.only("attachment_id")
+    let download = commit_test(mut t,.CreateAttachmentDownloadUrl,file)?
+    let original = file_request(download.require("presigned_get_url")?)?
+    if std.json.encode(t.data.receipts).contains(original.require("signature")?) || std.json.encode(t.data.receipts).contains("YWJj") { return false }
+    match s.window {
+        .Live => {}
+        .LastSecond => t.now += 299
+        .Expired => t.now += 300
+        .PrivateWork => {
+            let q = parse(r#"{"work_item_id":"INC-1","visibility":"MSP_INTERNAL","expected_version":1}"#)?
+            let _ = commit_test(mut t,.UpdateWorkItem,q)?
+        }
+        .Removed => { let _ = commit_test(mut t,.DeleteAttachment,file)? }
+    }
+    let before = std.json.encode(t.data)
+    let retried = try commit_test(mut t,.UploadAttachment,upload)
+    if retried.is_ok() != (s.window != .Removed) { return false }
+    t.who = file_reader(s.viewer)
+    let provider = s.viewer is .Uploader | .Provider | .NewRole
+    let work = provider || ((s.viewer is .TenantStaff | .Requester) && s.window != .PrivateWork)
+    let visible = work && s.window != .Removed && (provider || s.audience == .PublicRequester ||
+        (s.viewer == .TenantStaff && s.audience == .TenantInternal))
+    let listing = try commit_test(mut t,.ListAttachments,field("work_item_id","INC-1"))
+    if listing.is_ok() != work { return false }
+    if listing.ok() is .Some(page) {
+        let rows = page.items("attachments")
+        if rows.len() != (if visible { 1u64 } else { 0u64 }) { return false }
+        if page.strings("deletable_attachment_ids").contains(file.require("attachment_id")?) != (provider && visible) { return false }
+        if visible {
+            let link = file_request(rows[0].require("presigned_get_url")?)?
+            if commit_test(mut t,.ReadAttachment,link)?.text("data") != "YWJj" { return false }
+        }
+    }
+    let old = try commit_test(mut t,.ReadAttachment,original)
+    if old.is_ok() != (s.viewer == .Uploader && !(s.window is .Removed | .Expired)) { return false }
+    if (try commit_test(mut t,.CreateAttachmentDownloadUrl,file)).is_ok() != visible { return false }
+    if std.json.encode(t.data) != before { return false }
+    let removed = try commit_test(mut t,.DeleteAttachment,file)
+    if removed.is_ok() != (provider && visible) { return false }
+    if removed.is_ok() { return t.all("blob").is_empty() && t.all("attachment").is_empty() }
+    std.json.encode(t.data) == before
+}
+
+impl verify.Model<FileAccessCase,FileAccessStep> for FileAccessModel {
+    fn init(_m: Self,mut out: Vec<FileAccessCase>) { out.push(FileAccessCase {}) }
+    fn actions(_m: Self,_s: FileAccessCase,mut out: Vec<FileAccessStep>) {
+        for level in AttachmentAudience.values() { out.push(.Share(level)) }
+        for viewer in FileViewer.values() { out.push(.Switch(viewer)) }
+        for stage in FileWindow.values() { out.push(.Change(stage)) }
+    }
+    fn step(_m: Self,s: FileAccessCase,a: FileAccessStep) -> Option<FileAccessCase> {
+        let next = s
+        match a {
+            .Share(value) => next.audience = value
+            .Switch(value) => next.viewer = value
+            .Change(value) => next.window = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: FileAccessCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_file_access(s) ?? false) { errors.push(verify.FailureId.invariant("FileAccess",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: downloads and deletion follow live work scope, audience, identity and expiry" {
+    let spec = verify.spec<FileAccessModel,FileAccessCase,FileAccessStep>(FileAccessModel {})
+    let run = spec.try_explore(.{name:"FileAccess",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 105 && run.space.generated_edges() == 1575
+}

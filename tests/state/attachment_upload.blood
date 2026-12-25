@@ -1,0 +1,157 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct FileUploadModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FileInput { Valid, Quoted, Duplicate, Extra, Truncated, BadName, BadType, BadBytes, BadSize, BadDigest, Expired }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FileUploadCase {
+    priv format: AttachmentFormat = .Text
+    priv input: FileInput = .Valid
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FileUploadStep { Format(AttachmentFormat), Edit(FileInput) }
+
+impl verify.Named<FileUploadStep> for FileUploadModel {
+    fn action_name(_m: Self,a: FileUploadStep) -> str { std.text.show(a) }
+}
+
+priv fn upload_sample(kind: AttachmentFormat) -> (str,str,Vec<u8>) {
+    let name = match kind {
+        .Pdf => "report.PDF"
+        .Png => "screenshot.png"
+        .Jpeg => "photo.jpeg"
+        .Webp => "header.webp"
+        .Zip => "bundle.zip"
+        .Gzip => "dump.tgz"
+        .Json => "events.json"
+        .Yaml => "settings.yml"
+        .Csv => "rows.csv"
+        .Text => "description.txt"
+        .Log => "access.log"
+    }
+    let mime = match kind {
+        .Pdf => "application/pdf"
+        .Png => "image/png"
+        .Jpeg => "image/pjpeg"
+        .Webp => "image/webp"
+        .Zip => "application/x-zip-compressed"
+        .Gzip => "application/x-gzip"
+        .Json => "text/json"
+        .Yaml => "text/x-yaml"
+        .Csv => "application/vnd.ms-excel"
+        .Text => "text/plain; charset=utf-8"
+        .Log => "application/octet-stream"
+    }
+    let buf = std.bytes.Bytes.new()
+    match kind {
+        .Pdf => buf.push_str("%PDF-1.7")
+        .Png => buf.push_bytes(b"\x89PNG\r\n\x1a\n")
+        .Jpeg => buf.push_bytes(b"\xff\xd8\xff")
+        .Webp => buf.push_bytes(b"RIFF\x00\x00\x00\x00WEBP")
+        .Zip => buf.push_bytes(b"PK\x05\x06")
+        .Gzip => buf.push_bytes(b"\x1f\x8b\x08")
+        .Json => buf.push_str("[{}]")
+        .Yaml => buf.push_str("name: Jo")
+        .Csv => buf.push_str("a,b\r\n1,2")
+        .Text => buf.push_str("Grüße")
+        .Log => buf.push_str("10:37 access")
+    }
+    (name,mime,buf.into_vec())
+}
+
+priv fn checked_upload_form(s: FileUploadCase) -> Doc fails { Fault } {
+    let (filename,mime,data) = upload_sample(s.format)
+    let example = UploadExample { csrf:"session",key:"command",filename,mime }
+    let token = if s.input == .Quoted { "\"$TEST_BOUNDARY\"" } else { TEST_BOUNDARY }
+    match s.input {
+        .Duplicate => example.extra = "--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nabc\r\n"
+        .Extra => example.extra = "--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nextra\r\n"
+        .Truncated => example.close = false
+        .BadName => example.filename = "invalid.exe"
+        .BadType => example.mime = "text/html"
+        .BadBytes => {
+            let bad = std.bytes.Bytes.new()
+            bad.push_str(std.text.repeat("a",2048))
+            bad.push_str("<ScRiPt>example</script>")
+            data = bad.into_vec()
+        }
+        _ => {}
+    }
+    let body = multipart_example(example,data)
+    let parsed = attachment_form("multipart/form-data; boundary=$token",body)?
+    let q = parsed.only("filename content_type visibility data")
+    q.set("work_item_id",parsed.require("id")?)
+    q.number("byte_size",data.len() + (if s.input == .BadSize { 1u64 } else { 0u64 }))
+    q.set("sha256_digest",if s.input == .BadDigest { digest("different") } else { std.enc.hex_32(std.crypto.sha256(data)) })
+    q
+}
+
+priv fn check_file_upload(s: FileUploadCase) -> bool fails { Fault } {
+    let form = try checked_upload_form(s)
+    if s.input is .Duplicate | .Extra | .Truncated { return form.is_err() }
+    let q = form?
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Upload"}"#)?)?
+    let before = std.json.encode(t.data)
+    let direct = try commit_test(mut t,.UploadAttachment,q)
+    let valid = s.input is .Valid | .Quoted | .Expired
+    if direct.is_ok() != valid || (!valid && before != std.json.encode(t.data)) { return false }
+    let meta = q.clone()
+    meta.remove("data")
+    let intent = try commit_test(mut t,.CreateAttachmentUploadUrl,meta)
+    if s.input is .BadName | .BadType { return intent.is_err() && before == std.json.encode(t.data) }
+    let pending = intent?
+    let put = file_request(pending.require("presigned_put_url")?)?
+    put.set("data",q.require("data")?)
+    let saved = std.json.encode(t.data)
+    if (try commit_test(mut t,.CreateAttachmentDownloadUrl,put)).is_ok() { return false }
+    let stored = try commit_test(mut t,.PutAttachment,put)
+    if !valid { return stored.is_err() && saved == std.json.encode(t.data) }
+    if stored.is_err() { return false }
+    let late = s.input == .Expired
+    t.now += if late { 300u64 } else { 299u64 }
+    let staged = std.json.encode(t.data)
+    let confirmed = try commit_test(mut t,.ConfirmAttachmentUpload,put)
+    if late { return confirmed.is_err() && staged == std.json.encode(t.data) }
+    let first = t.get("attachment",direct?.require("attachment_id")?)?
+    let second = confirmed?.child("attachment")
+    let keys = "work_item_id uploaded_by_pseudonym_id visibility upload_status filename content_type byte_size sha256_digest"
+    if first.only(keys).ordered() != second.only(keys).ordered() || first.text("upload_status") != "VERIFIED" { return false }
+    for row in [first,second] {
+        let request = field("attachment_id",row.require("id")?)
+        let link = commit_test(mut t,.CreateAttachmentDownloadUrl,request)?
+        let get = file_request(link.require("presigned_get_url")?)?
+        if commit_test(mut t,.ReadAttachment,get)?.text("data") != q.require("data")? { return false }
+    }
+    true
+}
+
+impl verify.Model<FileUploadCase,FileUploadStep> for FileUploadModel {
+    fn init(_m: Self,mut out: Vec<FileUploadCase>) { out.push(FileUploadCase {}) }
+    fn actions(_m: Self,_s: FileUploadCase,mut out: Vec<FileUploadStep>) {
+        for kind in AttachmentFormat.values() { out.push(.Format(kind)) }
+        for input in FileInput.values() { out.push(.Edit(input)) }
+    }
+    fn step(_m: Self,s: FileUploadCase,a: FileUploadStep) -> Option<FileUploadCase> {
+        let next = s
+        match a {
+            .Format(value) => next.format = value
+            .Edit(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: FileUploadCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_file_upload(s) ?? false) { errors.push(verify.FailureId.invariant("FileUpload",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: atomic and staged uploads agree on metadata, type and content across supported formats" {
+    let spec = verify.spec<FileUploadModel,FileUploadCase,FileUploadStep>(FileUploadModel {})
+    let run = spec.try_explore(.{name:"FileUpload",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 121 && run.space.generated_edges() == 2662
+}

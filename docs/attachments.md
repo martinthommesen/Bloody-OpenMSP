@@ -1,0 +1,24 @@
+# Work item attachments
+
+Open a work item and select **Attach file**. Choose a file, check the audience and select **Upload file**. Requester uploads are visible to the requester and staff. Organization staff can limit access to staff. Provider staff can also choose **Provider staff only**. The work item's own permissions still apply. For example, making the item private hides its public files from the requester.
+
+Select a filename to download it. Refresh the page for new links after five minutes. Use **Remove** and **Delete permanently** to delete your upload. Provider staff may also delete visible, verified files. A pending upload is visible only to its uploader. If an upload expires, remove it and start again.
+
+## Send a file
+
+The [workspace](../workspace/attachments.blood) submits one file to `POST /files` using the session cookie, exact origin, form token and action key. The [Blood multipart parser](../workspace/attachment_form.blood) accepts the browser form with six text fields and one file in any order. It rejects duplicate fields, unknown parts, malformed delimiters and truncated bodies. Only this route allows an additional 16 KiB of multipart framing.
+
+The [attachment commands](../domains/attachments.blood) enforce the same access and validation on every transport. Supply `tenant_id` when acting as the owner. Use a fresh `idempotency_key` for each write and reuse that key only to retry the same command.
+
+- **Atomic upload** — Call `UploadAttachment` with `work_item_id`, `visibility`, `filename`, optional `content_type` and standard base64 `data`. The server derives the size and SHA-256 digest and checks either value if supplied. A successful transaction stores the bytes, verified metadata and any requested receipt together. The receipt excludes file contents and signed links. Browser uploads use this command. For large API requests, allow for base64 expansion inside the JSON body limit or use staged transfer.
+- **Staged transfer** — Call `CreateAttachmentUploadUrl` with the same metadata plus integer `byte_size` and hexadecimal `sha256_digest`. Send the raw bytes with an authenticated PUT to `presigned_put_url`, then call `ConfirmAttachmentUpload` with the returned `attachment_id`. Both operations must complete before `upload_expires_at`. Retrying the intent preserves its original deadline. Unconfirmed bytes remain inaccessible.
+- **Download** — Call `ListAttachments` with `work_item_id`, or `CreateAttachmentDownloadUrl` with `attachment_id`. Use the returned `presigned_get_url` with the same bearer identity. Workspace links use a separate cookie-authenticated path. Each [five-minute grant](../domains/attachments/grants.blood) binds the issuing tenant, account scope, actor, role, work item, file, audience, direction and expiry. Every request checks current authorization. Downloads use an encoded filename, binary content type, forced attachment disposition, no sniffing and no caching.
+- **Removal** — Call `DeleteAttachment` with the file's `attachment_id`. Pass `work_item_id` to guard against removing a file from the wrong item. Metadata and stored bytes disappear in one transaction. The journal retains change hashes.
+
+## Limits and verification
+
+Files must contain 1 to 1,048,576 bytes. Use a plain filename of at most 160 UTF-8 bytes, without directories, hidden-file prefixes, repeated dots, reserved punctuation or direction overrides. The [format rules](../domains/attachments/formats.blood) accept PDF, PNG, JPEG, WebP, ZIP, gzip, JSON, YAML, CSV, plain text and logs. Extension, declared MIME type and file signature must agree. Text undergoes full UTF-8, NUL and active markup checks.
+
+Treat downloaded files as untrusted. Signature checks cannot guarantee structural validity or safety. The service does not run malware scans, unpack archives or stream files to an external object store. Files share the [encrypted tenant partition](architecture.md), so large collections increase read and write costs.
+
+Run `blood test tests/workspace/attachments.blood tests/state/attachments.blood tests/state/attachment_upload.blood --engine native`. The [finite models](verification.md) exercise real commands and the parser. HTTP cases cover the actual router, session boundary, headers, permissions, retries, downloads and deletion.
