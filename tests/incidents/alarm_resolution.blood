@@ -10,9 +10,10 @@ priv fn disk_issue(uri: str,key: str) -> Doc {
 
 test "clearing an alert updates the archive detail list and queued event without downgrading the incident" {
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1770000000000000000)
         let s = transport_fixture("/alarms/test")?
-        let sub = parse(r#"{"tmf_api_code":"TMF642","callback_url":"https://monitor.test/events"}"#)?
-        let sid = test_owner(s,.RegisterHubSubscription,sub)?.child("subscription").require("id")?
+        let control = test_owner(s,.IngestAlarm,disk_issue("sid:unrelated","active"))?.child("alarm")
+        let sid = test_owner(s,.RegisterHubSubscription,alarm_subscription())?.child("subscription").require("id")?
         for mode in ["command","state","severity"] {
             let resource = "sid:$mode"
             let q = disk_issue(resource,mode)
@@ -20,21 +21,27 @@ test "clearing an alert updates the archive detail list and queued event without
             let id = raised.child("alarm").require("id")?
             let ticket = raised.require("correlated_work_item_id")?
             assert raised.child("alarm").text("perceived_severity") == "CRITICAL"
+            let read = field("id_or_display_key",ticket)
+            let initial = test_owner(s,.GetWorkItem,read)?.child("work_item")
             let input = field("alarm_id",id)
             if mode == "command" {
-                input.number("expected_version",1)
+                input.number("expected_version",raised.child("alarm").num("version"))
                 let _ = test_owner(s,.ClearAlarm,input)?
             } else {
                 q.set(if mode == "state" { "alarm_state" } else { "perceived_severity" },"CLEARED")
                 let _ = test_owner(s,.IngestAlarm,q)?
             }
             let detail = test_owner(s,.GetAlarm,input)?.child("alarm")
+            assert detail.time("cleared_at")? == wall_seconds()
             assert detail.text("alarm_state") == "CLEARED" && detail.text("perceived_severity") == "CLEARED"
             let list = test_owner(s,.ListAlarms,field("affected_resource_uri",resource))?.items("alarms")
             assert list.len() == 1 && list[0].ordered() == detail.ordered()
-            let work = test_owner(s,.GetWorkItem,field("id_or_display_key",ticket))?.child("work_item")
+            let work = test_owner(s,.GetWorkItem,read)?.child("work_item")
+            assert work.text("lifecycle_state") == initial.require("lifecycle_state")?
             assert work.text("severity") == "CRITICAL" && work.text("primary_resource_uri") == resource
         }
+        let still_active = test_owner(s,.GetAlarm,field("alarm_id",control.require("id")?))?.child("alarm")
+        assert still_active.text("perceived_severity") == "CRITICAL" && still_active.ordered() == control.ordered()
         let tx = test_owner(s,.ListWebhookDeliveries,Doc {})?
         assert tx.items("deliveries").len() == 6
         let route = field<Vec<str>>("subscription_ids",[sid])
@@ -57,51 +64,144 @@ test "clearing an alert updates the archive detail list and queued event without
 }
 
 test "an active alarm fingerprint cannot move its incident from one disk to another" {
-    let t = trial_tx()
-    let q = disk_issue("sid:disk:alpha","disk-health")
-    let a = commit_test(mut t,.IngestAlarm,q)?
-    let b = commit_test(mut t,.IngestAlarm,q)?
-    assert b.flag("deduplicated") && a.child("alarm").text("id") == b.child("alarm").text("id")
-    let before = std.json.encode(t.data)
-    q.set("affected_resource_uri","sid:disk:bravo")
-    let conflict = try commit_test(mut t,.IngestAlarm,q)
-    assert conflict.is_err() && before == std.json.encode(t.data)
-    q.set("dedup_fingerprint","disk-bravo")
-    let other = commit_test(mut t,.IngestAlarm,q)?
-    assert other.require("correlated_work_item_id")? != a.require("correlated_work_item_id")?
+    for severity in ["MAJOR","CRITICAL"] {
+        let t = trial_tx()
+        let _ = apply_mapping(mut t,"sid:disk:alpha")?
+        let _ = commit_test(mut t,.RegisterHubSubscription,alarm_subscription())?
+        let q = disk_issue("sid:disk:alpha","disk-health")
+        q.set("perceived_severity",severity)
+        let a = commit_test(mut t,.IngestAlarm,q)?
+        let b = commit_test(mut t,.IngestAlarm,q)?
+        let id = a.child("alarm").require("id")?
+        let ticket = a.require("correlated_work_item_id")?
+        assert b.flag("deduplicated") && b.child("alarm").text("id") == id && b.child("alarm").num("version") == 2
+        assert b.text("correlated_work_item_id") == ticket && t.all("delivery").len() == 2
+        let before = std.json.encode(t.data)
+        let sequence = t.seq()
+        q.set("affected_resource_uri","sid:disk:bravo")
+        let conflict = try commit_test(mut t,.IngestAlarm,q)
+        assert (conflict.err() ?? fail invalid("expected conflict")).status == 409
+        assert sequence == t.seq() && before == std.json.encode(t.data)
+        let detail = commit_test(mut t,.GetAlarm,field("alarm_id",id))?.child("alarm")
+        let list = commit_test(mut t,.ListAlarms,Doc {})?.items("alarms")
+        assert list.len() == 1 && list[0].ordered() == detail.ordered() && detail.ordered() == b.child("alarm").ordered()
+        let work = commit_test(mut t,.GetWorkItem,field("id_or_display_key",ticket))?.child("work_item")
+        assert detail.text("affected_resource_uri") == "sid:disk:alpha" && work.text("primary_resource_uri") == "sid:disk:alpha"
+        q.set("dedup_fingerprint","disk-bravo")
+        let other = commit_test(mut t,.IngestAlarm,q)?
+        assert other.require("correlated_work_item_id")? != ticket
+        q.set("dedup_fingerprint","disk-health")
+        q.set("affected_resource_uri","db-alias")
+        let same = commit_test(mut t,.IngestAlarm,q)?
+        assert same.flag("deduplicated") && same.child("alarm").text("id") == id && same.text("correlated_work_item_id") == ticket
+    }
 }
-priv fn database_window(mut t: Tx,aliased: bool) -> Doc fails { Fault } {
-    let _ = apply_mapping(mut t,"sid:database")?
+
+priv fn alarm_subscription() -> Doc {
+    let sub = field("tmf_api_code","TMF642")
+    sub.set("callback_url","https://monitor.test/events")
+    sub
+}
+
+priv fn storage_window(now: u64,target: str) -> Doc {
     let window = field("title","Storage upgrade")
     window.set("window_kind","SUPPRESS_ALARMS")
-    window.number("starts_at",t.now)
-    window.number("ends_at",t.now + 30)
-    window.put<Vec<str>>("affected_sid_uris",[if aliased { "db-alias" } else { "sid:database" }])
+    window.number("starts_at",now)
+    window.number("ends_at",now + 30)
+    window.put<Vec<str>>("affected_sid_uris",[target.clone()])
+    window
+}
+
+priv fn database_window(mut t: Tx,aliased: bool) -> Doc fails { Fault } {
+    let _ = apply_mapping(mut t,"sid:database")?
+    let window = storage_window(t.now,if aliased { "db-alias" } else { "sid:database" })
     commit_test(mut t,.UpsertMaintenanceWindow,window)?.read<Doc>("maintenance_window")?
 }
 
 test "alias and canonical notifications share maintenance suppression and one active incident" {
-    let t = trial_tx()
-    let w = database_window(mut t,false)?
-    let alpha = disk_issue("sid:database","a")
-    let other = disk_issue("db-alias","b")
-    for event in [alpha.clone(),other.clone()] {
-        let result = commit_test(mut t,.IngestAlarm,event)?
-        assert result.flag("suppressed_by_maintenance") && t.all("work_item").is_empty()
+    for expire in [false,true] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            std.sim.ClockCtrl.set_wall_base(1770000000000000000)
+            let s = transport_fixture("/alarm-maintenance/tenant.db")?
+            let alias = "sid:db-legacy"
+            let current = "sid:db-current"
+            let row = field("alias_uri",alias)
+            row.set("canonical_sid_uri",current)
+            let _ = test_owner(s,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[row]))?
+            let facts = field<Vec<Doc>>("assertions",[evidence_node(current,"RESOURCE")])
+            let _ = test_owner(s,.IngestAssertions,facts)?
+            assert test_owner(s,.GetNode,field("sid_uri",alias))?.child("node").text("sid_uri") == current
+            let sid = test_owner(s,.RegisterHubSubscription,alarm_subscription())?.child("subscription").require("id")?
+            let now = wall_seconds()
+            let window = storage_window(now,current)
+            let saved = test_owner(s,.UpsertMaintenanceWindow,window)?.child("maintenance_window")
+            let targets: Vec<str> = if expire { [alias.clone(),current.clone()] } else { [current.clone(),alias.clone()] }
+            let snapshots: Vec<Doc> = []
+            for i in 0..2 {
+                let q = disk_issue(targets[i],"paused-$i")
+                q.set("perceived_severity","MAJOR")
+                let result = test_owner(s,.IngestAlarm,q)?
+                let alarm = result.child("alarm")
+                assert result.flag("suppressed_by_maintenance") && alarm.text("suppressed_by_maint_id") == saved.require("id")?
+                assert alarm.text("affected_resource_uri") == current && !alarm.has("work_item_id")
+                snapshots.push(alarm)
+            }
+            assert test_owner(s,.ListWorkItems,Doc {})?.items("work_items").is_empty()
+            for uri in targets {
+                assert test_owner(s,.ListAlarms,field("affected_resource_uri",uri))?.items("alarms").len() == 2
+            }
+            if expire {
+                std.sim.ClockCtrl.advance(30000000000)
+                assert wall_seconds() == now + 30
+            } else {
+                let _ = test_owner(s,.CancelMaintenanceWindow,window_revision(saved))?
+            }
+            let ticket = ""
+            // Three distinct fingerprints, then repeat both suppressed conditions under the other spelling.
+            for i in 0..5 {
+                let key = if i < 3 { "active-$i" } else { "paused-${i-3}" }
+                let q = disk_issue(targets[i%2],key)
+                q.set("perceived_severity","MAJOR")
+                let result = test_owner(s,.IngestAlarm,q)?
+                if i == 0 { ticket = result.require("correlated_work_item_id")? }
+                assert !result.read<bool>("suppressed_by_maintenance")? && result.read<bool>("deduplicated")? == (i >= 3)
+                assert result.text("correlated_work_item_id") == ticket
+                let alarm = result.child("alarm")
+                assert test_owner(s,.GetAlarm,field("alarm_id",alarm.require("id")?))?.child("alarm").ordered() == alarm.ordered()
+                snapshots.push(alarm)
+            }
+            assert test_owner(s,.ListWorkItems,Doc {})?.items("work_items").len() == 1
+            let active = test_owner(s,.ListAlarms,field("affected_resource_uri",alias))?.items("alarms")
+            assert active.len() == 5
+            for alarm in active { assert alarm.text("work_item_id") == ticket && alarm.text("affected_resource_uri") == current }
+            let watch = field<Vec<str>>("subscribed_collections",["ALARMS","WORK_ITEMS"])
+            let prior = test_owner(s,.BootstrapSyncSnapshot,watch)?
+            let wrong = disk_issue("sid:different","paused-0")
+            wrong.set("perceived_severity","MAJOR")
+            let rejection = try test_owner(s,.IngestAlarm,wrong)
+            assert (rejection.err() ?? fail invalid("expected active fingerprint conflict")).status == 409
+            assert test_owner(s,.BootstrapSyncSnapshot,watch)?.ordered() == prior.ordered()
+
+            let separate = test_owner(s,.IngestAlarm,disk_issue("sid:different","other"))?
+            assert separate.require("correlated_work_item_id")? != ticket
+            snapshots.push(separate.child("alarm"))
+            assert test_owner(s,.ListWorkItems,Doc {})?.items("work_items").len() == 2
+            assert test_owner(s,.ListWebhookDeliveries,Doc {})?.items("deliveries").len() == snapshots.len()
+            let route = field<Vec<str>>("subscription_ids",[sid])
+            for expected in snapshots {
+                let d = test_owner(s,.ClaimDelivery,route)?.child("delivery")
+                assert parse(d.require("payload")?)?.child("event").ordered() == expected.ordered()
+            }
+        }
     }
-    let cancel = field("maintenance_window_id",w.text("id"))
-    cancel.number("expected_version",1)
-    let _ = commit_test(mut t,.CancelMaintenanceWindow,cancel)?
-    let a = commit_test(mut t,.IngestAlarm,alpha)?.require("correlated_work_item_id")?
-    let b = commit_test(mut t,.IngestAlarm,other)?.require("correlated_work_item_id")?
-    assert a == b && t.all("work_item").len() == 1
-    let c = commit_test(mut t,.IngestAlarm,disk_issue("sid:different","third"))?
-    assert c.require("correlated_work_item_id")? != a
 }
+
 test "an incident cannot leave a live alarm on the wrong resource" {
     let t = trial_tx()
     let _ = apply_mapping(mut t,"sid:database")?
     let alert = commit_test(mut t,.IngestAlarm,disk_issue("sid:database","database"))?.child("alarm")
+    let peer = commit_test(mut t,.IngestAlarm,disk_issue("db-alias","related"))?.child("alarm")
+    assert peer.require("work_item_id")? == alert.require("work_item_id")?
     let edit = field("work_item_id",alert.require("work_item_id")?)
     edit.number("expected_version",1)
     edit.set("primary_resource_uri","db-alias")
@@ -114,6 +214,10 @@ test "an incident cannot leave a live alarm on the wrong resource" {
     assert std.json.encode(t.data) == before
     let clear = field("alarm_id",alert.text("id"))
     clear.number("expected_version",1)
+    let _ = commit_test(mut t,.ClearAlarm,clear)?
+    let partial = std.json.encode(t.data)
+    assert (try commit_test(mut t,.UpdateWorkItem,edit)).is_err() && partial == std.json.encode(t.data)
+    clear.set("alarm_id",peer.require("id")?)
     let _ = commit_test(mut t,.ClearAlarm,clear)?
     let updated = commit_test(mut t,.UpdateWorkItem,edit)?.child("work_item")
     assert updated.text("primary_resource_uri") == "sid:other"

@@ -8,13 +8,21 @@ priv fn service_path(left: bool,right: bool,reversed: bool) -> bool fails { Faul
     let service = evidence_node("app","CUSTOMER_FACING_SERVICE")
     let edges: Vec<Doc> = [evidence_edge(a,"DEPENDS_ON",start,if left { 1 } else { 60 }),
         evidence_edge(b,"DEPENDS_ON",start,if right { 1 } else { 60 }),
-        evidence_edge(service,"REALIZED_BY",a),evidence_edge(service,"REALIZED_BY",b)]
+        evidence_edge(service,"DEPENDS_ON",a),evidence_edge(service,"DEPENDS_ON",b)]
+    let retired = edges[0].clone()
     if reversed { edges.reverse() }
     record_incident_context(mut t,[start,a,b,service])?
     record_incident_context(mut t,edges)?
     t.now += 1
-    let hits = blast_radius(t,["db"])?.items("authorized_impacted_services")
-    hits.len() == 1 && hits[0].num("min_hop_distance") == 2 && hits[0].flag("has_stale_topology_hop") == (left || right)
+    let q = field<Vec<str>>("target_sid_uris",["db"])
+    let report = commit_test(mut t,.GetBlastRadius,q)?
+    let hits = report.items("authorized_impacted_services")
+    if report.read<bool>("target_is_stale")? || hits.len() != 1 || hits[0].text("cfs_uri") != "app" ||
+        hits[0].num("min_hop_distance") != 2 || hits[0].read<bool>("has_stale_topology_hop")? != (left || right) { return false }
+    retired.set("assertion_kind","EDGE_RETIRE")
+    record_incident_context(mut t,[retired])?
+    let remaining = commit_test(mut t,.GetBlastRadius,q)?.items("authorized_impacted_services")
+    remaining.len() == 1 && remaining[0].num("min_hop_distance") == 2 && remaining[0].read<bool>("has_stale_topology_hop")? == right
 }
 
 test "expiry along equal length routes is independent of observation order" {
@@ -32,14 +40,23 @@ test "one malformed timestamp cannot hide a valid change from an incident respon
     let known = change_at("good",stamp(t.now))
     let bad = change_at("later","2026-13-04T08:00:00Z")
     record_incident_context(mut t,[root.clone(),known.clone(),evidence_edge(known,"MODIFIED",root)])?
+    let initial = recent_evidence(mut t,"db")?
+    assert initial.len() == 1 && initial[0].text("change_uri") == "good"
     let before = std.json.encode(t.data)
+    let sequence = t.seq()
     let attempt = try record_incident_context(mut t,[bad.clone(),evidence_edge(bad,"MODIFIED",root)])
-    assert attempt.is_err() && before == std.json.encode(t.data)
-    assert recent_evidence(mut t,"db")?.len() == 1
+    assert (attempt.err() ?? fail invalid("expected an invalid timestamp")).status == 400
+    assert t.seq() == sequence && before == std.json.encode(t.data)
+    assert (try commit_test(mut t,.GetNode,field("sid_uri","later"))).is_err()
+    assert commit_test(mut t,.ListNodeAssertions,field("subject_uri","later"))?.items("assertions").is_empty()
+    let unaffected = recent_evidence(mut t,"db")?
+    assert unaffected.len() == 1 && unaffected[0].ordered() == initial[0].ordered()
     let fixed = change_at("later",stamp(t.now))
     record_incident_context(mut t,[fixed.clone(),evidence_edge(fixed,"MODIFIED",root)])?
-    assert recent_evidence(mut t,"db")?.len() == 2
+    let corrected = recent_evidence(mut t,"db")?
+    assert corrected.len() == 2 && corrected[0].text("change_uri") == "good" && corrected[1].text("change_uri") == "later"
 }
+
 test "an invalid expiry discards the entire assertion batch and matching deliveries" {
     for raw in ["-12","false","\"yesterday\"","null"] {
         let t = trial_tx()
@@ -50,27 +67,45 @@ test "an invalid expiry discards the entire assertion batch and matching deliver
         let bad = evidence_node("disk","RESOURCE")
         bad.fields.insert("ttl_seconds",parse("{\"value\":$raw}")?.value("value"))
         let before = std.json.encode(t.data)
-        assert (try record_incident_context(mut t,[known.clone(),bad])).is_err()
-        assert before == std.json.encode(t.data) && t.all("delivery").is_empty()
-        record_incident_context(mut t,[known])?
-        assert t.all("assertion")[0].num("stale_after") == t.now + 3600
+        let single = try record_incident_context(mut t,[bad.clone()])
+        assert (single.err() ?? fail invalid("expected invalid lifetime")).status == 400
+        assert before == std.json.encode(t.data)
+        let batch = try record_incident_context(mut t,[known.clone(),bad])
+        assert (batch.err() ?? fail invalid("expected invalid batch")).status == 400
+        assert before == std.json.encode(t.data)
+        assert commit_test(mut t,.ListNodes,Doc {})?.items("nodes").is_empty()
+        assert commit_test(mut t,.ListWebhookDeliveries,Doc {})?.items("deliveries").is_empty()
+        record_incident_context(mut t,[known,evidence_node("disk","RESOURCE",1)])?
+        assert commit_test(mut t,.ListWebhookDeliveries,Doc {})?.items("deliveries").len() == 2
+        let history = commit_test(mut t,.ListNodeAssertions,field("subject_uri","db"))?.items("assertions")
+        assert history.len() == 1 && history[0].num("stale_after") == t.now + 3600
+        let disk = field("sid_uri","disk")
+        assert !commit_test(mut t,.GetNode,disk)?.child("node").read<bool>("is_stale")?
+        t.now += 1
+        assert commit_test(mut t,.GetNode,disk)?.child("node").flag("is_stale")
     }
 }
 
 test "an alias cannot shadow existing evidence or its history" {
     let t = trial_tx()
     let known = evidence_node("db-alias","RESOURCE")
-    let target = evidence_node("db","RESOURCE")
-    record_incident_context(mut t,[known,target])?
-    let before = std.json.encode(t.data)
-    assert (try apply_mapping(mut t,"db")).is_err()
-    assert before == std.json.encode(t.data)
-    let rows = commit_test(mut t,.ListNodes,Doc {})?.items("nodes")
-    assert rows.len() == 2
-    for row in rows {
-        let uri = row.text("sid_uri")
-        assert commit_test(mut t,.GetNode,field("sid_uri",uri))?.child("node").text("sid_uri") == uri
-        assert commit_test(mut t,.ListNodeAssertions,field("subject_uri",uri))?.items("assertions").len() == 1
+    record_incident_context(mut t,[known])?
+    for destination in [false,true] {
+        if destination { record_incident_context(mut t,[evidence_node("db","RESOURCE")])? }
+        let earlier = commit_test(mut t,.ListNodes,Doc {})?
+        let before = std.json.encode(t.data)
+        let edit = try apply_mapping(mut t,"db")
+        assert (edit.err() ?? fail invalid("expected alias conflict")).status == 409
+        assert before == std.json.encode(t.data)
+        assert commit_test(mut t,.ListEntityAliases,Doc {})?.items("aliases").is_empty()
+        let rows = commit_test(mut t,.ListNodes,Doc {})?
+        assert rows.ordered() == earlier.ordered()
+        for row in rows.items("nodes") {
+            let uri = row.require("sid_uri")?
+            assert commit_test(mut t,.GetNode,field("sid_uri",uri))?.child("node").ordered() == row.ordered()
+            let facts = commit_test(mut t,.ListNodeAssertions,field("subject_uri",uri))?.items("assertions")
+            assert facts.len() == 1 && facts[0].text("subject_uri") == uri
+        }
     }
 }
 priv fn observed_link(mut t: Tx,binding: str,edge: Doc) fails { Fault } {
@@ -99,9 +134,19 @@ priv fn shared_observation(one: bool,two: bool,reverse: bool,retire: bool) -> bo
         left.set("assertion_kind","EDGE_RETIRE")
         observed_link(mut t,first,left)?
     }
-    let report = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","db"))?
-    let edges = report.items("edges")
-    edges.len() == 1 && edges[0].flag("is_stale") == ((one || retire) && two)
+    let expected_stale = (one || retire) && two
+    for elapsed in [1u64,600u64] {
+        if elapsed == 600 { t.now += 599 }
+        for root in ["db","app"] {
+            let report = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri",root))?
+            let edges = report.items("edges")
+            if edges.len() != 1 || edges[0].text("source_uri") != "app" || edges[0].text("target_uri") != "db" ||
+                edges[0].text("predicate") != "DEPENDS_ON" || edges[0].read<bool>("is_stale")? != (elapsed == 600 || expected_stale) {
+                return false
+            }
+        }
+    }
+    true
 }
 
 test "a current contribution preserves edge freshness regardless of connector order" {
