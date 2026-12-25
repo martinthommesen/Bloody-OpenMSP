@@ -1,0 +1,40 @@
+# Administer an organization
+
+## Try two views of one portal
+
+Run the [workspace demo](workspace.md) and sign in as Alex Kim. Open **Directory → Organization**, keep the organization name and set a portal name, **Indigo** and `help.northstar.example`. Save and sign out. As Casey Liu, open **My requests** and check the new header and link color. Open the account menu, choose **Dark** and **Compact**, save, then reload. Use **System** and **Comfortable** to restore the defaults.
+
+The [preference cookie](../workspace/preferences.blood) lasts up to one year. It stores just those two choices and applies to anyone using the same browser profile on that host, including other local ports. Signing out removes the session and leaves appearance preferences intact. Invalid values restore both defaults. See the [session limits](workspace.md#use-a-private-local-store) before using a private store.
+
+## Choose the organization
+
+An owner signs in to **Organizations**. Open a queue, select **Settings** for an active tenant or create an organization with a unique, permanent slug. The organization name above the navigation returns owners to the list. Other interactive users have one assigned organization. Trying a different slug fails without selecting a substitute.
+
+Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Suspension does not sign members out. A session still within its lifetime can use the portal after restoration. Offboarding is a separate administrative command and cannot be undone from this view.
+
+## Configure branding and policy
+
+The [portal settings](../workspace/administration/branding.blood) and [automation policy](../workspace/administration/policy.blood) each submit a distinct, validated part of the same tenant revision. If another administrator saves first, reload and check the current values. Repeating an identical successful submission reuses its original receipt if the caller still has permission.
+
+- Leave **Portal name** blank to inherit the provider name. The optional display domain uses at least two lowercase [DNS labels](../transport/profile.blood) and cannot be a numeric address. It appears as text and does not configure a hostname, a link or a certificate.
+- Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/palette.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
+- Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
+
+## Organize responders and work
+
+- **Teams** lists local teams and SCIM groups. Open a team to view a page of up to 25 responders sorted by pseudonymous ID. Local administrators can add, promote, demote and remove members. Team membership alone grants no login or role. A disabled, withdrawn or erased profile cannot be added or promoted. Remove obsolete assignments from local teams. Change managed groups through their source directory.
+- **Sub-units** organize work by department, office or another named unit. Expand a unit to rename it or change its type while keeping its ID. Creating a duplicate slug never replaces the existing unit.
+- Deleting a team or sub-unit requires the current slug and revision. Work references prevent deletion. Check attached schedules and escalation policies before deleting a team.
+
+## Command contract
+
+| Command | Relevant input and result |
+| --- | --- |
+| `GetProvider`, `UpdateProvider` | Supply `display_name` and the current numeric `expected_version` for a write. A provider that still uses the initial name has revision zero. |
+| `GetTenant`, `ListAuthorizedTenants` | Only the owner and the active tenant's administrators see privileged settings. Other users receive the tenant identity, status, version, timestamps and public branding. Single reads also return `provider_name`. |
+| `UpdateTenant` | Supply `tenant_id` and `expected_version`. The typed `white_label_config` contains `brand_name`, `accent` and `custom_domain`. Use a lowercase accent. A suspended tenant administrator cannot submit or replay a change. |
+| `ListTeams` | Filter by `team_id`. Administrators may include `member_page` with `page_size` and `offset` to receive the team's `roster.members` and `roster.page` in place of raw membership and paging configuration. |
+| `SetTeamMember` | Supply `team_id`, `subject_pseudonym_id` and the team's `expected_version`. Use Boolean `is_lead`, `remove` or `create_only`. Each accepted change advances the team version. |
+| `UpsertSubUnit` | Send `create_only: true` on the first write to reject an occupied slug. Use the stable ID and current revision for [edits](commands.md#rename-a-tenant-sub-unit). |
+
+Run `blood test tests/administration tests/state/administration --engine native` for the [HTTP paths](../tests/administration) and [bounded models](../tests/state/administration). The models exercise the production decisions. They cannot prove a browser's color rendering, directory availability, real-time freshness or arbitrary concurrent edits.
