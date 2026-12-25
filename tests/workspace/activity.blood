@@ -1,0 +1,128 @@
+namespace openmsp
+
+priv fn note_request(body: str,scope: str = "PUBLIC_REQUESTER") -> Doc {
+    let q = field("work_item_id","INC-1")
+    q.set("body_md",body)
+    q.set("visibility",scope)
+    q
+}
+
+priv fn activity_page(offset: u64) -> Doc {
+    let q = field("work_item_id","INC-1")
+    let p = field("page_size",25u64)
+    p.number("offset",offset)
+    q.put("page",p)
+    q
+}
+
+priv fn notes_in_order(rows: Vec<Doc>,expected: Vec<str>) -> bool {
+    if rows.len() != expected.len() { return false }
+    for idx in 0..rows.len() {
+        if rows[idx].text("id") != expected[idx] { return false }
+    }
+    true
+}
+
+priv fn activity_link(page: str,rel: str) -> str fails { Fault } {
+    for link in page.split("<a href='") {
+        let parts = link.split("' rel='$rel'")
+        if parts.len() == 2 { return parts[0].replace("&amp;","&") }
+    }
+    fail missing("activity link")
+}
+
+priv fn activity_roundtrip(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Queue access","requester_pseudonym_id":"client"}"#)?
+    let _ = test_owner(s,.CreateWorkItem,incident)?
+    let ids: Vec<str> = []
+    for index in 1..=25 {
+        let note = test_owner(s,.AppendTimelineEntry,note_request("Entry $index."))?.child("entry")
+        ids.push(note.require("id")?)
+    }
+    ids.reverse()
+    let url = "/app/item?tenant=acme&id=INC-1"
+    let query = field("work_item_id","INC-1")
+    provide { Web(s.clone()) } {
+        let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_OWNER")))?
+        let edit = url.clone()
+        for count in 26..=27 {
+            let page = visit(edit,cookie).body_text()?
+            let token = hidden_value(page,"csrf")?
+            let key = hidden_value(page,"action_key")?
+            let action = "tenant=acme&csrf=$token&action_key=$key&action=comment&id=INC-1&visibility=PUBLIC_REQUESTER"
+            let response = http.call_req(form_request("/app/item","$action&body_md=Marker+$count",cookie))
+            assert response.status == 303 && response.header("Location") == .Some(url)
+            let fresh = visit(response.header("Location") ?? "",cookie)
+            let html = fresh.body_text()?
+            let first = html.split("<article>").get(1) ?? fail missing("first note")
+            assert fresh.status == 200 && first.contains("Marker $count")
+            assert !html.contains("Entry 1.") && html.split("<article>").len() == 26
+            assert !html.contains("INC-1 created")
+            let next = activity_link(html,"next")?
+            assert next == "$url&offset=25"
+            let more = visit(next,cookie).body_text()?
+            edit = next
+            assert more.contains("Entry 1.") && !more.contains("Marker $count")
+            assert more.split("<article>").len() == count-24 && !more.contains("rel='next'")
+            assert more.contains("INC-1 created")
+            let previous = activity_link(more,"prev")?
+            assert previous == "$url&offset=0" && visit(previous,cookie).body_text()?.contains("Marker $count")
+            for offset in [100u64,999] {
+                let stale = visit("$url&offset=$offset",cookie).body_text()?
+                assert stale.contains("Marker $count") && !stale.contains("rel='prev'") && stale.contains("rel='next'")
+            }
+            let all = test_owner(s,.ListTimelineEntries,query)?.items("entries")
+            assert all.len() == count && all[0].text("body_tokenized_md") == "Marker $count"
+            let latest = all[0].require("id")?
+            assert !ids.contains(latest)
+            ids.insert(0,latest) ?? fail missing("latest note")
+            for note in all { assert note.text("created_at") == all[0].text("created_at") }
+            assert notes_in_order(all,ids)
+            assert notes_in_order(test_owner(s,.ListTimelineEntries,query)?.items("entries"),ids)
+            for offset in [0u64,25u64] {
+                let part = test_owner(s,.ListTimelineEntries,activity_page(offset))?
+                let end = if offset == 0 { 25u64 } else { count }
+                assert part.child("page").num("total_count") == count
+                assert notes_in_order(part.items("entries"),ids.slice(offset,end))
+            }
+        }
+        for audience_code in ["TENANT_INTERNAL","MSP_INTERNAL"] {
+            let _ = test_owner(s,.AppendTimelineEntry,note_request("Internal audit",audience_code))?
+        }
+        let requester = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+        let visible = visit(url,requester).body_text()?
+        let older = visit(activity_link(visible,"next")?,requester).body_text()?
+        assert visible.contains("27 items") && visible.contains("Marker 27") && older.contains("Entry 1.")
+        assert !visible.contains("Internal audit") && !older.contains("Internal audit")
+    }
+}
+
+/// Interleave notes with narrower audiences before paging. Every entry has
+/// the same clock tick, so its ID and posting position identify it.
+priv fn check_visible_notes(count: u64,role: Role) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = create_work(mut t,parse(r#"{"kind":"TROUBLE_TICKET","title":"Shared activity"}"#)?)?
+    let ids: Vec<str> = []
+    for i in 0..count {
+        let note = entry(mut t,work,"Update $i","PUBLIC_REQUESTER","",Doc {})?
+        ids.push(note.require("id")?)
+        if i%8 == 0 {
+            let staff = entry(mut t,work,"Staff $i","TENANT_INTERNAL","",Doc {})?
+            let private_note = entry(mut t,work,"Private $i","MSP_INTERNAL","",Doc {})?
+            if role != .Requester { ids.push(staff.require("id")?) }
+            if role == .Admin { ids.push(private_note.require("id")?) }
+        }
+    }
+    ids.reverse()
+    t.who.role = role
+    let offset: u64 = 0
+    loop {
+        let result = commit_test(mut t,.ListTimelineEntries,activity_page(offset))?
+        let meta = result.child("page")
+        let stop = std.num.min(ids.len(),offset+25)
+        if meta.num("total_count") != ids.len() || !notes_in_order(result.items("entries"),ids.slice(offset,stop)) { return false }
+        if stop == ids.len() { return !meta.has("next_page_token") }
+        if meta.text("next_page_token") != "$stop" { return false }
+        offset = stop
+    }
+}

@@ -29,6 +29,16 @@ See the [transition model](../tests/state/lifecycle.blood) and [operator scenari
 
 A work item records `status_changed_at` when it is created or changes lifecycle state. In the [TMF views](protocols.md#integrate-a-service-client) this is `statusChangeDate`. Edits, assignments and deadline updates can advance the version and `updated_at` independently.
 
+## Read activity
+
+`ListTimelineEntries` returns a ticket's visible entries in reverse posting order. Two entries with the same timestamp retain that order after reopening the store. To match the workspace, send `"page":{"page_size":25,"offset":0}` and supply the returned `page.next_page_token` as `page.page_token` on the next call. A missing token ends the list. This is offset paging over the current visible history. A new post between reads can move the boundary.
+
+```sh
+./openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1","page":{"page_size":25,"offset":0}}'
+```
+
+For a linked article, `UpsertKnowledgeEntry` preserves `source_work_item_id` and `related_cfs_uris` when omitted on an edit. Supply a visible source to replace the link, or a string array to replace the service list. An explicit empty array clears that list. Send the current `expected_version` and check the next revision with `GetKnowledgeEntry`.
+
 ## Coordinate a major incident
 
 Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item_id`. Both accept a stable ID or the ticket's display key within its tenant. The provider owner can also name `master_tenant_id` and `child_tenant_id` for a cross-tenant update. A membership belongs to one master and one child, using both tenants and stable ticket IDs. A child can participate in multiple swarms. Each pair has its own membership ID and opt-in setting.

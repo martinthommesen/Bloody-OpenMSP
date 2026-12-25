@@ -11,6 +11,13 @@ Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 30
 
 Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. A conflict means somebody has saved a newer revision. Reload and reapply the edit to that version. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
 
+## Read the queue and update history
+
+- **Filter by state** using any [work status](../domains/lifecycle.blood). The selection stays visible when you reload or change tabs. For example, open **Closed** and choose **Aborted** to isolate abandoned changes. A closed state on **Open** can leave the filtered list empty.
+- **Read the SLA** on the queue and detail page. **Met** means all assigned targets finished within budget, even while work continues. With a resolution target still running, the next deadline supplies the remaining time. **Running** means the calendar cannot project a deadline within its forecast horizon. **Paused** means unfinished targets are on hold. A breached target remains visible.
+- **Post an update** to return to the newest activity. The workspace shows up to 25 visible entries per page. **Next** takes you to older entries and **Previous** to newer ones. An outdated page beyond your visible history returns to the first page. Refresh from there if someone posts while you browse. [Timeline commands](work.md#read-activity) use the same order.
+- **Edit an article** in Knowledge to change its title or content. The form preserves the original incident and related services. A stale edit conflicts. Reopen the article and apply your changes to its latest version. The source work item must still be visible to the editor.
+
 ## Use a private local store
 
 Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.
