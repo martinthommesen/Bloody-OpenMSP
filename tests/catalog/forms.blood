@@ -1,0 +1,132 @@
+namespace openmsp
+
+priv struct RequestForm {
+    priv cookie: str
+    priv markup: str
+    priv body: str
+}
+
+priv fn catalog_fixture(s: Server,spec: Doc) -> RequestForm
+    needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let id = test_owner(s,.ApplyBlueprint,spec)?.child("blueprint").require("id")?
+    let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+    let page = visit(address(.Catalog,"acme",id),cookie)
+    if page.status != 200 { fail conflict("missing offering") }
+    let markup = page.body_text()?
+    let body = "action=order&tenant=acme&id=$id"
+    for key in ["action_key","revision","csrf"] { body.push("&$key=${hidden_value(markup,key)?}") }
+    RequestForm { cookie,markup,body }
+}
+
+priv fn submit_offering(form: RequestForm,fields: str) -> http.TestRes needs { http.App } {
+    http.call_req(form_request("/app/catalog","${form.body}$fields",form.cookie))
+}
+
+priv fn current_orders(s: Server) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    test_owner(s,.ListWorkItems,Doc {})?
+}
+
+priv fn pinned_values(item: Doc) -> str fails { Fault } {
+    let lines = item.read<Vec<Doc>>("order_items")?
+    if lines.len() != 1 { fail conflict("expected single order line") }
+    lines[0].require("service_characteristics_json")?
+}
+
+priv fn compare_catalog_order(server: Server,before: Doc,fields: str,accepted: bool)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let line = request_line("access.desk","desk")
+    line.set("service_characteristics_json",fields)
+    let direct = test_owner(server,.CreateWorkItem,order_request([line])) catch {
+        e => return !accepted && e.status == 400 && current_orders(server)?.ordered() == before.ordered()
+    }
+    let orders = current_orders(server)?.items("work_items")
+    if !accepted || orders.len() != 2 || pinned_values(direct.child("work_item"))? != fields { return false }
+    for item in orders { if pinned_values(item)? != fields { return false } }
+    true
+}
+
+priv fn numeric_form(kind: str,value: str,limited: bool,accepted: bool)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/numeric/forms.db")?
+    let prop = field("type",kind)
+    if limited { prop.number("maximum",9007199254740992) }
+    let schema = field("type","object")
+    schema.put("properties",field("quantity",prop))
+    schema.put<Vec<str>>("required",["quantity"])
+    provide { Web(server.clone()) } {
+        let form = catalog_fixture(server,item_spec(schema.ordered()))?
+        let before = current_orders(server)?
+        if !form.markup.contains("inputmode='decimal' name='field.quantity'") { return false }
+        let quantity = "&field.quantity="
+        std.url.encode_component(mut quantity,value)
+        let res = submit_offering(form,quantity)
+        if res.status != (if accepted { 303 } else { 400 }) { return false }
+        let fields = "{\"quantity\":$value}"
+        compare_catalog_order(server,before,fields,accepted)?
+    }
+}
+
+priv fn check_numeric_form(kind: str,value: str,limited: bool,accepted: bool) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        numeric_form(kind,value,limited,accepted) ?? false
+    }
+}
+
+test "workspace numeric input and direct order admission preserve exact JSON numbers and enforce the same bounds" {
+    assert check_numeric_form("number","9007199254740993",true,false)
+    assert check_numeric_form("number","9007199254740993",false,true)
+    assert check_numeric_form("integer","9223372036854775808",false,true)
+    assert check_numeric_form("number","1.5",true,true)
+    assert check_numeric_form("integer","1.5",true,false)
+    assert check_numeric_form("number","2.0e-1",true,true)
+    assert check_numeric_form("integer","2.0e+0",true,true)
+    for malformed in ["01","8x","false","null","1e-30"] {
+        assert check_numeric_form("number",malformed,false,false)
+    }
+}
+
+priv fn choice_form(required: bool,token: str,accepted: bool,expected: str)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/choices/forms.db")?
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string","enum":["","expedited"]}}}"#)?
+    if required { schema.put<Vec<str>>("required",["value"]) }
+    provide { Web(server.clone()) } {
+        let form = catalog_fixture(server,item_spec(schema.ordered()))?
+        let before = current_orders(server)?
+        let res = submit_offering(form,token)
+        if res.status != (if accepted { 303 } else { 400 }) { return false }
+        if !form.markup.contains("<option value='-'>Choose") || !form.markup.contains("Empty string</option>") { return false }
+        let fields = if token == "&field.value=unknown" { r#"{"value":"unknown"}"# } else { expected.clone() }
+        compare_catalog_order(server,before,fields,accepted)?
+    }
+}
+
+priv fn check_choice_form(required: bool,token: str,accepted: bool,expected: str = "") -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        choice_form(required,token,accepted,expected) ?? false
+    }
+}
+
+test "a rendered empty string choice is distinct from leaving the catalog field unset" {
+    for required in [false,true] {
+        assert check_choice_form(required,"&field.value=",true,r#"{"value":""}"#)
+        assert check_choice_form(required,"&field.value=-",!required,"{}")
+        assert check_choice_form(required,"",!required,"{}")
+        assert check_choice_form(required,"&field.value=expedited",true,r#"{"value":"expedited"}"#)
+        assert check_choice_form(required,"&field.value=unknown",false)
+    }
+}
+
+test "the selection placeholder never hides another declared string" {
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string","enum":["","-","--","expedited"]}}}"#)?
+    let prop = schema.child("properties").child("value")
+    let markup = catalog_field("value",prop,false)?.into_str()
+    assert markup.contains("<option value='---'>Choose")
+    let raw = Map.new<str,str>()
+    for text in ["","-","--","expedited"] {
+        raw.insert("value",text.clone())
+        assert catalog_input(schema,raw)?.read<str>("value")? == text
+    }
+    raw.insert("value","---")
+    assert !catalog_input(schema,raw)?.has("value")
+}

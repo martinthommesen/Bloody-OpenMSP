@@ -8,9 +8,23 @@ A key is 3–64 characters, begins with a lowercase ASCII letter and uses lowerc
 
 Use a JSON object schema. Properties can be strings, numbers, integers or booleans. Supply `required` to make declared fields mandatory. `additionalProperties: false` closes an object to every undeclared field. Supported checks include choices, character counts, patterns and inclusive or exclusive numeric limits. This is a bounded schema subset. Unsupported keywords do not establish a validation guarantee.
 
-`ApplyTenantBlueprintOverride` selects `blueprint_key` and `compatible_major_version`. A `schema_subtype_patch_json` can narrow a declared field, require another field, limit an open property or close an open schema. It cannot introduce an undeclared field on a closed schema. Replace an override using its `expected_override_id` and `expected_override_version`. Inspect `ResolveEffectiveCatalog` before ordering.
+`ApplyTenantBlueprintOverride` selects the latest published revision matching `blueprint_key` and a positive `compatible_major_version`. Supply the key, such as `access.desk`, even when an order references a specific revision. The service rejects revision IDs and missing major series before saving the override. A `schema_subtype_patch_json` can narrow a declared field, require another field, limit an open property or close an open schema. It cannot introduce an undeclared field on a closed schema. Replace an override using its `expected_override_id` and `expected_override_version`. Inspect `ResolveEffectiveCatalog` before ordering.
+
+Send the patch as JSON text. A `required` array adds to the provider’s requirements. Omitting the keyword preserves those requirements. A scalar, `null`, a mixed array or an unknown name fails the entire write. A failed replacement leaves the prior version in force.
 
 [Numeric checks](../domains/catalog/numbers.blood) parse the original JSON number with Blood's [decimal package](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/decimal). Comparisons are exact within a 96-bit mantissa and scale 0–28. A comparison that would lose precision fails. A numeric string is a string. Accepted order characteristics retain their original number tokens.
+
+A time-boxed role grant accepts exactly 1 through 24 whole hours. `2`, `2.0` and `2e0` yield the same expiry, 7,200 seconds after the worker claims the step. [Intake and dispatch](../domains/orders/intake.blood) enforce this limit even if the offering has a more permissive schema.
+
+## Submit a catalog form
+
+The [workspace](../workspace/catalog.blood) submits a single `catalog_request` object to `CreateWorkItem`. It contains the selected `blueprint_id`, `expected_spec_digest`, a `values` map from field names to text and optional `description_md`. The hidden `revision` field holds the digest, the hex SHA-256 of the [ordered JSON](../kernel/record_json.blood) for the effective specification. A control named `field.quantity` contributes the key `quantity` to `values`.
+
+The only other allowed command fields are `tenant_id`, `consistency` and `idempotency_key`. For multi-line orders, use the [expanded order contract](orders.md).
+
+On first submission, the [catalog handler](../domains/catalog/submission.blood) checks that the revision is still listed and its effective digest still matches. It parses exact JSON numbers from text and converts each submitted value according to the schema. A string choice labeled **Empty string** submits a present, empty value. **Choose…** omits the property. The placeholder always uses a value outside the declared choices.
+
+A [matching retry](commands.md#retry-a-command) returns the original confirmation even if the offering is now retired. The session, tenant, authority and work visibility checks still apply. Changing the revision, values or description requires a new action key.
 
 ## Decide priority and team
 
@@ -20,4 +34,8 @@ Use a JSON object schema. Properties can be strings, numbers, integers or boolea
 2. Route using `team_routing_expr` and the final priority. A nonempty rule result names a team slug.
 3. Evaluate both `transition_guard_expr` rules on a transition.
 
-For example, `fields["environment"] == "production" ? 1 : 3` can select a priority and `priority == 1 ? "urgent" : "standard"` can route it. Both team slugs must exist when selected. Use `blood test tests/catalog_revision.blood tests/catalog_limits.blood tests/state/catalog_bounds.blood tests/state/catalog_revision.blood --engine native` to exercise order admission, comparisons and replay.
+For example, `fields["environment"] == "production" ? 1 : 3` can select a priority and `priority == 1 ? "urgent" : "standard"` can route it. Both team slugs must exist when selected. `UpsertTeam` trims the slug on creation and rename. A second team cannot claim the same trimmed slug. Return that exact slug from the routing rule.
+
+Comparisons group from left to right. `fields["mode"] == "prod" == true` evaluates the same way as `(fields["mode"] == "prod") == true`. Parenthesize the right operand to change the grouping. The interpreter limits expressions to 2,048 UTF-8 bytes and 24 nested evaluations.
+
+See the [verification guide](verification.md) for the scope of the catalog, routing and role grant models.
