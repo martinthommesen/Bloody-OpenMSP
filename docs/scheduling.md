@@ -11,7 +11,7 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 3. Under **Escalations**, create an escalation policy for **Network operations**. Enter a new name and choose **Network support** as the first destination. Select **Add step**, choose **Named responder**, enter **Maya Chen** and leave a five-minute wait. Save the policy.
 4. Under **Incident pages**, select **Send page**. Use the new policy, pick one open item and enter a synthetic summary. Send it, acknowledge the resulting page and resolve it. The demo has no timers worker. Use the [worker](worker.md) on a configured store to process unattended timeouts.
 5. Under **Calendars**, create **Support hours** with UTC weekdays from 09:00 to 17:00. Enter one holiday per line. Save and reopen the calendar to check the selected weekdays.
-6. Under **SLA policies**, create **Support targets**. Select **Support hours**, choose a 30-minute first response and a four-hour resolution, then save. Under **New work**, choose this policy for a test incident. Open the saved item to review its deadline.
+6. Under **SLA policies**, create **Support targets**. Select **Support hours**, choose a 30-minute first response and a four-hour resolution, then save. Go to **Work queue**, select **New work** and choose this policy for a test incident. Open the saved item to review its deadline.
 
 ## Understand the controls
 
