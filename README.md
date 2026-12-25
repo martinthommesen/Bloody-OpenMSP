@@ -2,9 +2,11 @@
 
 OpenMSP is a service management workspace for providers and enterprise teams. Request help, triage incidents, route approvals and verify changes from the same local Blood application. The [greenfield decision](docs/adr/0002-greenfield.md) describes its direction as a modern alternative to ServiceNow. This project is experimental. Use synthetic data.
 
+Use the [runtime guide](docs/runtime.md) to choose a process, [glossary](GLOSSARY.md) to distinguish the main records and [architecture guide](docs/architecture.md) to follow a transaction. Read [AGENTS.md](AGENTS.md) before changing or reviewing the repository.
+
 ## Build
 
-Use 64-bit Linux, [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The Blood manifest and lockfile pin the language and Blood packages. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
+The tested host is x86-64 Linux. Install [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
 
 ```sh
 blood pkg fetch
@@ -23,6 +25,8 @@ Run `./openmsp demo 3000` and open [127.0.0.1:3000](http://127.0.0.1:3000/). Sta
 
 ## Try a private local database
 
+Run these commands from the repository root in a new shell. They create a disposable encrypted store, add one tenant and open a ticket. For examples that expect an empty tenant, stop just after `CreateTenant`.
+
 ```sh
 umask 077
 export OPENMSP_SECRET="$(./openmsp generate-key)"
@@ -33,7 +37,9 @@ export OPENMSP_DB="$(mktemp -d)/openmsp.db"
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Keep the generated 32-byte key in a secret store separate from the database. Losing it makes encrypted content unreadable. Use a new private path for this greenfield format. The current v7 format rejects plaintext and earlier databases. It requires historical usage evidence, resolved alarm identities, stable retry keys, typed fulfillment plans, connector ownership history and revision-bound agent actions. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
+Check for `INC-1` in `work_items` and `chain_intact` set to `true`. Running the same `CreateWorkItem` again replays its receipt. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Use a fresh path for an [unsupported store format](docs/architecture.md#storage-protection).
+
+To use the same ticket in the browser, stop the demo first. Start the server from this shell.
 
 ```sh
 export TOKEN="$(./openmsp generate-key)"
@@ -41,9 +47,9 @@ export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\
 ./openmsp serve 3000
 ```
 
-Enter the token in the workspace sign-in form. API clients can POST a JSON object to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The socket binds to loopback. Each command uses snake_case fields, short uppercase enum names and a single tenant scope. Read the [architecture](docs/architecture.md) for transaction boundaries and operational limits.
+Enter the value of `TOKEN` in the [workspace sign-in form](http://127.0.0.1:3000/). This example signs in as the Acme administrator. Keep the key out of URLs, logs and screenshots. API clients can POST `{}` to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The development server binds to loopback. Use the [command guide](docs/commands.md) for access, retry behavior and field naming.
 
-Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. Use `./openmsp methods --json` to [find a command](docs/commands.md), its access requirement and whether it writes. See [verification](docs/verification.md) for state models, full checks and counterexamples. Only an owner can bind to `*`. Other roles require a concrete tenant slug. Malformed bindings prevent startup.
+Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. Use `./openmsp methods --json` to [find a command](docs/commands.md), its access requirement and whether it writes. See [verification](docs/verification.md) for state models, full checks and counterexamples.
 
 ## Run background work
 

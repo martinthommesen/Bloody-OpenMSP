@@ -1,0 +1,53 @@
+# Run OpenMSP
+
+Use the [build instructions](../README.md#build) from the repository root. For a first look, run `./openmsp demo` and open [the local workspace](http://127.0.0.1:3000/). Choose Alex to work the queue or Casey to request help. The demo keeps its own data in memory. Stop it before reusing the port.
+
+For a persistent store, start with [a private directory and key](../README.md#try-a-private-local-database). Use synthetic data. The [security policy](../SECURITY.md) explains the limits of this experimental build.
+
+## Choose a process
+
+Run `./openmsp --help` for the forms the executable recognizes. In the table, omit the brackets around optional arguments. A profile is a path to a private JSON file.
+
+| Arguments after `./openmsp` | Access and result |
+| --- | --- |
+| `help`, `-h` or `--help` | Print usage. With no arguments the CLI prints the same help. |
+| `methods [--json]` | Print exact names, one per line. Add `--json` for [access, scope, domain and retry metadata](commands.md). |
+| `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
+| `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
+| `call METHOD [JSON\|-]` | Run one command locally as the owner named `local`. Specify the tenant for a tenant-scoped command. |
+| `serve [PORT]` | Start the [private workspace](workspace.md#use-a-private-local-store) and HTTP APIs on trusted loopback. Use `/readyz` for readiness. |
+| `gateway PROFILE` | Start the [post-quantum gateway](transport.md). It checks client certificates and applies the same application permissions as `serve`. |
+| `request PROFILE METHOD [JSON\|-]` | Call the gateway with its client profile and `OPENMSP_TOKEN`. This process needs no database key. |
+| `worker PROFILE [--once]` | Process [one tenant](worker.md) on the database host and print a JSON summary each cycle. |
+| `edge PROFILE [--once]` | Pull [reviewed actions for one zone](edge.md) through the gateway. This process needs no local store. |
+
+To pass a JSON object on standard input, use `-` in the body position. Omission supplies `{}`. The CLI reads up to 4 MiB from standard input. An individual transport or domain can impose a smaller limit. For example, with the private sample tenant configured, read the queue with the following command.
+
+```sh
+printf '%s\n' '{"tenant_id":"acme"}' | ./openmsp call ListWorkItems -
+```
+
+Look under `work_items` for the authorized page. For a single ticket use `GetWorkItem` with `id_or_display_key`. Keep credentials and sensitive content out of process arguments.
+
+## Settings
+
+| Setting | Used by | Contract |
+| --- | --- | --- |
+| Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Use the printed origin for browser forms. |
+| `OPENMSP_DB` | `call`, `serve`, `gateway`, `worker` | Private SQLite file. Defaults to `openmsp.db` in the current directory. Use the same absolute path for the service and its worker. |
+| `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
+| `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
+| `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
+| `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |
+| `OPENMSP_TOKEN` | `request` | Required bearer credential provisioned on the gateway. |
+| `OPENMSP_WORKER_KEY_*` | `worker`, `edge` | Per-peer secrets selected by the deployment profile. Use a separate gateway credential for an edge process. See [destination approval](worker.md#approve-a-destination). |
+
+Each [principal](../kernel/access.blood) has a nonempty `actor`, a `role` and a `tenant`. Use `*` for an owner and a lowercase tenant slug for every other static role. Generate separate random keys. The [binding parser](../adapters/remote.blood) accepts bearer strings of 24 to 1,024 bytes using ASCII letters, digits and `_-.~+/=`. The `scim.` prefix and SCIM role are reserved for [directory provisioning](protocols.md). An invalid binding prevents startup.
+
+## Read the result
+
+- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A retry after a lost reply needs the [original body and key](commands.md#retry-a-command).
+- `worker` and `edge` repeat until stopped unless `--once` is present. With `--once`, status 2 means the cycle returned a summary with conditions requiring attention. See [worker counters](worker.md) and [edge results](edge.md). A zero exit can still leave pending work. Inspect the counters and the affected record.
+- A session table at capacity refuses new logins with HTTP 503. Expired sessions free space. Restarting the process ends all browser sessions. Restart also reloads static credentials and profile settings.
+
+The supported application entry points are in [main.blood](../main.blood), [the HTTP adapter](../adapters/http.blood) and [the command registry](../kernel/operation.blood). Blood declarations used across application modules are internal implementation interfaces. The [greenfield decision](adr/0002-greenfield.md) permits breaking changes.

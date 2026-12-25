@@ -19,6 +19,12 @@ Discovery describes the service. Authorization also depends on the selected tena
 
 To maintain a local view of work, alarms, service health and approvals, follow the [snapshot and resume protocol](sync.md).
 
+## Choose fields and identity
+
+Command names are case-sensitive. The application usually uses `snake_case` keys. Enum spellings belong to each contract. For example, `TROUBLE_TICKET` is a work kind, `admin` is a role and `runbook` is an article kind. SCIM and TM Forum adapters have their own wire conventions in [the protocol guide](protocols.md).
+
+Use an explicit `tenant_id` for a tenant command from the local owner. A tenant-bound identity can omit its own tenant. A directory command may use a slug to select a record inside the provider partition. The [role checks](../kernel/access.blood) and [domain rules](../domains/) can restrict a command further, for example to the requester who owns a ticket. A command descriptor lists the route's minimum capability.
+
 ## Retry a command
 
 Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` field before resending a request after a lost response.
@@ -27,7 +33,7 @@ Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` fie
 | --- | --- |
 | `read_only` | No receipt. Repeat the query to get current data. |
 | `no_receipt` | Keys are rejected. Check the state of the lease, provisioning record or action first. |
-| `require_key` | A key is mandatory. Retrying a tool proposal returns its original decision. Use `GetAgentAction` for the current state. |
+| `require_key` | A key is mandatory. A retry returns the original result. Read the current record separately, for example with `GetAgentAction` after a tool proposal. |
 | `replay` | A matching key and body recover the saved result, including the original version and consistency position. |
 | `omit_secret` | Same replay behavior. One-time credentials are omitted and `secret_omitted` is true when that happened. Revoke or replace a lost credential. |
 

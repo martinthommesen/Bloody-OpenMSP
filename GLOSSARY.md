@@ -1,29 +1,61 @@
 # OpenMSP glossary
 
-A provider operates services for separate tenants. The same terms apply to the command line, protocol adapters, console and workers.
+Use the same names in the workspace, command line, protocols and worker logs. The workspace calls a tenant an organization. Commands identify it by its slug.
+
+## People and access
 
 | Term | Meaning |
 | --- | --- |
-| Provider | The MSP responsible for the directory and shared catalog |
-| Tenant | One client organization and the scope of its operational state |
-| Principal | An authenticated actor, role and tenant binding |
-| SID URI | A stable service or resource identity in the TM Forum information model |
-| CFS and RFS | A customer-facing service and a resource-facing service that helps realize it |
-| Assertion | A sourced observation about a graph node or relation with a validity interval |
-| Blueprint | A versioned catalog or process definition. Orders retain their selected revision |
-| Work item | A ticket, service order, change or problem with its own lifecycle, audience and revision |
-| Execution | One agent run gathering evidence and proposing actions for one work item |
-| Action | A proposed tool call whose exact input, authority and destination are reviewed together |
-| Review | A time-limited request for an independent decision on an action or temporary support access |
-| Lease | A time-limited right to process a task. A lost mutation lease requires reconciliation |
-| Reconciliation | Recording what an external provider actually did after an uncertain outcome |
-| Receipt | A saved outcome bound to a command, caller and idempotency key |
-| Audit seal | A sequence and entry hash identifying a committed change in a tenant journal |
+| **Provider** | The managed service provider operating the shared directory and catalog. An *external provider* is a separate system that carries out an operation or accepts a notification. |
+| **Tenant** | One organization with its own **work items**, policies, records and journal. The **provider** can serve many tenants. |
+| **Principal** | An authenticated actor, role and tenant binding. Only the provider owner can hold a wildcard binding. |
+| **Requester** | The person asking for service. A principal with the requester role can read their own requester-visible work. |
+| **Audience** | The readers allowed to see an item or update. A wider audience on an update cannot widen access to its **work item**. |
+| **JIT elevation** | Time-limited support access granted to a particular **principal** under a **tenant** policy. It can expire or be revoked. |
+
+## Operations
+
+| Term | Meaning |
+| --- | --- |
+| **Work item** | A trouble ticket, problem, change or service order with a lifecycle, audience and revision. A display key such as `INC-1` is local to its **tenant**. |
+| **Incident** | Service disruption tracked as a trouble ticket. Commands use `TROUBLE_TICKET` for this kind of **work item**. |
+| **Alarm** | A reported condition on a resource. Multiple observations can update the same alarm. Several alarms can point to one **incident**. |
+| **Swarm** | Coordination of a master **incident** and linked tickets. Each ticket stays in its original **tenant**. |
+| **Service clock** | The time counted against a response or resolution obligation. Calendars and pauses can make this shorter than elapsed wall time. |
+| **Incident page** | A request for a responder to acknowledge an **alarm** or **work item**. Acknowledging the page stops its escalation without resolving the incident. |
+| **On-call schedule** | A rotation that selects a responder for an interval. An override replaces the scheduled responder for a specified period. |
+| **Escalation policy** | The ordered targets and acknowledgement windows an **incident page** follows. A target can name a responder or resolve a schedule. |
+
+## Catalog and fulfillment
+
+| Term | Meaning |
+| --- | --- |
+| **SID URI** | A stable identifier for a service or resource. An alias can resolve to its canonical identity. |
+| **CFS and RFS** | A customer-facing service and a resource-facing service that helps provide it. Both can have a **SID URI**. |
+| **Assertion** | A sourced observation about a service, resource or relationship with a validity interval. One source can retire its own contribution. |
+| **Blueprint** | A versioned catalog offering or work definition. A tenant override can refine the effective definition under its allowed rules. |
+| **Service order** | A **work item** with one or more order lines. A line can depend on other lines and pin a **blueprint** revision. |
+| **Order step** | The durable attempt to apply or reverse one line. An external effect can be recorded before the worker publishes the result. |
+| **Compensation** | Reversing confirmed effects after cancellation or failure. A retained change remains in effect and requires follow-up. |
+| **Connector binding** | A tenant's description of an integration, its scope and execution location. A separate worker profile approves a network destination. |
+
+## Automation and evidence
+
+| Term | Meaning |
+| --- | --- |
+| **Execution** | One agent run gathering evidence and proposing actions for a **work item**. Its trace orders observations by step. |
+| **Agent action** | One proposed tool call, including its exact input and destination. The policy can deny it, allow dispatch or require **approval**. |
+| **Approval** | A time-limited decision on a proposed **agent action** or **JIT elevation**. A vote on an action applies to the reviewed payload. |
+| **Lease** | A worker's temporary authority to process a task. Losing a mutation lease leaves the effect uncertain until **reconciliation**. |
+| **Provider receipt** | Evidence from the external provider about an operation. It may confirm success or refusal, or leave the effect unknown. |
+| **Reconciliation** | An independent decision about what actually happened after an uncertain operation. |
+| **Retry receipt** | A saved command result bound to a **principal**, method, request and idempotency key. It makes retrying the same command safe within the command's replay policy. |
+| **Audit seal** | A journal position and entry hash returned with a committed change. An **audit anchor** authenticates a batch of journal entries. |
+| **Usage statement** | An authenticated revision of a tenant's monthly activity measurements. Pricing and invoicing are separate concerns. |
+| **Sync cursor** | A signed position for one collection in one principal's view of a tenant. It lets the client resume an authorized read. |
 
 ## Relationships
 
-A tenant owns its work items. A service order is one work item with one or more dependent order lines. A line can pin a blueprint revision and target a CFS. A failed line can require compensation of completed dependencies.
+**Which operation is safe to repeat?** A revision rejects a change based on outdated state. A [retry receipt](docs/commands.md#retry-a-command) handles the same command arriving again. A [lease](docs/worker.md) limits who may report the outcome. If a worker loses a reply, the [order journal](docs/orders.md) may need an independent decision before work can continue.
 
-An alarm describes a condition. Multiple deliveries can update one alarm. Several alarms can refer to one ticket. A maintenance window may suppress correlation without discarding the underlying signal.
-
-A work item revision protects a caller against concurrent changes. A receipt handles repeated delivery of a command. A lease limits who may report a result. These controls answer different questions and can apply to the same workflow.
+**Which signal ends an incident?** A maintenance window can suppress correlation without discarding a signal. A [page](docs/on-call.md) can be acknowledged while the alarm remains active. A [work item transition](docs/work.md) changes the ticket's state.
