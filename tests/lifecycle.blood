@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv fn request_move(mut t: Tx, key: str, state: str, why: str) -> Doc fails { Fault } {
+    let q = field("work_item_id",key)
+    q.set("target_lifecycle_state",state)
+    q.set("status_change_reason",why)
+    q.number("expected_version",work_by_ref(t,key)?.num("version"))
+    t.op = .TransitionWorkItem
+    execute(mut t,q)?.child("work_item")
+}
+
+test "staff may hold a request but cannot complete unfulfilled work" {
+    let t = trial_tx()
+    let b = parse(r#"{"key":"access.test","title":"Access","fulfillment_workflow_name":"recordInventoryWorkflow"}"#)?
+    b.set("json_schema",r#"{"type":"object","properties":{}}"#)
+    let spec = publish(mut t,b)?.child("blueprint")
+    t.directory.rows.insert("blueprint/${spec.text("id")}",spec)
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"SERVICE_ORDER","title":"Access","order_items":[{"blueprint_id":"access.test","order_action":"ADD"}]}"#)?
+    let _ = request_move(mut t,"ORD-1","WAITING_CUSTOMER","Need the office")?
+    let before = std.json.encode(t.data)
+    for target in ["COMPLETED","PARTIAL","COMPENSATION_FAILED","FAILED","CANCELLED"] {
+        assert (try request_move(mut t,"ORD-1",target,"")).is_err()
+        assert std.json.encode(t.data) == before
+    }
+    let _ = request_move(mut t,"ORD-1","OPEN","London")?
+}
+
+test "closed incidents can reopen with an explanation and resume resolution time" {
+    let t = trial_tx()
+    let p = invoke(mut t,.UpsertSlaPolicy,r#"{"name":"fast","target_rules":[{"response_target_secs":8,"resolution_target_secs":20}]}"#)?.child("sla_policy")
+    let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"SSO"}"#)?
+    ticket.set("sla_policy_id",p.text("id"))
+    let _ = create_work(mut t,ticket)?
+    let first = std.json.encode(t.data)
+    assert (try request_move(mut t,"INC-1","CLOSED","")).is_err()
+    assert (try request_move(mut t,"INC-1","OPEN","")).is_err()
+    assert std.json.encode(t.data) == first
+    t.now += 3
+    let _ = request_move(mut t,"INC-1","IN_PROGRESS","")?
+    t.now += 9
+    let _ = request_move(mut t,"INC-1","RESOLVED","Confirmed")?
+    t.now += 40
+    let _ = request_move(mut t,"INC-1","CLOSED","")?
+    let before = std.json.encode(t.data)
+    assert (try request_move(mut t,"INC-1","OPEN","  ")).is_err()
+    assert (try request_move(mut t,"INC-1","IN_PROGRESS","Again")).is_err()
+    assert std.json.encode(t.data) == before
+    t.now += 400
+    let reopened = request_move(mut t,"INC-1","OPEN","Access failed again")?
+    assert !reopened.has("closed_at") && !reopened.has("resolved_at")
+    let clocks = reopened.items("sla_timers")
+    assert clocks[0].has("completed_at") && clocks[0].num("accumulated_active_secs") == 3
+    assert !clocks[1].has("completed_at") && clocks[1].flag("clock_running")
+    assert clocks[1].num("accumulated_active_secs") == 12
+    t.now += 8
+    let done = request_move(mut t,"INC-1","RESOLVED","Restored")?
+    assert done.flag("sla_breached") && done.items("sla_timers")[1].num("accumulated_active_secs") == 20
+    assert t.all("timeline").len() == 5
+}
+
+test "a change needs execution before completion and keeps its completion time at closure" {
+    let t = trial_tx()
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"CHANGE","title":"Patch"}"#)?
+    let before = std.json.encode(t.data)
+    assert (try request_move(mut t,"CHG-1","COMPLETED","")).is_err()
+    assert (try request_move(mut t,"CHG-1","CLOSED","")).is_err()
+    assert std.json.encode(t.data) == before
+    let _ = request_move(mut t,"CHG-1","IN_PROGRESS","")?
+    t.now += 12
+    let done = request_move(mut t,"CHG-1","COMPLETED","Patched")?
+    t.now += 40
+    let closed = request_move(mut t,"CHG-1","CLOSED","")?
+    assert closed.time("closed_at")? == t.now && done.time("resolved_at")? == closed.time("resolved_at")?
+    assert (try request_move(mut t,"CHG-1","SCHEDULED","Again")).is_err()
+}
+test "a paused order refuses reservation until staff release it" {
+    let t = trial_tx()
+    let order = parse(r#"{"kind":"SERVICE_ORDER","title":"Access","priority":2,"severity":"MINOR","visibility":"PUBLIC_REQUESTER","lifecycle_state":"HELD","order_items":[{"item_code":"a","id":"line","item_state":"ACKNOWLEDGED"}]}"#)?
+    let _ = t.save("work_item","order",order)
+    let claim = parse(r#"{"order_work_item_id":"order","item_code":"a","attempt_id":"first","command":"RESERVE"}"#)?
+    t.who.role = .Worker
+    t.op = .AdvanceServiceOrderOperation
+    let before = std.json.encode(t.data)
+    assert (try execute(mut t,claim)).is_err()
+    assert std.json.encode(t.data) == before
+    t.who.role = .Operator
+    let _ = request_move(mut t,"order","OPEN","Ready")?
+    t.who.role = .Worker
+    t.op = .AdvanceServiceOrderOperation
+    assert execute(mut t,claim)?.flag("admitted")
+    assert work_by_ref(t,"order")?.text("lifecycle_state") == "IN_PROGRESS"
+    let after = std.json.encode(t.data)
+    assert !execute(mut t,claim)?.flag("admitted")
+    assert std.json.encode(t.data) == after
+    t.who.role = .Operator
+    assert (try request_move(mut t,"order","HELD","")).is_err()
+    assert std.json.encode(t.data) == after
+}
+test "an internal status explanation stays on the restricted timeline" {
+    let t = trial_tx()
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Account"}"#)?
+    let edit = parse(r#"{"work_item_id":"INC-1","target_lifecycle_state":"IN_PROGRESS","expected_version":1,"comment_visibility":"MSP_INTERNAL","status_change_reason":"private investigation"}"#)?
+    t.op = .TransitionWorkItem
+    let _ = execute(mut t,edit)?
+    t.op = .ListTimelineEntries
+    assert execute(mut t,edit)?.items("entries")[0].text("status_change_reason") == "private investigation"
+    t.who.role = .Requester
+    assert execute(mut t,edit)?.items("entries").is_empty()
+    t.op = .GetWorkItem
+    assert !std.json.encode(execute(mut t,field("id_or_display_key","INC-1"))?).contains("private investigation")
+}

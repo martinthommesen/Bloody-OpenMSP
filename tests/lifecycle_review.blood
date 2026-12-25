@@ -1,0 +1,59 @@
+namespace openmsp
+
+test "worker outcomes finish single-line orders and stop their clocks" {
+    for state in ["FAILED","CANCELLED","REJECTED","COMPENSATION_FAILED"] {
+        let t = trial_tx()
+        let p = invoke(mut t,.UpsertSlaPolicy,r#"{"name":"fast","target_rules":[{"resolution_target_secs":20}]}"#)?.child("sla_policy")
+        let b = parse(r#"{"key":"access.test","title":"Access","fulfillment_workflow_name":"recordInventoryWorkflow"}"#)?
+        b.set("json_schema",r#"{"type":"object","properties":{}}"#)
+        let spec = publish(mut t,b)?.child("blueprint")
+        t.directory.rows.insert("blueprint/${spec.text("id")}",spec)
+        let q = parse(r#"{"kind":"SERVICE_ORDER","title":"Access","order_items":[{"item_code":"a","blueprint_id":"access.test","order_action":"ADD"}]}"#)?
+        q.set("sla_policy_id",p.text("id"))
+        t.op = .CreateWorkItem
+        let w = execute(mut t,q)?.child("work_item")
+        let input = field("order_work_item_id",w.text("id"))
+        input.set("item_code","a")
+        t.who.role = .Worker
+        if state != "REJECTED" {
+            t.op = .AdvanceServiceOrderOperation
+            let reserve = input.clone()
+            reserve.set("command","RESERVE")
+            reserve.set("attempt_id","first")
+            assert execute(mut t,reserve)?.flag("admitted")
+        }
+        t.op = .TransitionServiceOrderItem
+        t.now += 10
+        input.set("target_item_state",state)
+        let _ = execute(mut t,input)?
+        let saved = work_by_ref(t,"ORD-1")?
+        assert saved.text("lifecycle_state") == state
+        let timer = saved.items("sla_timers")[0]
+        assert timer.has("completed_at") && timer.num("accumulated_active_secs") == 10
+        assert !timer.flag("clock_running")
+    }
+}
+
+test "TMF ticket reopening needs a reason and an unchanged revision" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reopen")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("work.db")?)?
+        provide { Web(move server) } {
+            let post = http.TestReq.post("/tmf-api/troubleTicket/v5/troubleTicket").body_json(r#"{"name":"Link down"}"#)
+            let ticket = exchange(move post,201,TEST_CLIENT).json<Doc>()?
+            let url = "${ticket.text("href")}?tenantId=acme"
+            let close = http.TestReq.patch(url).header("If-Match","\"1\"").body_json(r#"{"status":"resolved"}"#)
+            let _ = exchange(move close,200)
+            let missing = http.TestReq.patch(url).header("If-Match","\"2\"").body_json(r#"{"status":"acknowledged"}"#)
+            let _ = exchange(move missing,400)
+            let reopen = http.TestReq.patch(url).header("If-Match","\"2\"").body_json(r#"{"status":"acknowledged","statusChangeReason":"Link flapping"}"#)
+            let res = exchange(move reopen,200)
+            assert res.header("etag") == .Some("\"3\"")
+            assert res.json<Doc>()?.text("statusChangeReason") == "Link flapping"
+            let patch = http.TestReq.patch(url).header("If-Match","\"3\"").header("Content-Type","application/json-patch+json")
+            let ops = r#"[{"op":"replace","path":"/status","value":"inProgress"},{"op":"add","path":"/statusChangeReason","value":"Checking"}]"#
+            assert exchange(patch.body_text(ops),200).json<Doc>()?.text("statusChangeReason") == "Checking"
+        }
+    }
+}
