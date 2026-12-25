@@ -1,23 +1,36 @@
 # Local execution model
 
-A command moves from a bearer-bound principal through the route table and scope checks to one Blood handler. The `call` command is a trusted local operator with direct database access. The `request` command uses [mutual TLS](transport.md) and a scoped bearer to reach the same application as local development HTTP. HTTP clients cannot set their role or actor in a command. An application can invoke the same handlers without the network.
+A requester can send a ticket twice if the first reply never arrives. The server must recognize that retry, check whether the requester can still see the ticket and avoid creating another incident. The same [command boundary](../kernel/command.blood) makes these decisions for the CLI, web forms and workers.
 
-Each tenant owns a separate SQLite row. The reserved provider row contains the tenant directory and published blueprints. The storage adapter opens a pinned read snapshot for queries. A writer acquires a transaction before reading either row. A command gets a mutable tenant partition and a read-only copy of its directory. An error discards the transaction. One SQL commit includes all resulting records, their audit journal, and any replay receipt.
+## From caller to commit
+
+1. **Identify the caller.** Local `call` runs as the owner with direct access to the database. HTTP uses a configured bearer or workspace session. A [remote request](transport.md) also authenticates both peers. The principal supplies the actor, role and tenant binding. Those fields cannot be selected in a command body.
+2. **Choose the scope.** The [route](../kernel/routes.blood) declares the capability, primary partition and whether the operation writes. The [scope resolver](../kernel/access.blood) rejects contradictory tenant selectors. A write acquires a SQLite writer transaction before reading records.
+3. **Check the current state.** The kernel checks authority and consistency before looking up a [retry receipt](commands.md#retry-a-command). A replay can still fail when access to a record has changed. A new request goes to one domain handler.
+4. **Record the changes.** Each entity write advances its partition's journal. The outbox adds deliveries for subscribed events. A keyed command can also save a receipt outside the journal. Read-only calls cannot publish changes.
+5. **Commit once.** The [database adapter](../adapters/database.blood) encrypts the changed partitions and commits them together. A failed command can leave provisional writes in memory. Discard the entire transaction, including secondary writes. [Command tests](../tests/commands.blood) follow the same rule.
+
+## Which records move together?
+
+Each tenant has a separate SQLite row. The reserved `_provider` row holds the tenant directory, shared catalog and shared knowledge. The route selects the primary partition. Tenant transactions also load the directory. Two operations explain why a command can touch more than one partition.
+
+| Operation | Transaction boundary |
+| --- | --- |
+| Publish shared knowledge | Write the provider copy and the source tenant's promotion record together. A later edit to the source leaves the published copy unchanged. |
+| Coordinate a [major incident](work.md#coordinate-a-major-incident) | The owner can load a master ticket's participating tenants. The adapter checks each child tenant before committing membership and affected peer changes. |
+
+A failed local transaction can discard its provisional writes. It cannot undo a request already sent to a provider. The [worker](worker.md) closes the transaction before making a network call, then records the result in a separate command. Uncertain changes need [reconciliation](orders.md).
 
 ## Storage protection
 
-[Encryption](../kernel/encryption.blood) seals each complete partition before SQLite receives it. That includes the journal, receipts, attachments and private rows. Profiles also have a separate envelope within that partition. Each new seal uses 32 random salt bytes and a 12-byte nonce from the OS. HKDF-SHA-256 derives a fresh 32-byte key from the root, salt and context. AES-256-GCM authenticates the context including the current format, tenant, purpose and, for profiles, subject. The adapter authenticates the record before decoding its contents. Blood's linear secret wrapper and deferred cleanup wipe the derived key on ordinary exits.
+[Encryption](../kernel/encryption.blood) seals each complete partition before SQLite receives it. This covers journals, receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
 
-The v7 format records [monthly usage evidence](usage.md). Profile and directory events contribute a seat status to the authenticated journal. The status contains no personal fields. Incidents retain their opening priority and service timers retain per-month outcomes. Previous formats cannot reconstruct these facts.
+Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant, purpose and, for a profile, the subject. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-The format binds [retry receipts](commands.md#retry-a-command) to an ordered representation of the request and stores [typed order plans](orders.md) and [reviewed actions](actions.md). Work revisions record the time of the last lifecycle transition separately from the time of the latest edit. CloudEvents alarm identities use the resolved resource so an explicit and an implicit reference to the same resource can clear one another. Earlier records can contain two conflicting keys for the same condition. Each connector stores the first binding revision for its current provider identity. Earlier bindings lack this ownership boundary. Using those bindings could strand orders or authorize an unrelated provider. The adapter rejects earlier stores. Start with a new path and keep any old file separate.
-
-The database still exposes tenant slugs, sizes, access timing and SQLite metadata. Whole-record encryption does not detect rollback to a previous valid snapshot, deletion of a complete partition or compromise of the running process. The root remains available in process memory. Protect the account, environment and disk. Use only synthetic data with the pre-alpha library. The [greenfield policy](adr/0002-greenfield.md) permits breaking storage changes. Use a new file when a format is unsupported.
+The v7 format stores historical [usage evidence](usage.md), including seat status, opening priority and monthly service clock outcomes. It also retains ordered retry inputs as fingerprints, typed order plans, connector ownership history and revision-bound actions. Earlier formats lack required evidence. The [greenfield policy](adr/0002-greenfield.md) allows breaking storage changes. Use a new path for an unsupported format. Keep any existing file and key separate.
 
 ## Trade-offs
 
-This deployment targets local development and small installations. It serializes writes and replaces each changed partition once on commit. Replaying an unchanged receipt avoids a second encryption and write. Time and memory grow with the partition, including its history. Store the database and backups in a private directory. Do not share it between replicas. The directory lookup, single-writer discipline and fault handling belong in the database adapter.
-
-The journal holds hashes and metadata. It avoids appending a plaintext copy of every profile or ticket to an immutable history. The Merkle anchor MAC uses a local key. An external witness, WORM storage, independent audit key custody, replication and an independently retained head are still needed to detect rollback by an administrator. Blood's cryptographic libraries are pre-alpha.
-
-A failed handler may have changed its local Tx. Only the database adapter decides whether to commit. Code calling a handler directly in a test must discard the failed transaction before checking persistence.
+- **Capacity.** The local deployment serializes writes. Time and memory grow with the size of each partition, including its history. Replaying an unchanged receipt avoids a second encryption and write. Keep the database private to one installation.
+- **Confidentiality.** Database metadata still exposes tenant slugs, sizes and timing. The running process can access the root key. The Blood crypto package is pre-alpha. Follow [the security policy](../SECURITY.md) and use synthetic data.
+- **Audit.** The journal records change hashes and metadata. A local key authenticates the Merkle anchors. A valid older snapshot, deletion of an entire partition or compromise of the running process can escape local verification. Detecting rollback requires independently retained evidence.

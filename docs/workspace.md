@@ -33,14 +33,7 @@ If the order or step has changed, reload and check the provider evidence again. 
 
 Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.
 
-| Setting | Applies to | Default and limits |
-| --- | --- | --- |
-| Port argument | Both modes | 3000, from 1 to 65535 |
-| `OPENMSP_DB` | Private store | `openmsp.db` relative to the current directory |
-| `OPENMSP_SECRET` | Private store | Required 32-byte key encoded as 64 lowercase hex digits |
-| `OPENMSP_KEYS` | Serve | Required JSON map of separate access keys to actor, role and tenant. Use `generate-key` for each |
-| `OPENMSP_SESSION_SECONDS` | Serve | 28800 seconds, from 60 to 86400 |
-| `OPENMSP_MAX_SESSIONS` | Serve | 512 live sessions per process, from 1 to 100000 |
+[Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
 Each login gets a fresh handle, a separate submission token and a fixed expiry. The server stores a digest of the handle and the principal in memory. Sign-out invalidates the handle. A restart ends all sessions. A full session table returns 503 for a new login. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
 
