@@ -1,0 +1,77 @@
+# Discovery, synchronization and evidence
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Use [sync](../sync.md) to maintain a view, [audit](../commands.md#drain-a-tenants-audit-backlog) to inspect integrity and [usage](../usage.md) to reconcile a month. The journal, anchors and statements use the application store and secret. They cannot independently prove that a store is the latest copy.
+
+## Schema
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Returns `methods` with every command's name, domain, access, scope, effect and retry policy. This is a service-wide catalog. Authorization still runs on each command.
+
+## BootstrapSyncSnapshot
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Choose `subscribed_collections` or accept the allowed defaults. `WORK_ITEMS` and `CFS_HEALTH` are available to interactive roles. `ALARMS` and `APPROVALS` require staff. Keep the returned sets with their `cursors` and `store_epoch_id`.
+
+## StreamDeltas
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply the same selection, `expected_store_epoch_id`, `resume_snapshot` set to true and the saved `cursors`. Apply the finite `deltas` batch and timer updates, replace any complete sets, then save `updated_cursors`. On a reset conflict discard the old view and bootstrap again.
+
+## IssueBrowserCacheSessionKey
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send `browser_device_fingerprint` for base64 `aes256_gcm_key_material`, `tenant_scopes` and a 15-minute `lease_expires_at`. Treat the key and cached data as memory-only. The client must enforce expiry. The same principal, device and store epoch can yield the same key material.
+
+## ListAuditEntries
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range.
+
+## VerifyAuditChain
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Check `chain_intact` in the response. The verifier walks the journal and recorded anchors. A mismatch can identify `first_corrupted_seq` or `corrupted_anchor_id`. Success includes verified counts.
+
+## SealMerkleAnchor
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Supply `max_batch_entries` to bound the next range. A positive size is capped at 100,000. Omit it or use zero to cover all pending entries. Send `expected_from_seq` to require the same first pending entry. Returns `anchor` or `no_unanchored_entries` when only previous seals remain.
+
+## ListMerkleAnchors
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Read a page of `anchors` and find the inclusive `from_seq` to `to_seq` interval covering an entry. Set `verify` to true to include whole-chain `verification`.
+
+## GetMerkleProof
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Pass a covered `tenant_seq`. Returns `anchor`, the entry and leaf hashes, `proof_path` and `proof_verified` after checking inclusion. An entry outside every sealed range has no proof yet.
+
+## GenerateTenantUsageStatement
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Choose `billing_period` in `YYYY-MM` format or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid. Returns the latest saved `statement` or issues one if absent. For an intentional recalculation set `allow_new_revision` to true and supply `expected_revision` to reject a changed statement.
+
+## ListTenantUsageStatements
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Read a page of saved `statements` in reverse creation order. Filter by `billing_period` before paging. Check `statement_revision` to select the intended copy.
+
+## VerifyUsageStatementSignature
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Supply `statement_id` to recompute `computed_sha256` and verify the saved `statement`. Check both `digest_valid` and `signature_valid`. This verifies the record's integrity and authenticity within the deployment.

@@ -1,0 +1,47 @@
+# Knowledge and intent
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Follow [the knowledge guide](../knowledge.md) for working examples. Search and service recommendations use local records. A citation names the version used. Check it against the current article before relying on the content.
+
+## SearchKnowledgeEntries
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `query_text` of up to 1,024 bytes. `top_k` defaults to 20 and is capped at 50. An empty query finds recent articles. Optional `entry_kind` and `retrieval` narrow or tune the search. Returns visible `results` with citations.
+
+## ListKnowledgeEntries
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read a page of `entries` by most recent update. Optional `entry_kind` selects a single kind. Results can include approved provider copies for eligible readers.
+
+## GetKnowledgeEntry
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send `knowledge_entry_id` for `entry`. A link to source work is hidden if the caller cannot read that work. An owner reading a shareable local article also receives an editable `provider_draft`.
+
+## UpsertKnowledgeEntry
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Pass `entry_kind` (`runbook`, `known_error`, `faq` or `postmortem`), `title` and `body_markdown`. New entries default to `TENANT_INTERNAL`. Include `knowledge_entry_id` and `expected_version` for an edit. Omitting `source_work_item_id` keeps the existing link. Send JSON `null` to remove it. Clear service links separately with `related_cfs_uris` set to `[]`. The title and body are tokenized. Returns `knowledge_entry_id` and `version`.
+
+## DeleteKnowledgeEntry
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Supply a local `knowledge_entry_id` and `expected_version`. Deletes the tenant article. A previously promoted provider copy has its own lifecycle.
+
+## PromoteKnowledgeEntry
+
+Write · Access `owner` · Scope `tenant` · Retry `replay`
+
+Review a local runbook or postmortem, remove private material, then supply `knowledge_entry_id`, `expected_source_version`, `sanitized_title` and `sanitized_body_markdown`. The provider gets a separate staff-only copy. The result names its `knowledge_entry_id` and `version`. Automatic checks cannot replace human review.
+
+## RouteConversationalIntent
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send a nonempty `user_utterance` of at most 1,024 bytes. Returns `cited_knowledge` and a recommended kind. For a suggested service, confirm `blueprint_id`, `expected_spec_digest` and `values` in `confirmed_selection`. Omit unselected optional fields. Empty strings and dashes are explicit values and must match the field schema. Check `remaining_required_fields`. A complete valid selection yields a draft `catalog_request` for a separate [work submission](workspace.md#createworkitem).

@@ -1,0 +1,71 @@
+# Service context and impact
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+These operations explain how existing services relate to incidents, changes and approved actions. Inspect the [accepted assertion kinds and predicates](../../domains/assertions.blood) and [traversal rules](../../domains/topology.blood) when interpreting a result. Review the evidence before using it to authorize work.
+
+## UpsertEntityAliases
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Pass `aliases` with `alias_uri` and `canonical_sid_uri` in each entry. When changing a mapping include its latest `revision`. Chains, cycles and aliases hiding recorded evidence fail. Returns `upserted_count`.
+
+## ListEntityAliases
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Returns a page of `aliases`, optionally limited to one `canonical_sid_uri`. Use the returned revision for the next change.
+
+## DeleteEntityAlias
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Supply `alias_uri` and `expected_revision` to remove the current mapping. A changed revision prevents deletion.
+
+## IngestAssertions
+
+Write · Access `ingest` · Scope `tenant` · Retry `replay`
+
+Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. For connector input provide `connector_binding_id` and `connector_binding_version`. Manual input is limited to owners, administrators and operators. Returns `accepted_count` and `latest_jetstream_seq`.
+
+## ListNodeAssertions
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `subject_uri` for a page of source `assertions` in reverse recording order. Aliases resolve before matching.
+
+## GetNode
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `sid_uri` or an alias for one projected `node`. The call fails when there is no current node.
+
+## ListNodes
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Filter the current projection by `sid_layer` or `subtype`. Returns a page of `nodes`. Check freshness before relying on the result.
+
+## GetServiceSubgraph
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `root_sid_uri` and an optional `max_depth`. Zero or omitted means three hops. The service caps traversal at eight. Returns `nodes` and `edges` reached in either direction.
+
+## GetBlastRadius
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `target_sid_uris` to trace up to six reverse dependency and realization hops. Check `authorized_impacted_services`, `matched_target_sid_uris`, `target_is_stale` and `redacted_summary.unresolved_target_count` alongside the subgraph. An unresolved target can leave affected services unknown.
+
+## CorrelateRecentChanges
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `origin_sid_uri` to find nearby `changes` linked by modification evidence. `lookback_seconds` defaults to 7,200 and cannot exceed 604,800. `max_hops` defaults to four and cannot exceed six. Check the change evidence before attributing a cause.
+
+## ListPortalServices
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read `services` for the tenant. The result includes service references from subscriptions and provisioned orders, deduplicated by URI with display names.

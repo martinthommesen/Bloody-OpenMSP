@@ -1,6 +1,6 @@
 # Find and extend a command
 
-Start at a name such as `CreateWorkItem`. Run `./openmsp methods` for exact case-sensitive names. Run `./openmsp methods --json` for an array of command descriptors. Neither requires a database or credentials. An authenticated `Schema` request returns the same descriptors in `methods`.
+Start with [the command reference](reference.md) or a name such as `CreateWorkItem`. Run `./openmsp methods` for exact case-sensitive names. Run `./openmsp methods --json` for an array of command descriptors. Neither requires a database or credentials. An authenticated `Schema` request returns the same descriptors in `methods`.
 
 ```json
 {"name":"CreateWorkItem","domain":"operations","access":"any","scope":"tenant","write":true,"retry":"replay"}
@@ -78,5 +78,5 @@ The [WireName derive](../kernel/wire_name.blood) emits exact matches for the dec
 1. Add a failing Blood test through a public adapter and a state check for allowed and rejected transitions. Use synthetic data.
 2. Add one variant to [Operation](../kernel/operation.blood). The exhaustive [route match](../kernel/routes.blood) now requires a decision about capability, scope, mutation and domain. Check whether the command grants access or returns a one-time secret and choose an appropriate replay policy. Keep the declaration list alphabetic and the dispatch table grouped by domain.
 3. Implement the typed transition in the owning domain. Parse open input at the boundary. Bind access checks to the target before returning or changing it. For a new domain also add one exhaustive arm in `handle`. Avoid dispatch by fragments of the wire name.
-4. Wire the relevant adapter or workspace action using the typed variant. Ensure read-only calls never save records. Exercise stale changes, retries, unexpected inputs, visibility and rollback. Document the actual request fields and externally visible result.
+4. Wire the relevant adapter or workspace action using the typed variant. Ensure read-only calls never save records. Exercise stale changes, retries, unexpected inputs, visibility and rollback. Add the command to a [reference chapter](reference.md). Use its exact wire name as the level-three heading, copy the metadata format from a nearby entry and describe the actual request fields and externally visible result.
 5. Run the [full checks](verification.md). The access model automatically adds 50 cases and 40 edges per command. It verifies the declared matrix, so independently test that the chosen capability and scope match the user outcome.
