@@ -14,6 +14,8 @@ blood build --dev -o /tmp/openmsp-check
 
 The first test command isolates finite models. The complete run lets Blood select the engine because generated `std.Tape` properties require the Blood VM. It includes those models, public behavior tests, persistence, HTTP and generated cases. Inspect the picked, executed, cached, skipped and refused counts. Use `BLOOD_NO_VERDICT_CACHE=1` to re-execute unchanged tests. For a failing generated case keep the replay token and run `blood test --replay TOKEN`. For a model counterexample keep the model name, discriminating inputs and failing invariant. Reduce the witness to a focused regression at the same public entry.
 
+Use the [acceptance index](acceptance.md) to find scenarios and reviewed changes by GitHub issue number.
+
 ## What the proofs cover
 
 | Model | Finite scope and invariant | Outside this proof |
