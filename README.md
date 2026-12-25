@@ -36,3 +36,5 @@ export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\
 With the same token, POST a JSON object to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The socket binds to loopback. Each command uses snake_case fields, short uppercase enum names and a single tenant scope. Read the [architecture](docs/architecture.md) for transaction boundaries and operational limits.
 
 See [verification](docs/verification.md) for state models, full checks and counterexamples. Only an owner can bind to `*`. Other roles require a concrete tenant slug. Malformed bindings prevent startup.
+
+See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.

@@ -1,0 +1,112 @@
+namespace openmsp
+
+/// Compile once per search, even against an empty directory. A postfix list
+/// keeps evaluation independent of nesting and avoids heap-owned syntax trees.
+priv struct FilterStep {
+    priv op: str
+    priv attribute: str = ""
+    priv value: str = ""
+}
+
+priv fn filter_clause(mut steps: Vec<FilterStep>, kind: str, input: str, depth: u64) fails { Fault } {
+    let s = input.trim()
+    if depth > 32 || s.len() > 4096 || s.is_empty() { fail invalid("invalid filter length or depth") }
+    for op in [" or ", " and "] {
+        let at = boundary(s, op)?
+        if at == s.len() { continue }
+        filter_clause(mut steps, kind, s[0..at], depth + 1)?
+        filter_clause(mut steps, kind, s[(at + op.len())..s.len()], depth + 1)?
+        steps.push(FilterStep { op: op.trim() })
+        return
+    }
+    if s.starts_with("not ") || s.starts_with("not(") {
+        filter_clause(mut steps, kind, s[3..s.len()], depth + 1)?
+        steps.push(FilterStep { op: "not" })
+        return
+    }
+    if s.starts_with("(") && s.ends_with(")") {
+        filter_clause(mut steps, kind, s[1..(s.len() - 1)], depth + 1)?
+        return
+    }
+    let at = boundary(s, " ")?
+    if at == s.len() { fail invalid("expected a SCIM comparison") }
+    let name = s[0..at].clone()
+    let prefix = "urn:ietf:params:scim:schemas:core:2.0:$kind:"
+    if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
+    let attr = match name {
+        "id" => "id"
+        "externalid" => "externalId"
+        "displayname" => "displayName"
+        _ => {
+            if kind != "user" { fail invalid("unknown group attribute") }
+            match name {
+                "name.formatted" => "displayName"
+                "emails.value" => "emails.value"
+                "username" => "userName"
+                "active" => "active"
+                _ => fail invalid("unknown user attribute")
+            }
+        }
+    }
+    let rest = s[at..s.len()].trim()
+    let split = boundary(rest, " ")?
+    let op = rest[0..split].clone()
+    let literal = rest[split..rest.len()].trim()
+    if !among(op, "eq ne co sw ew pr") { fail invalid("unsupported SCIM comparison") }
+    let value = if op == "pr" {
+        if !literal.is_empty() { fail invalid("pr takes no value") }
+        ""
+    } else if attr == "active" {
+        if !among(op, "eq ne") || !among(literal, "true false") { fail invalid("expected boolean comparison") }
+        literal.clone()
+    } else { std.json.decode<str>(literal) ?? fail invalid("expected quoted value") }
+    steps.push(FilterStep { op, attribute: attr, value })
+}
+
+priv fn compile_filter(kind: str, expr: str) -> Vec<FilterStep> fails { Fault } {
+    let steps: Vec<FilterStep> = []
+    if !expr.is_empty() { filter_clause(mut steps, kind, std.text.lower(expr), 0)? }
+    steps
+}
+
+priv fn accepts(steps: Vec<FilterStep>, row: Doc) -> bool {
+    if steps.is_empty() { return true }
+    let stack: Vec<bool> = []
+    for step in steps {
+        let yes = match step.op {
+            "not" => !(stack.pop() ?? return false)
+            "or" | "and" => {
+                let right = stack.pop() ?? return false
+                let left = stack.pop() ?? return false
+                if step.op == "or" { left || right } else { left && right }
+            }
+            _ => {
+                let value = if step.attribute == "active" { row.value("active").encode() }
+                    else if step.attribute == "emails.value" {
+                        let emails = row.items("emails")
+                        if emails.is_empty() { "" } else { std.text.lower(emails[0].text("value")) }
+                    } else { std.text.lower(row.text(step.attribute)) }
+                match step.op {
+                    "eq" => value == step.value
+                    "ne" => value != step.value
+                    "sw" => value.starts_with(step.value)
+                    "ew" => value.ends_with(step.value)
+                    "co" => value.contains(step.value)
+                    "pr" => !value.trim().is_empty()
+                    _ => false
+                }
+            }
+        }
+        stack.push(yes)
+    }
+    stack.len() == 1 && stack[0]
+}
+
+test "SCIM boolean and string filters respect precedence, quoting and resource schema" {
+    let r = parse(r#"{"userName":"alex","emails":[{"value":"Alex@example.org"}],"active":false,"displayName":"Alex and Kim"}"#)?
+    assert accepts(compile_filter("user", r#"active eq true or emails.value ew "@example.org" and not (displayName ne "Alex and Kim")"#)?, r)
+    assert !accepts(compile_filter("user", r#"(active eq true or id pr) and displayName co "kim""#)?, r)
+    assert (try compile_filter("user", "active co true")).is_err()
+    assert (try compile_filter("group", "active eq true")).is_err()
+    assert (try compile_filter("user", "name.formatted eq false")).is_err()
+}
