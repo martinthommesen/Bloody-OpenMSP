@@ -31,9 +31,9 @@ A work item records `status_changed_at` when it is created or changes lifecycle 
 
 ## Coordinate a major incident
 
-Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item_id`. Both accept a stable ID or the ticket's display key within its tenant. The provider owner can also name `master_tenant_id` and `child_tenant_id` for a cross-tenant update. The stored membership uses the child tenant and stable ID.
+Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item_id`. Both accept a stable ID or the ticket's display key within its tenant. The provider owner can also name `master_tenant_id` and `child_tenant_id` for a cross-tenant update. A membership belongs to one master and one child, using both tenants and stable ticket IDs. A child can participate in multiple swarms. Each pair has its own membership ID and opt-in setting.
 
-Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. `ListSwarmChildren` returns stable references and current membership IDs.
+Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. A missing or blank ID fails validation. A stale ID or another master’s ID conflicts. Replay the original idempotency key to confirm a previous detach without disturbing a later attachment. `ListSwarmChildren` returns stable references and current membership IDs.
 
 Only opt in with `propagate_sanitized_updates` for a shared public update. `BroadcastSwarmUpdate` takes `sanitized_public_message_md` and optional `resolve_all_children`. Check each outcome's status and lifecycle. An opted-out child is skipped. Keep all customer-specific and internal details out of the message. The service rejects email-like content but cannot decide whether a message is appropriate for all tenants.
 
