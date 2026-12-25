@@ -45,7 +45,7 @@ The [operations worker](worker.md) handles this loop. For a separate integration
 
 A dispatch response is confidential. Keep the lease in memory. Send only the `payload` to the approved provider, with its stable `operation_id`. Use the [required transport](transport.md). Require the same operation ID in the response. Do not redirect, retry an uncertain change or print credentials. The lease belongs to one worker actor for 120 seconds.
 
-Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for applied or partial changes, an opaque `reference`. The outcomes are `applied`, `partial`, `rejected` (confirmed no change) and `unknown`. A time-boxed role must echo the requester and exact expiry. A mismatch initiates reversal. After reporting, claim again to publish the result. The system stores references and receipts separately from requester-visible records.
+Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for applied or partial changes, an opaque `reference`. The outcomes are `applied`, `partial`, `rejected` (confirmed no change) and `unknown`. For a time-boxed role, include the observed `requester_pseudonym_id` and `expires_at`. The expiry must identify the same instant as the approved whole-second value. Equivalent time zone offsets and zero fractional seconds are valid. A different requester, any nonzero fraction or an invalid timestamp initiates reversal of an applied grant. The journal keeps the provider's timestamp spelling. After reporting, claim again to publish the result. The system stores references and receipts separately from requester-visible records.
 
 ## Cancel and reconcile
 
