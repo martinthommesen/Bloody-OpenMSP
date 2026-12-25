@@ -1,0 +1,136 @@
+namespace openmsp
+
+priv fn article_input(title: str, body: str, audience: str = "PUBLIC_REQUESTER", kind: str = "runbook") -> Doc {
+    let q = field("title",title)
+    q.set("body_markdown",body)
+    q.set("entry_kind",kind)
+    q.set("visibility",audience)
+    q
+}
+
+priv fn save_article(mut t: Tx, input: Doc) -> str fails { Fault } {
+    commit_test(mut t,.UpsertKnowledgeEntry,input)?.require("knowledge_entry_id")?
+}
+
+priv fn promote_article(id: str) -> Doc {
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_source_version",1)
+    q.set("sanitized_title","Review latency alerts")
+    q.set("sanitized_body_markdown","Check latency before restarting a service.")
+    q
+}
+
+priv fn as_provider(mut t: Tx) {
+    t.who = Principal { actor:"publisher",role:.Owner,tenant:"*" }
+}
+
+priv fn article_is_visible(mut t: Tx, id: str, visible: bool) -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let entry = try commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))
+    if visible != entry.is_ok() || (entry is .Err(e) && e.status != 404) { return false }
+    let recent = commit_test(mut t,.ListKnowledgeEntries,Doc {})?.items("entries")
+    let found = commit_test(mut t,.SearchKnowledgeEntries,field("query_text","latency"))?.items("results")
+    let cited = commit_test(mut t,.RouteConversationalIntent,field("user_utterance","latency"))?.items("cited_knowledge")
+    for records in [recent,found,cited] {
+        if records.len() != (if visible { 1 } else { 0 }) { return false }
+        if visible && (records[0].text("id") != id || records[0].num("version") != 1) { return false }
+    }
+    before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+test "knowledge visibility is canonical on save and every read includes the same version" {
+    let t = trial_tx()
+    let id = save_article(mut t,article_input("Latency","Check latency."," MSP_INTERNAL "))?
+    let key = field("knowledge_entry_id",id)
+    assert commit_test(mut t,.GetKnowledgeEntry,key)?.child("entry").text("visibility") == "MSP_INTERNAL"
+    assert article_is_visible(mut t,id,true)?
+    t.who.role = .Client
+    assert article_is_visible(mut t,id,false)?
+    let replacement = article_input("Public","Move this to the public portal.")
+    replacement.set("knowledge_entry_id",id)
+    replacement.number("expected_version",1)
+    let before = std.json.encode(t.data)
+    assert (try commit_test(mut t,.UpsertKnowledgeEntry,replacement)).is_err()
+    assert (try commit_test(mut t,.DeleteKnowledgeEntry,replacement)).is_err()
+    assert std.json.encode(t.data) == before
+}
+
+test "only reviewed local runbooks and postmortems can enter the provider library" {
+    let t = trial_tx()
+    let id = save_article(mut t,article_input("Latency [subject:demo]","Call [subject:local] or support@example.invalid."))?
+    let faq = save_article(mut t,article_input("FAQ","Local policy.","TENANT_INTERNAL","faq"))?
+    let q = promote_article(id)
+    assert (try commit_test(mut t,.PromoteKnowledgeEntry,q)).is_err()
+    as_provider(mut t)
+    q.set("tenant_id","acme")
+    let local = field("knowledge_entry_id",id)
+    local.set("tenant_id","acme")
+    let draft = commit_test(mut t,.GetKnowledgeEntry,local)?.read<Doc>("provider_draft")?
+    assert !draft.ordered().contains("[subject:") && !draft.ordered().contains("@")
+    let before = std.json.encode(t.data)
+    let provider = std.json.encode(t.directory)
+    for field_name in ["sanitized_title","sanitized_body_markdown"] {
+        for text in ["[subject:demo]","{{PiI:local:email}}","person@example.invalid","Bearer example-placeholder"] {
+            let rejected = q.clone()
+            rejected.set(field_name,text)
+            assert (try commit_test(mut t,.PromoteKnowledgeEntry,rejected)).is_err()
+        }
+    }
+    q.number("expected_source_version",2)
+    assert (try commit_test(mut t,.PromoteKnowledgeEntry,q)).is_err()
+    q.number("expected_source_version",1)
+    q.set("knowledge_entry_id",faq)
+    assert (try commit_test(mut t,.PromoteKnowledgeEntry,q)).is_err()
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == provider
+}
+
+test "a reviewed copy survives reopen without the original tenant article or its references" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("knowledge")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("articles.db")?)?
+        let owner = Principal { actor:"publisher",role:.Owner,tenant:"*" }
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,parse(r#"{"slug":"delta","display_name":"Delta"}"#)?)?
+        let q = article_input("Tenant-specific latency","Local notes.","TENANT_INTERNAL","postmortem")
+        q.put<Vec<str>>("related_cfs_uris",["local-reference"])
+        let id = test_owner(s,.UpsertKnowledgeEntry,q)?.require("knowledge_entry_id")?
+        let share = promote_article(id)
+        share.set("idempotency_key","review-1")
+        let approved = test_owner(s,.PromoteKnowledgeEntry,share)?
+        assert test_owner(s,.PromoteKnowledgeEntry,share)?.ordered() == approved.ordered()
+        let copy_id = approved.require("knowledge_entry_id")?
+        let remove = field("knowledge_entry_id",id)
+        remove.number("expected_version",1)
+        let _ = test_owner(s,.DeleteKnowledgeEntry,remove)?
+        assert (try test_owner(s,.GetKnowledgeEntry,remove)).is_err()
+        let reader = Principal { actor:"reviewer",role:.Operator,tenant:"delta" }
+        let search = field("query_text","latency")
+        let hits = run_command(s.path,s.secret,reader,.SearchKnowledgeEntries,search)?.items("results")
+        assert hits.len() == 1 && hits[0].text("id") == copy_id && !hits[0].ordered().contains("Tenant-specific")
+        let key = field("knowledge_entry_id",copy_id)
+        let article = run_command(s.path,s.secret,reader,.GetKnowledgeEntry,key)?.child("entry")
+        assert article.text("entry_kind") == "provider_shared_runbook" && article.text("visibility") == "MSP_INTERNAL"
+        assert !article.ordered().contains(id) && !article.has("related_cfs_uris")
+        key.number("expected_version",1)
+        assert (try run_command(s.path,s.secret,reader,.DeleteKnowledgeEntry,key)).is_err()
+        reader.role = .Client
+        assert run_command(s.path,s.secret,reader,.SearchKnowledgeEntries,search)?.items("results").is_empty()
+        assert (try run_command(s.path,s.secret,reader,.GetKnowledgeEntry,key)).is_err()
+    }
+}
+
+test "a public article does not expose the source incident to a reader outside its audience" {
+    let t = trial_tx()
+    let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Latency","visibility":"MSP_INTERNAL"}"#)?
+    let source = create_work(mut t,incident)?.require("id")?
+    let article = article_input("Latency","Review latency.")
+    article.set("source_work_item_id"," $source ")
+    let id = save_article(mut t,article)?
+    let key = field("knowledge_entry_id",id)
+    assert commit_test(mut t,.GetKnowledgeEntry,key)?.child("entry").text("source_work_item_id") == source
+    t.who.role = .Requester
+    let result = commit_test(mut t,.GetKnowledgeEntry,key)?.child("entry")
+    assert result.text("title") == "Latency" && !result.has("source_work_item_id")
+    assert t.get("knowledge",id)?.text("source_work_item_id") == source
+}
