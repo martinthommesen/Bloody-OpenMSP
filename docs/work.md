@@ -27,6 +27,8 @@ The reason is visible to anyone who can read the item by default. Use `comment_v
 
 See the [transition model](../tests/state/lifecycle.blood) and [operator scenarios](../tests/lifecycle.blood) to change these rules.
 
+A work item records `status_changed_at` when it is created or changes lifecycle state. In the [TMF views](protocols.md#integrate-a-service-client) this is `statusChangeDate`. Edits, assignments and deadline updates can advance the version and `updated_at` independently.
+
 ## Coordinate a major incident
 
 Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item_id`. Both accept a stable ID or the ticket's display key within its tenant. The provider owner can also name `master_tenant_id` and `child_tenant_id` for a cross-tenant update. The stored membership uses the child tenant and stable ID.
