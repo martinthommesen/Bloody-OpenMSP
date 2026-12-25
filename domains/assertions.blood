@@ -1,0 +1,136 @@
+namespace openmsp
+
+priv const LAYERS: str = "PARTY AGREEMENT CUSTOMER_FACING_SERVICE RESOURCE_FACING_SERVICE RESOURCE IDENTITY CHANGE_EVENT ALARM"
+priv const PREDICATES: str = "SUBSCRIBES_TO GOVERNED_BY REALIZED_BY DEPENDS_ON OWNED_BY MODIFIED AUTHORED_BY RAISED_ON"
+
+priv fn canonical(t: Tx, uri: str) -> str {
+    let alias = t.get("alias", uri) ?? return uri.clone()
+    alias.text("canonical_sid_uri")
+}
+
+priv fn aliases(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "ListEntityAliases" {
+        let selected = t.all("alias").filter { a => matches(a, q, "canonical_sid_uri") }
+        return page("aliases", selected, q)?
+    }
+    if t.op == "DeleteEntityAlias" {
+        let id = q.require("alias_uri")?
+        if q.require("expected_revision")? != t.get("alias", id)?.text("revision") { fail conflict("alias changed") }
+        t.delete("alias", id)?
+        return Doc {}
+    }
+    let rows = q.read<Vec<Doc>>("aliases")?
+    for row in rows {
+        let id = row.require("alias_uri")?
+        let dest = row.require("canonical_sid_uri")?
+        if id == dest || canonical(t, dest) != dest || (try t.find("alias", "canonical_sid_uri", id)).is_ok() { fail invalid("alias chains forbidden") }
+        let alias = row.only("alias_uri canonical_sid_uri source_connector")
+        alias.set("revision", t.id("revision"))
+        let _ = t.save("alias", id, alias)
+    }
+    field("upserted_count", rows.len())
+}
+
+priv fn ingest(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let source = q.text("connector_binding_id")
+    let connector = "manual"
+    if !source.is_empty() {
+        let b = active_binding(t, source, q.num("connector_binding_version"))?
+        connector = b.text("connector_type")
+        if t.who.role == "edge" && (b.text("execution_plane") != "EDGE_MTLS" || b.text("edge_zone") != t.who.actor) { fail denied() }
+    } else if !among(t.who.role, "owner admin operator") { fail denied() }
+    let assertions = q.read<Vec<Doc>>("assertions")?
+    if assertions.is_empty() || assertions.len() > 1000 { fail invalid("expected 1 to 1000 assertions") }
+    for input in assertions {
+        let a = input.only("assertion_kind subject_layer subject_uri subject_subtype predicate object_layer object_uri attributes_json freshness_policy ttl_seconds confidence valid_from valid_to")
+        let kind = a.require("assertion_kind")?
+        if !among(kind, "NODE_UPSERT NODE_RETIRE EDGE_UPSERT EDGE_RETIRE") || !among(a.text("subject_layer"), LAYERS) { fail invalid("unsupported assertion") }
+        a.set("subject_uri", canonical(t, input.require("subject_uri")?))
+        if kind.starts_with("EDGE") {
+            if !input.text("object_tenant_id").is_empty() && input.text("object_tenant_id") != t.tenant { fail denied() }
+            if !among(a.text("predicate"), PREDICATES) || !among(a.text("object_layer"), LAYERS) { fail invalid("unsupported edge") }
+            a.set("object_uri", canonical(t, input.require("object_uri")?))
+        } else if a.has("predicate") || a.has("object_uri") { fail invalid("node has edge fields") }
+        if a.has("attributes_json") { let _ = parse(a.text("attributes_json"))? }
+        if a.has("confidence") {
+            let c = a.read<f64>("confidence")?
+            if c < 0.0 || c > 1.0 { fail invalid("invalid confidence") }
+        }
+        if !a.has("valid_from") { a.set("valid_from", stamp(t.now)) }
+        let from = a.time("valid_from")?
+        let until = a.time("valid_to")?
+        if until != 0 && until <= from { fail invalid("inverted validity interval") }
+        let ttl = a.num("ttl_seconds")
+        if ttl == 0 { ttl = 3600 }
+        if a.text("freshness_policy") == "HUMAN_ATTESTED" && ttl < 2592000 { ttl = 7776000 }
+        if ttl > 315360000 { fail invalid("invalid ttl") }
+        a.number("stale_after", t.now + ttl)
+        a.set("source_binding_id", source)
+        a.set("source_connector", connector)
+        a.number("source_priority", if source.is_empty() { 70 } else { 50 })
+        a.number("assertion_id", t.seq() + 1)
+        let _ = t.add("assertion", a)
+    }
+    let out = field("accepted_count", assertions.len())
+    out.number("latest_jetstream_seq", t.seq())
+    out
+}
+
+priv struct Graph {
+    priv nodes: Map<str, Doc> = Map.new()
+    priv edges: Vec<Doc> = []
+}
+
+/// Select the latest assertion per source and fact before merging sources.
+/// A retirement can only remove that connector's contribution.
+priv fn project(t: Tx) -> Graph fails { Fault } {
+    let active = Map.new<str, Doc>()
+    for a in t.all("assertion") {
+        let from = a.time("valid_from")?
+        if from > t.now { continue }
+        let key = std.json.encode(a.only("subject_uri predicate object_uri source_binding_id"))
+        if active.get_view(key) is .Some(old) && old.time("valid_from")? > from { continue }
+        active.insert(key, a.clone())
+    }
+    let g = Graph {}
+    for n in t.all("node") { g.nodes.insert(n.text("sid_uri"), n.clone()) }
+    let edges = Set.new<str>()
+    for key in active.keys_view() {
+        let a = active.get(key) ?? fail conflict("assertion projection failed")
+        let end = a.time("valid_to")?
+        if a.text("assertion_kind").ends_with("RETIRE") || (end != 0 && end <= t.now) { continue }
+        let uri = a.text("subject_uri")
+        if a.has("predicate") {
+            let edge = field("source_uri", uri)
+            edge.set("target_uri", a.text("object_uri"))
+            edge.set("predicate", a.text("predicate"))
+            if edges.insert(std.json.encode(edge)) {
+                edge.toggle("is_stale", a.num("stale_after") <= t.now)
+                g.edges.push(edge)
+            }
+            continue
+        }
+        let node = g.nodes.get(uri) ?? Doc {}
+        let priority = a.num("source_priority")
+        let old_props = node.child("properties")
+        let attrs = parse(a.text("attributes_json")) ?? Doc {}
+        for k in attrs.fields.keys_view() {
+            if !old_props.has(k) || priority >= node.num("source_priority") { old_props.fields.insert(k.clone(), attrs.value(k)) }
+        }
+        if priority >= node.num("source_priority") {
+            node.set("sid_layer", a.text("subject_layer"))
+            node.set("subtype", a.text("subject_subtype"))
+            node.number("source_priority", priority)
+        }
+        let deadline = std.num.max(a.num("stale_after"), node.num("stale_after"))
+        node.number("stale_after", deadline)
+        node.toggle("is_stale", deadline <= t.now)
+        node.set("sid_uri", uri)
+        node.set("tenant_id", t.tenant)
+        node.set("display_name", if old_props.has("display_name") { old_props.text("display_name") } else { uri.clone() })
+        node.put("properties", old_props)
+        node.set("properties_json", std.json.encode(old_props))
+        g.nodes.insert(uri, node)
+    }
+    g
+}

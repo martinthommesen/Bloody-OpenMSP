@@ -1,0 +1,168 @@
+namespace openmsp
+
+priv struct Walk {
+    priv distance: Map<str, u64> = Map.new()
+    priv stale: Set<str> = Set.new()
+    priv matched: Vec<str> = []
+    priv unresolved: u64 = 0
+}
+
+priv fn traverse(t: Tx, g: Graph, targets: Vec<str>, limit: u64, reverse: bool) -> Walk {
+    let walk = Walk {}
+    let seen = Set.new<str>()
+    for target in targets {
+        let uri = canonical(t, target)
+        if !seen.insert(uri.clone()) { continue }
+        let .Some(node) = g.nodes.get_view(uri) else { walk.unresolved += 1; continue }
+        walk.matched.push(uri.clone())
+        if node.flag("is_stale") { let _ = walk.stale.insert(uri.clone()) }
+        walk.distance.insert(uri, 0)
+    }
+    walk.matched.sort()
+    for depth in 0..limit {
+        let changed = false
+        for edge in g.edges {
+            if reverse && !among(edge.text("predicate"), "REALIZED_BY DEPENDS_ON") { continue }
+            for forward in [false, true] {
+                if forward && reverse { continue }
+                let a = edge.text(if forward { "source_uri" } else { "target_uri" })
+                let b = edge.text(if forward { "target_uri" } else { "source_uri" })
+                if (walk.distance.get(a) ?? std.u64.MAX) != depth || walk.distance.contains(b) { continue }
+                let stale = edge.flag("is_stale") || walk.stale.contains(a) || (g.nodes.get(b) ?? field("is_stale", true)).flag("is_stale")
+                if stale { let _ = walk.stale.insert(b.clone()) }
+                walk.distance.insert(b, depth + 1)
+                changed = true
+            }
+        }
+        if !changed { break }
+    }
+    walk
+}
+
+priv fn subgraph(g: Graph, walk: Walk, blast: bool) -> Doc {
+    let nodes: Vec<Doc> = []
+    let edges: Vec<Doc> = []
+    let services: Vec<Doc> = []
+    for uri in walk.distance.keys_view() {
+        let node = g.nodes.get(uri) ?? continue
+        if node.text("sid_layer") == "CUSTOMER_FACING_SERVICE" {
+            let s = node.child("properties").only("environment business_criticality sla_tier vip_subscriber require_client_prod_cosign")
+            s.set("tenant_id", node.text("tenant_id"))
+            s.set("cfs_uri", uri)
+            s.set("cfs_name", node.text("display_name"))
+            s.number("min_hop_distance", walk.distance.get(uri) ?? 0)
+            s.toggle("has_stale_topology_hop", walk.stale.contains(uri))
+            services.push(s)
+        }
+        nodes.push(node)
+    }
+    for edge in g.edges {
+        if walk.distance.contains(edge.text("source_uri")) && walk.distance.contains(edge.text("target_uri")) { edges.push(edge.clone()) }
+    }
+    let out = field(if blast { "subgraph_nodes" } else { "nodes" }, nodes)
+    out.put(if blast { "subgraph_edges" } else { "edges" }, edges)
+    if blast {
+        out.put("authorized_impacted_services", services)
+        out.put("redacted_summary", field("unresolved_target_count", walk.unresolved))
+        out.put("matched_target_sid_uris", walk.matched)
+        out.toggle("target_is_stale", walk.stale.len() > 0)
+    }
+    out
+}
+
+priv fn blast_radius(t: Tx, targets: Vec<str>) -> Doc fails { Fault } {
+    let g = project(t)?
+    subgraph(g, traverse(t, g, targets, 6, true), true)
+}
+
+priv fn correlated(t: Tx, g: Graph, q: Doc) -> Doc fails { Fault } {
+    let root = q.require("origin_sid_uri")?
+    let window = if q.num("lookback_seconds") == 0 { 86400 } else { q.num("lookback_seconds") }
+    let depth = if q.num("max_hops") == 0 { 3 } else { std.num.min(8, q.num("max_hops")) }
+    let w = traverse(t, g, [root], depth, false)
+    let hits: Vec<Doc> = []
+    for edge in g.edges {
+        if edge.text("predicate") != "MODIFIED" { continue }
+        let target = edge.text("target_uri")
+        let hops = w.distance.get(target) ?? continue
+        let uri = edge.text("source_uri")
+        let n = g.nodes.get(uri) ?? continue
+        let d = n.child("properties")
+        let at = d.time("occurred_at")?
+        if at > t.now || t.now - at > window { continue }
+        d.set("change_uri", uri)
+        d.number("dependency_hops_from_origin", hops)
+        let modified: Vec<str> = [target.clone()]
+        d.put("modified_node_uris", modified)
+        d.toggle("any_modified_node_stale", w.stale.contains(target))
+        hits.push(d)
+    }
+    hits.sort_by { a, b =>
+        let x = a.num("dependency_hops_from_origin")
+        let y = b.num("dependency_hops_from_origin")
+        if x < y { .Less } else if x > y { .Greater } else { .Equal }
+    }
+    field("changes", hits.slice(0, std.num.min(15, hits.len())))
+}
+
+priv fn portal_services(t: Tx, g: Graph) -> Vec<Doc> {
+    let result: Vec<Doc> = []
+    let seen = Set.new<str>()
+    for e in g.edges {
+        if e.text("predicate") != "SUBSCRIBES_TO" { continue }
+        let id = e.text("target_uri")
+        let s = g.nodes.get(id) ?? continue
+        if s.text("sid_layer") == "CUSTOMER_FACING_SERVICE" && seen.insert(id) { result.push(s.only("sid_uri display_name")) }
+    }
+    for s in t.all("node") {
+        if s.has("operation_id") && seen.insert(s.text("sid_uri")) { result.push(s.only("sid_uri display_name")) }
+    }
+    result
+}
+
+priv fn topology(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op.contains("Alias") { return aliases(mut t, q)? }
+    if t.op == "IngestAssertions" { return ingest(mut t, q)? }
+    if t.op == "GetBlastRadius" { return blast_radius(t, q.read<Vec<str>>("target_sid_uris")?)? }
+    if t.op == "ListNodeAssertions" {
+        let uri = canonical(t, q.require("subject_uri")?)
+        let rows = t.all("assertion").filter { a => a.text("subject_uri") == uri }
+        rows.reverse()
+        return page("assertions", rows, q)?
+    }
+    let g = project(t)?
+    match t.op {
+        "GetNode" => field("node", g.nodes.get(canonical(t, q.require("sid_uri")?)) ?? fail missing("node"))
+        "ListNodes" => {
+            let rows: Vec<Doc> = []
+            for k in g.nodes.keys_view() {
+                let n = g.nodes.get(k) ?? continue
+                if matches(n, q, "sid_layer subtype") { rows.push(n) }
+            }
+            page("nodes", rows, q)?
+        }
+        "GetServiceSubgraph" => {
+            let depth = if q.num("max_depth") == 0 { 3 } else { std.num.min(q.num("max_depth"), 8) }
+            subgraph(g, traverse(t, g, [q.require("root_sid_uri")?], depth, false), false)
+        }
+        "CorrelateRecentChanges" => correlated(t, g, q)?
+        "ListPortalServices" => field("services", portal_services(t, g))
+        _ => fail missing("topology method")
+    }
+}
+
+priv fn impact(t: Tx, mut w: Doc) fails { Fault } {
+    let impacted = w.strings("impacted_cfs_uris")
+    if t.who.role == "requester" {
+        if !impacted.is_empty() {
+            let services = portal_services(t, project(t)?)
+            let allowed = Set.new<str>()
+            for s in services { let _ = allowed.insert(s.text("sid_uri")) }
+            for id in impacted { if !allowed.contains(id) { fail denied() } }
+        }
+    } else if impacted.is_empty() && !w.text("primary_resource_uri").is_empty() {
+        let report = blast_radius(t, [w.text("primary_resource_uri")])?
+        for s in report.items("authorized_impacted_services") { impacted.push(s.text("cfs_uri")) }
+        w.put("impacted_cfs_uris", impacted)
+    }
+}

@@ -1,0 +1,108 @@
+namespace openmsp
+
+/// Find a top-level separator, never splitting quoted CEL strings.
+priv fn boundary(s: str, op: str) -> u64 fails { Fault } {
+    let quote = false
+    let escaped = false
+    let depth: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if escaped { escaped = false; continue }
+        if quote && b == 92 { escaped = true; continue }
+        if b == 34 { quote = !quote; continue }
+        if quote { continue }
+        if b == 40 { depth += 1 }
+        if b == 41 {
+            if depth == 0 { fail invalid("unmatched parenthesis") }
+            depth -= 1
+        }
+        if depth == 0 && b == op.byte(0) && s[i..s.len()].starts_with(op) { return i }
+    }
+    if quote || depth != 0 { fail invalid("unterminated expression") }
+    s.len()
+}
+
+priv fn truth(v: std.json.Value) -> bool fails { Fault } {
+    v.as_bool() ?? fail invalid("expected boolean rule result")
+}
+
+/// Restricted, effect-free CEL expression interpreter for the starter catalog.
+/// Unsupported expressions fail closed. Each recursive step consumes depth.
+priv fn evaluate(raw: str, ctx: Doc, depth: u64) -> std.json.Value fails { Fault } {
+    let s = raw.trim()
+    if depth > 24 || s.len() > 2048 || s.is_empty() { fail invalid("expression outside bounds") }
+    for op in ["?", "||", "&&", "==", "!=", ">=", "<=", ">", "<"] {
+        let at = boundary(s, op)?
+        if at == s.len() { continue }
+        let left = evaluate(s[0..at], ctx, depth + 1)?
+        let rest: str = s[(at + op.len())..s.len()]
+        if op == "?" {
+            let mid = boundary(rest, ":")?
+            if mid == rest.len() { fail invalid("missing false branch") }
+            return if truth(left)? { evaluate(rest[0..mid], ctx, depth + 1)? } else { evaluate(rest[(mid + 1)..rest.len()], ctx, depth + 1)? }
+        }
+        if op == "||" && truth(left)? { return .Bool(true) }
+        if op == "&&" && !truth(left)? { return .Bool(false) }
+        let right = evaluate(rest, ctx, depth + 1)?
+        if op == "==" { return .Bool(left == right) }
+        if op == "!=" { return .Bool(left != right) }
+        if op == "||" || op == "&&" { return .Bool(truth(right)?) }
+        let a = left.as_f64() ?? fail invalid("numeric comparison expected")
+        let b = right.as_f64() ?? fail invalid("numeric comparison expected")
+        return .Bool(match op { ">" => a > b, "<" => a < b, ">=" => a >= b, _ => a <= b })
+    }
+    if s.starts_with("(") && s.ends_with(")") { return evaluate(s[1..(s.len() - 1)], ctx, depth + 1)? }
+    if s.starts_with("!") { return .Bool(!truth(evaluate(s[1..s.len()], ctx, depth + 1)?)?) }
+    if ctx.has(s) { return ctx.value(s) }
+    if s.starts_with("fields[") && s.ends_with("]") {
+        let name = std.json.decode<str>(s[7..(s.len() - 1)]) ?? fail invalid("invalid field reference")
+        let fields = ctx.child("fields")
+        if !fields.has(name) { fail invalid("missing field $name") }
+        return fields.value(name)
+    }
+    std.json.decode<std.json.Value>(s) ?? fail invalid("unsupported expression")
+}
+
+priv fn field_input(w: Doc) -> Doc fails { Fault } {
+    if w.text("custom_fields_json").is_empty() { return Doc {} }
+    parse(w.text("custom_fields_json"))?
+}
+
+priv fn context(w: Doc, next: str) -> Doc fails { Fault } {
+    let fields = field_input(w)?
+    let ctx = w.only("kind priority severity")
+    ctx.set("environment", fields.text("environment"))
+    ctx.set("from_state", w.text("lifecycle_state"))
+    ctx.set("to_state", next)
+    ctx.put("fields", fields)
+    ctx
+}
+
+priv fn pin_spec(t: Tx, mut w: Doc, q: Doc) fails { Fault } {
+    if w.text("blueprint_id").is_empty() { return }
+    let b = effective_spec(t, w.text("blueprint_id"))?
+    w.set("blueprint_id", b.text("id"))
+    w.merge(b, "pinned_override_id pinned_override_version")
+    w.put("pinned_spec", b)
+    let ctx = context(w, "")?
+    for key in ["cel_rules","cel_guard_extensions"] {
+        let rules = b.child(key)
+        let priority = rules.text("priority_calc_expr")
+        if !priority.is_empty() && q.num("priority") == 0 {
+            w.number("priority", evaluate(priority, ctx, 0)?.as_u64() ?? fail invalid("invalid priority rule"))
+        }
+        let routing = rules.text("team_routing_expr")
+        if !routing.is_empty() && q.text("assigned_team_id").is_empty() {
+            let slug = evaluate(routing, ctx, 0)?.as_str() ?? fail invalid("invalid team rule")
+            if !slug.is_empty() { w.set("assigned_team_id", t.find("team", "slug", slug)?.text("id")) }
+        }
+    }
+}
+
+priv fn guard(w: Doc, target: str) fails { Fault } {
+    let spec = w.child("pinned_spec")
+    for key in ["cel_rules","cel_guard_extensions"] {
+        let rule = spec.child(key).text("transition_guard_expr")
+        if !rule.is_empty() && !truth(evaluate(rule, context(w, target)?, 0)?)? { fail conflict("transition guard denied") }
+    }
+}
