@@ -43,6 +43,10 @@ Enter the token in the workspace sign-in form. API clients can POST a JSON objec
 
 Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). Use `./openmsp methods --json` to [find a command](docs/commands.md), its access requirement and whether it writes. See [verification](docs/verification.md) for state models, full checks and counterexamples. Only an owner can bind to `*`. Other roles require a concrete tenant slug. Malformed bindings prevent startup.
 
+## Run background work
+
+[Run a worker](docs/worker.md) for deadlines, order fulfillment and subscription delivery. Start with `./openmsp worker worker.json --once`. Without approved peers it runs only local work.
+
 ## Connect remotely
 
 Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client. The remote path requires ML-KEM-1024, ML-DSA-87 and AES-256-GCM. Use `./openmsp request client.json ListWorkItems` with `OPENMSP_TOKEN` on a provisioned client. Keep the local HTTP listener on trusted loopback.

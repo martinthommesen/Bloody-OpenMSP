@@ -1,0 +1,92 @@
+# Run the operations worker
+
+The worker advances clocks, processes approved [order steps](orders.md) and delivers subscription events. Give it a tenant, a distinct worker actor and the same private database path and key as the service. Local file access grants administrative power. Keep that account on the database host. Each transaction still uses the tenant-scoped worker role.
+
+## Try a single cycle
+
+Start with a private `acme` tenant from the [setup guide](../README.md#try-a-private-local-database). Follow the first two commands in the [local order example](orders.md#run-an-order-without-an-external-account) to create a pending order. Save the following as a private file called `worker.json`.
+
+```json
+{"tenant_id":"acme","actor":"dispatcher"}
+```
+
+```sh
+./openmsp worker worker.json --once
+./openmsp worker worker.json --once
+./openmsp call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"ORD-1"}'
+```
+
+The first cycle reports one `order_changes`. The second reports zero. The order is complete. Without peers the worker makes no network requests. Remove `--once` to repeat. Stop the process and restart to reload configuration or keys.
+
+The defaults enable `timers` and `orders`. Set either to false to dedicate a worker. Each cycle ticks once, then alternates between eligible order steps and event deliveries, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged.
+
+## Approve a destination
+
+A tenant administrator registers a subscription or connector. A deployment operator separately pins its routing, credential source and trust policy in the worker profile. Registration alone permits no outbound traffic. Replace the example ID and version with the actual record. See the [transport guide](transport.md) for secret mounts, certificate issuance and the required post-quantum profile.
+
+```json
+{
+  "tenant_id": "acme",
+  "actor": "dispatch-a",
+  "max_per_cycle": 4,
+  "peers": [{
+    "kind": "event",
+    "id": "replace-with-subscription-id",
+    "version": 1,
+    "path": "/events",
+    "secret_ref_uri": "openbao://tenants/acme/notifications",
+    "credential_env": "OPENMSP_WORKER_KEY_NOTIFICATIONS",
+    "client": {
+      "address": "127.0.0.1:3443",
+      "identity": {
+        "trust_root": "/run/private/root.der",
+        "certificate": "/run/private/worker.der",
+        "private_key": "/run/private/worker.key.der",
+        "peer_name": "notify.example.test"
+      },
+      "timeout_ms": 10000
+    }
+  }]
+}
+```
+
+This entry matches a `RegisterHubSubscription` record with `callback_url` equal to `https://notify.example.test:3443/events` and `hmac_secret_ref_uri` equal to the profile reference. The HTTPS URL omits port 443. Paths must be absolute and contain only unreserved segments. Queries, fragments, redirects, wildcard peers and DNS lookups are unsupported. The numeric address, port, DNS identity, trust root, path and timeout (100–30000 ms) all come from the deployment. Use at most 128 entries. Profiles are strict JSON, read from regular files up to 64 KiB.
+
+For a provider, use `kind` equal to `order`, the enabled control-plane binding's ID and version, its exact `secret_ref_uri` and a URL matching the binding's `config_payload_json.endpoint_url`. The claim verifies these fields in the storage transaction. The sender checks the returned task again before opening a connection. A database change cannot redirect this worker. An existing reservation can finish after disabling a destination. Stop the worker and revoke the peer for an immediate shutdown.
+
+Supply credentials through a trusted launcher. The OpenBao URI identifies a secret in the tenant's namespace. An external operator maps it to an environment variable beginning with `OPENMSP_WORKER_KEY_`. The worker never resolves that URI over the network. Do not place values in the profile. Use separate random credentials per peer and purpose, independent of the database key.
+
+## Provider contract
+
+- Require mutual TLS and an opaque bearer (24–1024 characters). Accept JSON via POST for add, PATCH for modify and DELETE for removal. Every request includes the stable operation ID in the body and `X-OpenMSP-Idempotency-Key`. Record that ID durably before applying a change. Only the order payload leaves the host. Leases stay local.
+- Return a [typed receipt](../domains/orders/journal.blood) of at most 16 KiB with the exact operation ID. A 2xx response must carry `applied` or `partial` with a nonempty reference. An explicit 4xx `rejected` confirms no change. Example success body follows.
+
+```json
+{"operation_id":"replace-with-operation-id","outcome":"applied","reference":"request-487"}
+```
+
+Missing, ambiguous or inconsistent responses freeze fulfillment for [independent reconciliation](orders.md#cancel-and-reconcile). An expired worker reservation has the same effect. Network calls happen outside database transactions. The provider must enforce its own idempotency and keep evidence for recovery.
+
+## Event contract
+
+The worker POSTs the exact queued JSON, with `X-OpenMSP-Tenant-Id`, `X-OpenMSP-Subscription-Id`, `X-OpenMSP-Idempotency-Key` (the delivery ID) and `X-OpenMSP-Delivery-Timestamp` (Unix seconds). With HMAC enabled, the credential is 32 random bytes encoded as 64 lowercase hex digits. Verify `X-OpenMSP-Signature-256` as `sha256=` plus the lowercase hex HMAC-SHA-256 of timestamp, a single dot and the exact body bytes, using the decoded key. Check timestamp freshness and deduplicate by delivery ID. Omit both credential fields for mutual TLS alone.
+
+Only 2xx acknowledges delivery. Other responses and timeouts retry. Registration accepts an optional `delivery_policy`.
+
+| Field | Default | Allowed |
+| --- | ---: | --- |
+| `max_attempts` | 5 | 1–25 |
+| `lease_seconds` | 60 | 31–300 |
+| `retry_base_seconds` | 5 | 1 through the limit |
+| `retry_limit_seconds` | 3600 | 1–86400 |
+
+The delay is the base multiplied by the square of the attempt number, capped at the limit. Expired claims consume attempts too. Use `ListWebhookDeliveries` to inspect attempts and status. After correcting a failed subscription's environment, an administrator can run `ReplayDeadLetterDeliveries` with `subscription_id`. Replay preserves delivery IDs. A manually integrated worker must explicitly pass `subscription_ids` to `ClaimDelivery`. Only the same actor can use the returned lease with `CompleteDelivery` before expiry.
+
+## Read cycle counters
+
+- `submitted` counts requests handed to the provider channel. `order_changes` counts progress including local publication. `reviewed_later` calls for independent evidence. `blocked` points to a guard or binding that prevents progress.
+- `delivered`, `deferred` and `dead_letters` count notifications by outcome. `timer_changes` counts journal changes during the tick.
+- `missing_credentials`, `unavailable_orders` and `unavailable_subscriptions` indicate skipped destinations. Correct the environment, endpoint, record status, reference or version. Healthy peers keep running.
+- A single cycle exits 2 on a skipped destination or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order needing review. Monitor counters as well as exit status. Store contention retries are bounded. A persistent worker logs exhausted contention and tries the next cycle. Other fatal errors require a restart.
+
+Trace the [loop](../worker/runner.blood), [profile](../worker/profile.blood), [route checks](../domains/destinations.blood), [channel](../worker/channel.blood) and [delivery transitions](../domains/deliveries.blood). The [network test](../tests/worker/network.blood) runs a disposable receiver over the actual mutually authenticated channel.
