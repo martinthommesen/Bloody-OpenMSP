@@ -8,6 +8,36 @@ Every agent must thoroughly understand Blood **before working on this repository
 2. Study `blood guide language`, `ownership`, `effects`, `traps` and `testing` with `blood guide <topic>`. Read the relevant package source at the locked commit. For changes involving tasks, host access or binary data, also study `concurrency`, `packages`, `ffi` or `bytes` as appropriate.
 3. Before proposing a change or finding, be able to explain which values are owned, borrowed, moved or cloned, which capabilities are provided, and what each failure path drops, rolls back or propagates. Resolve uncertainty with `blood show`, a focused test or a small isolated Blood program. If the compiler is unavailable, use the pinned sources and clearly identify unverified claims.
 
+## Agent skills
+
+Every agent, including a reviewer, must follow the applicable project workflows. After the Blood prerequisite, choose by the requested outcome. Read `.agents/skills/<name>/SKILL.md` before that work, including when the host does not list local skills. Use the [workflow index](.agents/skills/find-skill/WORKFLOWS.md) to resolve overlaps. Carry decisions, baselines and evidence across phases. Skills do not expand the user's authorization.
+
+| When | Use |
+| --- | --- |
+| Choosing a workflow or configuring this collection | `$find-skill` for routing advice, `$configure-project-skills` for project conventions |
+| Defining the problem | `$reframe-problem` for terminology, `$research-topic` for primary evidence, `$model-domain` for a glossary or decision record |
+| A discussion is requested | `$interview` for open choices, `$grill-me` to challenge an answer, `$draft-questionnaire` for asynchronous questions |
+| Planning a feature | `$map-decisions` for unresolved dependencies, `$draft-spec` for acceptance criteria, `$draft-tickets` for verifiable slices, `$triage-issues` for intake |
+| Comparing designs | `$build-prototype` for an experiment, `$design-module` for an interface, `$review-architecture` for structural alternatives |
+| Implementing | `$implement-spec` for end-to-end delivery, `$implement-change` for each bounded change, `$develop-test-first` for behavior and regressions |
+| Investigating | `$verify-claim` to measure a result, `$diagnose-bug` to isolate a cause or fix it |
+| Refactoring | `$reduce-coupling` for dependencies, `$simplify-code` for implementation, `$audit-code-comments` for comments and suppressions, `$prune-tests` for test quality |
+| Reviewing and delivering | `$review-code` for every diff and review, `$prepare-pr` for every PR. Use `$rewrite-commits` for history planning or an explicitly requested rewrite |
+| Documentation and onboarding | `$improve-library-docs` for API documentation, `$edit-prose` for drafts, `$guide-setup` for manual setup, `$teach-topic` for lessons, `$explain-again` for a simpler explanation |
+| Continuity | `$prepare-handoff` for the next contributor, `$manage-admin-tasks` for index or coordination work, `$review-session` for retrospectives |
+| Improving instructions | `$refine-prompt` for one prompt, `$write-codex-instructions` for durable instructions |
+| Only on explicit selection | `$audit-instructions` for rule audits, `$refine-skills` for lessons from a session, `$recap-recent-work` for reconstructing recent work |
+
+Consult the [domain vocabulary](docs/agents/domain.md) for terminology, [tracker conventions](docs/agents/issue-tracker.md) for GitHub work and [label mapping](docs/agents/triage-labels.md) during triage. Resolve routine choices from project evidence. A missing integration blocks only the affected operation.
+
+## Mandatory Blood verification
+
+**All code must use Blood's native typing, tests and state checking.** Use typed records, enums, exhaustive matches, ownership and explicit effects. Parse untrusted data at the boundary. Validate transitions with typed inputs and results. An open JSON record alone cannot establish a domain invariant.
+
+- Exercise production behavior with Blood `test` blocks. Use `std.Tape` for generated cases and retain replay information for failures. Include rejection and unchanged-state assertions.
+- Cover each change with Blood's [verify](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) library. Model reachable states and legal actions, including rejection, retry and recovery. Check pure functions over a finite input model. For effects, check the typed protocol and exercise the real adapter in native tests. Bind models to production transitions or check implementation conformance.
+- Require a nonempty exhaustive `Proved` result for the declared finite scope. Record bounds and the invariant. `Bounded`, `Sampled` and `Unknown` do not establish that proof. A model covers only its declared state space. Shell, browser and external tests can add evidence but cannot replace the Blood gates.
+
 ## Find the behavior
 
 Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command, then follow its name through the code.
@@ -39,9 +69,9 @@ Keep policy in Blood domain code, effects at adapters and shared invariants in t
 Run the affected tests first, then the complete gates from the package root.
 
 ```sh
+blood check
 blood test tests/kernel.blood
 blood test
-blood check
 blood lint
 blood build --dev -o /tmp/openmsp-check
 ```
