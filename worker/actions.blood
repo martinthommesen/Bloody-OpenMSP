@@ -1,0 +1,67 @@
+namespace openmsp
+
+/// Both execution planes must confirm live authority immediately before
+/// provider dispatch. Only the dispatcher owns queue access and the lease.
+priv service ToolQueue {
+    fn claim(request: Doc) -> Doc fails { Fault };
+    fn renew(request: Doc) -> Doc fails { Fault };
+    fn report(request: Doc) -> Doc fails { Fault };
+}
+
+priv layer LocalToolQueue(worker: Worker): ToolQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    fn claim(request: Doc) -> Doc fails { Fault } { worker_call(worker,.ClaimAgentAction,request)? }
+    fn renew(request: Doc) -> Doc fails { Fault } { worker_call(worker,.HeartbeatAgentAction,request)? }
+    fn report(request: Doc) -> Doc fails { Fault } { worker_call(worker,.ReportAgentAction,request)? }
+}
+
+priv fn poll_action(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, WorkerChannel, WorkerCredentials } fails { Fault } {
+    provide { LocalToolQueue(worker) } {
+        poll_tool(worker.profile,routes,mut cycle)?
+    }
+}
+
+priv fn no_tool_dispatch(id: str, reason: str) -> ToolReceipt {
+    ToolReceipt { agent_action_id:id.clone(),outcome:.Failed,evidence_reference:"worker/not-sent/$reason" }
+}
+
+priv fn perform_tool(profile: WorkerProfile, grant: Doc, lease: Doc, mut cycle: Cycle) -> Option<ToolReceipt>
+    needs { ToolQueue, std.sys.Clock, WorkerChannel, WorkerCredentials } fails { Fault } {
+    let id = lease.require("agent_action_id")?
+    let call = prepare_tool(profile,grant) ?? return .Some(no_tool_dispatch(id,"binding"))
+    let seconds = (call.peer.client.timeout_ms + 999) / 1000
+    let renewed = ToolQueue.renew(lease)?
+    if renewed.read<bool>("cancel_requested")? { return .None }
+    if renewed.read<u64>("leased_until")? <= wall_seconds() + seconds + 1 {
+        return .Some(no_tool_dispatch(id,"dispatch-window"))
+    }
+    cycle.tool_calls += 1
+    .Some(submit_mcp(call))
+}
+
+priv fn poll_tool(profile: WorkerProfile, routes: Doc, mut cycle: Cycle) -> bool
+    needs { ToolQueue, std.sys.Clock, WorkerChannel, WorkerCredentials } fails { Fault } {
+    let grant = ToolQueue.claim(routes)?
+    cycle.unavailable_tools = std.num.max(cycle.unavailable_tools,grant.num("unavailable"))
+    if !grant.read<bool>("has_action")? { return false }
+    let action = grant.read<Doc>("action")?
+    if action.read<ActionStatus>("status")? == .Succeeded && action.read<AgentTool>("mcp_tool_name")? == .Discover {
+        cycle.local_lookups += 1
+        return true
+    }
+    let request = field("agent_action_id",action.require("id")?)
+    request.set("lease",grant.require("lease")?)
+    let receipt = perform_tool(profile,grant,request,mut cycle)? ?? {
+        cycle.cancelled += 1
+        return true
+    }
+    request.put("receipt",receipt)
+    let report = ToolQueue.report(request)?
+    match report.child("action").read<ActionStatus>("status")? {
+        .Review => { cycle.reviewed_later += 1 }
+        .Failed => { cycle.tool_failures += 1 }
+        .Succeeded => {}
+        _ => fail conflict("unrecognized action receipt")
+    }
+    true
+}

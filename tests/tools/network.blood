@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv layer ToolReceiver: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post,"/tools",1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let auth = req.header("authorization") ?? return http.Response.status(401)
+        if auth != "Bearer $PROVIDER_TEST_KEY" { return http.Response.status(401) }
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+        let q = parse(body) ?? return http.Response.status(400)
+        for key in ["lease","work_item_id","requester_pseudonym_id","secret_ref_uri","authorization","policy",PROVIDER_TEST_KEY] {
+            if body.contains(key) { return http.Response.status(400) }
+        }
+        if q.text("jsonrpc") != "2.0" { return http.Response.status(400) }
+        if req.header("mcp-session-id").is_some() || req.header("mcp-protocol-version") != .Some("2026-07-28") ||
+            req.header("mcp-method") != .Some("tools/call") || req.header("mcp-name") != .Some("k8s.scaleDeployment") {
+            return http.Response.status(400)
+        }
+        if q.text("method") != "tools/call" || req.header("x-openmsp-idempotency-key") != .Some(q.text("id")) {
+            return http.Response.status(400)
+        }
+        let result = serve_blood_mcp(body,q) ?? return http.Response.status(400)
+        http.Response.json(200,result)
+    }
+}
+
+priv fn run_tool_client(w: Worker) -> bool needs {
+    std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Poll,openmsp.transport.NativeTls
+} {
+    provide { TestWorkerKeys,SecureChannel } {
+        let result = run_cycle(w) ?? return false
+        result.tool_calls == 1 && result.tool_failures == 0 && result.reviewed_later == 0 && result.unavailable_tools == 0
+    }
+}
+
+test "native Blood MCP client and server round trip the approved tool once over post-quantum TLS" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls,ToolReceiver } {
+        let dir = std.r#test.TempDir.with_prefix("tool-worker")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let s = transport_fixture(dir.join("tools.db")?)?
+        let w = tool_fixture(s,client,"")?
+        let ok = scope {
+            let task = fork { run_tool_client(w) }
+            let received = (try openmsp.transport.accept_for_test(dir.path(),listener,1)).is_ok()
+            match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => value && received
+                .Err { .. } => false
+            }
+        }
+        let row = tool_status(s)?
+        assert row.text("status") == "SUCCEEDED"
+        assert ok
+        assert row.child("receipt").text("evidence_reference") == "provider/change/31"
+        assert !row.ordered().contains(PROVIDER_TEST_KEY)
+    }
+}
+/// Use Blood's protocol server as an independent reader and response
+/// writer. The typed tool handler has no host capabilities.
+priv fn serve_blood_mcp(body: str, request: Doc) -> Doc fails { Fault } {
+    let schema = mcp.Schema.parse(r#"{"type":"object","required":["expected_revision","target_uris","parameters"]}"#) ?? fail invalid("tool schema")
+    let tool = mcp.Tool.new("k8s.scaleDeployment","Set the desired capacity.",move schema)
+    let catalog = mcp.Catalog.new(tools:[tool]) ?? fail invalid("tool catalog")
+    let server = mcp.Session.new(mcp.Session.Config.new("test-provider","1"),move catalog) ?? fail invalid("MCP server")
+    let event = server.feed(body)
+    let .Some(.CallTool(call)) = move event else { fail invalid("expected a tool call") }
+    if call.meta.protocol_version != .Some(.V2026_07_28) || call.name != "k8s.scaleDeployment" { fail denied() }
+    let input = call.decode<ActionInput>() ?? fail invalid("invalid typed input")
+    if input.parameters.num("replicas") != 5 { fail denied() }
+    let result = server_outcome(request,.Succeeded)?.child("result").read<ToolReceipt>("structuredContent")?
+    let reply = mcp.Tool.Result.structured(result) ?? fail invalid("structured output")
+    if server.reply_tool(call.id,move reply) != .Queued { fail conflict("missing call") }
+    let frames = server.take_outbound()
+    if frames.len() != 1 { fail conflict("unexpected messages") }
+    parse(frames[0].bytes.to_str() ?? fail invalid("response encoding"))?
+}

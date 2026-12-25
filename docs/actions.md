@@ -30,6 +30,8 @@ Start the [private workspace](../README.md#try-a-private-local-database) with th
 
 ## Worker contract
 
+See [tool worker setup](tool-workers.md) to use the built-in worker. It matches deployed destinations, verifies the grant again and sends a stateless MCP call. The following describes the manual worker API.
+
 A control worker uses `ClaimAgentAction`, `HeartbeatAgentAction` and `ReportAgentAction`. A zone principal uses `PollEdgeTask`, `HeartbeatEdgeTask` and `CompleteEdgeTask`. Pass a `bindings` array of objects with `id` and `version` on claim. Both planes use the [same queue](../domains/actions/dispatch.blood). `openmsp.discoverTopology` is the sole local lookup. It requires targets only, completes in the claim transaction and returns no lease.
 
 Only the authenticated holder receives a remote lease. Keep it private. Heartbeat and report require `agent_action_id` and `lease`. A report also carries a `receipt` with the matching `agent_action_id`, an `outcome` of `SUCCEEDED`, `FAILED` or `UNKNOWN`, an evidence reference and an optional safe summary. Stop work if the heartbeat requests cancellation. Already transmitted changes can still take effect.

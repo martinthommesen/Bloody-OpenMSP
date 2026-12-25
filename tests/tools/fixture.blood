@@ -1,0 +1,61 @@
+namespace openmsp
+
+priv fn tool_fixture(s: Server, client: openmsp.transport.Endpoint, edge_zone: str, lease_seconds: u64 = 60) -> Worker
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let id = worker_execution(s,lease_seconds)?
+    let peer = WorkerPeer {
+        id:"actions",kind:.Tool,path:"/tools",secret_ref_uri:"openbao://tenants/acme/actions",
+        credential_env:"OPENMSP_WORKER_KEY_ORDERS",client:client.clone()
+    }
+    let b = parse(r#"{"name":"West","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","action_scope":{"tools":["k8s.scaleDeployment"],"target_uris":["sid:queue"]}}"#)?
+    if !edge_zone.is_empty() {
+        peer.secret_ref_uri = "edge-secret://tenants/acme/$edge_zone/actions"
+        b.set("execution_plane","EDGE_MTLS")
+        b.set("edge_zone",edge_zone)
+    }
+    b.set("secret_ref_uri",peer.secret_ref_uri)
+    b.set("config_payload_json",std.json.encode(field("endpoint_url",peer.url()?)))
+    peer.id = test_owner(s,.RegisterConnectorBinding,b)?.child("binding").require("id")?
+    let q = field("agent_execution_id",id)
+    q.put("mcp_tool_name",AgentTool.ScaleDeployment)
+    q.set("connector_binding_id",peer.id)
+    q.set("idempotency_key","grow-queue")
+    q.put("tool_input",ActionInput { target_uris:["sid:queue"],expected_revision:"r5",parameters:field("replicas",5u64) })
+    let proposed = test_owner(s,.EvaluateAgentAction,q)?
+    let vote = field("approval_request_id",proposed.require("approval_request_id")?)
+    vote.number("expected_version",1)
+    vote.set("expected_payload_digest",proposed.require("payload_digest")?)
+    vote.toggle("approved",true)
+    vote.set("decision_reason","Confirmed staging scope")
+    let person = Principal { role:.Admin,actor:"other",tenant:"acme" }
+    let _ = run_command(s.path,s.secret,person,.DecideApprovalRequest,vote)?
+    let p = WorkerProfile { tenant_id:"acme",actor:"dispatcher",peers:[peer] }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:p }
+}
+
+priv fn tool_status(s: Server) -> Doc needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let rows = test_owner(s,.ListAgentActions,Doc {})?.items("actions")
+    if rows.len() != 1 { fail conflict("unexpected action count") }
+    rows[0].clone()
+}
+
+priv fn server_outcome(request: Doc, outcome: ToolOutcome) -> Doc fails { Fault } {
+    let id = request.require("id")?
+    let params = request.read<Doc>("params")?
+    let input = params.read<ActionInput>("arguments")?
+    let trace = params.child("_meta").child("openmsp/action")
+    if params.read<AgentTool>("name")? != .ScaleDeployment || trace.text("agent_action_id") != id ||
+        trace.text("tenant_id") != "acme" || trace.text("payload_digest") != digest(params.child("arguments").ordered()) ||
+        input.target_uris.len() != 1 || input.target_uris[0] != "sid:queue" ||
+        input.expected_revision != "r5" || input.parameters.num("replicas") != 5 { fail denied() }
+    let out = field("jsonrpc","2.0")
+    out.set("id",id)
+    let evidence = ToolReceipt { agent_action_id:id,outcome,evidence_reference:"provider/change/31",summary:"Checked the replica count." }
+    let result = field("structuredContent",evidence)
+    result.put<Vec<Doc>>("content",[])
+    result.set("resultType","complete")
+    result.put("_meta",field("io.modelcontextprotocol/serverInfo",parse(r#"{"name":"queue-tools","version":"1"}"#)?))
+    result.toggle("isError",outcome == .Failed)
+    out.put("result",result)
+    out
+}

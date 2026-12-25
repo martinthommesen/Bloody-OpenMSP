@@ -1,0 +1,78 @@
+# Send a reviewed tool call
+
+The [action policy](actions.md) decides what may run. A deployment profile controls where it can run. A tenant record cannot supply an arbitrary network address. A local lookup needs no peer. A remote action stays ready until a worker advertises the exact binding and version or the dispatch window closes.
+
+## Pin a control-plane peer
+
+Register a binding with an explicit action scope. Use a service that implements the OpenMSP evidence contract below and supports the [post-quantum transport](transport.md). The following JSON uses illustrative names and a reserved documentation address. Supply a real, private post-quantum peer and replace the example ID with the ID returned from `RegisterConnectorBinding`.
+
+```json
+{
+  "tenant_id": "acme",
+  "name": "Staging queue",
+  "connector_type": "cloud.kubernetes",
+  "execution_plane": "CONTROL_PLANE",
+  "secret_ref_uri": "openbao://tenants/acme/staging",
+  "action_scope": {
+    "tools": ["k8s.scaleDeployment"],
+    "target_uris": ["sid:staging:queue"]
+  },
+  "config_payload_json": "{\"endpoint_url\":\"https://queue.example.test/tools\"}"
+}
+```
+
+Run `openmsp worker profile.json --once` with a private [worker profile](worker.md). Provide `OPENMSP_WORKER_KEY_STAGING` through the worker environment. Keep tokens and private keys out of the profile and action payload. The secret reference identifies an injected value.
+
+```json
+{
+  "tenant_id": "acme",
+  "actor": "staging-runner",
+  "actions": true,
+  "orders": false,
+  "timers": false,
+  "peers": [{
+    "kind": "tool",
+    "id": "replace-with-binding-id",
+    "version": 1,
+    "path": "/tools",
+    "secret_ref_uri": "openbao://tenants/acme/staging",
+    "credential_env": "OPENMSP_WORKER_KEY_STAGING",
+    "client": {
+      "address": "192.0.2.40:443",
+      "timeout_ms": 5000,
+      "identity": {
+        "peer_name": "queue.example.test",
+        "trust_root": "/run/identity/root.der",
+        "certificate": "/run/identity/worker.der",
+        "private_key": "/run/identity/worker.key"
+      }
+    }
+  }]
+}
+```
+
+The worker rejects a changed host, path, credential reference or binding revision before dispatch. It rechecks the decision and renews the lease immediately before sending. Choose a lease long enough to cover the peer timeout, the return to the queue and at least one second of slack. Local state transactions finish before the worker begins network I/O.
+
+## Provider contract
+
+Each action is one stateless [MCP 2026-07-28 Streamable HTTP](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http) request. The deployment supplies a static tool catalog. Peers must accept this schema without additional parameter-header annotations. OpenMSP supports neither server-selected tools nor executable commands in a binding.
+
+- The JSON-RPC method is `tools/call`. The tool name is from the [typed registry](../domains/actions/tools.blood). The request ID and `X-OpenMSP-Idempotency-Key` equal the action ID.
+- `params.arguments` contains the reviewed `target_uris`, `expected_revision` and `parameters`. The provider must resolve only the authorized targets, enforce its own tenant and tool permissions, and compare the revision at the time of mutation. Deduplicate by tenant and action ID.
+- `params._meta` includes the protocol version, client capabilities and client identity. Its `openmsp/action` object carries the tenant, action ID and payload digest. No lease, reviewer identity or work history is sent.
+- The provider must return HTTP 200 with a matching JSON-RPC result, `resultType` equal to `complete`, server identity metadata, a content array and typed `structuredContent`. A finite event stream can include comments and related notifications before its one result. The response body must fit 256 KiB. Keep the evidence reference and summary suitable for staff to read.
+
+```json
+{
+  "agent_action_id": "same-id-as-request",
+  "outcome": "SUCCEEDED",
+  "evidence_reference": "provider/change/31",
+  "summary": "Verified five replicas."
+}
+```
+
+For an explicit failure return `FAILED` with `isError` true and evidence. A partial or uncertain change must not be reported as a definitive failure. A timeout, redirect, malformed result, unrecognized response ID or contradictory evidence requires [reconciliation](actions.md#worker-contract). Never automatically resend an uncertain action.
+
+## Verify a peer integration
+
+Run `blood test tests/tools tests/state/tool_sessions.blood --engine native`. The network test connects a real worker to Blood's own MCP server over a private TLS listener. The server checks the protocol headers and exact typed arguments and produces a structured receipt. The state model reopens a simulated encrypted store and checks retries across both supported response formats. Neither test establishes the behavior of a deployed provider.
