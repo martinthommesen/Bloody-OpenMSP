@@ -1,6 +1,6 @@
 # Order fulfillment
 
-An order requests one or more changes. Each line has its own offering, inputs and dependencies. OpenMSP admits at most one provider submission for each line and direction. A human checks uncertain effects before work can continue. Remote providers must keep their own durable operation records.
+An order requests one or more changes. Each line has its own [catalog offering](catalog.md), inputs and dependencies. OpenMSP admits at most one provider submission for each line and direction. A human checks uncertain effects before work can continue. Remote providers must keep their own durable operation records.
 
 ## Run an order without an external account
 
