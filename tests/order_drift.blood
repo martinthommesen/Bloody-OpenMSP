@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv fn edit_provider(mut t: Tx, change: BindingEdit) fails { Fault } {
+    t.who.role = .Admin
+    let b = t.all("binding")[0].clone()
+    let q = field("connector_binding_id",b.text("id"))
+    q.number("expected_version",b.num("version"))
+    let config = parse(b.text("config_payload_json"))?
+    match change {
+        .Metadata => config.set("description","New label")
+        .Endpoint => config.set("endpoint_url","https://other.test/orders")
+        .Account => config.set("account","another")
+        .Secret => q.set("secret_ref_uri","openbao://tenants/acme/another")
+        .Disabled => q.toggle("enabled",false)
+        .Removed | .Replaced => {
+            let _ = commit_test(mut t,.DeleteConnectorBinding,q)?
+            if change == .Replaced { let _ = commit_test(mut t,.RegisterConnectorBinding,b)? }
+            return
+        }
+    }
+    q.set("config_payload_json",config.ordered())
+    let _ = commit_test(mut t,.UpdateConnectorBinding,q)?
+}
+
+priv fn next_order(target: str, action: str) -> Doc {
+    let item = request_line("access.vpn","follow-up")
+    item.set("target_cfs_uri",target)
+    item.set("order_action",action)
+    order_request([item])
+}
+
+priv fn compatible_order(change: BindingEdit,action: str) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = ordered_fixture(mut t,true,1)?
+    let target = first.items("order_items")[0].text("target_cfs_uri")
+    let job = reserve_next(mut t,first.text("id"))?
+    accept_reference(mut t,job,"creation")?
+    edit_provider(mut t,change)?
+    t.who.role = .Operator
+    let base = t.seq()
+    let submitted = commit_test(mut t,.CreateWorkItem,next_order(target,action)) catch {
+        e => return change != .Metadata && e.status == 409 && t.seq() == base
+    }
+    let w = submitted.child("work_item")
+    if change != .Metadata || w.items("order_items")[0].child("plan").num("connector_binding_version") != 2 { return false }
+    let follow = reserve_next(mut t,w.text("id"))?
+    if action == "NO_CHANGE" {
+        return follow.text("action") == "progress" && !follow.has("lease") &&
+            work_by_ref(t,w.text("id"))?.text("lifecycle_state") == "COMPLETED"
+    }
+    if follow.text("action") != "dispatch" || follow.num("connector_binding_version") != 2 ||
+        follow.child("payload").text("reference") != "creation" { return false }
+    accept_reference(mut t,follow,"updated")?
+    work_by_ref(t,w.text("id"))?.text("lifecycle_state") == "COMPLETED" && t.all("order_target").is_empty() == (action == "DELETE")
+}
+
+test "after a descriptive binding edit new orders verify, change and remove the same provider's service" {
+    for action in ["NO_CHANGE","MODIFY","DELETE"] { assert compatible_order(.Metadata,action)? }
+}
+
+test "an endpoint, account, credential or binding change cannot take over a managed target" {
+    for change in [BindingEdit.Endpoint,.Account,.Secret,.Replaced] { assert compatible_order(change,"MODIFY")? }
+}
+
+priv fn recover_drift(change: BindingEdit,cancelled: bool,retain: bool,scoped: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = ordered_fixture(mut t,true,2)?
+    let id = first.text("id")
+    let unused = first.items("order_items")[1].text("target_cfs_uri")
+    let grant = reserve_next(mut t,id)?
+    accept_reference(mut t,grant,"original-effect")?
+    if cancelled { let _ = stop_order(mut t,id)? }
+    edit_provider(mut t,change)?
+    let claim = field("order_work_item_id",id)
+    if scoped { claim.put<Vec<str>>("connector_binding_ids",[grant.text("connector_binding_id")]) }
+    t.who.role = .Worker
+    let result = commit_test(mut t,.ClaimOrderStep,claim)?
+    if result.text("action") == "progress" { result = commit_test(mut t,.ClaimOrderStep,claim)? }
+    if result.text("action") != "review" || result.has("lease") || result.has("payload") { return false }
+    let before = t.seq()
+    if reserve_next(mut t,id)?.text("action") != "idle" || t.seq() != before { return false }
+    t.who.role = .Admin
+    let journal = commit_test(mut t,.GetOrderJournal,claim)?.items("steps")
+    if journal.len() != 2 || journal[1].num("connector_binding_version") != 1 ||
+        journal[1].text("connector_binding_id") != grant.text("connector_binding_id") || journal[0].child("receipt").text("reference") != "original-effect" ||
+        journal[1].text("direction") != "reverse" || journal[1].text("phase") != "review" ||
+        !journal[1].text("review_reason").contains("connector") { return false }
+    let evidence = provider_report(result,if retain { "rejected" } else { "applied" })
+    evidence.remove("lease")
+    evidence.number("expected_version",journal[1].num("version"))
+    evidence.set("evidence_reference","case/54")
+    evidence.toggle("retain_applied",retain)
+    if (try commit_test(mut t,.ReconcileOrderStep,evidence)).is_ok() || t.seq() != before { return false }
+    t.who.actor = "reviewer"
+    let _ = commit_test(mut t,.ReconcileOrderStep,evidence)?
+    if (try commit_test(mut t,.ReconcileOrderStep,evidence)).is_ok() { return false }
+    let _ = reserve_next(mut t,id)?
+    let expected = if retain { "COMPENSATION_FAILED" } else { "CANCELLED" }
+    if work_by_ref(t,id)?.text("lifecycle_state") != expected || !t.all("order_lock").is_empty() ||
+        t.all("node").is_empty() == retain || t.all("order_step").len() != 2 { return false }
+    if change != .Metadata { return true }
+    t.who.role = .Operator
+    let other = commit_test(mut t,.CreateWorkItem,next_order(unused,"ADD"))?.child("work_item")
+    let next = reserve_next(mut t,other.text("id"))?
+    next.text("action") == "dispatch" && next.num("connector_binding_version") == 2
+}
+
+test "provider drift after publication preserves evidence, stops dispatch, and releases unused locks after confirmation" {
+    assert recover_drift(.Metadata,false,false,true)?
+    assert recover_drift(.Removed,true,true,false)?
+}
