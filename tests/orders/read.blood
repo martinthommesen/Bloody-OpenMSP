@@ -1,0 +1,98 @@
+namespace openmsp
+
+/// Each command opens the encrypted store afresh. Use the private partition
+/// only for reservations and evidence the public API deliberately omits.
+priv fn order_storage(s: Server) -> Partition needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("test entropy unavailable")
+    let db = bsqlite.Database.open_with_key(s.path,key) ?? fail conflict("cannot reopen order fixture")
+    defer bsqlite.Database.close(move db)
+    read_partition(mut db,s.secret,"acme") ?? fail conflict("cannot read order fixture")
+}
+
+priv fn order_actor(s: Server,role: Role,actor: str,op: Operation,input: Doc) -> Doc
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let q = input.clone()
+    q.set("tenant_id","acme")
+    run_command(s.path,s.secret,Principal { tenant:"acme",actor:actor.clone(),role },op,q)?
+}
+
+priv fn order_offer(s: Server,remote: bool) -> str needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let spec = field("key","access.vpn")
+    spec.set("title","VPN access")
+    spec.set("json_schema",r#"{"type":"object","properties":{}}"#)
+    spec.set("fulfillment_workflow_name",if remote { "provisionWebhookWorkflow" } else { "recordInventoryWorkflow" })
+    let _ = test_owner(s,.ApplyBlueprint,spec)?
+    if !remote { return "" }
+    test_owner(s,.RegisterConnectorBinding,order_binding_fixture()?)?.child("binding").require("id")?
+}
+
+priv fn ordered_line(code: str,action: str,target: str) -> Doc {
+    let line = request_line("access.vpn",code)
+    line.set("order_action",action)
+    line.set("target_cfs_uri",target)
+    line
+}
+
+priv fn claim_saved(s: Server,id: str,binding: str = "") -> Doc needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let q = field("order_work_item_id",id)
+    if !binding.is_empty() { q.put<Vec<str>>("connector_binding_ids",[binding.clone()]) }
+    order_actor(s,.Worker,"runner",.ClaimOrderStep,q)?
+}
+
+priv struct ServiceImage {
+    priv node: Doc
+    priv body: Doc
+    priv tag: str
+}
+
+priv fn published_href(target: str,resource: bool) -> str needs { http.App } fails { Fault } {
+    let path = if resource { "resourceInventory/v5/resource" } else { "serviceInventory/v5/service" }
+    let list = http.call_req(http.TestReq.get("/tmf-api/$path?tenantId=acme").bearer(TEST_OWNER))
+    if list.status != 200 { fail missing("TMF collection") }
+    let items = list.json<Vec<Doc>>() ?? fail invalid("TMF collection")
+    for row in items {
+        if row.text("id") == target { return row.require("href")? }
+    }
+    fail missing("published target")
+}
+
+priv fn published_image(s: Server,target: str,href: str = "",resource: bool = false,prior: str = "") -> ServiceImage
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let node = test_owner(s,.GetNode,field("sid_uri",target))?.child("node")
+    provide { Web(s.clone()) } {
+        let address = if href.is_empty() { published_href(target,resource)? } else { href.clone() }
+        let uri = "$address?tenantId=acme"
+        let result = http.call_req(http.TestReq.get(uri).bearer(TEST_OWNER))
+        let again = http.call_req(http.TestReq.get(uri).bearer(TEST_OWNER))
+        let body = result.json<Doc>() ?? fail invalid("TMF detail")
+        let tag = (result.header("ETag") ?? fail conflict("missing inventory validator")).to_owned()
+        if result.status != 200 || again.status != 200 || result.header("ETag") != again.header("ETag") ||
+            result.body != again.body { fail conflict("unstable TMF detail") }
+        if body.text("href") != address || body.text("id") != target || body.text("name") != node.text("display_name") ||
+            body.has("reference") || body.has("operation_id") { fail conflict("unexpected TMF projection") }
+        // These three inventory fixtures all have a meaningful representation.
+        // Require the validator even when the assertion has no stored revision.
+        if tag.len() < 3 || !tag.starts_with("\"") || !tag.ends_with("\"") { fail conflict("invalid inventory validator") }
+        let cached = http.call_req(http.TestReq.get(uri).bearer(TEST_OWNER).header("If-None-Match",tag))
+        if cached.status != 304 || !cached.body.is_empty() || cached.header("ETag") != result.header("ETag") {
+            fail conflict("unchanged inventory was not revalidated")
+        }
+        if !prior.is_empty() && prior != tag {
+            let fresh = http.call_req(http.TestReq.get(uri).bearer(TEST_OWNER).header("If-None-Match",prior))
+            if fresh.status != 200 || result.body != fresh.body || result.header("ETag") != fresh.header("ETag") {
+                fail conflict("changed inventory did not refresh the cached representation")
+            }
+        }
+        ServiceImage { node,body,tag }
+    }
+}
+
+priv fn missing_service(s: Server,image: ServiceImage) -> bool needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let lookup = field("sid_uri",image.node.require("sid_uri")?)
+    let absent = try test_owner(s,.GetNode,lookup)
+    if !(absent is .Err(e) && e.status == 404) { return false }
+    provide { Web(s.clone()) } {
+        let uri = "${image.body.require("href")?}?tenantId=acme"
+        http.call_req(http.TestReq.get(uri).bearer(TEST_OWNER)).status == 404
+    }
+}

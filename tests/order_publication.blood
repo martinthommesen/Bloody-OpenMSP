@@ -11,38 +11,63 @@ priv fn service_fact(target: str,label: str,retired: bool = false) -> Doc {
 
 priv fn existing_service(late: bool,retired: bool,remote: bool) -> bool fails { Fault } {
     let t = trial_tx()
-    let w = ordered_fixture(mut t,remote,1)?
-    let target = w.items("order_items")[0].text("target_cfs_uri")
+    prepare_order_fixture(mut t,remote)?
+    let target = "sid:cfs:existing"
+    let input = next_order(target,"ADD")
+    let lookup = field("sid_uri",target)
+    let id = if late { commit_test(mut t,.CreateWorkItem,input)?.child("work_item").require("id")? } else { "" }
     let _ = commit_test(mut t,.IngestAssertions,service_fact(target,"In use"))?
-    if retired { let _ = commit_test(mut t,.IngestAssertions,service_fact(target,"Retired",true))? }
-    if !late {
-        let seq = t.seq()
-        let attempt = commit_test(mut t,.CreateWorkItem,next_order(target,"ADD")) catch {
-            e => return !retired && e.status == 409 && t.seq() == seq
-        }
-        return retired && attempt.has("work_item")
+    let original = commit_test(mut t,.GetNode,lookup)?.child("node")
+    if original.text("display_name") != "In use" { return false }
+    if retired {
+        let _ = commit_test(mut t,.IngestAssertions,service_fact(target,"Retired",true))?
+        let absent = try commit_test(mut t,.GetNode,lookup)
+        if !(absent is .Err(e) && e.status == 404) { return false }
     }
-    let job = reserve_next(mut t,w.text("id"))?
+    if !late {
+        let before = std.json.encode(t.data)
+        let attempt = commit_test(mut t,.CreateWorkItem,input) catch {
+            e => return !retired && e.status == 409 && std.json.encode(t.data) == before
+        }
+        if !retired { return false }
+        id = attempt.child("work_item").require("id")?
+    }
+    let job = reserve_next(mut t,id)?
     if retired { return job.text("action") == (if remote { "dispatch" } else { "progress" }) }
-    job.text("action") == "progress" && !job.has("lease") &&
-        work_by_ref(t,w.text("id"))?.text("lifecycle_state") == "REJECTED" &&
-        t.all("order_lock").is_empty() && t.all("order_step").is_empty()
+    t.who.role = .Admin
+    job.text("action") == "progress" && !job.has("lease") && !job.has("payload") &&
+        work_by_ref(t,id)?.text("lifecycle_state") == "REJECTED" &&
+        t.all("order_lock").is_empty() && t.all("order_step").is_empty() && t.all("order_target").is_empty() &&
+        commit_test(mut t,.GetNode,lookup)?.child("node").ordered() == original.ordered()
+}
+
+priv fn provisioned_target(remote: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let w = ordered_fixture(mut t,remote,1)?
+    let target = w.items("order_items")[0].require("target_cfs_uri")?
+    let grant = reserve_next(mut t,w.require("id")?)?
+    if grant.text("action") != (if remote { "dispatch" } else { "progress" }) { return false }
+    if remote { accept_reference(mut t,grant,"provisioned")? }
+    t.who.role = .Admin
+    if commit_test(mut t,.GetNode,field("sid_uri",target))?.child("node").text("sid_uri") != target { return false }
+    let before = std.json.encode(t.data)
+    let attempt = try commit_test(mut t,.CreateWorkItem,next_order(target,"ADD"))
+    attempt is .Err(e) && e.status == 409 && std.json.encode(t.data) == before
 }
 
 test "an existing service prevents a new order claiming the same URI" {
-    assert existing_service(false,false,true)?
-    assert existing_service(false,true,true)?
+    for remote in [false,true] {
+        assert existing_service(false,false,remote)?
+        assert existing_service(false,true,remote)?
+        assert provisioned_target(remote)?
+    }
 }
 
 test "a service that appears while queued stops ADD before any remote call" {
-    assert existing_service(true,false,true)?
-    assert existing_service(true,true,true)?
-}
-
-priv fn subscribe_services(mut t: Tx) fails { Fault } {
-    let q = field("tmf_api_code","TMF638")
-    q.set("callback_url","https://receiver.example.test/services")
-    let _ = commit_test(mut t,.RegisterHubSubscription,q)?
+    for remote in [false,true] {
+        assert existing_service(true,false,remote)?
+        assert existing_service(true,true,remote)?
+    }
 }
 
 priv fn service_change(mut t: Tx,target: str,action: str,later: bool) -> str fails { Fault } {
@@ -61,7 +86,7 @@ priv fn service_change(mut t: Tx,target: str,action: str,later: bool) -> str fai
 
 priv fn publication_result(change: bool,restore: bool,replay: bool) -> Doc fails { Fault } {
     let t = trial_tx()
-    subscribe_services(mut t)?
+    let _ = subscribe_inventory(mut t,"TMF638","services")?
     let w = ordered_fixture(mut t,false,1)?
     let target = w.items("order_items")[0].text("target_cfs_uri")
     let _ = reserve_next(mut t,w.text("id"))?
@@ -95,15 +120,13 @@ priv fn service_delivered(result: Doc,change: bool,restore: bool) -> bool {
     let events = result.items("events")
     let count = if change { 3u64 } else { 2 }
     if events.len() != count || result.num("delivered") != count + (if restore { 1 } else { 0 }) { return false }
-    let last = events[count - 1]
-    let body = last.child("event")
-    last.text("eventType") == "io.openmsp.v1.service.removed" && body.flag("deleted") &&
-        body.text("sid_uri") == result.text("target") && !body.has("operation_id") &&
-        last.has("eventId") && last.text("eventId") != events[0].text("eventId")
+    service_removed(events[0],events[count-1],result.text("target"))
 }
 
 test "a removal notifies exactly once and identifies the removed service" {
     assert service_delivered(publication_result(false,false,true)?,false,false)
+    assert service_removal(false)?
+    assert service_removal(true)?
 }
 
 priv fn restored_service(result: Doc) -> bool {
@@ -115,29 +138,19 @@ priv fn restored_service(result: Doc) -> bool {
 
 test "an undone deletion preserves the changed service and advances its revision" {
     assert restored_service(publication_result(true,true,true)?)
+    assert restoration_scenario()?
 }
 
-test "TMF detail validators follow changes in the service representation" {
-    provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("tmf-service")?
-        defer dir.close_quiet()
-        let s = transport_fixture(dir.join("gateway.db")?)?
-        let web = s.clone()
-        let uri = "/tmf-api/serviceInventory/v5/service/sid%3Acfs%3Aqueue?tenantId=acme"
-        let _ = test_owner(s,.IngestAssertions,service_fact("sid:cfs:queue","Queue"))?
-        provide { Web(move web) } {
-            let first = exchange(http.TestReq.get(uri),200)
-            let _ = test_owner(s,.IngestAssertions,service_fact("sid:cfs:queue","Changed"))?
-            let second = exchange(http.TestReq.get(uri),200)
-            let repeat = exchange(http.TestReq.get(uri),200)
-            assert first.json<Doc>()?.text("name") == "Queue" && second.json<Doc>()?.text("name") == "Changed"
-            assert first.header("etag") != second.header("etag") && repeat.header("etag") == second.header("etag")
-        }
+test "TMF details keep a stable validator until the assertion name or visible status changes" {
+    for kind in [ProjectionCase.Discovered,.Managed,.Resource] {
+        assert projection_scenario(kind,true,true)?
+        assert projection_scenario(kind,false,false)?
     }
 }
+
 priv fn refuse_after_removal(queued: bool) -> bool fails { Fault } {
     let t = trial_tx()
-    subscribe_services(mut t)?
+    let _ = subscribe_inventory(mut t,"TMF638","services")?
     let initial = ordered_fixture(mut t,false,1)?
     let _ = reserve_next(mut t,initial.text("id"))?
     let target = initial.items("order_items")[0].text("target_cfs_uri")
