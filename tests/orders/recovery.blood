@@ -1,0 +1,129 @@
+namespace openmsp
+
+priv fn saved_steps(s: Server,id: str) -> Vec<Doc> needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    test_owner(s,.GetOrderJournal,field("order_work_item_id",id))?.items("steps")
+}
+
+priv fn held_destinations(p: Partition,id: str) -> bool fails { Fault } {
+    p.all("order_lock").len() == 2 && p.get("order_lock","sid:cfs:a")?.text("work_item_id") == id &&
+        p.get("order_lock","sid:cfs:b")?.text("work_item_id") == id
+}
+
+/// Publish only the first effect. Retrying a dispatch or the same applied
+/// result cannot send it twice or advance the order to its dependency.
+priv fn publish_first(s: Server,binding: str) -> str needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let dependent = ordered_line("b","ADD","sid:cfs:b")
+    dependent.put<Vec<str>>("relies_on_item_codes",["a"])
+    let id = submit_lines(s,[ordered_line("a","ADD","sid:cfs:a"),dependent])?
+    let job = claim_saved(s,id,binding)?
+    if job.text("action") != "dispatch" || job.text("item_code") != "a" || claim_saved(s,id,binding)?.text("action") != "idle" {
+        fail conflict("unexpected dispatch")
+    }
+    let report = provider_report(job,"applied")
+    let _ = order_actor(s,.Worker,"runner",.ReportOrderStep,report)?
+    let before = order_storage(s)?.journal.len()
+    let _ = order_actor(s,.Worker,"runner",.ReportOrderStep,report)?
+    if order_storage(s)?.journal.len() != before || claim_saved(s,id,binding)?.text("action") != "progress" {
+        fail conflict("receipt replay changed the order")
+    }
+    id
+}
+
+priv fn frozen_reversal(s: Server,id: str,binding: str,cancel: bool) -> Doc
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let record = field("connector_binding_id",binding)
+    let original = test_owner(s,.GetConnectorBinding,record)?.child("binding")
+    let config = parse(original.require("config_payload_json")?)?
+    config.set("description","New label")
+    record.number("expected_version",1)
+    record.set("config_payload_json",config.ordered())
+    let changed = test_owner(s,.UpdateConnectorBinding,record)?.child("binding")
+    if changed.num("version") != 2 || changed.num("provider_since") != 1 || !changed.flag("enabled") {
+        fail conflict("descriptive edit changed provider identity")
+    }
+    if cancel {
+        let request = field("order_work_item_id",id)
+        request.number("expected_version",worker_result(s,id)?.num("version"))
+        request.set("reason","Cancel before dependency")
+        let _ = test_owner(s,.CancelServiceOrder,request)?
+    } else {
+        let stop = claim_saved(s,id,binding)?
+        if stop.text("action") != "progress" || stop.has("lease") || stop.has("payload") { fail conflict("dependent dispatched") }
+    }
+    let job = claim_saved(s,id,binding)?
+    if job.text("action") != "review" || job.has("lease") || job.has("payload") { fail conflict("expected review") }
+    job
+}
+
+priv fn review_recovery(s: Server,id: str,job: Doc,version: u64,retain: bool) -> bool
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let input = provider_report(job,if retain { "rejected" } else { "applied" })
+    input.remove("lease")
+    input.number("expected_version",version)
+    input.set("order_work_item_id",id)
+    input.number("expected_order_version",worker_result(s,id)?.num("version"))
+    input.set("decision_reason",if retain { "Provider confirmed the service must remain" } else { "Provider verified removal" })
+    input.set("evidence_reference","case/22")
+    input.toggle("retain_applied",retain)
+    let before = std.json.encode(order_storage(s)?)
+    let own = try order_actor(s,.Admin,"runner",.ReconcileOrderStep,input)
+    if !(own is .Err(e) && e.status == 403) || std.json.encode(order_storage(s)?) != before { return false }
+    let stale = input.clone()
+    stale.number("expected_version",version+1)
+    let wrong = try order_actor(s,.Admin,"reviewer",.ReconcileOrderStep,stale)
+    if !(wrong is .Err(e) && e.status == 409) || std.json.encode(order_storage(s)?) != before { return false }
+    let _ = order_actor(s,.Admin,"reviewer",.ReconcileOrderStep,input)?
+    let _ = claim_saved(s,id)?
+    true
+}
+
+priv fn inspect_recovery(s: Server,cancel: bool,retain: bool) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let binding = order_offer(s,true)?
+    let id = publish_first(s,binding)?
+    let original = published_image(s,"sid:cfs:a")?
+    let initial = saved_steps(s,id)?
+    let restricted = try order_actor(s,.Requester,"customer",.GetOrderJournal,field("order_work_item_id",id))
+    if !(restricted is .Err(e) && e.status == 403) { return false }
+    if initial.len() != 1 || initial[0].text("phase") != "published" ||
+        initial[0].child("receipt").text("reference") != "receipt-a" || !held_destinations(order_storage(s)?,id)? { return false }
+    let job = frozen_reversal(s,id,binding,cancel)?
+    let frozen = order_storage(s)?
+    if !held_destinations(frozen,id)? || claim_saved(s,id,binding)?.text("action") != "idle" ||
+        std.json.encode(order_storage(s)?) != std.json.encode(frozen) { return false }
+    let steps = saved_steps(s,id)?
+    if steps.len() != 2 || steps[0].ordered() != initial[0].ordered() { return false }
+    let reversal = steps[1]
+    if reversal.text("item_code") != "a" || reversal.text("phase") != "review" || reversal.text("direction") != "reverse" ||
+        reversal.text("connector_binding_id") != binding || reversal.num("connector_binding_version") != 1 ||
+        !reversal.text("review_reason").contains("connector") || reversal.has("lease") || reversal.has("payload") { return false }
+    if !review_recovery(s,id,job,reversal.num("version"),retain)? { return false }
+    let result = if retain { "COMPENSATION_FAILED" } else { "CANCELLED" }
+    let outcome = if retain { "rejected" } else { "applied" }
+    let final_steps = saved_steps(s,id)?
+    if worker_result(s,id)?.text("lifecycle_state") != result || final_steps.len() != 2 ||
+        final_steps[0].ordered() != initial[0].ordered() || final_steps[1].text("phase") != "published" ||
+        final_steps[1].child("receipt").text("outcome") != outcome ||
+        final_steps[1].text("reviewed_by") != "reviewer" || final_steps[1].text("evidence_reference") != "case/22" { return false }
+    let saved = order_storage(s)?
+    let publications = saved.journal.filter { item => item.change.collection == "node" && item.change.entity_id == "sid:cfs:a" && !item.change.deleted }
+    if publications.len() != 1 { return false }
+    if !saved.all("order_lock").is_empty() || saved.all("order_target").len() != (if retain { 1u64 } else { 0 }) ||
+        claim_saved(s,id,binding)?.text("action") != "idle" || !test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact") { return false }
+    if retain {
+        if saved.get("order_target","sid:cfs:a")?.text("reference") != "receipt-a" { return false }
+        let current = published_image(s,"sid:cfs:a",original.body.require("href")?)?
+        if current.tag != original.tag || current.body.ordered() != original.body.ordered() || current.node.ordered() != original.node.ordered() { return false }
+    } else if !missing_service(s,original)? { return false }
+    let next = submit_lines(s,[ordered_line("new","ADD","sid:cfs:b")])?
+    let grant = claim_saved(s,next,binding)?
+    grant.text("action") == "dispatch" && grant.num("connector_binding_version") == 2 &&
+        grant.child("payload").text("target_cfs_uri") == "sid:cfs:b" && claim_saved(s,next,binding)?.text("action") == "idle"
+}
+
+priv fn recovery_scenario(cancel: bool,retain: bool) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(22)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        inspect_recovery(transport_fixture("/orders/recovery")?,cancel,retain)?
+    }
+}
