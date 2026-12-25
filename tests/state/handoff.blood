@@ -1,0 +1,170 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HandoffModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Assignment { Office, Other, Cleared }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct HandoffCase {
+    priv active: Assignment = .Office
+    priv scheduled: bool = true
+    priv morning: bool = true
+    priv pause: bool = false
+    priv used: u64 = 0
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HandoffAction { Assign, Switch, Clear, Pause, ChangeHours, ChangeCalendar, StaleWork, StaleCalendar, InvalidPolicy }
+
+priv struct ClockIds { priv calendar: str, priv office: str, priv other: str }
+
+impl verify.Named<HandoffAction> for HandoffModel {
+    fn action_name(_m: Self,a: HandoffAction) -> str { std.text.show(a) }
+}
+
+priv fn edit_hours(t: Tx, ids: ClockIds, morning: bool) -> Doc fails { Fault } {
+    let q = field("calendar_id",ids.calendar)
+    q.number("expected_version",t.get("calendar",ids.calendar)?.num("version"))
+    q.set("name","Support")
+    let window = if morning {
+        r#"[{"days":[1,2,3,4,5],"start":"08:00","end":"09:00"}]"#
+    } else { r#"[{"days":[1,2,3,4,5],"start":"12:00","end":"13:00"}]"# }
+    q.set("weekly_windows_json",window)
+    q
+}
+
+priv fn edit_schedule(t: Tx, ids: ClockIds, state: HandoffCase) -> Doc fails { Fault } {
+    let q = field("sla_policy_id",ids.office)
+    q.set("name","Office")
+    q.number("expected_version",t.get("sla_policy",ids.office)?.num("version"))
+    q.set("calendar_id",if state.scheduled { ids.calendar } else { "" })
+    let pauses: Vec<str> = if state.pause { ["OPEN"] } else { [] }
+    q.put("pause_on_states",pauses)
+    q
+}
+
+priv fn assigned_id(ids: ClockIds, s: HandoffCase) -> str {
+    match s.active { .Office => ids.office.clone(), .Other => ids.other.clone(), .Cleared => "" }
+}
+
+/// Construct the representative at a Monday morning instant with a
+/// four-second contract. The second policy offers 99 seconds to new work.
+priv fn restore_obligation(mut t: Tx, s: HandoffCase) -> ClockIds fails { Fault } {
+    monday(mut t)?
+    let id = morning_schedule(mut t)?.text("id")
+    let office = service_target(mut t,"Office",4,id)?.text("id")
+    let other = service_target(mut t,"Other",99,"")?.text("id")
+    let ids = ClockIds { calendar:id.clone(),office:office.clone(),other }
+    let _ = service_ticket(mut t,office)?
+    t.now += s.used
+    let _ = choose_clock(mut t,assigned_id(ids,s))?
+    if !s.morning {
+        let request = edit_hours(t,ids,false)?
+        let _ = commit_test(mut t,.UpsertBusinessCalendar,request)?
+    }
+    let change = edit_schedule(t,ids,s)?
+    let _ = commit_test(mut t,.UpsertSlaPolicy,change)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("restore failed")
+    ids
+}
+
+priv fn handoff_matches(t: Tx, ids: ClockIds, s: HandoffCase) -> bool fails { Fault } {
+    let stored = work_by_ref(t,"INC-1")?
+    let item = live_work(t,stored)?
+    let timers = item.items("sla_timers")
+    if item.text("sla_policy_id") != assigned_id(ids,s) || timers.len() != 1 { return false }
+    let clock = timers[0]
+    let paused = s.active == .Office && s.pause
+    if clock.flag("clock_running") == paused || clock.num("target_duration_secs") != 4 ||
+        clock.flag("breached") != (s.used == 4) || clock.num("accumulated_active_secs") != s.used { return false }
+    if paused && s.used < 4 { return !clock.has("projected_breach_at") }
+    if s.used < 4 {
+        let from = if s.active == .Office && s.scheduled && !s.morning {
+            field("noon","2026-11-02T12:00:00Z").time("noon")?
+        } else { t.now }
+        return clock.time("projected_breach_at")? == from + (4 - s.used)
+    }
+    true
+}
+
+priv fn handoff_step(s: HandoffCase, action: HandoffAction) -> HandoffCase fails { Fault } {
+    let t = trial_tx()
+    let ids = restore_obligation(mut t,s)?
+    let broken = HandoffCase { broken:true }
+    if !handoff_matches(t,ids,s)? { return broken }
+    let next = s
+    let q = field("work_item_id","INC-1")
+    q.number("expected_version",work_by_ref(t,"INC-1")?.num("version"))
+    let op = Operation.UpdateWorkItem
+    let reject = false
+    match action {
+        .Assign => next.active = .Office
+        .Switch => next.active = .Other
+        .Clear => next.active = .Cleared
+        .Pause | .ChangeCalendar | .InvalidPolicy => {
+            op = .UpsertSlaPolicy
+            if action == .Pause { next.pause = !s.pause }
+            if action == .ChangeCalendar { next.scheduled = !s.scheduled }
+            q = edit_schedule(t,ids,next)?
+            if action == .InvalidPolicy { q.put<Vec<str>>("pause_on_states",["CLOSED"]); reject = true }
+        }
+        .ChangeHours | .StaleCalendar => {
+            op = .UpsertBusinessCalendar
+            next.morning = !s.morning
+            q = edit_hours(t,ids,next.morning)?
+            if action == .StaleCalendar { q.number("expected_version",99); reject = true }
+        }
+        .StaleWork => { q.number("expected_version",99); reject = true }
+    }
+    if op == .UpdateWorkItem { q.set("sla_policy_id",assigned_id(ids,next)) }
+    q.set("idempotency_key","handoff")
+    if reject {
+        let before = std.json.encode(t.data)
+        if (try commit_test(mut t,op,q)).is_ok() || before != std.json.encode(t.data) { return broken }
+        return s
+    }
+    if s.used < 4 {
+        t.now += 1
+        if s.active != .Office || (!s.pause && (!s.scheduled || s.morning)) { next.used += 1 }
+    }
+    let result = commit_test(mut t,op,q)?
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved) ?? return broken
+    if !handoff_matches(t,ids,next)? { return broken }
+    let replay = commit_test(mut t,op,q)?
+    if replay.ordered() != result.ordered() || saved != std.json.encode(t.data) { return broken }
+    next
+}
+
+impl verify.Model<HandoffCase,HandoffAction> for HandoffModel {
+    fn init(_m: Self,mut out: Vec<HandoffCase>) {
+        // Administrators may edit or transfer at the very instant of
+        // creation. Build those representatives through the same commands.
+        for active in [Assignment.Office,Assignment.Other,Assignment.Cleared] {
+            for scheduled in [true,false] {
+                for morning in [true,false] {
+                    for pause in [true,false] { out.push(HandoffCase { active,scheduled,morning,pause }) }
+                }
+            }
+        }
+    }
+    fn actions(_m: Self,_s: HandoffCase,mut out: Vec<HandoffAction>) {
+        for a in HandoffAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: HandoffCase,a: HandoffAction) -> Option<HandoffCase> {
+        .Some(handoff_step(s,a) ?? HandoffCase { broken:true })
+    }
+    fn check(_m: Self,s: HandoffCase,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("handoff",.Custom("clock, receipt or rejection differs"))) }
+    }
+}
+
+test "model: reassignments, clearing and schedule edits preserve a restored obligation and retry receipt" {
+    let spec = verify.spec<HandoffModel,HandoffCase,HandoffAction>(HandoffModel {})
+    let run = spec.try_explore(.{ name:"SLA handoff",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 1080
+}

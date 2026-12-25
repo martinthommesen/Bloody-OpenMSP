@@ -1,0 +1,100 @@
+namespace openmsp
+
+priv fn monday(mut t: Tx) fails { Fault } {
+    t.now = field("start","2026-11-02T08:00:00Z").time("start")?
+}
+
+priv fn morning_schedule(mut t: Tx) -> Doc fails { Fault } {
+    let c = field("name","Support")
+    c.set("iana_timezone","UTC")
+    c.set("weekly_windows_json",r#"[{"days":[1,2,3,4,5],"start":"08:00","end":"09:00"}]"#)
+    commit_test(mut t,.UpsertBusinessCalendar,c)?.child("calendar")
+}
+
+priv fn service_target(mut t: Tx, name: str, seconds: u64, schedule: str) -> Doc fails { Fault } {
+    let p = field("name",name)
+    p.put<Vec<Doc>>("target_rules",[field("resolution_target_secs",seconds)])
+    if !schedule.is_empty() { p.set("calendar_id",schedule) }
+    commit_test(mut t,.UpsertSlaPolicy,p)?.child("sla_policy")
+}
+
+priv fn service_ticket(mut t: Tx, policy: str) -> Doc fails { Fault } {
+    let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Restore connectivity"}"#)?
+    if !policy.is_empty() { input.set("sla_policy_id",policy) }
+    commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+}
+
+priv fn choose_clock(mut t: Tx, policy: str) -> Doc fails { Fault } {
+    let edit = field("work_item_id","INC-1")
+    edit.number("expected_version",work_by_ref(t,"INC-1")?.num("version"))
+    edit.set("sla_policy_id",policy)
+    let item = commit_test(mut t,.UpdateWorkItem,edit)?.child("work_item")
+    if item.items("sla_timers").len() != 1 { fail conflict("reassignment lost the existing obligation") }
+    item.items("sla_timers")[0].clone()
+}
+
+test "policy handoff preserves the contracted target and charges the previous schedule" {
+    let t = trial_tx()
+    monday(mut t)?
+    let schedule = morning_schedule(mut t)?
+    let office = service_target(mut t,"One hour",10800,schedule.text("id"))?
+    let pause = commit_test(mut t,.UpsertSlaPolicy,parse(r#"{"name":"Pause","pause_on_states":["OPEN"],"target_rules":[{"resolution_target_secs":100}]}"#)?)?.child("sla_policy")
+    let _ = service_ticket(mut t,office.text("id"))?
+    t.now += 7200
+    let running = choose_clock(mut t,"")?
+    assert running.flag("clock_running") && running.num("accumulated_active_secs") == 3600
+    assert running.time("projected_breach_at")? == t.now + 7200
+    t.now += 80
+    let held = choose_clock(mut t,pause.text("id"))?
+    assert !held.flag("clock_running") && held.num("accumulated_active_secs") == 3680 && !held.has("projected_breach_at")
+    assert held.num("target_duration_secs") == 10800 && !held.flag("breached")
+    t.now += 14400
+    let again = choose_clock(mut t,office.text("id"))?
+    assert again.num("accumulated_active_secs") == 3680 && !again.has("paused_at")
+    assert again.time("projected_breach_at")? == field("end","2026-11-04T08:58:40Z").time("end")?
+}
+
+test "calendar edits change future coverage without charging the past twice" {
+    let t = trial_tx()
+    monday(mut t)?
+    let calendar = morning_schedule(mut t)?
+    let policy = service_target(mut t,"Office",7200,calendar.text("id"))?
+    let w = service_ticket(mut t,policy.text("id"))?
+    t.now += 7200
+    let edit = field("calendar_id",calendar.text("id"))
+    edit.number("expected_version",1)
+    edit.set("name","All hours")
+    edit.set("weekly_windows_json","[]")
+    let _ = commit_test(mut t,.UpsertBusinessCalendar,edit)?
+    let after = work_by_ref(t,w.text("id"))?
+    let clock = after.items("sla_timers")[0]
+    assert clock.num("accumulated_active_secs") == 3600 && !clock.flag("breached")
+    assert clock.time("projected_breach_at")? == t.now + 3600
+    assert after.num("version") == w.num("version") + 1
+    t.now += 3600
+    t.who.role = .Worker
+    let _ = commit_test(mut t,.Tick,Doc {})?
+    assert work_by_ref(t,w.text("id"))?.flag("sla_breached")
+}
+
+test "a hold with default pauses and a backwards clock cannot add time" {
+    let t = trial_tx()
+    let policy = service_target(mut t,"Standard",100,"")?
+    let _ = service_ticket(mut t,policy.text("id"))?
+    t.now += 60
+    let waiting = request_move(mut t,"INC-1","WAITING_CUSTOMER","")?
+    let timer = waiting.items("sla_timers")[0]
+    assert !timer.flag("clock_running") && timer.num("accumulated_active_secs") == 60
+    t.now += 90
+    let _ = request_move(mut t,"INC-1","OPEN","")?
+    t.now -= 40
+    let q = field("work_item_id","INC-1")
+    q.number("expected_version",3)
+    q.set("title","New details")
+    let revised = commit_test(mut t,.UpdateWorkItem,q)?.child("work_item")
+    assert revised.items("sla_timers")[0].time("last_resumed_at")? == t.now + 40
+    t.now += 50
+    let done = request_move(mut t,"INC-1","RESOLVED","Restored")?
+    let last = done.items("sla_timers")[0]
+    assert last.num("accumulated_active_secs") == 70 && !last.has("paused_at") && !last.flag("breached")
+}

@@ -13,7 +13,7 @@ Each command below uses the version returned by the last one in a fresh tenant.
 ./openmsp call TransitionWorkItem '{"tenant_id":"acme","work_item_id":"INC-1","expected_version":3,"target_lifecycle_state":"OPEN","status_change_reason":"The tunnel dropped again"}'
 ```
 
-[The lifecycle](../domains/lifecycle.blood) owns the legal transitions. The detail form asks the same code for the available destinations. A blueprint or access check can restrict a transition further. A status change writes one timeline entry, updates timers and resolves pages when work ends. Those changes commit as one unit.
+[The lifecycle](../domains/lifecycle.blood) owns the legal transitions. The detail form asks the same code for the available destinations. A blueprint or access check can restrict a transition further. A status change records a timeline entry, updates [service deadlines](deadlines.md) and resolves pages when work ends. Those changes commit as one unit.
 
 | Kind | Who can do what |
 | --- | --- |

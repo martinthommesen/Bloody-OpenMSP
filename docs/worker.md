@@ -85,7 +85,7 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 ## Read cycle counters
 
 - `submitted` counts requests handed to the provider channel. `order_changes` counts progress including local publication. `reviewed_later` calls for independent evidence. `blocked` points to a guard or binding that prevents progress.
-- `delivered`, `deferred` and `dead_letters` count notifications by outcome. `timer_changes` counts journal changes during the tick.
+- `delivered`, `deferred` and `dead_letters` count notifications by outcome. `timer_changes` counts page actions and work revisions during the tick. See [service deadlines](deadlines.md) for the escalation rules.
 - `missing_credentials`, `unavailable_orders` and `unavailable_subscriptions` indicate skipped destinations. Correct the environment, endpoint, record status, reference or version. Healthy peers keep running.
 - A single cycle exits 2 on a skipped destination or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order needing review. Monitor counters as well as exit status. Store contention retries are bounded. A persistent worker logs exhausted contention and tries the next cycle. Other fatal errors require a restart.
 
