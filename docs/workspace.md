@@ -18,6 +18,16 @@ Try the same work in two tabs. Assign an unassigned item in one and submit an ed
 - **Post an update** to return to the newest activity. The workspace shows up to 25 visible entries per page. **Next** takes you to older entries and **Previous** to newer ones. An outdated page beyond your visible history returns to the first page. Refresh from there if someone posts while you browse. [Timeline commands](work.md#read-activity) use the same order.
 - **Edit an article** in Knowledge to change its title or content. The form preserves the original incident and related services. A stale edit conflicts. Reopen the article and apply your changes to its latest version. The source work item must still be visible to the editor.
 
+## Manage a service order
+
+Open the order in **My requests** or the work queue. **Fulfillment** shows each requested change, its prerequisites and the latest result. Refresh for new results. Requesters can cancel their own visible orders. Staff can cancel orders they can access. Expand **Cancel order** and enter a reason visible to the requester and staff. A queued order stops immediately. For work in progress, cancellation stops unstarted items and waits for the worker to check and reverse existing changes.
+
+Administrators can open **Order journal** to compare provider operations, connector revisions, receipts and decisions. If a step needs independent review, check the operation at the original provider before choosing a verified outcome. Leave the step under review when the result is uncertain. Neither the worker who dispatched a change nor the worker who reserved its reversal may decide the reversal.
+
+Enter the provider reference for an applied, partially applied or reversed change. Add a case ID and a reason for every decision. Keep credentials and personal details out of these fields. **Record decision** normally leaves the result awaiting publication by the worker. **Retain the change** ends recovery immediately with a change still in effect. Use it only after confirming that the provider refused reversal of a fully published change.
+
+If the order or step has changed, reload and check the provider evidence again. See [order fulfillment](orders.md#cancel-and-reconcile) for the command contract.
+
 ## Use a private local store
 
 Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.
@@ -54,4 +64,4 @@ To change this behavior, run `blood test tests/state/workspace.blood --engine na
 
 ## Operating limits
 
-This server renders complete pages using native Blood HTML. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. A service order records the request and pinned plan. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.
+This server renders complete pages using native Blood HTML. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. An [order page](../workspace/orders/progress.blood) shows the request and pinned plan's progress. The [journal](../workspace/orders/journal.blood) and [decision form](../workspace/orders/decision.blood) use the same [commands](../workspace/orders/submit.blood) as the API. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.

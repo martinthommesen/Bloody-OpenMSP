@@ -1,0 +1,179 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeskModel {}
+
+@derive(Copy,Eq,Show,Hash,std.Enum)
+priv enum FrozenStep { Apply, Undo, PartialUndo }
+
+@derive(Copy,Eq,Show,Hash,std.Enum)
+priv enum DecisionAttempt {
+    Confirm, Partial, Refuse, Retain, Dispatcher, Reverser, Operator,
+    WrongOrder, StaleOrder, StaleStep, NoReason, NoEvidence, MissingReference, Guarded,
+    Cancel, CancelStale, CancelOther,
+}
+
+@derive(Copy,Eq,Show,Hash)
+priv struct DeskCase { priv step: FrozenStep = .Apply, priv attempt: DecisionAttempt = .Confirm }
+
+@derive(Copy,Eq,Show,Hash)
+priv enum DeskChange { Freeze(FrozenStep), Try(DecisionAttempt) }
+
+impl verify.Named<DeskChange> for DeskModel {
+    fn action_name(_m: Self,a: DeskChange) -> str { std.text.show(a) }
+}
+
+/// Build a real two-line order with separate identities for dispatch and
+/// reversal. A partial grant is never evidence that retention is safe.
+priv fn desk_freeze(mut t: Tx,state: FrozenStep) -> Doc fails { Fault } {
+    let id = ordered_fixture(mut t,true,2)?.require("id")?
+    t.who.actor = "dispatch"
+    let job = reserve_next(mut t,id)?
+    if state != .Apply {
+        let effect = if state == .Undo { "applied" } else { "partial" }
+        let _ = order_call(mut t,"ReportOrderStep",provider_report(job,effect))?
+        let _ = reserve_next(mut t,id)?
+        if state == .Undo { let _ = stop_order(mut t,id)? }
+        t.who.actor = "reverse"
+        job = reserve_next(mut t,id)?
+    }
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(job,"unknown"))?
+    work_by_ref(t,id)?
+}
+
+priv fn decision_status(state: FrozenStep,a: DecisionAttempt) -> u64 {
+    match a {
+        .Dispatcher | .Operator => 403
+        .Reverser => if state == .Apply { 200 } else { 403 }
+        .StaleOrder | .StaleStep | .WrongOrder | .Guarded => 409
+        .NoReason | .NoEvidence | .MissingReference => 400
+        .Refuse | .Partial => if state == .Apply { 200 } else { 400 }
+        .Retain => if state == .Undo { 200 } else { 409 }
+        .Confirm => 200
+        .Cancel => if state == .Apply { 200 } else { 409 }
+        .CancelStale => 409
+        .CancelOther => 404
+    }
+}
+
+priv fn desk_attempt(w: Doc,step: JournalStep,a: DecisionAttempt) -> Doc fails { Fault } {
+    let input = field("id",if a == .WrongOrder { "ORD-other" } else { w.text("display_key") })
+    input.number("version",w.num("version") + (if a == .StaleOrder { 1 } else { 0 }))
+    input.set("operation_id",step.operation_id)
+    input.number("step_version",step.version + (if a == .StaleStep { 1 } else { 0 }))
+    let outcome = match a {
+        .Refuse => "rejected"
+        .Retain | .Guarded => "retain"
+        .Partial => "partial"
+        _ => "applied"
+    }
+    input.set("outcome",outcome)
+    if a != .NoReason { input.set("decision_reason","Checked independently") }
+    if a != .NoEvidence { input.set("evidence_reference","check/63") }
+    if a != .MissingReference && (outcome is "applied" | "partial") { input.set("provider_reference","result/63") }
+    let command = decision_input(input)?
+    command.set("idempotency_key","order-review")
+    command
+}
+
+priv fn check_cancel(mut t: Tx,w: Doc,state: FrozenStep,a: DecisionAttempt) -> bool fails { Fault } {
+    t.who.role = .Requester
+    t.who.actor = if a == .CancelOther { "other" } else { w.text("requester_pseudonym_id") }
+    let input = field("id",w.text("display_key"))
+    input.number("version",w.num("version") + (if a == .CancelStale { 1 } else { 0 }))
+    input.set("reason","Moved to a different team")
+    let command = cancel_input(input)?
+    command.set("idempotency_key","order-cancel")
+    let expected = decision_status(state,a)
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,.CancelServiceOrder,command)
+    if expected != 200 { return result is .Err(e) && e.status == expected && std.json.encode(t.data) == before }
+    if result.is_err() { return false }
+    let accepted = std.json.encode(t.data)
+    let _ = commit_test(mut t,.CancelServiceOrder,command)?
+    let saved = work_by_ref(t,w.text("id"))?
+    cancellation_pending(saved) && saved.flag("order_needs_review") && t.all("order_lock").len() == 2 &&
+        saved.items("order_items")[1].text("item_state") == "CANCELLED" && std.json.encode(t.data) == accepted
+}
+
+priv fn check_decision(state: FrozenStep,a: DecisionAttempt) -> bool fails { Fault } {
+    let t = trial_tx()
+    let w = desk_freeze(mut t,state)?
+    let id = w.require("id")?
+    if a is .Cancel | .CancelStale | .CancelOther { return check_cancel(mut t,w,state,a)? }
+    if a == .Guarded {
+        let pinned = w.child("pinned_spec")
+        pinned.put("cel_rules",field("transition_guard_expr","false"))
+        w.put("pinned_spec",pinned)
+        w = t.save("work_item",id,w)
+    }
+    t.who.role = .Admin
+    t.who.actor = match a {
+        .Dispatcher => "dispatch"
+        .Reverser => "reverse"
+        _ => "reviewer"
+    }
+    let read = field("order_work_item_id",id)
+    let history = commit_test(mut t,.GetOrderJournal,read)?
+    let steps = history.read<Vec<JournalStep>>("steps")?
+    let step = steps.get(if state == .Apply { 0 } else { 1 }) ?? return false
+    let c = ViewContext {
+        person:t.who.clone(),tenant:"acme",organization:"Acme",now:t.now,csrf:"token",
+        action_key:"case",query:Doc {},page:.Detail
+    }
+    let form = journal_entry(c,w,step)
+    let shown = form.as_str().to_owned()
+    let expected = decision_status(state,a)
+    if a == .Operator {
+        t.who.role = .Operator
+        if (try commit_test(mut t,.GetOrderJournal,read)).is_ok() { return false }
+    } else {
+        if shown.contains("review_order") != (expected != 403) { return false }
+        if shown.contains("Retain the change") != (state == .Undo && expected != 403) { return false }
+    }
+    let command = desk_attempt(w,step,a)?
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,.ReconcileOrderStep,command)
+    if expected != 200 { return result is .Err(e) && e.status == expected && std.json.encode(t.data) == before }
+    let phase = (result.ok() ?? return false).text("phase")
+    let accepted = std.json.encode(t.data)
+    let _ = commit_test(mut t,.ReconcileOrderStep,command)?
+    command.set("decision_reason","Different decision")
+    let changed = try commit_test(mut t,.ReconcileOrderStep,command)
+    if !(changed is .Err(e) && e.status == 409) || std.json.encode(t.data) != accepted { return false }
+    let saved = work_by_ref(t,id)?
+    if saved.flag("order_needs_review") { return false }
+    if a == .Retain {
+        return phase == "published" && saved.text("lifecycle_state") == "COMPENSATION_FAILED" &&
+            t.all("order_lock").is_empty() && t.all("node").len() == 1
+    }
+    phase == "recorded" && saved.text("active_operation_id") == step.operation_id && t.all("order_lock").len() == 2
+}
+
+impl verify.Model<DeskCase,DeskChange> for DeskModel {
+    fn init(_m: Self,mut out: Vec<DeskCase>) { out.push(DeskCase {}) }
+    fn actions(_m: Self,_s: DeskCase,mut out: Vec<DeskChange>) {
+        for step in FrozenStep.values() { out.push(.Freeze(step)) }
+        for attempt in DecisionAttempt.values() { out.push(.Try(attempt)) }
+    }
+    fn step(_m: Self,s: DeskCase,a: DeskChange) -> Option<DeskCase> {
+        let next = s
+        match a {
+            .Freeze(stage) => next.step = stage
+            .Try(attempt) => next.attempt = attempt
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DeskCase,mut broken: Vec<verify.FailureId>) {
+        if !(check_decision(s.step,s.attempt) ?? false) {
+            broken.push(verify.FailureId.invariant("review",.Custom("journal option, outcome, rollback or replay")))
+        }
+    }
+}
+
+test "model: independent decisions match the offered choices, order and step revisions, rollback and replay" {
+    let spec = verify.spec<DeskModel,DeskCase,DeskChange>(DeskModel {})
+    let run = spec.try_explore(.{ name:"order review",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 51 && run.space.generated_edges() == 1020
+}
