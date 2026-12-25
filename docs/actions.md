@@ -28,11 +28,17 @@ Start the [private workspace](../README.md#try-a-private-local-database) with th
 - [Approval](../domains/approvals.blood) requires an independent actor, `expected_version` and `expected_payload_digest`. Supply `approved` and `decision_reason`, or only `modified_input` to amend. The payload digest covers OpenMSP's ordered JSON representation, including the target revision. The stored proposal separately pins the tool, binding, impact and quorum. A production cosign requires distinct provider and client voters. A client or tenant administrator counts as the client. An operator or owner counts as the provider.
 - Default windows are 3,600 seconds for review, 300 seconds for dispatch and 60 seconds per lease. Set `review_seconds`, `dispatch_seconds` and `lease_seconds` on `autonomy_governance`. All end instants are exclusive. Changes in reviewed policy facts or binding revision require a fresh proposal. Cancel the obsolete execution if a pending vote can no longer succeed.
 
+## Observe a decision
+
+A resumed `APPROVALS` subscription receives a replacement collection even if the journal sequence is unchanged. Replace the prior view, including expired requests. A pending request becomes expired at its deadline without a database write.
+
+Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond precision. Reusing a frame ID with a different offset for the same instant is a replay. A different instant is a conflict. Use the original frame ID, phase, summary, redacted detail and step index when retrying.
+
 ## Worker contract
 
 See [tool worker setup](tool-workers.md) to use the built-in worker. It matches deployed destinations, verifies the grant again and sends a stateless MCP call. The following describes the manual worker API.
 
-A control worker uses `ClaimAgentAction`, `HeartbeatAgentAction` and `ReportAgentAction`. A zone principal uses `PollEdgeTask`, `HeartbeatEdgeTask` and `CompleteEdgeTask`. Pass a `bindings` array of objects with `id` and `version` on claim. Both planes use the [same queue](../domains/actions/dispatch.blood). `openmsp.discoverTopology` is the sole local lookup. It requires targets only, completes in the claim transaction and returns no lease.
+A control worker uses `ClaimAgentAction`, `HeartbeatAgentAction` and `ReportAgentAction`. A zone principal uses `PollEdgeTask`, `HeartbeatEdgeTask` and `CompleteEdgeTask`. Pass a `bindings` array of objects with `id` and `version` on claim. Both planes use the [same queue](../domains/actions/dispatch.blood). `openmsp.discoverTopology` is the sole local lookup. It rejects any nonempty target revision, requires targets only, completes in the claim transaction and returns no lease.
 
 Only the authenticated holder receives a remote lease. Keep it private. Heartbeat and report require `agent_action_id` and `lease`. A report also carries a `receipt` with the matching `agent_action_id`, an `outcome` of `SUCCEEDED`, `FAILED` or `UNKNOWN`, an evidence reference and an optional safe summary. Stop work if the heartbeat requests cancellation. Already transmitted changes can still take effect.
 

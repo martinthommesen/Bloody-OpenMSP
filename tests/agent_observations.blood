@@ -1,0 +1,76 @@
+namespace openmsp
+
+priv fn check_review_freshness(elapsed: u64) -> bool fails { Fault } {
+    let t = agent_fixture()?
+    let settings = t.settings()?
+    let gov = governance(settings)?
+    gov.review_seconds = 4
+    settings.put("autonomy_governance",gov)
+    t.directory.rows.insert("tenant/acme",settings)
+    let a = submitted_action(mut t)?
+    let base = field<Vec<str>>("subscribed_collections",["APPROVALS"])
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+    if snap.items("approvals")[0].text("status") != "PENDING" { return false }
+    let seq = t.seq()
+    t.now += elapsed
+    let q = base.clone()
+    q.toggle("resume_snapshot",true)
+    q.put("cursors",snap.items("cursors"))
+    let fresh = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+    let resumed = commit_test(mut t,.StreamDeltas,q)?
+    let current = commit_test(mut t,.GetApprovalRequest,field("approval_request_id",a.text("id")))?.child("approval")
+    let expected = if elapsed < 4 { "PENDING" } else { "EXPIRED" }
+    current.text("status") == expected && fresh.items("approvals").len() == 1 &&
+        resumed.items("approvals").len() == 1 && fresh.items("approvals")[0].ordered() == current.ordered() &&
+        resumed.items("approvals")[0].ordered() == current.ordered() && seq == t.seq()
+}
+
+test "approval deltas include the clock projection before and after expiration even without writes" {
+    for age in [3u64,4,5] { assert check_review_freshness(age)? }
+}
+
+priv fn exact_frame(replay: str, accepted: bool) -> bool fails { Fault } {
+    let t = agent_fixture()?
+    t.who.role = .Worker
+    let q = field("agent_execution_id",t.all("execution")[0].text("id"))
+    let frame = parse(r#"{"phase":"collect","summary":"Sample","frame_id":"abc","timestamp":"2025-03-10T13:30:45.100Z"}"#)?
+    q.put<Vec<Doc>>("frames",[frame.clone()])
+    let _ = commit_test(mut t,.AppendAgentTraceFrames,q)?
+    let before = t.seq()
+    frame.set("timestamp",replay)
+    q.put<Vec<Doc>>("frames",[frame])
+    if (try commit_test(mut t,.AppendAgentTraceFrames,q)).is_ok() != accepted || t.seq() != before { return false }
+    t.who.role = .Admin
+    let frames = commit_test(mut t,.StreamAgentTrace,q)?.items("frames")
+    let expected = std.time.parse_rfc3339("2025-03-10T13:30:45.100Z") ?? return false
+    if frames.len() != 1 { return false }
+    let got = std.time.parse_rfc3339(frames[0].require("timestamp")?) ?? return false
+    got.ns == expected.ns
+}
+
+test "trace replay distinguishes a changed fraction within the same second" {
+    assert exact_frame("2025-03-10T13:30:45.900Z",false)?
+    assert exact_frame("2025-03-10T14:30:45.1+01:00",true)?
+}
+
+priv fn local_lookup_input(revision: str) -> bool fails { Fault } {
+    let t = agent_fixture()?
+    t.who.role = .Worker
+    let q = field("agent_execution_id",t.all("execution")[0].text("id"))
+    q.set("idempotency_key","impact")
+    q.put("mcp_tool_name",AgentTool.Discover)
+    q.put("tool_input",ActionInput { target_uris:["sid:db"],expected_revision:revision.clone() })
+    let seq = t.seq()
+    let result = commit_test(mut t,.EvaluateAgentAction,q) catch {
+        error => return error.status == 400 && !revision.is_empty() && t.seq() == seq && t.all("action").is_empty()
+    }
+    if !revision.is_empty() { return false }
+    let ref = field("agent_action_id",result.require("agent_action_id")?)
+    let claimed = commit_test(mut t,.ClaimAgentAction,ref)?
+    !claimed.has("lease") && claimed.child("action").text("status") == "SUCCEEDED"
+}
+
+test "local impact cannot record success for an unsupported expected revision" {
+    assert local_lookup_input("not-current")?
+    assert local_lookup_input("")?
+}
