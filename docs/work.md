@@ -34,3 +34,13 @@ Use `AttachToMajorIncidentSwarm` with `master_work_item_id` and `child_work_item
 Omit `expected_membership_id` on first attach. To change a membership, pass the current ID and save its replacement. To detach, use `DetachFromMajorIncidentSwarm` with the current `membership_id`. `ListSwarmChildren` returns stable references and current membership IDs.
 
 Only opt in with `propagate_sanitized_updates` for a shared public update. `BroadcastSwarmUpdate` takes `sanitized_public_message_md` and optional `resolve_all_children`. Check each outcome's status and lifecycle. An opted-out child is skipped. Keep all customer-specific and internal details out of the message. The service rejects email-like content but cannot decide whether a message is appropriate for all tenants.
+
+## Check recent changes during an incident
+
+Run `CorrelateRecentChanges` with an `origin_sid_uri` in the incident tenant. The search starts at the origin and follows only `DEPENDS_ON` and `REALIZED_BY` in both directions. A change linked by `MODIFIED` can explain several symptoms. It occupies one place in the results and lists all matching targets. Treat it as a lead for investigation.
+
+- The default search spans two hours and four dependency hops. Set `lookback_seconds` up to 604800 and `max_hops` up to six. A zero selects the default. The inclusive upper bound allows 60 seconds of clock skew.
+- Provide `occurred_at` in the change properties as UTC epoch seconds or an RFC 3339 timestamp. The [ranking code](../domains/incidents/correlation.blood) selects the nearest 15 distinct events, newest first at the same distance, then by URI. The query cannot rank an event without a timestamp.
+- `any_modified_node_stale` reflects the matched nodes. For `GetBlastRadius`, `target_is_stale` reflects the requested targets. Multiple sources can confirm one dependency. It stays fresh while any source is current. Each affected service flags expiry in `has_stale_topology_hop` if any shortest path includes a stale dependency or node. The result is independent of ingestion order.
+
+When correcting an alias, read its `revision` with `ListEntityAliases`. Include that value on the corresponding row in `UpsertEntityAliases`. Omit it only when creating a mapping. A stale, missing or deleted revision on replacement rejects the entire batch. Register aliases before ingesting facts under those names. An alias cannot hide a recorded identifier. Use `expected_revision` when deleting a mapping.

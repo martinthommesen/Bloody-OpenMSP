@@ -1,0 +1,106 @@
+namespace openmsp
+
+priv fn evidence_node(uri: str,layer: str,ttl: u64 = 600) -> Doc {
+    let q = field("subject_uri",uri)
+    q.set("assertion_kind","NODE_UPSERT")
+    q.set("subject_layer",layer)
+    q.number("ttl_seconds",ttl)
+    q
+}
+
+priv fn evidence_edge(source: Doc,predicate: str,target: Doc,ttl: u64 = 600) -> Doc {
+    let edge = source.only("subject_uri subject_layer")
+    edge.set("assertion_kind","EDGE_UPSERT")
+    edge.set("predicate",predicate)
+    edge.set("object_uri",target.text("subject_uri"))
+    edge.set("object_layer",target.text("subject_layer"))
+    edge.number("ttl_seconds",ttl)
+    edge
+}
+
+priv fn change_at(name: str,instant: str) -> Doc {
+    let node = evidence_node(name,"CHANGE_EVENT")
+    node.set("attributes_json",std.json.encode(field("occurred_at",instant)))
+    node
+}
+
+priv fn record_incident_context(mut t: Tx,rows: Vec<Doc>) fails { Fault } {
+    let _ = commit_test(mut t,.IngestAssertions,field("assertions",rows))?
+}
+
+priv fn recent_evidence(mut t: Tx,origin: str,depth: u64 = 1) -> Vec<Doc> fails { Fault } {
+    let q = field("origin_sid_uri",origin)
+    q.number("max_hops",depth)
+    commit_test(mut t,.CorrelateRecentChanges,q)?.read<Vec<Doc>>("changes")?
+}
+
+test "a change reports each related target once and the closest distance and combined expiry" {
+    let t = trial_tx()
+    let origin = evidence_node("sid:db","RESOURCE")
+    let app = evidence_node("sid:app","RESOURCE",1)
+    let change = change_at("sid:incident",stamp(t.now))
+    record_incident_context(mut t,[origin.clone(),app.clone(),change.clone(),evidence_edge(app,"DEPENDS_ON",origin),
+        evidence_edge(change,"MODIFIED",app),evidence_edge(change,"MODIFIED",origin)])?
+    t.now += 2
+    let hits = recent_evidence(mut t,"sid:db")?
+    assert hits.len() == 1 && hits[0].num("dependency_hops_from_origin") == 0
+    let targets = hits[0].strings("modified_node_uris")
+    assert targets.len() == 2 && targets[0] == "sid:app" && targets[1] == "sid:db"
+    assert hits[0].flag("any_modified_node_stale")
+}
+
+test "correlation traverses dependencies and realization in both directions and excludes ownership" {
+    for link in ["OWNED_BY","DEPENDS_ON","REALIZED_BY"] {
+        for reverse in [true,false] {
+            let t = trial_tx()
+            let root = evidence_node("sid:db","RESOURCE")
+            let other = evidence_node("sid:app","RESOURCE")
+            let change = change_at("sid:incident",stamp(t.now))
+            let edge = if reverse { evidence_edge(root,link,other) } else { evidence_edge(other,link,root) }
+            record_incident_context(mut t,[root.clone(),other.clone(),change.clone(),edge,evidence_edge(change,"MODIFIED",other)])?
+            let hits = recent_evidence(mut t,"sid:db")?
+            if link == "OWNED_BY" { assert hits.is_empty() }
+            else {
+                assert hits.len() == 1 && hits[0].num("dependency_hops_from_origin") == 1
+                assert hits[0].strings("modified_node_uris").len() == 1
+            }
+        }
+    }
+}
+
+test "a stale dependency hop marks its path independently of target freshness" {
+    let t = trial_tx()
+    let root = evidence_node("sid:db","RESOURCE",30)
+    let app = evidence_node("sid:app","CUSTOMER_FACING_SERVICE")
+    record_incident_context(mut t,[root.clone(),app.clone(),evidence_edge(app,"REALIZED_BY",root,10)])?
+    let q = field<Vec<str>>("target_sid_uris",["sid:db"])
+    t.now += 10
+    let report = commit_test(mut t,.GetBlastRadius,q)?
+    assert !report.flag("target_is_stale")
+    assert report.items("authorized_impacted_services")[0].flag("has_stale_topology_hop")
+    t.now += 20
+    assert commit_test(mut t,.GetBlastRadius,q)?.flag("target_is_stale")
+}
+
+test "correlation selects the nearest then newest fifteen distinct events" {
+    let t = trial_tx()
+    let root = evidence_node("sid:db","RESOURCE")
+    let app = evidence_node("sid:app","RESOURCE")
+    let rows: Vec<Doc> = [root.clone(),app.clone(),evidence_edge(app,"DEPENDS_ON",root)]
+    for i in 0..16 {
+        let change = change_at("event-$i",stamp(t.now - 20 + i))
+        rows.push(change.clone())
+        rows.push(evidence_edge(change,"MODIFIED",app))
+    }
+    record_incident_context(mut t,rows)?
+    let hits = recent_evidence(mut t,"sid:db")?
+    assert hits.len() == 15
+    for i in 0..15 { assert hits[i].text("change_uri") == "event-${15-i}" }
+    let b = change_at("event-b",stamp(t.now-30))
+    let a = change_at("event-a",stamp(t.now-30))
+    record_incident_context(mut t,[b.clone(),a.clone(),evidence_edge(b,"MODIFIED",root),
+        evidence_edge(a,"MODIFIED",root),evidence_edge(a,"MODIFIED",app)])?
+    let next = recent_evidence(mut t,"sid:db")?
+    assert next.len() == 15 && next[0].text("change_uri") == "event-a" && next[1].text("change_uri") == "event-b"
+    assert next[2].text("change_uri") == "event-15" && next[14].text("change_uri") == "event-3"
+}
