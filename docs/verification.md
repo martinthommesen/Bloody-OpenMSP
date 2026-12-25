@@ -1,0 +1,30 @@
+# Verify a change
+
+Use Blood 0.0.23 from the package root. The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
+
+```sh
+blood pkg fetch
+blood check
+git diff --exit-code -- package.lock
+blood lint
+blood test tests/state --engine native
+blood test
+blood build --dev -o /tmp/openmsp-check
+```
+
+The first test command isolates finite models. The complete run lets Blood select the engine because generated `std.Tape` properties require the Blood VM. It includes those models, public behavior tests, persistence, HTTP and generated cases. Inspect the picked, executed, cached, skipped and refused counts. Use `BLOOD_NO_VERDICT_CACHE=1` to re-execute unchanged tests. For a failing generated case keep the replay token and run `blood test --replay TOKEN`. For a model counterexample keep the model name, discriminating inputs and failing invariant. Reduce the witness to a focused regression at the same public entry.
+
+## What the proofs cover
+
+| Model | Finite scope and invariant | Outside this proof |
+| --- | --- | --- |
+| [Command scope](../tests/state/access.blood) | Each registered command, ten role strings, five scope situations. Checks the real resolver against a capability matrix including missing actors, wildcard bindings, tenant disagreement and conflicting selectors. The test requires 50 states and 40 transitions per command. | Per-record visibility, token expiry, JIT requirements and correctness of the route's declared access class |
+| [Competing updates](../tests/state/revisions.blood) | A real work item with two competing edits, suspended access, different tenant and bad priority. Every ordering and retry among the five actions must stay within three snapshots and 15 transitions. Replays preserve saved bytes and only one revision wins. | Real concurrency, disk failures and operations beyond the two version-1 edits |
+
+The revision model reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
+
+## Adding a state check
+
+Choose a finite set of representative inputs or a transition system with a clear end to exploration. Specify allowed outcomes independently. Reuse a production decision or check implementation conformance, including refusal and recovery. When observing side effects, compare a typed protocol to the actual adapter in an isolated test. Include states that reach the interesting action. Check counts or a reachability condition to guard against a vacuous pass.
+
+Run `verify.spec(...).try_explore(...)` in a native test and call `verdict.assert_proved()`. Bounds should allow a complete walk of the declared model. A budget stop fails this gate. Keep model assumptions, exclusions and recovery actions beside the check. Add a separate generated test where input variation extends beyond that finite space.
