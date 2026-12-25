@@ -1,0 +1,213 @@
+namespace openmsp
+
+priv fn search_input(text: str, lexical: u64, trigrams: u64) -> Doc {
+    let q = field("query_text",text)
+    let settings = field("lexical_weight",lexical)
+    settings.number("trigram_weight",trigrams)
+    settings.number("snippet_chars",72)
+    q.put("retrieval",settings)
+    q
+}
+
+priv fn search_articles(mut t: Tx, q: Doc) -> Vec<Doc> fails { Fault } {
+    commit_test(mut t,.SearchKnowledgeEntries,q)?.read<Vec<Doc>>("results")?
+}
+
+priv fn weighted_search(lexical: u64, trigrams: u64, first_exact: bool, one: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let exact = save_article(mut t,article_input("Namespace","Read the guide."))?
+    let fuzzy = save_article(mut t,article_input("Kubernetes","Namespace troubleshooting"))?
+    let q = search_input("namespace kubernets",lexical,trigrams)
+    q.number("top_k",if one { 1 } else { 2 })
+    let before = std.json.encode(t.data)
+    let hits = search_articles(mut t,q)?
+    if hits.len() != (if one { 1 } else { 2 }) || before != std.json.encode(t.data) { return false }
+    let best = hits[0]
+    if (best.text("id") != (if first_exact { exact.clone() } else { fuzzy.clone() })) || best.num("similarity_score") == 0 {
+        return false
+    }
+    if !one && best.num("similarity_score") <= hits[1].num("similarity_score") { return false }
+    if first_exact { best.num("lexical_rank") == 1 } else { best.num("trigram_rank") == 1 }
+}
+
+test "weighted reciprocal ranks distinguish exact terms from spelling overlap" {
+    assert weighted_search(10,1,true,false)?
+    assert weighted_search(1,10,false,false)?
+    assert weighted_search(1,0,true,true)?
+    assert weighted_search(0,1,false,true)?
+}
+
+priv fn citation_match(typo: bool,unicode: bool,lexical: u64,trigrams: u64) -> bool fails { Fault } {
+    let t = trial_tx()
+    let body = std.text.repeat("安全検査 – ",70)
+    let target = if unicode { "ÜBERWACHUNG" } else { "Kubernetes" }
+    let query = if typo {
+        if unicode { "überwachng" } else { "kubernets" }
+    } else { std.text.lower(target) }
+    body.push("Investigate $target and retry.")
+    let id = save_article(mut t,article_input("Service outage",body))?
+    let q = search_input(query,lexical,trigrams)
+    let hits = search_articles(mut t,q)?
+    let intent_request = field("user_utterance",query)
+    intent_request.put("retrieval",q.child("retrieval"))
+    let cited = commit_test(mut t,.RouteConversationalIntent,intent_request)?.items("cited_knowledge")
+    if std.json.encode(hits) != std.json.encode(cited) { return false }
+    if typo && trigrams == 0 { return hits.is_empty() }
+    if hits.len() != 1 { return false }
+    let article = hits[0]
+    let snippet = article.require("snippet_md")?
+    let start = article.num("snippet_start_byte")
+    let end = article.num("snippet_end_byte")
+    let length: u64 = 0
+    for _ch in snippet.chars() { length += 1 }
+    article.text("id") == id && article.text("tenant_id") == "acme" && article.num("version") == 1 &&
+        start > 240 && start < end && end <= body.len() && body.is_char_boundary(start) && body.is_char_boundary(end) &&
+        body[start..end] == article.text("snippet_md") && length <= 72 && snippet.contains(target) &&
+        (!typo || (article.num("lexical_rank") == 0 && article.num("trigram_rank") == 1))
+}
+
+test "search and intent cite the actual passage for a Unicode typo far into an article" {
+    assert citation_match(true,true,1,1)?
+    assert citation_match(true,false,1,0)?
+    assert citation_match(false,true,1,0)?
+}
+
+test "stable citation IDs break score and timestamp ties before limiting or paging" {
+    let t = trial_tx()
+    let article = article_input("Connectivity","Repair connectivity.")
+    article.set("body_tokenized_markdown","Repair connectivity.")
+    article.remove("body_markdown")
+    for id in ["zeta","beta","alpha"] { let _ = t.save("knowledge",id,article) }
+    let q = field("query_text","connectivity")
+    q.number("top_k",2)
+    let hits = search_articles(mut t,q)?
+    assert hits.len() == 2 && hits[0].text("id") == "alpha" && hits[1].text("id") == "beta"
+    assert hits[0].num("similarity_score") == hits[1].num("similarity_score")
+    q.set("query_text","")
+    let recent = search_articles(mut t,q)?
+    assert recent.len() == 2 && recent[0].text("id") == "alpha" && recent[0].num("similarity_score") == 0
+    let page = field("page",field("page_size",1u64))
+    assert commit_test(mut t,.ListKnowledgeEntries,page)?.items("entries")[0].text("id") == "alpha"
+    q.set("query_text","unrelated")
+    assert search_articles(mut t,q)?.is_empty()
+}
+
+test "invalid ranking settings and excessive queries fail before returning content" {
+    let t = trial_tx()
+    let _ = save_article(mut t,article_input("Network","Network guide."))?
+    let before = std.json.encode(t.data)
+    for settings in [r#"{"lexical_weight":0,"trigram_weight":0}"#,r#"{"lexical_weight":101}"#,
+        r#"{"rank_constant":0}"#,r#"{"trigram_weight":"two"}"#,r#"{"snippet_chars":601}"#,r#"{"other":12}"#] {
+        let q = field("query_text","network")
+        q.put("retrieval",parse(settings)?)
+        let result = try search_articles(mut t,q)
+        assert result is .Err(e) && e.status == 400
+    }
+    let raw = std.text.repeat("x",1024)
+    let q = field("query_text",raw)
+    let _ = search_articles(mut t,q)?
+    q.set("query_text","${raw}x")
+    assert (try search_articles(mut t,q)).is_err()
+    assert std.json.encode(t.data) == before
+}
+
+test "only visible articles consume retrieval capacity and an explicit kind can narrow a large collection" {
+    let t = trial_tx()
+    let public_id = save_article(mut t,article_input("Latency help","Check latency.","PUBLIC_REQUESTER","faq"))?
+    let staff_id = save_article(mut t,article_input("Latency details","Private details.","MSP_INTERNAL"))?
+    let staff = t.get("knowledge",staff_id)?
+    for i in 0..1024 {
+        let copy = staff.clone()
+        copy.set("id","private-$i")
+        t.data.rows.insert("knowledge/private-$i",copy)
+    }
+    let q = field("query_text","latency")
+    t.who.role = .Requester
+    let results = search_articles(mut t,q)?
+    assert results.len() == 1 && results[0].text("id") == public_id
+    t.who.role = .Operator
+    let full = try search_articles(mut t,q)
+    assert full is .Err(e) && e.status == 400
+    q.set("entry_kind","faq")
+    let limited = search_articles(mut t,q)?
+    assert limited.len() == 1 && limited[0].text("id") == public_id
+}
+
+test "the workspace and the RPC surface both cite the latest visible passage after an edit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("knowledge-search")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("search.db")?)?
+        let create = article_input("Network","Initial instructions.")
+        let id = test_owner(s,.UpsertKnowledgeEntry,create)?.require("knowledge_entry_id")?
+        let body = std.text.repeat("Earlier checks. ",70)
+        body.push("Try Kubernetes <setup> first.")
+        let edit = article_input("Network",body)
+        edit.set("knowledge_entry_id",id)
+        edit.number("expected_version",1)
+        let _ = test_owner(s,.UpsertKnowledgeEntry,edit)?
+        provide { Web(s.clone()) } {
+            let query = field("query_text","kubernets")
+            let req = http.TestReq.post("/rpc/SearchKnowledgeEntries").json(query)
+            let hits = exchange(move req,200,TEST_CLIENT).json<Doc>()?.items("results")
+            assert hits.len() == 1 && hits[0].text("id") == id && hits[0].num("version") == 2
+            let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+            let page = visit("/app/knowledge?tenant=acme&q=kubernets",cookie)
+            let html = page.body_text()?
+            assert page.status == 200 && html.contains("Kubernetes &lt;setup&gt;") && !html.contains("<setup>")
+            assert html.contains(id)
+        }
+    }
+}
+
+priv fn check_citation_focus(lexical: u64,trigrams: u64) -> bool fails { Fault } {
+    let t = trial_tx()
+    let body = "DB"
+    body.push(std.text.repeat(" Local note. ",60))
+    body.push(" Kubernetes namespace.")
+    let _ = save_article(mut t,article_input("Reference",body))?
+    let hits = search_articles(mut t,search_input("db kubernets",lexical,trigrams))?
+    if hits.len() != 1 { return false }
+    let snippet = hits[0].text("snippet_md")
+    if lexical == 0 { return snippet.contains("Kubernetes") && !snippet.contains("DB") }
+    snippet.contains("DB")
+}
+
+test "a disabled lexical match cannot move a citation away from the actual spelling match" {
+    assert check_citation_focus(0,1)?
+    assert check_citation_focus(1,0)?
+}
+
+test "recent and ranked results honor defaults and enforce the upper limit" {
+    let t = trial_tx()
+    for _i in 0..52 { let _ = save_article(mut t,article_input("Kubernetes","Namespace details."))? }
+    for query in ["","namespace"] {
+        let q = field("query_text",query)
+        assert search_articles(mut t,q)?.len() == 20
+        q.number("top_k",0)
+        assert search_articles(mut t,q)?.len() == 20
+        q.number("top_k",1000)
+        assert search_articles(mut t,q)?.len() == 50
+    }
+    let utterance = field("user_utterance","namespace")
+    assert commit_test(mut t,.RouteConversationalIntent,utterance)?.items("cited_knowledge").len() == 3
+}
+
+test "an excessive article fails closed without replacing the previous revision" {
+    let t = trial_tx()
+    let title = std.text.repeat("Ā",512)
+    let body = std.text.repeat("⌁x",65536)
+    let q = article_input(title,body)
+    q.remove("visibility")
+    let id = save_article(mut t,q)?
+    assert t.get("knowledge",id)?.text("visibility") == "TENANT_INTERNAL"
+    let before = t.seq()
+    q.set("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("body_markdown","${body}x")
+    assert (try save_article(mut t,q)).is_err()
+    q.set("body_markdown",body)
+    q.set("title","${title}x")
+    assert (try save_article(mut t,q)).is_err()
+    assert before == t.seq() && t.get("knowledge",id)?.num("version") == 1
+}

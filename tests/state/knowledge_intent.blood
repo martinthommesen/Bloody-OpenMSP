@@ -1,0 +1,105 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecommendationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecommendationInput { Current, Retired, Disabled, Republished, Private, Ambiguous, Unsupported, Narrowed, Unbound, Draft }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum UserIntent { Request, Incident, Negated, Removal }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecommendationCase {
+    priv input: RecommendationInput = .Current
+    priv confirmed: bool = false
+    priv intent: UserIntent = .Request
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecommendationStep { Confirmed, Say(UserIntent), Choose(RecommendationInput) }
+
+impl verify.Named<RecommendationStep> for RecommendationModel {
+    fn action_name(_m: Self,a: RecommendationStep) -> str { std.text.show(a) }
+}
+
+priv fn check_recommendation(s: RecommendationCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let spec = namespace_offering()
+    if s.input == .Unsupported { spec.set("fulfillment_workflow_name","unavailableWorkflow") }
+    if s.input == .Unbound { spec.set("fulfillment_workflow_name","provisionK8sNamespaceWorkflow") }
+    let first = install_desk(mut t,spec)?
+    let id = first.text("id")
+    match s.input {
+        .Current | .Unsupported | .Unbound => {}
+        .Disabled | .Narrowed => {
+            let change = field("blueprint_key",spec.text("key"))
+            change.number("compatible_major_version",1)
+            if s.input == .Disabled { change.toggle("enabled",false) }
+            else { change.set("schema_subtype_patch_json",r#"{"properties":{"environment":{"enum":["staging"]}}}"#) }
+            let _ = commit_test(mut t,.ApplyTenantBlueprintOverride,change)?
+        }
+        .Private | .Retired | .Draft => {
+            let changed = first.clone()
+            if s.input == .Private { changed.set("owner_tenant_id","other") }
+            else if s.input == .Draft { changed.set("status","DRAFT") }
+            else { changed.set("status","DEPRECATED") }
+            t.directory.rows.insert("blueprint/$id",changed)
+        }
+        .Republished => {
+            spec.number("minor_version",1)
+            id = install_desk(mut t,spec)?.require("id")?
+        }
+        .Ambiguous => {
+            spec.set("key","other.namespace")
+            let _ = install_desk(mut t,spec)?
+        }
+    }
+    t.who.role = .Requester
+    let q = ask_for_namespace()
+    match s.intent {
+        .Request => {}
+        .Incident => q.set("user_utterance","The Kubernetes namespace is broken.")
+        .Negated => q.set("user_utterance","Do not create a Kubernetes namespace.")
+        .Removal => q.set("user_utterance","Please remove a Kubernetes namespace.")
+    }
+    if s.confirmed { q.put("confirmed_selection",selection_for(first,field("environment","production"))) }
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,.RouteConversationalIntent,q)
+    if before != std.json.encode(t.data) { return false }
+    if s.confirmed && (s.intent != .Request || s.input != .Current) { return result is .Err(e) && e.status == 409 }
+    let .Ok(response) = result else { return false }
+    let recommend = s.intent == .Request && (s.input is .Current | .Republished | .Narrowed)
+    response.text("recommended_blueprint_id") == (if recommend { id } else { "" }) &&
+        response.text("recommended_work_item_kind") == (if recommend { "SERVICE_ORDER" } else { "TROUBLE_TICKET" }) &&
+        response.text("prefilled_fields_json") == (if s.confirmed { r#"{"environment":"production"}"# } else { "{}" }) &&
+        !response.has("catalog_request")
+}
+
+impl verify.Model<RecommendationCase,RecommendationStep> for RecommendationModel {
+    fn init(_m: Self,mut out: Vec<RecommendationCase>) { out.push(RecommendationCase {}) }
+    fn actions(_m: Self,_s: RecommendationCase,mut out: Vec<RecommendationStep>) {
+        out.push(.Confirmed)
+        for utterance in UserIntent.values() { out.push(.Say(utterance)) }
+        for input in RecommendationInput.values() { out.push(.Choose(input)) }
+    }
+    fn step(_m: Self,s: RecommendationCase,a: RecommendationStep) -> Option<RecommendationCase> {
+        let next = s
+        match a {
+            .Confirmed => next.confirmed = !s.confirmed
+            .Say(intent) => next.intent = intent
+            .Choose(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecommendationCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_recommendation(s) ?? false) { errors.push(verify.FailureId.invariant("Recommendation",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only a current unambiguous and supported offering can receive a confirmed selection" {
+    let spec = verify.spec<RecommendationModel,RecommendationCase,RecommendationStep>(RecommendationModel {})
+    let run = spec.try_explore(.{ name:"Recommendation",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 80 && run.space.generated_edges() == 1200
+}

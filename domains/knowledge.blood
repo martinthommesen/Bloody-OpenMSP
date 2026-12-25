@@ -1,132 +1,21 @@
 namespace openmsp
 
-priv fn terms(s: str) -> Set<str> {
-    let words = Set.new<str>()
-    let clean = std.text.lower(s).replace("\n"," ").replace(".", " ").replace(",", " ").replace("-", " ")
-    for word in clean.split(" ") {
-        if word.len() > 1 && !among(word, "the how can to my is of for and") { let _ = words.insert(word.clone()) }
-    }
-    words
-}
-
-priv fn relevance(query: Set<str>, title: str, body: str) -> u64 {
-    let head = terms(title)
-    let text = terms(body)
-    let score: u64 = 0
-    for k in query.items_view() {
-        if head.contains(k) { score += 4 }
-        if text.contains(k) { score += 1 }
-    }
-    score
-}
-
-priv fn knowledge_access(t: Tx, row: Doc) -> bool {
-    if !t.internal() && row.text("visibility") == "MSP_INTERNAL" { return false }
-    if t.who.role == .Requester && row.text("visibility") != "PUBLIC_REQUESTER" { return false }
-    true
-}
-
-priv fn search_knowledge(t: Tx, query: str, limit: u64) -> Vec<Doc> {
-    let words = terms(query)
-    let hits: Vec<Doc> = []
-    let rows = t.all("knowledge")
-    for shared in t.directory.all("knowledge") { rows.push(shared.clone()) }
-    for row in rows {
-        if !knowledge_access(t, row) { continue }
-        let body = row.text("body_tokenized_markdown")
-        let score = relevance(words, row.text("title"), body)
-        if score == 0 { continue }
-        let hit = row.only("id title visibility entry_kind tenant_id version updated_at")
-        hit.set("snippet_md", body[0..body.floor_char_boundary(std.num.min(240, body.len()))].clone())
-        hit.number("similarity_score", score)
-        hits.push(hit)
-    }
-    hits.sort_by { a, b =>
-        let x = a.num("similarity_score")
-        let y = b.num("similarity_score")
-        if x > y { .Less } else if x < y { .Greater } else { .Equal }
-    }
-    hits.slice(0, std.num.min(hits.len(), if limit == 0 { 5 } else { std.num.min(50, limit) }))
-}
-
-priv fn intent(t: Tx, query: str) -> Doc {
-    let out = field("cited_knowledge", search_knowledge(t, query, 3))
-    let words = terms(query)
-    let best: u64 = 0
-    for b in t.directory.all("blueprint") {
-        if b.text("kind") != "CATALOG_SPEC" { continue }
-        let effective = effective_spec(t, b.text("key")) ?? continue
-        if effective.text("id") != b.text("id") { continue }
-        let score = relevance(words, b.text("title"), b.text("description"))
-        if score > best {
-            best = score
-            out.set("recommended_blueprint_id", b.text("id"))
-            out.set("assistant_reply_md", "Request ${b.text("title")} from the catalog.")
-        }
-    }
-    if best == 0 { out.set("assistant_reply_md", "Review the matching articles or open a trouble ticket.") }
-    out.set("recommended_work_item_kind", if best == 0 { "TROUBLE_TICKET" } else { "SERVICE_ORDER" })
-    out.set("prefilled_fields_json", "{}")
-    out
-}
-
+/// The command kernel owns tenant scope, receipts and the transaction.
+/// Search and intent read the selected tenant and provider directory.
 priv fn knowledge(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .ListKnowledgeEntries {
-        let visible: Vec<Doc> = []
-        let library = t.all("knowledge")
-        for shared in t.directory.all("knowledge") { library.push(shared.clone()) }
-        for item in library {
-            if knowledge_access(t,item) { visible.push(item.only("id title visibility entry_kind updated_at")) }
+    match t.op {
+        .ListKnowledgeEntries => {
+            let rows = article_library(t,q,.Listing)?
+            page("entries",rows,q)?
         }
-        visible.sort_by { a,b => b.text("updated_at").cmp(a.text("updated_at")) }
-        return page("entries",visible,q)?
+        .GetKnowledgeEntry => article_detail(t,q)?
+        .SearchKnowledgeEntries => {
+            let request = retrieval_request(q,.Search)?
+            field("results",retrieve(t,q,request)?)
+        }
+        .RouteConversationalIntent => route_intent(t,q)?
+        .PromoteKnowledgeEntry => promote_knowledge(mut t,q)?
+        .UpsertKnowledgeEntry | .DeleteKnowledgeEntry => write_article(mut t,q)?
+        _ => fail missing("knowledge method")
     }
-    if t.op == .SearchKnowledgeEntries { return field("results", search_knowledge(t, q.require("query_text")?, q.num("top_k"))) }
-    if t.op == .RouteConversationalIntent { return intent(t, q.require("user_utterance")?) }
-    let id = q.text("knowledge_entry_id")
-    if t.op == .GetKnowledgeEntry {
-        let row = t.get("knowledge", id) ?? t.directory.get("knowledge", id)?
-        if !knowledge_access(t, row) { fail missing("knowledge") }
-        return field("entry", row)
-    }
-    if t.op == .PromoteKnowledgeEntry {
-        if t.who.role != .Owner { fail denied() }
-        let source = t.get("knowledge", id)?
-        if q.num("expected_source_version") != source.num("version") { fail conflict("article changed") }
-        let copy = source.only("entry_kind")
-        let title = q.require("sanitized_title")?
-        let body = q.require("sanitized_body_markdown")?
-        if title.contains("@") || body.contains("@") || body.contains("[subject:") { fail invalid("remove personal data") }
-        copy.set("title", title)
-        copy.set("body_tokenized_markdown", body)
-        copy.set("visibility", "MSP_INTERNAL")
-        let provider = Tx { data: t.directory.clone(), now: t.now, tenant: "_provider", who: t.who.clone(), secret: t.secret.clone(), op: t.op }
-        let saved = provider.add("knowledge", copy)
-        t.directory = provider.data
-        let _ = t.add("promotion", field("source_id", id))
-        let out = field("knowledge_entry_id", saved.text("id"))
-        out.number("version", 1)
-        return out
-    }
-    let row = Doc {}
-    if !id.is_empty() {
-        let prior = t.get("knowledge",id)?
-        if !knowledge_access(t,prior) { fail missing("knowledge") }
-        prior.check_version(q)?
-        // The workspace edits article content and does not submit its links.
-        row = prior.only("source_work_item_id related_cfs_uris")
-    }
-    if t.op == .DeleteKnowledgeEntry { t.delete("knowledge", id)?; return Doc {} }
-    if !among(q.text("entry_kind"), "runbook known_error faq postmortem") { fail invalid("unknown article kind") }
-    check_audience(t, q.require("visibility")?)?
-    row.merge(q,"entry_kind visibility source_work_item_id related_cfs_uris")
-    if row.has("related_cfs_uris") { let _ = row.read<Vec<str>>("related_cfs_uris")? }
-    if row.has("source_work_item_id") { let _ = work_by_ref(t, row.text("source_work_item_id"))? }
-    row.set("title", tokenize(t, q.require("title")?))
-    row.set("body_tokenized_markdown", tokenize(t, q.require("body_markdown")?))
-    if id.is_empty() { id = t.id("knowledge") }
-    let saved = t.save("knowledge", id, row)
-    let out = field("knowledge_entry_id", id)
-    out.number("version", saved.num("version"))
-    out
 }

@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ConfirmedSelection {
+    priv blueprint_id: str
+    priv expected_spec_digest: str
+    priv values: Map<str,str>
+}
+
+priv fn has_term(terms: Set<str>,alternatives: str) -> bool {
+    for word in alternatives.split(" ") {
+        if terms.contains(word) { return true }
+    }
+    false
+}
+
+/// Recommendations produce ADD requests only. Decline familiar negative
+/// requests, removals and incident reports even when an offering matches.
+priv fn avoid_catalog_add(request: RetrievalRequest) -> bool {
+    let words = request.features.terms
+    if has_term(words,"broken cannot denied down error errors failed failure failing incident issue missing outage problem rollback timeout unavailable unreachable") {
+        return true
+    }
+    if has_term(words,"avoid cancel delete disable never no not remove revoke stop terminate uninstall") { return true }
+    let text = std.text.lower(request.text)
+    text.contains("n't") || text.contains("n’t")
+}
+
+/// Title and key evidence outrank description matches. Fuzzy article
+/// matches never authorize a catalog choice.
+priv fn offering_evidence(request: RetrievalRequest,b: Doc) -> u64 {
+    let key = b.text("key")
+    if std.text.lower(request.text) == key { return 10000 }
+    let title = b.text("title")
+    let title_hits = scan_text(title,.Lexical,request.features).terms.len()
+    if title_hits > 0 { return 2000 + title_hits }
+    let key_hits = scan_text(key,.Lexical,request.features).terms.len()
+    if key_hits > 0 { return 1000 + key_hits }
+    for family in ["namespace kubernetes k8s","access permission permissions role iam"] {
+        if !has_term(request.features.terms,family) { continue }
+        let labels = scan_text("$title $key",.Lexical,query_features(family))
+        if !labels.terms.is_empty() { return 500 }
+    }
+    let description = scan_text(b.text("description"),.Lexical,request.features).terms.len()
+    if description >= 2 { description } else { 0 }
+}
+
+priv fn recommend_offering(t: Tx,request: RetrievalRequest) -> Option<Doc> fails { Fault } {
+    if avoid_catalog_add(request) { return .None }
+    let selected: Option<Doc> = .None
+    let best: u64 = 0
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for key in t.directory.rows.keys_view() {
+        if !key.starts_with("blueprint/") { continue }
+        let b = t.directory.rows.get_view(key) ?? continue
+        if !blueprint_in_scope(t,b) || b.text("kind") != "CATALOG_SPEC" || b.text("status") != "PUBLISHED" { continue }
+        count += 1
+        bytes += b.text("title").len() + b.text("description").len()
+        if count > 256 || bytes > 2097152 { fail invalid("Catalog too large for intent routing. Browse the catalog directly.") }
+        let score = offering_evidence(request,b)
+        if score == 0 || score < best { continue }
+        let effective = listed_spec(t,b) ?? continue
+        let _ = order_plan(t,effective) ?? continue
+        if score == best {
+            selected = .None
+        } else {
+            best = score
+            selected = .Some(effective)
+        }
+    }
+    selected
+}
+
+/// A first response suggests an offering. Only explicit, revision-bound
+/// values can produce a draft. The user submits it in a separate command.
+priv fn route_intent(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let request = retrieval_request(q,.Intent)?
+    let reply = field("cited_knowledge",retrieve(t,q,request)?)
+    reply.set("prefilled_fields_json","{}")
+    let .Some(spec) = recommend_offering(t,request)? else {
+        if q.has("confirmed_selection") { fail conflict("The recommendation changed. Review the catalog again.") }
+        reply.set("recommended_work_item_kind","TROUBLE_TICKET")
+        reply.set("assistant_reply_md","Review the matching articles or open a trouble ticket.")
+        return reply
+    }
+    let id = spec.require("id")?
+    let pin = digest(spec.ordered())
+    reply.set("recommended_blueprint_id",id)
+    reply.set("recommended_work_item_kind","SERVICE_ORDER")
+    reply.set("recommended_title",spec.text("title"))
+    reply.set("expected_spec_digest",pin)
+    reply.set("assistant_reply_md","Review the offering and confirm the values you want to request.")
+    let schema = parse(spec.require("json_schema")?)?
+    let required = required_fields(schema)?
+    reply.put("remaining_required_fields",required)
+    if !q.has("confirmed_selection") { return reply }
+
+    let selection = q.read<ConfirmedSelection>("confirmed_selection")?
+    if selection.blueprint_id != id || selection.expected_spec_digest != pin {
+        fail conflict("The recommendation changed. Review the catalog again.")
+    }
+    // Validate the supplied fields even when more input is required.
+    schema.remove("required")
+    let fields = catalog_input(schema,selection.values)?
+    let encoded = fields.ordered()
+    if encoded.len() > 65536 { fail invalid("order inputs exceed 64 KiB") }
+    reply.set("prefilled_fields_json",encoded)
+    let pending: Vec<str> = []
+    for name in required { if !fields.has(name) { pending.push(name.clone()) } }
+    reply.put("remaining_required_fields",pending)
+    if pending.is_empty() {
+        let draft = CatalogRequest { blueprint_id:id,expected_spec_digest:pin,values:selection.values }
+        let expanded = catalog_order(t,field("catalog_request",draft))?
+        let _ = order_items(t,expanded)?
+        reply.put("catalog_request",draft)
+        reply.set("assistant_reply_md","Review the draft before submitting the request.")
+    }
+    reply
+}
