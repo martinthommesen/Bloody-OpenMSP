@@ -18,7 +18,7 @@ Start with a private `acme` tenant from the [setup guide](../README.md#try-a-pri
 
 The first cycle reports one `order_changes`. The second reports zero. The order is complete. Without peers the worker makes no network requests. Remove `--once` to repeat. Stop the process and restart to reload configuration or keys.
 
-The defaults enable `timers` and `orders`. Set either to false to dedicate a worker. Each cycle ticks once, then alternates between eligible order steps and event deliveries, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged.
+The defaults enable `timers` and `orders`. Set either to false to dedicate a worker. Each cycle ticks once, then alternates between eligible order steps and event deliveries, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
 
 ## Approve a destination
 
