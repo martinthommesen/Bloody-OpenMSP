@@ -1,0 +1,84 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RetryModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum TicketAccess { Absent, Public, Hidden, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum RetryAttempt { Submit, Reorder, Change, Withdraw, Restore, Malformed, Suspended }
+
+impl verify.Named<RetryAttempt> for RetryModel {
+    fn action_name(_m: Self, a: RetryAttempt) -> str { std.text.show(a) }
+}
+
+priv fn change_audience(mut t: Tx, open: bool) fails { Fault } {
+    t.who.role = .Admin
+    t.op = .UpdateWorkItem
+    let edit = field("work_item_id","INC-1")
+    edit.number("expected_version",t.all("work_item")[0].num("version"))
+    edit.set("visibility",if open { "PUBLIC_REQUESTER" } else { "MSP_INTERNAL" })
+    let _ = execute(mut t,edit)?
+    t.who.role = .Requester
+    t.op = .CreateWorkItem
+}
+
+priv fn retry_step(s: TicketAccess, a: RetryAttempt) -> TicketAccess fails { Fault } {
+    let t = trial_tx()
+    t.op = .CreateWorkItem
+    t.who.role = .Requester
+    let input = parse(r#"{"idempotency_key":"request","title":"Access","kind":"TROUBLE_TICKET","x":{"b":2,"a":1}}"#)?
+    let first = if s != .Absent { execute(mut t,input)? } else { Doc {} }
+    if s == .Hidden { change_audience(mut t,false)? }
+    if a == .Withdraw || a == .Restore {
+        change_audience(mut t,a == .Restore)?
+        let visible = (try work_by_ref(t,"INC-1")).is_ok()
+        if visible != (a == .Restore) || t.data.receipts.len() != 1 { return .Broken }
+        return if visible { .Public } else { .Hidden }
+    }
+    let before = std.json.encode(t.data)
+    match a {
+        .Reorder => input = parse(r#"{"x":{"a":1,"b":2},"title":"Access","kind":"TROUBLE_TICKET","idempotency_key":"request"}"#)?
+        .Change => input.put("x",parse(r#"{"a":1,"b":3}"#)?)
+        .Malformed => input.toggle("idempotency_key",true)
+        .Suspended => t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        _ => {}
+    }
+    let allowed = s != .Hidden && (a is .Submit | .Reorder)
+    let result = execute(mut t,input) catch {
+        e => {
+            if allowed || std.json.encode(t.data) != before { return .Broken }
+            if a == .Malformed && e.status != 400 { return .Broken }
+            if a == .Suspended && e.status != 403 { return .Broken }
+            if a == .Change && e.status != 409 { return .Broken }
+            return s
+        }
+    }
+    if !allowed || t.data.receipts.len() != 1 || t.seq() != 1 || t.all("work_item").len() != 1 { return .Broken }
+    if s == .Public && (std.json.encode(first) != std.json.encode(result) || std.json.encode(t.data) != before) { return .Broken }
+    .Public
+}
+
+impl verify.Model<TicketAccess,RetryAttempt> for RetryModel {
+    fn init(_m: Self,mut out: Vec<TicketAccess>) { out.push(.Absent) }
+    fn actions(_m: Self,s: TicketAccess,mut out: Vec<RetryAttempt>) {
+        for a in [RetryAttempt.Submit,RetryAttempt.Reorder,RetryAttempt.Malformed,RetryAttempt.Suspended] { out.push(a) }
+        if s != .Absent { out.push(.Change) }
+        if s == .Public { out.push(.Withdraw) }
+        if s == .Hidden { out.push(.Restore) }
+    }
+    fn step(_m: Self,s: TicketAccess,a: RetryAttempt) -> Option<TicketAccess> {
+        .Some(retry_step(s,a) ?? TicketAccess.Broken)
+    }
+    fn check(_m: Self,s: TicketAccess,mut failures: Vec<verify.FailureId>) {
+        if s == .Broken { failures.push(verify.FailureId.invariant("receipts",.Custom("invalid replay or extra mutation"))) }
+    }
+}
+
+test "model: only authorized and semantically identical work can replay" {
+    let spec = verify.spec<RetryModel,TicketAccess,RetryAttempt>(RetryModel {})
+    let run = spec.try_explore(.{ name:"receipts", deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 16
+}

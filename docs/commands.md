@@ -3,7 +3,7 @@
 Start at a name such as `CreateWorkItem`. Run `./openmsp methods` for exact case-sensitive names. Run `./openmsp methods --json` for an array of command descriptors. Neither requires a database or credentials. An authenticated `Schema` request returns the same descriptors in `methods`.
 
 ```json
-{"name":"CreateWorkItem","domain":"operations","access":"any","scope":"tenant","write":true}
+{"name":"CreateWorkItem","domain":"operations","access":"any","scope":"tenant","write":true,"retry":"replay"}
 ```
 
 | Field | Meaning |
@@ -12,9 +12,25 @@ Start at a name such as `CreateWorkItem`. Run `./openmsp methods` for exact case
 | `domain` | The dispatch arm in [handle](../kernel/command.blood) |
 | `access` | Required capability. Look up the principal's role in [Principal.allows](../kernel/access.blood) |
 | `scope` | Primary partition used for the transaction, either tenant or provider directory |
-| `write` | Whether the command may mutate the store and record a receipt |
+| `write` | Whether the command may mutate the store |
+| `retry` | How the application handles an optional `idempotency_key` |
 
 Discovery describes the service. Authorization also depends on the selected tenant, current grants, lifecycle, visibility, input and record revisions. Even `any` requires an authenticated principal with that capability. A write may update secondary records, other partitions or the outbox in the same transaction.
+
+## Retry a command
+
+Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` field before resending a request after a lost response.
+
+| Policy | Behavior |
+| --- | --- |
+| `read_only` | No receipt. Repeat the query to get current data. |
+| `no_receipt` | Keys are rejected. Check the state of the lease, provisioning record or action first. |
+| `replay` | A matching key and body recover the saved result, including the original version and consistency position. |
+| `omit_secret` | Same replay behavior. One-time credentials are omitted and `secret_omitted` is true when that happened. Revoke or replace a lost credential. |
+
+For keyed writes, choose a fresh string of 1 to 200 UTF-8 bytes with no surrounding whitespace or ASCII control characters. The scope includes the principal's tenant binding, actor, role and command within the selected partition. Reuse the original request, including explicit tenant selectors, expected versions and consistency requirements. Object member order and whitespace outside strings may vary. Array order and numeric spelling matter. Duplicate members are invalid. The storage adapter checks the depth of the complete encoded result before sealing it.
+
+Authorization and consistency checks still run. Work records must remain visible. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store currently retains receipts for the life of the partition.
 
 ## Trace a request
 
@@ -33,7 +49,7 @@ The [WireName derive](../kernel/wire_name.blood) emits exact matches for the dec
 ## Add one command
 
 1. Add a failing Blood test through a public adapter and a state check for allowed and rejected transitions. Use synthetic data.
-2. Add one variant to [Operation](../kernel/operation.blood). The exhaustive [route match](../kernel/routes.blood) now requires a decision about capability, scope, mutation and domain. Keep the declaration list alphabetic and the dispatch table grouped by domain.
+2. Add one variant to [Operation](../kernel/operation.blood). The exhaustive [route match](../kernel/routes.blood) now requires a decision about capability, scope, mutation and domain. Check whether the command grants access or returns a one-time secret and choose an appropriate replay policy. Keep the declaration list alphabetic and the dispatch table grouped by domain.
 3. Implement the typed transition in the owning domain. Parse open input at the boundary. Bind access checks to the target before returning or changing it. For a new domain also add one exhaustive arm in `handle`. Avoid dispatch by fragments of the wire name.
 4. Wire the relevant adapter or workspace action using the typed variant. Ensure read-only calls never save records. Exercise stale changes, retries, unexpected inputs, visibility and rollback. Document the actual request fields and externally visible result.
 5. Run the [full checks](verification.md). The access model automatically adds 50 cases and 40 edges per command. It verifies the declared matrix, so independently test that the chosen capability and scope match the user outcome.
