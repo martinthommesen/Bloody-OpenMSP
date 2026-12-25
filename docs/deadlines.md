@@ -19,7 +19,7 @@ Creation starts a 15-minute response target and an hour for resolution. Both clo
 ## Set the service agreement
 
 - Use `UpsertSlaPolicy` with a tenant-unique name. Include `sla_policy_id` and `expected_version` to edit. `valid_from` is inclusive and defaults to creation. `valid_until` is exclusive. Expiry prevents new assignments. Existing clocks continue.
-- Every rule requires a positive `response_target_secs` or `resolution_target_secs`, each at most 31,536,000. Use the [work kind](work.md) and priority 1–5 to narrow a rule. A missing kind or priority matches any. Priority zero also matches any. The order of preference is both selectors, kind, priority, unrestricted. An explicit assignment with no matching rule fails.
+- Every rule requires a positive `response_target_secs` or `resolution_target_secs`, each at most 31,536,000. Use the [work kind](work.md) and priority 1–5 to narrow a rule. A missing kind or priority matches any. Priority zero also matches any. The order of preference is both selectors, kind, priority, unrestricted. An explicit assignment with no matching rule fails on creation or when switching policy.
 - Opt into `default_for_new_work` to supply targets on new tickets without an explicit policy. Include an unrestricted rule. Only one default may cover an instant. Requesters inherit it. Staff can explicitly submit an empty `sla_policy_id` to leave new work untimed.
 - The default pause states are `HELD`, `PENDING`, `WAITING_CUSTOMER`, `AWAITING_CLIENT_INFO` and `AWAITING_CLIENT_SIGN_OFF`. An explicit `pause_on_states` replaces that list. An empty array keeps time running on holds. Terminal states close active clocks. Reopening resumes the remaining resolution budget.
 - The first assignment fixes the target durations. Later priority, target or policy changes cannot erase elapsed time or a breach. A different `sla_policy_id` changes future coverage, pauses and routing. Clearing an active assignment keeps the original targets on an all-hours clock with the default pauses.
@@ -48,7 +48,7 @@ At 75%, 90% and 100% the thresholds are `warning`, `urgent` and `breached`. A la
 
 Use `escalation_policy_id` to select a destination on the SLA policy. Otherwise the alphabetically first opted-in policy on the assigned team receives the page. Enable this with `trigger_on_sla_warning` on the team's escalation policy. Unassigned work needs an explicit destination. `page_at` defaults to `urgent`. The highest simultaneous threshold supplies a single page. Existing triggered or acknowledged pages for the same work and policy are reused.
 
-`Tick` reports `changes` for scheduled page actions and changed work, `deadline_events` for crossings and `journal_changes` for all associated writes. A staff edit can also publish a crossing. Reading an item or generating usage computes current elapsed time without consuming an alert.
+`Tick` reports `changes` for scheduled page actions and changed work, `deadline_events` for crossings and `journal_changes` for all associated writes, including queued hub deliveries. A page counts once even if it produces both a notification and an external delivery. A staff edit can also publish a crossing. Reading an item or generating usage computes current elapsed time without consuming an alert.
 
 ## Change the behavior
 

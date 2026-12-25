@@ -73,7 +73,7 @@ Use an event destination for [team pages](on-call.md#send-a-page-outside-the-wor
 
 The worker POSTs the exact queued JSON, with `X-OpenMSP-Tenant-Id`, `X-OpenMSP-Subscription-Id`, `X-OpenMSP-Idempotency-Key` (the delivery ID) and `X-OpenMSP-Delivery-Timestamp` (Unix seconds). With HMAC enabled, the credential is 32 random bytes encoded as 64 lowercase hex digits. Verify `X-OpenMSP-Signature-256` as `sha256=` plus the lowercase hex HMAC-SHA-256 of timestamp, a single dot and the exact body bytes, using the decoded key. Check timestamp freshness and deduplicate by delivery ID. Omit both credential fields for mutual TLS alone.
 
-Only 2xx acknowledges delivery. Other responses and timeouts retry. Registration accepts an optional `delivery_policy`.
+Only 2xx acknowledges delivery. Other responses and timeouts retry on an active route. Unregistering a hub immediately cancels unsent work. An in-flight attempt can report success until its original lease expires. A failed reply on the retired route is cancelled. A timer tick or claim closes expired leases even after a worker stops advertising that destination. Registration accepts an optional `delivery_policy`.
 
 | Field | Default | Allowed |
 | --- | ---: | --- |
@@ -88,7 +88,7 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 
 - `local_lookups` counts actions completed entirely inside the database transaction. `tool_calls` counts calls attempted on pinned [tool peers](tool-workers.md). `tool_failures` counts definitive failures, including a dispatch window too short to send. `unavailable_tools` counts mismatched pins. Uncertain results contribute to `reviewed_later`.
 - `submitted` counts requests handed to the provider channel. `order_changes` counts progress including local publication. `reviewed_later` calls for independent evidence. `blocked` points to a guard or binding that prevents progress.
-- `delivered`, `deferred`, `cancelled` and `dead_letters` count notifications by outcome. `timer_changes` counts page actions and work revisions during the tick. See [service deadlines](deadlines.md) for the escalation rules.
+- `delivered`, `deferred`, `cancelled` and `dead_letters` count notifications by outcome. `timer_changes` counts page actions and work revisions during the tick. `cancelled` includes pending notices suppressed before dispatch, retirements observed on a tick or claim, and cancellations received during completion. See [service deadlines](deadlines.md) for the escalation rules.
 - `missing_credentials`, `unavailable_orders` and `unavailable_subscriptions` indicate skipped destinations. Correct the environment, endpoint, record status, reference or version. Healthy peers keep running.
 - A single cycle exits 2 on a skipped destination, failed tool or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order or action needing review. Monitor counters as well as exit status. Store contention retries are bounded. A persistent worker logs exhausted contention and tries the next cycle. Other fatal errors require a restart.
 
