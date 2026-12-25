@@ -1,0 +1,117 @@
+namespace openmsp
+
+priv fn available(t: Tx, id: str) -> bool {
+    if id.is_empty() || (t.get("subject", id) ?? Doc {}).flag("is_shredded") { return false }
+    let user = t.get("user", id) ?? return true
+    user.flag("active")
+}
+
+priv fn save_layers(t: Tx, q: Doc) -> Vec<Doc> fails { Fault } {
+    let _ = zone_for(t, q.require("iana_timezone")?)?
+    let layers = q.read<Vec<Doc>>("layers")?
+    if layers.is_empty() { fail invalid("empty roster") }
+    for i in 0..layers.len() {
+        let row = layers[i].clone()
+        if row.num("rotation_interval_hours") == 0 { row.number("rotation_interval_hours", 168) }
+        if row.num("rotation_interval_hours") > 8760 || row.num("handoff_hour_local") > 23 { fail invalid("invalid handoff") }
+        if row.time("effective_from")? == 0 { row.set("effective_from", stamp(t.now)) }
+        let participants = row.read<Vec<str>>("participant_pseudonym_ids")?
+        if participants.is_empty() { fail invalid("empty layer") }
+        let seen = Set.new<str>()
+        for id in participants {
+            if !seen.insert(id.clone()) || !available(t, id) { fail invalid("duplicate or unavailable participant") }
+        }
+        layers[i] = row
+    }
+    layers
+}
+
+priv fn handoff(zone: time.TimeZone, wall: i64) -> i64 {
+    let offset = match zone.resolve_local(wall) {
+        .Unique(info) => info.offset_secs
+        .Ambiguous { earlier, .. } => earlier.offset_secs
+        .Gap { before, .. } => before.offset_secs
+    }
+    wall - offset.to_i64()
+}
+
+priv struct Shift { priv slot: u64, priv end: u64 }
+
+priv fn shift(zone: time.TimeZone, layer: Doc, instant: u64) -> Shift fails { Fault } {
+    let at = instant.to_i64()
+    let start = layer.time("effective_from")?.to_i64()
+    let offset = zone.offset_at(start).offset_secs.to_i64()
+    let anchor = (start + offset) / 86400 * 86400 + layer.num("handoff_hour_local").to_i64() * 3600
+    let interval = layer.num("rotation_interval_hours").to_i64() * 3600
+    if interval <= 0 || at < start { fail invalid("inactive rotation") }
+    if interval % 86400 == 0 {
+        let local = at + zone.offset_at(at).offset_secs.to_i64()
+        let slot = std.num.max(0, (local - anchor) / interval)
+        if slot > 0 && at < handoff(zone, anchor + slot * interval) { slot -= 1 }
+        return Shift { slot: slot.to_u64(), end: handoff(zone, anchor + (slot + 1) * interval).to_u64() }
+    }
+    let phase = ((start - handoff(zone, anchor)) % interval + interval) % interval
+    let first = start - phase
+    let slot = (at - first) / interval
+    Shift { slot: slot.to_u64(), end: (first + (slot + 1) * interval).to_u64() }
+}
+
+priv fn roster(t: Tx, schedule: Doc, at: u64) -> Doc fails { Fault } {
+    let zone = zone_for(t, schedule.text("iana_timezone"))?
+    let result = field("schedule_id", schedule.text("id"))
+    result.set("team_id", schedule.text("team_id"))
+    result.set("schedule_name", schedule.text("name"))
+    let end: u64 = std.u64.MAX
+    let current: Vec<str> = []
+    let later: Vec<str> = []
+    let winner = Doc {}
+    for o in t.all("coverage") {
+        if o.text("schedule_id") != schedule.text("id") || !available(t, o.text("responder_pseudonym_id")) { continue }
+        if o.time("starts_at")? > at { end = std.num.min(end, o.time("starts_at")?) }
+        else if o.time("ends_at")? > at { winner = o.clone() }
+    }
+    if winner.has("id") {
+        end = std.num.min(end, winner.time("ends_at")?)
+        current.push(winner.text("responder_pseudonym_id"))
+        result.toggle("active_override", true)
+        result.set("active_override_id", winner.text("id"))
+    }
+    for layer in schedule.items("layers") {
+        let start = layer.time("effective_from")?
+        if start > at { end = std.num.min(end, start); continue }
+        let rotation = shift(zone, layer, at)?
+        end = std.num.min(end, rotation.end)
+        let ids = layer.strings("participant_pseudonym_ids")
+        for i in 0..ids.len() {
+            let id = ids[(rotation.slot + i) % ids.len()]
+            if !available(t, id) { continue }
+            if i == 0 { current.push(id.clone()) } else { later.push(id.clone()) }
+        }
+    }
+    for id in later { current.push(id.clone()) }
+    for id in current {
+        if !result.has("primary_responder_pseudonym_id") { result.set("primary_responder_pseudonym_id", id) }
+        else if id != result.text("primary_responder_pseudonym_id") {
+            result.set("secondary_responder_pseudonym_id", id)
+            break
+        }
+    }
+    if end < std.u64.MAX { result.set("shift_ends_at", stamp(end)) }
+    result
+}
+
+priv fn coverage(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let adding = t.op == "CreateOnCallOverride"
+    let row = if adding { q.only("schedule_id responder_pseudonym_id reason starts_at ends_at") } else { t.get("coverage", q.require("override_id")?)? }
+    let id = row.require("schedule_id")?
+    let s = t.get("schedule", id)?
+    if s.num("version") != q.num("expected_schedule_version") { fail conflict("schedule changed") }
+    let out = field("schedule_version", s.num("version") + 1)
+    if adding {
+        if !available(t, row.require("responder_pseudonym_id")?) || row.time("starts_at")? >= row.time("ends_at")? { fail invalid("invalid override") }
+        row.set("created_by_pseudonym_id", t.who.actor)
+        out.put("override", t.add("coverage", row))
+    } else { t.delete("coverage", row.text("id"))? }
+    let _ = t.save("schedule", id, s)
+    out
+}

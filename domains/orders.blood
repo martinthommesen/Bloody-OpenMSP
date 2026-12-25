@@ -1,0 +1,190 @@
+namespace openmsp
+
+priv fn order_plan(t: Tx, b: Doc) -> Doc fails { Fault } {
+    if b.text("kind") != "CATALOG_SPEC" { fail invalid("order requires a catalog specification") }
+    let provider = match b.text("fulfillment_workflow_name") {
+        "recordInventoryWorkflow" => return field("provisioner", "inventory_ledger")
+        "provisionWebhookWorkflow" => "webhook"
+        "grantTimeBoxedRoleWorkflow" => "role_grant"
+        "provisionK8sNamespaceWorkflow" => "kubernetes"
+        "provisionArgoApplicationWorkflow" => "gitops"
+        _ => fail invalid("unregistered fulfillment workflow")
+    }
+    let connector = if among(provider, "webhook role_grant") { "catalog.webhook" } else { "cloud.kubernetes" }
+    let plan = field("provisioner", provider)
+    for binding in t.all("binding") {
+        if binding.text("connector_type") != connector || !binding.flag("enabled") { continue }
+        let config = parse(binding.text("config_payload_json"))?
+        if !config.strings("catalog_keys").contains(b.text("key")) { continue }
+        if plan.has("connector_binding_id") { fail conflict("ambiguous catalog connector") }
+        plan.set("connector_binding_id", binding.text("id"))
+        plan.number("connector_binding_version", binding.num("version"))
+    }
+    if !plan.has("connector_binding_id") { fail conflict("no connector opted into this offering") }
+    plan
+}
+
+/// A stable topological order also defines rollback order in reverse.
+priv fn order_items(t: Tx, q: Doc) -> Vec<Doc> fails { Fault } {
+    let input = q.read<Vec<Doc>>("order_items")?
+    if input.is_empty() || input.len() > 128 { fail invalid("orders need 1 to 128 items") }
+    let unsorted: Vec<Doc> = []
+    let codes = Set.new<str>()
+    let targets = Set.new<str>()
+    let code_pattern = pattern("^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")?
+    let cfs_pattern = pattern("^sid:cfs:[a-zA-Z0-9._:/-]{1,504}$")?
+    for raw in input {
+        let item = raw.only("item_code order_action blueprint_id target_cfs_uri service_characteristics_json relies_on_item_codes")
+        let code = if item.text("item_code").is_empty() { "item-${unsorted.len() + 1}" } else { item.text("item_code") }
+        if !regex.is_match(code_pattern, code) || !codes.insert(code.clone()) { fail invalid("invalid or repeated item code") }
+        let action = item.require("order_action")?
+        if !among(action, "ADD MODIFY DELETE NO_CHANGE") { fail invalid("invalid order action") }
+        let id = t.id("order-$code")
+        let target = if action == "ADD" && item.text("target_cfs_uri").is_empty() { "sid:cfs:$id" } else { item.require("target_cfs_uri")? }
+        if !regex.is_match(cfs_pattern, target) || !targets.insert(target.clone()) { fail invalid("invalid or repeated target") }
+        let b = effective_spec(t, item.require("blueprint_id")?)?
+        let plan = order_plan(t, b)?
+        if !item.has("service_characteristics_json") { item.set("service_characteristics_json", "{}") }
+        let fields = parse(item.text("service_characteristics_json"))?
+        if among(action, "ADD MODIFY") { check_fields(parse(b.text("json_schema"))?, fields)? }
+        item.set("id", id)
+        item.set("item_code", code)
+        item.set("blueprint_id", b.text("id"))
+        item.set("target_cfs_uri", target)
+        item.set("item_state", "ACKNOWLEDGED")
+        item.put("plan", plan)
+        if item.has("relies_on_item_codes") {
+            let deps = Set.new<str>()
+            for dep in item.read<Vec<str>>("relies_on_item_codes")? {
+                if !deps.insert(dep.clone()) { fail invalid("duplicate dependency") }
+            }
+        }
+        unsorted.push(item)
+    }
+    let ordered: Vec<Doc> = []
+    let done = Set.new<str>()
+    while ordered.len() < unsorted.len() {
+        let before = ordered.len()
+        for item in unsorted {
+            let code = item.text("item_code")
+            if done.contains(code) { continue }
+            let ready = true
+            for dep in item.strings("relies_on_item_codes") { if !done.contains(dep) { ready = false } }
+            if ready {
+                let _ = done.insert(code)
+                ordered.push(item.clone())
+            }
+        }
+        if before == ordered.len() { fail invalid("unknown or cyclic dependency") }
+    }
+    ordered
+}
+
+priv fn publish_inventory(mut t: Tx, item: Doc, mut op: Doc, reverse: bool) fails { Fault } {
+    let target = item.text("target_cfs_uri")
+    let current = t.get("node", target) ?? Doc {}
+    let action = item.text("order_action")
+    if action == "NO_CHANGE" { return }
+    if reverse {
+        if current.has("id") && current.text("operation_id") != op.text("operation_id") { fail conflict("inventory changed after execution") }
+        let prior = op.child("prior")
+        if prior.has("id") { let _ = t.save("node", target, prior) }
+        else if current.has("id") { t.delete("node", target)? }
+    } else {
+        if (action == "ADD") == current.has("id") { fail conflict("target state changed") }
+        op.put("prior", current)
+        if action == "DELETE" { t.delete("node", target)? } else {
+            let node = field("sid_uri", target)
+            node.set("sid_layer", "CUSTOMER_FACING_SERVICE")
+            node.set("display_name", item.text("item_code"))
+            node.set("operation_id", op.text("operation_id"))
+            let _ = t.save("node", target, node)
+        }
+    }
+}
+
+priv fn advance(mut t: Tx, item: Doc, q: Doc) -> Doc fails { Fault } {
+    let id = item.text("id")
+    let op = t.get("order_operation", id) ?? item.child("plan")
+    op.set("operation_id", id)
+    if !op.has("phase") { op.set("phase", "READY") }
+    let phase = op.text("phase")
+    let reverse = q.flag("compensate")
+    let command = q.require("command")?
+    if command == "INSPECT" { return op }
+    let attempt = q.require("attempt_id")?
+    if op.has("connector_binding_id") { let _ = active_binding(t, op.text("connector_binding_id"), op.num("connector_binding_version"))? }
+    let submitting = if reverse { "REVERSING" } else { "SUBMITTING" }
+    let applied = if reverse { "REVERSED" } else { "APPLIED" }
+    let completed = if reverse { "COMPENSATED" } else { "FULFILLED" }
+    if command == "RESERVE" {
+        if (reverse && among(phase, "APPLIED PARTIAL FULFILLED")) || (!reverse && phase == "READY") {
+            op.set("attempt_id", attempt)
+            op.set("phase", submitting)
+        } else {
+            op.toggle("admitted", false)
+            return op
+        }
+    } else {
+        if op.text("attempt_id") != attempt { fail conflict("another attempt owns this operation") }
+        if command == "PUBLISH" {
+            if phase == completed { return op }
+            if phase != applied { fail conflict("provider outcome required") }
+            if !reverse || op.flag("inventory_published") { publish_inventory(mut t, item, mut op, reverse)? }
+            op.set("phase", completed)
+            op.toggle("inventory_published", !reverse)
+        } else if among(command, "RECORD CHECKPOINT") {
+            let receipt = q.read<Doc>("receipt")?.only("reference resources rejected partial")
+            if phase != submitting {
+                if op.value("receipt") == q.value("receipt") { return op }
+                fail conflict("operation is not in flight")
+            }
+            op.put("receipt", receipt)
+            if command == "RECORD" {
+                op.set("phase", if receipt.flag("rejected") { "REJECTED" } else if receipt.flag("partial") { "PARTIAL" } else { applied })
+            }
+        } else { fail invalid("invalid operation command") }
+    }
+    let saved = t.save("order_operation", id, op)
+    saved.toggle("admitted", command == "RESERVE")
+    saved.put("item", item)
+    saved
+}
+
+priv fn orders(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let w = t.get("work_item", q.require("order_work_item_id")?)?
+    let items = w.items("order_items")
+    let code = q.require("item_code")?
+    for i in 0..items.len() {
+        if items[i].text("item_code") != code { continue }
+        let item = items[i].clone()
+        if t.op == "AdvanceServiceOrderOperation" {
+            if q.text("command") == "RESERVE" && !q.flag("compensate") {
+                if terminal(w.text("lifecycle_state")) { fail conflict("order ended") }
+                for other in items {
+                    if item.strings("relies_on_item_codes").contains(other.text("item_code")) && other.text("item_state") != "COMPLETED" {
+                        fail conflict("incomplete dependency")
+                    }
+                }
+            }
+            return advance(mut t, item, q)?
+        }
+        let state = q.require("target_item_state")?
+        if !among(state, "ACKNOWLEDGED IN_PROGRESS COMPLETED FAILED CANCELLED COMPENSATED COMPENSATION_FAILED") { fail invalid("invalid item state") }
+        if state == "COMPLETED" && t.get("order_operation", item.text("id"))?.text("phase") != "FULFILLED" { fail conflict("publication required") }
+        item.set("item_state", state)
+        items[i] = item.clone()
+        w.put("order_items", items)
+        let all_done = true
+        for other in items { if other.text("item_state") != "COMPLETED" { all_done = false } }
+        if all_done || state == "COMPENSATION_FAILED" {
+            w.set("lifecycle_state", state)
+            resolve_pages(mut t, "work_item_id", w.text("id"))
+            w.set("resolved_at", stamp(t.now))
+            update_timers(t, mut w)?
+        }
+        let _ = t.save("work_item", w.text("id"), w)
+        return field("item", item)
+    }
+    fail missing("order item")
+}

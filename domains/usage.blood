@@ -1,0 +1,102 @@
+namespace openmsp
+
+priv fn increment(mut d: Doc, key: str, n: u64) {
+    let old = d.num(key)
+    d.number(key, old + n)
+}
+
+priv fn in_period(row: Doc, start: u64, end: u64) -> bool fails { Fault } {
+    let at = row.time("created_at")?
+    at >= start && at < end
+}
+
+priv fn aggregate(t: Tx, start: u64, end: u64) -> Doc fails { Fault } {
+    let d = Doc {}
+    for k in "active_subject_seats work_items_total trouble_tickets_count service_orders_count changes_count problems_count p1_p2_incidents_count sla_evaluated_count sla_met_count sla_breached_count sla_breached_minutes_total agent_executions_total agent_tier0_tier1_count agent_tier2_tier3_autonomous_count llm_prompt_tokens_total llm_completion_tokens_total discovered_sid_resources_count".split(" ") {
+        d.number(k, 0)
+    }
+    for p in t.all("subject") {
+        if p.time("created_at")? < end && available(t, p.text("id")) { increment(mut d, "active_subject_seats", 1) }
+    }
+    for w in t.all("work_item") {
+        if !in_period(w, start, end)? { continue }
+        increment(mut d, "work_items_total", 1)
+        let key = match w.text("kind") {
+            "TROUBLE_TICKET" => "trouble_tickets_count"
+            "SERVICE_ORDER" => "service_orders_count"
+            "CHANGE" => "changes_count"
+            _ => "problems_count"
+        }
+        increment(mut d, key, 1)
+        if w.text("kind") == "TROUBLE_TICKET" && w.num("priority") <= 2 { increment(mut d, "p1_p2_incidents_count", 1) }
+        for timer in w.items("sla_timers") {
+            if !timer.has("completed_at") && !timer.flag("breached") { continue }
+            increment(mut d, "sla_evaluated_count", 1)
+            increment(mut d, if timer.flag("breached") { "sla_breached_count" } else { "sla_met_count" }, 1)
+            let target = timer.num("target_duration_secs")
+            let actual = timer.num("accumulated_active_secs")
+            if actual > target { increment(mut d, "sla_breached_minutes_total", (actual - target + 59) / 60) }
+        }
+    }
+    for ex in t.all("execution") {
+        if !in_period(ex, start, end)? { continue }
+        increment(mut d, "agent_executions_total", 1)
+        let tier = tier_rank(ex.text("effective_tier"))?
+        increment(mut d, if tier >= 3 { "agent_tier2_tier3_autonomous_count" } else { "agent_tier0_tier1_count" }, 1)
+        increment(mut d, "llm_prompt_tokens_total", ex.num("prompt_tokens"))
+        increment(mut d, "llm_completion_tokens_total", ex.num("completion_tokens"))
+    }
+    let g = project(t)?
+    for uri in g.nodes.keys_view() {
+        if (g.nodes.get(uri) ?? Doc {}).text("sid_layer") == "RESOURCE" { increment(mut d, "discovered_sid_resources_count", 1) }
+    }
+    let total = d.num("sla_evaluated_count")
+    d.number("sla_compliance_basis_points", if total == 0 { 10000 } else { d.num("sla_met_count") * 10000 / total })
+    d
+}
+
+priv fn statement_digest(row: Doc) -> str {
+    let copy = row.clone()
+    for k in ["id","version","created_at","updated_at","signature","statement_sha256"] { copy.remove(k) }
+    digest(std.json.encode(copy))
+}
+
+priv fn usage(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "ListTenantUsageStatements" {
+        let rows = t.all("statement")
+        rows.reverse()
+        return page("statements", rows, q)?
+    }
+    if t.op == "VerifyUsageStatementSignature" {
+        let row = t.get("statement", q.require("statement_id")?)?
+        let hash = statement_digest(row)
+        let result = field("statement", row)
+        result.toggle("digest_valid", hash == row.text("statement_sha256"))
+        result.toggle("signature_valid", std.crypto.ct_eq(t.sign("usage", hash), row.text("signature")))
+        result.set("computed_sha256", hash)
+        return result
+    }
+    let date = stamp(if q.has("period_start") { q.time("period_start")? } else { t.now })
+    let period = if q.has("billing_period") { q.require("billing_period")? } else { date[0..7].clone() }
+    if period.len() != 7 { fail invalid("use YYYY-MM") }
+    let start = field("date", "$period-01T00:00:00Z").time("date")?
+    if start > 9219000000 { fail invalid("unsupported month") }
+    let next = stamp(start + 32 * 86400)
+    let end = field("date", "${next[0..7]}-01T00:00:00Z").time("date")?
+    if (q.has("period_start") || q.has("period_end")) && (q.time("period_start")? != start || q.time("period_end")? != end) { fail invalid("expected full UTC month") }
+    let latest = Doc {}
+    for old in t.all("statement") { if old.text("billing_period") == period { latest = old.clone() } }
+    if latest.has("id") && !q.flag("allow_new_revision") { return field("statement", latest) }
+    let row = aggregate(t, start, end)?
+    row.set("tenant_id", t.tenant)
+    row.set("provider_id", "provider")
+    row.set("billing_period", period)
+    row.set("period_start", stamp(start))
+    row.set("period_end", stamp(end))
+    row.set("generated_at", stamp(t.now))
+    row.number("statement_revision", latest.num("statement_revision") + 1)
+    let hash = statement_digest(row)
+    row.set("statement_sha256", hash)
+    row.set("signature", t.sign("usage", hash))
+    field("statement", t.add("statement", row))
+}

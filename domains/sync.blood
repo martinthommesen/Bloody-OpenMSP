@@ -1,0 +1,128 @@
+namespace openmsp
+
+priv fn health(t: Tx) -> Vec<Doc> fails { Fault } {
+    let g = project(t)?
+    let rows: Vec<Doc> = []
+    let counts = Map.new<str, u64>()
+    for a in t.all("alarm") {
+        if a.text("alarm_state") == "CLEARED" || !a.text("suppressed_by_maint_id").is_empty() { continue }
+        let w = traverse(t, g, [a.text("affected_resource_uri")], 6, true)
+        for id in w.distance.keys_view() {
+            let old = counts.get(id) ?? 0
+            counts.insert(id.clone(), old + 1)
+        }
+    }
+    for s in portal_services(t, g) {
+        let id = s.text("sid_uri")
+        let n = counts.get(id) ?? 0
+        let row = field("cfs_uri", id)
+        row.set("cfs_name", s.text("display_name"))
+        row.set("tenant_id", t.tenant)
+        row.set("id", id)
+        row.number("active_alarm_count", n)
+        row.set("health_state", if n > 0 { "DEGRADED" } else { "HEALTHY" })
+        let risk = false
+        for w in t.all("work_item") {
+            if !terminal(w.text("lifecycle_state")) && w.strings("impacted_cfs_uris").contains(id) {
+                for timer in w.items("sla_timers") { if timer.flag("warned_75_pct") { risk = true } }
+            }
+        }
+        row.toggle("sla_at_risk", risk)
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn sync_cursor(t: Tx, collection: str) -> Doc {
+    let cursor = field("collection", collection)
+    cursor.set("tenant_id", t.tenant)
+    cursor.number("last_jetstream_seq", t.seq())
+    cursor.toggle("ephemeral_ram_only", true)
+    cursor
+}
+
+priv fn sync_rows(t: Tx, kind: str) -> Vec<Doc> fails { Fault } {
+    if kind == "cfs_health" { return health(t)? }
+    if kind == "work_item" { return t.all(kind).filter { row => t.visible(row) } }
+    if !t.who.allows(.Staff) { fail denied() }
+    t.all(kind)
+}
+
+priv fn sync_data(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let out = field("store_epoch_id", t.epoch())
+    if t.op == "IssueBrowserCacheSessionKey" {
+        let browser = q.require("browser_device_fingerprint")?
+        let material = std.crypto.hmac_sha256(t.secret, encode_parts([t.epoch(), t.who.actor.clone(), t.who.role.clone(), browser]))
+        out.set("aes256_gcm_key_material", std.enc.base64_str(material, .Standard))
+        out.set("lease_expires_at", stamp(t.now + 900))
+        let scope = field("tenant_id", t.tenant)
+        scope.toggle("ephemeral_ram_only", true)
+        let scopes: Vec<Doc> = [scope]
+        out.put("tenant_scopes", scopes)
+        return out
+    }
+    let snapshot = t.op == "BootstrapSyncSnapshot"
+    if q.has("expected_store_epoch_id") && t.epoch() != q.text("expected_store_epoch_id") { fail conflict("reset required: epoch changed") }
+    let collections = q.strings("subscribed_collections")
+    if collections.is_empty() {
+        collections = ["WORK_ITEMS","CFS_HEALTH"]
+        if t.who.allows(.Staff) { collections.push("ALARMS"); collections.push("APPROVALS") }
+    }
+    let cursors: Vec<Doc> = []
+    let deltas: Vec<Doc> = []
+    for c in collections {
+        let kind = match c {
+            "WORK_ITEMS" => "work_item"
+            "ALARMS" => "alarm"
+            "APPROVALS" => "approval"
+            "CFS_HEALTH" => "cfs_health"
+            _ => fail invalid("unsupported collection")
+        }
+        let rows = sync_rows(t, kind)?
+        cursors.push(sync_cursor(t, c))
+        if snapshot { out.put(std.text.lower(c), rows); continue }
+        let start: u64 = 0
+        let found = false
+        for cursor in q.items("cursors") {
+            if cursor.text("collection") != c { continue }
+            if found || cursor.text("tenant_id") != t.tenant || !cursor.flag("ephemeral_ram_only") { fail conflict("reset required: cursor scope") }
+            found = true
+            start = cursor.num("last_jetstream_seq")
+        }
+        if start > t.seq() || (q.flag("resume_snapshot") && !found) { fail conflict("reset required: missing cursor") }
+        if start == t.seq() { continue }
+        if kind == "cfs_health" {
+            // Derived records are one replacement set, including removal of lost subscriptions.
+            out.put("cfs_health", rows)
+            continue
+        }
+        let changed = Map.new<str, u64>()
+        for i in start..t.seq() {
+            let change = t.data.journal[i].change
+            if change.collection == kind { changed.insert(change.entity_id.clone(), change.tenant_seq) }
+        }
+        for id in changed.keys_view() {
+            let d = field("collection", c)
+            d.set("entity_id", id)
+            d.set("tenant_id", t.tenant)
+            d.toggle("ephemeral_ram_only", true)
+            d.number("jetstream_seq", changed.get(id) ?? 0)
+            d.set("kind", "TOMBSTONE_SCOPE")
+            for row in rows {
+                if row.text("id") == id {
+                    d.set("kind", "UPSERT")
+                    d.put(kind, row)
+                    d.number("entity_version", row.num("version"))
+                    break
+                }
+            }
+            deltas.push(d)
+        }
+    }
+    out.put(if snapshot { "cursors" } else { "updated_cursors" }, cursors)
+    if !snapshot {
+        deltas.sort_by { a, b => if a.num("jetstream_seq") < b.num("jetstream_seq") { .Less } else if a.num("jetstream_seq") == b.num("jetstream_seq") { .Equal } else { .Greater } }
+        out.put("deltas", deltas)
+    }
+    out
+}
