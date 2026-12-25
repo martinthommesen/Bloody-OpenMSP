@@ -24,6 +24,12 @@ Use the display key from creation if this tenant already has work. The order sho
 - Requesters order an `ADD` with an assigned destination. Provider staff may specify the target or use `MODIFY`, `DELETE` or `NO_CHANGE` for a service previously established by that offering and binding. Verification checks existence. Role, namespace and GitOps requests support additions only.
 - The first reservation takes all destinations in the tenant transaction. A second order waits while conflicting work is active. The target must still match the accepted snapshot after waiting.
 
+## Connector changes
+
+A binding records the first revision of its current provider identity in `provider_since`. A new order for a managed service may use a later revision of the same provider and offering. Descriptions, labels, display names, notes, metadata and catalog selection can change without altering that identity. The current connector must still opt into the offering. An endpoint, account, credential reference or other operational change starts a new identity. The check is conservative even if someone later restores the old values.
+
+An existing order always pins an exact revision. If that revision becomes unavailable before work starts, the worker rejects the order. If a pending line loses authorization after work has begun, the worker stops unstarted lines and starts cancellation. The worker can still publish a previously recorded result. A changed or removed connector required for reversal creates a review step with no dispatch lease, even when no worker advertises that connector.
+
 ## Process one step
 
 ```text
@@ -45,7 +51,7 @@ Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for app
 
 `CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public `reason`. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
 
-Use `GetOrderJournal` as an administrator to inspect a frozen order. Compare the operation ID, receipt and live state at the provider. A **different actor** with administrator authority submits `ReconcileOrderStep` with the step's `expected_version`, an `evidence_reference` and a confirmed `receipt`. Keep unresolved work frozen. A confirmed reversal publishes on the following claim. A restored service keeps its prior ownership and inputs and uses the provider reference from the reversal receipt. If reversal of a fully published change was refused and the administrator has independently confirmed retention, a rejected reversal receipt with `retain_applied: true` records `COMPENSATION_FAILED`. The original effect remains visible. This option cannot clear an uncertain partial effect.
+Use `GetOrderJournal` as an administrator to inspect a frozen order. Compare the operation ID, receipt and live state at the provider. A **different actor** with administrator authority submits `ReconcileOrderStep` with the step's `expected_version`, an `evidence_reference` and a confirmed `receipt`. Keep unresolved work frozen. A confirmed reversal publishes on the following claim. A restored service keeps its prior ownership and inputs and uses the provider reference from the reversal receipt. If reversal of a fully published change was refused and the administrator has independently confirmed retention, a rejected reversal receipt with `retain_applied: true` records `COMPENSATION_FAILED`. The original effect remains visible. A reversal reviewer must be independent of both the original worker and the worker that reserved the reversal. The journal shows both the pinned binding revision and the original receipt. When the connector changed, verify the effect directly at the original provider before confirming a manual undo or retention. This option cannot clear an uncertain partial effect.
 
 ## Code map
 
