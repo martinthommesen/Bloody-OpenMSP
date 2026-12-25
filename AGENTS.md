@@ -28,7 +28,7 @@ Every agent, including a reviewer, must follow the applicable project workflows.
 | Improving instructions | `$refine-prompt` for one prompt, `$write-codex-instructions` for durable instructions |
 | Only on explicit selection | `$audit-instructions` for rule audits, `$refine-skills` for lessons from a session, `$recap-recent-work` for reconstructing recent work |
 
-Consult the [domain vocabulary](docs/agents/domain.md) for terminology, [tracker conventions](docs/agents/issue-tracker.md) for GitHub work and [label mapping](docs/agents/triage-labels.md) during triage. Resolve routine choices from project evidence. A missing integration blocks only the affected operation.
+Use GitHub Issues for this project. Consult the [domain vocabulary](docs/agents/domain.md) for terminology, [tracker conventions](docs/agents/issue-tracker.md) for GitHub work and [label mapping](docs/agents/triage-labels.md) during triage. Resolve routine choices from project evidence. A missing integration blocks only the affected operation.
 
 ## Mandatory Blood verification
 
@@ -64,13 +64,13 @@ Use `blood map --outline --all domains/work.blood` and `blood show --callers ope
 
 ## Change and verify
 
-Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain data migration and recovery for incompatible persistence changes. Never silently reset a store.
+Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain data migration and recovery for incompatible persistence changes. Never silently reset a store.
 
 Run the affected tests first, then the complete gates from the package root.
 
 ```sh
 blood check
-blood test tests/kernel.blood
+blood test tests/state --engine native
 blood test
 blood lint
 blood build --dev -o /tmp/openmsp-check
