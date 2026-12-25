@@ -18,7 +18,7 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 
 - Leave **Portal name** blank to inherit the provider name. The optional display domain uses at least two lowercase [DNS labels](../transport/profile.blood) and cannot be a numeric address. It appears as text and does not configure a hostname, a link or a certificate.
 - Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/palette.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
-- Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
+- Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant’s approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
 
 ## Organize responders and work
 
