@@ -1,0 +1,120 @@
+namespace openmsp
+
+priv struct Worker {
+    priv path: str
+    priv secret: str
+    priv profile: WorkerProfile
+}
+
+@derive(std.Json)
+priv struct Cycle {
+    priv tenant_id: str
+    priv timer_changes: u64 = 0
+    priv order_changes: u64 = 0
+    priv submitted: u64 = 0
+    priv reviewed_later: u64 = 0
+    priv blocked: u64 = 0
+    priv delivered: u64 = 0
+    priv deferred: u64 = 0
+    priv dead_letters: u64 = 0
+}
+
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1000000000
+}
+
+priv fn worker_call(worker: Worker, method: Operation, q: Doc) -> Doc
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let who = Principal { actor:worker.profile.actor.clone(),tenant:worker.profile.tenant_id.clone(),role:.Worker }
+    for attempt in 0..5 {
+        let response = transact(worker.path,worker.secret,who,method,q,wall_seconds()) catch {
+            bsqlite.Error.Busy => {
+                std.sys.Clock.sleep(std.time.nanos(10000000 * (attempt + 1)))
+                continue
+            }
+            Fault { status,code,message } => fail Fault { status,code,message }
+            _ => fail conflict("worker store unavailable")
+        }
+        return response
+    }
+    fail conflict("worker store busy")
+}
+
+priv fn poll_order(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, WorkerChannel, WorkerCredentials } fails { Fault } {
+    let task = worker_call(worker,.ClaimOrderStep,routes)?
+    match task.require("action")? {
+        "idle" => return false
+        "review" => { cycle.reviewed_later += 1 }
+        "blocked" => { cycle.blocked += 1; return false }
+        "progress" => { cycle.order_changes += 1 }
+        "dispatch" => {
+            let receipt = dispatch_order(worker.profile,task)?
+            let report = field("receipt",receipt)
+            report.set("lease",task.require("lease")?)
+            let recorded = worker_call(worker,.ReportOrderStep,report)?
+            cycle.submitted += 1
+            if recorded.text("action") == "review" { cycle.reviewed_later += 1 }
+        }
+        _ => fail conflict("unrecognized claim result")
+    }
+    true
+}
+
+priv fn poll_event(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, WorkerChannel, WorkerCredentials } fails { Fault } {
+    let result = worker_call(worker,.ClaimDelivery,routes)?
+    if result.flag("idle") { return false }
+    let event = result.read<Doc>("delivery")?
+    let status = dispatch_event(worker.profile,event)?
+    let report = field("delivery_id",event.require("id")?)
+    report.set("lease",event.require("lease")?)
+    report.number("http_status",status.to_u64())
+    match worker_call(worker,.CompleteDelivery,report)?.text("status") {
+        "delivered" => { cycle.delivered += 1 }
+        "pending" => { cycle.deferred += 1 }
+        "dead_letter" => { cycle.dead_letters += 1 }
+        _ => fail conflict("unexpected delivery status")
+    }
+    true
+}
+
+priv fn destinations(p: WorkerProfile, kind: DestinationKind) -> Doc fails { Fault } {
+    let list: Vec<ApprovedPeer> = []
+    for peer in p.peers { if peer.kind == kind { list.push(peer.approval()?) } }
+    field("destinations",list)
+}
+
+/// Alternate queues so event processing is not starved by long orders.
+/// The transaction is closed before every network call.
+priv fn run_cycle(worker: Worker) -> Cycle
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, WorkerChannel, WorkerCredentials } fails { Fault } {
+    let p = worker.profile
+    let result = Cycle { tenant_id:p.tenant_id.clone() }
+    if p.timers { result.timer_changes = worker_call(worker,.Tick,Doc {})?.num("changes") }
+    check_credentials(p)?
+    let orders = destinations(p,.Order)?
+    let events = destinations(p,.Event)?
+    let poll_orders = p.orders
+    let poll_events = !events.items("destinations").is_empty()
+    for _ in 0..p.max_per_cycle {
+        if poll_orders { poll_orders = poll_order(worker,orders,mut result)? }
+        if poll_events { poll_events = poll_event(worker,events,mut result)? }
+        if !poll_orders && !poll_events { break }
+    }
+    result
+}
+
+priv fn worker_cli(args: Vec<str>, path: str, secret: str) -> u8
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, WorkerChannel, WorkerCredentials } fails { Fault } {
+    let once = args.len() == 3 && args[2] == "--once"
+    if args.len() != 2 && !once { fail invalid("expected worker PROFILE [--once]") }
+    let profile = worker_profile(profile_text(args[1])?)?
+    let worker = Worker { path:path.clone(),secret:secret.clone(),profile }
+    loop {
+        let status = run_cycle(worker)?
+        if output(std.json.encode(status)) != 0 { return 1 }
+        if once { return 0 }
+        std.sys.Clock.sleep(std.time.nanos(worker.profile.interval_ms * 1000000))
+    }
+}

@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy, Eq, Hash, Show, std.Enum, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum DestinationKind { Order, Event }
+
+/// Configuration is controlled by the deployment. A subscription or
+/// connector in the tenant database cannot supply a network address.
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct WorkerPeer {
+    pub kind: DestinationKind
+    pub id: str
+    pub version: u64 = 1
+    pub path: str
+    pub secret_ref_uri: str = ""
+    pub credential_env: str = ""
+    pub client: openmsp.transport.Endpoint
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct WorkerProfile {
+    pub tenant_id: str
+    pub actor: str
+    pub interval_ms: u64 = 5000
+    pub max_per_cycle: u64 = 8
+    pub timers: bool = true
+    pub orders: bool = true
+    pub peers: Vec<WorkerPeer> = []
+}
+
+priv fn safe_segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 || s == "." || s == ".." { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '-' && b != '_' && b != '.' && b != '~' { return false }
+    }
+    true
+}
+
+priv fn safe_target(s: str) -> bool {
+    if s == "/" { return true }
+    if !s.starts_with("/") || s.len() > 2048 { return false }
+    let tail = s[1..s.len()].clone()
+    for part in tail.split("/") { if !safe_segment(part) { return false } }
+    true
+}
+
+priv fn credential_source(name: str) -> bool {
+    let prefix = "OPENMSP_WORKER_KEY_"
+    if !name.starts_with(prefix) || name.len() <= prefix.len() || name.len() > 128 { return false }
+    for i in prefix.len()..name.len() {
+        let b = name.byte(i)
+        if !(b >= 'A' && b <= 'Z') && !(b >= '0' && b <= '9') && b != '_' { return false }
+    }
+    true
+}
+
+pub fn WorkerPeer.url(peer: WorkerPeer) -> str fails { Fault } {
+    let address = peer.client.destination() ?? fail invalid("invalid worker client")
+    let host = peer.client.identity.peer_name
+    if address.port() == 443 { "https://$host${peer.path}" } else { "https://$host:${address.port()}${peer.path}" }
+}
+
+priv fn valid_peer(p: WorkerPeer, tenant: str) fails { Fault } {
+    if !safe_segment(p.id) || !safe_target(p.path) || p.version == 0 { fail invalid("invalid worker target") }
+    let _ = p.url()?
+    if p.client.timeout_ms > 30000 { fail invalid("worker request timeout exceeds 30 seconds") }
+    if p.secret_ref_uri.is_empty() {
+        if p.kind == .Order || !p.credential_env.is_empty() { fail invalid("worker credential reference required") }
+    } else {
+        let root = "openbao://tenants/$tenant"
+        if !p.secret_ref_uri.starts_with("$root/") || !safe_target(p.secret_ref_uri[root.len()..p.secret_ref_uri.len()]) ||
+            p.secret_ref_uri.len() <= root.len() + 1 || !credential_source(p.credential_env) {
+            fail invalid("invalid tenant credential mapping")
+        }
+    }
+}
+
+priv fn worker_profile(raw: str) -> WorkerProfile fails { Fault } {
+    let _ = parse(raw)?
+    let p = std.json.decode<WorkerProfile>(raw) ?? fail invalid("invalid worker profile")
+    if !valid_slug(p.tenant_id) || !safe_segment(p.actor) { fail invalid("invalid worker identity") }
+    if p.interval_ms < 100 || p.interval_ms > 60000 || p.max_per_cycle == 0 ||
+        p.max_per_cycle > 128 || p.peers.len() > 128 { fail invalid("invalid worker limits") }
+    let targets = Set.new<str>()
+    let events = false
+    for peer in p.peers {
+        valid_peer(peer,p.tenant_id)?
+        if !targets.insert("${peer.kind.name()}/${peer.id}") { fail invalid("duplicate worker destination") }
+        if peer.kind == .Event { events = true }
+        if peer.kind == .Order && !p.orders { fail invalid("order destination disabled") }
+    }
+    if !p.orders && !p.timers && !events { fail invalid("worker has no tasks") }
+    p
+}
+
+pub fn WorkerProfile.find_peer(p: WorkerProfile, kind: DestinationKind, id: str) -> WorkerPeer fails { Fault } {
+    for peer in p.peers { if peer.kind == kind && peer.id == id { return peer.clone() } }
+    fail denied()
+}
+
+/// Match metadata while the claim is still in the database transaction.
+/// The worker repeats the check immediately before sending.
+@derive(std.Json)
+pub struct ApprovedPeer {
+    pub id: str
+    pub version: u64
+    pub url: str
+    pub secret_ref_uri: str
+}
+
+pub fn WorkerPeer.approval(peer: WorkerPeer) -> ApprovedPeer fails { Fault } {
+    ApprovedPeer { id:peer.id.clone(),version:peer.version,url:peer.url()?,secret_ref_uri:peer.secret_ref_uri.clone() }
+}
+
+priv fn approved(peer: ApprovedPeer, kind: DestinationKind, row: Doc) -> bool {
+    if row.text("id") != peer.id || row.num("version") != peer.version { return false }
+    match kind {
+        .Event => row.text("callback_url") == peer.url && row.text("hmac_secret_ref_uri") == peer.secret_ref_uri
+        .Order => {
+            let config = parse(row.text("config_payload_json")) ?? return false
+            config.text("endpoint_url") == peer.url && row.text("secret_ref_uri") == peer.secret_ref_uri
+        }
+    }
+}
+
+priv fn allowed_routes(t: Tx, q: Doc, kind: DestinationKind) -> Vec<str> fails { Fault } {
+    let (field_name,collection) = match kind {
+        .Order => ("connector_binding_ids","binding")
+        .Event => ("subscription_ids","subscription")
+    }
+    if !q.has("destinations") {
+        if q.has(field_name) { return q.read<Vec<str>>(field_name)? }
+        return []
+    }
+    let allowed: Vec<str> = []
+    for peer in q.read<Vec<ApprovedPeer>>("destinations")? {
+        let row = t.get(collection,peer.id) ?? continue
+        if approved(peer,kind,row) { allowed.push(peer.id.clone()) }
+    }
+    allowed
+}
