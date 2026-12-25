@@ -1,86 +1,17 @@
 namespace openmsp
 
-/// The edge agent's configured actor is its authorized zone. Token checks
-/// include the lease epoch so late workers cannot acknowledge a reassignment.
+/// A principal is bound to one zone. No additional queue handoff is needed.
+/// The same durable action can only be claimed on its configured plane.
 priv fn edge(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .StreamEdgeAssertions {
-        let out = ingest(mut t, q)?
-        out.number("total_accepted", out.num("accepted_count"))
-        out.number("last_acked_chunk_index", q.num("chunk_index"))
-        return out
-    }
-    if t.op == .ListEdgeTasks { return page("tasks", t.all("task"), q)? }
-    if t.op == .QueueEdgeTask {
-        let id = q.require("capability_token_jti")?
-        let cap = t.get("capability", id)?
-        let ex = execution(t, q)?
-        let tool = q.require("mcp_tool_name")?
-        let binding = q.require("connector_binding_id")?
-        let input = q.require("tool_input_json")?
-        if !cap.flag("consumed") || t.data.rows.contains("provider_operation/$id") { fail denied() }
-        validate_cap(t, cap, ex, tool, binding, input)?
-        let b = active_binding(t, binding, cap.num("connector_binding_version"))?
-        if b.text("execution_plane") != "EDGE_MTLS" { fail invalid("edge binding required") }
-        if t.data.rows.contains("task/$id") { return field("task_id", id) }
-        let row = cap.only("agent_execution_id mcp_tool_name connector_binding_id connector_binding_version expected_target_precondition_revision")
-        row.merge(b, "edge_zone secret_ref_uri")
-        row.set("tool_input_json", input)
-        row.set("status", "QUEUED")
-        row.set("idempotency_key", id)
-        row.number("expire_execution_at", cap.num("until"))
-        let _ = t.save("task", id, row)
-        return field("task_id", id)
-    }
-    if t.op == .PollEdgeTask {
-        let worker = q.require("worker_instance_id")?
-        for task in t.all("task") {
-            if task.text("edge_zone") != t.who.actor { continue }
-            let expired = task.text("status") == "LEASED" && task.num("leased_until") <= t.now
-            if !expired && task.text("status") != "QUEUED" { continue }
-            let row = task.clone()
-            let id = task.text("id")
-            if task.num("expire_execution_at") <= t.now || (try execution(t, task)).is_err() ||
-                (try active_binding(t, task.text("connector_binding_id"), task.num("connector_binding_version"))).is_err() {
-                row.set("status", "CANCELLED")
-            } else if expired && classify(task.text("mcp_tool_name")) != .Read {
-                row.set("status", "RECONCILE")
-            } else {
-                let epoch = row.num("epoch") + 1
-                let token = "$id.${t.sign("lease", encode_parts([t.who.actor.clone(),worker.clone(),"$epoch",id.clone(),t.entropy.clone()]))}"
-                row.set("status", "LEASED")
-                row.set("worker_instance_id", worker)
-                row.number("epoch", epoch)
-                row.number("leased_until", t.now + 60)
-                row.set("lease_hash", digest(token))
-                let _ = t.save("task", id, row)
-                row.remove("lease_hash")
-                row.set("aead_sealed_task_token", token)
-                let result = field("has_task", true)
-                result.put("task", row)
-                return result
-            }
-            let _ = t.save("task", id, row)
+    match t.op {
+        .StreamEdgeAssertions => {
+            let out = ingest(mut t,q)?
+            out.number("total_accepted",out.num("accepted_count"))
+            out.number("last_acked_chunk_index",q.num("chunk_index"))
+            out
         }
-        return field("has_task", false)
+        .PollEdgeTask => claim_action(mut t,q,true)?
+        .HeartbeatEdgeTask | .CompleteEdgeTask => action_observation(mut t,q,true)?
+        _ => fail missing("edge method")
     }
-    let token = q.require("aead_sealed_task_token")?
-    let id = token.split(".")[0].clone()
-    let row = t.get("task", id) ?? fail denied()
-    if row.text("edge_zone") != t.who.actor || !std.crypto.ct_eq(row.text("lease_hash"), digest(token)) ||
-        row.text("status") != "LEASED" || row.num("leased_until") <= t.now { fail denied() }
-    let cancelled = (try execution(t, row)).is_err() || row.num("expire_execution_at") <= t.now ||
-        (try active_binding(t, row.text("connector_binding_id"), row.num("connector_binding_version"))).is_err()
-    let out = field("cancel_requested", cancelled)
-    if cancelled { row.set("status", "CANCELLED") }
-    else if t.op == .HeartbeatEdgeTask {
-        row.number("leased_until", t.now + 60)
-        out.set("leased_until", stamp(t.now + 60))
-        row.set("progress_detail", tokenize(t, q.text("progress_detail")))
-    } else {
-        if !among(q.text("status"), "SUCCEEDED FAILED CANCELLED") { fail invalid("invalid task outcome") }
-        row.merge(q, "status output_summary_json error_message")
-        row.remove("lease_hash")
-    }
-    let _ = t.save("task", id, row)
-    out
 }

@@ -1,0 +1,100 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupportLeaseModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupportEdit { Active, Shorter, Changed, Revoked, Expired, Closed, Reopened, Denied, LateVote, Cancelled }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupportLeaseCase {
+    priv change: SupportEdit = .Active
+    priv selfService: bool = false
+    priv peer: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SupportLeaseStep { SelfService, Peer, Edit(SupportEdit) }
+
+impl verify.Named<SupportLeaseStep> for SupportLeaseModel {
+    fn action_name(_m: Self,a: SupportLeaseStep) -> str { std.text.show(a) }
+}
+
+
+priv fn support_lease_case(s: SupportLeaseCase) -> bool fails { Fault } {
+    let mode: ElevationPolicy = if s.selfService { .SelfServiceTicketVerified } else if s.peer { .MspPeerDualControl } else { .ClientCustomerLockbox }
+    let t = elevation_setup(mode)?
+    let op = t.who.clone()
+    if (try commit_test(mut t,.ListWorkItems,Doc {})).is_ok() { return false }
+    let result = request_elevation(mut t)?
+    if !s.selfService {
+        let review = t.get("approval",result.require("pending_approval_request_id")?)?
+        if s.change == .Cancelled { let _ = commit_test(mut t,.RevokeJitElevation,Doc {})? }
+        if s.change == .LateVote { t.now += 900 }
+        t.who.role = .Admin
+        t.who.actor = "admin"
+        if s.change is .LateVote | .Cancelled {
+            if (try decide_action(mut t,review,true)).is_ok() { return false }
+        } else {
+            let approved = decide_action(mut t,review,s.change != .Denied)?
+            if (approved.text("status") == "REJECTED") != (s.change == .Denied) { return false }
+        }
+    }
+    t.who = op.clone()
+    match s.change {
+        .Expired => t.now += 300
+        .Changed => elevation_case_tenant(mut t,if s.selfService { .ClientCustomerLockbox } else { .SelfServiceTicketVerified })
+        .Shorter => {
+            let d = t.settings()?
+            let g = governance(d)?
+            g.max_jit_duration_secs = 100
+            d.put("autonomy_governance",g)
+            t.directory.rows.insert("tenant/acme",d)
+        }
+        .Closed | .Reopened => {
+            t.who.role = .Admin
+            let close = parse(r#"{"work_item_id":"INC-1","expected_version":1,"target_lifecycle_state":"RESOLVED","status_change_reason":"restored"}"#)?
+            let _ = commit_test(mut t,.TransitionWorkItem,close)?
+            if s.change == .Reopened {
+                close.number("expected_version",2)
+                close.set("target_lifecycle_state","OPEN")
+                let _ = commit_test(mut t,.TransitionWorkItem,close)?
+            }
+        }
+        .Revoked => { let _ = commit_test(mut t,.RevokeJitElevation,Doc {})? }
+        .Active => t.now += 299
+        _ => {}
+    }
+    t.who = op
+    let expected = s.change == .Active || (s.selfService && (s.change is .LateVote | .Cancelled | .Denied))
+    let result = try commit_test(mut t,.ListWorkItems,Doc {})
+    match result { .Ok(_) => expected, .Err(error) => !expected && error.status == 403 }
+}
+
+impl verify.Model<SupportLeaseCase,SupportLeaseStep> for SupportLeaseModel {
+    fn init(_m: Self,mut out: Vec<SupportLeaseCase>) { out.push(SupportLeaseCase {}) }
+    fn actions(_m: Self,_s: SupportLeaseCase,mut out: Vec<SupportLeaseStep>) {
+        out.push(.SelfService)
+        out.push(.Peer)
+        for change in SupportEdit.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SupportLeaseCase,a: SupportLeaseStep) -> Option<SupportLeaseCase> {
+        let next = s
+        match a {
+            .SelfService => next.selfService = !s.selfService
+            .Peer => next.peer = !s.peer
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SupportLeaseCase,mut errors: Vec<verify.FailureId>) {
+        if !(support_lease_case(s) ?? false) { errors.push(verify.FailureId.invariant("SupportLease",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: temporary support checks mode, expiry, policy changes, revocation and ticket closure" {
+    let spec = verify.spec<SupportLeaseModel,SupportLeaseCase,SupportLeaseStep>(SupportLeaseModel {})
+    let run = spec.try_explore(.{ name:"SupportLease",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

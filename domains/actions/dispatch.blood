@@ -1,0 +1,129 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct ToolDestination {
+    pub id: str
+    pub version: u64
+}
+
+priv fn action_view(a: Doc, now: u64) -> Doc fails { Fault } {
+    let out = a.clone()
+    out.remove("lease_hash")
+    out.put("status",action_status(a,now)?)
+    out
+}
+
+priv fn list_actions(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let rows: Vec<Doc> = []
+    for row in t.all("action") {
+        if !linked_work_visible(t,row) { continue }
+        let view = action_view(row,t.now)?
+        if matches(view,q,"agent_execution_id work_item_id status execution_plane") { rows.push(view) }
+    }
+    page("actions",rows,q)?
+}
+
+priv fn accepts_destination(t: Tx, a: Doc, edge_worker: bool, bindings: Vec<ToolDestination>) -> bool {
+    if edge_worker {
+        if a.text("execution_plane") != "EDGE_MTLS" || a.text("edge_zone") != t.who.actor { return false }
+    } else if a.text("execution_plane") == "LOCAL" { return true }
+    else if a.text("execution_plane") != "CONTROL_PLANE" { return false }
+    for pin in bindings {
+        if a.text("connector_binding_id") == pin.id && a.num("connector_binding_version") == pin.version { return true }
+    }
+    false
+}
+
+priv fn cancel_action(mut t: Tx, mut a: Doc, reason: str) fails { Fault } {
+    let status = action_status(a,t.now)?
+    if status == .Pending {
+        let approval = t.get("approval",a.require("approval_request_id")?)?
+        approval.set("status","CANCELLED")
+        approval.set("resolved_at",stamp(t.now))
+        let _ = t.save("approval",approval.text("id"),approval)
+    }
+    if status is .Ready | .Pending { a.put("status",ActionStatus.Cancelled) }
+    else if status is .Leased | .Review { a.put("status",ActionStatus.Review) }
+    else { return }
+    a.set("stopped_reason",reason)
+    a.set("stopped_at",stamp(t.now))
+    let _ = t.save("action",a.text("id"),a)
+}
+
+priv fn stop_actions(mut t: Tx, execution_id: str, status: ExecutionStatus) fails { Fault } {
+    for action in t.all("action") {
+        if action.text("agent_execution_id") != execution_id { continue }
+        let phase = action_status(action,t.now)?
+        if !(phase is .Pending | .Ready | .Leased | .Review) { continue }
+        if status != .Cancelled { fail conflict("execution has outstanding actions") }
+        let copy = action.clone()
+        cancel_action(mut t,mut copy,"execution cancelled")?
+    }
+}
+
+priv fn stop_work_executions(mut t: Tx, id: str) fails { Fault } {
+    for ex in t.all("execution") {
+        if ex.text("work_item_id") != id || ex.read<ExecutionStatus>("status")? != .Running { continue }
+        let q = field("agent_execution_id",ex.text("id"))
+        q.number("expected_version",ex.num("version"))
+        q.set("reason","Work ended")
+        let _ = finish_execution(mut t,q,.Cancelled)?
+    }
+}
+
+priv fn lease_deadline(a: Doc, now: u64) -> u64 fails { Fault } {
+    std.num.min(a.time("expires_at")?,now + a.num("lease_seconds"))
+}
+
+/// Approval and claim are separate commits. Only the authenticated worker
+/// sees the single-use lease. A lost response never authorizes a second send.
+priv fn grant_action(mut t: Tx, mut a: Doc) -> Doc fails { Fault } {
+    let id = a.require("id")?
+    let key = t.sign("action-lease",encode_parts([id.clone(),t.who.actor.clone(),t.entropy.clone(),t.head()]))
+    a.put("status",ActionStatus.Leased)
+    a.set("worker",t.who.actor)
+    a.set("lease_hash",digest(key))
+    a.number("leased_until",lease_deadline(a,t.now)?)
+    let saved = t.save("action",id,a)
+    let out = field("has_action",true)
+    out.set("lease",key)
+    out.put("action",saved.only("id tenant_id status version leased_until mcp_tool_name connector_binding_id connector_binding_version current_payload_json payload_digest"))
+    out
+}
+
+priv fn claim_action(mut t: Tx, q: Doc, edge_worker: bool) -> Doc fails { Fault } {
+    let pins: Vec<ToolDestination> = if q.has("bindings") { q.read<Vec<ToolDestination>>("bindings")? } else { [] }
+    for row in t.all("action") {
+        if q.has("agent_action_id") && row.text("id") != q.text("agent_action_id") { continue }
+        if !accepts_destination(t,row,edge_worker,pins) || action_status(row,t.now)? != .Ready { continue }
+        let a = row.clone()
+        if (try reauthorize(t,a)).is_err() {
+            cancel_action(mut t,mut a,"authorization changed before dispatch")?
+            continue
+        }
+        if a.text("execution_plane") == "LOCAL" {
+            let input = std.json.decode<ActionInput>(a.text("current_payload_json")) ?? fail invalid("invalid lookup")
+            a.put("impact",blast_radius(t,input.target_uris)?)
+            a.put("status",ActionStatus.Succeeded)
+            a.set("completed_at",stamp(t.now))
+            a.set("worker",t.who.actor)
+            let out = field("has_action",true)
+            out.put("action",t.save("action",a.text("id"),a))
+            return out
+        }
+        return grant_action(mut t,mut a)?
+    }
+    field("has_action",false)
+}
+
+priv fn action_dispatch(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        .ListAgentActions => list_actions(t,q)?
+        .GetAgentAction => field("action",action_view(t.get("action",q.require("agent_action_id")?)?,t.now)?)
+        .ClaimAgentAction => claim_action(mut t,q,false)?
+        .HeartbeatAgentAction | .ReportAgentAction => action_observation(mut t,q,false)?
+        .ReconcileAgentAction => reconcile_action(mut t,q)?
+        _ => fail missing("action method")
+    }
+}

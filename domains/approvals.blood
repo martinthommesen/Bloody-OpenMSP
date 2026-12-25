@@ -5,97 +5,124 @@ priv fn approval_status(a: Doc, now: u64) -> str fails { Fault } {
     a.text("status")
 }
 
-priv fn approvals(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .ListApprovalRequests {
-        let rows: Vec<Doc> = []
-        for a in t.all("approval") {
-            let row = a.clone()
-            row.set("status", approval_status(a, t.now)?)
-            if matches(row, q, "status") { rows.push(row) }
-        }
-        return page("items", rows, q)?
+priv fn visible_reviews(t: Tx, q: Doc) -> Vec<Doc> fails { Fault } {
+    let rows: Vec<Doc> = []
+    for a in t.all("approval") {
+        if !linked_work_visible(t,a) { continue }
+        let row = a.clone()
+        row.set("status",approval_status(a,t.now)?)
+        if matches(row,q,"status work_item_id agent_execution_id subject_kind") { rows.push(row) }
     }
-    let id = q.require("approval_request_id")?
-    let a = t.get("approval", id)?
-    let status = approval_status(a, t.now)?
-    a.set("status", status)
-    if t.op == .GetApprovalRequest { return field("approval", a) }
-    if t.op == .GetActionApprovalDecision {
-        let ex = execution(t, q)?
-        if ex.text("id") != a.text("agent_execution_id") { fail denied() }
-        let out = field("outcome", status)
-        if status == "PENDING" { out.number("remaining_ms", (a.time("expires_at")? - t.now) * 1000) }
-        if status == "APPROVED" { out.set("approved_payload_json", a.text("current_payload_json")) }
-        return out
+    rows
+}
+
+priv fn pending_action(t: Tx, a: Doc) -> Doc fails { Fault } {
+    let action = t.get("action",a.require("agent_action_id")?)?
+    if action_status(action,t.now)? != .Pending || action.text("approval_request_id") != a.text("id") ||
+        action.text("payload_digest") != a.text("payload_digest") { fail conflict("proposal is no longer pending") }
+    if action.text("proposed_by") == t.who.actor { fail denied() }
+    action
+}
+
+priv fn amend_action(mut t: Tx, mut a: Doc, q: Doc) fails { Fault } {
+    if a.text("subject_kind") != "ACTION" || q.has("approved") { fail invalid("amend an action separately") }
+    let row = pending_action(t,a)?
+    let before = std.json.decode<ActionInput>(row.text("current_payload_json")) ?? fail invalid("invalid saved action")
+    let body = q.read<ActionInput>("modified_input")?
+    if body.target_uris != before.target_uris || body.expected_revision != before.expected_revision {
+        fail conflict("new targets or revision require a new proposal")
     }
-    if q.has("expected_version") { a.check_version(q)? }
-    if status != "PENDING" { fail conflict("review ended") }
-    if a.text("current_payload_jcs_sha256") != q.require("expected_payload_jcs_sha256")? { fail conflict("payload changed") }
-    let actor = t.who.actor.clone()
-    let modifiers = a.strings("modifier_pseudonym_ids")
-    if a.text("requester_pseudonym_id") == actor || modifiers.contains(actor) { fail denied() }
-    let client = (t.who.role is .Admin | .Client)
-    let result = Doc {}
-    let jit = a.text("subject_kind") == "JIT"
-    let amend = q.flag("amend_only")
-    if amend || q.has("modified_payload_json") {
-        if jit || !amend { fail invalid("submit modifications as a separate amendment") }
-        let body = parse(q.require("modified_payload_json")?)?
-        if targets(body)? != a.strings("target_resource_uris") { fail conflict("new targets require a new evaluation") }
-        let ex = execution(t, a)?
-        let verdict = evaluate_policy(t, ex, a.text("mcp_tool_name"), body, 0.0)?
-        if verdict.text("outcome") == "DENY" { fail denied() }
-        a.set("current_payload_json", std.json.encode(body))
-        a.set("current_payload_jcs_sha256", digest(std.json.encode(body)))
-        a.put("quorum", verdict.child("required_quorum"))
-        a.remove("decisions")
-        modifiers.push(actor)
-        a.put("modifier_pseudonym_ids", modifiers)
+    let next = refresh_decision(t,row,body)?
+    pin_payload(mut row,body,next)?
+    if row.text("payload_digest") == a.text("payload_digest") { fail invalid("no amendment") }
+    let editors = a.strings("modifier_pseudonym_ids")
+    editors.push(t.who.actor.clone())
+    a.put("modifier_pseudonym_ids",editors)
+    a.merge(row,"current_payload_json payload_digest policy")
+    a.remove("decisions")
+    let _ = t.save("action",row.text("id"),row)
+}
+
+priv fn grant_elevation(mut t: Tx, a: Doc, client: bool) fails { Fault } {
+    let lease = parse(a.require("current_payload_json")?)?
+    let g = governance(t.settings()?)?
+    if a.read<ElevationPolicy>("mode")? != g.jit_approval_mode || lease.num("duration_seconds") > g.max_jit_duration_secs {
+        fail conflict("elevation policy changed")
+    }
+    match g.jit_approval_mode {
+        .ClientCustomerLockbox => if !client { fail denied() }
+        .MspPeerDualControl => if !t.internal() { fail denied() }
+        .SelfServiceTicketVerified => fail conflict("elevation policy changed")
+    }
+    let work = work_by_ref(t,lease.require("work_item_id")?)?
+    if terminal(work.text("lifecycle_state")) { fail conflict("work ended") }
+    lease.number("until",t.now + lease.num("duration_seconds"))
+    let _ = t.save("jit",a.require("requester_pseudonym_id")?,lease)
+}
+
+priv fn quorum_met(rule: Quorum, votes: Vec<Doc>) -> bool {
+    let client = false
+    let operator = false
+    for v in votes {
+        if !v.flag("approved") { return false }
+        if v.flag("approver_is_client_role") { client = true } else { operator = true }
+    }
+    if rule.require_client_prod_cosign { client && operator } else { client || operator }
+}
+
+priv fn vote_action(mut t: Tx, mut a: Doc, votes: Vec<Doc>, approve: bool) fails { Fault } {
+    let action = pending_action(t,a)?
+    if approve {
+        reauthorize(t,action)?
+        if !quorum_met(action.child("policy").read<Quorum>("required_quorum")?,votes) { return }
+        ready_action(mut action,t.now)
+        a.set("status","APPROVED")
     } else {
-        let approve = q.read<bool>("approved")?
-        let votes = a.items("decisions")
-        for v in votes { if v.text("approver_pseudonym_id") == actor { fail conflict("duplicate vote") } }
-        let vote = field("approver_pseudonym_id", actor)
-        vote.toggle("approved", approve)
-        vote.toggle("approver_is_client_role", client)
-        vote.set("decided_at", stamp(t.now))
-        vote.set("decision_reason", tokenize(t, q.text("decision_reason")))
-        vote.set("approved_payload_jcs_sha256", a.text("current_payload_jcs_sha256"))
-        votes.push(vote)
-        a.put("decisions", votes)
-        if !approve { a.set("status", "REJECTED") }
-        else if jit {
-            if a.text("mode") == "CLIENT_CUSTOMER_LOCKBOX" && !client { fail denied() }
-            if a.text("mode") == "MSP_PEER_DUAL_CONTROL" && !t.internal() { fail denied() }
-            let lease = parse(a.text("current_payload_json"))?
-            let w = t.get("work_item", lease.text("work_item_id"))?
-            if terminal(w.text("lifecycle_state")) { fail conflict("work ended") }
-            lease.number("until", t.now + lease.num("duration_seconds"))
-            let _ = t.save("jit", a.text("requester_pseudonym_id"), lease)
-            a.set("status", "APPROVED")
-        } else {
-            let ex = execution(t, a)?
-            let input = parse(a.text("current_payload_json"))?
-            let now = evaluate_policy(t, ex, a.text("mcp_tool_name"), input, 0.0)?
-            if now.text("outcome") == "DENY" { fail denied() }
-            if now.value("required_quorum") != a.value("quorum") { fail conflict("impact changed, re-evaluate") }
-            if !a.text("connector_binding_id").is_empty() {
-                let _ = active_binding(t, a.text("connector_binding_id"), a.num("connector_binding_version"))?
-            }
-            let dual = a.child("quorum").flag("require_client_prod_cosign")
-            let has_client = false
-            let has_operator = false
-            for v in votes {
-                if v.flag("approver_is_client_role") { has_client = true } else { has_operator = true }
-            }
-            if !dual || (has_client && has_operator) {
-                a.set("status", "APPROVED")
-                mint(mut t, a, mut result, "minted_capability_token")
-            }
-        }
-        if a.text("status") != "PENDING" { a.set("resolved_at", stamp(t.now)) }
+        action.put("status",ActionStatus.Rejected)
+        a.set("status","REJECTED")
     }
-    result.toggle("quorum_fully_satisfied", a.text("status") == "APPROVED")
-    result.put("approval", t.save("approval", id, a))
+    let _ = t.save("action",action.text("id"),action)
+}
+
+priv fn record_vote(mut t: Tx, mut a: Doc, q: Doc) fails { Fault } {
+    let approve = q.read<bool>("approved")?
+    let client = t.who.role is .Admin | .Client
+    let votes = a.items("decisions")
+    for v in votes {
+        if v.text("approver_pseudonym_id") == t.who.actor { fail conflict("duplicate vote") }
+    }
+    let reason = q.require("decision_reason")?
+    if reason.len() > 1000 { fail invalid("decision reason too long") }
+    let vote = field("approver_pseudonym_id",t.who.actor)
+    vote.toggle("approved",approve)
+    vote.toggle("approver_is_client_role",client)
+    vote.set("decided_at",stamp(t.now))
+    vote.set("decision_reason",tokenize(t,reason))
+    vote.set("payload_digest",a.require("payload_digest")?)
+    votes.push(vote)
+    a.put("decisions",votes)
+    if a.text("subject_kind") == "JIT" {
+        if approve { grant_elevation(mut t,a,client)? }
+        a.set("status",if approve { "APPROVED" } else { "REJECTED" })
+    } else { vote_action(mut t,mut a,votes,approve)? }
+    if a.text("status") != "PENDING" { a.set("resolved_at",stamp(t.now)) }
+}
+
+priv fn approvals(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == .ListApprovalRequests { return page("items",visible_reviews(t,q)?,q)? }
+    let id = q.require("approval_request_id")?
+    let a = t.get("approval",id)?
+    if !linked_work_visible(t,a) { fail missing("approval") }
+    let status = approval_status(a,t.now)?
+    a.set("status",status)
+    if t.op == .GetApprovalRequest { return field("approval",a) }
+    a.check_version(q)?
+    if status != "PENDING" { fail conflict("review ended") }
+    if a.require("payload_digest")? != q.require("expected_payload_digest")? { fail conflict("payload changed") }
+    if a.text("requester_pseudonym_id") == t.who.actor || a.strings("modifier_pseudonym_ids").contains(t.who.actor) { fail denied() }
+    if q.has("modified_input") { amend_action(mut t,mut a,q)? }
+    else { record_vote(mut t,mut a,q)? }
+    let result = field("quorum_fully_satisfied",a.text("status") == "APPROVED")
+    result.put("approval",t.save("approval",id,a))
     result
 }
