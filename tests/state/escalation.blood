@@ -1,0 +1,92 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EscalationModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Recipient { Direct, Assigned, OtherTeam, Unassigned }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EscalationCase {
+    priv recipient: Recipient = .Direct
+    priv minimum: Threshold = .Warning
+    priv age: u64 = 0
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EscalationChange { Route, Level, Delay }
+
+impl verify.Named<EscalationChange> for EscalationModel {
+    fn action_name(_m: Self,a: EscalationChange) -> str { std.text.show(a) }
+}
+
+/// The read before the poll must not consume the warning. Follow-up
+/// polling must never duplicate internal history or a page delivery.
+priv fn escalates_correctly(s: EscalationCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let route = primary_on_call(mut t,"urgent")?
+    let p = parse(r#"{"name":"Targets","default_for_new_work":true,"target_rules":[{"resolution_target_secs":200},{"kind":"TROUBLE_TICKET","resolution_target_secs":100,"response_target_secs":100}]}"#)?
+    if s.recipient == .Direct { p.set("escalation_policy_id",route.text("id")) }
+    p.put("page_at",s.minimum)
+    let policy = commit_test(mut t,.UpsertSlaPolicy,p)?.child("sla_policy")
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"Restore service"}"#)?
+    if s.recipient == .Assigned { q.set("assigned_team_id",route.text("team_id")) }
+    if s.recipient is .Direct | .OtherTeam {
+        let other = parse(r#"{"slug":"triage","display_name":"Triage"}"#)?
+        q.set("assigned_team_id",commit_test(mut t,.UpsertTeam,other)?.child("team").text("id"))
+    }
+    let item = commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+    if item.text("sla_policy_id") != policy.text("id") { return false }
+    let ages = [0u64,74,75,89,90,99,100,700]
+    let age = ages[s.age]
+    let expected = if age >= 100 { "breached" } else if age >= 90 { "urgent" } else if age >= 75 { "warning" } else { "" }
+    let minimum = match s.minimum { .Warning => 75u64, .Urgent => 90u64, .Breached => 100u64 }
+    let want = (s.recipient is .Direct | .Assigned) && age >= minimum
+    t.now += age
+    let before = t.seq()
+    let _ = commit_test(mut t,.GetWorkItem,field("id_or_display_key","INC-1"))?
+    if before != t.seq() { return false }
+    let delta = run_deadlines(mut t,0)?
+    let history = t.all("timeline")
+    if history.len() != (if age >= 75 { 2 } else { 0 }) || history.len() != delta.num("deadline_events") { return false }
+    for e in history {
+        if e.text("visibility") != "TENANT_INTERNAL" || e.child("deadline").text("threshold") != expected { return false }
+    }
+    let pages = t.all("page")
+    if pages.len() != (if want { 1 } else { 0 }) || t.all("notification").len() != pages.len() { return false }
+    if want && (pages[0].text("trigger_reason") != "sla_$expected" ||
+        pages[0].text("escalation_policy_id") != route.text("id")) { return false }
+    let sealed = std.json.encode(t.data)
+    run_deadlines(mut t,0)?.num("changes") == 0 && sealed == std.json.encode(t.data)
+}
+
+impl verify.Model<EscalationCase,EscalationChange> for EscalationModel {
+    fn init(_m: Self,mut out: Vec<EscalationCase>) { out.push(EscalationCase {}) }
+    fn actions(_m: Self,_s: EscalationCase,mut out: Vec<EscalationChange>) {
+        for a in EscalationChange.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: EscalationCase,a: EscalationChange) -> Option<EscalationCase> {
+        let next = s
+        match a {
+            .Route => next.recipient = match s.recipient {
+                .Direct => .Assigned
+                .Assigned => .OtherTeam
+                .OtherTeam => .Unassigned
+                .Unassigned => .Direct
+            }
+            .Level => next.minimum = match s.minimum { .Warning => .Urgent, .Urgent => .Breached, .Breached => .Warning }
+            .Delay => next.age = (s.age + 1) % 8
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EscalationCase,mut errors: Vec<verify.FailureId>) {
+        if !(escalates_correctly(s) ?? false) { errors.push(verify.FailureId.invariant("paging",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: two deadlines coalesce for an explicit or assigned destination without paging unrelated teams" {
+    let spec = verify.spec<EscalationModel,EscalationCase,EscalationChange>(EscalationModel {})
+    let run = spec.try_explore(.{ name:"automatic deadline pages",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 96 && run.space.generated_edges() == 288
+}

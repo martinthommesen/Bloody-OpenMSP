@@ -1,0 +1,87 @@
+namespace openmsp
+
+priv fn primary_on_call(mut t: Tx, name: str) -> Doc fails { Fault } {
+    let team = field("slug",name)
+    team.set("display_name",name)
+    let id = commit_test(mut t,.UpsertTeam,team)?.child("team").text("id")
+    let q = parse(r#"{"name":"Primary","trigger_on_sla_warning":true,"steps":[{"target_kind":"subject","target_id":"respond"}]}"#)?
+    q.set("team_id",id)
+    commit_test(mut t,.UpsertEscalationPolicy,q)?.child("policy")
+}
+
+priv fn monitored_incident(mut t: Tx, route: Doc, explicit: bool) -> Doc fails { Fault } {
+    let p = parse(r#"{"name":"Fast","target_rules":[{"response_target_secs":100,"resolution_target_secs":100}]}"#)?
+    if explicit { p.set("escalation_policy_id",route.text("id")) }
+    let policy = commit_test(mut t,.UpsertSlaPolicy,p)?.child("sla_policy")
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"Escalate","requester_pseudonym_id":"sam"}"#)?
+    q.set("sla_policy_id",policy.text("id"))
+    if !explicit { q.set("assigned_team_id",route.text("team_id")) }
+    commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+}
+
+priv fn run_deadlines(mut t: Tx, seconds: u64) -> Doc fails { Fault } {
+    t.now += seconds
+    let previous = t.who.role
+    t.who.role = .Worker
+    let result = commit_test(mut t,.Tick,Doc {})?
+    t.who.role = previous
+    result
+}
+
+test "threshold history is internal and two urgent metrics create one active page" {
+    for explicit in [true,false] {
+        let t = trial_tx()
+        let dest = primary_on_call(mut t,"support")?
+        let w = monitored_incident(mut t,dest,explicit)?
+        assert run_deadlines(mut t,75)?.num("deadline_events") == 2 && t.all("page").is_empty()
+        assert run_deadlines(mut t,15)?.num("deadline_events") == 2
+        let active = t.all("page")
+        assert active.len() == 1 && active[0].text("trigger_reason") == "sla_urgent"
+        assert active[0].text("escalation_policy_id") == dest.text("id") && t.all("notification").len() == 1
+        assert run_deadlines(mut t,10)?.num("deadline_events") == 2
+        assert t.all("page").len() == 1 && t.all("notification").len() == 1
+        let before = t.seq()
+        assert run_deadlines(mut t,40)?.num("changes") == 0 && before == t.seq()
+        let list = field("work_item_id",w.text("id"))
+        let history = commit_test(mut t,.ListTimelineEntries,list)?.items("entries")
+        assert history.len() == 6 && history[5].child("deadline").text("threshold") == "breached"
+        t.who.role = .Requester
+        t.who.actor = "sam"
+        assert commit_test(mut t,.ListTimelineEntries,list)?.items("entries").is_empty()
+        t.who.role = .Admin
+        t.who.actor = "ada"
+        let _ = request_move(mut t,"INC-1","RESOLVED","Restored")?
+        assert t.all("page")[0].text("status") == "RESOLVED"
+    }
+}
+
+test "a late poll records only the highest crossed threshold and destination references survive deletion" {
+    let t = trial_tx()
+    let dest = primary_on_call(mut t,"support")?
+    let w = monitored_incident(mut t,dest,true)?
+    let q = field("policy_id",dest.text("id"))
+    q.number("expected_version",1)
+    assert (try commit_test(mut t,.DeleteEscalationPolicy,q)).is_err()
+    t.now += 700
+    assert commit_test(mut t,.GetWorkItem,field("id_or_display_key",w.text("id")))?.child("work_item").flag("sla_breached")
+    assert t.all("page").is_empty() && t.all("timeline").is_empty()
+    let delta = run_deadlines(mut t,0)?
+    assert delta.num("deadline_events") == 2 && t.all("timeline").len() == 2
+    assert t.all("page").len() == 1 && t.all("page")[0].text("trigger_reason") == "sla_breached"
+}
+
+test "a staff edit can reach a breach before the next tick" {
+    let t = trial_tx()
+    let dest = primary_on_call(mut t,"support")?
+    let w = monitored_incident(mut t,dest,true)?
+    t.now += 100
+    let edit = field("work_item_id",w.text("id"))
+    edit.number("expected_version",1)
+    edit.set("title","Incident updated")
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    assert t.all("timeline").len() == 2 && t.all("page").len() == 1
+    assert run_deadlines(mut t,0)?.num("deadline_events") == 0
+    let before = std.json.encode(t.data)
+    assert (try commit_test(mut t,.UpdateWorkItem,edit)).is_err()
+    assert std.json.encode(t.data) == before
+}

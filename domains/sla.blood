@@ -14,145 +14,73 @@ priv fn sla_catalog(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         t.delete(kind, id)?
         return Doc {}
     }
-    let row = if id.is_empty() { id = t.id(kind); Doc {} } else { t.review(kind, id, q)? }
-    row.set("name", q.require("name")?)
-    if is_calendar {
-        row.merge(q, "iana_timezone weekly_windows_json holiday_iso_dates")
-        let _ = calendar(t, row)?
-    } else {
-        row.merge(q, "tier_code calendar_id valid_from valid_until target_rules pause_on_states breach_routing_spec_json")
-        if !row.text("calendar_id").is_empty() { let _ = t.get("calendar", row.text("calendar_id"))? }
-        if row.has("valid_until") && row.time("valid_until")? <= row.time("valid_from")? { fail invalid("invalid policy interval") }
-        let rules = row.read<Vec<Doc>>("target_rules")?
-        if rules.is_empty() { fail invalid("at least one target required") }
-        let seen = Set.new<str>()
-        for rule in rules {
-            let key = std.json.encode(rule.only("kind priority"))
-            if !seen.insert(key) || rule.num("priority") > 5 { fail invalid("invalid or duplicate target") }
-            let first = rule.num("response_target_secs")
-            let last = rule.num("resolution_target_secs")
-            if (first == 0 && last == 0) || first > 31536000 || last > 31536000 { fail invalid("target must be within a year") }
-        }
+    let creating = id.is_empty()
+    let row = if creating { id = t.id(kind); Doc {} } else { t.review(kind,id,q)? }
+    let name = q.require("name")?
+    for other in t.all(kind) {
+        if other.text("id") != id && std.text.lower(other.text("name")) == std.text.lower(name) { fail conflict("name in use") }
     }
-    field(kind, t.save(kind, id, row))
+    row.set("name",name)
+    if is_calendar {
+        row.merge(q,"iana_timezone weekly_windows_json holiday_iso_dates")
+        let _ = calendar(t,row)?
+    } else { set_service_targets(t,mut row,q)? }
+    if !creating { change_schedule(mut t,is_calendar,id,row)? }
+    field(kind,t.save(kind,id,row))
 }
 
 priv fn initialize_timers(t: Tx, mut w: Doc) fails { Fault } {
-    w.remove("sla_timers")
-    w.remove("sla_breached")
+    if !w.has("sla_policy_id") || t.who.role == .Requester {
+        let default_id = default_policy(t)?
+        if !default_id.is_empty() { w.set("sla_policy_id",default_id) }
+    }
     let id = w.text("sla_policy_id")
     if id.is_empty() { return }
-    let p = t.get("sla_policy", id)?
-    if p.time("valid_from")? > t.now || (p.has("valid_until") && p.time("valid_until")? <= t.now) { fail conflict("policy inactive") }
-    let selected = Doc {}
-    let score: u64 = 0
-    for rule in p.items("target_rules") {
-        let rank: u64 = 1
-        if !rule.text("kind").is_empty() {
-            if rule.text("kind") != w.text("kind") { continue }
-            rank += 2
-        }
-        if rule.num("priority") != 0 {
-            if rule.num("priority") != w.num("priority") { continue }
-            rank += 1
-        }
-        if rank > score { score = rank; selected = rule.clone() }
-    }
-    if score == 0 { fail invalid("no matching SLA target") }
-    let timers: Vec<Doc> = []
-    for metric in ["first_response", "resolution"] {
-        let target = selected.num(if metric == "first_response" { "response_target_secs" } else { "resolution_target_secs" })
-        if target > 0 {
-            let timer = field("metric_kind", metric)
-            timer.number("target_duration_secs", target)
-            timers.push(timer)
-        }
-    }
-    w.put("sla_timers", timers)
-    update_timers(t, mut w)?
+    let p = assigned_policy(t,id,true)?
+    seed_timers(mut w,p)?
+    update_timers(t,mut w)?
 }
 
+/// This path is also used by GetWorkItem, queue queries and usage
+/// statements. A projection has no authority to publish a milestone.
 priv fn update_timers(t: Tx, mut w: Doc) fails { Fault } {
     if !w.has("sla_timers") { return }
-    let p = t.get("sla_policy", w.text("sla_policy_id"))?
-    let c = calendar(t, if p.text("calendar_id").is_empty() { Doc {} } else { t.get("calendar", p.text("calendar_id"))? })?
-    let state = w.text("lifecycle_state")
-    let timers = w.items("sla_timers")
-    let breached = false
-    for i in 0..timers.len() {
-        let timer = timers[i].clone()
-        if timer.has("completed_at") { breached = breached || timer.flag("breached"); continue }
-        let target = timer.num("target_duration_secs")
-        let used = timer.num("accumulated_active_secs")
-        if timer.flag("clock_running") {
-            let start = timer.time("last_resumed_at")?
-            used += elapsed(c, start, t.now, 9223372036).used
-        }
-        timer.number("accumulated_active_secs", used)
-        timer.toggle("warned_75_pct", used * 100 >= target * 75)
-        timer.toggle("warned_90_pct", used * 100 >= target * 90)
-        timer.toggle("breached", used >= target)
-        breached = breached || used >= target
-        let completed = terminal(state) || (timer.text("metric_kind") == "first_response" && state == "IN_PROGRESS")
-        let running = !completed && !p.strings("pause_on_states").contains(state)
-        timer.toggle("clock_running", running)
-        if completed { timer.set("completed_at", stamp(t.now)) }
-        if running {
-            timer.set("last_resumed_at", stamp(t.now))
-            timer.remove("paused_at")
-            if used < target {
-                let forecast = elapsed(c, t.now, t.now + 315360000, target - used)
-                if forecast.used == target - used { timer.set("projected_breach_at", stamp(forecast.until)) }
-            }
-        } else {
-            if !timer.has("paused_at") { timer.set("paused_at", stamp(t.now)) }
-            if used < target { timer.remove("projected_breach_at") }
-        }
-        timers[i] = timer
-    }
-    w.toggle("sla_breached", breached)
-    w.put("sla_timers", timers)
+    let policy = assigned_policy(t,w.text("sla_policy_id"),false)?
+    let clock = assignment_clock(t,policy)?
+    let _ = project_deadlines(mut w,t.now,clock.calendar,clock)?
 }
 
-/// An idle poll does not invalidate a form's reviewed version. Time since
-/// last_resumed_at is still counted on the next threshold or operator edit.
-priv fn timer_milestone(before: Doc, after: Doc) -> bool {
-    let a = before.items("sla_timers")
-    let b = after.items("sla_timers")
-    if a.len() != b.len() { return true }
-    for i in 0..a.len() {
-        for key in ["warned_75_pct","warned_90_pct","breached","clock_running","projected_breach_at","completed_at"] {
-            if a[i].value(key) != b[i].value(key) { return true }
-        }
+/// Reopening resumes only the remaining resolution obligation. Keep the
+/// completion cursor so wall-clock rollback cannot add inactive time.
+priv fn resume_resolution(mut w: Doc) fails { Fault } {
+    if !w.has("sla_timers") { return }
+    let timers = w.read<Vec<ServiceTimer>>("sla_timers")?
+    for timer in mut timers {
+        if timer.metric_kind != .Resolution { continue }
+        timer.completed_at = ""
+        timer.clock_running = false
+        if !timer.breached { timer.projected_breach_at = "" }
     }
-    false
+    w.put("sla_timers",timers)
 }
 
-/// Advance suspended workflows from durable timestamps. Repeated ticks at
-/// the same instant are harmless. Schedule via the worker CLI or an RPC.
 priv fn tick(mut t: Tx) -> Doc fails { Fault } {
     let start = t.seq()
     tick_pages(mut t)?
+    let changes = t.seq() - start
+    let events = 0u64
     for item in t.all("work_item") {
         if !item.has("sla_timers") || terminal(item.text("lifecycle_state")) { continue }
         let w = item.clone()
-        update_timers(t, mut w)?
-        if timer_milestone(item,w) { let _ = t.save("work_item", w.text("id"), w) }
+        let delta = settle_deadlines(mut t,mut w,item.text("sla_policy_id"))?
+        if delta.changed {
+            let _ = t.save("work_item",w.text("id"),w)
+            changes += 1
+            events += delta.events.len()
+        }
     }
-    field("changes", t.seq() - start)
-}
-/// Reopening resumes the remaining resolution budget. The initial response
-/// remains complete and no inactive time belongs to the new interval.
-priv fn resume_resolution(mut w: Doc) {
-    if !w.has("sla_timers") { return }
-    let timers = w.items("sla_timers")
-    for i in 0..timers.len() {
-        let timer = timers[i].clone()
-        if timer.text("metric_kind") != "resolution" { continue }
-        timer.remove("completed_at")
-        timer.remove("projected_breach_at")
-        timer.toggle("clock_running",false)
-        timers[i] = timer
-    }
-    w.put("sla_timers",timers)
+    let result = field("changes",changes)
+    result.number("deadline_events",events)
+    result.number("journal_changes",t.seq()-start)
+    result
 }

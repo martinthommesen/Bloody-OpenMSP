@@ -1,0 +1,83 @@
+namespace openmsp
+
+@derive(Eq,Hash,Show,std.Json)
+pub struct DeadlineEvent {
+    pub metric: ServiceMetric
+    pub threshold: Threshold
+    pub active_seconds: u64
+    pub target_seconds: u64
+    pub due: str
+}
+
+priv struct TimerChange {
+    priv changed: bool = false
+    priv events: Vec<DeadlineEvent> = []
+}
+
+priv fn project_deadlines(mut w: Doc, now: u64, previous: Calendar, next: ServiceClock) -> TimerChange fails { Fault } {
+    let delta = TimerChange {}
+    let timers = w.read<Vec<ServiceTimer>>("sla_timers")?
+    let state = w.read<WorkStatus>("lifecycle_state")?
+    let overdue = false
+    for timer in mut timers {
+        let before = timer.clone()
+        if advance_timer(mut timer,state,now,previous,next)? is .Some(level) {
+            delta.events.push(DeadlineEvent {
+                metric:timer.metric_kind,threshold:level,active_seconds:timer.accumulated_active_secs,
+                target_seconds:timer.target_duration_secs,due:timer.projected_breach_at.clone()
+            })
+        }
+        if milestone(before,timer) { delta.changed = true }
+        if timer.breached { overdue = true }
+    }
+    w.toggle("sla_breached",overdue)
+    w.put("sla_timers",timers)
+    delta
+}
+
+/// A switch changes future hours, pauses and routing. New targets apply
+/// only when assigning an obligation for the first time.
+priv fn settle_deadlines(mut t: Tx, mut w: Doc, prior: str) -> TimerChange fails { Fault } {
+    let next_id = w.text("sla_policy_id")
+    let assigning = next_id != prior
+    if !w.has("sla_timers") && next_id.is_empty() { return TimerChange {} }
+    let p = assigned_policy(t,next_id,assigning)?
+    if !w.has("sla_timers") { seed_timers(mut w,p)? }
+    let clock = assignment_clock(t,p)?
+    let delta = if assigning && !prior.is_empty() {
+        let previous = assignment_clock(t,assigned_policy(t,prior,false)?)?
+        project_deadlines(mut w,t.now,previous.calendar,clock)?
+    } else if assigning {
+        project_deadlines(mut w,t.now,calendar(t,Doc {})?,clock)?
+    } else { project_deadlines(mut w,t.now,clock.calendar,clock)? }
+    publish_deadlines(mut t,w,p,delta.events)?
+    delta
+}
+
+priv fn settle_current(mut t: Tx, mut w: Doc) fails { Fault } {
+    let policy = w.text("sla_policy_id")
+    let _ = settle_deadlines(mut t,mut w,policy)?
+}
+
+/// A calendar or pause edit closes affected intervals in the same commit
+/// as the edit. A later tick must never bill old hours at the new rate.
+priv fn change_schedule(mut t: Tx, is_calendar: bool, id: str, row: Doc) fails { Fault } {
+    let old = t.get(if is_calendar { "calendar" } else { "sla_policy" },id)?
+    let keys = if is_calendar { "iana_timezone weekly_windows_json holiday_iso_dates" } else { "calendar_id pause_on_states" }
+    if old.only(keys).ordered() == row.only(keys).ordered() { return }
+    for w in t.all("work_item") {
+        if !w.has("sla_timers") || terminal(w.text("lifecycle_state")) { continue }
+        let policy_id = w.text("sla_policy_id")
+        if policy_id.is_empty() || (!is_calendar && policy_id != id) { continue }
+        let policy = assigned_policy(t,policy_id,false)?
+        if is_calendar && policy.text("calendar_id") != id { continue }
+        let before = assignment_clock(t,policy)?
+        let next = if is_calendar {
+            ServiceClock { calendar:calendar(t,row)?,pauses:before.pauses.clone() }
+        } else { assignment_clock(t,row)? }
+        let item = w.clone()
+        let delta = project_deadlines(mut item,t.now,before.calendar,next)?
+        publish_deadlines(mut t,item,if is_calendar { policy } else { row },delta.events)?
+        let _ = t.save("work_item",w.text("id"),item)
+    }
+}

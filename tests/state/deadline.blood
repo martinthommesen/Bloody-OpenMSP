@@ -1,0 +1,94 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeadlineModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DeadlineCase {
+    priv status: WorkStatus = .Open
+    priv used: u64 = 0
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ClockAction { Open, Hold, Resolve, TickNow, TickOne }
+
+impl verify.Named<ClockAction> for DeadlineModel {
+    fn action_name(_m: Self,a: ClockAction) -> str { std.text.show(a) }
+}
+
+priv fn duration_matches(t: Tx, s: DeadlineCase) -> bool fails { Fault } {
+    let w = live_work(t,work_by_ref(t,"INC-1")?)?
+    let timers = w.items("sla_timers")
+    if w.text("lifecycle_state") != s.status.code() || timers.len() != 1 { return false }
+    let timer = timers[0]
+    if timer.num("accumulated_active_secs") != s.used || timer.num("target_duration_secs") != 20 ||
+        timer.flag("clock_running") != (s.status == .Open) || timer.has("paused_at") != (s.status == .Held) ||
+        timer.has("completed_at") != (s.status == .Resolved) || timer.flag("warned_75_pct") != (s.used >= 15) ||
+        timer.flag("warned_90_pct") != (s.used >= 18) || w.flag("sla_breached") != (s.used == 20) { return false }
+    if s.used < 20 && s.status == .Open {
+        if timer.time("projected_breach_at")? != t.now + (20 - s.used) { return false }
+    }
+    if s.used < 20 && s.status != .Open && timer.has("projected_breach_at") { return false }
+    true
+}
+
+/// Reach each representative with real transitions, then restore its
+/// partition before crossing one more edge. A resolved interval carries
+/// forward on reopening, without charging the time spent closed.
+priv fn clock_step(s: DeadlineCase, a: ClockAction) -> DeadlineCase fails { Fault } {
+    let t = trial_tx()
+    let broken = DeadlineCase { broken:true }
+    let policy = service_target(mut t,"Desk",20,"")?
+    let _ = service_ticket(mut t,policy.text("id"))?
+    let _ = run_deadlines(mut t,s.used)?
+    if s.status != .Open {
+        let _ = request_move(mut t,"INC-1",s.status.code(),"Planned")?
+        t.now += 120
+    }
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot) ?? return broken
+    if !duration_matches(t,s)? { return broken }
+    let next = s
+    match a {
+        .Open | .Hold | .Resolve => {
+            let to = if a == .Open { WorkStatus.Open } else if a == .Hold { WorkStatus.Held } else { WorkStatus.Resolved }
+            let legal = s.status != to && !(s.status == .Resolved && to == .Held)
+            let ok = (try request_move(mut t,"INC-1",to.code(),"Follow up")).is_ok()
+            if ok != legal { return broken }
+            if !legal && snapshot != std.json.encode(t.data) { return broken }
+            if legal { next.status = to }
+        }
+        .TickNow | .TickOne => {
+            let seconds = if a == .TickOne && s.used < 20 { 1u64 } else { 0u64 }
+            if s.status == .Open { next.used += seconds }
+            let changed = next.used != s.used && (next.used == 15 || next.used == 18 || next.used == 20)
+            let delta = run_deadlines(mut t,seconds)?
+            if delta.num("changes") != (if changed { 1 } else { 0 }) || delta.num("deadline_events") != delta.num("changes") {
+                return broken
+            }
+            if !changed && snapshot != std.json.encode(t.data) { return broken }
+        }
+    }
+    if duration_matches(t,next)? { next } else { broken }
+}
+
+impl verify.Model<DeadlineCase,ClockAction> for DeadlineModel {
+    fn init(_m: Self,mut out: Vec<DeadlineCase>) { out.push(DeadlineCase {}) }
+    fn actions(_m: Self,_s: DeadlineCase,mut out: Vec<ClockAction>) {
+        for a in ClockAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: DeadlineCase,a: ClockAction) -> Option<DeadlineCase> {
+        .Some(clock_step(s,a) ?? DeadlineCase { broken:true })
+    }
+    fn check(_m: Self,s: DeadlineCase,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("obligation",.Custom("unexpected time, move, alert or revision"))) }
+    }
+}
+
+test "model: twenty active seconds survive holds, closure, reopening and quiet polling" {
+    let spec = verify.spec<DeadlineModel,DeadlineCase,ClockAction>(DeadlineModel {})
+    let run = spec.try_explore(.{ name:"deadline",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 63 && run.space.generated_edges() == 315
+}

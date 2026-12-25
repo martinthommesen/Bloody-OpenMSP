@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct TargetRule {
+    @std.Json(omit_empty: true) pub kind: Option<WorkKind> = .None
+    pub priority: u64 = 0
+    pub response_target_secs: u64 = 0
+    pub resolution_target_secs: u64 = 0
+}
+
+@derive(Copy,Eq,Hash)
+priv struct TargetSelector {
+    priv kind: Option<WorkKind>
+    priv priority: u64
+}
+
+priv fn pause_states(p: Doc) -> Vec<WorkStatus> fails { Fault } {
+    if !p.has("pause_on_states") { return [.Held,.Pending,.WaitingCustomer,.AwaitingClientInfo,.AwaitingClientSignOff] }
+    let pauses = p.read<Vec<WorkStatus>>("pause_on_states")?
+    let seen = Set.new<WorkStatus>()
+    for state in pauses {
+        if state.terminal() || !seen.insert(state) { fail invalid("duplicate or terminal pause state") }
+    }
+    pauses
+}
+
+priv fn policy_active(p: Doc, at: u64) -> bool fails { Fault } {
+    p.time("valid_from")? <= at && (!p.has("valid_until") || at < p.time("valid_until")?)
+}
+
+priv fn assigned_policy(t: Tx, id: str, assigning: bool) -> Doc fails { Fault } {
+    if id.is_empty() { return Doc {} }
+    let p = t.get("sla_policy",id)?
+    if assigning && !policy_active(p,t.now)? { fail conflict("policy inactive") }
+    p
+}
+
+priv fn default_policy(t: Tx) -> str fails { Fault } {
+    for p in t.all("sla_policy") {
+        if p.flag("default_for_new_work") && policy_active(p,t.now)? { return p.require("id")? }
+    }
+    ""
+}
+
+priv fn validate_default(t: Tx, p: Doc) fails { Fault } {
+    let start = p.time("valid_from")?
+    let end = if p.has("valid_until") { p.time("valid_until")? } else { 9223372037u64 }
+    if start >= end { fail invalid("invalid policy interval") }
+    if !p.flag("default_for_new_work") { return }
+    for other in t.all("sla_policy") {
+        if !other.flag("default_for_new_work") || other.text("id") == p.text("id") { continue }
+        if other.time("valid_from")? < end && (!other.has("valid_until") || other.time("valid_until")? > start) {
+            fail conflict("another default policy covers that period")
+        }
+    }
+}
+
+priv fn set_service_targets(t: Tx, mut p: Doc, q: Doc) fails { Fault } {
+    p.merge(q,"target_rules pause_on_states valid_from valid_until")
+    if !p.has("valid_from") { p.set("valid_from",stamp(t.now)) }
+    for key in ["calendar_id","tier_code","escalation_policy_id"] {
+        if q.has(key) { p.set(key,q.read<str>(key)?.trim()) }
+    }
+    if q.has("page_at") { p.put("page_at",q.read<Threshold>("page_at")?) }
+    if q.has("default_for_new_work") { p.toggle("default_for_new_work",q.read<bool>("default_for_new_work")?) }
+    validate_default(t,p)?
+    if !p.text("calendar_id").is_empty() { let _ = t.get("calendar",p.text("calendar_id"))? }
+    if !p.text("escalation_policy_id").is_empty() { let _ = t.get("policy",p.text("escalation_policy_id"))? }
+    let rules = p.read<Vec<TargetRule>>("target_rules")?
+    if rules.is_empty() { fail invalid("at least one target required") }
+    let seen = Set.new<TargetSelector>()
+    let fallback = false
+    for rule in rules {
+        let key = TargetSelector { kind:rule.kind,priority:rule.priority }
+        if !seen.insert(key) || rule.priority > 5 { fail invalid("invalid or duplicate target") }
+        if rule.kind.is_none() && rule.priority == 0 { fallback = true }
+        let first = rule.response_target_secs
+        let last = rule.resolution_target_secs
+        if (first == 0 && last == 0) || first > 31536000 || last > 31536000 { fail invalid("target must be within a year") }
+    }
+    if p.flag("default_for_new_work") && !fallback { fail invalid("a default policy needs an unrestricted rule") }
+    p.put("target_rules",rules)
+    p.put("pause_on_states",pause_states(p)?)
+}
+
+priv fn target_rule(policy: Doc, w: Doc) -> TargetRule fails { Fault } {
+    let kind = w.read<WorkKind>("kind")?
+    let selected = TargetRule {}
+    let score = 0u64
+    for rule in policy.read<Vec<TargetRule>>("target_rules")? {
+        let rank = 1u64
+        if rule.kind is .Some(filter) {
+            if filter != kind { continue }
+            rank += 2
+        }
+        if rule.priority != 0 {
+            if rule.priority != w.num("priority") { continue }
+            rank += 1
+        }
+        if rank > score { score = rank; selected = rule }
+    }
+    if score == 0 { fail invalid("no matching SLA target") }
+    selected
+}
+
+priv fn seed_timers(mut w: Doc, policy: Doc) fails { Fault } {
+    let target = target_rule(policy,w)?
+    let timers: Vec<ServiceTimer> = []
+    if target.response_target_secs > 0 {
+        timers.push(ServiceTimer { metric_kind:.FirstResponse, target_duration_secs:target.response_target_secs })
+    }
+    if target.resolution_target_secs > 0 {
+        timers.push(ServiceTimer { metric_kind:.Resolution, target_duration_secs:target.resolution_target_secs })
+    }
+    w.put("sla_timers",timers)
+}

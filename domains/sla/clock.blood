@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum ServiceMetric { FirstResponse, Resolution }
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum Threshold { Warning, Urgent, Breached }
+
+pub fn Threshold.percent(level: Threshold) -> u64 {
+    match level { .Warning => 75, .Urgent => 90, .Breached => 100 }
+}
+
+/// A committed cursor and active seconds reconstruct an interval after
+/// restart. Only business time from the previous schedule can be charged.
+@derive(std.Json,Eq,Show)
+pub struct ServiceTimer {
+    pub metric_kind: ServiceMetric
+    pub target_duration_secs: u64
+    pub accumulated_active_secs: u64 = 0
+    pub clock_running: bool = false
+    pub warned_75_pct: bool = false
+    pub warned_90_pct: bool = false
+    pub breached: bool = false
+    @std.Json(omit_empty: true) pub last_resumed_at: str = ""
+    @std.Json(omit_empty: true) pub paused_at: str = ""
+    @std.Json(omit_empty: true) pub completed_at: str = ""
+    @std.Json(omit_empty: true) pub projected_breach_at: str = ""
+}
+
+priv struct ServiceClock {
+    priv calendar: Calendar
+    priv pauses: Vec<WorkStatus>
+}
+
+priv fn assignment_clock(t: Tx, policy: Doc) -> ServiceClock fails { Fault } {
+    let id = policy.text("calendar_id")
+    let source = if id.is_empty() { Doc {} } else { t.get("calendar",id)? }
+    ServiceClock { calendar:calendar(t,source)?,pauses:pause_states(policy)? }
+}
+
+priv fn clock_cursor(timer: ServiceTimer, now: u64) -> u64 fails { Fault } {
+    if timer.last_resumed_at.is_empty() { return now }
+    field("cursor",timer.last_resumed_at).time("cursor")?
+}
+
+/// One step can cross several thresholds after downtime. Record all
+/// crossed levels but emit only the most urgent unreported one.
+priv fn claim_level(mut timer: ServiceTimer) -> Option<Threshold> {
+    let used = timer.accumulated_active_secs * 100
+    let target = timer.target_duration_secs
+    if timer.breached { return .None }
+    if used >= target * 100 {
+        timer.warned_75_pct = true
+        timer.warned_90_pct = true
+        timer.breached = true
+        if timer.completed_at.is_empty() { return .Some(.Breached) }
+    }
+    if !timer.clock_running { return .None }
+    if used >= target * 90 && !timer.warned_90_pct {
+        timer.warned_75_pct = true
+        timer.warned_90_pct = true
+        return .Some(.Urgent)
+    }
+    if used >= target * 75 && !timer.warned_75_pct {
+        timer.warned_75_pct = true
+        return .Some(.Warning)
+    }
+    .None
+}
+
+priv fn advance_timer(mut timer: ServiceTimer, state: WorkStatus, now: u64, previous: Calendar, next: ServiceClock) -> Option<Threshold> fails { Fault } {
+    if !timer.completed_at.is_empty() { return .None }
+    let from = clock_cursor(timer,now)?
+    let instant = std.num.max(from,now)
+    if timer.clock_running { timer.accumulated_active_secs += elapsed(previous,from,instant,9223372036).used }
+    let completed = state.terminal() || (timer.metric_kind == .FirstResponse && state == .InProgress)
+    let running = !completed && !next.pauses.contains(state)
+    timer.clock_running = running
+    timer.last_resumed_at = stamp(instant)
+    if completed { timer.completed_at = stamp(instant) }
+    if running || completed { timer.paused_at = "" }
+    else if timer.paused_at.is_empty() { timer.paused_at = stamp(instant) }
+    let target = timer.target_duration_secs
+    if timer.accumulated_active_secs < target {
+        timer.projected_breach_at = ""
+        if running {
+            let left = target - timer.accumulated_active_secs
+            let horizon = std.num.min(instant + 315360000,9223372036)
+            let forecast = elapsed(next.calendar,instant,horizon,left)
+            if forecast.used == left { timer.projected_breach_at = stamp(forecast.until) }
+        }
+    } else if timer.projected_breach_at.is_empty() {
+        timer.projected_breach_at = stamp(instant)
+    }
+    claim_level(mut timer)
+}
+
+/// An idle poll leaves operator versions unchanged. The uncommitted part
+/// of the running interval is recomputed from the same durable cursor.
+priv fn milestone(before: ServiceTimer, after: ServiceTimer) -> bool {
+    before.warned_75_pct != after.warned_75_pct || before.warned_90_pct != after.warned_90_pct ||
+        before.breached != after.breached || before.clock_running != after.clock_running ||
+        before.completed_at != after.completed_at || before.projected_breach_at != after.projected_breach_at
+}
