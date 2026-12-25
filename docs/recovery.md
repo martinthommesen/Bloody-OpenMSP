@@ -47,13 +47,14 @@ The reporting principal can record evidence. The next `Tick` independently check
 | Evidence | Result | Next action |
 | --- | --- | --- |
 | Successful, `CONVERGED`, exact target and observed revision within the dispatch window | `RESOLVED` | Check the resolution, trace and notifications. |
+| Verified convergence while another execution holds a diagnostic read lease | `REPORTED` | Let the read finish or its lease expire. The next eligible tick rechecks the evidence. The original dispatch deadline still applies. |
 | Successful, `WAITING_CHANGE` and a change reference | `WAITING_CHANGE` | Keep the ticket open until an independent check confirms restoration. |
 | Successful without a recovery observation or with late convergence | `NEEDS_VERIFICATION` | Verify the current service before resolving. |
 | Lost or uncertain operation | Action in `REVIEW` | An independent administrator uses `ReconcileAgentAction` after checking provider records. Never blindly dispatch again. |
 | Definitive failure or cancelled execution | No automatic resolution | Review the provider result before considering another plan. |
 | A reviewed fact changed or a transition guard rejected the change | `BLOCKED` | Inspect the reason. Review the latest ticket, alarms and authority before proposing another change. |
 
-Open the execution in **Automation** to confirm a pending change or missing observation. **Confirm recovery** requires an administrator independent of the requester, proposer, worker and person who recorded the outcome. Supply the observed revision, evidence reference and explanation. The form pins both current versions and the target. The same command, `ConfirmIncidentRecovery`, requires an idempotency key. A stale form fails without changing the incident. Cancel an obsolete execution before proposing a new plan.
+Open the execution in **Automation** to confirm a pending change or missing observation. **Confirm recovery** requires an administrator independent of the requester, proposer, worker and person who recorded the outcome. Supply the observed revision, evidence reference and explanation. The form pins both current versions and the target. `ConfirmIncidentRecovery` accepts the incident ID or display key in `work_item_id`. It requires `expected_work_version`, `expected_version` for the action and an idempotency key. If a separate diagnostic read is still running, retry after it finishes. An unresolved mutation blocks settlement until reviewed. A stale form fails without changing the incident. Cancel an obsolete execution before proposing a new plan.
 
 Resolution closes the execution, clears pinned active alarms, resolves linked pages, settles the service clock, appends a service-owned trace frame and queues notifications in the same transaction. A blocked attempt leaves the incident, pages, alarms and timers untouched by recovery. Ordinary timer processing still runs. The dispatch receipt remains available even if verification fails.
 
