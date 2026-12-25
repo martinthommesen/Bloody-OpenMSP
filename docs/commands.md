@@ -33,6 +33,12 @@ For keyed writes, choose a fresh string of 1 to 200 UTF-8 bytes with no surround
 
 Authorization and consistency checks still run. Work records must remain visible. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store currently retains receipts for the life of the partition.
 
+## Rename a tenant sub-unit
+
+Use `ListSubUnits` to find the stable ID and revision. Pass `sub_unit_id`, the target `slug`, `name` and `expected_version` to `UpsertSubUnit`. A different owner of the requested slug or a stale revision returns 409 and preserves both rows. Include `expected_version` on `DeleteSubUnit` to reject a stale deletion.
+
+With no ID, the slug selects the row. An unknown slug creates a sub-unit only when no expected version is supplied. Team updates require the team ID and version.
+
 ## Trace a request
 
 ```text
