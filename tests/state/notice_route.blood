@@ -1,0 +1,105 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct NoticeRouteModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoutingEdit { Keep, Remove, Replace, WrongTenant, InvalidUrl, Restrict, RetireResponder, Expire, Policy, Stale }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RouteCase {
+    priv edit: RoutingEdit = .Keep
+    priv sending: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RouteAction { Reserve, Edit(RoutingEdit) }
+
+impl verify.Named<RouteAction> for NoticeRouteModel {
+    fn action_name(_m: Self,a: RouteAction) -> str { std.text.show(a) }
+}
+
+priv fn route_case(s: RouteCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let p = pager_fixture(mut t)?
+    let team = t.all("team")[0].clone()
+    let id = team.require("paging_subscription_id")?
+    let first = if s.sending { pager_claim(mut t,id)?.child("delivery") } else { Doc {} }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return false
+    let revoked = true
+    match s.edit {
+        .Expire => { t.now += 10 }
+        .Restrict => {
+            let q = field("work_item_id",p.text("work_item_id"))
+            q.set("visibility","MSP_INTERNAL")
+            q.number("expected_version",1)
+            let _ = commit_test(mut t,.UpdateWorkItem,q)?
+            t.who.role = .Client
+            if !commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages").is_empty() { return false }
+            t.who.role = .Admin
+        }
+        .RetireResponder => { let _ = t.save("user","first",field("active",false)) }
+        _ => {
+            let q = team.only("slug display_name")
+            q.set("team_id",team.text("id"))
+            q.number("expected_version",team.num("version"))
+            match s.edit {
+                .Keep => { q.set("display_name","Renamed"); revoked = false }
+                .Remove => q.set("paging_webhook","")
+                .Replace => q.set("paging_webhook","https://next.test/events")
+                .WrongTenant => q.set("paging_webhook_secret_ref_uri","openbao://tenants/other/events")
+                .InvalidUrl => q.set("paging_webhook","http://example.test")
+                .Policy => q.put("paging_delivery_policy",field("max_attempts",2u64))
+                .Stale => q.number("expected_version",99)
+                _ => return false
+            }
+            let result = commit_test(mut t,.UpsertTeam,q) catch {
+                _ => return (s.edit is .WrongTenant | .InvalidUrl | .Stale) && before == std.json.encode(t.data)
+            }
+            if s.edit is .WrongTenant | .InvalidUrl | .Stale { return false }
+            let next = result.child("team").text("paging_subscription_id")
+            if (id == next) == revoked { return false }
+            if !next.is_empty() && id != next && !pager_claim(mut t,next)?.flag("idle") { return false }
+        }
+    }
+    let already_sent = s.sending && (s.edit is .Expire | .RetireResponder)
+    if s.sending {
+        let reply = pager_reply(mut t,first,200)?
+        // A completed external call may have reached its original
+        // recipient. Expiry cannot recall it. A new claim is forbidden.
+        if (reply == "delivered") != (!revoked || already_sent) { return false }
+    }
+    let result = pager_claim(mut t,id)?
+    if result.flag("idle") != (s.sending || revoked) { return false }
+    if revoked && !already_sent && listed_page(mut t,p.text("id"))?.text("delivery_status") != "CANCELLED" { return false }
+    if s.edit is .Replace | .Policy {
+        let _ = acknowledge_page(mut t,p,false)?
+        let current = t.get("team",team.text("id"))?.require("paging_subscription_id")?
+        if pager_claim(mut t,current)?.flag("idle") || !pager_claim(mut t,id)?.flag("idle") { return false }
+    }
+    true
+}
+
+impl verify.Model<RouteCase,RouteAction> for NoticeRouteModel {
+    fn init(_m: Self,mut out: Vec<RouteCase>) { out.push(RouteCase {}) }
+    fn actions(_m: Self,_s: RouteCase,mut out: Vec<RouteAction>) {
+        out.push(.Reserve)
+        for kind in RoutingEdit.values() { out.push(.Edit(kind)) }
+    }
+    fn step(_m: Self,s: RouteCase,a: RouteAction) -> Option<RouteCase> {
+        let next = s
+        match a { .Reserve => next.sending = !s.sending, .Edit(value) => next.edit = value }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RouteCase,mut errors: Vec<verify.FailureId>) {
+        if !(route_case(s) ?? false) { errors.push(verify.FailureId.invariant("page destinations",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: team route replacement cannot retarget pending or reserved notifications" {
+    let spec = verify.spec<NoticeRouteModel,RouteCase,RouteAction>(NoticeRouteModel {})
+    let run = spec.try_explore(.{ name:"notification ownership",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 220
+}

@@ -21,155 +21,24 @@ priv fn paging(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let id = q.text("${kind}_id")
     if !id.is_empty() { let _ = t.review(kind, id, q)? }
     if t.op is .DeleteEscalationPolicy | .DeleteOnCallSchedule {
-        if !schedule && (try t.find("sla_policy","escalation_policy_id",id)).is_ok() { fail conflict("policy is a deadline destination") }
-        if schedule {
-            if (try t.find("coverage", "schedule_id", id)).is_ok() { fail conflict("schedule has overrides") }
-            for p in t.all("policy") {
-                for step in p.items("steps") { if step.text("target_id") == id { fail conflict("schedule in use") } }
-            }
-        }
-        for p in t.all("page") {
-            if p.text("escalation_policy_id") == id && p.text("status") == "TRIGGERED" { fail conflict("policy in use") }
-        }
-        t.delete(kind, id)?
+        review_retirement(t,schedule,id)?
+        t.delete(kind,id)?
         return Doc {}
     }
     let team = q.require("team_id")?
-    let _ = t.get("team", team)?
-    let _ = q.require("name")?
-    let row = q.only("team_id name")
+    let _ = t.get("team",team)?
+    if !id.is_empty() && t.get(kind,id)?.text("team_id") != team { fail conflict("create a new destination when changing team") }
+    let name = q.require("name")?
+    for existing in t.all(kind) {
+        if existing.text("id") != id && existing.text("team_id") == team &&
+            std.text.lower(existing.text("name")) == std.text.lower(name) { fail conflict("name in use") }
+    }
+    let row = field("team_id",team)
+    row.set("name",name)
     if schedule {
         row.set("iana_timezone", q.text("iana_timezone"))
         row.put("layers", save_layers(t, q)?)
-    } else {
-        let steps = q.read<Vec<Doc>>("steps")?
-        if steps.is_empty() || steps.len() > 100 || q.num("repeat_cycles") > 100 { fail invalid("invalid escalation size") }
-        for i in 0..steps.len() {
-            let s = steps[i].clone()
-            let delay = s.num("delay_seconds")
-            if (i == 0) != (delay == 0) || delay > 86400 { fail invalid("first delay must be zero, subsequent delays 1 to 86400") }
-            if s.has("step_number") && s.num("step_number") != i + 1 { fail invalid("steps must be in sequence") }
-            s.number("step_number", i + 1)
-            match s.text("target_kind") {
-                "schedule" => if t.get("schedule", s.text("target_id"))?.text("team_id") != team { fail invalid("schedule belongs to another team") }
-                "subject" => if !available(t, s.text("target_id")) { fail invalid("responder unavailable") }
-                "team_lead" => { s.set("target_id", team) }
-                _ => fail invalid("invalid target")
-            }
-            steps[i] = s
-        }
-        row.put("steps", steps)
-        row.merge(q, "repeat_cycles auto_trigger_max_priority trigger_on_sla_warning final_step_timeout_seconds")
-        if row.num("final_step_timeout_seconds") > 86400 { fail invalid("timeout too large") }
-    }
+    } else { configure_steps(t,mut row,team,q)? }
     if id.is_empty() { id = t.id(kind) }
-    field(kind, t.save(kind, id, row))
-}
-
-priv fn responder(t: Tx, step: Doc) -> str fails { Fault } {
-    let id = step.text("target_id")
-    if step.text("target_kind") == "schedule" { return roster(t, t.get("schedule", id)?, t.now)?.text("primary_responder_pseudonym_id") }
-    if step.text("target_kind") == "team_lead" {
-        let members = t.get("team", id)?.child("members")
-        for actor in members.fields.keys_view() { if members.flag(actor) && available(t, actor) { return actor.clone() } }
-        return ""
-    }
-    if available(t, id) { id } else { "" }
-}
-
-priv fn escalate(mut t: Tx, mut p: Doc) fails { Fault } {
-    let policy = p.child("policy")
-    let steps = policy.items("steps")
-    if steps.is_empty() { fail conflict("missing pinned policy") }
-    let i = p.num("current_step")
-    if i == steps.len() {
-        if p.num("current_cycle") > policy.num("repeat_cycles") {
-            p.set("status", "EXHAUSTED")
-            return
-        }
-        i = 0
-        p.number("current_cycle", p.num("current_cycle") + 1)
-    }
-    let actor = responder(t, steps[i])?
-    let delay = if i + 1 < steps.len() { steps[i + 1].num("delay_seconds") } else { policy.num("final_step_timeout_seconds") }
-    p.number("current_step", i + 1)
-    p.number("deadline", t.now + (if delay == 0 { 300 } else { delay }))
-    p.set("current_responder_pseudonym_id", actor)
-    p.set("delivery_status", if actor.is_empty() { "UNAVAILABLE" } else { "QUEUED" })
-    if !actor.is_empty() {
-        let notice = field("page_id", p.text("id"))
-        notice.set("responder", actor)
-        notice.set("status", "PENDING")
-        notice.set("team_id", p.text("team_id"))
-        let _ = t.add("notification", notice)
-    }
-}
-
-priv fn incident_pages(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .ListIncidentPages {
-        let statuses = q.strings("statuses")
-        let rows = t.all("page").filter { p => (statuses.is_empty() || statuses.contains(p.text("status"))) && t.visible(p) }
-        return page("pages", rows, q)?
-    }
-    if t.op == .AcknowledgeIncidentPage {
-        let p = t.get("page", q.require("page_id")?)?
-        if !t.visible(p) { fail denied() }
-        if q.has("expected_version") { p.check_version(q)? }
-        if p.text("status") == "RESOLVED" { fail conflict("page resolved") }
-        if q.flag("resolve") {
-            p.set("status", "RESOLVED")
-            p.set("resolved_at", stamp(t.now))
-        } else {
-            p.set("status", "ACKNOWLEDGED")
-            p.set("acknowledged_at", stamp(t.now))
-            p.set("acknowledged_by_pseudonym_id", t.who.actor)
-        }
-        p.set("note", tokenize(t, q.text("note")))
-        return field("page", t.save("page", p.text("id"), p))
-    }
-    let policy = t.get("policy", q.require("escalation_policy_id")?)?
-    let team = t.get("team", policy.text("team_id"))?
-    if (q.has("expected_policy_version") && policy.num("version") != q.num("expected_policy_version")) ||
-        (q.has("expected_team_version") && team.num("version") != q.num("expected_team_version")) { fail conflict("page target changed") }
-    let p = q.only("work_item_id alarm_id escalation_policy_id summary trigger_reason")
-    if p.has("work_item_id") {
-        let w = work_by_ref(t, p.text("work_item_id"))?
-        if terminal(w.text("lifecycle_state")) { fail conflict("work ended") }
-        p.set("work_item_id", w.text("id"))
-        p.set("visibility", w.text("visibility"))
-    } else if p.has("alarm_id") {
-        if t.get("alarm", p.text("alarm_id"))?.text("alarm_state") == "CLEARED" { fail conflict("alarm cleared") }
-        p.set("visibility", "TENANT_INTERNAL")
-    } else { fail invalid("work item or alarm required") }
-    open_page(mut t,policy,move p)?
-}
-
-priv fn open_page(mut t: Tx, policy: Doc, move p: Doc) -> Doc fails { Fault } {
-    for old in t.all("page") {
-        if matches(old, p, "work_item_id alarm_id escalation_policy_id") && among(old.text("status"), "TRIGGERED ACKNOWLEDGED") {
-            let reused = field("page", old)
-            reused.toggle("reused_active_page", true)
-            return reused
-        }
-    }
-    let id = t.id("page")
-    p.set("id", id)
-    p.set("team_id", policy.text("team_id"))
-    p.set("status", "TRIGGERED")
-    p.set("triggered_at", stamp(t.now))
-    p.number("current_cycle", 1)
-    p.number("pinned_policy_version", policy.num("version"))
-    p.put("policy", policy)
-    escalate(mut t, mut p)?
-    field("page", t.save("page", id, p))
-}
-
-priv fn tick_pages(mut t: Tx) fails { Fault } {
-    for old in t.all("page") {
-        if old.text("status") == "TRIGGERED" && old.num("deadline") <= t.now {
-            let p = old.clone()
-            escalate(mut t, mut p)?
-            let _ = t.save("page", p.text("id"), p)
-        }
-    }
+    field(kind,t.save(kind,id,row))
 }
