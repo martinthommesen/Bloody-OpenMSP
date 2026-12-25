@@ -45,7 +45,7 @@ Read the [work lifecycle guide](docs/work.md) for status changes, holds and reop
 
 ## Run background work
 
-[Run a worker](docs/worker.md) for [service deadlines](docs/deadlines.md), order fulfillment and subscription delivery. Start with `./openmsp worker worker.json --once`. Without approved peers it runs only local work.
+[Run a worker](docs/worker.md) for [service deadlines](docs/deadlines.md), [on-call response](docs/on-call.md), order fulfillment and subscription delivery. Start with `./openmsp worker worker.json --once`. Without approved peers it runs only local work.
 
 ## Connect remotely
 
