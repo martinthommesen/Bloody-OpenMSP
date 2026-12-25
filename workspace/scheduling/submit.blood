@@ -1,0 +1,137 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum PlanTab { Desk, Rotations, Escalations, Calendars, Targets }
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum PlanAction {
+    SaveRotation, RemoveRotation, SaveOverride, RemoveOverride,
+    SaveEscalation, RemoveEscalation, SaveCalendar, RemoveCalendar,
+    SaveTarget, RemoveTarget, SendPage
+}
+
+priv struct PlanCommand {
+    priv operation: Operation
+    priv tab: PlanTab
+    priv input: Doc
+}
+
+priv fn plan_method(action: PlanAction) -> Operation {
+    match action {
+        .SaveRotation => .UpsertOnCallSchedule
+        .RemoveRotation => .DeleteOnCallSchedule
+        .SaveOverride => .CreateOnCallOverride
+        .RemoveOverride => .DeleteOnCallOverride
+        .SaveEscalation => .UpsertEscalationPolicy
+        .RemoveEscalation => .DeleteEscalationPolicy
+        .SaveCalendar => .UpsertBusinessCalendar
+        .RemoveCalendar => .DeleteBusinessCalendar
+        .SaveTarget => .UpsertSlaPolicy
+        .RemoveTarget => .DeleteSlaPolicy
+        .SendPage => .TriggerIncidentPage
+    }
+}
+
+priv fn plan_tab(action: PlanAction) -> PlanTab {
+    match action {
+        .SaveRotation | .RemoveRotation | .SaveOverride | .RemoveOverride => .Rotations
+        .SaveEscalation | .RemoveEscalation => .Escalations
+        .SaveCalendar | .RemoveCalendar => .Calendars
+        .SaveTarget | .RemoveTarget => .Targets
+        .SendPage => .Desk
+    }
+}
+
+priv fn plan_key(tab: PlanTab) -> str {
+    match tab {
+        .Rotations => "schedule_id"
+        .Escalations => "policy_id"
+        .Calendars => "calendar_id"
+        .Targets => "sla_policy_id"
+        .Desk => "page_id"
+    }
+}
+
+priv fn plan_action(who: Principal,form: Doc) -> PlanAction fails { Fault } {
+    let action = form.read<PlanAction>("action")?
+    if !who.allows(plan_method(action).route().access) { fail denied() }
+    action
+}
+
+priv fn plan_command(who: Principal,form: Doc) -> PlanCommand fails { Fault } {
+    let action = plan_action(who,form)?
+    let operation = plan_method(action)
+    let tab = plan_tab(action)
+    let q = Doc {}
+    match action {
+        .SendPage => {
+            let route = form.require("route")?.split(".")
+            if route.len() != 3 || route[0].is_empty() { fail invalid("Choose a paging policy.") }
+            q.set("escalation_policy_id",route[0])
+            q.number("expected_policy_version",plan_number(route[1],"policy version")?)
+            q.number("expected_team_version",plan_number(route[2],"team version")?)
+            q.set("summary",form.require("summary")?)
+            let work = form.text("work_item_id").trim()
+            if !form.text("other_work").trim().is_empty() {
+                if !work.is_empty() { fail invalid("Choose one work item.") }
+                work = form.require("other_work")?
+            }
+            let alarm = form.text("alarm_id")
+            if work.is_empty() == alarm.is_empty() { fail invalid("Choose one open alert or enter one work item.") }
+            if !work.is_empty() { q.set("work_item_id",work) } else { q.set("alarm_id",alarm) }
+        }
+        .SaveOverride | .RemoveOverride => {
+            q.number("expected_schedule_version",plan_number(form.require("version")?,"rotation version")?)
+            if action == .SaveOverride {
+                q.set("schedule_id",form.require("id")?)
+                let manual = form.text("responder").trim()
+                let listed = form.text("listed_responder").trim()
+                if manual.is_empty() == listed.is_empty() { fail invalid("Choose one covering responder.") }
+                q.set("responder_pseudonym_id",if manual.is_empty() { listed } else { manual })
+                q.set("starts_at",plan_instant(form.require("starts_at")?)?)
+                q.set("ends_at",plan_instant(form.require("ends_at")?)?)
+                q.set("reason",form.text("reason").trim())
+            } else { q.set("override_id",form.require("id")?) }
+        }
+        _ => {
+            let remove = action is .RemoveRotation | .RemoveEscalation | .RemoveCalendar | .RemoveTarget
+            if remove || !form.text("id").is_empty() || !form.text("version").is_empty() {
+                q.set(plan_key(tab),form.require("id")?)
+                q.number("expected_version",plan_number(form.require("version")?,"record version")?)
+            }
+            if !remove {
+                q.set("name",form.require("name")?)
+                let rows = plan_count(form)?
+                match tab {
+                    .Rotations => save_rotation_input(mut q,form,rows)?
+                    .Escalations => save_escalation_input(mut q,form,rows)?
+                    .Calendars => save_calendar_input(mut q,form,rows)?
+                    .Targets => save_target_input(mut q,form,rows)?
+                    .Desk => fail invalid("Unknown editor.")
+                }
+            }
+        }
+    }
+    PlanCommand { operation,tab,input:q }
+}
+
+priv fn planning_submit(s: Server,c: ViewContext) -> http.Response needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    // Adding an editor row is an in-memory preview. Keep the user's original
+    // revision and let the command boundary own the only persistent write.
+    if c.query.has("append") {
+        let action = plan_action(c.person,c.query)?
+        if !(action is .SaveRotation | .SaveEscalation | .SaveCalendar | .SaveTarget) { fail invalid("No rows to add.") }
+        let count = plan_count(c.query)?
+        if count >= PLAN_ROW_LIMIT { fail invalid("This editor supports up to $PLAN_ROW_LIMIT rows.") }
+        let next = c.clone()
+        next.query.put("tab",plan_tab(action))
+        next.query.set("edit",param(c.query,"id","new"))
+        next.query.set("rows","${count+1}")
+        return render_page(s,next)?
+    }
+    let cmd = plan_command(c.person,c.query)?
+    let _ = commit_form(s,c,cmd.operation,cmd.input)?
+    redirect(plan_url(c,cmd.tab))
+}

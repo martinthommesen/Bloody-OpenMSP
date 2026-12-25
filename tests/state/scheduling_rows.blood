@@ -1,0 +1,129 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ScheduleEditorModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EditorKind { Rotation, Escalation, Calendar, Targets }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EditorChange { Both, First, Second, NoneLeft, ZeroRows, TooMany, Malformed, Overflow, WrongToggle }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EditorCase {
+    priv kind: EditorKind = .Rotation
+    priv change: EditorChange = .Both
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EditorStep { Pick(EditorKind), Edit(EditorChange) }
+
+impl verify.Named<EditorStep> for ScheduleEditorModel {
+    fn action_name(_m: Self,a: EditorStep) -> str { std.text.show(a) }
+}
+
+priv fn two_rows(mut t: Tx,kind: EditorKind) -> Doc fails { Fault } {
+    let form = match kind {
+        .Rotation => parse(r#"{"action":"save_rotation","iana_timezone":"UTC","r0_members":"Jo\r\nLee","r0_hours":"24","r0_handoff":"8","r0_start":"2027-01-15T08:00","r1_members":"Sam","r1_hours":"168","r1_handoff":"7","r1_start":"2027-01-14T07:00:32"}"#)?
+        .Escalation => parse(r#"{"action":"save_escalation","repeat_cycles":"3","final":"65","final_unit":"seconds","auto_priority":"2","include_unassigned":"on","trigger_on_sla_warning":"on","r0_target":"team_lead","r1_target":"subject","r1_subject":"Jo","r1_delay":"1","r1_delay_unit":"hours"}"#)?
+        .Calendar => parse(r#"{"action":"save_calendar","iana_timezone":"UTC","holidays":"2027-01-18\r\n2027-05-17","r0_day5":"on","r0_start":"21:00","r0_end":"02:00","r1_day1":"on","r1_day2":"on","r1_start":"07:00","r1_end":"24:00"}"#)?
+        .Targets => parse(r#"{"action":"save_target","tier_code":"First","page_at":"warning","valid_from":"2027-01-15T08:00","valid_until":"2027-04-01T08:00:05","pause_HELD":"on","r0_priority":"0","r0_response":"1","r0_response_unit":"minutes","r0_resolution":"2","r0_resolution_unit":"days","r1_kind":"PROBLEM","r1_priority":"1","r1_response":"119","r1_response_unit":"seconds","r1_resolution":"0","r1_resolution_unit":"minutes"}"#)?
+    }
+    if kind is .Rotation | .Escalation {
+        let team = commit_test(mut t,.UpsertTeam,parse(r#"{"slug":"ops","display_name":"Operations"}"#)?)?.child("team")
+        form.set("team_id",team.require("id")?)
+    }
+    form.set("rows","2")
+    form.set("name","Plan")
+    form
+}
+
+priv fn change_editor(mut form: Doc,s: EditorCase) {
+    match s.change {
+        .Both => {}
+        .First => form.set("r1_remove","on")
+        .Second => form.set("r0_remove","on")
+        .NoneLeft => { form.set("r0_remove","on"); form.set("r1_remove","on") }
+        .ZeroRows => form.set("rows","0")
+        .TooMany => form.set("rows","101")
+        .WrongToggle => form.set("r1_remove","false")
+        .Malformed => match s.kind {
+            .Rotation => form.set("r0_start","2027-01-15T25:00")
+            .Escalation => form.set("r1_target","invalid")
+            .Calendar => form.set("holidays","not-a-date")
+            .Targets => form.set("valid_until","2027-01-12T08:00")
+        }
+        .Overflow => match s.kind {
+            .Rotation => form.set("r1_hours","8761")
+            .Escalation => form.set("r1_delay","18446744073709551615")
+            .Calendar => form.set("r1_end","24:01")
+            .Targets => form.set("r0_resolution","18446744073709551615")
+        }
+    }
+}
+
+priv fn check_editor(s: EditorCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let form = two_rows(mut t,s.kind)?
+    change_editor(mut form,s)
+    let before = std.json.encode(t.data)
+    let valid = s.change is .Both | .First | .Second
+    let command = plan_command(t.who,form) ?? return !valid && std.json.encode(t.data) == before
+    let response = commit_test(mut t,command.operation,command.input) ?? return !valid && std.json.encode(t.data) == before
+    if !valid { return false }
+    let key = match s.kind {
+        .Rotation => "schedule"
+        .Escalation => "policy"
+        .Calendar => "calendar"
+        .Targets => "sla_policy"
+    }
+    let row = response.child(key)
+    let fields = plan_fields(command.tab,row)?
+    if fields.num("rows") != (if s.change == .Both { 2u64 } else { 1u64 }) { return false }
+    fields.set("action",form.require("action")?)
+    let edit = plan_command(t.who,fields)?
+    if edit.operation != command.operation || edit.input.num("expected_version") != 1 { return false }
+    let saved = commit_test(mut t,edit.operation,edit.input)?.child(key)
+    if saved.num("version") != 2 { return false }
+    if s.kind == .Targets {
+        let change = plan_fields(.Targets,saved)?
+        change.set("action","save_target")
+        change.set("valid_until","")
+        let clear = plan_command(t.who,change)?
+        let conflict = clear.input.clone()
+        conflict.set("valid_until",saved.require("valid_until")?)
+        let current = std.json.encode(t.data)
+        if (try commit_test(mut t,clear.operation,conflict)).is_ok() || current != std.json.encode(t.data) { return false }
+        if commit_test(mut t,clear.operation,clear.input)?.child("sla_policy").has("valid_until") { return false }
+    }
+    // Compare persisted configuration, including the actual typed rules,
+    // hidden seconds and the ordering of every retained row.
+    for metadata in ["version","updated_at"] { row.remove(metadata); saved.remove(metadata) }
+    row.ordered() == saved.ordered()
+}
+
+impl verify.Model<EditorCase,EditorStep> for ScheduleEditorModel {
+    fn init(_m: Self,mut out: Vec<EditorCase>) { out.push(EditorCase {}) }
+    fn actions(_m: Self,_s: EditorCase,mut out: Vec<EditorStep>) {
+        for kind in EditorKind.values() { out.push(.Pick(kind)) }
+        for change in EditorChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: EditorCase,a: EditorStep) -> Option<EditorCase> {
+        let next = s
+        match a {
+            .Pick(value) => next.kind = value
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EditorCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_editor(s) ?? false) { errors.push(verify.FailureId.invariant("ScheduleEditor",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: ordered scheduling rows round trip and malformed, empty or excessive edits fail atomically" {
+    let spec = verify.spec<ScheduleEditorModel,EditorCase,EditorStep>(ScheduleEditorModel {})
+    let run = spec.try_explore(.{name:"ScheduleEditor",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 468
+}
