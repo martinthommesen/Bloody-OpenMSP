@@ -113,7 +113,7 @@ priv fn observe_delivery(server: Server, worker: Worker) -> Cycle needs { std.sy
     provide { ConfirmDuringDelivery(server) } { run_cycle(worker)? }
 }
 
-priv fn expired_notice(in_flight: bool = false,timers: bool = false) -> bool fails { Fault } {
+priv fn expired_notice(in_flight: bool = false,timers: bool = false,another: bool = false) -> bool fails { Fault } {
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys,SyntheticProvider } {
         let s = transport_fixture("/accounting/worker.db")?
         let peer = WorkerPeer {
@@ -132,17 +132,99 @@ priv fn expired_notice(in_flight: bool = false,timers: bool = false) -> bool fai
         work.set("assigned_team_id",saved.text("id"))
         let _ = test_owner(s,.CreateWorkItem,work)?
         if !in_flight { std.sys.Clock.sleep(std.time.nanos(1000000000)) }
+        if another {
+            work.set("title","Still valid")
+            let _ = test_owner(s,.CreateWorkItem,work)?
+        }
         let profile = WorkerProfile { tenant_id:"acme",actor:"events",orders:false,timers,actions:false,max_per_cycle:1,peers:[peer] }
         let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile }
         let first = if in_flight { observe_delivery(s,worker)? } else { run_cycle(worker)? }
         let repeat = run_cycle(worker)?
         let entries = worker_events(s)?
+        if another && !(entries.len() == 2 && entries[1].text("status") == "delivered" &&
+            entries[1].num("attempt_count") == 1 && first.delivered == 1 && repeat.delivered == 0) { return false }
         !entries.is_empty() && entries[0].num("attempt_count") == (if in_flight { 1 } else { 0 }) && entries[0].text("status") == "cancelled" &&
-            first.cancelled == 1 && repeat.cancelled == 0 && (timers || first.delivered == 0)
+            first.cancelled == 1 && repeat.cancelled == 0 && (another || timers || first.delivered == 0)
     }
 }
 
 test "a worker reports stale notices cancelled before dispatch exactly once" {
     assert expired_notice()?
     assert expired_notice(true)?
+    assert expired_notice(false,false,true)?
+}
+
+test "a rejected calendar handoff leaves the incident version usable for an eligible change" {
+    let t = trial_tx()
+    let policy = service_target(mut t,"Initial",900,"")?
+    let change = parse(r#"{"name":"Changes","target_rules":[{"kind":"CHANGE","resolution_target_secs":120}]}"#)?
+    let restricted = commit_test(mut t,.UpsertSlaPolicy,change)?.child("sla_policy").require("id")?
+    let other = service_target(mut t,"Next",1500,"")?
+    let item = service_ticket(mut t,policy.require("id")?)?
+    let read = field("id_or_display_key",item.require("id")?)
+    let before = commit_test(mut t,.GetWorkItem,read)?.ordered()
+    let seq = t.seq()
+    let new_ticket = try service_ticket(mut t,restricted)
+    assert new_ticket is .Err(e) && e.status == 400
+    let edit = field("work_item_id",item.require("id")?)
+    edit.number("expected_version",item.num("version"))
+    edit.set("sla_policy_id",restricted)
+    let reassigned = try commit_test(mut t,.UpdateWorkItem,edit)
+    assert reassigned is .Err(e) && e.status == 400
+    assert seq == t.seq() && commit_test(mut t,.GetWorkItem,read)?.ordered() == before
+    edit.set("sla_policy_id",other.require("id")?)
+    let changed = commit_test(mut t,.UpdateWorkItem,edit)?.child("work_item")
+    assert changed.num("version") == item.num("version")+1 && changed.text("sla_policy_id") == other.text("id")
+    assert changed.items("sla_timers")[0].num("target_duration_secs") == 900
+}
+test "a retired lease expires even if the worker polls only an unrelated active route" {
+    let t = trial_tx()
+    let old = webhook_ticket(mut t)?
+    let original = pickup(mut t,old)?.child("delivery")
+    t.who.role = .Admin
+    let query = field("subscription_id",old)
+    let _ = commit_test(mut t,.UnregisterHubSubscription,query)?
+    let active = webhook_ticket(mut t)?
+    t.now += 60
+    let current = pickup(mut t,active)?
+    assert current.num("cancelled_deliveries") == 1 && current.child("delivery").text("subscription_id") == active
+    let attempted = try commit_test(mut t,.CompleteDelivery,delivery_report(original,502))
+    assert attempted.is_err()
+    let confirmed = commit_test(mut t,.CompleteDelivery,delivery_report(current.child("delivery"),204))?
+    assert confirmed.text("status") == "delivered"
+    let seq = t.seq()
+    assert pickup(mut t,active)?.flag("idle") && pickup(mut t,old)?.flag("idle")
+    assert t.seq() == seq
+    t.who.role = .Admin
+    let events = commit_test(mut t,.ListWebhookDeliveries,query)?.items("deliveries")
+    assert events.len() == 1 && events[0].text("status") == "cancelled" && events[0].num("attempt_count") == 1
+}
+
+test "worker registrations agree on accepted API codes before and after the next ticket" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,SyntheticProvider,TestWorkerKeys } {
+        let s = transport_fixture("/worker/registrations.db")?
+        let worker = worker_fixture(s,worker_endpoint())?
+        let registration = test_owner(s,.RegisterHubSubscription,hub_input("  TMF621 "))?.child("subscription")
+        assert registration.text("tmf_api_code") == "TMF621"
+        let other = test_owner(s,.RegisterHubSubscription,hub_input("TMF638"))?.child("subscription")
+        let query = field("tmf_api_code","TMF621")
+        let saved = test_owner(s,.ListHubSubscriptions,query)?
+        let matches = saved.items("subscriptions")
+        assert matches.len() == 2 && matches[1].ordered() == registration.ordered()
+        let bad = try test_owner(s,.RegisterHubSubscription,hub_input("TMF999"))
+        assert bad is .Err(e) && e.status == 400
+        assert test_owner(s,.ListHubSubscriptions,query)?.ordered() == saved.ordered()
+        let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"New ticket"}"#)?
+        let _ = test_owner(s,.CreateWorkItem,ticket)?
+        for i in 0..matches.len() {
+            let filter = field("subscription_id",matches[i].require("id")?)
+            let events = test_owner(s,.ListWebhookDeliveries,filter)?.items("deliveries")
+            assert events.len() == (if i == 0 { 2 } else { 1 })
+        }
+        let filter = field("subscription_id",other.require("id")?)
+        assert test_owner(s,.ListWebhookDeliveries,filter)?.items("deliveries").is_empty()
+        worker.profile.orders = false
+        assert run_cycle(worker)?.delivered == 2
+        assert run_cycle(worker)?.delivered == 0
+    }
 }
