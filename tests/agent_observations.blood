@@ -74,3 +74,75 @@ test "local impact cannot record success for an unsupported expected revision" {
     assert local_lookup_input("not-current")?
     assert local_lookup_input("")?
 }
+
+test "an approval resume removes a now hidden ticket without rewriting the original decision" {
+    let t = agent_fixture()?
+    let a = submitted_action(mut t)?
+    t.who = Principal { tenant:"acme",actor:"client",role:.Client }
+    let selection = field<Vec<str>>("subscribed_collections",["APPROVALS"])
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,selection)?
+    assert snap.items("approvals").len() == 1
+    let resume = selection.clone()
+    resume.toggle("resume_snapshot",true)
+    resume.put("cursors",snap.items("cursors"))
+    t.who.role = .Admin
+    let edit = parse(r#"{"work_item_id":"INC-1","expected_version":1,"visibility":"MSP_INTERNAL"}"#)?
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    t.who.role = .Client
+    let before = t.seq()
+    let update = commit_test(mut t,.StreamDeltas,resume)?
+    assert update.has("approvals") && update.items("approvals").is_empty()
+    assert commit_test(mut t,.BootstrapSyncSnapshot,selection)?.items("approvals").is_empty()
+    assert t.seq() == before && t.get("approval",a.text("id"))?.ordered() == a.ordered()
+}
+
+test "trace replay after a serialized restart retains the first nanosecond instant and sequence" {
+    let t = agent_fixture()?
+    t.who.role = .Worker
+    let q = field("agent_execution_id",t.all("execution")[0].text("id"))
+    let frame = parse(r#"{"phase":"collect","summary":"Sample","frame_id":"abc","timestamp":"2025-03-10T13:30:45.100Z"}"#)?
+    q.put<Vec<Doc>>("frames",[frame.clone()])
+    let _ = commit_test(mut t,.AppendAgentTraceFrames,q)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data))?
+    let before = t.seq()
+    for when in ["2025-03-10T14:30:45.100+01:00","2025-03-10T13:30:45.100000001Z","2025-03-10T13:30:45.900Z","2025-03-10T13:30:46.100Z"] {
+        t.who.role = .Worker
+        frame.set("timestamp",when)
+        q.put<Vec<Doc>>("frames",[frame.clone()])
+        let write = try commit_test(mut t,.AppendAgentTraceFrames,q)
+        if when.ends_with("+01:00") { assert write.is_ok() }
+        else { assert write is .Err(e) && e.status == 409 }
+        t.who.role = .Admin
+        let stream = commit_test(mut t,.StreamAgentTrace,q)?
+        assert t.seq() == before && stream.num("latest_step_index") == 1 && stream.items("frames").len() == 1
+        let saved = std.time.parse_rfc3339(stream.items("frames")[0].require("timestamp")?)?
+        assert saved.ns == std.time.parse_rfc3339("2025-03-10T13:30:45.100Z")?.ns
+    }
+}
+
+test "local discovery rejects revision and extra input in one tenant before completing once" {
+    let t = agent_fixture()?
+    t.who.role = .Worker
+    let intent = field("agent_execution_id",t.all("execution")[0].text("id"))
+    intent.put("mcp_tool_name",AgentTool.Discover)
+    let before = std.json.encode(t.data)
+    for key in ["revision","parameters"] {
+        let input = ActionInput { target_uris:["sid:db"] }
+        if key == "revision" { input.expected_revision = "v1" }
+        else { input.parameters = field("extra","value") }
+        intent.put("tool_input",input)
+        intent.set("idempotency_key",key)
+        let refused = try commit_test(mut t,.EvaluateAgentAction,intent)
+        assert refused is .Err(e) && e.status == 400
+        assert before == std.json.encode(t.data)
+    }
+    intent.set("idempotency_key","only-targets")
+    intent.put("tool_input",ActionInput { target_uris:["sid:db"] })
+    let result = commit_test(mut t,.EvaluateAgentAction,intent)?
+    let ref = field("agent_action_id",result.require("agent_action_id")?)
+    let claimed = commit_test(mut t,.ClaimAgentAction,ref)?
+    assert !claimed.has("lease") && claimed.child("action").text("status") == "SUCCEEDED"
+    let done = t.seq()
+    assert !commit_test(mut t,.ClaimAgentAction,ref)?.flag("has_action")
+    assert done == t.seq() && t.all("action").len() == 1
+}

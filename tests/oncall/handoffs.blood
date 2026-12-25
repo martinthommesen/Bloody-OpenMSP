@@ -109,18 +109,105 @@ priv fn departed_responder(disable: bool,restore: bool) -> bool fails { Fault } 
         if current_shift(mut t,id,at)?.text("primary_responder_pseudonym_id") != "manual-backup" { return false }
     }
     let _ = commit_test(mut t,.DeleteUser,ref)?
-    if (try commit_test(mut t,.GetUser,ref)).is_ok() || current_shift(mut t,id,at)?.text("primary_responder_pseudonym_id") != "manual-backup" { return false }
-    if restore && commit_test(mut t,.ProvisionUser,person)?.text("id") != user { return false }
+    let gone = try commit_test(mut t,.GetUser,ref)
+    if !(gone is .Err(e) && e.code == "not_found") { return false }
+    if current_shift(mut t,id,at)?.text("primary_responder_pseudonym_id") != "manual-backup" { return false }
     let policy = parse(r#"{"name":"Priority","auto_trigger_max_priority":1}"#)?
     policy.set("team_id",team)
     policy.put<Vec<EscalationStep>>("steps",[EscalationStep { target_kind:.Schedule,target_id:id }])
     let _ = commit_test(mut t,.UpsertEscalationPolicy,policy)?
     let _ = priority_case(mut t,team,1,false)?
-    let pages = t.all("page")
-    pages.len() == 1 && pages[0].text("current_responder_pseudonym_id") == (if restore { user.clone() } else { "manual-backup" })
+    let pages = commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages")
+    if pages.len() != 1 || pages[0].text("current_responder_pseudonym_id") != "manual-backup" { return false }
+    if !restore { return true }
+    if commit_test(mut t,.ProvisionUser,person)?.text("id") != user { return false }
+    let incident = priority_case(mut t,team,1,false)?
+    let query = field("work_item_id",incident.require("id")?)
+    let next = commit_test(mut t,.ListIncidentPages,query)?.items("pages")
+    next.len() == 1 && next[0].text("current_responder_pseudonym_id") == user &&
+        listed_page(mut t,pages[0].text("id"))?.text("current_responder_pseudonym_id") == "manual-backup"
 }
 
 test "withdrawn directory responders stay unavailable to schedules and escalation until explicitly reprovisioned" {
     assert departed_responder(true,false)?
     assert departed_responder(false,true)?
+}
+
+priv fn morning_roster(mut t: Tx,daily: bool) -> Doc fails { Fault } {
+    t.now = field("at","2026-11-01T10:00:00Z").time("at")?
+    let q = daily_input(mut t)?
+    let layer = q.items("layers")[0].clone()
+    if !daily { layer.remove("rotation_interval_hours") }
+    layer.set("effective_from","2026-10-24T07:00:00Z")
+    layer.number("handoff_hour_local",7)
+    q.put<Vec<Doc>>("layers",[layer])
+    q
+}
+
+test "weekly and daily schedules keep their original owner after a rejected interval edit" {
+    for daily in [false,true] {
+        let t = trial_tx()
+        let q = morning_roster(mut t,daily)?
+        let schedule = commit_test(mut t,.UpsertOnCallSchedule,q)?.child("schedule")
+        let id = schedule.require("id")?
+        assert schedule.items("layers")[0].num("rotation_interval_hours") == (if daily { 24 } else { 168 })
+        let then = field("at","2026-10-25T08:00:00Z").time("at")?
+        let original = current_shift(mut t,id,then)?
+        assert original.text("primary_responder_pseudonym_id") == (if daily { "b" } else { "a" })
+        let before = commit_test(mut t,.ListOnCallSchedules,Doc {})?.ordered()
+        q.set("schedule_id",id)
+        q.number("expected_version",1)
+        for raw in ["-24","\"weekly\"","0","0.5","9000"] {
+            let layer = q.items("layers")[0].clone()
+            let values = parse("{\"rotation_interval_hours\":$raw}")?
+            layer.merge(values,"rotation_interval_hours")
+            q.put<Vec<Doc>>("layers",[layer])
+            let refused = try commit_test(mut t,.UpsertOnCallSchedule,q)
+            assert refused is .Err(e) && e.status == 400
+            assert commit_test(mut t,.ListOnCallSchedules,Doc {})?.ordered() == before
+            assert current_shift(mut t,id,then)?.ordered() == original.ordered()
+            assert rotation_interval(raw,0)?
+        }
+    }
+}
+
+test "failed overrides leave history intact and valid coverage controls paging up to the exclusive end" {
+    let t = trial_tx()
+    let input = morning_roster(mut t,true)?
+    let id = commit_test(mut t,.UpsertOnCallSchedule,input)?.child("schedule").require("id")?
+    let old = field("at","2026-10-25T08:00:00Z").time("at")?
+    let scheduled = commit_test(mut t,.ListOnCallSchedules,Doc {})?.ordered()
+    let prior = commit_test(mut t,.ListOnCallOverrides,Doc {})?.ordered()
+    let cover = field("schedule_id",id)
+    cover.number("expected_schedule_version",1)
+    cover.set("reason","Handoff coverage")
+    cover.set("responder_pseudonym_id","cover")
+    cover.set("starts_at",stamp(t.now+1))
+    cover.set("ends_at",stamp(t.now+60))
+    for missing in ["starts_at","ends_at","equal"] {
+        let invalid = cover.clone()
+        if missing == "equal" { invalid.set("starts_at",cover.require("ends_at")?) }
+        else { invalid.remove(missing) }
+        let result = try commit_test(mut t,.CreateOnCallOverride,invalid)
+        assert result is .Err(e) && e.status == 400
+        assert commit_test(mut t,.ListOnCallSchedules,Doc {})?.ordered() == scheduled
+        assert commit_test(mut t,.ListOnCallOverrides,Doc {})?.ordered() == prior
+        assert current_shift(mut t,id,old)?.text("primary_responder_pseudonym_id") == "b"
+    }
+    let _ = commit_test(mut t,.CreateOnCallOverride,cover)?
+    let now = t.now
+    for seconds in [0u64,1,59,60] {
+        let expected = if seconds > 0 && seconds < 60 { "cover" } else { "a" }
+        assert current_shift(mut t,id,now+seconds)?.text("primary_responder_pseudonym_id") == expected
+    }
+    let policy = field("name","Primary")
+    let team = input.require("team_id")?
+    policy.set("team_id",team)
+    policy.number("auto_trigger_max_priority",1)
+    policy.put<Vec<EscalationStep>>("steps",[EscalationStep { target_kind:.Schedule,target_id:id }])
+    let _ = commit_test(mut t,.UpsertEscalationPolicy,policy)?
+    t.now += 1
+    let _ = priority_case(mut t,team,1,false)?
+    let pages = commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages")
+    assert pages.len() == 1 && pages[0].text("current_responder_pseudonym_id") == "cover"
 }
