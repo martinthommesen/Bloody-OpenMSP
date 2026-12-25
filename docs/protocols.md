@@ -12,7 +12,7 @@ Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_second
 | `/scim/v2/Users`, `/scim/v2/Groups` | GET list, POST provision |
 | `/scim/v2/Users/{id}`, `/scim/v2/Groups/{id}` | GET, PUT replacement, PATCH operations, DELETE |
 
-The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. User names are independent of primary email addresses. External user identity is immutable. A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
+The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. User names are independent of primary email addresses. Only an explicit `emails` attribute supplies contact information. Omitting it in a PUT clears the address. A configuration probe validates a scoped token without opening individual profiles. External user identity is immutable. A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
 
 Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Combine with `and`, `or`, `not` and parentheses. The [filter compiler](../domains/scim_filter.blood) rejects unsupported paths or operators, length above 4096 bytes and nesting beyond 32. There is no bulk endpoint, password storage, nested groups or general SCIM extension processing.
 
@@ -23,6 +23,8 @@ POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For e
 ```json
 {"specversion":"1.0","source":"urn:monitor:site-a","type":"network.unavailable","id":"event-42","subject":"sid:link-oslo","data":{"severity":"major","summary":"Link down"}}
 ```
+
+Omitting `data.severity` selects warning. Explicit values must be known. In descending order the accepted labels are `critical|p1|page`, `major|high|error|p2`, `minor|medium|p3`, `warning|warn|low|p4|p5`, `indeterminate` and `cleared|ok|resolved`. Unknown values return 400 without an alarm or notification.
 
 A successful ingestion returns 202 and an alarm id. A retry from the same principal with the same source and event id reuses its receipt. A different payload that changes the command with the same id conflicts. To clear the condition, send a **new** event id, retain the source and subject and set `data.cleared` to true. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
 
