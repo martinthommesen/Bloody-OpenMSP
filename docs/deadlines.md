@@ -48,7 +48,7 @@ At 75%, 90% and 100% the thresholds are `warning`, `urgent` and `breached`. A la
 
 Use `escalation_policy_id` to select a destination on the SLA policy. Otherwise the alphabetically first opted-in policy on the assigned team receives the page. Enable this with `trigger_on_sla_warning` on the team's escalation policy. Unassigned work needs an explicit destination. `page_at` defaults to `urgent`. The highest simultaneous threshold supplies a single page. Existing triggered or acknowledged pages for the same work and policy are reused.
 
-`Tick` reports `changes` for scheduled page actions and changed work, `deadline_events` for crossings and `journal_changes` for all associated writes, including queued hub deliveries. A page counts once even if it produces both a notification and an external delivery. A staff edit can also publish a crossing. Reading an item or generating usage computes current elapsed time without consuming an alert.
+`Tick` reports `changes` for scheduled page actions and changed work, `deadline_events` for crossings and `journal_changes` for all associated writes, including queued hub deliveries. A page counts once even if it produces both a notification and an external delivery. A staff edit can also publish a crossing. Reading an item or generating usage computes current elapsed time without consuming an alert. [Monthly usage](usage.md#explain-a-month-end-breach) assigns excess seconds to the UTC month in which they elapsed.
 
 ## Change the behavior
 

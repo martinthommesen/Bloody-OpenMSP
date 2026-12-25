@@ -1,0 +1,133 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HistoricalMeterModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EvidenceAt { Before, Boundary, After }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MeterFact {
+    SeatDeactivated, SeatActivated, SeatDeleted, SeatErased,
+    ResourceRetire, ResourceDiscover, Downgrade, Upgrade, Trace, Execution(AutonomyTier)
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MeterCase {
+    priv fact: MeterFact
+    priv instant: EvidenceAt = .Before
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MeterAction { Move(EvidenceAt), Restart }
+
+impl verify.Named<MeterAction> for HistoricalMeterModel {
+    fn action_name(_m: Self,a: MeterAction) -> str { std.text.show(a) }
+}
+
+priv fn exercise_meter(s: MeterCase) -> bool fails { Fault } {
+    let t = billing_tx()
+    let before = s.instant == .Before
+    let at = match s.instant { .Before => FEB_1 - 1, .Boundary => FEB_1, .After => FEB_1 + 1 }
+    let key = ""
+    let early: u64 = 0
+    let late: u64 = 0
+    match s.fact {
+        .SeatDeactivated | .SeatActivated | .SeatDeleted | .SeatErased => {
+            let id = billing_seat(mut t,"",s.fact != .SeatActivated)?.require("id")?
+            t.now = at
+            match s.fact {
+                .SeatDeleted => { let _ = commit_test(mut t,.DeleteUser,field("id",id))? }
+                .SeatErased => {
+                    let q = field("subject_pseudonym_id",id)
+                    q.number("expected_profile_version",1)
+                    q.set("gdpr_request_reference","case-1")
+                    let _ = commit_test(mut t,.EraseSubjectPii,q)?
+                }
+                _ => { let _ = billing_seat(mut t,id,s.fact == .SeatActivated)? }
+            }
+            key = "active_subject_seats"
+            let active = s.fact == .SeatActivated
+            early = if before == active { 1 } else { 0 }
+            late = if active { 1 } else { 0 }
+        }
+        .ResourceRetire | .ResourceDiscover => {
+            let retire = s.fact == .ResourceRetire
+            if retire { billing_observation(mut t,"sid:test")? }
+            t.now = at
+            billing_observation(mut t,"sid:test",retire)?
+            if !retire { billing_observation(mut t,"sid:test")? }
+            key = "discovered_sid_resources_count"
+            early = if retire || before { 1 } else { 0 }
+            late = if !retire || s.instant == .After { 1 } else { 0 }
+        }
+        .Downgrade | .Upgrade => {
+            let priority = if s.fact == .Downgrade { 1u64 } else { 4 }
+            let item = billable_ticket(mut t,priority)?
+            t.now = at
+            let _ = billing_priority(mut t,item,5-priority)?
+            key = "p1_p2_incidents_count"
+            early = if priority == 1 { 1 } else { 0 }
+        }
+        .Trace => {
+            let _ = billable_ticket(mut t,3)?
+            let id = billing_execution(mut t,.Observe)?
+            t.now = at
+            for i in 0..2 { billing_trace(mut t,id,"one",stamp(at),r#"{"prompt_tokens":125,"completion_tokens":50}"#)? }
+            key = "llm_prompt_tokens_total"
+            early = if before { 125 } else { 0 }
+            late = 125-early
+        }
+        .Execution(tier) => {
+            let _ = billable_ticket(mut t,3)?
+            t.now = at
+            let _ = billing_execution(mut t,tier)?
+            key = "agent_executions_total"
+            early = if before { 1 } else { 0 }
+            late = 1-early
+        }
+    }
+    t.now = MAR_1
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let jan = monthly_statement(mut t,"2026-01")?
+    let feb = monthly_statement(mut t,"2026-02")?
+    if jan.num(key) != early || feb.num(key) != late { return false }
+    if s.fact is .Execution(tier) {
+        let bill = if before { jan } else { feb }
+        let low = if tier.rank() == 1 || tier.rank() == 2 { 1u64 } else { 0 }
+        let high = if tier.rank() > 2 { 1u64 } else { 0 }
+        if bill.num("agent_tier0_tier1_count") != low || bill.num("agent_tier2_tier3_autonomous_count") != high { return false }
+    }
+    if s.fact == .Trace {
+        if jan.num("llm_completion_tokens_total") != (if before { 50 } else { 0 }) ||
+            feb.num("llm_completion_tokens_total") != (if before { 0 } else { 50 }) { return false }
+    }
+    verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<MeterCase,MeterAction> for HistoricalMeterModel {
+    fn init(_m: Self,mut out: Vec<MeterCase>) {
+        let cases: Vec<MeterFact> = [.SeatDeactivated,.SeatActivated,.SeatDeleted,.SeatErased,
+            .ResourceRetire,.ResourceDiscover,.Downgrade,.Upgrade,.Trace]
+        for fact in cases { out.push(MeterCase { fact }) }
+        for tier in AutonomyTier.values() { out.push(MeterCase { fact:.Execution(tier) }) }
+    }
+    fn actions(_m: Self,_s: MeterCase,mut out: Vec<MeterAction>) {
+        for at in EvidenceAt.values() { out.push(.Move(at)) }
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: MeterCase,a: MeterAction) -> Option<MeterCase> {
+        let next = s
+        match a {
+            .Move(at) => next.instant = at
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MeterCase,mut errors: Vec<verify.FailureId>) {
+        if !(exercise_meter(s) ?? false) {
+            errors.push(verify.FailureId.invariant("historical metering",.Custom(std.text.show(s))))
+        }
+    }
+}
