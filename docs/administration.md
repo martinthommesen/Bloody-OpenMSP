@@ -34,7 +34,9 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 | `GetTenant`, `ListAuthorizedTenants` | Only the owner and the active tenant's administrators see privileged settings. Other users receive the tenant identity, status, version, timestamps and public branding. Single reads also return `provider_name`. |
 | `UpdateTenant` | Supply `tenant_id` and `expected_version`. The typed `white_label_config` contains `brand_name`, `accent` and `custom_domain`. Use a lowercase accent. A suspended tenant administrator cannot submit or replay a change. |
 | `ListTeams` | Filter by `team_id`. Administrators may include `member_page` with `page_size` and `offset` to receive the team's `roster.members` and `roster.page` in place of raw membership and paging configuration. |
-| `SetTeamMember` | Supply `team_id`, `subject_pseudonym_id` and the team's `expected_version`. Use Boolean `is_lead`, `remove` or `create_only`. Each accepted change advances the team version. |
+| `UpsertTeam` | Create with `slug` and `display_name`. For an edit, include both `team_id` and its `expected_version`, even when renaming the team. |
+| `UpsertPartyRole` | The stored `engaged_subject_id` and `spicedb_relation` drop surrounding whitespace. Set `create_only` to `true` to reject a duplicate pair. |
+| `SetTeamMember` | Supply `team_id`, `subject_pseudonym_id` and the team's `expected_version`. Use Boolean `is_lead`, `remove` or `create_only`. Omitted flags default to `false`. Removing an absent member returns 404. Each accepted change advances the team version. |
 | `UpsertSubUnit` | Send `create_only: true` on the first write to reject an occupied slug. Use the stable ID and current revision for [edits](commands.md#rename-a-tenant-sub-unit). |
 
 Run `blood test tests/administration tests/state/administration --engine native` for the [HTTP paths](../tests/administration) and [bounded models](../tests/state/administration). The models exercise the production decisions. They cannot prove a browser's color rendering, directory availability, real-time freshness or arbitrary concurrent edits.

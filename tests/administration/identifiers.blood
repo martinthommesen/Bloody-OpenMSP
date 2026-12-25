@@ -1,0 +1,123 @@
+namespace openmsp
+
+priv fn exact_team_revision(another_slug: bool,stale: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let fields = field("slug","desk")
+    fields.set("display_name","Service desk")
+    let team = commit_test(mut t,.UpsertTeam,fields)?.child("team")
+    let before = std.json.encode(t.data)
+    if another_slug { fields.set("slug","support") }
+    fields.number("expected_version",team.num("version") + if stale { 1 } else { 0 })
+    let wrong = try commit_test(mut t,.UpsertTeam,fields)
+    if !(wrong is .Err(e) && e.status == 400) || before != std.json.encode(t.data) { return false }
+    let listed = commit_test(mut t,.ListTeams,Doc {})?.items("teams")
+    if listed.len() != 1 || listed[0].ordered() != team.ordered() { return false }
+    fields.set("team_id",team.require("id")?)
+    let missing_revision = fields.clone()
+    missing_revision.remove("expected_version")
+    let omitted = try commit_test(mut t,.UpsertTeam,missing_revision)
+    if !(omitted is .Err(e) && e.status == 400) || before != std.json.encode(t.data) { return false }
+    if stale {
+        let rejected = try commit_test(mut t,.UpsertTeam,fields)
+        if !(rejected is .Err(e) && e.status == 409) || before != std.json.encode(t.data) { return false }
+        fields.number("expected_version",team.num("version"))
+    }
+    let updated = commit_test(mut t,.UpsertTeam,fields)?.child("team")
+    updated.text("id") == team.text("id") && updated.text("slug") == fields.text("slug") && updated.num("version") == 2
+}
+
+test "a versioned team rename requires a stable team ID" {
+    assert exact_team_revision(true,false)?
+}
+
+priv fn assigned_party(pad_actor: bool,pad_relation: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let profile = field("external_idp_subject","synthetic")
+    profile.set("email","desk@example.test")
+    let person = commit_test(mut t,.UpsertSubject,profile)?
+    let actor = person.require("subject_pseudonym_id")?
+    let q = field("engaged_subject_id",if pad_actor { " $actor " } else { actor.clone() })
+    q.set("spicedb_relation",if pad_relation { " operator " } else { "operator" })
+    q.toggle("create_only",true)
+    let created = commit_test(mut t,.UpsertPartyRole,q)?
+    let roles = commit_test(mut t,.ListPartyRoles,Doc {})?.items("party_roles")
+    if roles.len() != 1 || roles[0].text("spicedb_relation") != "operator" { return false }
+    let ids: Vec<str> = [roles[0].text("engaged_subject_id")]
+    let resolved = commit_test(mut t,.BatchResolveSubjects,field("subject_pseudonym_ids",ids))?.items("subjects")
+    if resolved.len() != 1 || resolved[0].text("subject_pseudonym_id") != actor { return false }
+    let before = std.json.encode(t.data)
+    q.set("engaged_subject_id",actor)
+    q.set("spicedb_relation","operator")
+    let duplicate = try commit_test(mut t,.UpsertPartyRole,q)
+    if !(duplicate is .Err(e) && e.status == 409) || before != std.json.encode(t.data) { return false }
+    q.set("create_only","true")
+    let malformed = try commit_test(mut t,.UpsertPartyRole,q)
+    if !(malformed is .Err(e) && e.status == 400) || before != std.json.encode(t.data) { return false }
+    q.toggle("create_only",false)
+    for subject in [actor.clone()," $actor "] {
+        q.set("engaged_subject_id",subject)
+        for relation in ["operator"," operator "] {
+            q.set("spicedb_relation",relation)
+            if commit_test(mut t,.UpsertPartyRole,q)?.text("party_role_id") != created.text("party_role_id") { return false }
+            let listed = commit_test(mut t,.ListPartyRoles,Doc {})?.items("party_roles")
+            if listed.len() != 1 || listed[0].text("spicedb_relation") != "operator" ||
+                listed[0].text("engaged_subject_id") != actor { return false }
+        }
+    }
+    true
+}
+
+test "a listed role identifies the same subject and relation that keyed the grant" {
+    for actor in [false,true] {
+        for relation in [false,true] { assert assigned_party(actor,relation)? }
+    }
+}
+priv fn rejected_team_edit(s: Server,op: Operation,edit: Doc) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let before = office_record(s,"teams")?
+    let position = test_owner(s,.ListAuditEntries,Doc {})?.num("head_seq")
+    let rejected = try test_owner(s,op,edit)
+    rejected is .Err(e) && e.status == 400 && office_record(s,"teams")?.ordered() == before.ordered() &&
+        test_owner(s,.ListAuditEntries,Doc {})?.num("head_seq") == position
+}
+
+test "reopening after rejected directory edits preserves both the roster and audit position" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(199)
+        let s = office_server()?
+        let create = parse(r#"{"slug":"desk","display_name":"Desk"}"#)?
+        let team = test_owner(s,.UpsertTeam,create)?.child("team")
+        assert team.num("version") == 1
+        create.set("slug","support")
+        create.number("expected_version",1)
+        assert rejected_team_edit(s,.UpsertTeam,create)?
+        create.set("team_id",team.require("id")?)
+        let edited = test_owner(s,.UpsertTeam,create)?.child("team")
+        assert edited.text("id") == team.text("id") && edited.num("version") == 2
+        let q = field("team_id",team.require("id")?)
+        q.set("subject_pseudonym_id","robin")
+        q.number("expected_version",2)
+        q.set("remove","true")
+        assert rejected_team_edit(s,.SetTeamMember,q)?
+        q.remove("remove")
+        let member = test_owner(s,.SetTeamMember,q)?.child("team")
+        assert member.child("members").has("robin") && !member.child("members").flag("robin")
+        q.number("expected_version",3)
+        q.toggle("is_lead",true)
+        let lead = test_owner(s,.SetTeamMember,q)?.child("team")
+        assert lead.child("members").flag("robin")
+        q.number("expected_version",4)
+        q.set("is_lead","true")
+        assert rejected_team_edit(s,.SetTeamMember,q)?
+        q.toggle("remove",true)
+        assert rejected_team_edit(s,.SetTeamMember,q)?
+        q.toggle("remove",false)
+        q.toggle("is_lead",false)
+        let regular = test_owner(s,.SetTeamMember,q)?.child("team")
+        assert regular.child("members").has("robin") && !regular.child("members").flag("robin")
+        q.number("expected_version",5)
+        q.toggle("remove",true)
+        let _ = test_owner(s,.SetTeamMember,q)?
+        let final = office_record(s,"teams")?
+        assert final.num("version") == 6 && !final.child("members").has("robin")
+    }
+}
