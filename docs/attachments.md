@@ -19,6 +19,8 @@ The [attachment commands](../domains/attachments.blood) enforce the same access 
 
 Files must contain 1 to 1,048,576 bytes. Use a plain filename of at most 160 UTF-8 bytes, without directories, hidden-file prefixes, repeated dots, reserved punctuation or direction overrides. The [format rules](../domains/attachments/formats.blood) accept PDF, PNG, JPEG, WebP, ZIP, gzip, JSON, YAML, CSV, plain text and logs. Extension, declared MIME type and file signature must agree. Text undergoes full UTF-8, NUL and active markup checks.
 
+The MIME detector treats `BM` alone as a bitmap signature. For text uploads beginning with those letters, the service also checks the remaining bytes as text. This accepts ordinary `BMC` status logs while rejecting real bitmap headers, which contain NUL bytes. Atomic and staged uploads use this same validation.
+
 Treat downloaded files as untrusted. Signature checks cannot guarantee structural validity or safety. The service does not run malware scans, unpack archives or stream files to an external object store. Files share the [encrypted tenant partition](architecture.md), so large collections increase read and write costs.
 
 Run `blood test tests/workspace/attachments.blood tests/state/attachments.blood tests/state/attachment_upload.blood --engine native`. The [finite models](verification.md) exercise real commands and the parser. HTTP cases cover the actual router, session boundary, headers, permissions, retries, downloads and deletion.
