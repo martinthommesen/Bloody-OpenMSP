@@ -31,7 +31,7 @@ export OPENMSP_DB="$(mktemp -d)/openmsp.db"
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Keep the generated 32-byte key in a secret store separate from the database. Losing it makes encrypted content unreadable. Use a new private path for this greenfield format. The current v4 format rejects plaintext and earlier databases. It requires stable retry keys, typed fulfillment plans and revision-bound agent actions. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
+Keep the generated 32-byte key in a secret store separate from the database. Losing it makes encrypted content unreadable. Use a new private path for this greenfield format. The current v5 format rejects plaintext and earlier databases. It requires stable retry keys, typed fulfillment plans, connector ownership history and revision-bound agent actions. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
 
 ```sh
 export TOKEN="$(./openmsp generate-key)"
