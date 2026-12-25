@@ -1,6 +1,6 @@
 # OpenMSP in Blood
 
-A native Blood implementation of the OpenMSP control plane under active development. The deployment runs locally and uses Blood's HTTP, SQLite and Merkle packages. Build toward a modern alternative to ServiceNow for service providers and enterprise teams. Start with the outcomes in the [greenfield decision](docs/adr/0002-greenfield.md). This branch is experimental. Do not put production data in it.
+OpenMSP is a service management workspace for providers and enterprise teams. Request help, triage incidents, route approvals and verify changes from the same local Blood application. The [greenfield decision](docs/adr/0002-greenfield.md) describes its direction as a modern alternative to ServiceNow. This project is experimental. Use synthetic data.
 
 ## Build
 
@@ -12,6 +12,10 @@ blood check
 blood lint
 blood build --dev -o openmsp
 ```
+
+## Explore the demo
+
+Run `./openmsp demo 3000` and open [127.0.0.1:3000](http://127.0.0.1:3000/). Start with the [two-role walkthrough](docs/workspace.md). The demo has no external accounts and discards changes on restart.
 
 ## Try a private local database
 
@@ -30,10 +34,10 @@ Keep the generated 32-byte key in a secret store separate from the database. Los
 ```sh
 export TOKEN="$(./openmsp generate-key)"
 export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\":\"acme\"}}"
-./openmsp serve 8080
+./openmsp serve 3000
 ```
 
-With the same token, POST a JSON object to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The socket binds to loopback. Each command uses snake_case fields, short uppercase enum names and a single tenant scope. Read the [architecture](docs/architecture.md) for transaction boundaries and operational limits.
+Enter the token in the workspace sign-in form. API clients can POST a JSON object to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The socket binds to loopback. Each command uses snake_case fields, short uppercase enum names and a single tenant scope. Read the [architecture](docs/architecture.md) for transaction boundaries and operational limits.
 
 See [verification](docs/verification.md) for state models, full checks and counterexamples. Only an owner can bind to `*`. Other roles require a concrete tenant slug. Malformed bindings prevent startup.
 

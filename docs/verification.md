@@ -25,6 +25,9 @@ The first test command isolates finite models. The complete run lets Blood selec
 | [SCIM membership](../tests/state/directory.blood) | Ten states and 65 transitions over a managed user, membership, manual and derived role. Covers withdrawal, erasure and an email-shaped login without contact information. | Full identity provider behavior |
 | [Discovery](../tests/state/discovery.blood) | Eleven service resources, 55 states and 44 transitions. Discovery and method dispatch agree on permitted verbs. | Conformance to a full external schema |
 | [Event intake](../tests/state/transport.blood) | Three alarm states and 16 transitions through HTTP, SQLite, the alarm view and event outbox. Rejects unmapped severities, conflicting retries and incorrect tenant selection. | External delivery, load and unrelated alarms |
+| [Browser session](../tests/state/session.blood) | Login, replacement, sign-out, expiry, machine accounts and rejected form submissions in three states and 21 edges. | Browser cookie implementations |
+| [Workspace](../tests/state/workspace.blood) | 390 role, screen and scope cases with 260 edges. Four queue states and 17 transitions use HTTP and simulated SQLite to cover creation, stale edits, assignment, resolution and replay. | Arbitrary interleavings across processes or new record types |
+| [Operational forms](../tests/state/demo.blood) | Five actions, each before and after commit. Ten states and 15 edges check successful submit, identical replay and a stale edit through the seeded demo. | External effects and browser layout |
 
 The revision model reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
 
