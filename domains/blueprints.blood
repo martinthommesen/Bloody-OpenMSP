@@ -44,13 +44,23 @@ priv fn newer(a: Doc, b: Doc) -> bool {
     a.num("minor_version") > b.num("minor_version")
 }
 
-priv fn blueprint(t: Tx, ref: str, major: u64) -> Doc fails { Fault } {
+priv fn blueprint_in_scope(t: Tx,b: Doc) -> bool {
+    let owner = b.text("owner_tenant_id")
+    owner.is_empty() || owner == t.tenant
+}
+
+@derive(Copy)
+priv enum BlueprintSelector { KeyOrId, PublishedMajor(u64) }
+
+/// An override targets a key across one major series. Only a revision
+/// lookup can select an exact ID or retrieve an unpublished revision.
+priv fn blueprint(t: Tx, ref: str, selector: BlueprintSelector) -> Doc fails { Fault } {
     let chosen = Doc {}
     for b in t.directory.all("blueprint") {
-        if !b.text("owner_tenant_id").is_empty() && b.text("owner_tenant_id") != t.tenant { continue }
-        if b.text("id") == ref { return b.clone() }
+        if !blueprint_in_scope(t,b) { continue }
+        if selector is .KeyOrId && b.text("id") == ref { return b.clone() }
         if b.text("key") != ref || b.text("status") != "PUBLISHED" { continue }
-        if major > 0 && b.num("major_version") != major { continue }
+        if selector is .PublishedMajor(major) && b.num("major_version") != major { continue }
         if newer(b, chosen) { chosen = b.clone() }
     }
     if !chosen.has("id") { fail missing("blueprint") }
@@ -66,8 +76,9 @@ priv fn find_override(t: Tx, key: str, major: u64) -> Doc fails { Fault } {
 
 priv fn overlay(b: Doc, o: Doc) -> Doc fails { Fault } {
     let effective = b.clone()
-    if !o.text("schema_subtype_patch_json").is_empty() {
-        let schema = narrow(parse(b.text("json_schema"))?, parse(o.text("schema_subtype_patch_json"))?)?
+    if o.has("schema_subtype_patch_json") {
+        let patch = parse(o.require("schema_subtype_patch_json")?)?
+        let schema = narrow(parse(b.require("json_schema")?)?,patch)?
         effective.set("json_schema", std.json.encode(schema))
     }
     if o.has("autonomy_cap") {
@@ -81,7 +92,7 @@ priv fn overlay(b: Doc, o: Doc) -> Doc fails { Fault } {
 }
 
 priv fn effective_spec(t: Tx, ref: str) -> Doc fails { Fault } {
-    let b = blueprint(t, ref, 0)?
+    let b = blueprint(t, ref, .KeyOrId)?
     if b.text("status") != "PUBLISHED" { fail conflict("not published") }
     let o = find_override(t, b.text("key"), b.num("major_version")) ?? return b
     if !o.flag("enabled") { fail conflict("disabled blueprint") }
@@ -91,7 +102,8 @@ priv fn effective_spec(t: Tx, ref: str) -> Doc fails { Fault } {
 priv fn overrides(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if t.op == .ListTenantBlueprintOverrides { return page("overrides", t.all("override"), q)? }
     let k = q.require("blueprint_key")?
-    let major = q.num("compatible_major_version")
+    let major = q.read<u64>("compatible_major_version")?
+    if major == 0 { fail invalid("major version required") }
     let old = find_override(t, k, major) ?? Doc {}
     if t.op == .GetTenantBlueprintOverride { return field("override", find_override(t, k, major)?) }
     if q.text("expected_override_id") != old.text("id") || q.num("expected_override_version") != old.num("override_version") { fail conflict("override changed") }
@@ -99,30 +111,37 @@ priv fn overrides(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         t.delete("override", old.text("id"))?
         return Doc {}
     }
-    if major == 0 { fail invalid("major version required") }
     let d = q.only("blueprint_key compatible_major_version schema_subtype_patch_json cel_guard_extensions autonomy_cap enabled")
     d.set("blueprint_key",k)
     if !d.has("enabled") { d.toggle("enabled", true) }
-    let _ = overlay(blueprint(t, k, major)?, d)?
+    let _ = overlay(blueprint(t, k, .PublishedMajor(major))?, d)?
     d.number("override_version", old.num("override_version") + 1)
     let id = if old.has("id") { old.text("id") } else { t.id("override") }
     field("override", t.save("override", id, d))
 }
 
+/// A form and a catalog listing must agree on the visible, current revision.
+/// A previously published ID is still usable for explicit order pinning.
+priv fn listed_spec(t: Tx,b: Doc) -> Option<Doc> {
+    if !blueprint_in_scope(t,b) || b.text("kind") != "CATALOG_SPEC" || b.text("status") != "PUBLISHED" { return .None }
+    let resolved = effective_spec(t,b.text("key")) ?? return .None
+    if resolved.text("id") != b.text("id") { return .None }
+    .Some(resolved)
+}
+
 priv fn catalog(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if t.op == .ApplyBlueprint { return publish(mut t, q)? }
-    if t.op == .GetBlueprint { return field("blueprint", blueprint(t, q.require("blueprint_id")?, 0)?) }
+    if t.op == .GetBlueprint { return field("blueprint", blueprint(t, q.require("blueprint_id")?, .KeyOrId)?) }
     let rows: Vec<Doc> = []
     let effective = t.op == .ResolveEffectiveCatalog
     if !effective && t.op != .ListBlueprints { fail missing("catalog method") }
     for b in t.directory.all("blueprint") {
-        if !b.text("owner_tenant_id").is_empty() && b.text("owner_tenant_id") != t.tenant { continue }
         if effective {
-            if b.text("kind") != "CATALOG_SPEC" || b.text("status") != "PUBLISHED" { continue }
-            let resolved = effective_spec(t, b.text("key")) ?? continue
-            if q.has("blueprint_id") && q.text("blueprint_id") != resolved.text("id") { continue }
-            if resolved.text("id") == b.text("id") { rows.push(resolved) }
-        } else if matches(b, q, "kind") && (t.internal() || b.text("status") == "PUBLISHED") { rows.push(b.clone()) }
+            if q.has("blueprint_id") && q.text("blueprint_id") != b.text("id") { continue }
+            if listed_spec(t,b) is .Some(resolved) { rows.push(resolved.clone()) }
+        } else if blueprint_in_scope(t,b) && matches(b,q,"kind") && (t.internal() || b.text("status") == "PUBLISHED") {
+            rows.push(b.clone())
+        }
     }
     page(if effective { "effective_catalog_specs" } else { "blueprints" }, rows, q)?
 }
