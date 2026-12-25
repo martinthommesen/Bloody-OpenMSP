@@ -1,0 +1,159 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CatalogChange { Retire, Republish, Disable, Restrict }
+
+priv fn revise_offering(s: Server,spec: Doc,change: CatalogChange)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    match change {
+        .Retire | .Republish => {
+            let q = spec.clone()
+            if change == .Retire { q.set("status","DEPRECATED") }
+            else { q.number("minor_version",1) }
+            let _ = test_owner(s,.ApplyBlueprint,q)?
+        }
+        .Disable | .Restrict => {
+            let q = field("blueprint_key",spec.require("key")?)
+            q.number("compatible_major_version",1)
+            if change == .Disable { q.toggle("enabled",false) }
+            else { q.set("schema_subtype_patch_json",r#"{"properties":{"value":{"maxLength":3}}}"#) }
+            let _ = test_owner(s,.ApplyTenantBlueprintOverride,q)?
+        }
+    }
+}
+
+priv fn order_confirmation(change: CatalogChange,submitted: bool,modified: bool)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/receipts/forms.db")?
+    let spec = item_spec(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#)
+    provide { Web(server.clone()) } {
+        let form = catalog_fixture(server,spec)?
+        let first = "&field.value=green"
+        let empty = current_orders(server)?
+        if submit_offering(form,"$first&kind=TROUBLE_TICKET").status != 400 { return false }
+        if current_orders(server)?.ordered() != empty.ordered() { return false }
+        let original = ""
+        if submitted {
+            let res = submit_offering(form,first)
+            if res.status != 303 { return false }
+            original = (res.header("Location") ?? "").to_owned()
+            let before = current_orders(server)?
+            if submit_offering(form,"$first&description_md=changed").status != 409 { return false }
+            let retry = submit_offering(form,first)
+            if retry.status != 303 || retry.header("Location") != .Some(original) { return false }
+            if current_orders(server)?.ordered() != before.ordered() { return false }
+        }
+        revise_offering(server,spec,change)?
+        let prior = current_orders(server)?
+        if prior.items("work_items").len() != (if submitted { 1 } else { 0 }) { return false }
+        let after = submit_offering(form,if modified { "&field.value=blue" } else { first.clone() })
+        if current_orders(server)?.ordered() != prior.ordered() { return false }
+        if !submitted { return after.status == 404 || after.status == 409 }
+        if modified { return after.status == 409 }
+        after.status == 303 && !original.is_empty() && after.header("Location") == .Some(original)
+    }
+}
+
+priv fn check_confirmation(change: CatalogChange,submitted: bool,modified: bool) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        order_confirmation(change,submitted,modified) ?? false
+    }
+}
+
+test "a successful catalog form replays its original redirect after retirement but cannot authorize new work" {
+    assert check_confirmation(.Retire,true,false)
+    assert check_confirmation(.Retire,true,true)
+    assert check_confirmation(.Retire,false,false)
+}
+
+test "returning a catalog confirmation still requires current authority and visibility" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/receipts/authority.db")?
+        let spec = item_spec(r#"{"type":"object","properties":{}}"#)
+        provide { Web(server.clone()) } {
+            let form = catalog_fixture(server,spec)?
+            assert submit_offering(form,"").status == 303
+            let suspension = field("status","SUSPENDED")
+            suspension.number("expected_version",1)
+            let _ = test_owner(server,.UpdateTenant,suspension)?
+            assert submit_offering(form,"").status == 403
+            suspension.set("status","ACTIVE")
+            suspension.number("expected_version",2)
+            let _ = test_owner(server,.UpdateTenant,suspension)?
+            let work = current_orders(server)?.items("work_items")[0]
+            let save = field("work_item_id",work.require("id")?)
+            save.number("expected_version",work.num("version"))
+            save.set("visibility","TENANT_INTERNAL")
+            let _ = test_owner(server,.UpdateWorkItem,save)?
+            let before = current_orders(server)?
+            assert submit_offering(form,"").status == 404
+            assert http.call_req(form_request("/app/catalog",form.body.replace("tenant=acme","tenant=other"),form.cookie)).status == 403
+            assert http.call_req(form_request("/app/catalog",form.body,form.cookie,"null")).status == 403
+            let token = hidden_value(form.markup,"csrf")?
+            assert http.call_req(form_request("/logout","csrf=$token",form.cookie)).status == 303
+            assert submit_offering(form,"").status != 303
+            assert current_orders(server)?.ordered() == before.ordered()
+        }
+    }
+}
+
+priv fn catalog_envelope_case(kind: CatalogEnvelopeInput,replay: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let spec = item_spec(r#"{"type":"object","properties":{"title":{"type":"string"}}}"#)
+    let b = install_desk(mut t,spec)?
+    t.who.role = .Requester
+    let values = Map.new<str,str>()
+    values.insert("title","Requested equipment")
+    let form = CatalogRequest {
+        blueprint_id:b.require("id")?,expected_spec_digest:digest(b.ordered()),values
+    }
+    let input = field("catalog_request",form)
+    input.set("idempotency_key","initial")
+    if replay {
+        let saved = commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+        if saved.text("title") != "Shared desk" || saved.text("requester_pseudonym_id") != t.who.actor { return false }
+        if pinned_values(saved)? != r#"{"title":"Requested equipment"}"# { return false }
+    }
+    let q = input.clone()
+    match kind {
+        .Simple => {}
+        .Expanded => q.put<Vec<Doc>>("order_items",[request_line("access.desk","other")])
+        .Kind => q.set("kind","TROUBLE_TICKET")
+        .Assignment => q.set("assigned_team_id","other")
+        .Actor => q.set("requester_pseudonym_id","other")
+        .OtherTenant => q.set("tenant_id","other")
+        .Stale => {
+            let forged = input.child("catalog_request")
+            forged.set("expected_spec_digest","changed")
+            q.put("catalog_request",forged)
+        }
+        .Unknown => {
+            let forged = input.child("catalog_request")
+            forged.set("title","unrelated title")
+            q.put("catalog_request",forged)
+        }
+        .Suspended => t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        .NoAuthority => t.who.role = .Auditor
+    }
+    let before = std.json.encode(t.data)
+    let observed = commit_test(mut t,.CreateWorkItem,q) catch {
+        e => {
+            let status: u64 = match kind {
+                .OtherTenant | .Suspended | .NoAuthority => 403
+                .Stale => 409
+                .Simple => 200
+                _ => if replay { 409 } else { 400 }
+            }
+            return status == e.status && before == std.json.encode(t.data)
+        }
+    }
+    kind == .Simple && t.all("work_item").len() == 1 && (!replay || std.json.encode(t.data) == before) &&
+        observed.child("work_item").text("title") == "Shared desk"
+}
+
+test "catalog submissions cannot mix in command fields or bypass current authority on retry" {
+    for kind in CatalogEnvelopeInput.values() {
+        assert catalog_envelope_case(kind,false)?
+        assert catalog_envelope_case(kind,true)?
+    }
+}

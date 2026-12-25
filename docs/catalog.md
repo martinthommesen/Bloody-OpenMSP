@@ -16,6 +16,16 @@ Send the patch as JSON text. A `required` array adds to the provider’s require
 
 A time-boxed role grant accepts exactly 1 through 24 whole hours. `2`, `2.0` and `2e0` yield the same expiry, 7,200 seconds after the worker claims the step. [Intake and dispatch](../domains/orders/intake.blood) enforce this limit even if the offering has a more permissive schema.
 
+## Submit a catalog form
+
+The [workspace](../workspace/catalog.blood) submits a single `catalog_request` object to `CreateWorkItem`. It contains the selected `blueprint_id`, `expected_spec_digest`, a `values` map from field names to text and optional `description_md`. The hidden `revision` field holds the digest, the hex SHA-256 of the [ordered JSON](../kernel/record_json.blood) for the effective specification. A control named `field.quantity` contributes the key `quantity` to `values`.
+
+The only other allowed command fields are `tenant_id`, `consistency` and `idempotency_key`. For multi-line orders, use the [expanded order contract](orders.md).
+
+On first submission, the [catalog handler](../domains/catalog/submission.blood) checks that the revision is still listed and its effective digest still matches. It parses exact JSON numbers from text and converts each submitted value according to the schema. A string choice labeled **Empty string** submits a present, empty value. **Choose…** omits the property. The placeholder always uses a value outside the declared choices.
+
+A [matching retry](commands.md#retry-a-command) returns the original confirmation even if the offering is now retired. The session, tenant, authority and work visibility checks still apply. Changing the revision, values or description requires a new action key.
+
 ## Decide priority and team
 
 `cel_rules` and tenant `cel_guard_extensions` accept a [limited expression language](../domains/rules.blood). For each decision the provider rule runs first, followed by the tenant rule. Explicit request values take priority.
