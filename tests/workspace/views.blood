@@ -1,0 +1,128 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SlaView { NoTarget, Running, Held, Responded, Resolving, AtDeadline, Late, RespondedLate, SparseCalendar, HeldAfterResponse, LateWithResolution }
+
+priv fn timed_view(s: Server,plan: SlaView,requester: bool) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
+    let create = parse(r#"{"kind":"TROUBLE_TICKET","title":"Help desk","requester_pseudonym_id":"client"}"#)?
+    if plan != .NoTarget {
+        let target = field("response_target_secs",3600u64)
+        if plan is .Resolving | .HeldAfterResponse | .LateWithResolution { target.number("resolution_target_secs",7200) }
+        let request = field("name","Fast response")
+        if plan == .SparseCalendar {
+            let hours = field("name","Monday check")
+            hours.set("iana_timezone","UTC")
+            hours.set("weekly_windows_json",r#"[{"days":[1],"start":"09:00","end":"09:01"}]"#)
+            let schedule = test_owner(s,.UpsertBusinessCalendar,hours)?.child("calendar")
+            target.number("response_target_secs",86400)
+            request.set("calendar_id",schedule.require("id")?)
+        }
+        request.put<Vec<Doc>>("target_rules",[target])
+        let policy = test_owner(s,.UpsertSlaPolicy,request)?.child("sla_policy")
+        create.set("sla_policy_id",policy.require("id")?)
+    }
+    let _ = test_owner(s,.CreateWorkItem,create)?
+    if plan == .AtDeadline { std.sim.ClockCtrl.advance(3600000000000) }
+    if plan is .Late | .RespondedLate | .LateWithResolution { std.sim.ClockCtrl.advance(3660000000000) }
+    if plan is .Held | .Responded | .Resolving | .RespondedLate | .HeldAfterResponse | .LateWithResolution {
+        let edit = field("work_item_id","INC-1")
+        edit.number("expected_version",1)
+        edit.set("target_lifecycle_state",if plan == .Held { "HELD" } else { "IN_PROGRESS" })
+        let _ = test_owner(s,.TransitionWorkItem,edit)?
+        if plan == .HeldAfterResponse {
+            edit.number("expected_version",2)
+            edit.set("target_lifecycle_state","HELD")
+            let _ = test_owner(s,.TransitionWorkItem,edit)?
+        }
+    }
+    let work = test_owner(s,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+    if plan == .Responded {
+        let timers = work.read<Vec<ServiceTimer>>("sla_timers")?
+        if work.text("lifecycle_state") != "IN_PROGRESS" || timers.len() != 1 ||
+            timers[0].completed_at.is_empty() || timers[0].breached { return false }
+    }
+    let label = match plan {
+        .NoTarget => "No target"
+        .Running => "1h left"
+        .Held | .HeldAfterResponse => "Paused"
+        .SparseCalendar => "Running"
+        .Responded => "Met"
+        .Resolving => "2h left"
+        .AtDeadline | .RespondedLate | .LateWithResolution => "Breached"
+        .Late => "1m late"
+    }
+    provide { Web(s.clone()) } {
+        let identity = if requester { TEST_CLIENT } else { TEST_OWNER }
+        let cookie = form_cookie(http.call_req(form_request("/login","key=$identity")))?
+        for url in ["/app/queue?tenant=acme","/app/item?tenant=acme&id=INC-1"] {
+            let result = visit(url,cookie)
+            let html = result.body_text()?
+            let marker = if plan == .NoTarget { "aria-label='$label'" } else { " $label</span>" }
+            if result.status != 200 || !html.contains("Help desk") || !html.contains(marker) { return false }
+        }
+        true
+    }
+}
+
+priv fn check_sla_view(plan: SlaView,requester: bool) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(71)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let server = transport_fixture("/workspace/timers.db")?
+        timed_view(server,plan,requester) ?? false
+    }
+}
+
+priv fn state_options_present(page: str,selected: str) -> bool {
+    let select = page.split("name=\"state\">").get(1) ?? return false
+    let options = select.split("</select>")[0]
+    if options.split("<option").len() != WorkStatus.values().len()+2 { return false }
+    for state in WorkStatus.values() {
+        let value = state.code()
+        let option = options.split("value=\"$value\"").get(1) ?? return false
+        if option.split(">")[0].contains("selected") != (value == selected) { return false }
+    }
+    true
+}
+
+priv fn filter_view(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    for title in ["Abandoned maintenance","Finished maintenance"] {
+        let request = field("kind","CHANGE")
+        request.set("title",title)
+        let item = test_owner(s,.CreateWorkItem,request)?.child("work_item")
+        let move_to = field("work_item_id",item.require("display_key")?)
+        move_to.number("expected_version",1)
+        move_to.set("target_lifecycle_state","ABORTED")
+        let _ = test_owner(s,.TransitionWorkItem,move_to)?
+        if title == "Finished maintenance" {
+            move_to.number("expected_version",2)
+            move_to.set("target_lifecycle_state","CLOSED")
+            let _ = test_owner(s,.TransitionWorkItem,move_to)?
+        }
+    }
+    provide { Web(s.clone()) } {
+        let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_OWNER")))?
+        let queue = "/app/queue?tenant=acme"
+        let open = visit(queue,cookie)
+        assert open.status == 200 && state_options_present(open.body_text()?,"")
+        assert !open.body_text()?.contains("Abandoned maintenance")
+        let closed = visit("$queue&tab=closed",cookie).body_text()?
+        assert closed.contains("Abandoned maintenance") && closed.contains("Finished maintenance")
+        let applied = "$queue&tab=closed&state=ABORTED"
+        for _ in 0..2 {
+            let response = visit(applied,cookie)
+            let page = response.body_text()?
+            assert response.status == 200 && state_options_present(page,"ABORTED")
+            assert page.contains("Abandoned maintenance") && !page.contains("Finished maintenance")
+        }
+    }
+}
+
+priv fn check_filter_option(state: WorkStatus, closed: bool) -> bool {
+    let p = Principal { actor:"staff",tenant:"acme",role:.Operator }
+    let query = field("tab",if closed { "closed" } else { "open" })
+    query.set("state",state.code())
+    let c = ViewContext { person:p,page:.Queue,tenant:"acme",organization:"Acme",now:1800000000,csrf:"form",action_key:"queue",query }
+    state_options_present(queue_controls(c,Totals {}).into_str(),state.code())
+}

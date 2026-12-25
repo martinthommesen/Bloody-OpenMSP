@@ -1,0 +1,98 @@
+namespace openmsp
+
+priv fn linked_article(source: str) -> Doc {
+    let data = field("title","Router setup")
+    data.set("entry_kind","runbook")
+    data.set("body_markdown","Original instructions")
+    data.set("visibility","TENANT_INTERNAL")
+    data.set("source_work_item_id",source)
+    data.put<Vec<str>>("related_cfs_uris",["sid:cfs:printing","sid:cfs:other"])
+    data
+}
+
+priv fn article_intact(row: Doc, source: str) -> bool fails { Fault } {
+    row.text("source_work_item_id") == source && row.read<Vec<str>>("related_cfs_uris")? == ["sid:cfs:printing","sid:cfs:other"]
+}
+
+priv fn article_roundtrip(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Setup"}"#)?
+    let source = test_owner(s,.CreateWorkItem,incident)?.child("work_item").require("id")?
+    let id = test_owner(s,.UpsertKnowledgeEntry,linked_article(source))?.require("knowledge_entry_id")?
+    let read = field("knowledge_entry_id",id)
+    let before = test_owner(s,.GetKnowledgeEntry,read)?.child("entry")
+    assert before.num("version") == 1 && article_intact(before,source)?
+    let url = "/app/knowledge?tenant=acme&id=$id"
+    provide { Web(s.clone()) } {
+        let cookie = form_cookie(http.call_req(form_request("/login","key=$TEST_OWNER")))?
+        let edit = visit("$url&edit=yes",cookie)
+        let form = edit.body_text()?
+        assert edit.status == 200 && form.contains("Original instructions") && hidden_value(form,"version")? == "1"
+        let token = hidden_value(form,"csrf")?
+        let key = hidden_value(form,"action_key")?
+        let fields = "tenant=acme&action=save&id=$id&version=1&entry_kind=runbook&visibility=TENANT_INTERNAL&csrf=$token"
+        let body = "$fields&action_key=$key&title=Router+guide&body_markdown=Updated+instructions"
+        let submit = http.call_req(form_request("/app/knowledge",body,cookie))
+        assert submit.status == 303 && submit.header("Location") == .Some(url)
+        let result = visit(submit.header("Location") ?? "",cookie)
+        assert result.status == 200 && result.body_text()?.contains("Updated instructions")
+        let saved = test_owner(s,.GetKnowledgeEntry,read)?.child("entry")
+        assert saved.num("version") == 2 && saved.text("title") == "Router guide"
+        assert saved.text("body_tokenized_markdown") == "Updated instructions" && article_intact(saved,source)?
+        assert http.call_req(form_request("/app/knowledge",body,cookie)).header("Location") == .Some(url)
+        let stale = "$fields&action_key=fresh&title=Conflict&body_markdown=Outdated"
+        assert http.call_req(form_request("/app/knowledge",stale,cookie)).status == 409
+        assert test_owner(s,.GetKnowledgeEntry,read)?.child("entry").ordered() == saved.ordered()
+        let requester = form_cookie(http.call_req(form_request("/login","key=$TEST_CLIENT")))?
+        assert visit(url,requester).status == 404
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkChange { Keep, Source, Services, Clear, Stale, Missing, Malformed, PrivateSource, PrivateArticle }
+
+priv fn check_article_patch(change: LinkChange, client: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Connection"}"#)?
+    if change == .PrivateSource { incident.set("visibility","MSP_INTERNAL") }
+    let source = create_work(mut t,incident)?.require("id")?
+    let replacement = create_work(mut t,incident)?.require("id")?
+    let original = linked_article(source)
+    if change == .PrivateArticle { original.set("visibility","MSP_INTERNAL") }
+    let id = commit_test(mut t,.UpsertKnowledgeEntry,original)?.require("knowledge_entry_id")?
+    let edit = original.only("entry_kind visibility title body_markdown")
+    edit.set("title","Connection guide")
+    edit.set("knowledge_entry_id",id)
+    edit.number("expected_version",1)
+    match change {
+        .Keep | .PrivateSource | .PrivateArticle => {}
+        .Source => edit.set("source_work_item_id",replacement)
+        .Services => edit.put<Vec<str>>("related_cfs_uris",["sid:new"])
+        .Clear => edit.put<Vec<str>>("related_cfs_uris",[])
+        .Stale => edit.number("expected_version",2)
+        .Missing => edit.set("source_work_item_id","missing")
+        .Malformed => edit.set("related_cfs_uris","sid:new")
+    }
+    if client { t.who.role = .Client }
+    let refused: u64 = match change {
+        .Missing => 404
+        .Malformed => 400
+        .Stale => 409
+        .PrivateSource | .PrivateArticle => if client { 404 } else { 0 }
+        _ => 0
+    }
+    let before = std.json.encode(t.data)
+    let edit_result = commit_test(mut t,.UpsertKnowledgeEntry,edit) catch {
+        err => return err.status == refused && before == std.json.encode(t.data)
+    }
+    if refused != 0 || edit_result.num("version") != 2 { return false }
+    let row = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    if row.text("title") != "Connection guide" || row.text("visibility") != original.text("visibility") { return false }
+    let expected = if change == .Source { replacement } else { source }
+    if row.text("source_work_item_id") != expected { return false }
+    let services = row.read<Vec<str>>("related_cfs_uris")?
+    match change {
+        .Services => services == ["sid:new"]
+        .Clear => services.is_empty()
+        _ => services == ["sid:cfs:printing","sid:cfs:other"]
+    }
+}
