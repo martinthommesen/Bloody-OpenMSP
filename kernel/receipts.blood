@@ -1,0 +1,103 @@
+namespace openmsp
+
+@derive(Copy, Eq, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RetryPolicy {
+    ReadOnly,
+    NoReceipt,
+    Replay,
+    OmitSecret,
+}
+
+/// A receipt must never act as a second lease or capability grant.
+pub fn Operation.retry_policy(op: Operation) -> RetryPolicy {
+    let route = op.route()
+    if !route.write { return .ReadOnly }
+    if route.access == .Scim { return .NoReceipt }
+    match op {
+        .ClaimDelivery | .PollEdgeTask | .HeartbeatEdgeTask | .ConsumeActionCapability |
+        .ReserveProviderOperation => .NoReceipt
+        .CreateScimToken | .EvaluateAgentAction | .DecideApprovalRequest => .OmitSecret
+        _ => .Replay
+    }
+}
+
+priv struct RequestIdentity { priv key: str, priv fingerprint: str }
+
+priv fn request_identity(t: Tx, q: Doc) -> Option<RequestIdentity> fails { Fault } {
+    if !q.has("idempotency_key") { return .None }
+    let mode = t.op.retry_policy()
+    if mode == .ReadOnly { return .None }
+    if mode == .NoReceipt { fail invalid("this operation does not accept idempotency keys") }
+    let token = q.text("idempotency_key")
+    if token.is_empty() || token.len() > 200 || token != token.trim() { fail invalid("invalid idempotency key") }
+    for i in 0..token.len() {
+        if token.byte(i) < 32 || token.byte(i) == 127 { fail invalid("invalid idempotency key") }
+    }
+    let scope = encode_parts([t.who.tenant.clone(),t.who.actor.clone(),t.who.role.label(),t.op.wire(),token])
+    let key = t.sign("receipt-key",scope)
+    let body = q.ordered()
+    defer std.text.zeroize(mut body)
+    .Some(RequestIdentity { key, fingerprint:t.sign("receipt-input",body) })
+}
+
+priv fn retained_result(op: Operation, result: Doc) -> Doc {
+    let copy = result.clone()
+    if op.retry_policy() == .OmitSecret {
+        for key in ["plaintext_bearer_token","action_capability_token","minted_capability_token"] {
+            if copy.has(key) {
+                copy.remove(key)
+                copy.toggle("secret_omitted",true)
+            }
+        }
+    }
+    if op == .CreateAttachmentUploadUrl { copy.remove("presigned_put_url") }
+    copy
+}
+
+priv fn replay_work(t: Tx, id: str) fails { Fault } {
+    let _ = work_by_ref(t,id)?
+}
+
+/// Authorization and consistency are checked before lookup. Recheck any
+/// records that can move out of the caller's audience after commit.
+priv fn replay_result(t: Tx, q: Doc, saved: Doc) -> Doc fails { Fault } {
+    match t.op {
+        .CreateWorkItem | .UpdateWorkItem | .TransitionWorkItem => {
+            replay_work(t,saved.child("work_item").require("id")?)?
+        }
+        .AppendTimelineEntry => {
+            let row = saved.child("entry")
+            replay_work(t,row.require("work_item_id")?)?
+            check_audience(t,row.require("visibility")?)?
+        }
+        .CreateAttachmentUploadUrl | .ConfirmAttachmentUpload | .PutAttachment => {
+            let id = if t.op == .CreateAttachmentUploadUrl { saved.require("attachment_id")? } else { q.require("attachment_id")? }
+            let a = t.get("attachment",id)?
+            replay_work(t,a.require("work_item_id")?)?
+            check_audience(t,a.require("visibility")?)?
+            if t.op == .CreateAttachmentUploadUrl { return replay_upload(t,a,saved)? }
+        }
+        .LinkWorkItems => {
+            let link = saved.child("link")
+            replay_work(t,link.require("source_work_item_id")?)?
+            replay_work(t,link.require("target_work_item_id")?)?
+        }
+        .CreateAgentExecution | .CancelAgentExecution => replay_work(t,saved.child("execution").require("work_item_id")?)?
+        .DecideApprovalRequest => {
+            let approval = saved.child("approval")
+            if approval.has("work_item_id") { replay_work(t,approval.require("work_item_id")?)? }
+        }
+        .RequestJitElevation => {
+            if saved.text("state") == "ACTIVE" {
+                let current = t.get("jit",t.who.actor) ?? fail conflict("elevation ended")
+                if current.num("until") <= t.now || stamp(current.num("until")) != saved.text("expires_at") { fail conflict("elevation changed") }
+            } else {
+                let approval = t.get("approval",saved.require("pending_approval_request_id")?)?
+                if approval_status(approval,t.now)? != "PENDING" { fail conflict("elevation review ended") }
+            }
+        }
+        _ => {}
+    }
+    saved.clone()
+}

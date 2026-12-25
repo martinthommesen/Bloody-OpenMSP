@@ -1,0 +1,133 @@
+namespace openmsp
+
+test "equivalent nested objects replay the original command with no extra work" {
+    let t = trial_tx()
+    t.op = .CreateWorkItem
+    let a = parse(r#"{"title":"First","kind":"TROUBLE_TICKET","idempotency_key":"a","extra":{"x":[true,{"name":"one","count":9}],"y":1}}"#)?
+    let b = parse(r#"{"extra":{"y":1,"x":[true,{"count":9,"name":"one"}]},"kind":"TROUBLE_TICKET","idempotency_key":"a","title":"First"}"#)?
+    let first = execute(mut t,a)?
+    let before = std.json.encode(t.data)
+    assert std.json.encode(first) == std.json.encode(execute(mut t,b)?)
+    assert std.json.encode(t.data) == before
+    b.put("extra",parse(r#"{"y":1,"x":[{"count":9,"name":"one"},true]}"#)?)
+    assert (try execute(mut t,b)).is_err()
+    assert std.json.encode(t.data) == before
+}
+
+test "ambiguous objects and malformed retry keys cannot create work" {
+    for raw in [r#"{"title":"a","title":"b"}"#,r#"{"nested":[{"key":1,"\u006bey":2}]}"#] {
+        assert (try parse(raw)).is_err()
+    }
+    let t = trial_tx()
+    t.op = .CreateWorkItem
+    for value in ["null","12","false","[]",r#""""#,r#"" x""#,r#""a\tb""#] {
+        let q = parse(r#"{"title":"new","kind":"TROUBLE_TICKET"}"#)?
+        q.put("idempotency_key",std.json.Value.parse(value)?)
+        assert (try execute(mut t,q)).is_err()
+        assert t.seq() == 0 && t.data.receipts.is_empty()
+    }
+}
+
+test "replaying a write requires present access to the underlying work" {
+    let t = trial_tx()
+    t.who.role = .Requester
+    t.op = .CreateWorkItem
+    let request = parse(r#"{"title":"Access","kind":"TROUBLE_TICKET","idempotency_key":"test"}"#)?
+    let w = execute(mut t,request)?.child("work_item")
+    let _ = execute(mut t,request)?
+    t.who.role = .Admin
+    t.op = .UpdateWorkItem
+    let update = field("work_item_id",w.text("id"))
+    update.number("expected_version",w.num("version"))
+    update.set("visibility","MSP_INTERNAL")
+    let _ = execute(mut t,update)?
+    t.who.role = .Requester
+    t.op = .CreateWorkItem
+    let before = std.json.encode(t.data)
+    assert (try execute(mut t,request)).is_err()
+    assert std.json.encode(t.data) == before
+}
+
+test "one-time credentials are omitted from persisted and replayed outcomes" {
+    let t = trial_tx()
+    t.op = .CreateScimToken
+    let issue = parse(r#"{"idempotency_key":"once","ttl_seconds":3600}"#)?
+    let minted = execute(mut t,issue)?
+    let secret = minted.require("plaintext_bearer_token")?
+    let replay = execute(mut t,issue)?
+    assert replay.text("token_id") == minted.text("token_id")
+    assert !replay.has("plaintext_bearer_token") && replay.flag("secret_omitted")
+    assert !std.json.encode(t.data).contains(secret) && t.all("scim_token").len() == 1
+    t.who.role = .Worker
+    t.op = .ClaimDelivery
+    assert (try execute(mut t,field("idempotency_key","reserve"))).is_err()
+    assert t.data.receipts.len() == 1
+}
+test "a pending upload can recover the same signed link without extending its lifetime" {
+    let t = trial_tx()
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Photo"}"#)?
+    let q = parse(r#"{"work_item_id":"INC-1","visibility":"PUBLIC_REQUESTER","filename":"a.txt","byte_size":3,"idempotency_key":"retry"}"#)?
+    q.set("sha256_digest",digest("abc"))
+    t.op = .CreateAttachmentUploadUrl
+    let link = execute(mut t,q)?.require("presigned_put_url")?
+    let before = std.json.encode(t.data)
+    assert !before.contains(link)
+    t.now += 299
+    assert execute(mut t,q)?.text("presigned_put_url") == link
+    t.now += 1
+    assert (try execute(mut t,q)).is_err()
+    assert std.json.encode(t.data) == before
+}
+
+test "a second approval submit cannot recover a minted capability" {
+    let t = agent_fixture()?
+    let result = propose(mut t,proposal(t,"sid:db"))?
+    let a = t.get("approval",result.require("approval_request_id")?)?
+    let vote = field("approval_request_id",a.text("id"))
+    vote.set("expected_payload_jcs_sha256",a.text("current_payload_jcs_sha256"))
+    vote.set("idempotency_key","approval")
+    vote.toggle("approved",true)
+    t.op = .DecideApprovalRequest
+    t.who.actor = "reviewer"
+    let first = execute(mut t,vote)?
+    let issued = first.require("minted_capability_token")?
+    let before = std.json.encode(t.data)
+    let second = execute(mut t,vote)?
+    assert !before.contains(issued) && !second.has("minted_capability_token") && second.flag("secret_omitted")
+    assert second.require("capability_token_jti")? == first.require("capability_token_jti")?
+    assert std.json.encode(t.data) == before
+}
+
+test "retrying the same key on another account cannot replay someone else's ticket" {
+    let t = trial_tx()
+    t.who.role = .Requester
+    let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Help","idempotency_key":"first"}"#)?
+    let first = execute(mut t,input)?.child("work_item")
+    t.who.actor = "bea"
+    let second = execute(mut t,input)?.child("work_item")
+    assert first.text("id") != second.text("id") && second.text("requester_pseudonym_id") == "bea"
+    assert t.seq() == 2 && t.data.receipts.len() == 2
+}
+
+test "the HTTP gateway rejects duplicate fields and replays reordered requests after reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("replay")?
+        defer dir.close_quiet()
+        let path = dir.join("retry.db")?
+        let server = transport_fixture(path)?
+        provide { Web(move server) } {
+            let target = "/rpc/CreateWorkItem"
+            let initial = http.TestReq.post(target).body_json(r#"{"kind":"TROUBLE_TICKET","title":"Keyboard","idempotency_key":"retry/1"}"#)
+            let row = exchange(move initial,200,TEST_CLIENT).json<Doc>()?
+            let before = std.sys.Fs.read(path)?
+            let ambiguous = http.TestReq.post(target).body_json(r#"{"kind":"TROUBLE_TICKET","title":"a","title":"b","idempotency_key":"retry/2"}"#)
+            let _ = exchange(move ambiguous,400,TEST_CLIENT)
+            let again = http.TestReq.post(target).body_json(r#"{"title":"Keyboard","idempotency_key":"retry/1","kind":"TROUBLE_TICKET"}"#)
+            let received = exchange(move again,200,TEST_CLIENT).json<Doc>()?
+            assert received.ordered() == row.ordered()
+            let different = http.TestReq.post(target).body_json(r#"{"title":"Mouse","idempotency_key":"retry/1","kind":"TROUBLE_TICKET"}"#)
+            let _ = exchange(move different,409,TEST_CLIENT)
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
