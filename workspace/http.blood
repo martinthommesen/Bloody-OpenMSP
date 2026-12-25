@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv const SESSION_NAME: str = "__Host-openmsp"
+
+priv fn workspace_routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    b.add(.Get, "/", 100)?
+    b.add(.Get, "/workspace.css", 101)?
+    b.add(.Post, "/login", 102)?
+    b.add(.Post, "/logout", 103)?
+    b.add(.Get, "/app/{screen}", 104)?
+    b.add(.Post, "/app/{screen}", 105)?
+    b.add(.Get, "/favicon.svg", 106)?
+}
+
+priv fn harden(move res: http.Response) -> http.Response {
+    res.with_header("Cache-Control","no-store")
+        .with_header("X-Content-Type-Options","nosniff")
+        .with_header("Content-Security-Policy","default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        .with_header("Referrer-Policy","same-origin")
+        .with_header("Permissions-Policy","camera=(), microphone=(), geolocation=()")
+}
+
+priv fn redirect(to: str) -> http.Response { http.Response.status(303).with_header("Location",to) }
+
+priv fn session_cookie(handle: str, ttl: u64) -> str fails { Fault } {
+    http.Cookie.format(SESSION_NAME,handle,.{ same_site: .Strict, max_age: .Some(ttl) }) ?? fail conflict("session cookie unavailable")
+}
+
+priv fn form_data(req: http.Request) -> Doc fails { Fault } {
+    let mime = req.header("content-type") ?? ""
+    if std.text.lower(mime.split(";")[0].trim()) != "application/x-www-form-urlencoded" {
+        fail invalid("Form submission required.")
+    }
+    if req.body_bytes().len > 262144 { fail invalid("Form exceeds 256 KiB.") }
+    let raw = std.text.from_utf8_slice(req.body_bytes()) ?? fail invalid("Expected UTF-8.")
+    let pairs = http.Form.parse(raw)
+    if pairs.len() > 128 { fail invalid("Too many fields.") }
+    let form = Doc {}
+    for pair in pairs {
+        let (k,v) = pair
+        if form.has(k) || k.is_empty() { fail invalid("Duplicate or unnamed field.") }
+        form.set(k,v)
+    }
+    form
+}
+
+priv fn authenticate_form(s: Server, form: Doc) -> Principal fails { Fault } {
+    if s.workspace.demo {
+        match form.text("persona") {
+            "operator" => return Principal { actor:"Alex Kim", tenant:"northstar", role:.Admin }
+            "requester" => return Principal { actor:"Casey Liu", tenant:"northstar", role:.Requester }
+            _ => fail denied()
+        }
+    }
+    let token = form.text("key")
+    defer std.text.zeroize(mut token)
+    for k in s.keys.keys_view() {
+        if std.crypto.ct_eq(token, k) { return s.keys.get(k) ?? fail denied() }
+    }
+    fail denied()
+}
+
+priv fn workspace_request(s: Server, sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Fault } {
+    let settings = s.workspace
+    if req.route_id == 101 { return http.Response.text(200, styles()).with_content_type("text/css; charset=utf-8") }
+    if req.route_id == 106 { return http.Response.text(200, mark().as_str().to_owned()).with_content_type("image/svg+xml") }
+    let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+    let handle = http.Cookie.get(req.header("cookie") ?? "", SESSION_NAME) ?? ""
+    let origin = req.header("origin") ?? ""
+    if req.method() == .Post && (origin.is_empty() || origin != settings.origin) { fail denied() }
+    if req.route_id == 102 {
+        let form = form_data(req)?
+        let who = authenticate_form(s, form) ?? return login_page(settings.demo, true)
+        let bytes = std.sys.Random.bytes(64) ?? fail conflict("session entropy unavailable")
+        defer bytes.zeroize()
+        let created = std.sync.Shared.with_mutex<SessionBook,Result<str,Fault>>(sessions, |mut book: SessionBook| {
+            try issue_session(mut book,settings,now,who,bytes,handle)
+        })?
+        return redirect(address(home(who),who.tenant)).with_header("Set-Cookie",session_cookie(created,settings.ttl)?)
+    }
+    let row = std.sync.Shared.with_mutex<SessionBook,Option<Session>>(sessions, |mut book: SessionBook| {
+        find_session(book,handle,now)
+    }) ?? return login_page(settings.demo, false)
+    if req.route_id == 100 { return redirect(address(home(row.who),row.who.tenant)) }
+    let input = if req.method() == .Post {
+        let form = form_data(req)?
+        if !valid_submission(row,settings,origin,form.text("csrf")) { fail denied() }
+        if req.route_id == 103 {
+            std.sync.Shared.with_mutex<SessionBook,()>(sessions, |mut book: SessionBook| { withdraw_session(mut book,handle) })
+            return redirect("/").with_header("Set-Cookie",session_cookie("",0)?)
+        }
+        form
+    } else { query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("Invalid query."))? }
+    let page = choose_screen(req.param(0) ?? "", row.who)?
+    let tenant = workspace_scope(row.who,input,page)?
+    let org = if tenant == "*" { "All organizations" } else if row.who.role == .Auditor { tenant.clone() } else {
+        let info = run_command(s.path,s.secret,row.who,"GetTenant",field("tenant_id",tenant))?.child("tenant")
+        info.require("display_name") ?? tenant.clone()
+    }
+    let action_key = std.enc.hex_str(std.sys.Random.bytes(24) ?? fail conflict("form entropy unavailable"))
+    let ctx = ViewContext { person:row.who.clone(), tenant, organization:org, now, csrf:row.csrf.clone(), action_key, query:input, page }
+    if req.method() == .Post { return submit(s,ctx)? }
+    render_page(s,ctx)?
+}
+
+priv fn workspace_http(s: Server, sessions: std.sync.Shared<std.sync.Mutex<SessionBook>>, req: http.Request) -> http.Response needs { std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let response = workspace_request(s,sessions,req) catch {
+        problem => failure_page(problem)
+    }
+    harden(move response)
+}

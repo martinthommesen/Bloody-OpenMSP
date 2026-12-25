@@ -1,0 +1,50 @@
+# Use the workspace
+
+Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 3000` on a trusted development machine and open [127.0.0.1:3000](http://127.0.0.1:3000/). Use this exact origin. An alias such as localhost will fail the origin check. Stop the process to discard the sample workspace. It uses Blood's simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Both demo identities share changes until the process stops.
+
+## Work an incident from both sides
+
+1. Select Alex Kim. Open shows eight active items, Mine shows three and Unassigned shows two. Select the Oslo incident. Use **Assign to me**, select **In progress**, give a reason and save.
+2. Post an update visible to **Provider staff only**. Then post another visible to **Requester and staff**. Use the account menu to sign out.
+3. Select Casey Liu. Open the same incident. Confirm the public reply is visible and the private note is absent. Open **Service catalog** to request the new starter setup. Check that the order appears in **My requests**.
+4. Return as Alex. Under **Audit**, seal the entries. Refresh to verify the chain again. Sealing authenticates the recorded history with the local key. The [storage design](architecture.md) describes rollback and key custody limits.
+
+Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. A conflict means somebody has saved a newer revision. Reload and reapply the edit to that version. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
+
+## Use a private local store
+
+Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.
+
+| Setting | Applies to | Default and limits |
+| --- | --- | --- |
+| Port argument | Both modes | 3000, from 1 to 65535 |
+| `OPENMSP_DB` | Private store | `openmsp.db` relative to the current directory |
+| `OPENMSP_SECRET` | Private store | Required 32-byte key encoded as 64 lowercase hex digits |
+| `OPENMSP_KEYS` | Serve | Required JSON map of separate access keys to actor, role and tenant. Use `generate-key` for each |
+| `OPENMSP_SESSION_SECONDS` | Serve | 28800 seconds, from 60 to 86400 |
+| `OPENMSP_MAX_SESSIONS` | Serve | 512 live sessions per process, from 1 to 100000 |
+
+Each login gets a fresh handle, a separate submission token and a fixed expiry. The server stores a digest of the handle and the principal in memory. Sign-out invalidates the handle. A restart ends all sessions. A full session table returns 503 for a new login. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
+
+| Identity | Starting page and access |
+| --- | --- |
+| Owner | Select or create an organization. The wildcard binding is exclusive to this role. |
+| Admin | Work queue and organization management, including audit and integrations |
+| Operator and client | Work queue, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
+| Requester | Own requests, available catalog offerings and public knowledge |
+| Auditor | Read-only audit |
+| Worker, edge and SCIM | No interactive sign-in |
+
+## Trace one action
+
+**Assign to me** puts the signed-in actor on the current work item. The browser supplies the work reference and the version the operator saw. The application gets the actor from the session.
+
+1. [The HTTP adapter](../workspace/http.blood) verifies the session, origin, form and selected organization. [Navigation](../workspace/navigation.blood) maps each page to a role capability.
+2. [The work form](../workspace/work.blood) chooses `UpdateWorkItem`. [The command boundary](../kernel/command.blood) checks authority before replay. [The domain](../domains/work.blood) checks record visibility and revision. [Storage](../adapters/database.blood) commits the change with its receipt and journal entry or rolls back the transaction.
+3. A 303 response sends the browser to a fresh read. [The queue](../domains/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
+
+To change this behavior, run `blood test tests/state/workspace.blood --engine native` and `blood test tests/workspace.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/elements.blood) keeps the option values and labels escaped.
+
+## Operating limits
+
+This server renders complete pages using native Blood HTML. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. A service order records the request and pinned plan. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.
