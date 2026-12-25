@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv fn service_path(left: bool,right: bool,reversed: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let start = evidence_node("db","RESOURCE")
+    let a = evidence_node("left","RESOURCE")
+    let b = evidence_node("right","RESOURCE")
+    let service = evidence_node("app","CUSTOMER_FACING_SERVICE")
+    let edges: Vec<Doc> = [evidence_edge(a,"DEPENDS_ON",start,if left { 1 } else { 60 }),
+        evidence_edge(b,"DEPENDS_ON",start,if right { 1 } else { 60 }),
+        evidence_edge(service,"REALIZED_BY",a),evidence_edge(service,"REALIZED_BY",b)]
+    if reversed { edges.reverse() }
+    record_incident_context(mut t,[start,a,b,service])?
+    record_incident_context(mut t,edges)?
+    t.now += 1
+    let hits = blast_radius(t,["db"])?.items("authorized_impacted_services")
+    hits.len() == 1 && hits[0].num("min_hop_distance") == 2 && hits[0].flag("has_stale_topology_hop") == (left || right)
+}
+
+test "expiry along equal length routes is independent of observation order" {
+    for reversed in [true,false] {
+        assert service_path(true,false,reversed)?
+        assert service_path(false,true,reversed)?
+        assert service_path(false,false,reversed)?
+        assert service_path(true,true,reversed)?
+    }
+}
+
+test "one malformed timestamp cannot hide a valid change from an incident responder" {
+    let t = trial_tx()
+    let root = evidence_node("db","RESOURCE")
+    let known = change_at("good",stamp(t.now))
+    let bad = change_at("later","2026-13-04T08:00:00Z")
+    record_incident_context(mut t,[root.clone(),known.clone(),evidence_edge(known,"MODIFIED",root)])?
+    let before = std.json.encode(t.data)
+    let attempt = try record_incident_context(mut t,[bad.clone(),evidence_edge(bad,"MODIFIED",root)])
+    assert attempt.is_err() && before == std.json.encode(t.data)
+    assert recent_evidence(mut t,"db")?.len() == 1
+    let fixed = change_at("later",stamp(t.now))
+    record_incident_context(mut t,[fixed.clone(),evidence_edge(fixed,"MODIFIED",root)])?
+    assert recent_evidence(mut t,"db")?.len() == 2
+}
+test "an invalid expiry discards the entire assertion batch and matching deliveries" {
+    for raw in ["-12","false","\"yesterday\"","null"] {
+        let t = trial_tx()
+        let sub = parse(r#"{"tmf_api_code":"TMF639","callback_url":"https://receiver.test/events"}"#)?
+        let _ = commit_test(mut t,.RegisterHubSubscription,sub)?
+        let known = evidence_node("db","RESOURCE")
+        known.remove("ttl_seconds")
+        let bad = evidence_node("disk","RESOURCE")
+        bad.fields.insert("ttl_seconds",parse("{\"value\":$raw}")?.value("value"))
+        let before = std.json.encode(t.data)
+        assert (try record_incident_context(mut t,[known.clone(),bad])).is_err()
+        assert before == std.json.encode(t.data) && t.all("delivery").is_empty()
+        record_incident_context(mut t,[known])?
+        assert t.all("assertion")[0].num("stale_after") == t.now + 3600
+    }
+}
+
+test "an alias cannot shadow existing evidence or its history" {
+    let t = trial_tx()
+    let known = evidence_node("db-alias","RESOURCE")
+    let target = evidence_node("db","RESOURCE")
+    record_incident_context(mut t,[known,target])?
+    let before = std.json.encode(t.data)
+    assert (try apply_mapping(mut t,"db")).is_err()
+    assert before == std.json.encode(t.data)
+    let rows = commit_test(mut t,.ListNodes,Doc {})?.items("nodes")
+    assert rows.len() == 2
+    for row in rows {
+        let uri = row.text("sid_uri")
+        assert commit_test(mut t,.GetNode,field("sid_uri",uri))?.child("node").text("sid_uri") == uri
+        assert commit_test(mut t,.ListNodeAssertions,field("subject_uri",uri))?.items("assertions").len() == 1
+    }
+}
+priv fn observed_link(mut t: Tx,binding: str,edge: Doc) fails { Fault } {
+    let q = field("connector_binding_id",binding)
+    q.number("connector_binding_version",1)
+    q.put<Vec<Doc>>("assertions",[edge.clone()])
+    let _ = commit_test(mut t,.IngestAssertions,q)?
+}
+
+priv fn shared_observation(one: bool,two: bool,reverse: bool,retire: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let a = evidence_node("app","RESOURCE")
+    let b = evidence_node("db","RESOURCE")
+    record_incident_context(mut t,[a.clone(),b.clone()])?
+    let source = parse(r#"{"name":"One","connector_type":"topology","execution_plane":"CONTROL_PLANE"}"#)?
+    let first = commit_test(mut t,.RegisterConnectorBinding,source)?.child("binding").require("id")?
+    source.set("name","Two")
+    let second = commit_test(mut t,.RegisterConnectorBinding,source)?.child("binding").require("id")?
+    let left = evidence_edge(a,"DEPENDS_ON",b,if one { 1 } else { 600 })
+    let right = evidence_edge(a,"DEPENDS_ON",b,if two { 1 } else { 600 })
+    if reverse { observed_link(mut t,second,right)? }
+    observed_link(mut t,first,left)?
+    if !reverse { observed_link(mut t,second,right)? }
+    t.now += 1
+    if retire {
+        left.set("assertion_kind","EDGE_RETIRE")
+        observed_link(mut t,first,left)?
+    }
+    let report = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","db"))?
+    let edges = report.items("edges")
+    edges.len() == 1 && edges[0].flag("is_stale") == ((one || retire) && two)
+}
+
+test "a current contribution preserves edge freshness regardless of connector order" {
+    assert shared_observation(true,false,false,false)?
+    assert shared_observation(true,false,true,false)?
+    assert shared_observation(false,true,false,true)?
+}
