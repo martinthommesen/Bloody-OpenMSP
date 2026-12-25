@@ -11,10 +11,9 @@ Start from the supplied plan, conversation, spec or issue. Read relevant comment
 
 Create narrow, complete slices of behavior. Include the layers each slice actually touches and a way to verify it independently. Prefer a working path through the system early. Separate preparatory work only where it enables a later change and has its own observable check.
 
-For a wide mechanical migration, follow the project's compatibility policy. If none is stated, preserve public interfaces and stored data.
+Apply the OpenMSP greenfield policy. Use one contract and change all callers together. Leave incompatible files untouched.
 
 - When the project requires a single contract or all consumers can switch together, coordinate producers, consumers, generated bindings, tests and documentation in one change. Identify tickets that must land together, any blockers to the switch and how to verify the combined result.
-- Use **expand, migrate, contract** only when the policy allows overlap and a known consumer or support commitment requires it. Add the new form, migrate callers in independently verified batches and retire the old form only after consumer checks pass and support obligations end.
 
 Give each ticket a stable draft ID, title, parent reference where applicable, observable outcome, acceptance checks and direct blockers. Identify only prerequisites that actually prevent work. Check for missing IDs, self-dependencies, cycles and duplicate work. Trace every in-scope requirement to at least one ticket. State which tickets can start now.
 

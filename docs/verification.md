@@ -20,6 +20,8 @@ The first test command isolates finite models. The complete run lets Blood selec
 | --- | --- | --- |
 | [Command scope](../tests/state/access.blood) | Each registered command, ten role strings, five scope situations. Checks the real resolver against a capability matrix including missing actors, wildcard bindings, tenant disagreement and conflicting selectors. The test requires 50 states and 40 transitions per command. | Per-record visibility, token expiry, JIT requirements and correctness of the route's declared access class |
 | [Competing updates](../tests/state/revisions.blood) | A real work item with two competing edits, suspended access, different tenant and bad priority. Every ordering and retry among the five actions must stay within three snapshots and 15 transitions. Replays preserve saved bytes and only one revision wins. | Real concurrency, disk failures and operations beyond the two version-1 edits |
+| [Encryption context](../tests/state/encryption.blood) | Two tenants, two keys, two use contexts and six read attempts. The production seal and open paths accept only matching contexts in 48 states and 288 edges. | Statistical strength, primitive correctness or production key custody |
+| [Durability](../tests/state/storage.blood) | Two committed snapshots and five actions, including a full disk, retry and a wrong key. Reopens the actual SQLite adapter on Blood's simulated filesystem. | Kernel failures, arbitrary crash timing and physical media |
 
 The revision model reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
 

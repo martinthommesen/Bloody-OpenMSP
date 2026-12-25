@@ -1,0 +1,9 @@
+# Treat OpenMSP as a greenfield implementation
+
+The goal is a clean, extensible alternative to ServiceNow for managed service providers and enterprise IT teams. ServiceNow is a product category reference. Evaluate each workflow from first principles. Avoid copying its screens, module boundaries, redundant forms or administrator-dependent routines. Support the full journey from customer request through service delivery, operations and evidence. Preserve what operators, customers and automation need to accomplish. Use the reference project to discover those outcomes and the reasons behind them. No previous API, data format, name, implementation, deployment model or test suite has a compatibility guarantee. A breaking change or a complete rewrite is welcome when it makes the result clearer, safer or more useful.
+
+Keep one implementation of each contract. Remove obsolete paths, aliases, fallback formats and transitional shims. Retain a standard such as SCIM when interoperability is part of the feature. Check the standard directly and exercise the client workflow in Blood. A missing feature still needs an explicit decision and an honest account of its impact.
+
+Document consequential changes in the PR and current usage in the repository. Treat an unrecognized store as an error and preserve it intact. For development use a fresh private database. Never reset, convert or remove someone's data automatically.
+
+The encryption policy applies even to optional adapters. Use established post-quantum or quantum-resistant constructions through maintained libraries. For storage use AES-256-GCM with high-entropy keys. For remote traffic require a verified post-quantum exchange and authentication. A missing provider or unsupported peer must leave the operation unavailable. Do not offer a weaker mode as a compatibility option.

@@ -1,6 +1,6 @@
 # OpenMSP in Blood
 
-A native Blood implementation of the OpenMSP control plane under active development. The deployment runs locally and uses Blood's HTTP, SQLite and Merkle packages. This branch is experimental. Do not put production data in it.
+A native Blood implementation of the OpenMSP control plane under active development. The deployment runs locally and uses Blood's HTTP, SQLite and Merkle packages. Build toward a modern alternative to ServiceNow for service providers and enterprise teams. Start with the outcomes in the [greenfield decision](docs/adr/0002-greenfield.md). This branch is experimental. Do not put production data in it.
 
 ## Build
 
@@ -17,7 +17,7 @@ blood build --dev -o openmsp
 
 ```sh
 umask 077
-export OPENMSP_SECRET="$(openssl rand -hex 32)"
+export OPENMSP_SECRET="$(./openmsp generate-key)"
 export OPENMSP_DB="$(mktemp -d)/openmsp.db"
 ./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}'
 ./openmsp call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
@@ -25,10 +25,10 @@ export OPENMSP_DB="$(mktemp -d)/openmsp.db"
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Preserve the secret separately for the lifetime of the store. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
+Keep the generated 32-byte key in a secret store separate from the database. Losing it makes encrypted content unreadable. Use a new private path for this greenfield format. Existing plaintext databases are rejected. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
 
 ```sh
-export TOKEN="$(openssl rand -hex 32)"
+export TOKEN="$(./openmsp generate-key)"
 export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\":\"acme\"}}"
 ./openmsp serve 8080
 ```

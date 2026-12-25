@@ -1,0 +1,71 @@
+namespace openmsp
+
+priv const STORE_TEST_KEY: str = "8fd1429e25fd6c6081fa1df17614f631188956134256422ee303160c811fc72d"
+priv const OTHER_TEST_KEY: str = "3d4ae8db43fe288332e8ee65022f6951f5d3cdfa3b9a8b2f3eaa9d4112b17654"
+
+priv fn stored_text(path: str, id: str) -> str needs { std.sys.Fs } fails { bsqlite.Error, Fault } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query_params("SELECT state FROM tenants WHERE id=?", [bsqlite.OwnedVal.text(id)])?
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("missing stored state") }
+    std.text.from_utf8_slice(bytes) ?? fail conflict("invalid state")
+}
+
+test "every committed partition is confidential and only the configured key reopens it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp")?
+        defer dir.close_quiet()
+        let path = dir.join("private.db")?
+        let owner = Principal { actor: "root", tenant: "*", role: .Owner }
+        let tenant = parse(r#"{"slug":"acme","display_name":"Private provider name","idempotency_key":"tenant"}"#)?
+        let team = parse(r#"{"slug":"ops","display_name":"Private team name","idempotency_key":"myteam"}"#)?
+        let _ = run_command(path, STORE_TEST_KEY, owner, "CreateTenant", tenant)?
+        let _ = run_command(path, STORE_TEST_KEY, fixture().who, "UpsertTeam", team)?
+        let provider = stored_text(path,"_provider")?
+        let stored = stored_text(path,"acme")?
+        assert !provider.contains("Private provider name") && !stored.contains("Private team name")
+        assert (try run_command(path, OTHER_TEST_KEY, fixture().who, "ListTeams", Doc {})).is_err()
+        assert stored_text(path,"acme")? == stored
+        let rows = run_command(path, STORE_TEST_KEY, fixture().who, "ListTeams", Doc {})?.items("teams")
+        assert rows.len() == 1 && rows[0].text("display_name") == "Private team name"
+    }
+}
+
+test "unknown store content stays untouched and an empty directory query is read only" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("store")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let owner = Principal { actor: "owner", role: .Owner, tenant: "*" }
+        assert run_command(path, STORE_TEST_KEY, owner, "ListAuthorizedTenants", Doc {})?.items("tenants").is_empty()
+        assert !std.sys.Fs.exists(path)?
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tenants(id TEXT PRIMARY KEY, state TEXT NOT NULL); INSERT INTO tenants VALUES('_provider','{}')")?
+        }
+        let before = std.sys.Fs.read(path)?
+        let q = parse(r#"{"slug":"test","display_name":"Test"}"#)?
+        let result = try run_command(path, STORE_TEST_KEY, owner, "CreateTenant", q)
+        assert result is .Err(e) && e.message.contains("unsupported store format")
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+test "encrypted partitions bind the schema, tenant, authenticated bytes and key" {
+    let data = Partition {}
+    data.rows.insert("ticket/1", field("title","sample"))
+    let box = encrypt(STORE_TEST_KEY, "north", .Partition, data, [3u8; 44])?
+    let other = encrypt(STORE_TEST_KEY, "north", .Partition, data, [5u8; 44])?
+    assert other.ciphertext != box.ciphertext
+    assert decrypt<Partition>(STORE_TEST_KEY,"north", .Partition, box)?.get("ticket","1")?.text("title") == "sample"
+    assert (try decrypt<Partition>(STORE_TEST_KEY,"south", .Partition, box)).is_err()
+    assert (try decrypt<Partition>(OTHER_TEST_KEY,"north", .Partition, box)).is_err()
+    assert (try encrypt("short","north", .Partition, data,[3u8; 44])).is_err()
+    assert (try encrypt(STORE_TEST_KEY,"north", .Partition, data,[3u8; 32])).is_err()
+    let bad = box.clone()
+    bad.ciphertext = other.ciphertext.clone()
+    assert (try decrypt<Partition>(STORE_TEST_KEY,"north", .Partition, bad)).is_err()
+    bad = box.clone()
+    bad.format = "unknown"
+    assert (try decrypt<Partition>(STORE_TEST_KEY,"north", .Partition, bad)).is_err()
+}

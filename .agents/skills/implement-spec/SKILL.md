@@ -5,7 +5,7 @@ description: "Deliver the full specification across dependent changes and verify
 
 # Implement a specification
 
-Track each OpenMSP capability from its upstream contract to the Blood entry point, native types, observable test and finite state check. Record missing behavior explicitly. The presence of a method name alone establishes no compatibility.
+Trace each intended OpenMSP outcome from its reference workflow to the Blood entry point, native types, observable test and finite state check. Record missing behavior explicitly. Re-evaluate old interfaces and preserve outcomes under the greenfield policy.
 
 Deliver the agreed specification as a coherent set of verified changes. Resolve the spec, child tickets and dependencies from the supplied files or configured tracker. For any requirements without tickets, use the slicing and dependency checks in `$draft-tickets` to fill the gaps. Keep this breakdown internal unless the user requests ticket creation. If a referenced source is missing, recover what you can and mark the gap. A missing tracker setup alone should not halt local work.
 
