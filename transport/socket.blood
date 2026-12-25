@@ -1,0 +1,135 @@
+namespace openmsp.transport
+
+// Only TLS records cross the Socket boundary. Use Blood's nonblocking I/O,
+// poller and HTTP codec, with one absolute deadline for each connection.
+priv const BODY_LIMIT: u64 = 4194304
+
+pub fn valid_timeout(ms: u64) -> bool { ms >= 100 && ms <= 120000 }
+
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } fails { Problem } {
+    if !valid_timeout(ms) { fail Problem.Timeout }
+    std.sys.Clock.now() + ms * 1000000
+}
+
+priv fn socket_error(until: u64) -> Problem needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= until { .Timeout } else { .Socket }
+}
+
+priv fn flush(c: Channel, mut peer: http.Socket, until: u64)
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if std.sys.Clock.now() >= until { fail Problem.Timeout }
+    let wire = std.bytes.Bytes.new()
+    drain(c,mut wire)?
+    if wire.len() > 0 {
+        peer.write_all(wire.view_of(),until) ?? fail socket_error(until)
+    }
+}
+
+priv fn receive(c: Channel, mut peer: http.Socket, until: u64)
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if std.sys.Clock.now() >= until { fail Problem.Timeout }
+    let wire = std.bytes.Bytes.new()
+    let n = peer.read(mut wire,16384,until) ?? fail socket_error(until)
+    // Never substitute TCP EOF for the authenticated end of a response.
+    if n == 0 { fail Problem.Truncated }
+    feed(c,wire.view_of())?
+}
+
+priv fn establish(mut c: Channel, mut peer: http.Socket, until: u64)
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    loop {
+        let ready = negotiate(mut c)?
+        flush(c,mut peer,until)?
+        if ready { return }
+        receive(c,mut peer,until)?
+    }
+}
+
+priv fn send_bytes(mut c: Channel, mut peer: http.Socket, until: u64, plain: [u8])
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    let at = 0u64
+    while at < plain.len {
+        let hi = std.num.min<u64>(at + 16384,plain.len)
+        protect(mut c,plain[at..hi])?
+        flush(c,mut peer,until)?
+        at = hi
+    }
+}
+
+priv fn read_bytes(mut c: Channel, mut peer: http.Socket, until: u64, mut out: std.bytes.Bytes) -> bool
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    loop {
+        match unprotect(mut c,mut out)? {
+            .Data => return true
+            .End => return false
+            .NeedInput => {
+                flush(c,mut peer,until)?
+                receive(c,mut peer,until)?
+            }
+        }
+    }
+}
+
+/// One bounded request to a deployment-pinned address and authenticated
+/// host. No redirects, proxy discovery, automatic retry or fallback.
+pub fn roundtrip(ctx: Context, address: std.sys.SocketAddr, method: http.Method,
+    target: str, headers: str, body: str, timeout_ms: u64) -> http.Reply
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Problem } {
+    if ctx.side != .Client || address.port() == 0 { fail Problem.Profile }
+    if body.len() > BODY_LIMIT || headers.len() > 16384 || target.len() > 8192 { fail Problem.Limit }
+    let url = http.Url { scheme:.Https, host:ctx.peer.clone(), port:address.port(), target:target.clone() }
+    let request = http.request_text_tls(method,url,headers,body) ?? fail Problem.Protocol
+    defer std.text.zeroize(mut request)
+    let until = deadline_after(timeout_ms)?
+    let wait = std.sys.poll_timespec(.Some(timeout_ms * 1000000))
+    let fd = std.sys.Net.connect(address,wait) ?? fail socket_error(until)
+    let peer = http.Socket.from_fd(move fd) ?? fail Problem.Socket
+    defer peer.close_before(until)
+    let c = channel(ctx)?
+    defer end_channel(move c)
+    establish(mut c,mut peer,until)?
+    send_bytes(mut c,mut peer,until,request)?
+    let rx = std.bytes.Bytes.new()
+    defer rx.zeroize()
+    while read_bytes(mut c,mut peer,until,mut rx)? {
+        if rx.len() > BODY_LIMIT * 2 + 65536 { fail Problem.Limit }
+    }
+    http.parse_reply_bounded(rx.view_of(),method == .Head,BODY_LIMIT) ?? fail Problem.Protocol
+}
+
+/// Owns the accepted descriptor, including on every error path. Dispatch
+/// only after mutual authentication. No upgrade, pipeline or keep-alive.
+priv fn serve_connection(ctx: Context, move fd: std.os.Fd, router: http.Router, until: u64, timeout_ms: u64)
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, http.App } fails { Problem } {
+    let peer = http.Socket.from_fd(move fd) ?? fail Problem.Socket
+    defer peer.close_before(until)
+    if std.sys.Clock.now() >= until { fail Problem.Timeout }
+    if ctx.side != .Server { fail Problem.Profile }
+    let c = channel(ctx)?
+    defer end_channel(move c)
+    establish(mut c,mut peer,until)?
+    let config = http.Config { max_requests:1, max_body:BODY_LIMIT, idle_ms:timeout_ms, write_ms:timeout_ms }
+    let conn = http.Conn.open(config,std.sys.Clock.now()/1000000)
+    defer conn.rx.zeroize()
+    defer conn.tx.zeroize()
+    let cache = http.DateCache.new()
+    while read_bytes(mut c,mut peer,until,mut conn.rx)? {
+        if std.sys.Clock.now() >= until { fail Problem.Timeout }
+        http.received_service_closing(mut conn,router,config,cache.now())
+        if conn.tx.len() > conn.sent {
+            let count = conn.tx.len() - conn.sent
+            send_bytes(mut c,mut peer,until,conn.tx.view_of()[conn.sent..conn.tx.len()])?
+            http.wrote(mut conn,count,config,std.sys.Clock.now()/1000000)
+        }
+        match conn.phase() {
+            .Reading { .. } => continue
+            .Closing { .. } | .Closed => {
+                finish(mut c)?
+                flush(c,mut peer,until)?
+                return
+            }
+            _ => fail Problem.Protocol
+        }
+    }
+    fail Problem.Truncated
+}

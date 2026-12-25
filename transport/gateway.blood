@@ -1,0 +1,99 @@
+namespace openmsp.transport
+
+priv linear struct Accepted {
+    priv fd: std.os.Fd
+    priv deadline: u64
+}
+
+priv fn discard(move job: Accepted) needs { std.sys.Net } {
+    let Accepted { fd, .. } = move job
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn next_connection(listener: std.os.Fd, pending: std.sync.Channel<Accepted>, timeout_ms: u64)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let fd = std.sys.Net.accept(listener) catch {
+        _ => {
+            std.sys.Stdio.eprintln("gateway accept failed")
+            std.sys.Clock.sleep(std.time.nanos(100000000))
+            return
+        }
+    }
+    let job = Accepted { fd, deadline:std.sys.Clock.now() + timeout_ms * 1000000 }
+    match pending.send(move job) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => discard(move item)
+        .Err(.Closed { item }) => discard(move item)
+    }
+}
+
+priv fn time_left(now: u64, deadline: u64) -> Option<u64> {
+    if deadline <= now || deadline - now > 120000000000 { return .None }
+    .Some((deadline - now + 999999)/1000000)
+}
+
+priv fn worker(contexts: std.sync.Channel<Context>, pending: std.sync.Channel<Accepted>, router: http.Router)
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App } {
+    let ctx = contexts.recv() ?? return
+    defer ctx.close()
+    loop {
+        let Accepted { fd, deadline } = pending.recv() ?? return
+        let .Some(remaining) = time_left(std.sys.Clock.now(),deadline) else {
+            std.sys.Net.close_quiet(move fd)
+            continue
+        }
+        serve_connection(ctx,move fd,router,deadline,remaining) catch {
+            reason => std.sys.Stdio.eprintln("gateway connection: ${std.text.show(reason)}")
+        }
+    }
+}
+
+priv fn server_context(g: Gateway) -> Context needs { NativeTls, std.sys.Fs } fails { Problem } {
+    let ctx = context(g.identity,.Server)?
+    errdefer ctx.close()
+    let leaf = NativeTls.leaf(ctx.native) ?? fail Problem.Certificate
+    provide { std.mem.Arena } {
+        let name = std.ffi.CStr.from_str(g.server_name) ?? fail Problem.Name
+        if NativeTls.matches_name(leaf,name,std.ffi.CSize.from_u64(g.server_name.len()),EXACT_DNS_SAN,.None) != 1 { fail Problem.Name }
+    }
+    move ctx
+}
+
+priv fn prepare_contexts(g: Gateway, contexts: std.sync.Channel<Context>) needs { NativeTls, std.sys.Fs } fails { Problem } {
+    for _ in 0..g.workers {
+        let ctx = server_context(g)?
+        match contexts.try_send(move ctx) {
+            .Ok(_) => ()
+            .Err(.Full { item }) => { item.close(); fail Problem.Allocation }
+            .Err(.Closed { item }) => { item.close(); fail Problem.Allocation }
+        }
+    }
+    contexts.close()
+}
+
+/// Initialize every worker before opening the port. A bounded hand-off
+/// transfers each descriptor to exactly one owner, with queueing time
+/// charged against the deadline. Only the immutable HTTP router is shared.
+pub fn serve(g: Gateway)
+    needs { NativeTls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App, std.tasks.Tasks } fails { Problem } {
+    let address = g.listen_address()?
+    let router = http.compile_app() ?? fail Problem.Protocol
+    let contexts = std.sync.Channel.new<Context>(g.workers)
+    defer contexts.close_drain(|move ctx: Context| { ctx.close() })
+    prepare_contexts(g,contexts)?
+    let pending = std.sync.Channel.new<Accepted>(g.workers)
+    defer pending.close_drain(|move job: Accepted| { discard(move job) })
+    let listener = std.sys.Net.listen(address,std.sys.ListenOptions {}) ?? fail Problem.Socket
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("OpenMSP gateway listening on ${address.text()}")
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
+        for _ in 0..g.workers {
+            let task: std.tasks.Task<(),std.tasks.NoError> = fork { worker(contexts,pending,router) }
+            tasks.push_linear(move task)
+        }
+        while !std.tasks.scope_cancelled() { next_connection(listener,pending,g.timeout_ms) }
+        pending.close()
+        for task in move tasks { std.tasks.Task.join_ok<()>(move task) }
+    }
+}

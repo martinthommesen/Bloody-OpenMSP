@@ -1,0 +1,144 @@
+namespace openmsp.transport
+
+// SSL_CTRL public constants from <openssl/ssl.h>.
+priv const SNI: i32 = 55
+priv const NEGOTIATED_GROUP: i32 = 134
+priv const EXACT_DNS_SAN: u32 = 0x22
+priv const AES256_GCM_SHA384: u16 = 0x1302
+priv const WANT_READ: i32 = 2
+priv const CLEAN_CLOSE: i32 = 6
+
+/// A non-copyable ownership guard. SSL_free also owns both attached BIOs.
+priv linear struct ConnectionOwner {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Phase { Negotiating, Ready, Closed, Failed }
+
+priv struct Channel {
+    priv owner: ConnectionOwner
+    priv ssl: SslPtr
+    priv incoming: BioPtr
+    priv outgoing: BioPtr
+    priv phase: Phase = .Negotiating
+}
+
+priv fn end_channel(move c: Channel) needs { NativeTls } {
+    let Channel { owner, ssl, .. } = move c
+    let ConnectionOwner {} = owner
+    NativeTls.session_free(ssl)
+}
+
+priv fn identify(s: SslPtr, side: Side, peer: str) needs { NativeTls } fails { Problem } {
+    provide { std.mem.Arena } {
+        let expected = std.ffi.CStr.from_str(peer) ?? fail Problem.Name
+        NativeTls.host_flags(s,EXACT_DNS_SAN)
+        if NativeTls.host(s,expected) != 1 { fail Problem.Name }
+        if side == .Client {
+            NativeTls.set_client(s)
+            if NativeTls.control(s,SNI,0,.Some(expected)) != 1 { fail Problem.Name }
+        } else { NativeTls.set_server(s) }
+    }
+}
+
+priv fn channel(ctx: Context) -> Channel needs { NativeTls } fails { Problem } {
+    let ssl = NativeTls.session_new(ctx.native) ?? fail Problem.Allocation
+    try {
+        identify(ssl,ctx.side,ctx.peer)?
+        let incoming = memory_bio()?
+        let outgoing = memory_bio() catch {
+            reason => { release_bio(incoming); fail reason }
+        }
+        NativeTls.attach(ssl,incoming,outgoing)
+        Channel { owner:ConnectionOwner {}, ssl, incoming, outgoing }
+    } catch {
+        cause => { NativeTls.session_free(ssl); fail cause }
+    }
+}
+
+/// Even a successful provider handshake must meet application policy.
+/// Verification covers every key and signature, including the trust anchor.
+priv fn verify_peer(ssl: SslPtr) needs { NativeTls } fails { Problem } {
+    if NativeTls.result(ssl) != 0 { fail Problem.Chain }
+    let group_id = NativeTls.control(ssl,NEGOTIATED_GROUP,0,.None)
+    if group_id <= 0 || group_id > 2147483647 { fail Problem.Negotiation }
+    let name = NativeTls.group(ssl,group_id.to_i32()) ?? fail Problem.Negotiation
+    let cipher = NativeTls.cipher(ssl) ?? fail Problem.Negotiation
+    if (name.to_str() ?? "") != "MLKEM1024" || NativeTls.protocol(ssl).to_i64() != TLS13 ||
+        NativeTls.cipher_id(cipher) != AES256_GCM_SHA384 { fail Problem.Negotiation }
+    let chain = NativeTls.chain(ssl) ?? fail Problem.Chain
+    let count = NativeTls.chain_len(chain)
+    if count < 2 || count > 8 { fail Problem.Chain }
+    for i in 0..count.to_u64() {
+        check_certificate(NativeTls.chain_item(chain,i.to_i32()) ?? fail Problem.Chain)?
+    }
+}
+
+priv fn feed(c: Channel, wire: [u8]) needs { NativeTls } fails { Problem } {
+    if c.phase is .Closed | .Failed { fail Problem.Closed }
+    if wire.len == 0 || wire.len > 65536 { fail Problem.Limit }
+    if NativeTls.bio_pending(c.incoming).to_u64() > 65536 { fail Problem.Limit }
+    if NativeTls.bio_write(c.incoming,wire,wire.len.to_i32()).to_i64() != wire.len.to_i64() { fail Problem.Allocation }
+}
+
+priv fn drain(c: Channel, mut out: std.bytes.Bytes) needs { NativeTls } fails { Problem } {
+    let block = [0u8;16384]
+    while NativeTls.bio_pending(c.outgoing).to_u64() > 0 {
+        let n = NativeTls.bio_read(c.outgoing,mut block,16384)
+        if n <= 0 || n > 16384 { fail Problem.Protocol }
+        out.push_bytes(block[0..n.to_u64()])
+    }
+}
+
+priv fn negotiate(mut c: Channel) -> bool needs { NativeTls } fails { Problem } {
+    if c.phase != .Negotiating { fail Problem.Protocol }
+    NativeTls.clear_errors()
+    let result = NativeTls.handshake(c.ssl)
+    if result != 1 {
+        if NativeTls.error(c.ssl,result) == WANT_READ { return false }
+        c.phase = .Failed
+        fail Problem.Handshake
+    }
+    verify_peer(c.ssl) catch {
+        cause => { c.phase = .Failed; fail cause }
+    }
+    c.phase = .Ready
+    true
+}
+
+priv fn protect(mut c: Channel, bytes: [u8]) needs { NativeTls } fails { Problem } {
+    if c.phase != .Ready { fail Problem.Closed }
+    if bytes.len == 0 || bytes.len > 16384 { fail Problem.Limit }
+    NativeTls.clear_errors()
+    let n = NativeTls.write(c.ssl,bytes,bytes.len.to_i32())
+    if n != bytes.len.to_i32() {
+        c.phase = .Failed
+        fail Problem.Protocol
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv enum Incoming { Data, NeedInput, End }
+
+priv fn unprotect(mut c: Channel, mut dst: std.bytes.Bytes) -> Incoming needs { NativeTls } fails { Problem } {
+    if c.phase != .Ready { fail Problem.Closed }
+    let plain = [0u8;16384]
+    defer std.mem.volatile_zero(mut plain)
+    NativeTls.clear_errors()
+    let n = NativeTls.read(c.ssl,mut plain,16384)
+    if n > 0 && n <= 16384 {
+        dst.push_bytes(plain[0..n.to_u64()])
+        return .Data
+    }
+    let reason = NativeTls.error(c.ssl,n)
+    if reason == WANT_READ { return .NeedInput }
+    if reason == CLEAN_CLOSE { c.phase = .Closed; return .End }
+    c.phase = .Failed
+    fail Problem.Protocol
+}
+
+priv fn finish(mut c: Channel) needs { NativeTls } fails { Problem } {
+    if c.phase != .Ready { fail Problem.Closed }
+    c.phase = .Closed
+    NativeTls.clear_errors()
+    if NativeTls.shutdown(c.ssl) < 0 { fail Problem.Protocol }
+}
