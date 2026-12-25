@@ -34,7 +34,7 @@ For direct `IngestAlarm` calls, an active fingerprint is scoped to its source. K
 
 ## Integrate a service client
 
-Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../adapters/tmf/resources.blood) to discover any of the eleven v5 projections. These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../kernel/tmf.blood) to discover any of the eleven v5 projections. These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
 
 Send the last detail `ETag` as `If-None-Match` on GET. Only an authorized read can return a bodyless 304. Use a strong or weak equivalent, a comma-separated list in one field, or `*` for any visible representation. When the representation changes, the response includes the current validator.
 
@@ -42,7 +42,7 @@ Use an `Idempotency-Key` for a creation retry. For an editable ticket, problem o
 
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
 
-A supported hub registration records an HTTPS callback and queues matching deliveries transactionally. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the provider read check.
+A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. The resource registry supplies the filter for both reads and events. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the provider read check.
 
 ## Track service link changes
 
