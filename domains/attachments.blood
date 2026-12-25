@@ -1,99 +1,143 @@
 namespace openmsp
 
-priv const MAX_ATTACHMENT: u64 = 1048576
+priv const ATTACHMENT_TTL: u64 = 300
 
-priv fn signed_link(t: Tx, a: Doc, verb: str) -> str {
-    link_until(t,a,verb,t.now + 300)
+@derive(Copy, Eq, Hash, Show, std.Enum, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum AttachmentAudience { PublicRequester, TenantInternal, MspInternal }
+
+@derive(Copy, Eq, Hash, Show, std.Enum, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum AttachmentStatus { PendingUpload, Verified }
+
+priv fn file_audience(a: AttachmentAudience) -> str { field("visibility",a).text("visibility") }
+
+priv fn create_attachment(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let w = work_by_ref(t,q.require("work_item_id")?)?
+    let visibility = q.read<AttachmentAudience>("visibility")?
+    check_audience(t,file_audience(visibility))?
+    let filename = q.read<str>("filename")?
+    let mime = if q.has("content_type") { q.read<str>("content_type")? } else { "" }
+    let kind = file_format(filename,mime)?
+    let row = field("visibility",visibility)
+    row.set("filename",filename)
+    row.set("content_type",file_rule(kind).mime)
+    row.set("work_item_id",w.text("id"))
+    row.set("uploaded_by_pseudonym_id",t.who.actor)
+    let staged = t.op == .CreateAttachmentUploadUrl
+    if staged || q.has("byte_size") {
+        let size = q.read<u64>("byte_size")?
+        check_file_size(size)?
+        row.number("byte_size",size)
+    }
+    if staged || q.has("sha256_digest") {
+        let expected = q.require("sha256_digest")?
+        if expected.len() != 64 || (try std.enc.hex_decode_vec(expected)).is_err() { fail invalid("invalid SHA-256") }
+        row.set("sha256_digest",std.text.lower(expected))
+    }
+    if staged {
+        row.put("upload_status",AttachmentStatus.PendingUpload)
+        let a = t.add("attachment",row)
+        let out = field("attachment_id",a.text("id"))
+        out.set("upload_expires_at",stamp(t.now+ATTACHMENT_TTL))
+        return replay_upload(t,a,out)?
+    }
+    // A browser provides the complete file in one request. Check before publishing either row.
+    let seal = verify_attachment(kind,row,q)?
+    row.merge(seal,"byte_size sha256_digest")
+    row.put("upload_status",AttachmentStatus.Verified)
+    let id = t.add("attachment",row).text("id")
+    let _ = t.save("blob",id,q.only("data"))
+    let out = field("attachment_id",id)
+    out.put("upload_status",AttachmentStatus.Verified)
+    out
 }
 
-priv fn link_until(t: Tx, a: Doc, verb: str, expires: u64) -> str {
-    let id = a.text("id")
-    let mac = t.sign("object", encode_parts([t.who.actor.clone(), id.clone(), verb.clone(), "$expires"]))
-    "/objects/${t.tenant}/$id/$expires/$mac"
+priv fn verify_attachment(kind: AttachmentFormat, expected: Doc, q: Doc) -> Doc fails { Fault } {
+    let encoded = q.text("data")
+    if encoded.len() > std.enc.base64_encoded_len(MAX_ATTACHMENT,.Standard) { fail invalid("attachment too large") }
+    let data = std.enc.base64_decode_vec(encoded,.Standard) ?? fail invalid("expected base64")
+    check_file_bytes(kind,data)?
+    let sum = std.enc.hex_32(std.crypto.sha256(data))
+    if (expected.has("byte_size") && expected.num("byte_size") != data.len()) ||
+        (expected.has("sha256_digest") && expected.text("sha256_digest") != sum) {
+        fail invalid("attachment size or digest mismatch")
+    }
+    let seal = field("sha256_digest",sum)
+    seal.number("byte_size",data.len())
+    seal
 }
 
-priv fn replay_upload(t: Tx, a: Doc, saved: Doc) -> Doc fails { Fault } {
-    if a.text("uploaded_by_pseudonym_id") != t.who.actor { fail denied() }
-    let expiry = saved.time("upload_expires_at")?
-    if a.text("upload_status") != "PENDING_UPLOAD" || expiry <= t.now { fail conflict("upload window ended") }
-    let result = saved.clone()
-    result.set("presigned_put_url",link_until(t,a,"PUT",expiry))
+priv fn list_attachments(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let w = work_by_ref(t,q.require("work_item_id")?)?
+    let rows: Vec<Doc> = []
+    let deletable: Vec<str> = []
+    for a in t.all("attachment") {
+        if a.text("work_item_id") != w.text("id") || (try check_audience(t,a.text("visibility"))).is_err() { continue }
+        let owner = a.text("uploaded_by_pseudonym_id") == t.who.actor
+        let row = a.clone()
+        if row.read<AttachmentStatus>("upload_status")? == .Verified {
+            add_download(mut row,t,a)
+        } else {
+            if !owner { continue }
+            row.set("upload_expires_at",stamp(a.time("created_at")?+ATTACHMENT_TTL))
+        }
+        if owner || t.internal() { deletable.push(a.text("id")) }
+        rows.push(move row)
+    }
+    let audiences: Vec<AttachmentAudience> = []
+    for v in AttachmentAudience.values() { if (try check_audience(t,file_audience(v))).is_ok() { audiences.push(v) } }
+    let result = field("attachments",rows)
+    result.put("deletable_attachment_ids",deletable)
+    result.put("upload_visibilities",audiences)
+    result.number("max_upload_bytes",MAX_ATTACHMENT)
     result
 }
 
 priv fn attachments(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .CreateAttachmentUploadUrl {
-        let w = work_by_ref(t, q.require("work_item_id")?)?
-        check_audience(t, q.require("visibility")?)?
-        let filename = q.require("filename")?
-        if filename.contains("/") || filename.contains("\\") || filename.contains("\n") || filename.contains("\r") { fail invalid("invalid filename") }
-        if q.num("byte_size") == 0 || q.num("byte_size") > MAX_ATTACHMENT { fail invalid("attachment size outside limit") }
-        let expected = q.require("sha256_digest")?
-        if expected.len() != 64 || (try std.enc.hex_decode_vec(expected)).is_err() { fail invalid("invalid SHA-256") }
-        let row = q.only("visibility filename byte_size content_type")
-        row.set("sha256_digest", std.text.lower(expected))
-        row.set("work_item_id", w.text("id"))
-        row.set("uploaded_by_pseudonym_id", t.who.actor)
-        row.set("upload_status", "PENDING_UPLOAD")
-        let a = t.add("attachment", row)
-        let out = field("attachment_id", a.text("id"))
-        out.set("presigned_put_url", signed_link(t, a, "PUT"))
-        out.set("upload_expires_at", stamp(t.now + 300))
-        return out
-    }
-    if t.op == .ListAttachments {
-        let w = work_by_ref(t, q.require("work_item_id")?)?
-        let rows: Vec<Doc> = []
-        let deletable: Vec<str> = []
-        for a in t.all("attachment") {
-            if a.text("work_item_id") != w.text("id") || (try check_audience(t, a.text("visibility"))).is_err() { continue }
-            if t.internal() || a.text("uploaded_by_pseudonym_id") == t.who.actor { deletable.push(a.text("id")) }
-            if a.text("upload_status") == "VERIFIED" || a.text("uploaded_by_pseudonym_id") == t.who.actor { rows.push(a.clone()) }
-        }
-        let audiences: Vec<str> = []
-        for v in ["PUBLIC_REQUESTER","TENANT_INTERNAL","MSP_INTERNAL"] { if (try check_audience(t, v)).is_ok() { audiences.push(v.clone()) } }
-        let result = field("attachments", rows)
-        result.put("deletable_attachment_ids", deletable)
-        result.put("upload_visibilities", audiences)
-        result.number("max_upload_bytes", MAX_ATTACHMENT)
-        return result
-    }
+    if t.op is .CreateAttachmentUploadUrl | .UploadAttachment { return create_attachment(mut t,q)? }
+    if t.op == .ListAttachments { return list_attachments(t,q)? }
     let id = q.require("attachment_id")?
-    let a = t.get("attachment", id)?
-    let _ = work_by_ref(t, a.text("work_item_id"))?
-    check_audience(t, a.text("visibility"))?
+    let a = t.get("attachment",id)?
+    let w = work_by_ref(t,a.text("work_item_id"))?
+    check_audience(t,a.text("visibility"))?
     let owner = a.text("uploaded_by_pseudonym_id") == t.who.actor
+    let pending = a.read<AttachmentStatus>("upload_status")? == .PendingUpload
+    if pending && !owner { fail missing("attachment") }
     if t.op == .DeleteAttachment {
         if !owner && !t.internal() { fail denied() }
-        if t.data.rows.contains("blob/$id") { t.delete("blob", id)? }
-        t.delete("attachment", id)?
-        return field("cleanup_pending", false)
-    }
-    if t.op == .PutAttachment || t.op == .ReadAttachment {
-        let verb = if t.op == .PutAttachment { "PUT" } else { "GET" }
-        let expires = q.require("expires")?
-        let mac = t.sign("object", encode_parts([t.who.actor.clone(), id.clone(), verb.clone(), expires]))
-        if !std.crypto.ct_eq(mac, q.text("signature")) || q.num("expires") <= t.now { fail denied() }
-        if t.op == .ReadAttachment {
-            if a.text("upload_status") != "VERIFIED" { fail conflict("unverified attachment") }
-            return t.get("blob", id)?.only("data")
+        if q.has("work_item_id") && q.text("work_item_id") != w.text("id") && q.text("work_item_id") != w.text("display_key") {
+            fail missing("attachment")
         }
-        if !owner || a.text("upload_status") != "PENDING_UPLOAD" { fail denied() }
-        let data = std.enc.base64_decode_vec(q.text("data"), .Standard) ?? fail invalid("expected base64")
-        if data.len() != a.num("byte_size") || std.enc.hex_32(std.crypto.sha256(data)) != a.text("sha256_digest") { fail invalid("attachment size or digest mismatch") }
-        let _ = t.save("blob", id, q.only("data"))
-        return field("stored", true)
+        if t.data.rows.contains("blob/$id") { t.delete("blob",id)? }
+        t.delete("attachment",id)?
+        return field("cleanup_pending",false)
+    }
+    if t.op == .ReadAttachment {
+        validate_grant(t,a,q,"GET")?
+        if pending { fail conflict("unverified attachment") }
+        let out = t.get("blob",id)?.only("data")
+        out.set("filename",a.require("filename")?)
+        return out
+    }
+    if t.op == .PutAttachment {
+        validate_grant(t,a,q,"PUT")?
+        if !pending { fail denied() }
+        let kind = file_format(a.require("filename")?,a.require("content_type")?)?
+        let _ = verify_attachment(kind,a,q)?
+        let _ = t.save("blob",id,q.only("data"))
+        return field("stored",true)
     }
     if t.op == .ConfirmAttachmentUpload {
         if !owner { fail denied() }
-        let _ = t.get("blob", id)?
-        if a.text("upload_status") == "VERIFIED" { return field("attachment", a) }
-        a.set("upload_status", "VERIFIED")
-        return field("attachment", t.save("attachment", id, a))
+        if !pending { return field("attachment",a) }
+        if t.now >= a.time("created_at")?+ATTACHMENT_TTL { fail conflict("upload window ended") }
+        let _ = t.get("blob",id)?
+        a.put("upload_status",AttachmentStatus.Verified)
+        return field("attachment",t.save("attachment",id,a))
     }
-    if a.text("upload_status") != "VERIFIED" { fail conflict("unverified attachment") }
-    let out = field("attachment", a)
-    out.set("presigned_get_url", signed_link(t, a, "GET"))
-    out.set("expires_at", stamp(t.now + 300))
+    if pending { fail conflict("unverified attachment") }
+    let out = field("attachment",a)
+    add_download(mut out,t,a)
     out
 }

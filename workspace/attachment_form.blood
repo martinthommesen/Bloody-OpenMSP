@@ -1,0 +1,121 @@
+namespace openmsp
+
+// Browser form subset. Bound both the wire envelope and each non-file field.
+// Do not decode the multipart body as a string or split on bytes inside a file.
+priv const MAX_UPLOAD_FORM: u64 = MAX_ATTACHMENT + 16384
+priv const FILE_FIELDS: str = "tenant csrf action_key action id visibility"
+
+priv struct FilePart {
+    priv name: str
+    priv filename: str = ""
+    priv mime: str = ""
+}
+
+priv fn malformed_form() -> Fault { invalid("Malformed attachment form.") }
+
+priv fn unquote_part(value: str) -> str fails { Fault } {
+    if value.len() < 2 || !value.starts_with("\"") || !value.ends_with("\"") { fail malformed_form() }
+    let raw = value[1..value.len()-1].clone()
+    if raw.is_empty() || raw.contains("\"") || raw.contains("\r") || raw.contains("\n") { fail malformed_form() }
+    raw
+}
+
+priv fn multipart_boundary(mime: str) -> str fails { Fault } {
+    if mime.len() > 256 { fail malformed_form() }
+    let parts = mime.split(";")
+    if parts.len() != 2 || std.text.lower(parts[0].trim()) != "multipart/form-data" { fail malformed_form() }
+    let pair = std.text.split_once(parts[1],"=") ?? fail malformed_form()
+    if std.text.lower(pair.before.trim()) != "boundary" { fail malformed_form() }
+    let raw = pair.after.trim()
+    let value = if raw.starts_with("\"") { unquote_part(raw)? } else { raw }
+    if value.is_empty() || value.len() > 70 { fail malformed_form() }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { continue }
+        if std.bytes.find_byte_opt("'()+_,-./:=?",b).is_none() { fail malformed_form() }
+    }
+    value
+}
+
+priv fn file_part(headers: str) -> FilePart fails { Fault } {
+    let disposition = ""
+    let mime = ""
+    for line in headers.split("\r\n") {
+        let h = std.text.split_once(line,":") ?? fail malformed_form()
+        if h.after.contains("\n") || h.after.contains("\r") || h.after.trim().is_empty() { fail malformed_form() }
+        match std.text.lower(h.before) {
+            "content-disposition" => { if !disposition.is_empty() { fail malformed_form() }; disposition = h.after.trim() }
+            "content-type" => { if !mime.is_empty() { fail malformed_form() }; mime = h.after.trim() }
+            _ => fail malformed_form()
+        }
+    }
+    let fields = disposition.split(";")
+    if std.text.lower(fields[0]) != "form-data" { fail malformed_form() }
+    let name = ""
+    let filename = ""
+    for i in 1..fields.len() {
+        let pair = std.text.split_once(fields[i],"=") ?? fail malformed_form()
+        let value = unquote_part(pair.after.trim())?
+        match std.text.lower(pair.before.trim()) {
+            "name" => { if !name.is_empty() { fail malformed_form() }; name = value }
+            "filename" => { if !filename.is_empty() { fail malformed_form() }; filename = value }
+            _ => fail malformed_form()
+        }
+    }
+    if name == "file" {
+        if filename.is_empty() { fail invalid("Choose one file.") }
+    } else if !among(name,FILE_FIELDS) || !filename.is_empty() || !mime.is_empty() { fail malformed_form() }
+    FilePart { name,filename,mime }
+}
+
+// A delimiter line has either CRLF or a terminal double dash after its token.
+priv fn part_end(body: [u8], start: u64, delimiter: str) -> u64 fails { Fault } {
+    let at = start
+    while at < body.len() {
+        let pos = std.bytes.find(body,at,body.len(),delimiter)
+        if pos == body.len() { break }
+        at = pos+delimiter.len()
+        let suffix = body[at..body.len()]
+        if std.bytes.starts_with(suffix,b"\r\n") || std.bytes.starts_with(suffix,b"--") { return pos }
+    }
+    fail malformed_form()
+}
+
+priv fn attachment_form(mime: str, body: [u8]) -> Doc fails { Fault } {
+    if body.len() > MAX_UPLOAD_FORM { fail invalid("Upload form too large.") }
+    let boundary = multipart_boundary(mime)?
+    let first = "--$boundary\r\n"
+    let delimiter = "\r\n--$boundary"
+    if !std.bytes.starts_with(body,first) { fail malformed_form() }
+    let at = first.len()
+    let form = Doc {}
+    while true {
+        let limit = if body.len()-at > 1028 { at+1028 } else { body.len() }
+        let split = std.bytes.find(body,at,limit,b"\r\n\r\n")
+        if split == limit { fail malformed_form() }
+        let part = file_part(std.text.from_utf8_slice(body[at..split]) ?? fail malformed_form())?
+        at = split+4
+        let end = part_end(body,at,delimiter)?
+        let data = body[at..end]
+        if part.name == "file" {
+            if form.has("data") { fail malformed_form() }
+            check_file_size(data.len())?
+            form.set("filename",part.filename)
+            form.set("content_type",part.mime)
+            form.set("data",std.enc.base64_str(data,.Standard))
+        } else {
+            if form.has(part.name) || data.len() > 512 { fail malformed_form() }
+            form.set(part.name,std.text.from_utf8_slice(data) ?? fail malformed_form())
+        }
+        at = end+delimiter.len()
+        if std.bytes.starts_with(body[at..body.len()],b"--") {
+            at += 2
+            if at != body.len() && (body.len()-at != 2 || !std.bytes.starts_with(body[at..body.len()],b"\r\n")) { fail malformed_form() }
+            break
+        }
+        at += 2
+    }
+    if !form.has("data") { fail invalid("Choose one file.") }
+    for key in FILE_FIELDS.split(" ") { if !form.has(key) { fail malformed_form() } }
+    form
+}
