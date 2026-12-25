@@ -20,7 +20,7 @@ Read [the local execution model](docs/architecture.md) and [security guidance](S
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
 | What demonstrates the behavior? | [Scenario tests](tests/) and colocated Blood tests |
 
-Use `blood map --sig --all domains/` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
+Use `blood map --outline --all domains/work.blood` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
 
 ## Review guidelines
 
