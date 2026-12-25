@@ -2,6 +2,8 @@
 
 The [action policy](actions.md) decides what may run. A deployment profile controls where it can run. A tenant record cannot supply an arbitrary network address. A local lookup needs no peer. A remote action stays ready until a worker advertises the exact binding and version or the dispatch window closes.
 
+For an isolated execution zone, follow the [edge setup](edge.md). The provider contract is the same on both planes.
+
 ## Pin a control-plane peer
 
 Register a binding with an explicit action scope. Use a service that implements the OpenMSP evidence contract below and supports the [post-quantum transport](transport.md). The following JSON uses illustrative names and a reserved documentation address. Supply a real, private post-quantum peer and replace the example ID with the ID returned from `RegisterConnectorBinding`.

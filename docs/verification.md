@@ -18,6 +18,7 @@ The first test command isolates finite models. The complete run lets Blood selec
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
+| [Edge worker](../tests/state/edge_zone.blood) | 24 states and 312 edges cover two response formats, scope, cancellation, expiry and connection loss around each commit. The [native test](../tests/edge/network.blood) checks four post-quantum calls end to end. | Network timing, clock skew and deployment credentials |
 | [Tool workers](../tests/state/tool_sessions.blood) | 36 states and 684 edges. Both JSON and finite event streams across drift, lost replies, malformed evidence and a worker restart. The [network test](../tests/tools/network.blood) adds a native MCP server and actual post-quantum sockets. | Arbitrary service schemas, provider durability and live deployments |
 | [Tool policy](../tests/state/agent_policy.blood) | All 20 tools across five tiers, 100 states and 2,100 edges. Compares the allowed outcome with a separate table and checks protected targets, request trust and execution caps. | Live connector behavior and external accounts |
 | [Action reviews](../tests/state/action_review.blood) | 56 states and 896 edges across amendments, two voter roles, stale inputs, hidden work, replay and restart. Checks decision controls and the committed action. | Arbitrary input schemas and real browsers |
