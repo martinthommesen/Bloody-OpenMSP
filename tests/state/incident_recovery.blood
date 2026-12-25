@@ -4,7 +4,7 @@ namespace openmsp
 priv struct IncidentRecoveryModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum RecoveryScenario { Unchanged, Added, Revised, Withdrawn, Retargeted, Changed, Guarded, Cancelled, Denied, Unverified, Uncertain, Failed }
+priv enum RecoveryScenario { Unchanged, Added, Revised, Withdrawn, Retargeted, Changed, Guarded, Cancelled, Denied, Unverified, Uncertain, Failed, Diagnostic, Competing, Timed, Drift }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct IncidentRecoveryCase {
@@ -20,7 +20,6 @@ impl verify.Named<IncidentRecoveryStep> for IncidentRecoveryModel {
     fn action_name(_m: Self,a: IncidentRecoveryStep) -> str { std.text.show(a) }
 }
 
-
 priv fn guard_incident(mut t: Tx) fails { Fault } {
     let spec = field("key","service.recovery")
     spec.set("kind","WORK_ITEM_EXTENSION")
@@ -35,6 +34,11 @@ priv fn guard_incident(mut t: Tx) fails { Fault } {
 }
 
 priv fn recovery_scenario_holds(s: IncidentRecoveryCase) -> bool fails { Fault } {
+    match s.change {
+        .Diagnostic => return verified_with_reader(s.edge,s.changePending)?
+        .Competing | .Timed | .Drift => return deferred_recovery(s)?
+        _ => {}
+    }
     let t = recovery_fixture(s.edge)?
     if s.change == .Guarded { guard_incident(mut t)? }
     let lease = recovery_lease(mut t,s.edge)?
@@ -137,5 +141,58 @@ test "model: verified recovery commits one current decision or preserves all act
     let spec = verify.spec<IncidentRecoveryModel,IncidentRecoveryCase,IncidentRecoveryStep>(IncidentRecoveryModel {})
     let run = spec.try_explore(.{ name:"IncidentRecovery",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 1152
+}
+/// Once a read delays settlement, the next tick must still evaluate every
+/// reviewed fact. Simulate a restored outstanding mutation as a control.
+priv fn deferred_recovery(s: IncidentRecoveryCase) -> bool fails { Fault } {
+    let t = short_recovery(s.edge)?
+    let report: Operation = if s.edge { .CompleteEdgeTask } else { .ReportAgentAction }
+    let repair = recovery_lease(mut t,s.edge)?
+    let id = repair.require("agent_action_id")?
+    let _ = commit_test(mut t,report,recovery_evidence(repair,"CONVERGED"))?
+    let lease = claim_log_read(mut t,s.edge)?
+    let read_id = lease.require("agent_action_id")?
+    let reader = t.who.clone()
+    let waiting = recovery_tick(mut t)?
+    if waiting.num("recoveries") != 0 || waiting.num("recovery_reviews") != 0 { return false }
+    let expected = "BLOCKED"
+    match s.change {
+        .Competing => {
+            let other = t.get("action",read_id)?
+            other.put("mcp_tool_name",AgentTool.ScaleDeployment)
+            if s.changePending { other.put("status",ActionStatus.Review) }
+            let _ = t.save("action",read_id,other)
+        }
+        .Timed => {
+            if s.changePending {
+                t.now = t.get("action",id)?.time("expires_at")?
+                expected = "NEEDS_VERIFICATION"
+            } else {
+                t.now = t.get("action",read_id)?.num("leased_until")
+                expected = "RESOLVED"
+            }
+        }
+        .Drift => {
+            t.who = reader
+            let _ = commit_test(mut t,report,recovery_evidence(lease,""))?
+            t.who = Principal { actor:"desk",role:.Admin,tenant:"acme" }
+            if s.changePending { let _ = raise_condition(mut t,"new alarm")? }
+            else {
+                let incident = work_by_ref(t,"INC-1")?
+                incident.set("primary_resource_uri","sid:test")
+                let _ = t.save("work_item",incident.text("id"),incident)
+            }
+        }
+        _ => return false
+    }
+    let work = work_by_ref(t,"INC-1")?.ordered()
+    let alarms = std.json.encode(t.all("alarm"))
+    let _ = recovery_tick(mut t)?
+    if t.get("action",id)?.child("recovery").text("status") != expected { return false }
+    let after = std.json.encode(t.data)
+    let _ = recovery_tick(mut t)?
+    if after != std.json.encode(t.data) || !verify_journal(t).flag("chain_intact") { return false }
+    if expected == "RESOLVED" { return work_by_ref(t,"INC-1")?.text("lifecycle_state") == "RESOLVED" }
+    work_by_ref(t,"INC-1")?.ordered() == work && std.json.encode(t.all("alarm")) == alarms
 }
