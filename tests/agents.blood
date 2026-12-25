@@ -1,51 +1,80 @@
 namespace openmsp
 
-priv fn agent_fixture() -> Tx fails { Fault } {
+priv fn action_fixture(edge_plane: bool, dual: bool) -> Tx fails { Fault } {
     let t = topology_fixture()?
-    let settings = parse(r#"{"status":"ACTIVE","default_autonomy_tier":"TIER_3_AUTONOMOUS","autonomy_governance":{"tier3_hourly_cfs_blast_budget":1,"tier3_max_impacted_cfs_per_call":1,"min_tier3_confidence":0.8}}"#)?
-    t.directory.rows.insert("tenant/acme", settings)
-    let _ = invoke(mut t, Operation.CreateWorkItem, r#"{"kind":"TROUBLE_TICKET","title":"Network"}"#)?
-    let _ = invoke(mut t, Operation.CreateAgentExecution, r#"{"work_item_id":"INC-1","tainted_untrusted_input":false}"#)?
+    let settings = parse(r#"{"status":"ACTIVE","default_autonomy_tier":"TIER_3_AUTONOMOUS"}"#)?
+    let gov = Governance { tier3_hourly_cfs_blast_budget:1, tier3_max_impacted_cfs_per_call:1,
+        min_tier3_confidence:0.8, require_client_production_signoff:dual }
+    settings.put("autonomy_governance",gov)
+    t.directory.rows.insert("tenant/acme",settings)
+    let binding = parse(r#"{"name":"Test","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","action_scope":{"tools":["k8s.scaleDeployment","k8s.deletePod","k8s.getPodLogs"],"target_uris":["sid:db","sid:test","sid:new"]}}"#)?
+    if edge_plane {
+        binding.set("execution_plane","EDGE_MTLS")
+        binding.set("edge_zone","west")
+    }
+    let _ = commit_test(mut t,.RegisterConnectorBinding,binding)?
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Network"}"#)?
+    let _ = invoke(mut t,.CreateAgentExecution,r#"{"work_item_id":"INC-1","tainted_untrusted_input":false}"#)?
     t
 }
 
+priv fn agent_fixture() -> Tx fails { Fault } { action_fixture(false,false)? }
+
 priv fn proposal(t: Tx, target: str) -> Doc {
-    let q = field("agent_execution_id", t.all("execution")[0].text("id"))
-    q.set("mcp_tool_name", "k8s.scaleDeployment")
-    q.set("proposed_tool_input_json", std.json.encode(field("target_sid_uri", target)))
-    q.put("model_reported_confidence", 0.9f64)
+    let q = field("agent_execution_id",t.all("execution")[0].text("id"))
+    q.put("mcp_tool_name",AgentTool.ScaleDeployment)
+    q.set("connector_binding_id",t.all("binding")[0].text("id"))
+    q.put("tool_input",ActionInput { target_uris:[target.clone()], expected_revision:"v1", parameters:field("replicas",3u64) })
+    q.put("model_reported_confidence",0.9f64)
     q
 }
 
-test "actions require a different reviewer, burn once and cannot escape their execution" {
+priv fn action_claim(t: Tx) -> Doc {
+    let pins: Vec<ToolDestination> = [ToolDestination { id:t.all("binding")[0].text("id"), version:1 }]
+    field("bindings",pins)
+}
+
+priv fn decide_action(mut t: Tx, approval: Doc, approve: bool) -> Doc fails { Fault } {
+    let vote = action_voter(approval)
+    vote.toggle("approved",approve)
+    vote.number("expected_version",approval.num("version"))
+    commit_test(mut t,.DecideApprovalRequest,vote)?.child("approval")
+}
+
+priv fn approved_action(mut t: Tx) -> Doc fails { Fault } {
+    let a = submitted_action(mut t)?
+    let _ = decide_action(mut t,a,true)?
+    t.who.actor = "runner"
+    t.who.role = .Worker
+    field("agent_action_id",a.require("agent_action_id")?)
+}
+
+test "an independent vote prepares a single durable action" {
     let t = agent_fixture()?
-    let q = proposal(t, "sid:db")
-    let result = propose(mut t, q)?
+    let q = proposal(t,"sid:db")
+    let result = propose(mut t,q)?
     assert result.text("outcome") == "REQUIRE_HUMAN_APPROVAL"
-    let a = t.get("approval", result.text("approval_request_id"))?
-    let vote = field("approval_request_id", a.text("id"))
-    vote.set("expected_payload_jcs_sha256", a.text("current_payload_jcs_sha256"))
-    vote.toggle("approved", true)
-    t.op = Operation.DecideApprovalRequest
-    assert (try approvals(mut t, vote)).is_err()
+    let a = t.get("approval",result.text("approval_request_id"))?
+    assert (try decide_action(mut t,a,true)).is_err()
     t.who.actor = "reviewer"
-    let approved = approvals(mut t, vote)?
-    q.set("action_capability_token", approved.require("minted_capability_token")?)
-    q.set("tool_input_json", "{}")
-    assert (try consume(mut t, q)).is_err()
-    q.set("tool_input_json", q.text("proposed_tool_input_json"))
-    assert consume(mut t, q)?.flag("consumed")
-    assert (try consume(mut t, q)).is_err()
+    let approved = decide_action(mut t,a,true)?
+    assert approved.text("status") == "APPROVED"
+    t.who.role = .Worker
+    let claim = action_claim(t)
+    let got = commit_test(mut t,.ClaimAgentAction,claim)?
+    assert got.flag("has_action") && !got.child("action").has("lease_hash")
+    assert !std.json.encode(t.data).contains(got.require("lease")?)
+    assert !commit_test(mut t,.ClaimAgentAction,claim)?.flag("has_action")
 }
 
 test "budget applies even with zero impacted services and deny overrides tier" {
     let t = agent_fixture()?
-    let _ = invoke(mut t, Operation.IngestAssertions, r#"{"assertions":[{"assertion_kind":"NODE_UPSERT","subject_layer":"RESOURCE","subject_uri":"sid:test","ttl_seconds":9000}]}"#)?
-    let q = proposal(t, "sid:test")
-    assert propose(mut t, q)?.text("outcome") == "ALLOW_AUTO"
-    assert propose(mut t, q)?.text("outcome") == "REQUIRE_HUMAN_APPROVAL"
+    let _ = invoke(mut t,.IngestAssertions,r#"{"assertions":[{"assertion_kind":"NODE_UPSERT","subject_layer":"RESOURCE","subject_uri":"sid:test","ttl_seconds":9000}]}"#)?
+    let q = proposal(t,"sid:test")
+    assert propose(mut t,q)?.text("outcome") == "ALLOW_AUTO"
+    assert propose(mut t,q)?.text("outcome") == "REQUIRE_HUMAN_APPROVAL"
     t.now += 3600
-    assert propose(mut t, q)?.text("outcome") == "ALLOW_AUTO"
-    q.set("mcp_tool_name", "unknown")
-    assert propose(mut t, q)?.text("outcome") == "DENY"
+    assert propose(mut t,q)?.text("outcome") == "ALLOW_AUTO"
+    q.set("mcp_tool_name","unknown")
+    assert propose(mut t,q)?.text("outcome") == "DENY"
 }

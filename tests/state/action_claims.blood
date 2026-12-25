@@ -1,0 +1,134 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ToolDispatchModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ToolEdit { None, WrongZone, WrongBinding, Cancel, Close, Stale, Revoke, Shorten, Wait, WrongLease, Unknown, Failure }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ToolDispatchCase {
+    priv change: ToolEdit = .None
+    priv edge: bool = false
+    priv leased: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ToolDispatchStep { Edge, Leased, Edit(ToolEdit) }
+
+impl verify.Named<ToolDispatchStep> for ToolDispatchModel {
+    fn action_name(_m: Self,a: ToolDispatchStep) -> str { std.text.show(a) }
+}
+
+
+priv fn tool_dispatch_case(s: ToolDispatchCase) -> bool fails { Fault } {
+    let t = action_fixture(s.edge,false)?
+    let request = approved_action(mut t)?
+    let id = request.require("agent_action_id")?
+    let claim_op: Operation = if s.edge { .PollEdgeTask } else { .ClaimAgentAction }
+    let beat_op: Operation = if s.edge { .HeartbeatEdgeTask } else { .HeartbeatAgentAction }
+    let finish_op: Operation = if s.edge { .CompleteEdgeTask } else { .ReportAgentAction }
+    let pin = action_claim(t)
+    if s.edge {
+        t.who.role = .Edge
+        t.who.actor = "west"
+    }
+    let worker = t.who.clone()
+    let start = if s.leased { commit_test(mut t,claim_op,pin)? } else { Doc {} }
+    if s.leased {
+        request.set("lease",start.require("lease")?)
+        if start.child("action").has("policy") || start.child("action").has("work_item_id") { return false }
+        if commit_test(mut t,claim_op,pin)?.flag("has_action") { return false }
+    }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    t.who.actor = "chief"
+    t.who.role = .Admin
+    match s.change {
+        .WrongBinding => pin.put<Vec<ToolDestination>>("bindings",[])
+        .Cancel => {
+            let q = field("agent_execution_id",t.all("execution")[0].text("id"))
+            q.number("expected_version",1)
+            let _ = commit_test(mut t,.CancelAgentExecution,q)?
+        }
+        .Close => {
+            let q = parse(r#"{"work_item_id":"INC-1","expected_version":1,"target_lifecycle_state":"RESOLVED","status_change_reason":"restored"}"#)?
+            let _ = commit_test(mut t,.TransitionWorkItem,q)?
+        }
+        .Stale => t.now += 10
+        .Revoke => {
+            let b = t.all("binding")[0].clone()
+            b.toggle("enabled",false)
+            let _ = t.save("binding",b.text("id"),b)
+        }
+        .Shorten => {
+            let tenant = t.settings()?
+            let gov = governance(tenant)?
+            gov.lease_seconds = 1
+            tenant.put("autonomy_governance",gov)
+            t.directory.rows.insert("tenant/acme",tenant)
+        }
+        .Wait => t.now += if s.leased { 60 } else { 300 }
+        _ => {}
+    }
+    t.who = worker
+    if s.change == .WrongZone { t.who.actor = "east" }
+    if !s.leased {
+        let out = commit_test(mut t,claim_op,pin)?
+        let allowed = (s.change is .None | .WrongLease | .Unknown | .Failure) || (s.change == .WrongZone && !s.edge)
+        if out.flag("has_action") != allowed { return false }
+        if allowed { return !commit_test(mut t,claim_op,pin)?.flag("has_action") }
+        return !out.has("lease")
+    }
+    if s.change == .WrongLease { request.set("lease","changed") }
+    let outcome: ToolOutcome = match s.change { .Unknown => .Unknown, .Failure => .Failed, _ => .Succeeded }
+    request.put("receipt",ToolReceipt { agent_action_id:id.clone(), outcome, evidence_reference:"audit-345" })
+    if s.change is .WrongLease | .WrongZone {
+        let before = t.seq()
+        return (try commit_test(mut t,beat_op,request)).is_err() && (try commit_test(mut t,finish_op,request)).is_err() && before == t.seq()
+    }
+    let cancelled = s.change is .Cancel | .Close | .Stale | .Revoke | .Shorten | .Wait
+    if commit_test(mut t,beat_op,request)?.flag("cancel_requested") != cancelled { return false }
+    if !cancelled { let _ = commit_test(mut t,finish_op,request)? }
+    if (try commit_test(mut t,finish_op,request)).is_ok() { return false }
+    if commit_test(mut t,claim_op,pin)?.flag("has_action") { return false }
+    let a = t.get("action",id)?
+    let observed = action_status(a,t.now)?
+    if !cancelled && s.change != .Unknown { return observed == (if s.change == .Failure { ActionStatus.Failed } else { ActionStatus.Succeeded }) }
+    if observed != .Review { return false }
+    t.who.role = .Admin
+    request.number("expected_version",a.num("version"))
+    request.put("receipt",ToolReceipt { agent_action_id:id, outcome:.Succeeded, evidence_reference:"change-log/45" })
+    request.set("reason","Confirmed against provider log")
+    if (try commit_test(mut t,.ReconcileAgentAction,request)).is_ok() { return false }
+    t.who.actor = "audrey"
+    let settled = commit_test(mut t,.ReconcileAgentAction,request)?
+    settled.child("action").text("status") == "SUCCEEDED" && (try commit_test(mut t,.ReconcileAgentAction,request)).is_err()
+}
+
+impl verify.Model<ToolDispatchCase,ToolDispatchStep> for ToolDispatchModel {
+    fn init(_m: Self,mut out: Vec<ToolDispatchCase>) { out.push(ToolDispatchCase {}) }
+    fn actions(_m: Self,_s: ToolDispatchCase,mut out: Vec<ToolDispatchStep>) {
+        out.push(.Edge)
+        out.push(.Leased)
+        for change in ToolEdit.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ToolDispatchCase,a: ToolDispatchStep) -> Option<ToolDispatchCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .Leased => next.leased = !s.leased
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ToolDispatchCase,mut errors: Vec<verify.FailureId>) {
+        if !(tool_dispatch_case(s) ?? false) { errors.push(verify.FailureId.invariant("ToolDispatch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: worker and edge claims retire stale actions and recover uncertain receipts without duplicate sends" {
+    let spec = verify.spec<ToolDispatchModel,ToolDispatchCase,ToolDispatchStep>(ToolDispatchModel {})
+    let run = spec.try_explore(.{ name:"ToolDispatch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

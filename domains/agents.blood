@@ -1,182 +1,61 @@
 namespace openmsp
 
-priv fn execution(t: Tx, q: Doc) -> Doc fails { Fault } {
-    let ex = t.get("execution", q.require("agent_execution_id")?)?
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum ExecutionStatus { Running, Cancelled, Completed }
+
+priv fn linked_work_visible(t: Tx, row: Doc) -> bool {
+    let w = t.get("work_item",row.text("work_item_id")) ?? return false
+    t.visible(w)
+}
+
+priv fn read_execution(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let ex = t.get("execution",q.require("agent_execution_id")?)?
+    if !linked_work_visible(t,ex) { fail missing("execution") }
     if q.has("work_item_id") && ex.text("work_item_id") != q.text("work_item_id") { fail denied() }
-    if ex.text("status") != "RUNNING" { fail conflict("execution has ended") }
     ex
 }
 
-priv fn trace(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let id = q.require("agent_execution_id")?
-    let ex = t.get("execution", id)?
-    let rows: Vec<Doc> = []
-    let last: u64 = 0
-    for f in t.all("trace") {
-        if f.text("agent_execution_id") != id { continue }
-        last = f.num("step_index")
-        if last > q.num("since_step_index") { rows.push(f.clone()) }
-    }
-    if t.op == .StreamAgentTrace { return field("frames", rows) }
-    if ex.text("status") != "RUNNING" { fail conflict("trace closed") }
-    for frame in q.read<Vec<Doc>>("frames")? {
-        let f = frame.only("phase frame_id timestamp step_index")
-        let key = f.require("frame_id")?
-        let row_id = digest(encode_parts([id.clone(), key]))
-        f.set("agent_execution_id", id)
-        f.set("summary", tokenize(t, frame.require("summary")?))
-        if frame.has("tokenized_detail_json") {
-            let detail = parse(frame.text("tokenized_detail_json"))?
-            if std.json.encode(detail).contains("@") { fail invalid("detail requires redaction") }
-            f.set("tokenized_detail_json", std.json.encode(detail))
-        }
-        if (try t.get("trace", row_id)).ok() is .Some(old) {
-            if old.text("summary") != f.text("summary") || old.text("phase") != f.text("phase") { fail conflict("trace frame changed") }
-            continue
-        }
-        if f.has("step_index") && f.num("step_index") != last + 1 { fail conflict("trace sequence gap") }
-        last += 1
-        f.number("step_index", last)
-        let _ = t.save("trace", row_id, f)
-    }
-    field("latest_step_index", last)
+priv fn execution(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let ex = read_execution(t,q)?
+    if ex.read<ExecutionStatus>("status")? != .Running { fail conflict("execution has ended") }
+    ex
+}
+
+priv fn start_execution(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let work = work_by_ref(t,q.require("work_item_id")?)?
+    if terminal(work.text("lifecycle_state")) { fail conflict("work ended") }
+    let ex = q.only("llm_provider_model")
+    ex.set("work_item_id",work.text("id"))
+    ex.set("requester_pseudonym_id",t.who.actor)
+    ex.put("effective_tier",effective_tier(t,work)?)
+    let tainted = if q.has("tainted_untrusted_input") { q.read<bool>("tainted_untrusted_input")? } else { true }
+    ex.toggle("tainted_untrusted_input",!t.internal() || tainted)
+    ex.put("status",ExecutionStatus.Running)
+    field("execution",t.add("execution",ex))
+}
+
+priv fn finish_execution(mut t: Tx, q: Doc, status: ExecutionStatus) -> Doc fails { Fault } {
+    let ex = execution(t,q)?
+    ex.check_version(q)?
+    stop_actions(mut t,ex.text("id"),status)?
+    ex.put("status",status)
+    ex.set("completed_at",stamp(t.now))
+    ex.set("reason",tokenize(t,q.text("reason")))
+    field("execution",t.save("execution",ex.text("id"),ex))
 }
 
 priv fn agents(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     match t.op {
-        .CreateAgentExecution => {
-            let w = work_by_ref(t, q.require("work_item_id")?)?
-            if terminal(w.text("lifecycle_state")) { fail conflict("work ended") }
-            let ex = q.only("temporal_workflow_id temporal_run_id llm_provider_model")
-            ex.set("work_item_id", w.text("id"))
-            ex.set("requester_pseudonym_id", t.who.actor)
-            ex.set("effective_tier", effective_tier(t, w)?)
-            ex.toggle("tainted_untrusted_input", !t.internal() || (q.read<bool>("tainted_untrusted_input") ?? true))
-            ex.set("status", "RUNNING")
-            field("execution", t.add("execution", ex))
+        .CreateAgentExecution => start_execution(mut t,q)?
+        .GetAgentExecution => field("execution",read_execution(t,q)?)
+        .ListAgentExecutions => {
+            let rows = t.all("execution").filter { ex => linked_work_visible(t,ex) && matches(ex,q,"work_item_id status") }
+            page("executions",rows,q)?
         }
-        .GetAgentExecution => field("execution", t.get("execution", q.require("agent_execution_id")?)?)
-        .ListAgentExecutions => page("executions", t.all("execution").filter { ex => matches(ex, q, "work_item_id") }, q)?
-        .CancelAgentExecution | .CompleteAgentExecution => {
-            let ex = execution(t, q)?
-            if q.has("expected_version") { ex.check_version(q)? }
-            let cancelled = t.op == .CancelAgentExecution
-            ex.set("status", if cancelled { "CANCELLED" } else { "COMPLETED" })
-            ex.set("completed_at", stamp(t.now))
-            ex.set("reason", tokenize(t, q.text("reason")))
-            field("execution", t.save("execution", ex.text("id"), ex))
-        }
-        .EvaluateAgentAction => propose(mut t, q)?
-        .ConsumeActionCapability => consume(mut t, q)?
+        .CancelAgentExecution => finish_execution(mut t,q,.Cancelled)?
+        .CompleteAgentExecution => finish_execution(mut t,q,.Completed)?
+        .EvaluateAgentAction => propose(mut t,q)?
         _ => fail missing("execution method")
     }
-}
-
-/// The opaque bearer is minted once and only its digest enters the capability table.
-priv fn mint(mut t: Tx, action: Doc, mut result: Doc, key: str) {
-    let id = t.id("capability")
-    let token = "$id.${t.sign("capability", "$id:${t.entropy}")}"
-    let cap = action.only("agent_execution_id work_item_id mcp_tool_name connector_binding_id connector_binding_version expected_target_precondition_revision current_payload_jcs_sha256")
-    cap.set("token_hash", digest(token))
-    cap.number("until", t.now + 300)
-    let _ = t.save("capability", id, cap)
-    result.set(key, token)
-    result.set("capability_token_jti", id)
-}
-
-priv fn propose(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let ex = execution(t, q)?
-    let tool = q.require("mcp_tool_name")?
-    let input = parse(q.require("proposed_tool_input_json")?)?
-    let confidence = q.read<f64>("model_reported_confidence") ?? 0.0
-    let result = evaluate_policy(t, ex, tool, input, confidence)?
-    let action = q.only("agent_execution_id mcp_tool_name connector_binding_id expected_target_precondition_revision")
-    action.set("work_item_id", ex.text("work_item_id"))
-    action.set("requester_pseudonym_id", ex.text("requester_pseudonym_id"))
-    let payload = std.json.encode(input)
-    action.set("current_payload_json", payload)
-    action.set("current_payload_jcs_sha256", digest(payload))
-    action.put("target_resource_uris", targets(input)?)
-    if !q.text("connector_binding_id").is_empty() {
-        let b = t.get("binding", q.text("connector_binding_id"))?
-        if !b.flag("enabled") { fail conflict("disabled connector") }
-        action.number("connector_binding_version", b.num("version"))
-        result.merge(action, "connector_binding_id connector_binding_version expected_target_precondition_revision")
-    }
-    if result.text("outcome") == "ALLOW_AUTO" {
-        if result.num("blast_units_to_charge") > 0 {
-            let _ = t.add("charge", field("units", result.num("blast_units_to_charge")))
-        }
-        mint(mut t, action, mut result, "action_capability_token")
-    } else if result.text("outcome") == "REQUIRE_HUMAN_APPROVAL" {
-        action.set("status", "PENDING")
-        action.set("subject_kind", "ACTION")
-        action.set("expires_at", stamp(t.now + 3600))
-        action.put("quorum", result.child("required_quorum"))
-        action.set("blast_radius_report_json", std.json.encode(result.items("authorized_blast_radius")))
-        let a = t.add("approval", action)
-        result.set("approval_request_id", a.text("id"))
-    } else {
-        let _ = t.add("denial", result.only("outcome deny_reasons effective_tier"))
-    }
-    result
-}
-
-priv fn validate_cap(t: Tx, cap: Doc, ex: Doc, tool: str, binding: str, raw: str) fails { Fault } {
-    let input = parse(raw)?
-    if cap.text("agent_execution_id") != ex.text("id") || cap.text("mcp_tool_name") != tool ||
-        cap.text("connector_binding_id") != binding || cap.num("until") <= t.now ||
-        cap.text("current_payload_jcs_sha256") != digest(std.json.encode(input)) { fail denied() }
-    if !binding.is_empty() { let _ = active_binding(t, binding, cap.num("connector_binding_version"))? }
-    if evaluate_policy(t, ex, tool, input, 0.0)?.text("outcome") == "DENY" { fail denied() }
-}
-
-priv fn consume(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let ex = execution(t, q)?
-    let token = q.require("action_capability_token")?
-    let id = token.split(".")[0].clone()
-    let cap = t.get("capability", id) ?? fail denied()
-    if cap.flag("consumed") || !std.crypto.ct_eq(cap.text("token_hash"), digest(token)) { fail denied() }
-    validate_cap(t, cap, ex, q.require("mcp_tool_name")?, q.text("connector_binding_id"), q.require("tool_input_json")?)?
-    cap.toggle("consumed", true)
-    let _ = t.save("capability", id, cap)
-    let result = field("consumed", true)
-    result.set("capability_token_jti", id)
-    result.set("verified_input_jcs_sha256", cap.text("current_payload_jcs_sha256"))
-    result
-}
-
-priv fn provider_operation(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let ex = execution(t, q)?
-    if t.op == .RecordProviderOutcome {
-        let id = q.require("operation_id")?
-        let op = t.get("provider_operation", id)?
-        if op.text("agent_execution_id") != ex.text("id") || op.text("worker") != t.who.actor { fail denied() }
-        let output = std.json.encode(parse(q.require("provider_output_json")?)?)
-        if op.has("provider_output_json") {
-            if output != op.text("provider_output_json") { fail conflict("receipt already recorded") }
-            return Doc {}
-        }
-        op.set("provider_output_json", output)
-        let _ = t.save("provider_operation", id, op)
-        return Doc {}
-    }
-    let id = q.require("capability_token_jti")?
-    if t.data.rows.contains("task/$id") { fail conflict("operation already queued on edge") }
-    let cap = t.get("capability", id)?
-    if !cap.flag("consumed") || cap.num("connector_binding_version") != q.num("connector_binding_version") ||
-        cap.text("expected_target_precondition_revision") != q.text("expected_precondition_revision") { fail denied() }
-    validate_cap(t, cap, ex, q.require("operation_name")?, q.text("connector_binding_id"), q.require("input_json")?)?
-    let result = field("operation_id", id)
-    if (try t.get("provider_operation", id)).ok() is .Some(prior) {
-        result.toggle("acquired", false)
-        result.merge(prior, "provider_output_json")
-    } else {
-        let op = field("attempt_id", q.require("attempt_id")?)
-        op.set("agent_execution_id", ex.text("id"))
-        op.set("worker", t.who.actor)
-        let _ = t.save("provider_operation", id, op)
-        result.toggle("acquired", true)
-    }
-    result
 }

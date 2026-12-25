@@ -1,0 +1,100 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AutonomyModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AutonomyCase {
+    priv level: AutonomyTier
+    priv tool: AgentTool
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AutonomyChange { Raise, Choose(AgentTool) }
+
+impl verify.Named<AutonomyChange> for AutonomyModel {
+    fn action_name(_m: Self,a: AutonomyChange) -> str { std.text.show(a) }
+}
+
+priv fn expected_policy(s: AutonomyCase) -> PolicyOutcome {
+    let read = s.tool is .Discover | .QueryRange | .InspectSlo | .QueryMetrics | .VerifyEndpoint |
+        .InspectDiff | .InspectDrift | .InspectCluster | .DescribeWorkload | .GetLogs
+    if s.level == .Disabled { return .Deny }
+    if read { return .AllowAuto }
+    if s.level == .Observe { return .Deny }
+    if s.tool == .DeletePod { return .RequireHumanApproval }
+    let catalog = s.tool is .RollbackPull | .RevertMerge | .ProvisionNamespace | .GrantRole
+    if s.level == .Autonomous || (s.level == .Catalog && catalog) { .AllowAuto } else { .RequireHumanApproval }
+}
+
+priv fn policy_case(s: AutonomyCase) -> bool fails { Fault } {
+    let t = agent_fixture()?
+    let _ = invoke(mut t,.IngestAssertions,r#"{"assertions":[{"assertion_kind":"NODE_UPSERT","subject_layer":"RESOURCE","subject_uri":"sid:test","ttl_seconds":9000}]}"#)?
+    let settings = t.settings()?
+    let gov = governance(settings)?
+    gov.min_auto_confidence = 0.8
+    settings.put("autonomy_governance",gov)
+    settings.put("default_autonomy_tier",s.level)
+    t.directory.rows.insert("tenant/acme",settings.clone())
+    let input = ActionInput { target_uris:["sid:test"] }
+    let ex = t.all("execution")[0].clone()
+    let expected = expected_policy(s)
+    let policy = evaluate_policy(t,ex,s.tool,input,0.8,"")?
+    if policy.outcome != expected || policy.effective_tier != s.level { return false }
+    if (policy.blast_units_to_charge == 1) != (expected == .AllowAuto && policy.risk != .Read) { return false }
+    if s.tool != (std.json.decode<AgentTool>(std.json.encode(s.tool)) ?? return false) { return false }
+    if s.tool == .Discover && expected == .AllowAuto {
+        t.who.role = .Worker
+        let q = field("agent_execution_id",ex.text("id"))
+        q.set("idempotency_key","impact")
+        q.put("mcp_tool_name",s.tool)
+        q.put("tool_input",input)
+        let first = commit_test(mut t,.EvaluateAgentAction,q)?
+        let id = field("agent_action_id",first.require("agent_action_id")?)
+        let result = commit_test(mut t,.ClaimAgentAction,id)?
+        if result.has("lease") || result.child("action").text("status") != "SUCCEEDED" { return false }
+        if commit_test(mut t,.ClaimAgentAction,id)?.flag("has_action") { return false }
+    }
+    ex.toggle("tainted_untrusted_input",true)
+    let tainted = evaluate_policy(t,ex,s.tool,input,0.8,"")?
+    if policy.risk != .Read && tainted.outcome == .AllowAuto { return false }
+    ex.put("effective_tier",AutonomyTier.Disabled)
+    if evaluate_policy(t,ex,s.tool,input,0.8,"")?.outcome != .Deny { return false }
+    gov.protected_resource_uris = ["sid:test"]
+    settings.put("autonomy_governance",gov)
+    t.directory.rows.insert("tenant/acme",settings)
+    ex.put("effective_tier",AutonomyTier.Autonomous)
+    evaluate_policy(t,ex,s.tool,input,0.8,"")?.outcome == .Deny
+}
+
+impl verify.Model<AutonomyCase,AutonomyChange> for AutonomyModel {
+    fn init(_m: Self,mut out: Vec<AutonomyCase>) { out.push(AutonomyCase { level:.Disabled,tool:.Discover }) }
+    fn actions(_m: Self,_s: AutonomyCase,mut out: Vec<AutonomyChange>) {
+        out.push(.Raise)
+        for tool in AgentTool.values() { out.push(.Choose(tool)) }
+    }
+    fn step(_m: Self,s: AutonomyCase,a: AutonomyChange) -> Option<AutonomyCase> {
+        let next = s
+        match a {
+            .Raise => next.level = match s.level {
+                .Disabled => .Observe
+                .Observe => .Supervised
+                .Supervised => .Catalog
+                .Catalog => .Autonomous
+                .Autonomous => .Disabled
+            }
+            .Choose(tool) => next.tool = tool
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AutonomyCase,mut errors: Vec<verify.FailureId>) {
+        if !(policy_case(s) ?? false) { errors.push(verify.FailureId.invariant("authority",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: every registered tool respects the live tier, original cap and protected targets" {
+    let spec = verify.spec<AutonomyModel,AutonomyCase,AutonomyChange>(AutonomyModel {})
+    let run = spec.try_explore(.{ name:"autonomy",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 100 && run.space.generated_edges() == 2100
+}

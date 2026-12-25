@@ -31,7 +31,7 @@ export OPENMSP_DB="$(mktemp -d)/openmsp.db"
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Keep the generated 32-byte key in a secret store separate from the database. Losing it makes encrypted content unreadable. Use a new private path for this greenfield format. The current v3 format rejects plaintext and earlier databases. It requires stable retry keys and typed fulfillment plans. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
+Keep the generated 32-byte key in a secret store separate from the database. Losing it makes encrypted content unreadable. Use a new private path for this greenfield format. The current v4 format rejects plaintext and earlier databases. It requires stable retry keys, typed fulfillment plans and revision-bound agent actions. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
 
 ```sh
 export TOKEN="$(./openmsp generate-key)"
@@ -45,7 +45,7 @@ Read the [work lifecycle guide](docs/work.md) for status changes, holds and reop
 
 ## Run background work
 
-[Run a worker](docs/worker.md) for [service deadlines](docs/deadlines.md), [on-call response](docs/on-call.md), order fulfillment and subscription delivery. Start with `./openmsp worker worker.json --once`. Without approved peers it runs only local work.
+[Run a worker](docs/worker.md) for [service deadlines](docs/deadlines.md), [on-call response](docs/on-call.md), order fulfillment and subscription delivery. See [agent actions](docs/actions.md) for independent votes, tool dispatch and temporary support access. Start with `./openmsp worker worker.json --once`. Without approved peers it runs only local work.
 
 ## Connect remotely
 

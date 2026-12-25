@@ -1,0 +1,75 @@
+namespace openmsp
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum ToolOutcome { Succeeded, Failed, Unknown }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct ToolReceipt {
+    pub agent_action_id: str
+    pub outcome: ToolOutcome
+    pub evidence_reference: str = ""
+    pub summary: str = ""
+}
+
+priv fn proven_receipt(receipt: ToolReceipt, id: str) -> bool {
+    receipt.agent_action_id == id && receipt.outcome != .Unknown &&
+        !receipt.evidence_reference.trim().is_empty() && receipt.evidence_reference.len() <= 512 &&
+        receipt.summary.len() <= 4096
+}
+
+priv fn finish_action(mut t: Tx, mut a: Doc, receipt: ToolReceipt) -> Doc fails { Fault } {
+    let id = a.require("id")?
+    let result = receipt
+    if result.agent_action_id != id { fail conflict("receipt for another action") }
+    if result.outcome != .Unknown && !proven_receipt(result,id) { fail invalid("supply a bounded evidence reference") }
+    if result.outcome == .Unknown && (result.evidence_reference.len() > 512 || result.summary.len() > 4096) { fail invalid("receipt too large") }
+    let phase: ActionStatus = match result.outcome {
+        .Succeeded => .Succeeded
+        .Failed => .Failed
+        .Unknown => .Review
+    }
+    result.summary = tokenize(t,result.summary)
+    result.evidence_reference = tokenize(t,result.evidence_reference)
+    a.put("status",phase)
+    a.put("receipt",result)
+    a.remove("lease_hash")
+    a.set("recorded_by",t.who.actor)
+    a.set("recorded_at",stamp(t.now))
+    if phase != .Review { a.set("completed_at",stamp(t.now)) }
+    let saved = t.save("action",id,a)
+    field("action",saved.only("id status version completed_at recorded_at"))
+}
+
+priv fn action_observation(mut t: Tx, q: Doc, edge_worker: bool) -> Doc fails { Fault } {
+    let a = t.get("action",q.require("agent_action_id")?)?
+    if (a.text("execution_plane") == "EDGE_MTLS") != edge_worker || a.text("worker") != t.who.actor ||
+        !a.has("lease_hash") || !std.crypto.ct_eq(a.text("lease_hash"),digest(q.require("lease")?)) { fail denied() }
+    let active = action_status(a,t.now)? == .Leased
+    if t.op is .HeartbeatAgentAction | .HeartbeatEdgeTask {
+        if !active { return field("cancel_requested",true) }
+        if (try reauthorize(t,a)).is_err() {
+            cancel_action(mut t,mut a,"authorization changed during execution")?
+            return field("cancel_requested",true)
+        }
+        a.number("leased_until",lease_deadline(a,t.now)?)
+        let _ = t.save("action",a.text("id"),a)
+        let out = field("cancel_requested",false)
+        out.number("leased_until",a.num("leased_until"))
+        return out
+    }
+    if !active { fail conflict("lease ended, reconcile the outcome") }
+    finish_action(mut t,mut a,q.read<ToolReceipt>("receipt")?)?
+}
+
+priv fn reconcile_action(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let a = t.review("action",q.require("agent_action_id")?,q)?
+    if action_status(a,t.now)? != .Review { fail conflict("action is not awaiting evidence") }
+    if a.text("worker") == t.who.actor || a.text("requester_pseudonym_id") == t.who.actor { fail denied() }
+    let receipt = q.read<ToolReceipt>("receipt")?
+    if !proven_receipt(receipt,a.text("id")) { fail invalid("reconciliation needs a definitive outcome") }
+    if a.has("receipt") { a.put("initial_receipt",a.read<ToolReceipt>("receipt")?) }
+    a.set("reconciliation_reason",tokenize(t,q.require("reason")?))
+    finish_action(mut t,mut a,receipt)?
+}

@@ -1,0 +1,142 @@
+namespace openmsp
+
+@derive(Copy, Eq, Hash, Show, std.Json, std.Variants)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum ActionStatus { Pending, Ready, Leased, Succeeded, Failed, Cancelled, Expired, Rejected, Review }
+
+priv fn action_status(a: Doc, now: u64) -> ActionStatus fails { Fault } {
+    let status = a.read<ActionStatus>("status")?
+    match status {
+        .Pending | .Ready => if a.time("expires_at")? <= now { .Expired } else { status }
+        .Leased => if a.num("leased_until") <= now { .Review } else { status }
+        _ => status
+    }
+}
+
+priv fn select_binding(t: Tx, q: Doc, tool: AgentTool) -> Doc fails { Fault } {
+    if tool == .Discover {
+        if q.has("connector_binding_id") { fail invalid("local lookup has no connector") }
+        return Doc {}
+    }
+    let binding = t.get("binding",q.require("connector_binding_id")?)?
+    if !binding.flag("enabled") { fail conflict("disabled connector") }
+    binding
+}
+
+priv fn pinned_binding(t: Tx, row: Doc) -> Doc fails { Fault } {
+    if row.read<AgentTool>("mcp_tool_name")? == .Discover { return Doc {} }
+    active_binding(t,row.require("connector_binding_id")?,row.num("connector_binding_version"))?
+}
+
+priv fn pin_payload(mut row: Doc, input: ActionInput, decision: PolicyDecision) fails { Fault } {
+    let payload = parse(std.json.encode(input))?.ordered()
+    row.set("current_payload_json",payload)
+    row.set("payload_digest",digest(payload))
+    row.put("policy",decision)
+}
+
+priv fn refresh_decision(t: Tx, action: Doc, input: ActionInput) -> PolicyDecision fails { Fault } {
+    // Edge principals have no right to read the ticket. Re-evaluate the
+    // stored association without granting them a general execution read.
+    let ex = t.get("execution",action.require("agent_execution_id")?)?
+    if ex.require("work_item_id")? != action.require("work_item_id")? { fail denied() }
+    let tool = action.read<AgentTool>("mcp_tool_name")?
+    let binding = pinned_binding(t,action)?
+    check_action_input(t,tool,input,binding)?
+    let confidence = action.read<f64>("model_reported_confidence")?
+    let decision = evaluate_policy(t,ex,tool,input,confidence,action.require("id")?)?
+    if decision.outcome == .Deny { fail denied() }
+    decision
+}
+
+/// A granted action is immutable. Any difference in the material reviewed
+/// facts, service impact or required signers requires a fresh proposal.
+priv fn reauthorize(t: Tx, action: Doc) fails { Fault } {
+    let raw = action.require("current_payload_json")?
+    if digest(raw) != action.require("payload_digest")? { fail conflict("authorization changed") }
+    let input = std.json.decode<ActionInput>(raw) ?? fail invalid("invalid tool payload")
+    let next = refresh_decision(t,action,input)?
+    if parse(std.json.encode(next))?.ordered() != action.child("policy").ordered() {
+        fail conflict("policy or impact changed, submit a fresh proposal")
+    }
+    let gov = governance(t.settings()?)?
+    if action.num("lease_seconds") > gov.lease_seconds || action.num("dispatch_seconds") > gov.dispatch_seconds ||
+        action.num("review_seconds") > gov.review_seconds { fail conflict("authorization window reduced") }
+}
+
+priv fn ready_action(mut action: Doc, now: u64) {
+    action.put("status",ActionStatus.Ready)
+    action.set("authorized_at",stamp(now))
+    action.set("expires_at",stamp(now + action.num("dispatch_seconds")))
+}
+
+priv const REVIEW_FIELDS: str = "agent_execution_id work_item_id requester_pseudonym_id proposed_by mcp_tool_name connector_binding_id connector_binding_version connector_name execution_plane current_payload_json payload_digest policy expires_at"
+
+priv fn request_review(mut t: Tx, mut action: Doc, id: str) -> str {
+    action.put("status",ActionStatus.Pending)
+    action.set("expires_at",stamp(t.now + action.num("review_seconds")))
+    let row = action.only(REVIEW_FIELDS)
+    row.set("agent_action_id",id)
+    row.set("subject_kind","ACTION")
+    row.set("status","PENDING")
+    let approval = t.add("approval",row)
+    action.set("approval_request_id",approval.text("id"))
+    approval.text("id")
+}
+
+priv fn refuse_action(mut t: Tx, ex: Doc, result: Doc) -> Doc {
+    let evidence = result.only("deny_reasons effective_tier")
+    evidence.set("agent_execution_id",ex.text("id"))
+    let _ = t.add("denial",evidence)
+    result.clone()
+}
+
+priv fn propose(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let ex = execution(t,q)?
+    let _ = q.require("mcp_tool_name")?
+    let tool = q.read<AgentTool>("mcp_tool_name") ?? {
+        let refusal = field("outcome",PolicyOutcome.Deny)
+        refusal.put<Vec<str>>("deny_reasons",["unregistered_tool"])
+        return refuse_action(mut t,ex,refusal)
+    }
+    let input = q.read<ActionInput>("tool_input")?
+    let confidence = if q.has("model_reported_confidence") { q.read<f64>("model_reported_confidence")? } else { 0.0 }
+    if confidence < 0.0 || confidence > 1.0 { fail invalid("invalid confidence") }
+    let b = select_binding(t,q,tool)?
+    check_action_input(t,tool,input,b)?
+    let decision = evaluate_policy(t,ex,tool,input,confidence,"")?
+    let result = parse(std.json.encode(decision))?
+    if decision.outcome == .Deny { return refuse_action(mut t,ex,result) }
+    let gov = governance(t.settings()?)?
+    let id = t.id("action")
+    let action = ex.only("work_item_id requester_pseudonym_id")
+    action.set("agent_execution_id",ex.text("id"))
+    action.put("mcp_tool_name",tool)
+    action.put("model_reported_confidence",confidence)
+    action.set("proposed_by",t.who.actor)
+    action.number("lease_seconds",gov.lease_seconds)
+    action.number("dispatch_seconds",gov.dispatch_seconds)
+    action.number("review_seconds",gov.review_seconds)
+    pin_payload(mut action,input,decision)?
+    if tool == .Discover { action.set("execution_plane","LOCAL") }
+    else {
+        action.set("connector_binding_id",b.text("id"))
+        action.number("connector_binding_version",b.num("version"))
+        action.set("connector_name",b.text("name"))
+        action.merge(b,"execution_plane edge_zone")
+    }
+    if decision.outcome == .AllowAuto {
+        if decision.blast_units_to_charge > 0 {
+            let charge = field("agent_action_id",id)
+            charge.number("units",decision.blast_units_to_charge)
+            let _ = t.add("charge",charge)
+        }
+        ready_action(mut action,t.now)
+    } else {
+        result.set("approval_request_id",request_review(mut t,mut action,id))
+    }
+    let _ = t.save("action",id,action)
+    result.set("agent_action_id",id)
+    result.merge(action,"connector_binding_id connector_binding_version payload_digest status expires_at")
+    result
+}

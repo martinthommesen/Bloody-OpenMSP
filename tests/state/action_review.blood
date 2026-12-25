@@ -1,0 +1,133 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordedReviewModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReviewEdit { Accept, Deny, Duplicate, Requester, Editor, MissingVersion, StaleVersion, StaleDigest, Edit, Retarget, Revision, Expire, Withdraw, Replay }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordedReviewCase {
+    priv change: ReviewEdit = .Accept
+    priv dual: bool = false
+    priv edited: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordedReviewStep { Dual, Edited, Edit(ReviewEdit) }
+
+impl verify.Named<RecordedReviewStep> for RecordedReviewModel {
+    fn action_name(_m: Self,a: RecordedReviewStep) -> str { std.text.show(a) }
+}
+
+priv fn review_change(a: Doc, target: str, revision: str, replicas: u64) -> Doc {
+    let q = field("approval_request_id",a.text("id"))
+    q.number("expected_version",a.num("version"))
+    q.set("expected_payload_digest",a.text("payload_digest"))
+    q.put("modified_input",ActionInput { target_uris:[target.clone()],expected_revision:revision.clone(),parameters:field("replicas",replicas) })
+    q
+}
+
+priv fn recorded_review_case(s: RecordedReviewCase) -> bool fails { Fault } {
+    let t = action_fixture(false,s.dual)?
+    let q = proposal(t,"sid:db")
+    q.set("idempotency_key","proposal-1")
+    t.who.role = .Worker
+    t.who.actor = "runner"
+    let result = commit_test(mut t,.EvaluateAgentAction,q)?
+    if result.ordered() != commit_test(mut t,.EvaluateAgentAction,q)?.ordered() { return false }
+    let a = t.get("approval",result.require("approval_request_id")?)?
+    t.who.role = .Admin
+    t.who.actor = "editor"
+    if s.edited {
+        let edit = review_change(a,"sid:db","v1",8)
+        a = commit_test(mut t,.DecideApprovalRequest,edit)?.child("approval")
+    }
+    t.who.role = .Client
+    t.who.actor = "client"
+    let vote = action_voter(a)
+    vote.number("expected_version",a.num("version"))
+    vote.set("idempotency_key","review")
+    let expected = s.change is .Accept | .Deny | .Edit | .Duplicate | .Replay
+    match s.change {
+        .Accept | .Duplicate | .Replay => {}
+        .Deny => vote.toggle("approved",false)
+        .Requester => t.who.actor = "ada"
+        .Editor => {
+            t.who.actor = "editor"
+            expected = !s.edited
+        }
+        .MissingVersion => vote.remove("expected_version")
+        .StaleVersion => vote.number("expected_version",9)
+        .StaleDigest => vote.set("expected_payload_digest","changed")
+        .Edit => vote = review_change(a,"sid:db","v1",7)
+        .Retarget => vote = review_change(a,"sid:test","v1",7)
+        .Revision => vote = review_change(a,"sid:db","v2",7)
+        .Expire => t.now += 3600
+        .Withdraw => {
+            t.who.role = .Admin
+            let change = parse(r#"{"work_item_id":"INC-1","expected_version":1,"visibility":"MSP_INTERNAL"}"#)?
+            let _ = commit_test(mut t,.UpdateWorkItem,change)?
+            t.who.role = .Client
+            let snapshot = commit_test(mut t,.BootstrapSyncSnapshot,Doc {})?
+            if !snapshot.items("approvals").is_empty() { return false }
+        }
+    }
+    let context = ViewContext { person:t.who.clone(), page:.Approvals, tenant:"acme",organization:"Acme",now:t.now,csrf:"form",action_key:"decision",query:Doc {} }
+    let replicas = if s.edited { "8 replicas" } else { "3 replicas" }
+    let summary = review_input(a)?.into_str()
+    if !summary.contains(replicas) || !summary.contains("Expected revision v1") { return false }
+    let form = decision_form(context,a).into_str()
+    let eligible = s.change != .Requester && !(s.edited && s.change == .Editor)
+    if form.contains("Save amendment") != eligible { return false }
+    if review_context(a).as_str().contains("One client and one operator") != s.dual { return false }
+    let before = std.json.encode(t.data)
+    let out = commit_test(mut t,.DecideApprovalRequest,vote) catch {
+        error => return !expected && error.status >= 400 && error.status <= 409 && before == std.json.encode(t.data)
+    }
+    if !expected { return false }
+    let approved = !s.dual && !(s.change is .Edit | .Deny)
+    if out.flag("quorum_fully_satisfied") != approved || out.has("minted_capability_token") { return false }
+    let phase = if approved { "READY" } else if s.change == .Deny { "REJECTED" } else { "PENDING" }
+    if t.all("action").len() != 1 || t.all("action")[0].text("status") != phase { return false }
+    if s.change == .Duplicate {
+        vote.number("expected_version",out.child("approval").num("version"))
+        vote.set("idempotency_key","again")
+        return (try commit_test(mut t,.DecideApprovalRequest,vote)).is_err()
+    }
+    if s.change == .Replay {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        let after = t.seq()
+        let replay = commit_test(mut t,.DecideApprovalRequest,vote)?
+        return replay.ordered() == out.ordered() && t.seq() == after
+    }
+    true
+}
+
+impl verify.Model<RecordedReviewCase,RecordedReviewStep> for RecordedReviewModel {
+    fn init(_m: Self,mut out: Vec<RecordedReviewCase>) { out.push(RecordedReviewCase {}) }
+    fn actions(_m: Self,_s: RecordedReviewCase,mut out: Vec<RecordedReviewStep>) {
+        out.push(.Dual)
+        out.push(.Edited)
+        for change in ReviewEdit.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: RecordedReviewCase,a: RecordedReviewStep) -> Option<RecordedReviewCase> {
+        let next = s
+        match a {
+            .Dual => next.dual = !s.dual
+            .Edited => next.edited = !s.edited
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecordedReviewCase,mut errors: Vec<verify.FailureId>) {
+        if !(recorded_review_case(s) ?? false) { errors.push(verify.FailureId.invariant("RecordedReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: reviewers decide only the displayed version and cannot vote on their own proposals or edits" {
+    let spec = verify.spec<RecordedReviewModel,RecordedReviewCase,RecordedReviewStep>(RecordedReviewModel {})
+    let run = spec.try_explore(.{ name:"RecordedReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 896
+}
