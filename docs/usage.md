@@ -26,7 +26,7 @@ The first call creates the statement. Later calls for that month return the late
 
 ## Read the counters
 
-The period includes its start and excludes the next month's midnight. Supply `billing_period` as `YYYY-MM`. If you specify `period_start` or `period_end`, supply both exact UTC month boundaries.
+The period includes its start and excludes the next month's midnight. Supply `billing_period` as `YYYY-MM`. If you specify `period_start` or `period_end`, supply both exact UTC month boundaries. Use positive whole Unix seconds or RFC 3339 timestamps. Equivalent offsets and all-zero fractions are valid. The service checks every fractional digit, including those beyond nanosecond precision. An invalid interval returns 400 before the service saves a statement, revision or receipt.
 
 | Measure | Which evidence counts |
 | --- | --- |
