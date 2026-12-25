@@ -46,12 +46,12 @@ Use GitHub Issues for this project. Consult the [domain vocabulary](docs/agents/
 
 ## Find the behavior
 
-Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command, then follow its name through the code.
+Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command. Use [the command guide](docs/commands.md) and `./openmsp methods --json` to find its route and access requirements.
 
 | Question | Start here |
 | --- | --- |
 | How does the request arrive? | [CLI](main.blood), [gateway](docs/transport.md) and [HTTP](adapters/http.blood) |
-| Who can do this and in which tenant? | [Route metadata](kernel/routes.blood) and [authorization](kernel/access.blood) |
+| Who can do this and in which tenant? | [Typed commands](kernel/operation.blood), [routes](kernel/routes.blood) and [authorization](kernel/access.blood) |
 | What commits or replays? | [Command boundary](kernel/command.blood), [transaction](adapters/database.blood) and [state](kernel/state.blood) |
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
 | What demonstrates the behavior? | [Scenario tests](tests/) and colocated Blood tests |
