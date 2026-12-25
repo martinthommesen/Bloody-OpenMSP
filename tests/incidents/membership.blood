@@ -1,0 +1,129 @@
+namespace openmsp
+
+priv fn member_link(master: Doc,child: Doc,share: bool) -> Doc fails { Fault } {
+    let q = field("master_work_item_id",master.require("id")?)
+    q.set("child_work_item_id",child.require("id")?)
+    q.toggle("propagate_sanitized_updates",share)
+    q
+}
+
+test "swarm memberships are independent per master and child within one tenant" {
+    let t = trial_tx()
+    let outage = swarm_ticket(mut t,"Regional outage")?
+    let power = swarm_ticket(mut t,"Power failure")?
+    let child = swarm_ticket(mut t,"Cannot connect")?
+    let a = member_link(outage,child,true)?
+    let b = member_link(power,child,true)?
+    let first = commit_test(mut t,.AttachToMajorIncidentSwarm,a)?.require("membership_id")?
+    let second = commit_test(mut t,.AttachToMajorIncidentSwarm,b)?.require("membership_id")?
+    assert first != second
+    let before = std.json.encode(t.data)
+    assert (try commit_test(mut t,.AttachToMajorIncidentSwarm,b)).is_err()
+    b.set("membership_id",first)
+    assert (try commit_test(mut t,.DetachFromMajorIncidentSwarm,b)).is_err()
+    assert std.json.encode(t.data) == before
+    a.set("expected_membership_id",first)
+    a.toggle("propagate_sanitized_updates",false)
+    let replaced = commit_test(mut t,.AttachToMajorIncidentSwarm,a)?.require("membership_id")?
+    assert replaced != first
+    for link in [a.clone(),b.clone()] {
+        let query = link.only("master_work_item_id")
+        let rows = commit_test(mut t,.ListSwarmChildren,query)?.items("children")
+        assert rows.len() == 1
+        let selected = link.text("master_work_item_id") == power.text("id")
+        assert rows[0].require("membership_id")? == (if selected { second.clone() } else { replaced.clone() })
+        assert rows[0].flag("propagate_sanitized_updates") == selected
+    }
+    a.set("membership_id",replaced)
+    let _ = commit_test(mut t,.DetachFromMajorIncidentSwarm,a)?
+    assert t.all("swarm").len() == 1 && t.get("swarm",second)?.flag("propagate_sanitized_updates")
+}
+
+test "detach always requires a current membership and replay cannot remove a new attachment" {
+    let t = trial_tx()
+    let parent = swarm_ticket(mut t,"Regional outage")?
+    let child = swarm_ticket(mut t,"Access down")?
+    let link = member_link(parent,child,true)?
+    for attached in [false,true] {
+        let id = ""
+        if attached { id = commit_test(mut t,.AttachToMajorIncidentSwarm,link)?.require("membership_id")? }
+        let before = std.json.encode(t.data)
+        for value in ["missing","","  ","obsolete"] {
+            let invalid = link.clone()
+            if value != "missing" { invalid.set("membership_id",value) }
+            let result = try commit_test(mut t,.DetachFromMajorIncidentSwarm,invalid)
+            assert result is .Err(reason) && reason.status == (if value == "obsolete" { 409 } else { 400 })
+            assert before == std.json.encode(t.data)
+        }
+        if !attached { continue }
+        let remove = link.clone()
+        remove.set("membership_id",id)
+        remove.set("idempotency_key","remove-first")
+        let saved = commit_test(mut t,.DetachFromMajorIncidentSwarm,remove)?
+        let next = commit_test(mut t,.AttachToMajorIncidentSwarm,link)?.require("membership_id")?
+        assert next != id
+        let after = std.json.encode(t.data)
+        assert commit_test(mut t,.DetachFromMajorIncidentSwarm,remove)?.ordered() == saved.ordered()
+        assert after == std.json.encode(t.data)
+        assert t.get("swarm",next)?.flag("propagate_sanitized_updates")
+    }
+}
+test "same and different tenant masters deliver separately to the same child" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let path = "/swarm/pairs.db"
+        let owner = Principal { role:.Owner,actor:"operator",tenant:"*" }
+        for name in ["acme","bravo","third"] {
+            let org = field("slug",name)
+            org.set("display_name",name)
+            let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,org)?
+        }
+        let tickets: Vec<Doc> = []
+        for name in ["acme","acme","bravo","third","third"] {
+            let create = field("tenant_id",name)
+            create.set("kind","TROUBLE_TICKET")
+            create.set("title","Request for $name")
+            tickets.push(run_command(path,STORE_TEST_KEY,owner,.CreateWorkItem,create)?.child("work_item"))
+        }
+        let child = tickets[3]
+        for i in 0..3 {
+            let master = tickets[i]
+            let q = member_link(master,child,true)?
+            q.set("master_tenant_id",master.require("tenant_id")?)
+            q.set("child_tenant_id","third")
+            let id = run_command(path,STORE_TEST_KEY,owner,.AttachToMajorIncidentSwarm,q)?.require("membership_id")?
+            let message = q.only("master_tenant_id master_work_item_id")
+            message.set("sanitized_public_message_md","Report $i")
+            let listing = run_command(path,STORE_TEST_KEY,owner,.ListSwarmChildren,message)?.items("children")
+            assert listing.len() == 1 && listing[0].text("membership_id") == id
+            if i == 2 {
+                let skipped = q.clone()
+                skipped.set("child_work_item_id",tickets[4].require("display_key")?)
+                skipped.toggle("propagate_sanitized_updates",false)
+                let _ = run_command(path,STORE_TEST_KEY,owner,.AttachToMajorIncidentSwarm,skipped)?
+                message.toggle("resolve_all_children",true)
+            }
+            let result = run_command(path,STORE_TEST_KEY,owner,.BroadcastSwarmUpdate,message)?
+            assert result.num("updated_child_ticket_count") == 1
+            if i == 2 {
+                assert result.items("outcomes").len() == 2
+                for out in result.items("outcomes") {
+                    let affected = out.text("child_work_item_id") == child.text("id")
+                    let read = field("tenant_id","third")
+                    read.set("id_or_display_key",out.require("child_work_item_id")?)
+                    let work = run_command(path,STORE_TEST_KEY,owner,.GetWorkItem,read)?.child("work_item")
+                    assert out.text("lifecycle_state") == work.text("lifecycle_state")
+                    assert out.text("lifecycle_state") == (if affected { "RESOLVED" } else { "OPEN" })
+                }
+                q.set("membership_id",id)
+                let _ = run_command(path,STORE_TEST_KEY,owner,.DetachFromMajorIncidentSwarm,q)?
+                assert run_command(path,STORE_TEST_KEY,owner,.BroadcastSwarmUpdate,message)?.num("updated_child_ticket_count") == 0
+            }
+        }
+        for i in 3..5 {
+            let read = field("tenant_id","third")
+            read.set("work_item_id",tickets[i].require("id")?)
+            let items = run_command(path,STORE_TEST_KEY,owner,.ListTimelineEntries,read)?.items("entries")
+            assert items.len() == (if i == 3 { 3 } else { 0 })
+        }
+    }
+}
