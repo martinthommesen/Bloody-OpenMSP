@@ -1,58 +1,84 @@
 namespace openmsp
 
-/// Project the directory down to one user, one group and one membership.
-/// Rehydrate the production records before each transition so timestamps and
-/// version counters cannot make the finite membership graph infinite.
+/// One managed user, a group, a manual role and a mapped role. Rehydrate
+/// the records before each step to project away timestamps and revisions.
 @derive(Copy)
 priv struct DirectoryModel {}
 
 @derive(Copy, Eq, Hash)
-priv enum Membership { Outside, Inside, Withdrawn, Broken }
+priv struct Membership {
+    priv linked: bool = true
+    priv member: bool = false
+    priv active: bool = true
+    priv mapped: bool = false
+    priv broken: bool = false
+}
 
-@derive(Copy, Eq, Hash)
-priv enum DirectoryAction { Add, Remove, Delete, Erase }
+@derive(Copy, Eq, Hash, Show)
+priv enum DirectoryAction { Add, Remove, Delete, Erase, Enable, Disable, Map, Unmap }
 
 impl verify.Named<DirectoryAction> for DirectoryModel {
-    fn action_name(_m: Self, a: DirectoryAction) -> str {
-        match a {
-            .Add => "add member"
-            .Remove => "remove member"
-            .Delete => "delete directory link"
-            .Erase => "erase profile"
-        }
-    }
+    fn action_name(_m: Self, a: DirectoryAction) -> str { std.text.show(a) }
+}
+
+priv fn check_directory(t: Tx, state: Membership, group: str, user: str, manual: str) -> bool fails { Fault } {
+    let members = t.get("group", group)?.items("members")
+    let active = state.member && state.active && state.linked
+    if (try t.get("user", user)).is_ok() != state.linked { return false }
+    if state.linked && t.get("user", user)?.flag("active") != state.active { return false }
+    if state.member {
+        if members.len() != 1 || members[0].text("value") != user { return false }
+    } else if !members.is_empty() { return false }
+    if t.get("team",group)?.child("members").has(user) != active { return false }
+    if t.get("role",manual)?.num("version") != 1 { return false }
+    let grants = t.all("role").filter { row => row.text("scim_group_id") == group }
+    if (try t.get("mapping",group)).is_ok() != state.mapped { return false }
+    if !active || !state.mapped { return grants.is_empty() }
+    grants.len() == 1 && grants[0].text("engaged_subject_id") == user && grants[0].text("spicedb_relation") == "viewer"
 }
 
 priv fn member_transition(state: Membership, action: DirectoryAction) -> Membership fails { Fault } {
     let t = trial_tx()
     t.op = "ProvisionUser"
     let profile = field("userName", "one@example.invalid")
+    profile.toggle("active", state.active)
     let subject = execute(mut t, profile)?.require("id")?
-    let item = field("value", subject)
-    let members: Vec<Doc> = [item]
+    let manual = field("engaged_subject_id", subject)
+    manual.set("spicedb_relation","viewer")
+    t.op = "UpsertPartyRole"
+    let independent = execute(mut t, manual)?.require("party_role_id")?
+    let members: Vec<Doc> = [field("value", subject)]
     let create = field("displayName", "Support")
-    if state == .Inside { create.put("members", members) }
+    if state.member { create.put("members", members) }
     t.op = "ProvisionGroup"
     let group = execute(mut t, create)?.require("id")?
-    if state == .Withdrawn {
-        t.op = "DeleteUser"
-        let _ = execute(mut t, field("id", subject))?
+    let mapping = field("group_id", group)
+    mapping.set("spicedb_relation","viewer")
+    if state.mapped {
+        t.op = "UpsertScimGroupRoleMapping"
+        let _ = execute(mut t, mapping)?
     }
-    let expected = match action {
-        .Erase => {
-            let q = field("subject_pseudonym_id", subject)
-            q.number("expected_profile_version", 1)
-            q.set("gdpr_request_reference", "fixture")
-            t.op = "EraseSubjectPii"
-            let _ = execute(mut t, q)?
-            if !t.get("subject", subject)?.flag("is_shredded") { return .Broken }
-            Membership.Withdrawn
-        }
-        .Delete => {
-            t.op = "DeleteUser"
-            let _ = execute(mut t, field("id", subject))?
-            if t.get("subject", subject)?.flag("is_shredded") { return .Broken }
-            Membership.Withdrawn
+    if !state.linked {
+        t.op = "DeleteUser"
+        let _ = execute(mut t, field("id",subject))?
+    }
+    let next = state
+    match action {
+        .Erase | .Delete => {
+            if action == .Erase {
+                let q = field("subject_pseudonym_id", subject)
+                q.number("expected_profile_version", 1)
+                q.set("gdpr_request_reference", "fixture")
+                t.op = "EraseSubjectPii"
+                let _ = execute(mut t, q)?
+            } else {
+                t.op = "DeleteUser"
+                let _ = execute(mut t, field("id", subject))?
+            }
+            if t.get("subject", subject)?.flag("is_shredded") != (action == .Erase) { fail conflict("erasure mismatch") }
+            next.linked = false
+            next.member = false
+            next.active = false
         }
         .Add | .Remove => {
             let patch = field("id", group)
@@ -62,43 +88,61 @@ priv fn member_transition(state: Membership, action: DirectoryAction) -> Members
             let operations: Vec<Doc> = [operation]
             patch.put("operations", operations)
             t.op = "ProvisionGroup"
-            if state == .Withdrawn {
-                if (try execute(mut t, patch)).is_ok() { return .Broken }
-                return .Withdrawn
+            if !state.linked {
+                let before = std.json.encode(t.data)
+                if (try execute(mut t, patch)).is_ok() || before != std.json.encode(t.data) { fail conflict("accepted missing user") }
+            } else {
+                let _ = execute(mut t, patch)?
+                next.member = action == .Add
             }
-            let _ = execute(mut t, patch)?
-            if action == .Add { Membership.Inside } else { Membership.Outside }
+        }
+        .Enable | .Disable => {
+            next.active = action == .Enable
+            let q = field("id", subject)
+            q.toggle("active",next.active)
+            t.op = "ProvisionUser"
+            let _ = execute(mut t,q)?
+        }
+        .Map => {
+            t.op = "UpsertScimGroupRoleMapping"
+            let _ = execute(mut t, mapping)?
+            next.mapped = true
+        }
+        .Unmap => {
+            t.op = "DeleteScimGroupRoleMapping"
+            let _ = execute(mut t,field("mapping_id",group))?
+            next.mapped = false
         }
     }
-    let actual = t.get("group", group)?.items("members")
-    if (try t.get("user", subject)).is_err() != (expected == .Withdrawn) { return .Broken }
-    if expected == .Inside {
-        if actual.len() != 1 || actual[0].text("value") != subject { return .Broken }
-    } else if !actual.is_empty() { return .Broken }
-    expected
+    next.broken = !check_directory(t, next, group, subject, independent)?
+    next
 }
 
 impl verify.Model<Membership, DirectoryAction> for DirectoryModel {
-    fn init(_m: Self, mut out: Vec<Membership>) { out.push(.Outside) }
+    fn init(_m: Self, mut out: Vec<Membership>) { out.push(Membership {}) }
     fn actions(_m: Self, s: Membership, mut out: Vec<DirectoryAction>) {
         out.push(.Add)
-        if s != .Withdrawn {
+        out.push(.Map)
+        if s.mapped { out.push(.Unmap) }
+        if s.linked {
             out.push(.Remove)
             out.push(.Delete)
             out.push(.Erase)
+            out.push(.Enable)
+            out.push(.Disable)
         }
     }
     fn step(_m: Self, s: Membership, a: DirectoryAction) -> Option<Membership> {
-        .Some(member_transition(s, a) ?? Membership.Broken)
+        .Some(member_transition(s, a) ?? Membership { broken: true })
     }
     fn check(_m: Self, s: Membership, mut broken: Vec<verify.FailureId>) {
-        if s == .Broken { broken.push(verify.FailureId.invariant("membership", .Custom("orphan or duplicate"))) }
+        if s.broken { broken.push(verify.FailureId.invariant("membership", .Custom("inconsistent user, team or grant"))) }
     }
 }
 
-test "model: deletion and erasure withdraw membership and cannot resurrect a missing user" {
+test "model: SCIM keeps managed teams and role grants in sync without changing manual roles" {
     let spec = verify.spec<DirectoryModel, Membership, DirectoryAction>(DirectoryModel {})
     let graph = spec.try_explore(.{ name: "directory membership", deadlock: true })
     graph.verdict.assert_proved()
-    assert graph.space.states_len() == 3 && graph.space.generated_edges() == 9
+    assert graph.space.states_len() == 10 && graph.space.generated_edges() == 65
 }
