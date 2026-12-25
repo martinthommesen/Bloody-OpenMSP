@@ -62,7 +62,8 @@ Each action is one stateless [MCP 2026-07-28 Streamable HTTP](https://modelconte
 - The JSON-RPC method is `tools/call`. The tool name is from the [typed registry](../domains/actions/tools.blood). The request ID and `X-OpenMSP-Idempotency-Key` equal the action ID.
 - `params.arguments` contains the reviewed `target_uris`, `expected_revision` and `parameters`. The provider must resolve only the authorized targets, enforce its own tenant and tool permissions, and compare the revision at the time of mutation. Deduplicate by tenant and action ID.
 - `params._meta` includes the protocol version, client capabilities and client identity. Its `openmsp/action` object carries the tenant, action ID and payload digest. No lease, reviewer identity or work history is sent.
-- The provider must return HTTP 200 with a matching JSON-RPC result, `resultType` equal to `complete`, server identity metadata, a content array and typed `structuredContent`. A finite event stream can include comments and related notifications before its one result. The response body must fit 256 KiB. Keep the evidence reference and summary suitable for staff to read.
+- The provider must return HTTP 200 with a matching JSON-RPC result, `resultType` equal to `complete`, server identity metadata, a content array and typed `structuredContent`. Keep the evidence reference and summary suitable for staff to read.
+- Use `application/json` or a finite `text/event-stream` body of at most 256 KiB. For an event stream, use UTF-8 with an optional single initial byte-order mark. LF, CRLF and CR all end a line. End every event with a blank line, including the last one. The worker accepts up to 127 event boundaries, counting comments and related notifications toward this limit. Include exactly one result.
 
 ```json
 {
@@ -77,4 +78,4 @@ For an explicit failure return `FAILED` with `isError` true and evidence. A part
 
 ## Verify a peer integration
 
-Run `blood test tests/tools tests/state/tool_sessions.blood --engine native`. The network test connects a real worker to Blood's own MCP server over a private TLS listener. The server checks the protocol headers and exact typed arguments and produces a structured receipt. The state model reopens a simulated encrypted store and checks retries across both supported response formats. Neither test establishes the behavior of a deployed provider.
+Run `blood test tests/tools tests/state/tool_sessions.blood --engine native`. The network test connects a real worker to Blood's own MCP server over a private TLS listener. The server checks the protocol headers and exact typed arguments and produces a structured receipt. The state model reloads the worker profile and reopens a simulated encrypted store for a second cycle. It checks that a matching receipt survives each framing choice and that uncertain actions stay in review without a second dispatch. Neither test establishes the behavior of a deployed provider.

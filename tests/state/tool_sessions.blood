@@ -1,30 +1,57 @@
 namespace openmsp
 
 @derive(Copy)
-priv struct ToolTransportModel {}
+priv struct ToolTransportModel {
+    priv first: ToolFraming
+    priv second: ToolFraming
+}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum ToolCondition { Healthy, Refused, WrongPath, OldVersion, MissingKey, OtherSecret, Incomplete, MissingInfo, RepeatedHeader, SessionHeader, ShortLease, LostReply, WrongId, InvalidEvidence, Inconsistent, Redirect, Truncated, Duplicate }
+priv enum ToolCondition {
+    Healthy, Refused, WrongPath, OldVersion, MissingKey, OtherSecret, Incomplete, MissingInfo,
+    RepeatedHeader, SessionHeader, ShortLease, LostReply, WrongId, InvalidEvidence, Inconsistent,
+    Redirect, Truncated, Duplicate, MissingReply, Malformed, WrongAction, MissingEvidence
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ToolFraming { Json, Progress, Lf, CrLf, Cr, BomLf, BomCrLf, BomCr }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct ToolTransportCase {
     priv change: ToolCondition = .Healthy
-    priv stream: bool = false
+    priv framing: ToolFraming = .Json
 }
 
 @derive(Copy,Eq,Hash,Show)
-priv enum ToolTransportStep { Stream, Edit(ToolCondition) }
+priv enum ToolTransportStep { Format(ToolFraming), Edit(ToolCondition) }
 
 impl verify.Named<ToolTransportStep> for ToolTransportModel {
     fn action_name(_m: Self,a: ToolTransportStep) -> str { std.text.show(a) }
 }
 
-priv fn mcp_result_packet(q: Doc, stream: bool, extra: str) -> http.Reply {
-    let json = q.ordered()
+/// Leave the response as the first field so an unrecognized BOM cannot hide in a comment.
+priv fn mcp_result_packet(q: Doc, s: ToolTransportCase, extra: str) -> http.Reply {
+    let stream = s.framing != .Json
     let mime = if stream { "text/event-stream" } else { "application/json" }
-    let data = if stream {
-        ": status\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\ndata: $json\r\n\r\n"
-    } else { json.clone() }
+    let newline = match s.framing {
+        .Json => ""
+        .Lf | .BomLf => "\n"
+        .Cr | .BomCr => "\r"
+        .CrLf | .BomCrLf | .Progress => "\r\n"
+    }
+    let data = match s.framing {
+        .BomLf | .BomCrLf | .BomCr => "\u{feff}"
+        .Progress => ": status\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\n"
+        _ => ""
+    }
+    let json = if s.change == .Malformed { "{" } else { q.ordered() }
+    let frame = if stream { "data: $json$newline$newline" } else { json.clone() }
+    match s.change {
+        .MissingReply => if stream { data.push(": status$newline$newline") }
+        .Truncated => if stream { data.push("data: $json$newline") } else { data.push(json[0..json.len()-1]) }
+        .Duplicate => data.push("$frame$frame")
+        _ => data.push(frame)
+    }
     http.Reply { status:200,headers:"Content-Type: $mime; charset=utf-8\r\n$extra",body:std.bytes.of_str(data) }
 }
 
@@ -40,6 +67,12 @@ priv layer ModeledTool(move s: ToolTransportCase): WorkerChannel {
         let response = server_outcome(req,if s.change == .Refused { .Failed } else { .Succeeded })?
         let result = response.child("result")
         if s.change == .WrongId { response.set("id","different") }
+        if s.change == .WrongAction {
+            let receipt = result.read<ToolReceipt>("structuredContent")?
+            receipt.agent_action_id = "another-action"
+            result.put("structuredContent",receipt)
+        }
+        if s.change == .MissingEvidence { result.remove("structuredContent") }
         if s.change == .InvalidEvidence { result.put("structuredContent",Doc {}) }
         if s.change == .Inconsistent { result.toggle("isError",true) }
         if s.change == .Incomplete { result.set("resultType","input_required") }
@@ -50,22 +83,30 @@ priv layer ModeledTool(move s: ToolTransportCase): WorkerChannel {
             .SessionHeader => "Mcp-Session-Id: session-51\r\n"
             _ => ""
         }
-        let packet = mcp_result_packet(response,s.stream,extra)
+        let packet = mcp_result_packet(response,s,extra)
         if s.change == .Redirect { packet.status = 307 }
-        if s.change == .Truncated { packet.body = std.bytes.of_str("data: {") }
-        if s.change == .Duplicate {
-            let raw = std.text.from_utf8(packet.body) ?? fail denied()
-            packet.body = std.bytes.of_str("$raw$raw")
-        }
         packet
     }
+}
+
+/// Count calls at the network boundary independently of the worker's own counters.
+priv layer CountToolSends(sends: std.cell.Cell<u64>): WorkerChannel needs { WorkerChannel } {
+    fn submit(peer: WorkerPeer, method: http.Method, headers: str, body: str) -> http.Reply fails { Fault } {
+        sends.set(sends.get() + 1)
+        WorkerChannel.submit(peer,method,headers,body)?
+    }
+}
+
+priv fn measured_tool_cycle(worker: Worker, s: ToolTransportCase, sends: std.cell.Cell<u64>) -> Cycle
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,WorkerCredentials } fails { Fault } {
+    provide { ModeledTool(s),CountToolSends(sends) } { run_cycle(worker)? }
 }
 
 priv fn tool_transport_case(s: ToolTransportCase) -> bool fails { Fault } {
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
         let server = transport_fixture("/actions/tools.db")?
         let w = tool_fixture(server,worker_endpoint(),"",if s.change == .ShortLease { 2 } else { 60 })?
-        let original = w.profile.peers[0].clone()
+        let profile = std.json.encode(w.profile)
         match s.change {
             .WrongPath => w.profile.peers[0].path = "/other"
             .OldVersion => w.profile.peers[0].version = 2
@@ -76,30 +117,45 @@ priv fn tool_transport_case(s: ToolTransportCase) -> bool fails { Fault } {
         let blocked = s.change is .WrongPath | .OldVersion | .MissingKey | .OtherSecret
         let aborted = s.change == .ShortLease
         let unknown = !blocked && !aborted && !(s.change is .Healthy | .Refused)
-        let first = provide { ModeledTool(s) } { run_cycle(w)? }
+        let sends = std.cell.Cell.new(0u64)
+        let first = measured_tool_cycle(w,s,sends)?
+        if sends.get() != first.tool_calls { return false }
         if first.tool_calls != (if blocked || aborted { 0 } else { 1 }) { return false }
-        if (first.missing_credentials + first.unavailable_tools == 1) != blocked { return false }
-        if (first.reviewed_later == 1) != unknown { return false }
+        if first.missing_credentials + first.unavailable_tools != (if blocked { 1 } else { 0 }) { return false }
+        if first.reviewed_later != (if unknown { 1 } else { 0 }) { return false }
         let state = if blocked { "READY" } else if unknown { "REVIEW" } else if s.change == .Healthy { "SUCCEEDED" } else { "FAILED" }
         let row = tool_status(server)?
         if row.text("status") != state || row.ordered().contains("session-51") { return false }
-        w.profile.peers[0] = original
-        let second = provide { ModeledTool(ToolTransportCase {}) } { run_cycle(w)? }
+        if !blocked && !aborted {
+            let receipt = row.read<ToolReceipt>("receipt")?
+            if receipt.agent_action_id != row.require("id")? { return false }
+            if unknown {
+                if receipt.outcome != .Unknown || !receipt.evidence_reference.is_empty() || !receipt.summary.is_empty() { return false }
+            } else {
+                let expected: ToolOutcome = if s.change == .Refused { .Failed } else { .Succeeded }
+                if receipt.outcome != expected || receipt.evidence_reference != "provider/change/31" ||
+                    receipt.summary != "Checked the replica count." { return false }
+            }
+        }
+        let fresh = Worker { path:server.path.clone(),secret:server.secret.clone(),profile:worker_profile(profile)? }
+        let second = measured_tool_cycle(fresh,ToolTransportCase {},sends)?
+        if sends.get() != first.tool_calls + second.tool_calls { return false }
         if blocked { return second.tool_calls == 1 && tool_status(server)?.text("status") == "SUCCEEDED" }
         second.tool_calls == 0 && tool_status(server)?.ordered() == row.ordered()
     }
 }
 
 impl verify.Model<ToolTransportCase,ToolTransportStep> for ToolTransportModel {
-    fn init(_m: Self,mut out: Vec<ToolTransportCase>) { out.push(ToolTransportCase {}) }
-    fn actions(_m: Self,_s: ToolTransportCase,mut out: Vec<ToolTransportStep>) {
-        out.push(.Stream)
+    fn init(m: Self,mut out: Vec<ToolTransportCase>) { out.push(ToolTransportCase { framing:m.first }) }
+    fn actions(m: Self,_s: ToolTransportCase,mut out: Vec<ToolTransportStep>) {
+        out.push(.Format(m.first))
+        out.push(.Format(m.second))
         for change in ToolCondition.values() { out.push(.Edit(change)) }
     }
     fn step(_m: Self,s: ToolTransportCase,a: ToolTransportStep) -> Option<ToolTransportCase> {
         let next = s
         match a {
-            .Stream => next.stream = !s.stream
+            .Format(value) => next.framing = value
             .Edit(value) => next.change = value
         }
         .Some(next)
@@ -109,9 +165,26 @@ impl verify.Model<ToolTransportCase,ToolTransportStep> for ToolTransportModel {
     }
 }
 
-test "model: MCP revision, binding drift and provider replies across worker restart preserve one call and explicit evidence" {
-    let spec = verify.spec<ToolTransportModel,ToolTransportCase,ToolTransportStep>(ToolTransportModel {})
+/// Pair formats so every condition reopens a real store under the default test timeout.
+priv fn prove_tool_transport(first: ToolFraming,second: ToolFraming) needs { std.test.Asserts } {
+    let spec = verify.spec<ToolTransportModel,ToolTransportCase,ToolTransportStep>(ToolTransportModel { first,second })
     let run = spec.try_explore(.{ name:"ToolTransport",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 36 && run.space.generated_edges() == 684
+    assert run.space.states_len() == 44 && run.space.generated_edges() == 1056
+}
+
+test "model: MCP revision, binding drift and provider replies across worker restart preserve one call and explicit evidence" {
+    prove_tool_transport(.Json,.Progress)
+}
+
+test "model: LF events with and without a leading mark preserve receipts across worker restart" {
+    prove_tool_transport(.Lf,.BomLf)
+}
+
+test "model: CRLF events with and without a leading mark preserve receipts across worker restart" {
+    prove_tool_transport(.CrLf,.BomCrLf)
+}
+
+test "model: CR events with and without a leading mark preserve receipts across worker restart" {
+    prove_tool_transport(.Cr,.BomCr)
 }
