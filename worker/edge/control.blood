@@ -1,0 +1,57 @@
+namespace openmsp
+
+/// An edge deployment owns two independent connections. This capability
+/// only talks to the control gateway, never to a tool provider.
+priv service EdgeControl {
+    fn exchange(profile: EdgeProfile, method: Operation, request: Doc) -> Doc fails { Fault };
+}
+
+priv layer SecureEdgeControl: EdgeControl needs {
+    WorkerCredentials,openmsp.transport.NativeTls,std.sys.Net,std.sys.Fs,std.sys.Clock,std.sys.Poll
+} {
+    fn exchange(profile: EdgeProfile, method: Operation, request: Doc) -> Doc fails { Fault } {
+        if !(method is .PollEdgeTask | .HeartbeatEdgeTask | .CompleteEdgeTask) { fail denied() }
+        let token = WorkerCredentials.read(profile.gateway_credential_env)?
+        defer std.text.zeroize(mut token)
+        if !valid_bearer(token) { fail invalid("edge credential unavailable") }
+        let headers = "Authorization: Bearer $token\r\nContent-Type: application/json\r\n"
+        defer std.text.zeroize(mut headers)
+        let raw = request.ordered()
+        defer std.text.zeroize(mut raw)
+        let reply = profile.gateway.send(.Post,"/rpc/${method.wire()}",headers,raw) catch {
+            reason => fail network_failure(reason)
+        }
+        if reply.status == 401 || reply.status == 403 { fail denied() }
+        if reply.status == 409 { fail conflict("task no longer belongs to this worker") }
+        if reply.status != 200 { fail Fault { status:502,code:"gateway",message:"control gateway did not confirm the command" } }
+        let body = std.text.from_utf8(reply.body) ?? fail conflict("invalid edge response encoding")
+        defer std.text.zeroize(mut body)
+        parse(body)?
+    }
+}
+
+priv fn edge_exchange(profile: EdgeProfile, operation: Operation, request: Doc) -> Doc needs { EdgeControl } fails { Fault } {
+    let q = request.clone()
+    q.set("zone",profile.zone)
+    q.set("tenant_id",profile.tenant_id)
+    EdgeControl.exchange(profile,operation,q)?
+}
+
+priv layer RemoteToolQueue(profile: EdgeProfile): ToolQueue needs { EdgeControl } {
+    fn claim(request: Doc) -> Doc fails { Fault } {
+        let response = edge_exchange(profile,.PollEdgeTask,request)?
+        if response.read<bool>("has_action")? {
+            let action = response.read<Doc>("action")?
+            if action.text("tenant_id") != profile.tenant_id || action.read<ActionStatus>("status")? != .Leased {
+                fail denied()
+            }
+        }
+        response
+    }
+    fn renew(request: Doc) -> Doc fails { Fault } { edge_exchange(profile,.HeartbeatEdgeTask,request)? }
+    fn report(request: Doc) -> Doc fails { Fault } {
+        let response = edge_exchange(profile,.CompleteEdgeTask,request)?
+        if response.child("action").text("id") != request.text("agent_action_id") { fail conflict("unexpected completion receipt") }
+        response
+    }
+}

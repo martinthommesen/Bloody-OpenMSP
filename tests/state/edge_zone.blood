@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EdgeDeliveryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ZoneEvent { Normal, OtherZone, OtherPath, Retired, Cancelled, Expired, LostClaim, LostHeartbeat, LostReport, LostConfirmation, WrongTenant, Unknown }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EdgeDeliveryCase {
+    priv change: ZoneEvent = .Normal
+    priv stream: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EdgeDeliveryStep { Stream, Edit(ZoneEvent) }
+
+impl verify.Named<EdgeDeliveryStep> for EdgeDeliveryModel {
+    fn action_name(_m: Self,a: EdgeDeliveryStep) -> str { std.text.show(a) }
+}
+
+priv layer LocalGateway(s: Server, move changed: ZoneEvent): EdgeControl needs { std.sys.Fs,std.sys.Random,std.sys.Clock } {
+    fn exchange(_p: EdgeProfile, method: Operation, request: Doc) -> Doc fails { Fault } {
+        let who = Principal { tenant:"acme",role:.Edge,actor:"west" }
+        if changed == .OtherZone { who.actor = "east" }
+        if changed == .WrongTenant { who.tenant = "other" }
+        if method == .CompleteEdgeTask && changed == .LostReport { fail conflict("offline") }
+        let reply = run_command(s.path,s.secret,who,method,request)?
+        if method == .PollEdgeTask && reply.flag("has_action") {
+            let a = tool_status(s)?
+            match changed {
+                .Cancelled => {
+                    let cancel = field("agent_execution_id",a.require("agent_execution_id")?)
+                    cancel.number("expected_version",1)
+                    let _ = test_owner(s,.CancelAgentExecution,cancel)?
+                }
+                .Retired => {
+                    let binding = field("connector_binding_id",a.require("connector_binding_id")?)
+                    binding.number("expected_version",1)
+                    binding.toggle("enabled",false)
+                    let _ = test_owner(s,.UpdateConnectorBinding,binding)?
+                }
+                .Expired => std.sys.Clock.sleep(std.time.nanos(60000000000))
+                .LostClaim => fail conflict("lost claim response")
+                _ => {}
+            }
+        }
+        if method == .HeartbeatEdgeTask && changed == .LostHeartbeat { fail conflict("lost heartbeat response") }
+        if method == .CompleteEdgeTask && changed == .LostConfirmation { fail conflict("lost report response") }
+        reply
+    }
+}
+
+priv fn modeled_poll(gateway: Server,changed: ZoneEvent,provider: ToolTransportCase,zone: EdgeProfile) -> Cycle
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,WorkerCredentials } fails { Fault } {
+    provide { LocalGateway(gateway,changed),ModeledTool(provider) } { run_edge(zone)? }
+}
+
+priv fn edge_delivery_case(s: EdgeDeliveryCase) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,EdgeTestKeys } {
+        let gateway = transport_fixture("/edge/store.db")?
+        let w = tool_fixture(gateway,worker_endpoint(),"west")?
+        let p = configured_zone(w,worker_endpoint())?
+        let trial = p.clone()
+        if s.change == .OtherPath { trial.peers[0].path = "/elsewhere" }
+        let provider = ToolTransportCase { stream:s.stream, change:if s.change == .Unknown { .LostReply } else { .Healthy } }
+        let attempt = try modeled_poll(gateway,s.change,provider,trial)
+        let outage = s.change is .OtherZone | .WrongTenant | .LostClaim | .LostHeartbeat | .LostReport | .LostConfirmation
+        if attempt.is_err() != outage { return false }
+        let unmatched = s.change is .OtherZone | .OtherPath | .WrongTenant
+        if attempt is .Ok(status) {
+            let dispatched = s.change is .Normal | .Unknown
+            if status.tool_calls != (if dispatched { 1 } else { 0 }) { return false }
+        }
+        std.sys.Clock.sleep(std.time.nanos(61000000000))
+        let status = tool_status(gateway)?
+        if unmatched {
+            if status.text("status") != "READY" { return false }
+        } else if s.change is .Normal | .LostConfirmation {
+            if status.text("status") != "SUCCEEDED" { return false }
+        } else if status.text("status") != "REVIEW" { return false }
+        let recovered = modeled_poll(gateway,.Normal,ToolTransportCase {},p)?
+        if recovered.tool_calls != (if unmatched { 1 } else { 0 }) { return false }
+        if unmatched { return tool_status(gateway)?.text("status") == "SUCCEEDED" }
+        status.ordered() == tool_status(gateway)?.ordered()
+    }
+}
+
+impl verify.Model<EdgeDeliveryCase,EdgeDeliveryStep> for EdgeDeliveryModel {
+    fn init(_m: Self,mut out: Vec<EdgeDeliveryCase>) { out.push(EdgeDeliveryCase {}) }
+    fn actions(_m: Self,_s: EdgeDeliveryCase,mut out: Vec<EdgeDeliveryStep>) {
+        out.push(.Stream)
+        for change in ZoneEvent.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: EdgeDeliveryCase,a: EdgeDeliveryStep) -> Option<EdgeDeliveryCase> {
+        let next = s
+        match a {
+            .Stream => next.stream = !s.stream
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EdgeDeliveryCase,mut errors: Vec<verify.FailureId>) {
+        if !(edge_delivery_case(s) ?? false) { errors.push(verify.FailureId.invariant("EdgeDelivery",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: zone isolation, interrupted polls and completion recovery avoid duplicate tool submissions" {
+    let spec = verify.spec<EdgeDeliveryModel,EdgeDeliveryCase,EdgeDeliveryStep>(EdgeDeliveryModel {})
+    let run = spec.try_explore(.{ name:"EdgeDelivery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 312
+}
