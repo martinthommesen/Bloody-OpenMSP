@@ -1,55 +1,16 @@
 namespace openmsp
 
-priv fn health(t: Tx) -> Vec<Doc> fails { Fault } {
-    let g = project(t)?
-    let rows: Vec<Doc> = []
-    let counts = Map.new<str, u64>()
-    for a in t.all("alarm") {
-        if a.text("alarm_state") == "CLEARED" || !a.text("suppressed_by_maint_id").is_empty() { continue }
-        let w = traverse(t, g, [a.text("affected_resource_uri")], 6, .Impact)
-        for id in w.distance.keys_view() {
-            let old = counts.get(id) ?? 0
-            counts.insert(id.clone(), old + 1)
-        }
+/// Work and service health share the same visible rows and clock reading.
+/// Build this once even if a client subscribes to both collections.
+priv fn sync_work(t: Tx) -> Vec<Doc> fails { Fault } {
+    let work: Vec<Doc> = []
+    for row in t.all("work_item") {
+        if t.visible(row) { work.push(live_work(t,row)?) }
     }
-    for s in portal_services(t, g) {
-        let id = s.text("sid_uri")
-        let n = counts.get(id) ?? 0
-        let row = field("cfs_uri", id)
-        row.set("cfs_name", s.text("display_name"))
-        row.set("tenant_id", t.tenant)
-        row.set("id", id)
-        row.number("active_alarm_count", n)
-        row.set("health_state", if n > 0 { "DEGRADED" } else { "HEALTHY" })
-        let risk = false
-        for w in t.all("work_item") {
-            if !terminal(w.text("lifecycle_state")) && w.strings("impacted_cfs_uris").contains(id) {
-                for timer in w.items("sla_timers") { if timer.flag("warned_75_pct") { risk = true } }
-            }
-        }
-        row.toggle("sla_at_risk", risk)
-        rows.push(row)
-    }
-    rows
+    work
 }
 
-priv fn sync_cursor(t: Tx, collection: str) -> Doc {
-    let cursor = field("collection", collection)
-    cursor.set("tenant_id", t.tenant)
-    cursor.number("last_jetstream_seq", t.seq())
-    cursor.toggle("ephemeral_ram_only", true)
-    cursor
-}
-
-priv fn sync_rows(t: Tx, kind: str) -> Vec<Doc> fails { Fault } {
-    if kind == "cfs_health" { return health(t)? }
-    if kind == "work_item" { return t.all(kind).filter { row => t.visible(row) } }
-    if !t.who.allows(.Staff) { fail denied() }
-    if kind == "approval" { return visible_reviews(t,Doc {})? }
-    t.all(kind)
-}
-
-priv fn sync_data(t: Tx, q: Doc) -> Doc fails { Fault } {
+priv fn sync_data(t: Tx,q: Doc) -> Doc fails { Fault } {
     let out = field("store_epoch_id", t.epoch())
     if t.op == .IssueBrowserCacheSessionKey {
         let browser = q.require("browser_device_fingerprint")?
@@ -64,72 +25,34 @@ priv fn sync_data(t: Tx, q: Doc) -> Doc fails { Fault } {
     }
     let snapshot = t.op == .BootstrapSyncSnapshot
     if q.has("expected_store_epoch_id") && t.epoch() != q.text("expected_store_epoch_id") { fail conflict("reset required: epoch changed") }
-    let collections = q.strings("subscribed_collections")
-    if collections.is_empty() {
-        collections = ["WORK_ITEMS","CFS_HEALTH"]
-        if t.who.allows(.Staff) { collections.push("ALARMS"); collections.push("APPROVALS") }
-    }
-    let cursors: Vec<Doc> = []
-    let deltas: Vec<Doc> = []
-    for c in collections {
-        let kind = match c {
-            "WORK_ITEMS" => "work_item"
-            "ALARMS" => "alarm"
-            "APPROVALS" => "approval"
-            "CFS_HEALTH" => "cfs_health"
-            _ => fail invalid("unsupported collection")
-        }
-        let rows = sync_rows(t, kind)?
-        cursors.push(sync_cursor(t, c))
-        if snapshot { out.put(std.text.lower(c), rows); continue }
-        let start: u64 = 0
-        let found = false
-        for cursor in q.items("cursors") {
-            if cursor.text("collection") != c { continue }
-            if found || cursor.text("tenant_id") != t.tenant || !cursor.flag("ephemeral_ram_only") { fail conflict("reset required: cursor scope") }
-            found = true
-            start = cursor.num("last_jetstream_seq")
-        }
-        if start > t.seq() || (q.flag("resume_snapshot") && !found) { fail conflict("reset required: missing cursor") }
-        if kind == "approval" {
-            // A deadline can also pass without advancing the journal.
-            // Work edits can remove every visible review without editing any approval.
-            out.put("approvals",rows)
-            continue
-        }
-        if start == t.seq() { continue }
-        if kind == "cfs_health" {
-            // Derived records are one replacement set, including removal of lost subscriptions.
-            out.put("cfs_health", rows)
-            continue
-        }
-        let changed = Map.new<str, u64>()
-        for i in start..t.seq() {
-            let change = t.data.journal[i].change
-            if change.collection == kind { changed.insert(change.entity_id.clone(), change.tenant_seq) }
-        }
-        for id in changed.keys_view() {
-            let d = field("collection", c)
-            d.set("entity_id", id)
-            d.set("tenant_id", t.tenant)
-            d.toggle("ephemeral_ram_only", true)
-            d.number("jetstream_seq", changed.get(id) ?? 0)
-            d.set("kind", "TOMBSTONE_SCOPE")
-            for row in rows {
-                if row.text("id") == id {
-                    d.set("kind", "UPSERT")
-                    d.put(kind, row)
-                    d.number("entity_version", row.num("version"))
-                    break
-                }
+    let selected = sync_collections(t,q)?
+    let prior = if snapshot { Map.new<SyncCollection,SyncCursor>() } else { resume_cursors(t,q,selected)? }
+    let work: Vec<Doc> = if selected.contains(.WorkItems) || selected.contains(.CfsHealth) { sync_work(t)? } else { [] }
+    let cursors: Vec<SyncCursor> = []
+    let changes = SyncChanges {}
+    for c in selected {
+        cursors.push(sync_cursor(t,c,work)?)
+        match c {
+            .WorkItems => {
+                if snapshot { out.put("work_items",work) }
+                else { journal_updates(t,c,work,prior,mut changes)? }
             }
-            deltas.push(d)
+            .Alarms => {
+                let alarms = t.all("alarm")
+                if snapshot { out.put("alarms",alarms) }
+                else { journal_updates(t,c,alarms,prior,mut changes)? }
+            }
+            // A subscription or review can expire without a journal entry.
+            // Every response replaces these sets, including the empty set.
+            .CfsHealth => out.put("cfs_health",health(t,work)?)
+            .Approvals => out.put("approvals",visible_reviews(t,Doc {})?)
         }
     }
-    out.put(if snapshot { "cursors" } else { "updated_cursors" }, cursors)
+    out.put(if snapshot { "cursors" } else { "updated_cursors" },cursors)
     if !snapshot {
-        deltas.sort_by { a, b => if a.num("jetstream_seq") < b.num("jetstream_seq") { .Less } else if a.num("jetstream_seq") == b.num("jetstream_seq") { .Equal } else { .Greater } }
-        out.put("deltas", deltas)
+        changes.deltas.sort_by { a,b => a.num("jetstream_seq").cmp(b.num("jetstream_seq")) }
+        out.put("deltas",changes.deltas)
+        if selected.contains(.WorkItems) { out.put("work_timer_updates",changes.timers) }
     }
     out
 }

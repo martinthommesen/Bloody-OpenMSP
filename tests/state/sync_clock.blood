@@ -1,0 +1,116 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SyncClockModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReadInstant { BeforeWarning, Warning, Response, BeforeDeadline, Deadline, AfterDeadline }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ResponsePlan { NoResponse, Respond, RespondWithShortResolution }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SyncClockCase {
+    priv instant: ReadInstant = .BeforeWarning
+    priv plan: ResponsePlan = .NoResponse
+    priv repeat: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SyncClockStep { Read(ReadInstant), Plan(ResponsePlan), Repeat }
+
+impl verify.Named<SyncClockStep> for SyncClockModel {
+    fn action_name(_m: Self,a: SyncClockStep) -> str { std.text.show(a) }
+}
+
+/// Follow the documented client steps. Never derive the expected row from
+/// the same sync projection as the response under test.
+priv fn apply_synced_work(initial: Doc,changes: Doc) -> Doc fails { Fault } {
+    let item = initial.clone()
+    for delta in changes.items("deltas") {
+        if delta.text("collection") != "WORK_ITEMS" || delta.text("kind") != "UPSERT" || delta.text("entity_id") != item.text("id") {
+            fail conflict("unexpected work delta")
+        }
+        item = delta.read<Doc>("work_item")?
+    }
+    for update in changes.items("work_timer_updates") {
+        if update.text("id") != item.text("id") || update.num("version") != item.num("version") { fail conflict("wrong timer revision") }
+        item.merge(update,"sla_timers sla_breached")
+    }
+    item
+}
+
+priv fn sync_clock_agrees(s: SyncClockCase) -> bool fails { Fault } {
+    let age: u64 = match s.instant {
+        .BeforeWarning => 74
+        .Warning => 75
+        .Response => 76
+        .BeforeDeadline => 99
+        .Deadline => 100
+        .AfterDeadline => 101
+    }
+    let t = trial_tx()
+    let start = t.now
+    subscribe_service(mut t,"sid:login",100)?
+    subscribe_service(mut t,"sid:retained",0)?
+    let short = s.plan == .RespondWithShortResolution
+    let work = sync_incident(mut t,100,if short { 100 } else { 10000 })?
+    let source = field<Vec<str>>("subscribed_collections",if s.repeat {
+        ["WORK_ITEMS","CFS_HEALTH","CFS_HEALTH","WORK_ITEMS"]
+    } else { ["WORK_ITEMS","CFS_HEALTH"] })
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,source)?
+    let initial = snap.items("work_items")
+    if initial.len() != 1 || snap.items("cursors").len() != 2 { return false }
+    let responded = s.plan != .NoResponse && age >= 76
+    if responded {
+        let _ = run_deadlines(mut t,76)?
+        let _ = request_move(mut t,"INC-1","IN_PROGRESS","Investigating")?
+    }
+    t.now = start + age
+    let state = std.json.encode(t.data)
+    let fresh = commit_test(mut t,.BootstrapSyncSnapshot,source)?
+    let resumed = commit_test(mut t,.StreamDeltas,resume_request(source,snap))?
+    if resumed.items("updated_cursors").len() != 2 || resumed.items("deltas").len() != (if responded { 1 } else { 0 }) { return false }
+    let cached = apply_synced_work(initial[0],resumed)?
+    let current = commit_test(mut t,.GetWorkItem,field("id_or_display_key",work.text("id")))?.child("work_item")
+    let items = fresh.items("work_items")
+    if items.len() != 1 || items[0].ordered() != current.ordered() || cached.ordered() != current.ordered() { return false }
+    let outstanding = !responded || short
+    if cached.flag("sla_breached") != (age >= 100 && outstanding) { return false }
+    let health = resumed.read<Vec<Doc>>("cfs_health")?
+    if health.len() != (if age < 100 { 2 } else { 1 }) || resumed.value("cfs_health").encode() != fresh.value("cfs_health").encode() { return false }
+    for service in health {
+        let affected = service.text("id") == "sid:login"
+        if affected && age >= 100 { return false }
+        if service.flag("sla_at_risk") != (affected && age >= 75 && outstanding) { return false }
+    }
+    state == std.json.encode(t.data)
+}
+
+impl verify.Model<SyncClockCase,SyncClockStep> for SyncClockModel {
+    fn init(_m: Self,mut out: Vec<SyncClockCase>) { out.push(SyncClockCase {}) }
+    fn actions(_m: Self,_s: SyncClockCase,mut out: Vec<SyncClockStep>) {
+        for instant in ReadInstant.values() { out.push(.Read(instant)) }
+        for plan in ResponsePlan.values() { out.push(.Plan(plan)) }
+        out.push(.Repeat)
+    }
+    fn step(_m: Self,s: SyncClockCase,a: SyncClockStep) -> Option<SyncClockCase> {
+        let next = s
+        match a {
+            .Read(instant) => next.instant = instant
+            .Plan(plan) => next.plan = plan
+            .Repeat => next.repeat = !s.repeat
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SyncClockCase,mut errors: Vec<verify.FailureId>) {
+        if !(sync_clock_agrees(s) ?? false) { errors.push(verify.FailureId.invariant("SyncClock",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a resumed cache agrees with current work, risk and subscription boundaries" {
+    let spec = verify.spec<SyncClockModel,SyncClockCase,SyncClockStep>(SyncClockModel {})
+    let run = spec.try_explore(.{ name:"SyncClock",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 360
+}

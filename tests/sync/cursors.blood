@@ -1,0 +1,118 @@
+namespace openmsp
+
+test "invalid subscription and cursor shapes cannot silently reset the selected data" {
+    let t = trial_tx()
+    let source = field<Vec<str>>("subscribed_collections",["WORK_ITEMS"])
+    let snapshot = commit_test(mut t,.BootstrapSyncSnapshot,source)?
+    for raw in [
+        r#"{"subscribed_collections":"WORK_ITEMS"}"#,
+        r#"{"subscribed_collections":["WORK_ITEMS",7]}"#,
+        r#"{"subscribed_collections":["WORK_ITEM"]}"#
+    ] {
+        let bad = parse(raw)?
+        assert (try commit_test(mut t,.BootstrapSyncSnapshot,bad)) is .Err(error) && error.status == 400
+    }
+    let q = resume_request(source,snapshot)
+    let cursor = snapshot.items("cursors")[0].clone()
+    for key in ["collection","tenant_id","ephemeral_ram_only","last_jetstream_seq","signature"] {
+        let changed = cursor.clone()
+        changed.remove(key)
+        q.put<Vec<Doc>>("cursors",[changed])
+        assert (try commit_test(mut t,.StreamDeltas,q)) is .Err(error) && error.status == 409
+    }
+    q.put<Vec<Doc>>("cursors",[cursor.clone(),cursor.clone()])
+    assert (try commit_test(mut t,.StreamDeltas,q)) is .Err(error) && error.status == 409
+    q.put<Vec<Doc>>("cursors",[])
+    assert (try commit_test(mut t,.StreamDeltas,q)) is .Err(error) && error.status == 409
+    q.set("cursors","")
+    q.toggle("resume_snapshot",false)
+    assert (try commit_test(mut t,.StreamDeltas,q)) is .Err(error) && error.status == 409
+    assert t.seq() == 0
+}
+
+test "cursor scope follows the original principal and current access grants after reopening" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let db = transport_fixture("/sync/resume.db")?
+        let initial = parse(r#"{"kind":"TROUBLE_TICKET","title":"Help","requester_pseudonym_id":"ada"}"#)?
+        let _ = test_owner(db,.CreateWorkItem,initial)?
+        let p = Principal { tenant:"acme",actor:"ada",role:.Requester }
+        let base = field<Vec<str>>("subscribed_collections",["WORK_ITEMS","WORK_ITEMS"])
+        let snap = run_command(db.path,db.secret,p,.BootstrapSyncSnapshot,base)?
+        let q = resume_request(base,snap)
+        let resumed = run_command(db.path,db.secret,p,.StreamDeltas,q)?
+        assert resumed.items("deltas").is_empty()
+        let cursor = snap.items("cursors")[0].clone()
+        assert cursor.has("signature") && !cursor.text("signature").is_empty()
+        for principal in [
+            Principal { tenant:"acme",actor:"ben",role:.Requester },
+            Principal { tenant:"acme",actor:"ada",role:.Client }
+        ] {
+            let result = try run_command(db.path,db.secret,principal,.StreamDeltas,q)
+            assert result is .Err(error) && error.status == 409
+        }
+        cursor.number("last_jetstream_seq",0)
+        q.put<Vec<Doc>>("cursors",[cursor])
+        assert (try run_command(db.path,db.secret,p,.StreamDeltas,q)) is .Err(error) && error.status == 409
+    }
+    let tx = elevation_setup(.SelfServiceTicketVerified)?
+    let _ = request_elevation(mut tx)?
+    let snapshot = commit_test(mut tx,.BootstrapSyncSnapshot,Doc {})?
+    let input = resume_request(Doc {},snapshot)
+    tx.now += 299
+    let _ = commit_test(mut tx,.StreamDeltas,input)?
+    tx.now += 1
+    assert (try commit_test(mut tx,.StreamDeltas,input)) is .Err(error) && error.status == 403
+}
+
+test "resuming removes previously visible work without disclosing unrelated ticket identifiers" {
+    let t = trial_tx()
+    let own = sync_incident(mut t,100,300)?
+    t.who.role = .Requester
+    let base = field<Vec<str>>("subscribed_collections",["WORK_ITEMS","WORK_ITEMS"])
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+    assert snap.items("work_items").len() == 1
+    t.who.role = .Admin
+    let hidden = parse(r#"{"kind":"TROUBLE_TICKET","title":"Other tenant contact","requester_pseudonym_id":"ben"}"#)?
+    let other = commit_test(mut t,.CreateWorkItem,hidden)?.child("work_item")
+    let edit = field("work_item_id",own.require("id")?)
+    edit.number("expected_version",1)
+    edit.set("visibility","TENANT_INTERNAL")
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    let state = std.json.encode(t.data)
+    t.who.role = .Requester
+    let q = resume_request(base,snap)
+    let resumed = commit_test(mut t,.StreamDeltas,q)?
+    let changes = resumed.items("deltas")
+    assert changes.len() == 1 && changes[0].text("kind") == "TOMBSTONE_SCOPE"
+    assert changes[0].text("entity_id") == own.text("id")
+    assert !resumed.ordered().contains(other.text("id"))
+    assert resumed.items("work_timer_updates").is_empty()
+    q.put("cursors",resumed.items("updated_cursors"))
+    assert commit_test(mut t,.StreamDeltas,q)?.items("deltas").is_empty()
+    assert commit_test(mut t,.StreamDeltas,base)?.items("deltas").is_empty()
+    assert std.json.encode(t.data) == state
+}
+test "alarm and work changes are coalesced and ordered without crossing collection permissions" {
+    let t = trial_tx()
+    subscribe_service(mut t,"sid:login",0)?
+    let both = field<Vec<str>>("subscribed_collections",["ALARMS","WORK_ITEMS","ALARMS","CFS_HEALTH"])
+    let before = commit_test(mut t,.BootstrapSyncSnapshot,both)?
+    let alert = commit_test(mut t,.IngestAlarm,disk_issue("sid:login","down"))?.child("alarm")
+    let alarm_health = commit_test(mut t,.StreamDeltas,resume_request(both,before))?.items("cfs_health")
+    assert alarm_health.len() == 1 && alarm_health[0].num("active_alarm_count") == 1 && alarm_health[0].text("health_state") == "DEGRADED"
+    let clear = field("alarm_id",alert.require("id")?)
+    clear.number("expected_version",alert.num("version"))
+    let _ = commit_test(mut t,.ClearAlarm,clear)?
+    let current = commit_test(mut t,.StreamDeltas,resume_request(both,before))?
+    let events = current.items("deltas")
+    assert events.len() == 2 && events[0].num("jetstream_seq") < events[1].num("jetstream_seq")
+    assert events[0].text("collection") == "WORK_ITEMS"
+    assert events[1].text("collection") == "ALARMS" && events[1].child("alarm").text("alarm_state") == "CLEARED"
+    assert current.items("cfs_health")[0].text("health_state") == "HEALTHY"
+    t.who.role = .Requester
+    for name in ["ALARMS","APPROVALS"] {
+        let selection = field<Vec<str>>("subscribed_collections",["WORK_ITEMS",name.clone()])
+        assert (try commit_test(mut t,.BootstrapSyncSnapshot,selection)) is .Err(e) && e.status == 403
+        assert (try commit_test(mut t,.StreamDeltas,selection)) is .Err(e) && e.status == 403
+    }
+}
