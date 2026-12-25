@@ -1,6 +1,6 @@
 # Verify a change
 
-Use Blood 0.0.23 from the package root. The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
+Use Blood 0.0.23 from the package root with the [native prerequisites](transport.md#dependencies). The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
 
 ```sh
 blood pkg fetch
@@ -28,6 +28,9 @@ The first test command isolates finite models. The complete run lets Blood selec
 | [Browser session](../tests/state/session.blood) | Login, replacement, sign-out, expiry, machine accounts and rejected form submissions in three states and 21 edges. | Browser cookie implementations |
 | [Workspace](../tests/state/workspace.blood) | 390 role, screen and scope cases with 260 edges. Four queue states and 17 transitions use HTTP and simulated SQLite to cover creation, stale edits, assignment, resolution and replay. | Arbitrary interleavings across processes or new record types |
 | [Operational forms](../tests/state/demo.blood) | Five actions, each before and after commit. Ten states and 15 edges check successful submit, identical replay and a stale edit through the seeded demo. | External effects and browser layout |
+| [Channel](../tests/state/tls.blood) | Four peer states and 20 transitions. Observations taken from two native peers include sending before authentication, a refused client, reply, closure and restart. | Cryptographic correctness or exhaustive protocol traces |
+| [Gateway deadlines](../tests/state/gateway.blood) | Three budgets and five queue delays give 15 states and 12 edges, including the last live nanosecond and the expiry boundary. | OS scheduling and duration of an application transaction |
+| [Credential configuration](../tests/state/credentials.blood) | Five principal bindings and six credential shapes give 30 states and 25 edges through the configuration decoder and bearer checks. | Actual randomness and custody of keys |
 
 The revision model reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
 

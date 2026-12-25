@@ -4,12 +4,14 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 
 ## Build
 
-Use [Blood](https://github.com/anomalyco/blood) 0.0.23 with Clang 16 or newer. The package and lockfile pin the toolchain and dependencies.
+Use 64-bit Linux, [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The Blood manifest and lockfile pin the language and Blood packages. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
 
 ```sh
-blood test
+blood pkg fetch
 blood check
 blood lint
+blood test tests/state --engine native
+blood test
 blood build --dev -o openmsp
 ```
 
@@ -40,5 +42,9 @@ export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\
 Enter the token in the workspace sign-in form. API clients can POST a JSON object to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The socket binds to loopback. Each command uses snake_case fields, short uppercase enum names and a single tenant scope. Read the [architecture](docs/architecture.md) for transaction boundaries and operational limits.
 
 See [verification](docs/verification.md) for state models, full checks and counterexamples. Only an owner can bind to `*`. Other roles require a concrete tenant slug. Malformed bindings prevent startup.
+
+## Connect remotely
+
+Use the [mutual TLS guide](docs/transport.md) to provision a gateway and client. The remote path requires ML-KEM-1024, ML-DSA-87 and AES-256-GCM. Use `./openmsp request client.json ListWorkItems` with `OPENMSP_TOKEN` on a provisioned client. Keep the local HTTP listener on trusted loopback.
 
 See the [service integration guide](docs/protocols.md) for SCIM 2.0 provisioning, CloudEvents alarm ingestion and TM Forum API projections.
