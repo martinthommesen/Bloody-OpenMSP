@@ -2,7 +2,7 @@ namespace openmsp
 
 priv fn entity_tag(api: Api,row: Doc,representation: Doc) -> str {
     let revision = row.num("version")
-    if api.collection == .Nodes {
+    if api.collection is .Nodes | .Catalog || revision == 0 {
         // Assertions and elapsed time can change a projected service even
         // between revisions of the underlying order record.
         return "\"$revision-${digest(std.json.encode(representation))}\""
@@ -10,12 +10,16 @@ priv fn entity_tag(api: Api,row: Doc,representation: Doc) -> str {
     "\"$revision\""
 }
 
-priv fn tmf_entity(a: Api, row: Doc, status: u16) -> http.Response {
-    let d = tmf_view(a, row)
-    http.Response.json(status, d).with_header("Location", d.text("href")).with_header("ETag",entity_tag(a,row,d))
+priv fn tmf_entity(a: Api, row: Doc, status: u16, condition: str = "") -> http.Response {
+    let d = tmf_view(a,row)
+    let tag = entity_tag(a,row,d)
+    if !condition.is_empty() && unchanged(condition,tag) {
+        return http.Response.empty(304).with_header("ETag",tag)
+    }
+    http.Response.json(status,d).with_header("Location",d.text("href")).with_header("ETag",tag)
 }
 
-priv fn tmf_read(s: Server, who: Principal, a: Api, q: Doc, id: str, query: Doc) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
+priv fn tmf_read(s: Server, who: Principal, a: Api, q: Doc, id: str, query: Doc, condition: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
     let input = q.clone()
     if a.collection == .Nodes { input.set("sid_layer", a.kind) }
     if a.collection == .Work {
@@ -23,7 +27,7 @@ priv fn tmf_read(s: Server, who: Principal, a: Api, q: Doc, id: str, query: Doc)
         input.put("kinds", kinds)
     }
     let offset = if id.is_empty() { query.num("offset") } else { 0 }
-    let limit = if query.has("limit") && id.is_empty() { std.num.min(500, query.num("limit")) } else { 500 }
+    let limit = if query.has("limit") && id.is_empty() { std.num.min(TMF_PAGE_MAX, query.num("limit")) } else { TMF_PAGE_MAX }
     loop (cursor: u64 = offset) {
         let window = field("offset", cursor)
         window.number("page_size", std.num.max(limit, 1))
@@ -32,7 +36,7 @@ priv fn tmf_read(s: Server, who: Principal, a: Api, q: Doc, id: str, query: Doc)
         let rows: Vec<Doc> = []
         for row in result.items(tmf_result_key(a.collection)) {
             if !id.is_empty() && (row.text("id") == id || row.text("display_key") == id || row.text("sid_uri") == id) {
-                return tmf_entity(a, row, 200)
+                return tmf_entity(a,row,200,condition)
             }
             if id.is_empty() && limit > 0 {
                 let item = tmf_view(a, row)
@@ -83,7 +87,7 @@ priv fn tmf_http(s: Server, who: Principal, req: http.Request) -> http.Response 
         fail missing("hub method")
     }
     if who.role == .Requester && among(a.kind,"CHANGE PROBLEM") { fail denied() }
-    if req.method() == .Get { return tmf_read(s, who, a, q, id, query)? }
+    if req.method() == .Get { return tmf_read(s,who,a,q,id,query,req.header("if-none-match") ?? "")? }
     if req.method() == .Post && id.is_empty() {
         let body = req.json<Doc>() ?? fail invalid("expected resource")
         if body.has("tenantId") {
@@ -114,17 +118,15 @@ priv fn tmf_http(s: Server, who: Principal, req: http.Request) -> http.Response 
         return tmf_entity(a, created.child("work_item"), 201)
     }
     if req.method() == .Patch && !id.is_empty() && a.collection == .Work && a.kind != "SERVICE_ORDER" {
+        if !who.allows(Operation.UpdateWorkItem.route().access) { fail denied() }
         q.set("id_or_display_key", id)
         let w = run_command(s.path,s.secret,who,Operation.GetWorkItem,q)?.child("work_item")
         if w.text("kind") != a.kind { fail missing(a.entity) }
         let tag = req.header("if-match") ?? fail Fault { status: 428, code: "failed_precondition", message: "If-Match required" }
         if tag != "\"${w.num("version")}\"" { fail Fault { status: 412, code: "failed_precondition", message: "stale ETag" } }
         let version = w.num("version")
-        let patch = tmf_patch(req, tmf_view(a, w))?
-        if patch.fields.is_empty() { fail invalid("empty patch") }
-        for k in patch.fields.keys_view() {
-            if !among(k,PATCH_FIELDS) { fail invalid("unknown patch field") }
-        }
+        let plan = tmf_patch(req,tmf_view(a,w))?
+        let .Edit(patch) = move plan else { return tmf_entity(a,w,200) }
         let input = tmf_input(a, patch)?
         input.merge(q, "tenant_id idempotency_key")
         input.number("expected_version", version)
