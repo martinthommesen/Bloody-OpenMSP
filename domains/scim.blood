@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv fn scim_admin(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "CreateScimToken" {
+        let ttl = q.num("ttl_seconds")
+        if ttl == 0 || ttl > 31536000 { fail invalid("token TTL must be 1 to 31536000 seconds") }
+        let id = t.id("scim_token")
+        let token = "scim.${t.tenant}.$id.${t.sign("scim", t.entropy)}"
+        let row = q.only("description")
+        row.set("created_by_pseudonym_id", t.who.actor)
+        row.set("expires_at", stamp(t.now + ttl))
+        row.set("digest", digest(token))
+        let _ = t.save("scim_token", id, row)
+        let result = field("plaintext_bearer_token", token)
+        result.set("token_id", id)
+        return result
+    }
+    if t.op == "ListScimTokens" {
+        let tokens: Vec<Doc> = []
+        for row in t.all("scim_token") { tokens.push(row.only("id description created_at expires_at revoked_at created_by_pseudonym_id")) }
+        return field("tokens", tokens)
+    }
+    if t.op == "RevokeScimToken" {
+        let id = q.require("token_id")?
+        let row = t.get("scim_token", id)?
+        row.set("revoked_at", stamp(t.now))
+        row.remove("digest")
+        let _ = t.save("scim_token", id, row)
+        return Doc {}
+    }
+    if t.op == "ListScimGroupRoleMappings" { return field("mappings", t.all("mapping")) }
+    if t.op == "DeleteScimGroupRoleMapping" {
+        t.delete("mapping", q.require("mapping_id")?)?
+        return Doc {}
+    }
+    let group = q.require("group_id")?
+    let _ = t.get("group", group)?
+    let _ = q.require("spicedb_relation")?
+    field("mapping", t.save("mapping", group, q.only("group_id spicedb_relation")))
+}
+
+priv fn scim_view(t: Tx, kind: str, row: Doc) -> Doc fails { Fault } {
+    let d = row.only("id externalId active members displayName")
+    let schemas: Vec<str> = [""]
+    if kind == "user" {
+        let p = reveal(t, t.get("subject", row.text("id"))?)?
+        d.set("userName", p.text("email"))
+        d.set("displayName", p.text("display_name"))
+        let emails: Vec<Doc> = [field("value", p.text("email"))]
+        d.put("emails", emails)
+        schemas[0] = "urn:ietf:params:scim:schemas:core:2.0:User"
+    } else { schemas[0] = "urn:ietf:params:scim:schemas:core:2.0:Group" }
+    d.put("schemas", schemas)
+    d
+}
+
+priv fn provision(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let kind = if t.op.contains("User") { "user" } else { "group" }
+    let id = q.text("id")
+    if t.op.starts_with("Get") { return scim_view(t, kind, t.get(kind, id)?)? }
+    if t.op.starts_with("List") {
+        let rows: Vec<Doc> = []
+        for record in t.all(kind) {
+            let item = scim_view(t, kind, record)?
+            if matches(item, q, "userName displayName externalId id") { rows.push(item) }
+        }
+        let out = field("totalResults", rows.len())
+        let start = std.num.min(rows.len(), std.num.max(1, q.num("startIndex")) - 1)
+        let end = std.num.min(rows.len(), start + (if q.has("count") { std.num.min(500, q.num("count")) } else { 100 }))
+        out.number("startIndex", start + 1)
+        out.number("itemsPerPage", end - start)
+        out.put("Resources", rows.slice(start, end))
+        return out
+    }
+    if t.op.starts_with("Delete") {
+        t.delete(kind, id)?
+        if kind == "group" && t.data.rows.contains("mapping/$id") { t.delete("mapping", id)? }
+        if kind == "user" {
+            for g in t.all("group") {
+                let members = g.items("members")
+                let kept = members.filter { m => m.text("value") != id }
+                if kept.len() != members.len() {
+                    let copy = g.clone()
+                    copy.put("members", kept)
+                    let _ = t.save("group", g.text("id"), copy)
+                }
+            }
+        }
+        return Doc {}
+    }
+    let row = if id.is_empty() { Doc {} } else { t.get(kind, id)? }
+    row.merge(q, "externalId")
+    if kind == "user" {
+        let details = if id.is_empty() { Doc {} } else { reveal(t, t.get("subject", id)?)? }
+        if q.has("userName") { details.set("email", q.require("userName")?) }
+        if q.has("displayName") { details.set("display_name", q.text("displayName")) }
+        if id.is_empty() { row.set("identity", t.id("identity")) }
+        details.set("external_idp_subject", "scim:${row.text("identity")}")
+        id = subjects(mut t, details)?.require("subject_pseudonym_id")?
+        if q.has("active") { row.toggle("active", q.read<bool>("active")?) }
+        if !row.has("active") { row.toggle("active", true) }
+    } else {
+        if id.is_empty() { id = t.id("group") }
+        row.merge(q, "displayName members")
+        let _ = row.require("displayName")?
+        if row.has("members") {
+            for m in row.read<Vec<Doc>>("members")? { let _ = t.get("user", m.require("value")?)? }
+        }
+    }
+    let saved = t.save(kind, id, row)
+    scim_view(t, kind, saved)?
+}

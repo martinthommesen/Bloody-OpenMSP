@@ -1,0 +1,124 @@
+namespace openmsp
+
+priv const BLUEPRINT_FIELDS: str = "key owner_tenant_id major_version minor_version kind status title description json_schema ui_form_layout_json cel_rules fulfillment_workflow_name max_autonomy_tier gitops_source_ref gitops_managed gitops_manifest_sha256"
+
+priv fn publish(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let b = q.only(BLUEPRINT_FIELDS)
+    let k = b.require("key")?
+    if !regex.is_match(pattern("^[a-z][a-z0-9_.-]{2,63}$")?, k) { fail invalid("invalid blueprint key") }
+    let _ = b.require("title")?
+    if !b.has("major_version") { b.number("major_version", 1) }
+    if !b.has("minor_version") { b.number("minor_version", 0) }
+    if !b.has("status") { b.set("status", "PUBLISHED") }
+    if !b.has("kind") { b.set("kind", "CATALOG_SPEC") }
+    if !b.has("max_autonomy_tier") { b.set("max_autonomy_tier", "TIER_2_CATALOG_AUTOPILOT") }
+    let _ = tier_rank(b.text("max_autonomy_tier"))?
+    let major = b.read<u64>("major_version")?
+    let minor = b.read<u64>("minor_version")?
+    if major == 0 || !among(b.text("status"), "DRAFT PUBLISHED DEPRECATED") || !among(b.text("kind"), "CATALOG_SPEC RESOURCE_SPEC WORK_ITEM_EXTENSION GRAPH_NODE_CLASS RUNBOOK_WORKFLOW") { fail invalid("invalid revision") }
+    check_schema(parse(b.require("json_schema")?)?)?
+    let owner = b.text("owner_tenant_id")
+    if !owner.is_empty() { let _ = t.get("tenant", owner)? }
+    let id = "$owner:$k@$major.$minor"
+    if (try t.get("blueprint", id)).ok() is .Some(old) {
+        let prior = old.only(BLUEPRINT_FIELDS)
+        if prior.flag("gitops_managed") && !q.flag("gitops_managed") && !q.flag("release_gitops_locks") {
+            fail conflict("GitOps managed")
+        }
+        if prior.text("status") != "DRAFT" {
+            if b.text("status") == "DEPRECATED" { prior.set("status", "DEPRECATED") }
+            prior.merge(b, "gitops_managed gitops_manifest_sha256 gitops_source_ref")
+            if std.json.encode(prior) != std.json.encode(b) { fail conflict("immutable revision") }
+        }
+        if std.json.encode(old.only(BLUEPRINT_FIELDS)) == std.json.encode(b) { return field("blueprint", old) }
+    }
+    field("blueprint", t.save("blueprint", id, b))
+}
+
+priv fn newer(a: Doc, b: Doc) -> bool {
+    if !b.has("id") { return true }
+    if a.num("major_version") != b.num("major_version") { return a.num("major_version") > b.num("major_version") }
+    a.num("minor_version") > b.num("minor_version")
+}
+
+priv fn blueprint(t: Tx, ref: str, major: u64) -> Doc fails { Fault } {
+    let chosen = Doc {}
+    for b in t.directory.all("blueprint") {
+        if !b.text("owner_tenant_id").is_empty() && b.text("owner_tenant_id") != t.tenant { continue }
+        if b.text("id") == ref { return b.clone() }
+        if b.text("key") != ref || b.text("status") != "PUBLISHED" { continue }
+        if major > 0 && b.num("major_version") != major { continue }
+        if newer(b, chosen) { chosen = b.clone() }
+    }
+    if !chosen.has("id") { fail missing("blueprint") }
+    chosen
+}
+
+priv fn find_override(t: Tx, key: str, major: u64) -> Doc fails { Fault } {
+    for o in t.all("override") {
+        if o.text("blueprint_key") == key && o.num("compatible_major_version") == major { return o.clone() }
+    }
+    fail missing("override")
+}
+
+priv fn overlay(b: Doc, o: Doc) -> Doc fails { Fault } {
+    let effective = b.clone()
+    if !o.text("schema_subtype_patch_json").is_empty() {
+        let schema = narrow(parse(b.text("json_schema"))?, parse(o.text("schema_subtype_patch_json"))?)?
+        effective.set("json_schema", std.json.encode(schema))
+    }
+    if o.has("autonomy_cap") {
+        if tier_rank(o.text("autonomy_cap"))? > tier_rank(b.text("max_autonomy_tier"))? { fail invalid("override raises autonomy") }
+        effective.set("max_autonomy_tier", o.text("autonomy_cap"))
+    }
+    effective.set("pinned_override_id", o.text("id"))
+    effective.number("pinned_override_version", o.num("override_version"))
+    effective.merge(o, "cel_guard_extensions")
+    effective
+}
+
+priv fn effective_spec(t: Tx, ref: str) -> Doc fails { Fault } {
+    let b = blueprint(t, ref, 0)?
+    if b.text("status") != "PUBLISHED" { fail conflict("not published") }
+    let o = find_override(t, b.text("key"), b.num("major_version")) ?? return b
+    if !o.flag("enabled") { fail conflict("disabled blueprint") }
+    overlay(b, o)?
+}
+
+priv fn overrides(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "ListTenantBlueprintOverrides" { return page("overrides", t.all("override"), q)? }
+    let k = q.require("blueprint_key")?
+    let major = q.num("compatible_major_version")
+    let old = find_override(t, k, major) ?? Doc {}
+    if t.op == "GetTenantBlueprintOverride" { return field("override", find_override(t, k, major)?) }
+    if q.text("expected_override_id") != old.text("id") || q.num("expected_override_version") != old.num("override_version") { fail conflict("override changed") }
+    if t.op == "DeleteTenantBlueprintOverride" {
+        t.delete("override", old.text("id"))?
+        return Doc {}
+    }
+    if major == 0 { fail invalid("major version required") }
+    let d = q.only("blueprint_key compatible_major_version schema_subtype_patch_json cel_guard_extensions autonomy_cap enabled")
+    if !d.has("enabled") { d.toggle("enabled", true) }
+    let _ = overlay(blueprint(t, k, major)?, d)?
+    d.number("override_version", old.num("override_version") + 1)
+    let id = if old.has("id") { old.text("id") } else { t.id("override") }
+    field("override", t.save("override", id, d))
+}
+
+priv fn catalog(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "ApplyBlueprint" { return publish(mut t, q)? }
+    if t.op.contains("Override") { return overrides(mut t, q)? }
+    if t.op == "GetBlueprint" { return field("blueprint", blueprint(t, q.require("blueprint_id")?, 0)?) }
+    let rows: Vec<Doc> = []
+    let effective = t.op == "ResolveEffectiveCatalog"
+    if !effective && t.op != "ListBlueprints" { fail missing("catalog method") }
+    for b in t.directory.all("blueprint") {
+        if !b.text("owner_tenant_id").is_empty() && b.text("owner_tenant_id") != t.tenant { continue }
+        if effective {
+            if b.text("kind") != "CATALOG_SPEC" || b.text("status") != "PUBLISHED" { continue }
+            let resolved = effective_spec(t, b.text("key")) ?? continue
+            if resolved.text("id") == b.text("id") { rows.push(resolved) }
+        } else if matches(b, q, "kind") && (t.internal() || b.text("status") == "PUBLISHED") { rows.push(b.clone()) }
+    }
+    page(if effective { "effective_catalog_specs" } else { "blueprints" }, rows, q)?
+}

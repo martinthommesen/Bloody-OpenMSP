@@ -1,0 +1,35 @@
+# OpenMSP in Blood
+
+A native Blood implementation of the OpenMSP control plane under active development. The deployment runs locally and uses Blood's HTTP, SQLite and Merkle packages. This branch is experimental. Do not put production data in it.
+
+## Build
+
+Use [Blood](https://github.com/anomalyco/blood) 0.0.23 with Clang 16 or newer. The package and lockfile pin the toolchain and dependencies.
+
+```sh
+blood test
+blood check
+blood build --dev -o openmsp
+```
+
+## Try a private local database
+
+```sh
+umask 077
+export OPENMSP_SECRET="$(openssl rand -hex 32)"
+export OPENMSP_DB="$(mktemp -d)/openmsp.db"
+./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}'
+./openmsp call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
+./openmsp call ListWorkItems '{"tenant_id":"acme"}'
+./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
+```
+
+Preserve the secret separately for the lifetime of the store. The shell example creates a disposable instance. The CLI assumes direct administrative access to that file.
+
+```sh
+export TOKEN="$(openssl rand -hex 32)"
+export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\":\"acme\"}}"
+./openmsp serve 8080
+```
+
+With the same token, POST a JSON object to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The socket binds to loopback. Each command uses snake_case fields, short uppercase enum names and a single tenant scope. Read the [architecture](docs/architecture.md) for transaction boundaries and operational limits.

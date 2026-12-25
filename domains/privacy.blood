@@ -1,0 +1,85 @@
+namespace openmsp
+
+/// Keep personal details separate from work and from replay receipts.
+priv fn hide(t: Tx, id: str, plain: str) -> Doc fails { Fault } {
+    let key = std.crypto.hmac_sha256(t.secret, encode_parts(["profile", t.tenant.clone(), id.clone()]))
+    let nonce = std.crypto.sha256(encode_parts([t.entropy.clone(), t.head(), id.clone()]))
+    let bytes = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_seal(key, nonce[0..12], id, plain, mut bytes) ?? fail conflict("profile sealing failed")
+    let row = field("nonce", std.enc.hex_str(nonce[0..12]))
+    row.set("sealed", std.enc.hex_str(bytes))
+    row
+}
+
+priv fn reveal(t: Tx, profile: Doc) -> Doc fails { Fault } {
+    let id = profile.text("id")
+    let row = field("subject_pseudonym_id", id)
+    row.number("profile_version", profile.num("version"))
+    row.toggle("is_shredded", profile.flag("is_shredded"))
+    if profile.flag("is_shredded") { return row }
+    let key = std.crypto.hmac_sha256(t.secret, encode_parts(["profile", t.tenant.clone(), id.clone()]))
+    let nonce = std.enc.hex_decode_vec(profile.text("nonce")) ?? fail conflict("invalid nonce")
+    let data = std.enc.hex_decode_vec(profile.text("sealed")) ?? fail conflict("invalid profile")
+    let plain = std.bytes.Bytes.new()
+    std.crypto.aes_gcm_open(key, nonce, id, data, mut plain) ?? fail conflict("profile authentication failed")
+    let details = parse(plain.to_str() ?? fail conflict("invalid profile encoding"))?
+    row.merge(details, "display_name email is_external_guest")
+    row
+}
+
+priv fn email_hash(t: Tx, email: str) -> str { t.sign("email", std.text.lower(email.trim())) }
+
+priv fn tokenize(t: Tx, text: str) -> str {
+    if !text.contains("@") { return text.clone() }
+    let out = ""
+    let start: u64 = 0
+    for i in 0..=text.len() {
+        if i < text.len() && text.byte(i) > 32 { continue }
+        let token = text[start..i]
+        if token.contains("@") {
+            let profile = t.find("subject", "email_hash", email_hash(t, token)) ?? Doc {}
+            if profile.has("id") { out.push("[subject:${profile.text("id")}]") } else { out.push("[redacted]") }
+        } else { out.push(token) }
+        if i < text.len() { out.push(text[i..i + 1]) }
+        start = i + 1
+    }
+    out
+}
+
+priv fn subjects(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == "BatchResolveSubjects" {
+        let ids = q.strings("subject_pseudonym_ids")
+        let email = email_hash(t, q.text("lookup_by_email"))
+        let out: Vec<Doc> = []
+        for p in t.all("subject") {
+            if ids.contains(p.text("id")) || (q.has("lookup_by_email") && p.text("email_hash") == email) {
+                out.push(reveal(t, p)?)
+            }
+        }
+        return field("subjects", out)
+    }
+    if t.op == "EraseSubjectPii" {
+        let id = q.require("subject_pseudonym_id")?
+        let old = t.get("subject", id)?
+        if old.num("version") != q.num("expected_profile_version") { fail conflict("profile changed") }
+        if old.flag("is_privileged_nis2_role") { fail conflict("profile under retention") }
+        let _ = q.require("gdpr_request_reference")?
+        let _ = t.save("subject", id, field("is_shredded", true))
+        return field("profile_erased", true)
+    }
+    let external = t.sign("external", q.require("external_idp_subject")?)
+    let existing = t.find("subject", "external_hash", external) ?? Doc {}
+    let id = if existing.has("id") { existing.text("id") } else { t.id("subject") }
+    let email = q.require("email")?
+    if !email.contains("@") { fail invalid("email required") }
+    let blind = email_hash(t, email)
+    if (try t.find("subject", "email_hash", blind)).ok() is .Some(hit) && hit.text("id") != id { fail conflict("email in use") }
+    let profile = hide(t, id, std.json.encode(q.only("display_name email is_external_guest")))?
+    profile.set("email_hash", blind)
+    profile.set("external_hash", external)
+    profile.toggle("is_privileged_nis2_role", q.flag("is_privileged_nis2_role"))
+    let saved = t.save("subject", id, profile)
+    let out = field("subject_pseudonym_id", id)
+    out.number("profile_version", saved.num("version"))
+    out
+}
