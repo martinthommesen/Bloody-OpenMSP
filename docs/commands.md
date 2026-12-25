@@ -17,6 +17,8 @@ Start at a name such as `CreateWorkItem`. Run `./openmsp methods` for exact case
 
 Discovery describes the service. Authorization also depends on the selected tenant, current grants, lifecycle, visibility, input and record revisions. Even `any` requires an authenticated principal with that capability. A write may update secondary records, other partitions or the outbox in the same transaction.
 
+To maintain a local view of work, alarms, service health and approvals, follow the [snapshot and resume protocol](sync.md).
+
 ## Retry a command
 
 Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` field before resending a request after a lost response.

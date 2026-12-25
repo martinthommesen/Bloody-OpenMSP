@@ -1,0 +1,75 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+priv enum SyncCollection { WorkItems, CfsHealth, Alarms, Approvals }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields: true)
+priv struct SyncCursor {
+    priv collection: SyncCollection
+    priv tenant_id: str
+    priv last_jetstream_seq: u64
+    priv ephemeral_ram_only: bool
+    @std.Json(omit_empty: true) priv visible_work_ids: Vec<str> = []
+    priv signature: str
+}
+
+priv fn sync_collections(t: Tx,q: Doc) -> Vec<SyncCollection> fails { Fault } {
+    let selected: Vec<SyncCollection> = []
+    if q.has("subscribed_collections") {
+        for c in q.read<Vec<SyncCollection>>("subscribed_collections")? {
+            if c is .Alarms | .Approvals && !t.who.allows(.Staff) { fail denied() }
+            if !selected.contains(c) { selected.push(c) }
+        }
+    }
+    if selected.is_empty() {
+        selected = [.WorkItems,.CfsHealth]
+        if t.who.allows(.Staff) { selected.push(.Alarms); selected.push(.Approvals) }
+    }
+    selected
+}
+
+/// A watermark is meaningful only in the issuing principal's view of
+/// one journal prefix. Sign that prefix so later appends remain resumable.
+priv fn cursor_signature(t: Tx,c: SyncCursor) -> str fails { Fault } {
+    let seq = c.last_jetstream_seq
+    if seq > t.seq() { fail conflict("reset required: cursor ahead of store") }
+    let anchor = if seq == 0 { "" } else { t.data.journal[seq - 1].hash.clone() }
+    let fields = encode_parts([
+        t.epoch(),std.json.encode(t.who),c.tenant_id.clone(),c.collection.name(),
+        "$seq",anchor,std.json.encode(c.ephemeral_ram_only),std.json.encode(c.visible_work_ids)
+    ])
+    t.sign("sync-cursor",fields)
+}
+
+priv fn sync_cursor(t: Tx,c: SyncCollection,work: Vec<Doc>) -> SyncCursor fails { Fault } {
+    let cursor = SyncCursor {
+        collection:c,tenant_id:t.tenant.clone(),last_jetstream_seq:t.seq(),ephemeral_ram_only:true,signature:""
+    }
+    // Restricted clients can lose visibility. Their prior view lets a
+    // tombstone remove a cached row without revealing an unrelated ID.
+    if c == .WorkItems && !t.internal() {
+        for row in work { cursor.visible_work_ids.push(row.require("id")?) }
+    }
+    cursor.signature = cursor_signature(t,cursor)?
+    cursor
+}
+
+priv fn resume_cursors(t: Tx,q: Doc,selected: Vec<SyncCollection>) -> Map<SyncCollection,SyncCursor> fails { Fault } {
+    let prior = Map.new<SyncCollection,SyncCursor>()
+    let required = q.has("resume_snapshot") && q.read<bool>("resume_snapshot")?
+    if q.has("cursors") {
+        let cursors = q.read<Vec<SyncCursor>>("cursors") ?? fail conflict("reset required: invalid cursor")
+        for cursor in move cursors {
+            let c = cursor.collection
+            if !selected.contains(c) || prior.contains(c) || cursor.tenant_id != t.tenant || !cursor.ephemeral_ram_only ||
+                !std.crypto.ct_eq(cursor.signature,cursor_signature(t,cursor)?) {
+                fail conflict("reset required: cursor scope")
+            }
+            prior.insert(c,cursor)
+        }
+    }
+    if required && prior.len() != selected.len() { fail conflict("reset required: missing cursor") }
+    prior
+}

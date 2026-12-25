@@ -1,0 +1,165 @@
+namespace openmsp
+
+priv fn resume_request(base: Doc,snap: Doc) -> Doc {
+    let q = base.clone()
+    q.toggle("resume_snapshot",true)
+    q.put("cursors",snap.items("cursors"))
+    q.set("expected_store_epoch_id",snap.text("store_epoch_id"))
+    q
+}
+
+priv fn subscribe_service(mut t: Tx,uri: str,validity: u64) fails { Fault } {
+    let node = evidence_node(uri,"CUSTOMER_FACING_SERVICE")
+    let owner = evidence_node("sid:tenant:acme","PARTY")
+    let edge = evidence_edge(owner,"SUBSCRIBES_TO",node)
+    if validity > 0 { edge.number("valid_to",t.now + validity) }
+    record_incident_context(mut t,[node,edge])?
+}
+
+priv fn sync_incident(mut t: Tx,response: u64,resolution: u64) -> Doc fails { Fault } {
+    let rule = field("resolution_target_secs",resolution)
+    if response > 0 { rule.number("response_target_secs",response) }
+    let policy = field("name","Service desk")
+    policy.put<Vec<Doc>>("target_rules",[rule])
+    let id = commit_test(mut t,.UpsertSlaPolicy,policy)?.child("sla_policy").require("id")?
+    let create = parse(r#"{"kind":"TROUBLE_TICKET","title":"Cannot sign in","impacted_cfs_uris":["sid:login"]}"#)?
+    create.set("sla_policy_id",id)
+    commit_test(mut t,.CreateWorkItem,create)?.read<Doc>("work_item")?
+}
+
+test "repeated subscriptions produce one resumable cursor per collection in request order" {
+    let t = trial_tx()
+    let base = field<Vec<str>>("subscribed_collections",["WORK_ITEMS","CFS_HEALTH","WORK_ITEMS","APPROVALS","ALARMS","CFS_HEALTH"])
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+    let cursors = snap.items("cursors")
+    let expected = ["WORK_ITEMS","CFS_HEALTH","APPROVALS","ALARMS"]
+    assert cursors.len() == expected.len()
+    for i in 0..cursors.len() { assert cursors[i].text("collection") == expected[i] }
+    let q = resume_request(base,snap)
+    let result = commit_test(mut t,.StreamDeltas,q)?
+    assert result.items("updated_cursors").len() == expected.len()
+    assert result.items("deltas").is_empty()
+    let next = commit_test(mut t,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Test incident"}"#)?)?
+    let second = commit_test(mut t,.StreamDeltas,q)?
+    assert second.items("deltas").len() == 1
+    assert second.items("deltas")[0].text("entity_id") == next.child("work_item").text("id")
+    cursors.push(second.items("updated_cursors")[0].clone())
+    q.put("cursors",cursors)
+    let before = std.json.encode(t.data)
+    assert (try commit_test(mut t,.StreamDeltas,q)) is .Err(error) && error.status == 409
+    assert before == std.json.encode(t.data)
+}
+
+test "a resume refreshes all service subscriptions at their exclusive end even during idle periods" {
+    let t = trial_tx()
+    subscribe_service(mut t,"sid:login",5)?
+    subscribe_service(mut t,"sid:retained",7)?
+    let base = field<Vec<str>>("subscribed_collections",["CFS_HEALTH"])
+    let start = t.now
+    let before = std.json.encode(t.data)
+    let initial = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+    let q = resume_request(base,initial)
+    assert initial.items("cfs_health").len() == 2
+    for age in [4u64,5,6,7,8] {
+        t.now = start + age
+        let fresh = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+        let resumed = commit_test(mut t,.StreamDeltas,q)?
+        assert resumed.has("cfs_health") && resumed.items("deltas").is_empty()
+        assert resumed.value("cfs_health").encode() == fresh.value("cfs_health").encode()
+        let rows = resumed.items("cfs_health")
+        assert rows.len() == (if age < 5 { 2 } else if age < 7 { 1 } else { 0 })
+        if rows.len() == 1 { assert rows[0].text("id") == "sid:retained" }
+        q.put("cursors",resumed.items("updated_cursors"))
+        assert std.json.encode(t.data) == before
+    }
+}
+
+test "a fresh and resumed cache show the live resolution target without recording a warning" {
+    let t = trial_tx()
+    let item = sync_incident(mut t,0,100)?
+    let base = field<Vec<str>>("subscribed_collections",["WORK_ITEMS"])
+    let initial = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+    let q = resume_request(base,initial)
+    let start = t.now
+    let before = std.json.encode(t.data)
+    for age in [99u64,100,101] {
+        t.now = start + age
+        let current = commit_test(mut t,.GetWorkItem,field("id_or_display_key",item.text("id")))?.child("work_item")
+        assert current.flag("sla_breached") == (age >= 100)
+        assert current.items("sla_timers")[0].num("accumulated_active_secs") == age
+        let snapshot = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+        let fresh = snapshot.items("work_items")
+        assert fresh.len() == 1 && fresh[0].ordered() == current.ordered()
+        assert commit_test(mut t,.BootstrapSyncSnapshot,base)?.ordered() == snapshot.ordered()
+        let resumed = commit_test(mut t,.StreamDeltas,q)?
+        assert resumed.items("deltas").is_empty()
+        let updates = resumed.items("work_timer_updates")
+        assert updates.len() == 1
+        assert updates[0].ordered() == current.only("id version sla_timers sla_breached").ordered()
+        q.put("cursors",resumed.items("updated_cursors"))
+        assert std.json.encode(t.data) == before
+    }
+    assert run_deadlines(mut t,0)?.num("deadline_events") == 1
+}
+
+test "completed warnings are historical while an outstanding warned obligation still degrades health" {
+    for resolution in [10000u64,100] {
+        let t = trial_tx()
+        subscribe_service(mut t,"sid:login",0)?
+        let _ = sync_incident(mut t,100,resolution)?
+        let base = field<Vec<str>>("subscribed_collections",["CFS_HEALTH"])
+        let snap = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+        assert snap.items("cfs_health").len() == 1 && !snap.items("cfs_health")[0].flag("sla_at_risk")
+        let _ = run_deadlines(mut t,76)?
+        let warning = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+        assert warning.items("cfs_health")[0].flag("sla_at_risk")
+        let current = commit_test(mut t,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item")
+        let begin = field("work_item_id","INC-1")
+        begin.number("expected_version",current.num("version"))
+        begin.set("target_lifecycle_state","IN_PROGRESS")
+        let work = commit_test(mut t,.TransitionWorkItem,begin)?.child("work_item")
+        let timers = work.read<Vec<ServiceTimer>>("sla_timers")?
+        assert timers.len() == 2
+        let first = timers[0]
+        assert first.metric_kind == .FirstResponse && first.warned_75_pct && !first.breached && first.completed_at == stamp(t.now)
+        assert timers[1].metric_kind == .Resolution && timers[1].clock_running && timers[1].warned_75_pct == (resolution == 100)
+        let before = std.json.encode(t.data)
+        let fresh = commit_test(mut t,.BootstrapSyncSnapshot,base)?
+        let resumed = commit_test(mut t,.StreamDeltas,resume_request(base,snap))?
+        for result in [fresh,resumed] {
+            let row = result.items("cfs_health")[0].clone()
+            assert row.flag("sla_at_risk") == (resolution == 100)
+            assert row.text("health_state") == (if resolution == 100 { "DEGRADED" } else { "HEALTHY" })
+            assert !result.has("work_items") && !result.has("work_timer_updates")
+        }
+        assert before == std.json.encode(t.data)
+    }
+}
+test "a synced calendar charges only the morning coverage and keeps private targets out of view" {
+    let t = trial_tx()
+    monday(mut t)?
+    subscribe_service(mut t,"sid:login",0)?
+    let hours = morning_schedule(mut t)?
+    let policy = service_target(mut t,"Weekdays",4500,hours.text("id"))?
+    let create = field("sla_policy_id",policy.text("id"))
+    create.set("title","Private team work")
+    create.set("visibility","MSP_INTERNAL")
+    create.set("kind","TROUBLE_TICKET")
+    create.put<Vec<str>>("impacted_cfs_uris",["sid:login"])
+    let item = commit_test(mut t,.CreateWorkItem,create)?.child("work_item")
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,Doc {})?
+    t.now += 7200
+    let resume = commit_test(mut t,.StreamDeltas,resume_request(Doc {},snap))?
+    let cached = apply_synced_work(item,resume)?
+    assert cached.items("sla_timers")[0].num("accumulated_active_secs") == 3600 && !cached.flag("sla_breached")
+    assert resume.items("cfs_health")[0].flag("sla_at_risk")
+    let state = std.json.encode(t.data)
+    for role in [Role.Client,Role.Requester] {
+        t.who.role = role
+        let visible = commit_test(mut t,.BootstrapSyncSnapshot,Doc {})?
+        assert visible.items("work_items").is_empty() && !visible.items("cfs_health")[0].flag("sla_at_risk")
+        let second = commit_test(mut t,.StreamDeltas,resume_request(Doc {},visible))?
+        assert second.items("work_timer_updates").is_empty() && !second.ordered().contains(item.text("id"))
+    }
+    assert std.json.encode(t.data) == state
+}

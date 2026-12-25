@@ -1,0 +1,105 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SyncCursorModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CursorChange {
+    Valid, Missing, Duplicate, Sequence, Tenant, Unsigned, OtherActor, OtherRole, Suspended, Epoch, OtherHistory, CacheScope, Collection, VisibilityHistory
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CursorCase {
+    priv change: CursorChange = .Valid
+    priv requester: bool = false
+    priv remove: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CursorStep { Present(CursorChange), ChangeRole, ChangeVisibility }
+
+impl verify.Named<CursorStep> for SyncCursorModel {
+    fn action_name(_m: Self,a: CursorStep) -> str { std.text.show(a) }
+}
+
+priv fn cursor_case_agrees(s: CursorCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let initial = parse(r#"{"kind":"TROUBLE_TICKET","title":"Lost access"}"#)?
+    let work = commit_test(mut t,.CreateWorkItem,initial)?.child("work_item")
+    let scope = if s.requester { Role.Requester } else { Role.Client }
+    t.who.role = scope
+    let query = field<Vec<str>>("subscribed_collections",["WORK_ITEMS","WORK_ITEMS"])
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,query)?
+    if snap.items("cursors").len() != 1 || snap.items("work_items").len() != 1 { return false }
+    let q = resume_request(query,snap)
+    let cursor = q.items("cursors")[0].clone()
+    t.who.role = .Admin
+    let edit = field("work_item_id",work.text("id"))
+    edit.number("expected_version",1)
+    edit.set("title","Updated")
+    if s.remove { edit.set("visibility","MSP_INTERNAL") }
+    let _ = commit_test(mut t,.UpdateWorkItem,edit)?
+    t.who.role = scope
+    let presented: Vec<Doc> = []
+    match s.change {
+        .Valid => {}
+        .Missing => {}
+        .Duplicate => presented.push(cursor.clone())
+        .Sequence => cursor.number("last_jetstream_seq",0)
+        .Tenant => cursor.set("tenant_id","other")
+        .Unsigned => cursor.remove("signature")
+        .OtherActor => t.who.actor = "other"
+        .OtherRole => t.who.role = .Operator
+        .Suspended => t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        .Epoch => q.set("expected_store_epoch_id","different")
+        .OtherHistory => {
+            let divergent = trial_tx()
+            initial.set("title","Unrelated")
+            let _ = commit_test(mut divergent,.CreateWorkItem,initial)?
+            t.data = divergent.data
+        }
+        .CacheScope => cursor.toggle("ephemeral_ram_only",false)
+        .Collection => cursor.set("collection","CFS_HEALTH")
+        .VisibilityHistory => cursor.put<Vec<str>>("visible_work_ids",["unrelated"])
+    }
+    if s.change != .Missing { presented.push(cursor) }
+    q.put("cursors",presented)
+    let state = std.json.encode(t.data)
+    let result = try commit_test(mut t,.StreamDeltas,q)
+    if std.json.encode(t.data) != state { return false }
+    if s.change == .Suspended { return result is .Err(e) && e.status == 403 }
+    if s.change != .Valid { return result is .Err(e) && e.status == 409 }
+    let .Ok(delta) = result else { return false }
+    let rows = delta.items("deltas")
+    if rows.len() != 1 || rows[0].text("entity_id") != work.text("id") { return false }
+    if s.remove { return rows[0].text("kind") == "TOMBSTONE_SCOPE" && !rows[0].has("work_item") }
+    rows[0].text("kind") == "UPSERT" && rows[0].child("work_item").text("title") == "Updated"
+}
+
+impl verify.Model<CursorCase,CursorStep> for SyncCursorModel {
+    fn init(_m: Self,mut out: Vec<CursorCase>) { out.push(CursorCase {}) }
+    fn actions(_m: Self,_s: CursorCase,mut out: Vec<CursorStep>) {
+        for change in CursorChange.values() { out.push(.Present(change)) }
+        out.push(.ChangeRole)
+        out.push(.ChangeVisibility)
+    }
+    fn step(_m: Self,s: CursorCase,a: CursorStep) -> Option<CursorCase> {
+        let next = s
+        match a {
+            .Present(value) => next.change = value
+            .ChangeRole => next.requester = !s.requester
+            .ChangeVisibility => next.remove = !s.remove
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CursorCase,mut errors: Vec<verify.FailureId>) {
+        if !(cursor_case_agrees(s) ?? false) { errors.push(verify.FailureId.invariant("SyncCursor",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a resume binds the principal, collection, scope and journal history" {
+    let spec = verify.spec<SyncCursorModel,CursorCase,CursorStep>(SyncCursorModel {})
+    let run = spec.try_explore(.{ name:"SyncCursor",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 896
+}
