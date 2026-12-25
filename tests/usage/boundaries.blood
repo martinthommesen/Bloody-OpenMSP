@@ -1,0 +1,106 @@
+namespace openmsp
+
+priv fn billing_status(mut t: Tx,item: Doc,state: WorkStatus) -> Doc fails { Fault } {
+    let q = field("work_item_id",item.require("id")?)
+    q.number("expected_version",item.num("version"))
+    q.put("target_lifecycle_state",state)
+    q.set("status_change_reason","Tracked service transition")
+    commit_test(mut t,.TransitionWorkItem,q)?.read<Doc>("work_item")?
+}
+
+test "a completed month retains its result while a reopened obligation consumes its remaining budget" {
+    let t = billing_tx(FEB_1-40)
+    let item = across_month_ticket(mut t,60)?
+    t.now += 20
+    let closed = billing_status(mut t,item,.Resolved)?
+    let january = monthly_statement(mut t,"2026-01")?
+    assert january.num("sla_met_count") == 1 && january.num("sla_evaluated_count") == 1
+    t.now = FEB_1+3600
+    let open = billing_status(mut t,closed,.Open)?
+    t.now += 101
+    let _ = billing_status(mut t,open,.Resolved)?
+    let jan = monthly_statement(mut t,"2026-01",true)?
+    let feb = monthly_statement(mut t,"2026-02")?
+    assert jan.num("sla_met_count") == 1 && jan.num("sla_breached_count") == 0
+    assert feb.num("sla_breached_count") == 1 && feb.num("sla_breached_minutes_total") == 2
+    assert statement_intact(mut t,january)?
+}
+
+test "a schedule edit after midnight bills each side of a prior shift at its original coverage" {
+    let t = billing_tx(FEB_1-300)
+    let q = field("name","One shift")
+    q.set("iana_timezone","UTC")
+    q.set("weekly_windows_json",r#"[{"days":[6],"start":"23:58","end":"00:01"}]"#)
+    let id = commit_test(mut t,.UpsertBusinessCalendar,q)?.child("calendar").require("id")?
+    let _ = across_month_ticket(mut t,60,id)?
+    t.now = FEB_1+600
+    q.set("calendar_id",id)
+    q.number("expected_version",1)
+    q.set("weekly_windows_json","[]")
+    let _ = commit_test(mut t,.UpsertBusinessCalendar,q)?
+    t.now += 10
+    let jan = monthly_statement(mut t,"2026-01")?
+    let feb = monthly_statement(mut t,"2026-02")?
+    assert jan.num("sla_breached_minutes_total") == 1
+    assert feb.num("sla_breached_minutes_total") == 2
+    let timers = commit_test(mut t,.GetWorkItem,field("id_or_display_key","INC-1"))?.child("work_item").items("sla_timers")
+    assert timers[0].num("accumulated_active_secs") == 190
+}
+
+test "expiry, future validity, late reports and a zero-length presence stay in their actual observation interval" {
+    let t = billing_tx()
+    let early = evidence_node("sid:expire","RESOURCE")
+    early.number("valid_to",FEB_1)
+    let later = evidence_node("sid:scheduled","RESOURCE")
+    later.number("valid_from",FEB_1)
+    later.number("valid_to",MAR_1)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[early,later]))?
+    billing_observation(mut t,"sid:transient")?
+    billing_observation(mut t,"sid:transient",true)?
+    assert monthly_statement(mut t,"2026-01")?.num("discovered_sid_resources_count") == 1
+    t.now = FEB_1+30
+    let late = evidence_node("sid:late","RESOURCE")
+    late.number("valid_from",JAN_15)
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[late]))?
+    assert monthly_statement(mut t,"2026-01",true)?.num("discovered_sid_resources_count") == 1
+    assert monthly_statement(mut t,"2026-02")?.num("discovered_sid_resources_count") == 2
+    t.now = MAR_1
+    assert monthly_statement(mut t,"2026-03")?.num("discovered_sid_resources_count") == 1
+}
+
+test "malformed counters cannot enter the journal and overflowing totals cannot create a signed statement" {
+    let t = billing_tx()
+    let _ = billable_ticket(mut t,2)?
+    let id = billing_execution(mut t,.Disabled)?
+    let before = std.json.encode(t.data)
+    for bad in ["-1","0.25","true",r#""bad""#,"18446744073709551616"] {
+        assert (try billing_trace(mut t,id,"refused","","{\"prompt_tokens\":$bad}")).is_err()
+        assert std.json.encode(t.data) == before
+    }
+    billing_trace(mut t,id,"large","",r#"{"prompt_tokens":"18446744073709551615"}"#)?
+    let saved = monthly_statement(mut t,"2026-01")?
+    assert saved.num("llm_prompt_tokens_total") == std.u64.MAX
+    billing_trace(mut t,id,"more","",r#"{"prompt_tokens":1}"#)?
+    let after = std.json.encode(t.data)
+    assert (try monthly_statement(mut t,"2026-01",true)).is_err()
+    assert std.json.encode(t.data) == after && statement_intact(mut t,saved)?
+}
+
+test "UTC month boundaries include leap days and reject incomplete or contradictory ranges" {
+    let t = billing_tx()
+    for period in ["2024-02","2026-02","2026-12","1970-01"] {
+        let bill = monthly_statement(mut t,period)?
+        let days = match period { "2024-02" => 29u64, "2026-02" => 28, _ => 31 }
+        assert bill.time("period_end")? - bill.time("period_start")? == days * 86400
+        let query = bill.only("period_start period_end")
+        assert commit_test(mut t,.GenerateTenantUsageStatement,query)?.child("statement").ordered() == bill.ordered()
+    }
+    let before = std.json.encode(t.data)
+    let invalid = field("period_end",FEB_1)
+    assert (try commit_test(mut t,.GenerateTenantUsageStatement,invalid)).is_err()
+    invalid.number("period_start",JAN_15)
+    assert (try commit_test(mut t,.GenerateTenantUsageStatement,invalid)).is_err()
+    assert (try monthly_statement(mut t,"2026-13")).is_err()
+    assert (try monthly_statement(mut t,"2262-04")).is_err()
+    assert std.json.encode(t.data) == before
+}

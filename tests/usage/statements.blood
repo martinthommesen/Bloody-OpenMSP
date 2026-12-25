@@ -1,0 +1,124 @@
+namespace openmsp
+
+priv const JAN_15: u64 = 1768478400
+priv const FEB_1: u64 = 1769904000
+priv const MAR_1: u64 = 1772323200
+
+priv fn billing_tx(at: u64 = JAN_15) -> Tx {
+    let t = trial_tx()
+    t.now = at
+    t
+}
+
+priv fn monthly_statement(mut t: Tx,period: str,revise: bool = false) -> Doc fails { Fault } {
+    let q = field("billing_period",period)
+    q.toggle("allow_new_revision",revise)
+    commit_test(mut t,.GenerateTenantUsageStatement,q)?.read<Doc>("statement")?
+}
+
+priv fn billable_ticket(mut t: Tx,priority: u64) -> Doc fails { Fault } {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title","Circuit down")
+    q.number("priority",priority)
+    commit_test(mut t,.CreateWorkItem,q)?.read<Doc>("work_item")?
+}
+
+priv fn billing_priority(mut t: Tx,item: Doc,value: u64) -> Doc fails { Fault } {
+    let edit = field("work_item_id",item.require("id")?)
+    edit.number("expected_version",item.num("version"))
+    edit.number("priority",value)
+    commit_test(mut t,.UpdateWorkItem,edit)?.read<Doc>("work_item")?
+}
+
+priv fn billing_seat(mut t: Tx,id: str,active: bool) -> Doc fails { Fault } {
+    let q = field("userName","test-seat")
+    if !id.is_empty() { q.set("id",id) }
+    q.toggle("active",active)
+    commit_test(mut t,.ProvisionUser,q)?
+}
+
+priv fn billing_observation(mut t: Tx,uri: str,retire: bool = false) fails { Fault } {
+    let a = field("subject_uri",uri)
+    a.set("subject_layer","RESOURCE")
+    a.set("assertion_kind",if retire { "NODE_RETIRE" } else { "NODE_UPSERT" })
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[a]))?
+}
+
+priv fn statement_intact(mut t: Tx,old: Doc) -> bool fails { Fault } {
+    let q = field("statement_id",old.require("id")?)
+    let result = commit_test(mut t,.VerifyUsageStatementSignature,q)?
+    result.flag("signature_valid") && result.flag("digest_valid") && result.child("statement").ordered() == old.ordered()
+}
+
+test "discoveries start at observation and retirement cannot erase earlier months" {
+    let t = billing_tx(FEB_1)
+    let first = monthly_statement(mut t,"2001-12")?
+    for i in 0..2 { billing_observation(mut t,"sid:db")? }
+    assert monthly_statement(mut t,"2001-12")?.ordered() == first.ordered()
+    assert monthly_statement(mut t,"2001-12",true)?.num("discovered_sid_resources_count") == 0
+    assert monthly_statement(mut t,"2026-01")?.num("discovered_sid_resources_count") == 0
+    assert monthly_statement(mut t,"2026-02")?.num("discovered_sid_resources_count") == 1
+    t.now = MAR_1
+    billing_observation(mut t,"sid:db",true)?
+    assert monthly_statement(mut t,"2026-02",true)?.num("discovered_sid_resources_count") == 1
+    assert monthly_statement(mut t,"2026-03")?.num("discovered_sid_resources_count") == 0
+    assert statement_intact(mut t,first)?
+}
+
+test "seat history keeps activation and withdrawal on opposite sides of a UTC boundary" {
+    let t = billing_tx()
+    let id = billing_seat(mut t,"",true)?.require("id")?
+    t.now = FEB_1
+    let january = monthly_statement(mut t,"2026-01")?
+    assert january.num("active_subject_seats") == 1
+    let _ = billing_seat(mut t,id,false)?
+    assert monthly_statement(mut t,"2026-01",true)?.num("active_subject_seats") == 1
+    let february = monthly_statement(mut t,"2026-02")?
+    assert february.num("active_subject_seats") == 0
+    t.now = MAR_1
+    let _ = billing_seat(mut t,id,true)?
+    assert commit_test(mut t,.GetUser,field("id",id))?.read<bool>("active")?
+    assert monthly_statement(mut t,"2026-01",true)?.num("active_subject_seats") == 1
+    assert monthly_statement(mut t,"2026-02",true)?.num("active_subject_seats") == 0
+    assert monthly_statement(mut t,"2026-03")?.num("active_subject_seats") == 1
+    assert statement_intact(mut t,january)? && statement_intact(mut t,february)?
+}
+
+test "post-period priority changes leave independent January incident counts intact" {
+    for pair in [(1u64,true),(4u64,true),(1u64,false),(4u64,false)] {
+        let (opening,early) = pair
+        let t = billing_tx()
+        let item = billable_ticket(mut t,opening)?
+        let expected = if opening == 1 { 1u64 } else { 0 }
+        t.now = FEB_1
+        let first = if early { monthly_statement(mut t,"2026-01")? } else { Doc {} }
+        let _ = billing_priority(mut t,item,5-opening)?
+        let january = monthly_statement(mut t,"2026-01")?
+        assert january.num("statement_revision") == 1 && january.num("work_items_total") == 1
+        if early { assert january.ordered() == first.ordered() }
+        let work = commit_test(mut t,.GetWorkItem,field("id_or_display_key",item.require("id")?))?.child("work_item")
+        assert work.num("priority") == 5-opening
+        assert january.num("p1_p2_incidents_count") == expected
+        assert monthly_statement(mut t,"2026-01",true)?.num("p1_p2_incidents_count") == expected
+        assert monthly_statement(mut t,"2026-02")?.num("work_items_total") == 0
+        assert statement_intact(mut t,january)?
+    }
+}
+
+test "February deactivation keeps a January seat even if January was first measured after the change" {
+    for early in [false,true] {
+        let t = billing_tx()
+        let id = billing_seat(mut t,"",true)?.require("id")?
+        let first = if early { monthly_statement(mut t,"2026-01")? } else { Doc {} }
+        t.now = FEB_1 + 14 * 86400 + 43200
+        let _ = billing_seat(mut t,id,false)?
+        let card = commit_test(mut t,.GetUser,field("id",id))?
+        assert !card.read<bool>("active")?
+        let jan = monthly_statement(mut t,"2026-01")?
+        assert jan.num("statement_revision") == 1 && jan.num("active_subject_seats") == 1
+        if early { assert jan.ordered() == first.ordered() }
+        assert monthly_statement(mut t,"2026-01",true)?.num("active_subject_seats") == 1
+        assert monthly_statement(mut t,"2026-02")?.num("active_subject_seats") == 0
+        assert statement_intact(mut t,jan)?
+    }
+}
