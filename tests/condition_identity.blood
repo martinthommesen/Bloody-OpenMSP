@@ -3,9 +3,9 @@ namespace openmsp
 priv fn condition_event(id: str,resource: str,clear: bool) -> Doc {
     let event = field("id",id)
     event.set("specversion","1.0")
-    event.set("type","network.link")
+    event.set("type","failure")
     event.set("subject","sid:link")
-    event.set("source","urn:monitor:site-a")
+    event.set("source","urn:monitor:desk")
     event.set("tenantid","acme")
     let data = if clear { field("cleared",true) } else { field("severity","major") }
     if !resource.is_empty() { data.set("sidUri",resource) }
@@ -13,28 +13,56 @@ priv fn condition_event(id: str,resource: str,clear: bool) -> Doc {
     event
 }
 
+priv fn condition_read(method: Operation) -> Doc needs { http.App,std.test.Asserts } fails { std.Malformed,std.json.Bad } {
+    let req = http.TestReq.post("/rpc/${method.wire()}").json(field("tenant_id","acme"))
+    exchange(move req,200).json<Doc>()?
+}
+
 test "a clear reuses a condition when sidUri repeats the subject and each event can be retried" {
-    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
-        let server = transport_fixture("/conditions/alarms.db")?
-        provide { Web(move server) } {
-            let path = "/ingest/v1/cloudevents"
-            let raised = condition_event("one","sid:link",false)
-            let first = exchange(http.TestReq.post(path).json(raised),202).json<Doc>()?
-            let id = first.require("alarmId")?
-            let clear = condition_event("two","",true)
-            let second = exchange(http.TestReq.post(path).json(clear),202).json<Doc>()?
-            assert second.text("alarmId") == id && second.flag("deduplicated")
-            assert second.text("correlatedWorkItemId") == first.require("correlatedWorkItemId")?
-            for original in [raised.clone(),clear.clone()] {
-                assert exchange(http.TestReq.post(path).json(original),202).json<Doc>()?.text("alarmId") == id
+    for explicit_raise in [true,false] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            let server = transport_fixture("/conditions/alarms.db")?
+            provide { Web(move server) } {
+                let path = "/ingest/v1/cloudevents"
+                let api = "/tmf-api/alarmManagement/v5"
+                let hub = http.TestReq.post("$api/hub?tenantId=acme").body_json(r#"{"callback":"https://notify.invalid/alerts"}"#)
+                let _ = exchange(move hub,201)
+                let raised = condition_event("one",if explicit_raise { "sid:link" } else { "" },false)
+                let clear = condition_event("two",if explicit_raise { "" } else { "sid:link" },true)
+                let first = exchange(http.TestReq.post(path).json(raised),202).json<Doc>()?
+                let id = first.require("alarmId")?
+                let ticket = first.require("correlatedWorkItemId")?
+                let active = condition_read(.ListAlarms)?.items("alarms")
+                assert active.len() == 1 && active[0].text("id") == id && active[0].text("perceived_severity") == "MAJOR"
+                assert condition_read(.ListWebhookDeliveries)?.items("deliveries").len() == 1
+                let second = exchange(http.TestReq.post(path).json(clear),202).json<Doc>()?
+                assert second.text("alarmId") == id && second.flag("deduplicated") && second.text("correlatedWorkItemId") == ticket
+                let list = condition_read(.ListAlarms)?
+                let rows = list.items("alarms")
+                assert rows.len() == 1 && rows[0].text("alarm_state") == "CLEARED" && rows[0].num("version") == 2
+                assert rows[0].text("id") == id && rows[0].text("work_item_id") == ticket && rows[0].text("perceived_severity") == "CLEARED"
+                let detail = exchange(http.TestReq.get("$api/alarm/$id?tenantId=acme"),200)
+                assert detail.header("etag") == .Some("\"2\"")
+                let alarms = exchange(http.TestReq.get("$api/alarm?tenantId=acme"),200).json<Vec<Doc>>()?
+                assert alarms.len() == 1 && alarms[0].text("id") == id && alarms[0].text("state") == "cleared"
+                assert detail.json<Doc>()?.ordered() == alarms[0].ordered()
+                let work = condition_read(.ListWorkItems)?
+                let items = work.items("work_items")
+                assert items.len() == 1 && items[0].text("id") == ticket
+                let outbox = condition_read(.ListWebhookDeliveries)?
+                let queue = outbox.items("deliveries")
+                assert queue.len() == 2 && queue[0].num("jetstream_seq") != queue[1].num("jetstream_seq")
+                for row in queue { assert row.read<DeliveryStatus>("status")? == .Pending }
+                assert exchange(http.TestReq.post(path).json(raised),202).json<Doc>()?.ordered() == first.ordered()
+                assert exchange(http.TestReq.post(path).json(clear),202).json<Doc>()?.ordered() == second.ordered()
+                let same = condition_event("one",if explicit_raise { "" } else { "sid:link" },false)
+                assert exchange(http.TestReq.post(path).json(same),202).json<Doc>()?.ordered() == first.ordered()
+                let other = condition_event("one","sid:other",false)
+                let _ = exchange(http.TestReq.post(path).json(other),409)
+                assert condition_read(.ListAlarms)?.ordered() == list.ordered()
+                assert condition_read(.ListWorkItems)?.ordered() == work.ordered()
+                assert condition_read(.ListWebhookDeliveries)?.ordered() == outbox.ordered()
             }
-            let same = condition_event("one","",false)
-            assert exchange(http.TestReq.post(path).json(same),202).json<Doc>()?.text("alarmId") == id
-            let other = condition_event("one","sid:other",false)
-            let _ = exchange(http.TestReq.post(path).json(other),409)
-            let list = http.TestReq.post("/rpc/ListAlarms").json(field("tenant_id","acme"))
-            let rows = exchange(move list,200).json<Doc>()?.items("alarms")
-            assert rows.len() == 1 && rows[0].text("alarm_state") == "CLEARED" && rows[0].num("version") == 2
         }
     }
 }
