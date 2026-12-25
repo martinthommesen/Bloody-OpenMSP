@@ -1,0 +1,100 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct BlueprintSourceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceAttempt { Reviewed, MissingRef, WrongRef, Stale, Reacquired, OtherOwner, OtherKey, Released, MissingVersion, NonOwner }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SourceCheck {
+    priv attempt: SourceAttempt = .Reviewed
+    priv tenant: bool = false
+    priv repeat: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SourceStep { Owner, Repeat, Choose(SourceAttempt) }
+
+impl verify.Named<SourceStep> for BlueprintSourceModel {
+    fn action_name(_m: Self,a: SourceStep) -> str { std.text.show(a) }
+}
+
+priv fn check_source_attempt(s: SourceCheck) -> bool fails { Fault } {
+    let t = catalog_provider()
+    let _ = commit_test(mut t,.CreateTenant,parse(r#"{"slug":"acme","display_name":"Acme"}"#)?)?
+    let manifest = service_manifest()?
+    if s.tenant { manifest.set("owner_tenant_id","acme") }
+    let initial = reviewed_release(mut t,manifest)?
+    let source = initial.read<Doc>("source")?
+    let manual = item_spec(manifest.child("schema").ordered())
+    manual.number("major_version",2)
+    if s.tenant { manual.set("owner_tenant_id","acme") }
+    if !check_blueprint_rejection(mut t,"ApplyBlueprint",manual,409) { return false }
+    let probe = initial.read<Doc>("blueprint")?
+    let original = field("expected_source",source)
+    let status: u64 = match s.attempt {
+        .Reviewed => 0
+        .MissingRef => { source.remove("source_ref"); 400 }
+        .MissingVersion => { source.remove("version"); 400 }
+        .WrongRef => { source.set("source_ref","another/source"); 409 }
+        .Stale => {
+            manifest.number("minor_version",1)
+            let _ = reviewed_release(mut t,manifest)?
+            409
+        }
+        .Reacquired | .Released => {
+            let _ = run_blueprint(mut t,"ReleaseBlueprintSource",original)?
+            if s.attempt == .Reacquired { let _ = reviewed_release(mut t,manifest)? }
+            409
+        }
+        .OtherOwner => { source.set("owner_tenant_id",if s.tenant { "" } else { "acme" }); 409 }
+        .OtherKey => { source.set("key","different.key"); 409 }
+        .NonOwner => {
+            t.who = Principal { role:.Admin,tenant:"acme",actor:"operator" }
+            403
+        }
+    }
+    let q = field("expected_source",source)
+    q.set("idempotency_key","observed-release")
+    if status > 0 {
+        return check_blueprint_rejection(mut t,"ReleaseBlueprintSource",q,status) &&
+            (!s.repeat || check_blueprint_rejection(mut t,"ReleaseBlueprintSource",q,status))
+    }
+    let result = run_blueprint(mut t,"ReleaseBlueprintSource",q)?
+    if result.child("source").flag("active") || result.child("source").num("version") != 2 { return false }
+    let _ = commit_test(mut t,.ApplyBlueprint,manual)?
+    let _ = reviewed_release(mut t,manifest,"new/catalog")?
+    let after = std.json.encode(t.data)
+    if s.repeat && run_blueprint(mut t,"ReleaseBlueprintSource",q)?.ordered() != result.ordered() { return false }
+    check_blueprint_rejection(mut t,"ApplyBlueprint",manual,409) &&
+        t.get("blueprint",probe.text("id"))?.ordered() == probe.ordered() && std.json.encode(t.data) == after
+}
+
+impl verify.Model<SourceCheck,SourceStep> for BlueprintSourceModel {
+    fn init(_m: Self,mut out: Vec<SourceCheck>) { out.push(SourceCheck {}) }
+    fn actions(_m: Self,_s: SourceCheck,mut out: Vec<SourceStep>) {
+        out.push(.Owner)
+        out.push(.Repeat)
+        for attempt in SourceAttempt.values() { out.push(.Choose(attempt)) }
+    }
+    fn step(_m: Self,s: SourceCheck,a: SourceStep) -> Option<SourceCheck> {
+        let next = s
+        match a {
+            .Owner => next.tenant = !s.tenant
+            .Repeat => next.repeat = !s.repeat
+            .Choose(attempt) => next.attempt = attempt
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SourceCheck,mut errors: Vec<verify.FailureId>) {
+        if !(check_source_attempt(s) ?? false) { errors.push(verify.FailureId.invariant("BlueprintSource",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only an exact active source revision can release a key across its majors" {
+    let spec = verify.spec<BlueprintSourceModel,SourceCheck,SourceStep>(BlueprintSourceModel {})
+    let run = spec.try_explore(.{ name:"BlueprintSource",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

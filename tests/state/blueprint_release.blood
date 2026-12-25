@@ -1,0 +1,135 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReleasePlanModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReleasePath {
+    First, Adoption, Draft, PublishDraft, Deprecation, Revision, Same, SourceConflict, Immutable, Reopen
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReleaseCheck {
+    priv path: ReleasePath = .First
+    priv altered: bool = false
+    priv replay: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReleaseStep { Alter, Replay, Choose(ReleasePath) }
+
+impl verify.Named<ReleaseStep> for ReleasePlanModel {
+    fn action_name(_m: Self,a: ReleaseStep) -> str { std.text.show(a) }
+}
+
+priv fn expected_release(path: ReleasePath) -> str {
+    match path {
+        .First | .Revision => "CREATE"
+        .Adoption => "ADOPT"
+        .Draft | .PublishDraft => "REVISE_DRAFT"
+        .Deprecation => "DEPRECATE"
+        .Same => "UNCHANGED"
+        .SourceConflict => "SOURCE_CONFLICT"
+        .Immutable | .Reopen => "IMMUTABLE"
+    }
+}
+
+priv fn release_scenario(mut t: Tx,path: ReleasePath) -> Doc fails { Fault } {
+    let input = service_manifest()?
+    if path == .Adoption {
+        let spec = item_spec(input.child("schema").ordered())
+        let _ = commit_test(mut t,.ApplyBlueprint,spec)?
+        input.remove("cel_rules")
+        input.remove("ui_form_layout")
+    } else if path != .First {
+        if path is .Draft | .PublishDraft { input.set("status","DRAFT") }
+        let _ = reviewed_release(mut t,input)?
+    }
+    match path {
+        .First | .Adoption | .Same | .SourceConflict => {}
+        .Draft | .Immutable => input.set("title","Changed desk")
+        .PublishDraft => input.set("status","PUBLISHED")
+        .Deprecation => input.set("status","DEPRECATED")
+        .Revision => input.number("minor_version",1)
+        .Reopen => {
+            input.set("status","DEPRECATED")
+            let _ = reviewed_release(mut t,input)?
+            input.set("status","PUBLISHED")
+        }
+    }
+    release_request(input,if path == .SourceConflict { "someone/else" } else { RELEASE_SOURCE })
+}
+
+priv fn check_release_path(s: ReleaseCheck) -> bool fails { Fault } {
+    let t = catalog_provider()
+    let q = release_scenario(mut t,s.path)?
+    let before = std.json.encode(t.data)
+    let plan = run_blueprint(mut t,"PlanBlueprintRelease",q)?
+    let permitted = !(s.path is .Immutable | .Reopen | .SourceConflict)
+    if plan.text("action") != expected_release(s.path) || plan.flag("can_publish") != permitted ||
+       plan.flag("in_sync") != (s.path == .Same) || before != std.json.encode(t.data) { return false }
+    q.set("expected_plan_digest",plan.require("plan_digest")?)
+    q.set("idempotency_key","release-reviewed")
+    if s.altered {
+        let manifest = q.child("manifest")
+        manifest.set("title","Not reviewed")
+        q.put("manifest",manifest)
+    }
+    if !permitted || s.altered {
+        return check_blueprint_rejection(mut t,"PublishBlueprintRelease",q,409) &&
+            (!s.replay || check_blueprint_rejection(mut t,"PublishBlueprintRelease",q,409))
+    }
+    let n = t.seq()
+    let saved = run_blueprint(mut t,"PublishBlueprintRelease",q)?
+    if (s.path == .Same) != (t.seq() == n) || saved.text("manifest_sha256") != plan.text("manifest_sha256") { return false }
+    let source = saved.read<Doc>("source")?
+    let expected = plan.child("source").num("version") + (if s.path == .Same { 0 } else { 1 })
+    if source.num("version") != expected || !source.flag("active") || source.text("source_ref") != RELEASE_SOURCE { return false }
+    let after = std.json.encode(t.data)
+    let location = field("key","access.desk")
+    let exported = run_blueprint(mut t,"ExportBlueprintManifest",location)?
+    if exported.child("manifest").ordered() != plan.child("manifest").ordered() || exported.child("source").ordered() != source.ordered() {
+        return false
+    }
+    if s.path == .Revision {
+        let original = release_request(service_manifest()?)
+        let prior = run_blueprint(mut t,"PlanBlueprintRelease",original)?
+        if prior.flag("in_sync") || prior.items("changes").len() != 1 || !prior.read<Vec<Doc>>("target_changes")?.is_empty() {
+            return false
+        }
+    }
+    if s.replay {
+        if run_blueprint(mut t,"PublishBlueprintRelease",q)?.ordered() != saved.ordered() { return false }
+        q.set("source_ref","changed")
+        if !check_blueprint_rejection(mut t,"PublishBlueprintRelease",q,409) { return false }
+    }
+    std.json.encode(t.data) == after
+}
+
+impl verify.Model<ReleaseCheck,ReleaseStep> for ReleasePlanModel {
+    fn init(_m: Self,mut out: Vec<ReleaseCheck>) { out.push(ReleaseCheck {}) }
+    fn actions(_m: Self,_s: ReleaseCheck,mut out: Vec<ReleaseStep>) {
+        out.push(.Alter)
+        out.push(.Replay)
+        for path in ReleasePath.values() { out.push(.Choose(path)) }
+    }
+    fn step(_m: Self,s: ReleaseCheck,a: ReleaseStep) -> Option<ReleaseCheck> {
+        let next = s
+        match a {
+            .Alter => next.altered = !s.altered
+            .Replay => next.replay = !s.replay
+            .Choose(path) => next.path = path
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReleaseCheck,mut errors: Vec<verify.FailureId>) {
+        if !(check_release_path(s) ?? false) { errors.push(verify.FailureId.invariant("ReleasePlan",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: publishing uses reviewed content, immutable editions, current source ownership and safe retries" {
+    let spec = verify.spec<ReleasePlanModel,ReleaseCheck,ReleaseStep>(ReleasePlanModel {})
+    let run = spec.try_explore(.{ name:"ReleasePlan",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

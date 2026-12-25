@@ -1,0 +1,109 @@
+namespace openmsp
+
+priv const RELEASE_SOURCE: str = "operations/service-catalog"
+
+priv fn run_blueprint(mut t: Tx,name: str,q: Doc) -> Doc fails { Fault } {
+    commit_test(mut t,operation(name)?,q)?
+}
+
+priv fn service_manifest() -> Doc fails { Fault } {
+    parse(r#"{
+      "key":"access.desk",
+      "title":"Shared desk",
+      "schema":{
+        "type":"object",
+        "properties":{
+          "environment":{"type":"string","enum":["production","staging"]},
+          "seats":{"type":"integer","minimum":1,"maximum":9007199254740993}
+        },
+        "required":["environment"]
+      },
+      "ui_form_layout":{"sections":[{"fields":["environment"],"title":"Choice <safe>","description":"Choose a site."}]},
+      "cel_rules":{
+        "priority_calc_expr":"fields[\"environment\"] == \"production\" ? 1 : 3",
+        "transition_guard_expr":"to_state != \"CLOSED\" || priority == 3",
+        "team_routing_expr":"priority == 1 ? \"urgent\" : \"\"",
+        "ui_visibility_expr":"role != \"client\""
+      },
+      "fulfillment_workflow_name":"recordInventoryWorkflow"
+    }"#)?
+}
+
+priv fn release_request(manifest: Doc,source: str = RELEASE_SOURCE) -> Doc {
+    let q = field("manifest",manifest)
+    q.set("source_ref",source)
+    q
+}
+
+priv fn reviewed_release(mut t: Tx,manifest: Doc,source: str = RELEASE_SOURCE) -> Doc fails { Fault } {
+    let q = release_request(manifest,source)
+    let plan = run_blueprint(mut t,"PlanBlueprintRelease",q)?
+    q.set("expected_plan_digest",plan.require("plan_digest")?)
+    run_blueprint(mut t,"PublishBlueprintRelease",q)?
+}
+
+priv fn check_blueprint_rejection(mut t: Tx,command: str,q: Doc,status: u64) -> bool {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let result = try run_blueprint(mut t,command,q)
+    result is .Err(e) && e.status == status && before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+test "the five release operations use owner-only directory scope and only publication and release write" {
+    for name in ["ValidateBlueprintManifest","PlanBlueprintRelease","PublishBlueprintRelease","ExportBlueprintManifest","ReleaseBlueprintSource"] {
+        let op = operation(name)?
+        let route = op.route()
+        assert route.scope == .Directory && route.access == .Owner && route.domain == .Catalog
+        assert route.write == (name == "PublishBlueprintRelease" || name == "ReleaseBlueprintSource")
+        let t = trial_tx()
+        assert check_blueprint_rejection(mut t,name,Doc {},403)
+    }
+}
+
+test "the manual publication command refuses client-supplied lock and release metadata" {
+    let t = catalog_provider()
+    for key in ["gitops_managed","gitops_manifest_sha256","gitops_source_ref","release_gitops_locks","source_ref","expected_plan_digest"] {
+        let q = item_spec(r#"{"type":"object","properties":{}}"#)
+        q.toggle(key,true)
+        assert check_blueprint_rejection(mut t,"ApplyBlueprint",q,400)
+    }
+}
+
+test "normalization is stable across object order and explicit defaults but retains exact number tokens" {
+    let t = catalog_provider()
+    let spec = service_manifest()?
+    let first = run_blueprint(mut t,"ValidateBlueprintManifest",field("manifest",spec))?
+    let manifest = first.read<Doc>("manifest")?
+    assert manifest.text("kind") == "CATALOG_SPEC" && manifest.text("status") == "PUBLISHED"
+    assert manifest.num("major_version") == 1 && manifest.num("minor_version") == 0
+    let token = first.require("manifest_sha256")?
+    assert token == digest(manifest.ordered()) && manifest.ordered().contains("9007199254740993")
+    let sorted = parse(manifest.ordered())?
+    let second = run_blueprint(mut t,"ValidateBlueprintManifest",field("manifest",sorted))?
+    assert second.ordered() == first.ordered()
+    let altered = parse(manifest.ordered().replace("9007199254740993","9007199254740992"))?
+    assert run_blueprint(mut t,"ValidateBlueprintManifest",field("manifest",altered))?.text("manifest_sha256") != token
+    assert t.seq() == 0 && t.data.rows.is_empty()
+}
+
+test "release validation rejects ambiguity and bad inputs before any change" {
+    let t = catalog_provider()
+    let input = service_manifest()?
+    for name in ["ValidateBlueprintManifest","PlanBlueprintRelease","PublishBlueprintRelease"] {
+        let q = field("manifest",input)
+        if name != "ValidateBlueprintManifest" { q.set("source_ref",RELEASE_SOURCE) }
+        if name == "PublishBlueprintRelease" { q.set("expected_plan_digest",std.text.repeat("a",64)) }
+        q.set("tenant_id","other")
+        assert check_blueprint_rejection(mut t,name,q,400)
+        q.remove("tenant_id")
+        q.put("manifest",input.ordered())
+        assert check_blueprint_rejection(mut t,name,q,400)
+    }
+    for ref in [""," ","ad hoc","https://credentials@example.invalid","../other",std.text.repeat("x",257)] {
+        assert check_blueprint_rejection(mut t,"PlanBlueprintRelease",release_request(input,ref),400)
+    }
+    assert check_blueprint_rejection(mut t,"PublishBlueprintRelease",release_request(input),400)
+    input.set("owner_tenant_id","missing")
+    let _ = run_blueprint(mut t,"ValidateBlueprintManifest",field("manifest",input))?
+    assert check_blueprint_rejection(mut t,"PlanBlueprintRelease",release_request(input),404)
+}
