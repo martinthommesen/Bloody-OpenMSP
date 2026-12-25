@@ -69,6 +69,8 @@ Missing, ambiguous or inconsistent responses freeze fulfillment for [independent
 
 ## Event contract
 
+Register an event callback through `RegisterHubSubscription` with `tmf_api_code` and `callback_url`. The matching TMF hub accepts `callback`. Both paths validate the [destination](#approve-a-destination) before saving the trimmed address. Include the root path `/` for exact matching with a worker at a bare host. Hostless addresses, URL credentials, explicit port 443, numeric hosts, HTTP and unsafe paths return 400. Registration does not contact the receiver.
+
 Use an event destination for [team pages](on-call.md#send-a-page-outside-the-workspace) as well as service integrations.
 
 The worker POSTs the exact queued JSON, with `X-OpenMSP-Tenant-Id`, `X-OpenMSP-Subscription-Id`, `X-OpenMSP-Idempotency-Key` (the delivery ID) and `X-OpenMSP-Delivery-Timestamp` (Unix seconds). With HMAC enabled, the credential is 32 random bytes encoded as 64 lowercase hex digits. Verify `X-OpenMSP-Signature-256` as `sha256=` plus the lowercase hex HMAC-SHA-256 of timestamp, a single dot and the exact body bytes, using the decoded key. Check timestamp freshness and deduplicate by delivery ID. Omit both credential fields for mutual TLS alone.
