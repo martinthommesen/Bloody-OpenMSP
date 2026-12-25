@@ -1,0 +1,110 @@
+namespace openmsp
+
+priv const SCIM_USERS: str = "/scim/v2/Users?tenant_id=acme"
+
+priv fn directory_pair() needs { http.App,std.test.Asserts } {
+    let alice = http.TestReq.post(SCIM_USERS).body_json(r#"{"userName":"Alice","externalId":"ID-A","emails":[{"value":"a@example.invalid"}]}"#)
+    let bob = http.TestReq.post(SCIM_USERS).body_json(r#"{"userName":"Bob","externalId":"id-a"}"#)
+    let _ = exchange(move alice,201)
+    let _ = exchange(move bob,201)
+}
+
+test "SCIM search preserves case-exact identifiers and folds names and boolean operators" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/scim/users")?
+        provide { Web(move server) } {
+            directory_pair()
+            let upper = "EXTERNALID%20EQ%20%22ID-A%22"
+            let alice = exchange(http.TestReq.get("$SCIM_USERS&filter=$upper"),200).json<Doc>()?.items("Resources")
+            assert alice.len() == 1 && alice[0].text("userName") == "Alice"
+            let lower = "externalId%20eq%20%22id-a%22"
+            let bob = exchange(http.TestReq.get("$SCIM_USERS&filter=$lower"),200).json<Doc>()?.items("Resources")
+            assert bob.len() == 1 && bob[0].text("userName") == "Bob"
+            let both = "userName%20eq%20%22ALICE%22%20OR%20($lower%20AND%20NOT%20($upper))"
+            assert exchange(http.TestReq.get("$SCIM_USERS&filter=$both"),200).json<Doc>()?.num("totalResults") == 2
+        }
+    }
+}
+
+test "SCIM remove unassigns an email but leaves required attributes intact" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/scim/users")?
+        provide { Web(move server) } {
+            directory_pair()
+            let query = "$SCIM_USERS&filter=emails.value%20pr"
+            let rows = exchange(http.TestReq.get(query),200).json<Doc>()?.items("Resources")
+            assert rows.len() == 1
+            let path = "${rows[0].child("meta").require("location")?}?tenant_id=acme"
+            let required = http.TestReq.patch(path).body_json(r#"{"Operations":[{"op":"remove","path":"emails"},{"op":"remove","path":"userName"}]}"#)
+            let _ = exchange(move required,400)
+            assert exchange(http.TestReq.get(path),200).json<Doc>()?.has("emails")
+            let clear = http.TestReq.patch(path).body_json(r#"{"Operations":[{"op":"remove","path":"emails"}]}"#)
+            assert !exchange(move clear,200).json<Doc>()?.has("emails")
+            let row = exchange(http.TestReq.get(path),200).json<Doc>()?
+            assert row.text("userName") == "Alice" && !row.has("emails")
+            assert exchange(http.TestReq.get(query),200).json<Doc>()?.num("totalResults") == 0
+        }
+    }
+}
+
+test "SCIM POST PUT and nested PATCH names ignore case without changing submitted values" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/scim/users")?
+        provide { Web(move server) } {
+            let post = http.TestReq.post(SCIM_USERS).body_json(r#"{"USERNAME":"Márta","EXTERNALID":"Case-A","NAME":{"givenname":"Márta","FamilyName":"Nagy"}}"#)
+            let row = exchange(move post,201).json<Doc>()?
+            let path = "${row.child("meta").require("location")?}?tenant_id=acme"
+            assert row.text("displayName") == "Márta Nagy" && row.text("externalId") == "Case-A"
+            let replace = http.TestReq.put(path).body_json(r#"{"UserName":"Márta K","ACTIVE":false,"Emails":[{"VALUE":"contact@example.invalid","PRIMARY":true}]}"#)
+            let after = exchange(move replace,200).json<Doc>()?
+            assert after.text("userName") == "Márta K" && !after.flag("active") && after.has("emails")
+            let patch = http.TestReq.patch(path).body_json(r#"{"operations":[{"OP":"REPLACE","VALUE":{"DISPLAYNAME":"Desk A"}},{"op":"add","PATH":"ACTIVE","Value":true}]}"#)
+            let changed = exchange(move patch,200).json<Doc>()?
+            assert changed.text("displayName") == "Desk A" && changed.flag("active")
+            let conflict = http.TestReq.put(path).body_json(r#"{"userName":"alice","USERNAME":"bob"}"#)
+            let _ = exchange(move conflict,400)
+            assert exchange(http.TestReq.get(path),200).json<Doc>()?.text("userName") == "Márta K"
+        }
+    }
+}
+
+test "SCIM list normalizes negative page parameters and rejects malformed integers" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/scim/users")?
+        provide { Web(move server) } {
+            directory_pair()
+            for input in ["-1","0"] {
+                let page = exchange(http.TestReq.get("$SCIM_USERS&count=$input"),200).json<Doc>()?
+                assert page.num("totalResults") == 2 && page.num("itemsPerPage") == 0 && page.items("Resources").is_empty()
+            }
+            for input in ["-2","0","1"] {
+                let page = exchange(http.TestReq.get("$SCIM_USERS&startIndex=$input"),200).json<Doc>()?
+                assert page.num("startIndex") == 1 && page.items("Resources").len() == 2
+            }
+            for bad in ["-","-1.0","two","--1"] { let _ = exchange(http.TestReq.get("$SCIM_USERS&count=$bad"),400) }
+        }
+    }
+}
+
+test "SCIM reports invalidFilter for unsupported and malformed comparisons even in an empty tenant" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/scim/users")?
+        provide { Web(move server) } {
+            for invalid in ["userName%20regex%20%22A%22","(userName%20pr","unknown%20pr"] {
+                let e = exchange(http.TestReq.get("$SCIM_USERS&filter=$invalid"),400).json<Doc>()?
+                assert e.text("scimType") == "invalidFilter" && e.text("status") == "400" && !e.text("detail").is_empty()
+            }
+            let ok = exchange(http.TestReq.get("$SCIM_USERS&filter=userName%20pr"),200).json<Doc>()?
+            assert ok.strings("schemas").contains("urn:ietf:params:scim:api:messages:2.0:ListResponse")
+        }
+    }
+}
+test "SCIM equality and substring comparisons preserve decoded identifiers" {
+    let d = field("id","AÉB")
+    d.set("externalId","West AND East")
+    d.set("displayName","Alice")
+    assert accepts(compile_filter("group",r#"id eq "AÉB" AND externalId co "AND" AND NOT(displayName ne "\u0041lice")"#)?,d)
+    for expr in [r#"id eq "aéb""#,r#"externalId ew "east""#,r#"id sw "a""#,r#"externalId ne "West AND East""#] {
+        assert !accepts(compile_filter("group",expr)?,d)
+    }
+}

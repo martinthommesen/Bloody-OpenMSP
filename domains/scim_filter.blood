@@ -1,27 +1,55 @@
 namespace openmsp
 
-/// Compile once per search, even against an empty directory. A postfix list
-/// keeps evaluation independent of nesting and avoids heap-owned syntax trees.
-priv struct FilterStep {
-    priv op: str
-    priv attribute: str = ""
-    priv value: str = ""
+@derive(Copy,Eq)
+priv enum FilterAttribute { Id, ExternalId, Login, Display, Email, Active }
+
+@derive(Copy,Eq,std.Enum)
+priv enum ScimComparison { Eq, Ne, Sw, Ew, Co, Pr }
+
+/// Compile once per search. The postfix form separates boolean operators
+/// from comparisons, including on a directory with no records to inspect.
+priv enum FilterStep {
+    Not,
+    And,
+    Or,
+    Compare(FilterAttribute,ScimComparison,str),
+}
+
+priv fn filter_attribute(kind: str,name: str) -> FilterAttribute fails { Fault } {
+    match scim_name(name) {
+        "id" => .Id
+        "externalId" => .ExternalId
+        "displayName" => .Display
+        _ => {
+            if kind != "user" { fail invalid("unknown group attribute") }
+            match name {
+                "name.formatted" => .Display
+                "emails.value" => .Email
+                "username" => .Login
+                "active" => .Active
+                _ => fail invalid("unknown user attribute")
+            }
+        }
+    }
 }
 
 priv fn filter_clause(mut steps: Vec<FilterStep>, kind: str, input: str, depth: u64) fails { Fault } {
     let s = input.trim()
     if depth > 32 || s.len() > 4096 || s.is_empty() { fail invalid("invalid filter length or depth") }
+    // ASCII folding preserves byte offsets into the original UTF-8 input.
+    // Slice literals out of the original and decode before folding values.
+    let syntax = std.text.ascii_lower_str(s)
     for op in [" or ", " and "] {
-        let at = boundary(s, op)?
+        let at = boundary(syntax, op)?
         if at == s.len() { continue }
         filter_clause(mut steps, kind, s[0..at], depth + 1)?
         filter_clause(mut steps, kind, s[(at + op.len())..s.len()], depth + 1)?
-        steps.push(FilterStep { op: op.trim() })
+        if op == " or " { steps.push(.Or) } else { steps.push(.And) }
         return
     }
-    if s.starts_with("not ") || s.starts_with("not(") {
+    if syntax.starts_with("not ") || syntax.starts_with("not(") {
         filter_clause(mut steps, kind, s[3..s.len()], depth + 1)?
-        steps.push(FilterStep { op: "not" })
+        steps.push(.Not)
         return
     }
     if s.starts_with("(") && s.ends_with(")") {
@@ -30,42 +58,54 @@ priv fn filter_clause(mut steps: Vec<FilterStep>, kind: str, input: str, depth: 
     }
     let at = boundary(s, " ")?
     if at == s.len() { fail invalid("expected a SCIM comparison") }
-    let name = s[0..at].clone()
+    let name = syntax[0..at].clone()
     let prefix = "urn:ietf:params:scim:schemas:core:2.0:$kind:"
     if name.starts_with(prefix) { name = name[prefix.len()..name.len()].clone() }
-    let attr = match name {
-        "id" => "id"
-        "externalid" => "externalId"
-        "displayname" => "displayName"
-        _ => {
-            if kind != "user" { fail invalid("unknown group attribute") }
-            match name {
-                "name.formatted" => "displayName"
-                "emails.value" => "emails.value"
-                "username" => "userName"
-                "active" => "active"
-                _ => fail invalid("unknown user attribute")
-            }
-        }
-    }
+    let attr = filter_attribute(kind,name)?
     let rest = s[at..s.len()].trim()
     let split = boundary(rest, " ")?
-    let op = rest[0..split].clone()
+    let token = std.text.ascii_lower_str(rest[0..split].clone())
+    let op = ScimComparison.from_name(token) ?? fail invalid("unsupported SCIM comparison")
     let literal = rest[split..rest.len()].trim()
-    if !among(op, "eq ne co sw ew pr") { fail invalid("unsupported SCIM comparison") }
-    let value = if op == "pr" {
+    let value = if op == .Pr {
         if !literal.is_empty() { fail invalid("pr takes no value") }
         ""
-    } else if attr == "active" {
-        if !among(op, "eq ne") || !among(literal, "true false") { fail invalid("expected boolean comparison") }
-        literal.clone()
-    } else { std.json.decode<str>(literal) ?? fail invalid("expected quoted value") }
-    steps.push(FilterStep { op, attribute: attr, value })
+    } else if attr == .Active {
+        let boolean = std.text.ascii_lower_str(literal)
+        if !(op is .Eq | .Ne) || !among(boolean,"true false") { fail invalid("expected boolean comparison") }
+        boolean
+    } else {
+        let decoded = std.json.decode<str>(literal) ?? fail invalid("expected quoted value")
+        scim_comparison(attr,decoded)
+    }
+    steps.push(.Compare(attr,op,move value))
+}
+
+priv fn scim_comparison(attr: FilterAttribute,value: str) -> str {
+    if attr is .Id | .ExternalId { value.clone() } else { std.text.lower(value) }
+}
+
+priv fn attribute_value(row: Doc,attr: FilterAttribute) -> str {
+    match attr {
+        .Id => row.text("id")
+        .ExternalId => row.text("externalId")
+        .Display => row.text("displayName")
+        .Login => row.text("userName")
+        .Active => row.value("active").encode()
+        .Email => {
+            let emails = row.items("emails")
+            if emails.is_empty() { "" } else { emails[0].text("value") }
+        }
+    }
 }
 
 priv fn compile_filter(kind: str, expr: str) -> Vec<FilterStep> fails { Fault } {
     let steps: Vec<FilterStep> = []
-    if !expr.is_empty() { filter_clause(mut steps, kind, std.text.lower(expr), 0)? }
+    if !expr.is_empty() {
+        filter_clause(mut steps,kind,expr,0) catch {
+            e => fail Fault { status:400,code:"invalid_filter",message:e.message.clone() }
+        }
+    }
     steps
 }
 
@@ -73,27 +113,22 @@ priv fn accepts(steps: Vec<FilterStep>, row: Doc) -> bool {
     if steps.is_empty() { return true }
     let stack: Vec<bool> = []
     for step in steps {
-        let yes = match step.op {
-            "not" => !(stack.pop() ?? return false)
-            "or" | "and" => {
+        let yes = match step {
+            .Not => !(stack.pop() ?? return false)
+            .And | .Or => {
                 let right = stack.pop() ?? return false
                 let left = stack.pop() ?? return false
-                if step.op == "or" { left || right } else { left && right }
+                if step is .Or { left || right } else { left && right }
             }
-            _ => {
-                let value = if step.attribute == "active" { row.value("active").encode() }
-                    else if step.attribute == "emails.value" {
-                        let emails = row.items("emails")
-                        if emails.is_empty() { "" } else { std.text.lower(emails[0].text("value")) }
-                    } else { std.text.lower(row.text(step.attribute)) }
-                match step.op {
-                    "eq" => value == step.value
-                    "ne" => value != step.value
-                    "sw" => value.starts_with(step.value)
-                    "ew" => value.ends_with(step.value)
-                    "co" => value.contains(step.value)
-                    "pr" => !value.trim().is_empty()
-                    _ => false
+            .Compare(attr,op,literal) => {
+                let value = scim_comparison(attr,attribute_value(row,attr))
+                match op {
+                    .Eq => value == literal
+                    .Ne => value != literal
+                    .Sw => value.starts_with(literal)
+                    .Ew => value.ends_with(literal)
+                    .Co => value.contains(literal)
+                    .Pr => !value.trim().is_empty()
                 }
             }
         }
