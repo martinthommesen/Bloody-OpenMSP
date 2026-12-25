@@ -1,0 +1,104 @@
+namespace openmsp
+
+priv fn validate_article_text(title: str,body: str) fails { Fault } {
+    if title.trim().is_empty() || title.len() > 1024 { fail invalid("article title must be 1 to 1024 bytes") }
+    if body.trim().is_empty() || body.len() > MAX_ARTICLE_BYTES { fail invalid("article body must be 1 to 262144 bytes") }
+}
+
+priv fn write_article(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let row = Doc {}
+    let id = ""
+    if q.has("knowledge_entry_id") || t.op == .DeleteKnowledgeEntry {
+        id = q.require("knowledge_entry_id")?
+        let prior = local_article(t,id)?
+        prior.check_version(q)?
+        if t.op == .DeleteKnowledgeEntry {
+            t.delete("knowledge",id)?
+            return Doc {}
+        }
+        // The workspace edits article content and does not submit its links.
+        row = prior.only("visibility source_work_item_id related_cfs_uris")
+    } else {
+        if q.has("expected_version") { fail invalid("an article version requires an article ID") }
+        id = t.id("knowledge")
+    }
+    let kind = q.read<ArticleKind>("entry_kind")?
+    if kind == .ProviderSharedRunbook { fail invalid("use PromoteKnowledgeEntry for provider runbooks") }
+    let visibility = if q.has("visibility") { q.require("visibility")? }
+        else if row.has("visibility") { row.require("visibility")? } else { "TENANT_INTERNAL" }
+    check_audience(t,visibility)?
+    row.put("entry_kind",kind)
+    row.set("visibility",visibility)
+    row.merge(q,"source_work_item_id related_cfs_uris")
+    if row.has("related_cfs_uris") { let _ = row.read<Vec<str>>("related_cfs_uris")? }
+    if row.has("source_work_item_id") {
+        let source = row.require("source_work_item_id")?
+        let _ = work_by_ref(t,source)?
+        row.set("source_work_item_id",source)
+    }
+    let title = q.require("title")?
+    let body = q.read<str>("body_markdown")?
+    validate_article_text(title,body)?
+    let heading = tokenize(t,title)
+    let content = tokenize(t,body)
+    validate_article_text(heading,content)?
+    row.set("title",heading)
+    row.set("body_tokenized_markdown",content)
+    let saved = t.save("knowledge",id,row)
+    let reply = field("knowledge_entry_id",id)
+    reply.number("version",saved.num("version"))
+    reply
+}
+
+priv fn shareable(kind: ArticleKind) -> bool { kind is .Runbook | .Postmortem }
+
+/// A conservative review aid. Only an owner can approve a new copy.
+priv fn private_passage(text: str) -> bool {
+    let folded = std.text.lower(text)
+    folded.contains("@") || folded.contains("[subject:") || folded.contains("{{subject:") ||
+        folded.contains("[pii:") || folded.contains("{{pii:") || folded.contains("bearer") ||
+        (text.contains("eyJ") && text.contains("."))
+}
+
+priv fn sharing_draft(text: str) -> str {
+    let draft = ""
+    let first = true
+    for line in text.split("\n") {
+        if !first { draft.push("\n") }
+        first = false
+        if private_passage(line) { draft.push("[redacted]") }
+        else { draft.push(line) }
+    }
+    draft
+}
+
+priv fn promote_knowledge(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    if t.who.role != .Owner { fail denied() }
+    let id = q.require("knowledge_entry_id")?
+    let source = local_article(t,id)?
+    let version = q.read<u64>("expected_source_version")?
+    if version != source.num("version") { fail conflict("article changed") }
+    if !shareable(source.read<ArticleKind>("entry_kind")?) { fail invalid("choose a runbook or postmortem") }
+    let title = q.require("sanitized_title")?
+    let body = q.read<str>("sanitized_body_markdown")?
+    validate_article_text(title,body)?
+    if private_passage(title) || private_passage(body) { fail invalid("remove private references before sharing") }
+    let copy = field("entry_kind",ArticleKind.ProviderSharedRunbook)
+    copy.set("title",title)
+    copy.set("body_tokenized_markdown",body)
+    copy.set("visibility","MSP_INTERNAL")
+    copy.toggle("approved_for_sharing",true)
+    let provider = Tx {
+        data:t.directory.clone(), now:t.now, tenant:"_provider",
+        who:t.who.clone(), secret:t.secret.clone(), op:t.op
+    }
+    let saved = provider.add("knowledge",copy)
+    t.directory = provider.data
+    let record = field("source_id",id)
+    record.number("source_version",version)
+    record.set("shared_id",saved.text("id"))
+    let _ = t.add("promotion",record)
+    let reply = field("knowledge_entry_id",saved.text("id"))
+    reply.number("version",saved.num("version"))
+    reply
+}

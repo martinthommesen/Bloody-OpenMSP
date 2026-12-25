@@ -1,0 +1,100 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ArticlePublicationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ArticlePublicationInput { Review, Stale, PrivateHeading, PrivateBody, Faq, Missing, Staff }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ArticlePublicationCase {
+    priv input: ArticlePublicationInput = .Review
+    priv retried: bool = false
+    priv restricted: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ArticlePublicationStep { Retry, Restrict, Choose(ArticlePublicationInput) }
+
+impl verify.Named<ArticlePublicationStep> for ArticlePublicationModel {
+    fn action_name(_m: Self,a: ArticlePublicationStep) -> str { std.text.show(a) }
+}
+
+priv fn check_publication(s: ArticlePublicationCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let audience = if s.restricted { "MSP_INTERNAL" } else { "PUBLIC_REQUESTER" }
+    let kind = if s.input == .Faq { "faq" } else { "runbook" }
+    let local = save_article(mut t,article_input("Tenant [subject:local]","Only for this tenant.",audience,kind))?
+    let edit = article_input("Tenant [subject:local]","Only for this tenant. Updated.",audience,kind)
+    edit.remove("visibility")
+    edit.set("knowledge_entry_id",local)
+    edit.number("expected_version",1)
+    let _ = save_article(mut t,edit)?
+    if t.get("knowledge",local)?.text("visibility") != audience { return false }
+    let q = promote_article(local)
+    q.set("tenant_id","acme")
+    q.number("expected_source_version",2)
+    q.set("idempotency_key","reviewed")
+    if s.input != .Staff { as_provider(mut t) }
+    let status: u64 = match s.input {
+        .Review => 0
+        .Stale => { q.number("expected_source_version",1); 409 }
+        .PrivateHeading => { q.set("sanitized_title","[SUBJECT:local]"); 400 }
+        .PrivateBody => { q.set("sanitized_body_markdown","{{pii:local}}"); 400 }
+        .Faq => 400
+        .Missing => { q.set("knowledge_entry_id","missing"); 404 }
+        .Staff => 403
+    }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let result = try commit_test(mut t,.PromoteKnowledgeEntry,q)
+    if status > 0 {
+        if s.retried {
+            let retry = try commit_test(mut t,.PromoteKnowledgeEntry,q)
+            if !(retry is .Err(e) && e.status == status) { return false }
+        }
+        return result is .Err(e) && e.status == status &&
+            before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+    }
+    let .Ok(shared) = result else { return false }
+    let saved = std.json.encode(t.data)
+    let approved = std.json.encode(t.directory)
+    if s.retried {
+        if commit_test(mut t,.PromoteKnowledgeEntry,q)?.ordered() != shared.ordered() { return false }
+        q.set("sanitized_title","New title")
+        let changed = try commit_test(mut t,.PromoteKnowledgeEntry,q)
+        if !(changed is .Err(e) && e.status == 409) { return false }
+    }
+    let copy = t.directory.get("knowledge",shared.require("knowledge_entry_id")?)?
+    copy.text("entry_kind") == "provider_shared_runbook" && copy.flag("approved_for_sharing") &&
+        !copy.ordered().contains("local") && t.all("promotion").len() == 1 &&
+        saved == std.json.encode(t.data) && approved == std.json.encode(t.directory)
+}
+
+impl verify.Model<ArticlePublicationCase,ArticlePublicationStep> for ArticlePublicationModel {
+    fn init(_m: Self,mut out: Vec<ArticlePublicationCase>) { out.push(ArticlePublicationCase {}) }
+    fn actions(_m: Self,_s: ArticlePublicationCase,mut out: Vec<ArticlePublicationStep>) {
+        out.push(.Retry)
+        out.push(.Restrict)
+        for input in ArticlePublicationInput.values() { out.push(.Choose(input)) }
+    }
+    fn step(_m: Self,s: ArticlePublicationCase,a: ArticlePublicationStep) -> Option<ArticlePublicationCase> {
+        let next = s
+        match a {
+            .Retry => next.retried = !s.retried
+            .Restrict => next.restricted = !s.restricted
+            .Choose(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ArticlePublicationCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_publication(s) ?? false) { errors.push(verify.FailureId.invariant("ArticlePublication",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only the owner can release a current reviewed copy and replay creates no second copy" {
+    let spec = verify.spec<ArticlePublicationModel,ArticlePublicationCase,ArticlePublicationStep>(ArticlePublicationModel {})
+    let run = spec.try_explore(.{ name:"ArticlePublication",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 252
+}

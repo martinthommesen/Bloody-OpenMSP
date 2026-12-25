@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RetrievalPolicy {
+    priv lexical_weight: u64 = 3
+    priv trigram_weight: u64 = 2
+    priv rank_constant: u64 = 60
+    priv snippet_chars: u64 = 320
+}
+
+@derive(Copy,Eq)
+priv enum RetrievalUse { Search, Intent }
+
+priv struct RetrievalRequest {
+    priv text: str
+    priv features: TextEvidence
+    priv policy: RetrievalPolicy
+    priv limit: u64
+}
+
+priv fn retrieval_request(q: Doc,mode: RetrievalUse) -> RetrievalRequest fails { Fault } {
+    let policy = if q.has("retrieval") { q.read<RetrievalPolicy>("retrieval")? } else { RetrievalPolicy {} }
+    if policy.lexical_weight > 100 || policy.trigram_weight > 100 || (policy.lexical_weight == 0 && policy.trigram_weight == 0) {
+        fail invalid("choose weights from 0 to 100 with at least one positive weight")
+    }
+    if policy.rank_constant < 1 || policy.rank_constant > 1000 || policy.snippet_chars < 32 || policy.snippet_chars > 600 {
+        fail invalid("choose a rank constant of 1 to 1000 and a snippet length of 32 to 600")
+    }
+    let key = if mode == .Intent { "user_utterance" } else { "query_text" }
+    let raw = if q.has(key) { q.read<str>(key)? } else { "" }
+    if raw.len() > 1024 { fail invalid("query exceeds 1024 bytes") }
+    let text = raw.trim()
+    if mode == .Intent && text.is_empty() { fail invalid("missing user utterance") }
+    let top = if q.has("top_k") { q.read<u64>("top_k")? } else { 0 }
+    let limit: u64 = if mode == .Intent { 3 } else if top == 0 { 20 } else { std.num.min(top,50) }
+    let features = query_features(text)
+    RetrievalRequest { text,features,policy,limit }
+}
+
+@derive(Copy)
+priv enum RankChannel { Lexical, Trigram }
+
+priv struct RankedArticle {
+    priv summary: Doc
+    priv body: str
+    priv focus: u64
+    priv lexical: u64
+    priv trigram: u64
+    priv lexical_rank: u64 = 0
+    priv trigram_rank: u64 = 0
+    priv score: u64 = 0
+}
+
+priv fn evidence_score(hit: RankedArticle,channel: RankChannel) -> u64 {
+    match channel {
+        .Lexical => hit.lexical
+        .Trigram => hit.trigram
+    }
+}
+
+/// Competition ranks keep equal evidence equal. A disabled channel or a
+/// missing match contributes no points to weighted reciprocal rank fusion.
+priv fn rank_channel(mut hits: Vec<RankedArticle>,channel: RankChannel,weight: u64,constant: u64) {
+    if weight == 0 { return }
+    hits.sort_by { a,b => evidence_score(b,channel).cmp(evidence_score(a,channel)) }
+    let previous: u64 = 0
+    let rank: u64 = 0
+    for i in 0..hits.len() {
+        let strength = evidence_score(hits[i],channel)
+        if strength == 0 { break }
+        if strength != previous { rank = i + 1 }
+        previous = strength
+        match channel {
+            .Lexical => hits[i].lexical_rank = rank
+            .Trigram => hits[i].trigram_rank = rank
+        }
+        hits[i].score += weight * 1000000000 / (constant + rank)
+    }
+}
+
+priv fn retrieve(t: Tx,q: Doc,request: RetrievalRequest) -> Vec<Doc> fails { Fault } {
+    let recent = request.text.is_empty()
+    let entries = article_library(t,q,if recent { ArticleView.Recent } else { ArticleView.Retrieval })?
+    let policy = request.policy
+    let mode: TextScan = if policy.lexical_weight == 0 { .Trigram }
+        else if policy.trigram_weight == 0 { .Lexical } else { .Both }
+    let hits: Vec<RankedArticle> = []
+    for entry in entries {
+        let body = entry.text("body_tokenized_markdown")
+        let hit = RankedArticle { summary:entry.only(ARTICLE_SUMMARY),body,focus:0,lexical:0,trigram:0 }
+        if !recent {
+            let title = scan_text(entry.text("title"),mode,request.features)
+            let text = scan_text(hit.body,mode,request.features)
+            hit.lexical = title.terms.len() * 4 + text.terms.len()
+            let body_strength = spelling_strength(text,request.features)
+            hit.trigram = spelling_strength(title,request.features) * 4 + body_strength
+            if hit.lexical == 0 && hit.trigram == 0 { continue }
+            if !text.terms.is_empty() || body_strength > 0 { hit.focus = text.focus }
+        }
+        hits.push(hit)
+        if recent && hits.len() == request.limit { break }
+    }
+    if !recent {
+        rank_channel(mut hits,.Lexical,policy.lexical_weight,policy.rank_constant)
+        rank_channel(mut hits,.Trigram,policy.trigram_weight,policy.rank_constant)
+        hits.sort_by { a,b =>
+            if a.score != b.score { b.score.cmp(a.score) } else { a.summary.text("id").cmp(b.summary.text("id")) }
+        }
+    }
+    let results: Vec<Doc> = []
+    for hit in hits {
+        if results.len() == request.limit { break }
+        let row = hit.summary.clone()
+        cite_passage(mut row,hit.body,hit.focus,policy.snippet_chars)
+        row.number("lexical_rank",hit.lexical_rank)
+        row.number("trigram_rank",hit.trigram_rank)
+        row.number("similarity_score",hit.score)
+        results.push(row)
+    }
+    results
+}

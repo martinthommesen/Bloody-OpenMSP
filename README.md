@@ -19,6 +19,8 @@ blood build --dev -o openmsp
 
 Run `./openmsp demo 3000` and open [127.0.0.1:3000](http://127.0.0.1:3000/). Start with the [two-role walkthrough](docs/workspace.md). The demo has no external accounts and discards changes on restart.
 
+[Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results cite the exact revision and passage used.
+
 ## Try a private local database
 
 ```sh
