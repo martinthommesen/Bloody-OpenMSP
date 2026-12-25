@@ -115,6 +115,7 @@ Each [finite model](verification.md) invokes the implementation, requires an exh
 | [ReleasePlan](../tests/state/blueprint_release.blood) | Ten publication paths × post-review edit × retry. Only a matching plan can publish a permitted revision. | 40 | 480 |
 | [BlueprintSource](../tests/state/blueprint_source.blood) | Ten release cases × two ownership scopes × retry. Wrong, stale and previously released sources cannot take control. | 40 | 480 |
 | [BlueprintRules](../tests/state/blueprint_rules.blood) | Ten expressions × priority × environment. Static checks and runtime values agree for the admitted cases. | 40 | 480 |
+| [BlueprintReaders](../tests/state/blueprint_readers.blood) | Three publication states × two scopes × four roles. Listing and lookup by revision ID return the same permitted editions. | 24 | 192 |
 | [BlueprintPresentation](../tests/state/blueprint_workspace.blood) | Four tenant configurations × grouping × reader role. The page and catalog agree on visibility, and the order retains grouped and ungrouped values. | 16 | 96 |
 
 The models cover the declared combinations. They do not prove every possible expression, every interleaving of concurrent database writers or correctness of a remote fulfillment service.
