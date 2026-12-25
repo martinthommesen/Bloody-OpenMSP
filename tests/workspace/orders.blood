@@ -1,0 +1,285 @@
+namespace openmsp
+
+priv const ORDER_PAGE: str = "/app/item?tenant=acme&id=ORD-1"
+
+priv fn order_desk_fixture(s: Server,timed: bool = false) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let spec = field("key","access.remote")
+    spec.set("title","Remote access")
+    spec.set("json_schema",r#"{"type":"object","properties":{"office":{"type":"string"}}}"#)
+    spec.set("fulfillment_workflow_name",if timed { "grantTimeBoxedRoleWorkflow" } else { "provisionWebhookWorkflow" })
+    let _ = test_owner(s,.ApplyBlueprint,spec)?
+    let binding = parse(r#"{"name":"Provider","connector_type":"catalog.webhook","execution_plane":"CONTROL_PLANE","secret_ref_uri":"openbao://tenants/acme/orders"}"#)?
+    binding.set("config_payload_json",r#"{"catalog_keys":["access.remote"],"endpoint_url":"https://provider.test/orders"}"#)
+    let connector = test_owner(s,.RegisterConnectorBinding,binding)?.child("binding").require("id")?
+    let access = request_line("access.remote","access")
+    access.set("service_characteristics_json",r#"{"office":"confidential-field"}"#)
+    let phone = request_line("access.remote","phone")
+    phone.put<Vec<str>>("relies_on_item_codes",["access"])
+    let request = if timed {
+        access.set("service_characteristics_json",r#"{"role_slug":"reader","duration_hours":2}"#)
+        order_request([access])
+    } else { order_request([access,phone]) }
+    request.set("requester_pseudonym_id","client")
+    let _ = test_owner(s,.CreateWorkItem,request)?
+    let q = field("order_work_item_id","ORD-1")
+    q.put<Vec<str>>("connector_binding_ids",[connector])
+    q
+}
+
+priv fn desk_server() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let server = transport_fixture("/workspace/orders.db")?
+    server.keys.insert("peer",Principal { actor:"peer",tenant:"acme",role:.Requester })
+    server.keys.insert("tech",Principal { actor:"tech",tenant:"acme",role:.Operator })
+    server.keys.insert("staff",Principal { actor:"staff",tenant:"acme",role:.Client })
+    server.keys.insert("runner",Principal { actor:"operator",tenant:"acme",role:.Admin })
+    server.keys.insert("reviewer",Principal { actor:"reviewer",tenant:"acme",role:.Admin })
+    move server
+}
+
+priv fn desk_login(key: str) -> str needs { http.App } fails { Fault } {
+    form_cookie(http.call_req(form_request("/login","key=$key")))?
+}
+
+priv fn desk_form(page: str, action: str) -> str fails { Fault } {
+    for form in page.split("<form") {
+        let fragment = form.split("</form>")[0].clone()
+        if !fragment.contains("name='action' value='$action'") { continue }
+        let fields = "tenant csrf action_key action id version"
+        if action == "review_order" { fields.push(" operation_id step_version") }
+        let parts: Vec<str> = []
+        for key in fields.split(" ") { parts.push("$key=${hidden_value(fragment,key)?}") }
+        return std.text.join(parts,"&")
+    }
+    fail missing(action)
+}
+
+priv fn desk_post(cookie: str,body: str) -> http.TestRes needs { http.App } {
+    http.call_req(form_request("/app/item",body,cookie))
+}
+
+priv fn desk_journal(s: Server) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    test_owner(s,.GetOrderJournal,field("order_work_item_id","ORD-1"))?
+}
+
+priv fn desk_queue(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let claim = order_desk_fixture(s)?
+    provide { Web(s.clone()) } {
+        let me = desk_login(TEST_CLIENT)?
+        let page = visit(ORDER_PAGE,me).body_text()?
+        assert page.contains("Fulfillment") && page.contains("Depends on access") && page.contains("Cancel order")
+        assert !page.contains("Order journal") && !page.contains("confidential-field") && !page.contains("openbao://")
+        let cancel = desk_form(page,"cancel_order")?
+        let peer = desk_login("peer")?
+        assert visit(ORDER_PAGE,peer).status == 404
+        let token = hidden_value(visit("/app/queue",peer).body_text()?,"csrf")?
+        let forged = cancel.replace(hidden_value(page,"csrf")?,token)
+        assert desk_post(peer,"$forged&reason=Changed").status == 404
+        assert desk_post(me,"$cancel&reason=++").status == 400
+        assert desk_post(me,"${cancel.replace("tenant=acme","tenant=other")}&reason=Changed").status == 403
+        let before = worker_result(s,"ORD-1")?
+        let edit = field("work_item_id","ORD-1")
+        edit.number("expected_version",before.num("version"))
+        edit.number("priority",1)
+        let _ = test_owner(s,.UpdateWorkItem,edit)?
+        assert desk_post(me,"$cancel&reason=Changed").status == 409
+        let current = desk_form(visit(ORDER_PAGE,me).body_text()?,"cancel_order")?
+        let input = "$current&reason=Schedule+changed"
+        let response = desk_post(me,input)
+        assert response.status == 303 && response.header("Location") == .Some(ORDER_PAGE)
+        let finished = desk_journal(s)?
+        assert desk_post(me,input).status == 303
+        assert desk_post(me,"$current&reason=Different").status == 409
+        assert std.json.encode(desk_journal(s)?) == std.json.encode(finished)
+        let final_page = visit(ORDER_PAGE,me).body_text()?
+        assert !final_page.contains("cancel_order") && final_page.contains("Schedule changed")
+        assert worker_result(s,"ORD-1")?.text("lifecycle_state") == "CANCELLED"
+        assert test_owner(s,.ClaimOrderStep,claim)?.text("action") == "idle" && finished.items("steps").is_empty()
+    }
+}
+
+test "requesters cancel only their current order with a public explanation and replay the same form" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(628)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        desk_queue(desk_server()?)?
+    }
+}
+
+priv const DECISION: str = "decision_reason=Checked+%3Cprovider%3E+record&evidence_reference=case%2F21"
+priv const CONFIRM: str = "outcome=applied&provider_reference=provider-771"
+
+priv fn private_review(page: str,operation: str) -> bool {
+    !page.contains("Order journal") && !page.contains("review_order") && !page.contains(operation) &&
+        !page.contains("case/21") && !page.contains("provider-771") && !page.contains("Checked &lt;provider&gt;")
+}
+
+priv fn review_held_order(s: Server,grant: Doc,client: str,admin: str) needs {
+    std.test.Asserts,http.App,std.sys.Fs,std.sys.Clock,std.sys.Random
+} fails { Fault,std.Malformed } {
+    let operation = grant.require("operation_id")?
+    let page = visit(ORDER_PAGE,admin).body_text()?
+    let action = desk_form(page,"review_order")?
+    assert page.contains("Order journal") && page.contains(operation) && page.contains("Check the provider")
+    assert !page.contains(grant.require("lease")?) && !page.contains("openbao://") && !page.contains("confidential-field")
+    assert !page.contains("Retain the change")
+    let snapshot = std.json.encode(desk_journal(s)?)
+    for login in [TEST_CLIENT,"staff","tech","runner"] {
+        let other = desk_login(login)?
+        let limited = visit(ORDER_PAGE,other).body_text()?
+        if login == "runner" {
+            assert limited.contains("Order journal") && !limited.contains("review_order") && limited.contains("another administrator")
+        } else { assert private_review(limited,operation) }
+        let token = action.replace(hidden_value(page,"csrf")?,hidden_value(limited,"csrf")?)
+        assert desk_post(other,"$token&$DECISION&$CONFIRM").status == 403
+    }
+    assert desk_post(admin,"$action&$CONFIRM&evidence_reference=case").status == 400
+    assert desk_post(admin,"$action&$CONFIRM&decision_reason=Verified").status == 400
+    assert desk_post(admin,"$action&$DECISION&outcome=unknown").status == 400
+    assert desk_post(admin,"$action&$DECISION&outcome=applied").status == 400
+    assert desk_post(admin,"$action&$DECISION&$CONFIRM&resources=%5B%7B%7D%5D").status == 400
+    assert desk_post(admin,"${action.replace("id=ORD-1","id=ORD-2")}&$DECISION&$CONFIRM").status == 409
+    assert std.json.encode(desk_journal(s)?) == snapshot
+
+    let cancel = desk_form(visit(ORDER_PAGE,client).body_text()?,"cancel_order")?
+    assert desk_post(client,"$cancel&reason=No+longer+needed").status == 303
+    let pending = visit(ORDER_PAGE,admin).body_text()?
+    assert pending.contains("Independent review") && !pending.contains("cancel_order")
+    let active = desk_form(pending,"review_order")?
+    let fresh = std.json.encode(desk_journal(s)?)
+    assert desk_post(admin,"$action&$DECISION&$CONFIRM").status == 409
+    assert std.json.encode(desk_journal(s)?) == fresh
+    let current = "$active&$DECISION&$CONFIRM"
+    assert desk_post(admin,current).status == 303
+    let confirmed = desk_journal(s)?
+    assert desk_post(admin,current).status == 303
+    assert desk_post(admin,"$active&$DECISION&outcome=rejected").status == 409
+    assert std.json.encode(desk_journal(s)?) == std.json.encode(confirmed)
+    let evidence = confirmed.items("steps")[0]
+    assert evidence.text("reviewed_by") == "reviewer" && evidence.text("decision_reason") == "Checked <provider> record"
+    let recorded = visit(ORDER_PAGE,admin).body_text()?
+    assert recorded.contains("Awaiting publication") && recorded.contains("Checked &lt;provider&gt;") && recorded.contains("case/21")
+    assert !recorded.contains("review_order") && !recorded.contains("<provider>")
+    assert private_review(visit(ORDER_PAGE,client).body_text()?,operation)
+}
+
+priv fn desk_rollback(s: Server,retain: bool) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let claim = order_desk_fixture(s)?
+    let grant = test_owner(s,.ClaimOrderStep,claim)?
+    let _ = test_owner(s,.ReportOrderStep,provider_report(grant,"unknown"))?
+    provide { Web(s.clone()) } {
+        let tech = desk_login("tech")?
+        let admin = desk_login("reviewer")?
+        review_held_order(s,grant,tech,admin)?
+        assert test_owner(s,.ClaimOrderStep,claim)?.text("action") == "progress"
+        let undo = test_owner(s,.ClaimOrderStep,claim)?
+        assert undo.child("payload").text("reverses") == grant.text("operation_id")
+        let _ = test_owner(s,.ReportOrderStep,provider_report(undo,"rejected"))?
+        let page = visit(ORDER_PAGE,admin).body_text()?
+        assert page.contains("Retain the change") && page.contains("provider-771")
+        let action = desk_form(page,"review_order")?
+        let outcome = if retain { "outcome=retain" } else { "outcome=applied&provider_reference=undo-021" }
+        let post = "$action&decision_reason=Confirmed+reversal+result&evidence_reference=case-22&$outcome"
+        assert desk_post(admin,post).status == 303
+        let publish = test_owner(s,.ClaimOrderStep,claim)?
+        assert publish.text("action") == (if retain { "idle" } else { "progress" })
+        let ended = desk_journal(s)?
+        assert desk_post(admin,post).status == 303
+        assert std.json.encode(desk_journal(s)?) == std.json.encode(ended)
+        let order = worker_result(s,"ORD-1")?
+        assert order.text("lifecycle_state") == (if retain { "COMPENSATION_FAILED" } else { "CANCELLED" })
+        assert !order.has("active_operation_id") && !order.flag("order_needs_review")
+        assert order.items("order_items")[1].text("item_state") == "CANCELLED"
+        let final_page = visit(ORDER_PAGE,desk_login(TEST_CLIENT)?).body_text()?
+        assert private_review(final_page,undo.require("operation_id")?) && !final_page.contains("cancel_order")
+        assert final_page.contains(if retain { "still in effect" } else { "Reversed" })
+    }
+}
+
+test "an independent administrator refreshes evidence after cancellation and confirms reversal or retention" {
+    for retain in [false,true] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(629)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            desk_rollback(desk_server()?,retain)?
+        }
+    }
+}
+
+test "a step decision binds to the order revision, reason and exact independent evidence at commit" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,1)?.text("id")
+    let grant = reserve_next(mut t,id)?
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,"unknown"))?
+    t.who.role = .Admin
+    t.who.actor = "reviewer"
+    let input = provider_report(grant,"applied")
+    input.remove("lease")
+    input.number("expected_version",t.get("order_step",grant.text("operation_id"))?.num("version"))
+    input.set("order_work_item_id",id)
+    input.number("expected_order_version",work_by_ref(t,id)?.num("version"))
+    input.set("decision_reason","Verified provider record")
+    input.set("evidence_reference","case/31")
+    let before = std.json.encode(t.data)
+    for name in ["decision_reason","evidence_reference","order_work_item_id","expected_order_version","expected_version"] {
+        let incomplete = input.clone()
+        incomplete.remove(name)
+        let result = try order_call(mut t,"ReconcileOrderStep",incomplete)
+        assert result is .Err(problem) && problem.status == 400 && std.json.encode(t.data) == before
+    }
+    let over = ""
+    for _ in 0..751 { over.push("x") }
+    for name in ["evidence_reference","decision_reason","retain_applied"] {
+        let invalid = input.clone()
+        invalid.set(name,over)
+        let result = try order_call(mut t,"ReconcileOrderStep",invalid)
+        assert result is .Err(problem) && problem.status == 400 && std.json.encode(t.data) == before
+    }
+    let _ = stop_order(mut t,id)?
+    let stale = try order_call(mut t,"ReconcileOrderStep",input)
+    assert stale is .Err(problem) && problem.status == 409
+    assert work_by_ref(t,id)?.flag("order_needs_review")
+}
+
+priv fn grant_review(s: Server,wrong_subject: bool)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
+    let claim = order_desk_fixture(s,true)?
+    let grant = test_owner(s,.ClaimOrderStep,claim)?
+    let expiry = grant.child("payload").require("expires_at")?
+    provide { Web(s.clone()) } {
+        let admin = desk_login("reviewer")?
+        std.sim.ClockCtrl.advance(119000000000)
+        assert visit(ORDER_PAGE,admin).body_text()?.contains("Awaiting provider")
+        std.sim.ClockCtrl.advance(1000000000)
+        let elapsed = visit(ORDER_PAGE,admin).body_text()?
+        assert elapsed.contains("Deadline passed") && !elapsed.contains("review_order")
+        assert test_owner(s,.ClaimOrderStep,claim)?.text("action") == "review"
+        let pending = visit(ORDER_PAGE,admin).body_text()?
+        assert pending.contains("Observed requester") && pending.contains(expiry)
+        let action = desk_form(pending,"review_order")?
+        let raw = "$action&$DECISION&$CONFIRM"
+        assert desk_post(admin,raw).status == 400
+        let subject = if wrong_subject { "other" } else { "client" }
+        let response = "$raw&requester_pseudonym_id=$subject&expires_at="
+        std.url.encode_component(mut response,expiry)
+        response.push("&resources=")
+        std.url.encode_component(mut response,r#"[{"kind":"Role","api_version":"v1","name":"reader","uid":"provider-role","resource_version":"42"}]"#)
+        assert desk_post(admin,response).status == 303
+        assert test_owner(s,.ClaimOrderStep,claim)?.text("action") == "progress"
+        let state = worker_result(s,"ORD-1")?.text("lifecycle_state")
+        assert state == (if wrong_subject { "PENDING_CANCELLATION" } else { "COMPLETED" })
+        let page = visit(ORDER_PAGE,admin).body_text()?
+        assert page.contains("provider-role") && page.contains("Observed grant for $subject")
+        let requester_page = visit(ORDER_PAGE,desk_login(TEST_CLIENT)?).body_text()?
+        assert !requester_page.contains("provider-role") && !requester_page.contains(expiry)
+    }
+}
+
+test "role evidence comes from the reviewer after expiry and a mismatched grant starts reversal" {
+    for wrong_subject in [true,false] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(630)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            grant_review(desk_server()?,wrong_subject)?
+        }
+    }
+}

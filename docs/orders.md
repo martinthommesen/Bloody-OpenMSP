@@ -49,10 +49,27 @@ Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for app
 
 ## Cancel and reconcile
 
-`CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public `reason`. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
+`CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public `reason` of up to 750 bytes. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
 
-Use `GetOrderJournal` as an administrator to inspect a frozen order. Compare the operation ID, receipt and live state at the provider. A **different actor** with administrator authority submits `ReconcileOrderStep` with the step's `expected_version`, an `evidence_reference` and a confirmed `receipt`. Keep unresolved work frozen. A confirmed reversal publishes on the following claim. A restored service keeps its creation time, prior ownership and inputs. It advances the revision and uses the provider reference from the reversal receipt. If reversal of a fully published change was refused and the administrator has independently confirmed retention, a rejected reversal receipt with `retain_applied: true` records `COMPENSATION_FAILED`. The original effect remains visible. A reversal reviewer must be independent of both the original worker and the worker that reserved the reversal. The journal shows both the pinned binding revision and the original receipt. When the connector changed, verify the effect directly at the original provider before confirming a manual undo or retention. This option cannot clear an uncertain partial effect.
+Use `GetOrderJournal` as an administrator. Compare the operation ID and the pinned connector revision with the record and current state at that provider. A changed connector can block a reversal before a worker sends anything. Confirm the result at the original provider in that case.
+
+Only an administrator independent of the dispatching worker can submit `ReconcileOrderStep`. A reversal also excludes the original worker. The journal's `review_rights` field describes the viewer’s current options. The command checks the actor, active operation, phase and both revisions in one transaction. Include all of the following fields.
+
+| Field | Source |
+| --- | --- |
+| `order_work_item_id` | ID or display key of the order you reviewed |
+| `expected_order_version` | Journal's top-level `order_version` |
+| `expected_version` | Reviewed step's `version` |
+| `evidence_reference` | Non-sensitive provider case or audit ID, up to 512 bytes |
+| `decision_reason` | What you verified and how it supports your conclusion, up to 750 bytes |
+| `receipt` | Confirmed operation ID, outcome and applicable result fields described above |
+
+Leave uncertain effects under review. A confirmed result waits for the next worker pass before publication. An applied role grant requires the observed requester and expiry. A mismatch starts reversal. A restored service keeps its creation time, prior ownership and inputs. It advances the revision and uses the provider reference from the reversal receipt.
+
+If the original change was fully published and reversal was refused, the journal can offer `reverse_or_retain`. An administrator who confirmed the original effect remains may submit a rejected reversal receipt with `retain_applied: true`. This ends recovery immediately as `COMPENSATION_FAILED` and releases the reservations. The original effect remains visible. A partial effect cannot be retained.
+
+Refresh the order after a version conflict and verify the provider state again before deciding. Reuse an idempotency key only when retrying an identical submission. The [workspace](workspace.md#manage-a-service-order) handles these fields for you.
 
 ## Code map
 
-[Input and planning](../domains/orders/intake.blood) → [selection](../domains/orders.blood) → [dispatch](../domains/orders/dispatch.blood) → [observation](../domains/orders/observations.blood) → [publication and reversal](../domains/orders/settle.blood). [The journal](../domains/orders/journal.blood) defines typed receipts. [Target ownership](../domains/orders/targets.blood) isolates the existing service link from private provider data. Start with [the scenarios](../tests/fulfillment.blood) and [finite model](../tests/state/fulfillment.blood).
+[Input and planning](../domains/orders/intake.blood) → [selection](../domains/orders.blood) → [dispatch](../domains/orders/dispatch.blood) → [observation](../domains/orders/observations.blood) → [publication and reversal](../domains/orders/settle.blood). [The journal](../domains/orders/journal.blood) defines typed receipts. [Its administrator view](../domains/orders/history.blood) shares [the review policy](../domains/orders/review.blood) with the command handler. [Target ownership](../domains/orders/targets.blood) isolates the existing service link from private provider data. Start with [the scenarios](../tests/fulfillment.blood) and [finite model](../tests/state/fulfillment.blood).
