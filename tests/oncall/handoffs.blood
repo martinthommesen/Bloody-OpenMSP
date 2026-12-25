@@ -1,0 +1,126 @@
+namespace openmsp
+
+priv fn daily_input(mut t: Tx) -> Doc fails { Fault } {
+    let q = parse(r#"{"name":"Office","iana_timezone":"UTC","layers":[{"participant_pseudonym_ids":["a","b"],"handoff_hour_local":2,"rotation_interval_hours":24,"effective_from":"2026-10-24T00:00:00Z"}]}"#)?
+    q.set("team_id",pager_team(mut t)?.require("id")?)
+    q
+}
+
+priv fn current_shift(mut t: Tx,id: str,at: u64) -> Doc fails { Fault } {
+    let q = field("schedule_id",id)
+    q.set("at_time",stamp(at))
+    let rows = commit_test(mut t,.ResolveCurrentOnCall,q)?.items("responders")
+    if rows.len() != 1 { fail missing("schedule") }
+    rows[0].clone()
+}
+
+priv fn fold_shift(zone: time.TimeZone,seconds: u64) -> bool fails { Fault } {
+    let t = trial_tx()
+    let request = daily_input(mut t)?
+    t.zones.insert("Antarctica/Troll",zone.clone())
+    request.set("iana_timezone","Antarctica/Troll")
+    let id = commit_test(mut t,.UpsertOnCallSchedule,request)?.child("schedule").require("id")?
+    let handoff_at = field("time","2026-10-25T00:00:00Z").time("time")?
+    let at = handoff_at - 3600 + seconds
+    let rotation = current_shift(mut t,id,at)?
+    let responder = if at < handoff_at { "a" } else { "b" }
+    let next = if at < handoff_at { handoff_at } else { handoff_at + 26 * 3600 }
+    rotation.text("primary_responder_pseudonym_id") == responder && rotation.time("shift_ends_at")? == next && next > at
+}
+
+test "daily handoff stays with the new responder through the two hour Troll clock fold" {
+    provide { std.sys.Host } {
+        let zone = time.load_system("Antarctica/Troll")?
+        for seconds in [2700u64,4500,8100,11700] { assert fold_shift(zone,seconds)? }
+    }
+}
+
+priv fn rotation_interval(value: str,expected: u64) -> bool fails { Fault } {
+    let t = trial_tx()
+    let q = daily_input(mut t)?
+    let layer = q.items("layers")[0].clone()
+    layer.remove("rotation_interval_hours")
+    if !value.is_empty() {
+        let input = parse("{\"rotation_interval_hours\":$value}")?
+        layer.merge(input,"rotation_interval_hours")
+    }
+    q.put<Vec<Doc>>("layers",[layer])
+    let seq = t.seq()
+    let saved = commit_test(mut t,.UpsertOnCallSchedule,q) catch {
+        e => return expected == 0 && e.status == 400 && t.seq() == seq && t.all("schedule").is_empty()
+    }
+    expected != 0 && saved.child("schedule").items("layers")[0].num("rotation_interval_hours") == expected
+}
+
+test "only an omitted interval defaults to one week" {
+    for rejected in ["-1","0","1.5","null","false","\"24\"","8761"] { assert rotation_interval(rejected,0)? }
+    assert rotation_interval("",168)?
+    assert rotation_interval("24",24)?
+}
+
+priv fn coverage_result(missing_start: bool,missing_end: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    monday(mut t)?
+    let team = pager_team(mut t)?.text("id")
+    let id = schedule_target(mut t,team,false)?
+    let q = field("schedule_id",id)
+    q.number("expected_schedule_version",1)
+    q.set("responder_pseudonym_id","covering")
+    if !missing_start { q.set("starts_at",stamp(t.now + 5)) }
+    if !missing_end { q.set("ends_at",stamp(t.now + 10)) }
+    let before = t.seq()
+    let invalid = missing_start || missing_end
+    let result = try commit_test(mut t,.CreateOnCallOverride,q)
+    if invalid {
+        if !(result is .Err(e) && e.status == 400) || t.seq() != before || t.get("schedule",id)?.num("version") != 1 { return false }
+    } else if result.is_err() { return false }
+    for i in [0u64,4,5,9,10,11] {
+        let at = t.now + i
+        let active = !invalid && i >= 5 && i < 10
+        let current = current_shift(mut t,id,at)?
+        if current.text("primary_responder_pseudonym_id") != (if active { "covering" } else { "first" }) { return false }
+    }
+    true
+}
+
+test "overrides require both bounds and cover only the half-open interval" {
+    assert coverage_result(true,false)?
+    assert coverage_result(false,true)?
+    assert coverage_result(false,false)?
+}
+
+priv fn departed_responder(disable: bool,restore: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    monday(mut t)?
+    let person = field("userName","operator")
+    let user = commit_test(mut t,.ProvisionUser,person)?.require("id")?
+    let q = daily_input(mut t)?
+    let team = q.text("team_id")
+    let layer = field<Vec<str>>("participant_pseudonym_ids",[user.clone(),"manual-backup"])
+    q.put<Vec<Doc>>("layers",[layer])
+    let id = commit_test(mut t,.UpsertOnCallSchedule,q)?.child("schedule").text("id")
+    let at = t.now
+    if current_shift(mut t,id,at)?.text("primary_responder_pseudonym_id") != user { return false }
+    let ref = field("id",user)
+    if disable {
+        let suspend = ref.clone()
+        suspend.toggle("active",false)
+        let _ = commit_test(mut t,.ProvisionUser,suspend)?
+        if current_shift(mut t,id,at)?.text("primary_responder_pseudonym_id") != "manual-backup" { return false }
+    }
+    let _ = commit_test(mut t,.DeleteUser,ref)?
+    if (try commit_test(mut t,.GetUser,ref)).is_ok() || current_shift(mut t,id,at)?.text("primary_responder_pseudonym_id") != "manual-backup" { return false }
+    if restore && commit_test(mut t,.ProvisionUser,person)?.text("id") != user { return false }
+    let policy = parse(r#"{"name":"Priority","auto_trigger_max_priority":1}"#)?
+    policy.set("team_id",team)
+    policy.put<Vec<EscalationStep>>("steps",[EscalationStep { target_kind:.Schedule,target_id:id }])
+    let _ = commit_test(mut t,.UpsertEscalationPolicy,policy)?
+    let _ = priority_case(mut t,team,1,false)?
+    let pages = t.all("page")
+    pages.len() == 1 && pages[0].text("current_responder_pseudonym_id") == (if restore { user.clone() } else { "manual-backup" })
+}
+
+test "withdrawn directory responders stay unavailable to schedules and escalation until explicitly reprovisioned" {
+    assert departed_responder(true,false)?
+    assert departed_responder(false,true)?
+}

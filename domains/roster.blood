@@ -1,9 +1,32 @@
 namespace openmsp
 
 priv fn available(t: Tx, id: str) -> bool {
-    if id.is_empty() || (t.get("subject", id) ?? Doc {}).flag("is_shredded") { return false }
-    let user = t.get("user", id) ?? return true
-    user.flag("active")
+    if id.trim().is_empty() { return false }
+    let subject = t.get("subject",id) ?? Doc {}
+    if subject.flag("is_shredded") { return false }
+    if (try t.get("user",id)).ok() is .Some(user) { return user.flag("active") }
+    // A directory deletion removes the user, leaving the pseudonymous
+    // profile. Only manually named responders lack a directory history.
+    if subject.has("id") {
+        for entry in t.data.journal {
+            if entry.change.collection == "user" && entry.change.entity_id == id && entry.change.deleted { return false }
+        }
+    }
+    true
+}
+
+@derive(Copy,std.Json)
+priv struct RotationRule {
+    priv rotation_interval_hours: u64 = 168
+    priv handoff_hour_local: u64 = 0
+}
+
+priv fn rotation_rule(layer: Doc) -> RotationRule fails { Fault } {
+    let r = std.json.decode<RotationRule>(layer.ordered()) ?? fail invalid("rotation and handoff must be whole hours")
+    if r.rotation_interval_hours == 0 || r.rotation_interval_hours > 8760 || r.handoff_hour_local > 23 {
+        fail invalid("invalid rotation or handoff")
+    }
+    r
 }
 
 priv fn save_layers(t: Tx, q: Doc) -> Vec<Doc> fails { Fault } {
@@ -12,9 +35,11 @@ priv fn save_layers(t: Tx, q: Doc) -> Vec<Doc> fails { Fault } {
     if layers.is_empty() { fail invalid("empty roster") }
     for i in 0..layers.len() {
         let row = layers[i].clone()
-        if row.num("rotation_interval_hours") == 0 { row.number("rotation_interval_hours", 168) }
-        if row.num("rotation_interval_hours") > 8760 || row.num("handoff_hour_local") > 23 { fail invalid("invalid handoff") }
-        if row.time("effective_from")? == 0 { row.set("effective_from", stamp(t.now)) }
+        let rule = rotation_rule(row)?
+        row.number("rotation_interval_hours",rule.rotation_interval_hours)
+        row.number("handoff_hour_local",rule.handoff_hour_local)
+        if !row.has("effective_from") { row.set("effective_from",stamp(t.now)) }
+        let _ = row.time("effective_from")?
         let participants = row.read<Vec<str>>("participant_pseudonym_ids")?
         if participants.is_empty() { fail invalid("empty layer") }
         let seen = Set.new<str>()
@@ -42,14 +67,24 @@ priv fn shift(zone: time.TimeZone, layer: Doc, instant: u64) -> Shift fails { Fa
     let at = instant.to_i64()
     let start = layer.time("effective_from")?.to_i64()
     let offset = zone.offset_at(start).offset_secs.to_i64()
-    let anchor = (start + offset) / 86400 * 86400 + layer.num("handoff_hour_local").to_i64() * 3600
-    let interval = layer.num("rotation_interval_hours").to_i64() * 3600
+    let rule = rotation_rule(layer)?
+    let local_start = start + offset
+    let midnight = local_start - ((local_start % 86400 + 86400) % 86400)
+    let anchor = midnight + rule.handoff_hour_local.to_i64() * 3600
+    let interval = rule.rotation_interval_hours.to_i64() * 3600
     if interval <= 0 || at < start { fail invalid("inactive rotation") }
     if interval % 86400 == 0 {
         let local = at + zone.offset_at(at).offset_secs.to_i64()
         let slot = std.num.max(0, (local - anchor) / interval)
-        if slot > 0 && at < handoff(zone, anchor + slot * interval) { slot -= 1 }
-        return Shift { slot: slot.to_u64(), end: handoff(zone, anchor + (slot + 1) * interval).to_u64() }
+        // The local clock can move backwards past an earlier handoff.
+        // Bracket the instant between actual UTC handoffs on both sides.
+        while slot > 0 && at < handoff(zone,anchor + slot * interval) { slot -= 1 }
+        let end = handoff(zone,anchor + (slot + 1) * interval)
+        while end <= at {
+            slot += 1
+            end = handoff(zone,anchor + (slot + 1) * interval)
+        }
+        return Shift { slot:slot.to_u64(),end:end.to_u64() }
     }
     let phase = ((start - handoff(zone, anchor)) % interval + interval) % interval
     let first = start - phase
@@ -109,7 +144,8 @@ priv fn coverage(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if s.num("version") != q.num("expected_schedule_version") { fail conflict("schedule changed") }
     let out = field("schedule_version", s.num("version") + 1)
     if adding {
-        if !available(t, row.require("responder_pseudonym_id")?) || row.time("starts_at")? >= row.time("ends_at")? { fail invalid("invalid override") }
+        if !row.has("starts_at") || !row.has("ends_at") || !available(t,row.require("responder_pseudonym_id")?) ||
+            row.time("starts_at")? >= row.time("ends_at")? { fail invalid("invalid override") }
         row.set("created_by_pseudonym_id", t.who.actor)
         out.put("override", t.add("coverage", row))
     } else { t.delete("coverage", row.text("id"))? }
