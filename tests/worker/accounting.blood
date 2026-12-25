@@ -1,0 +1,148 @@
+namespace openmsp
+
+priv fn deadline_counts(notify: bool,with_work: bool,hub: bool,with_page: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    if with_page {
+        let team = if notify { pager_team(mut t)? } else {
+            let req = parse(r#"{"slug":"desk","display_name":"Service desk"}"#)?
+            commit_test(mut t,.UpsertTeam,req)?.child("team")
+        }
+        let _ = pager_policy(mut t,team.text("id"),false)?
+        let _ = priority_case(mut t,team.text("id"),1,false)?
+    }
+    if with_work {
+        let policy = service_target(mut t,"Ten seconds",10,"")?
+        let _ = service_ticket(mut t,policy.text("id"))?
+    }
+    if hub {
+        let s = parse(r#"{"tmf_api_code":"TMF621","callback_url":"https://service.test/events"}"#)?
+        let _ = commit_test(mut t,.RegisterHubSubscription,s)?
+    }
+    let before = t.seq()
+    let first = run_deadlines(mut t,10)?
+    let expected = (if with_page { 1u64 } else { 0 }) + (if with_work { 1u64 } else { 0 })
+    if first.num("changes") != expected || first.num("journal_changes") != t.seq()-before { return false }
+    let after = t.seq()
+    let repeat = run_deadlines(mut t,0)?
+    repeat.num("changes") == 0 && repeat.num("journal_changes") == 0 && after == t.seq()
+}
+
+test "tick counts a page once with or without a hook and counts a work revision independently" {
+    assert deadline_counts(false,false,false,true)?
+    assert deadline_counts(true,true,false,true)?
+}
+
+test "journal changes on a deadline include its subscription writes" {
+    assert deadline_counts(false,true,true,false)?
+    assert deadline_counts(false,true,false,false)?
+}
+
+priv fn policy_eligibility(eligible: bool,changing: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let target = field("resolution_target_secs",99u64)
+    target.set("kind",if eligible { "TROUBLE_TICKET" } else { "SERVICE_ORDER" })
+    let policy = field("name","Scoped")
+    policy.put<Vec<Doc>>("target_rules",[target])
+    let next = commit_test(mut t,.UpsertSlaPolicy,policy)?.child("sla_policy").require("id")?
+    if changing {
+        let old = service_target(mut t,"Default",50,"")?
+        let _ = service_ticket(mut t,old.text("id"))?
+    }
+    let original = std.json.encode(t.data)
+    let timer = if changing { choose_clock(mut t,next) catch {
+        e => return !eligible && e.status == 400 && original == std.json.encode(t.data)
+    } } else {
+        let w = service_ticket(mut t,next) catch {
+            e => return !eligible && e.status == 400 && original == std.json.encode(t.data)
+        }
+        w.items("sla_timers")[0].clone()
+    }
+    eligible && timer.num("target_duration_secs") == (if changing { 50 } else { 99 }) &&
+        work_by_ref(t,"INC-1")?.text("sla_policy_id") == next
+}
+
+test "reassigning an existing SLA obligation checks applicability before keeping the original target" {
+    assert policy_eligibility(false,true)?
+    assert policy_eligibility(true,true)?
+}
+
+priv fn retired_delivery(claimed: bool,expired: bool,success: bool,ticking: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let id = webhook_ticket(mut t)?
+    let task = if claimed { pickup(mut t,id)?.child("delivery") } else { Doc {} }
+    t.who.role = .Admin
+    let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",id))?
+    t.who.role = .Worker
+    if claimed && !expired {
+        let reply = delivery_report(task,if success { 204 } else { 502 })
+        let result = commit_test(mut t,.CompleteDelivery,reply)?
+        if result.text("status") != (if success { "delivered" } else { "cancelled" }) { return false }
+    }
+    if expired { t.now += 60 }
+    if ticking { let _ = run_deadlines(mut t,0)? }
+    else if !pickup(mut t,id)?.flag("idle") { return false }
+    let seq = t.seq()
+    if !pickup(mut t,id)?.flag("idle") || t.seq() != seq { return false }
+    t.who.role = .Admin
+    let rows = commit_test(mut t,.ListWebhookDeliveries,field("subscription_id",id))?.items("deliveries")
+    let status = if claimed && success && !expired { "delivered" } else { "cancelled" }
+    rows.len() == 1 && rows[0].text("status") == status && rows[0].num("attempt_count") == (if claimed { 1 } else { 0 })
+}
+
+test "retiring a hub cancels pending work and allows only the current delivery to finish" {
+    assert retired_delivery(false,false,false,false)?
+    assert retired_delivery(true,false,true,false)?
+    assert retired_delivery(true,false,false,false)?
+    assert retired_delivery(true,true,false,true)?
+}
+
+/// Simulate an acknowledgement on the control plane after a notice
+/// leaves the queue but before its provider sends a definitive response.
+priv layer ConfirmDuringDelivery(server: Server): WorkerChannel needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn submit(_p: WorkerPeer, _method: http.Method, _headers: str, body: str) -> http.Reply fails { Fault } {
+        let data = parse(body)?.child("data")
+        let q = field("page_id",data.require("page_id")?)
+        q.number("expected_version",data.num("revision"))
+        q.set("note","Picked up")
+        let _ = test_owner(server,.AcknowledgeIncidentPage,q)?
+        http.Reply { status:204,headers:"",body:[] }
+    }
+}
+
+priv fn observe_delivery(server: Server, worker: Worker) -> Cycle needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerCredentials } fails { Fault } {
+    provide { ConfirmDuringDelivery(server) } { run_cycle(worker)? }
+}
+
+priv fn expired_notice(in_flight: bool = false,timers: bool = false) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys,SyntheticProvider } {
+        let s = transport_fixture("/accounting/worker.db")?
+        let peer = WorkerPeer {
+            kind:.Event,id:"events",path:"/events",client:worker_endpoint(),secret_ref_uri:"openbao://tenants/acme/events",
+            credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+        }
+        let team = parse(r#"{"slug":"desk","display_name":"Support"}"#)?
+        team.set("paging_webhook",peer.url()?)
+        team.set("paging_webhook_secret_ref_uri",peer.secret_ref_uri)
+        let saved = test_owner(s,.UpsertTeam,team)?.child("team")
+        peer.id = saved.require("paging_subscription_id")?
+        let q = parse(r#"{"name":"Fast","auto_trigger_max_priority":1,"final_step_timeout_seconds":1,"steps":[{"target_kind":"subject","target_id":"primary"}]}"#)?
+        q.set("team_id",saved.text("id"))
+        let _ = test_owner(s,.UpsertEscalationPolicy,q)?
+        let work = parse(r#"{"kind":"TROUBLE_TICKET","priority":1,"title":"Timeout"}"#)?
+        work.set("assigned_team_id",saved.text("id"))
+        let _ = test_owner(s,.CreateWorkItem,work)?
+        if !in_flight { std.sys.Clock.sleep(std.time.nanos(1000000000)) }
+        let profile = WorkerProfile { tenant_id:"acme",actor:"events",orders:false,timers,actions:false,max_per_cycle:1,peers:[peer] }
+        let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile }
+        let first = if in_flight { observe_delivery(s,worker)? } else { run_cycle(worker)? }
+        let repeat = run_cycle(worker)?
+        let entries = worker_events(s)?
+        !entries.is_empty() && entries[0].num("attempt_count") == (if in_flight { 1 } else { 0 }) && entries[0].text("status") == "cancelled" &&
+            first.cancelled == 1 && repeat.cancelled == 0 && (timers || first.delivered == 0)
+    }
+}
+
+test "a worker reports stale notices cancelled before dispatch exactly once" {
+    assert expired_notice()?
+    assert expired_notice(true)?
+}

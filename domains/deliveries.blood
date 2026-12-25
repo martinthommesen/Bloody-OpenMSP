@@ -34,9 +34,58 @@ priv fn release_delivery(mut d: Doc, state: DeliveryStatus) {
     d.put("status",state)
 }
 
+priv fn cancel_delivery(mut t: Tx, original: Doc) fails { Fault } {
+    match original.read<DeliveryStatus>("status")? {
+        .Delivered | .Cancelled => return
+        .Pending | .Sending | .DeadLetter => {}
+    }
+    // A valid reply already in flight may observe cancellation. It must
+    // not overwrite a newer delivery or grant another attempt.
+    let row = original.clone()
+    if row.num("next_attempt_at") <= t.now { release_delivery(mut row,.Cancelled) }
+    else { row.put("status",DeliveryStatus.Cancelled) }
+    let _ = t.save("delivery",row.text("id"),row)
+}
+
+/// Stop unsent work immediately on retirement. Give a request already
+/// sent its original observation window. No retired route can retry.
+priv fn retired_notice(t: Tx, row: Doc) -> bool fails { Fault } {
+    let status = row.read<DeliveryStatus>("status")?
+    if status != .Pending && !(status == .Sending && row.num("next_attempt_at") <= t.now) { return false }
+    !t.get("subscription",row.require("subscription_id")?)?.flag("active")
+}
+
+priv fn retire_undeliverable(mut t: Tx, only: str) fails { Fault } {
+    if only.is_empty() {
+        let inactive = for sub in t.all("subscription") {
+            if !sub.flag("active") { break true }
+        } else { false }
+        if !inactive { return }
+    }
+    for row in t.all("delivery") {
+        if !only.is_empty() && row.text("subscription_id") != only { continue }
+        if retired_notice(t,row)? { cancel_delivery(mut t,row)? }
+    }
+}
+
+priv fn delivery_cancellations(t: Tx, start: u64) -> u64 fails { Fault } {
+    let seen = Set.new<str>()
+    let count = 0u64
+    for i in start..t.seq() {
+        let change = t.data.journal[i].change
+        if change.collection != "delivery" || change.deleted || !seen.insert(change.entity_id.clone()) { continue }
+        if t.get("delivery",change.entity_id)?.read<DeliveryStatus>("status")? == .Cancelled { count += 1 }
+    }
+    count
+}
+
 priv fn claim_delivery(mut t: Tx, ids: Vec<str>) -> Doc fails { Fault } {
     let result = field("expired_deliveries",0u64)
     for original in t.all("delivery") {
+        if retired_notice(t,original)? {
+            cancel_delivery(mut t,original)?
+            continue
+        }
         if !ids.contains(original.text("subscription_id")) || original.num("next_attempt_at") > t.now { continue }
         if !(original.read<DeliveryStatus>("status")? is .Pending | .Sending) { continue }
         let s = t.get("subscription", original.text("subscription_id")) ?? continue
@@ -82,10 +131,12 @@ priv fn complete_delivery(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     }
     let status = q.read<u64>("http_status")?
     if status != 0 && (status < 100 || status > 599) { fail invalid("invalid delivery status") }
-    let policy = delivery_policy(t.get("subscription",row.require("subscription_id")?)?)?
+    let subscription = t.get("subscription",row.require("subscription_id")?)?
+    let policy = delivery_policy(subscription)?
     let attempt = row.num("attempt_count")
     row.number("last_http_status",status)
     if status >= 200 && status < 300 { release_delivery(mut row,.Delivered) }
+    else if !subscription.flag("active") { release_delivery(mut row,.Cancelled) }
     else if attempt >= policy.max_attempts { release_delivery(mut row,.DeadLetter) }
     else {
         release_delivery(mut row,.Pending)
