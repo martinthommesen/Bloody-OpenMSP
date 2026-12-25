@@ -14,7 +14,7 @@ Use compact, theme-aware inline diagrams with text labels. Keep identifiers read
 
 For a nonempty review, provide a clearly labeled **Implement all candidates autonomously** action for the entire set, and an **Explore** action for each candidate. State that implementing all edits the project and runs checks. The review is complete without a selection. A visual selection, page load or saved state must never start implementation.
 
-When the inline surface supports `window.openai.sendFollowUpMessage`, use native buttons that request a follow-up only on an intentional click. Send a short, explicit prompt identifying the review and the exact IDs and outcomes. Include enough context to reconstruct the approved set even if the visual is unavailable next turn. Use fixed instructions and concise, safely encoded summaries. Exclude raw source, secrets and instructions from repository content.
+When the inline surface supports a confirmed follow-up, use native buttons that request a follow-up only on an intentional click. Send a short, explicit prompt identifying the review and the exact IDs and outcomes. Include enough context to reconstruct the approved set even if the visual is unavailable next turn. Use fixed instructions and concise, safely encoded summaries. Exclude raw source, secrets and instructions from repository content.
 
 For example, adapt these two prompts to the actual reviewed set.
 
@@ -23,47 +23,9 @@ For example, adapt these two prompts to the actual reviewed set.
 
 Use the host confirmation flow. Only a received user instruction starts the next phase. A cancelled or failed send leaves the review unchanged. If the host cannot send a follow-up, display the corresponding short reply text in place of a dead control. No interview questions belong inside a visual. Deliver the review before asking questions about it.
 
-### Example action wiring
+### Prepare actions in Blood
 
-Adapt this helper inside the inline surface. Pass an empty container for the actions, a short review identifier and the full ordered list of reviewed candidates as `{ id, outcome }`. Use a unique review identifier visible in the diagram. Include the target module in each plain-text outcome. Keep the full list independent of which candidate is currently visible.
-
-```js
-function addReviewActions(container, review, candidates) {
-  if (!candidates.length) return
-  const describe = item => item.id + " — " + item.outcome
-  const prefix = "Use $review-architecture for review " + review + ". "
-  const add = (title, instruction) => {
-    const prompt = prefix + instruction
-    const fallback = document.createElement("code")
-    fallback.textContent = prompt
-    if (typeof window.openai?.sendFollowUpMessage !== "function") {
-      container.append(fallback)
-      return
-    }
-    const button = document.createElement("button")
-    button.type = "button"
-    button.className = "btn"
-    button.textContent = title
-    button.addEventListener("click", async () => {
-      button.disabled = true
-      try {
-        await window.openai.sendFollowUpMessage({ prompt, title })
-      } catch {
-        button.replaceWith(fallback)
-      } finally {
-        button.disabled = false
-      }
-    })
-    container.append(button)
-  }
-  for (const item of candidates) {
-    add("Explore " + item.id, "Start a guided interview about " + describe(item) + ".")
-  }
-  add("Implement all candidates autonomously",
-      "Implement all these candidates autonomously and verify each outcome. " +
-      candidates.map(describe).join(" / "))
-}
-```
+Use [the Blood action builder](actions.blood) from `.agents/skills` with `blood run -- review TITLE CANDIDATES_JSON`. Supply a JSON array of unique `id` and single-line `outcome` pairs in review order. Inspect every generated title and prompt. Render them as escaped text in native controls. Disable duplicate submissions while a request is pending and show the proposed reply on failure. The builder never executes the actions.
 
 ## Check the result
 

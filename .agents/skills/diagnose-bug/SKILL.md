@@ -21,7 +21,7 @@ Record a redacted invocation or steps, expected and observed results and the env
 
 - **Intermittent behavior.** Compare failure counts and attempts under matched conditions. Bound repetitions by cost and confidence. A single clean run is weak evidence.
 - **Performance.** Measure a representative baseline with consistent warm-up and inputs. Use timings, profiles or query plans to locate cost. Compare repeated measurements and spread.
-- **Human-only steps.** Use the native question tool for non-sensitive observations where a user action is necessary. For a user-requested terminal loop adapt [the optional observation script](scripts/hitl-loop.template.sh). Keep sign-in and secrets out of captured output.
+- **Human-only steps.** Use the native question tool for non-sensitive observations where a user action is necessary. For a user-requested terminal loop run [the Blood observation tool](scripts/observe.blood) with `blood run -- observe` from `.agents/skills`. Interpret exit 2 as missing or malformed input. Keep sign-in and secrets out of captured output.
 
 When reproduction is blocked, continue independent inspection. Explain the limits and request only the missing evidence through the question tool. Distinguish inferred causes from demonstrated ones. Do not present a speculative change as verified.
 

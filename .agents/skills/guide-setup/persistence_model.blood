@@ -1,0 +1,99 @@
+namespace workflows
+
+@derive(Copy)
+priv struct PersistModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Write { Save, Reset, ForeignLock, Partial, SyncError, Unignored, Changed, Invalid }
+
+@derive(Eq, Hash)
+priv struct FileState {
+    priv body: str = ""
+    priv error: str = ""
+}
+
+priv const STAGED: str = "/repo/.git/workflows-env.lock"
+priv const VISIBLE: str = "/repo/.env"
+
+/// Only Git is stubbed. On Blood’s simulated disk the lock, file identity, bytes, flush,
+/// publication and cleanup are the same operations used in a real checkout.
+priv layer SimCheckout(move action: Write, move outside: str): Checkout needs { std.sys.Fs } {
+    fn metadata(root: str) -> str fails { SetupError } { "$root/.git" }
+
+    fn require_ignored(_root: str) fails { SetupError } {
+        if action == .Unignored { fail .Project }
+        let st = std.sys.Fs.stat(STAGED) ?? fail SetupError.Storage
+        if action == .Changed && st.len > 0 {
+            std.sys.write_text(VISIBLE, outside) ?? fail SetupError.Storage
+        }
+    }
+}
+
+priv fn exercise_disk(s: FileState, a: Write) -> FileState needs { std.sys.Fs, std.sim.Disk } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.make_dir_all("/repo/.git")?
+    if !s.body.is_empty() { std.sys.write_text(VISIBLE, s.body)? }
+    if a == .ForeignLock { std.sys.write_text(STAGED, "busy")? }
+    std.sim.Disk.faults(.{
+        eio_at: if a == .SyncError { 2 } else { 0 }
+        short_write_at: if a == .Partial { 1 } else { 0 }
+        space: 0
+    })
+    let value = match a {
+        .Reset => "0"
+        .Invalid => "value\nB=bad"
+        _ => "1"
+    }
+    let outside = if s.body == "A=outside\n" { "A=external\n" } else { "A=outside\n" }
+    let attempt = provide { SimCheckout(a, outside.clone()) } { try persist("/repo", "A", value) }
+    std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+    let expected = match a {
+        .Save => "A=1\n"
+        .Reset => "A=0\n"
+        .Changed => outside.clone()
+        _ => s.body.clone()
+    }
+    let body = if std.sys.Fs.exists(VISIBLE)? { std.sys.Fs.read_text(VISIBLE)? } else { "" }
+    let ok = match a {
+        .Save | .Reset => !attempt.is_err()
+        .Partial | .SyncError => attempt is .Err(.Storage)
+        .Unignored => attempt is .Err(.Project)
+        .Changed => attempt is .Err(.Changed)
+        .Invalid => attempt is .Err(.InvalidValue)
+        .ForeignLock => attempt is .Err(.Busy)
+    }
+    if !ok { return FileState { error: "unexpected result ${std.text.show(a)} ${std.text.show(attempt)}" } }
+    if body != expected { return FileState { error: "changed file" } }
+    if std.sys.Fs.exists(STAGED)? != (a == .ForeignLock) { return FileState { error: "lock ownership" } }
+    if a == .ForeignLock && std.sys.Fs.read_text(STAGED)? != "busy" { return FileState { error: "overwrote lock" } }
+    // A foreign writer releases its own lock before the next attempt.
+    FileState { body }
+}
+
+impl verify.Named<Write> for PersistModel {
+    fn action_name(_m: Self, a: Write) -> str { std.text.show(a) }
+}
+
+impl verify.Model<FileState, Write> for PersistModel {
+    fn init(_m: Self, mut out: Vec<FileState>) { out.push(FileState {}) }
+    fn actions(_m: Self, _s: FileState, mut out: Vec<Write>) {
+        for a in [Write.Save, Write.Reset, Write.ForeignLock, Write.Partial, Write.SyncError, Write.Unignored, Write.Changed, Write.Invalid] {
+            out.push(a)
+        }
+    }
+    fn step(_m: Self, s: FileState, a: Write) -> Option<FileState> {
+        let next = provide { std.sim.SimDisk, std.sys.SimFs } {
+            exercise_disk(s,a) ?? FileState { error: "simulation failed" }
+        }
+        .Some(move next)
+    }
+    fn check(_m: Self, s: FileState, mut broken: Vec<verify.FailureId>) {
+        if !s.error.is_empty() { broken.push(verify.FailureId.invariant("file update", .Custom(s.error.clone()))) }
+    }
+}
+
+test "model: the persisted file survives partial writes, contention, concurrent edits and retries" {
+    let model = verify.spec<PersistModel, FileState, Write>(PersistModel {})
+    let run = model.try_explore(.{ name: "persist", max_states: .Some(8), deadlock: true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 5 && run.space.generated_edges() == 40
+}
