@@ -1,0 +1,115 @@
+namespace openmsp
+
+/// Vary either lane independently. Both share one encrypted store and the
+/// real claim, request builder, receipt parser and completion transactions.
+@derive(Copy)
+priv struct WorkerModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PeerCondition { Healthy, Moved, Rotated, OldRevision, NoKey, LostAnswer, Refused, Mismatched }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkerCase {
+    priv lane: DestinationKind = .Order
+    priv condition: PeerCondition = .Healthy
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkerAction { OtherLane, Set(PeerCondition) }
+
+impl verify.Named<WorkerAction> for WorkerModel {
+    fn action_name(_m: Self,a: WorkerAction) -> str { std.text.show(a) }
+}
+
+priv layer ChangingPeer(move sample: WorkerCase): WorkerChannel {
+    fn submit(peer: WorkerPeer, action: http.Method, _headers: str, body: str) -> http.Reply fails { Fault } {
+        if action != .Post { fail invalid("unexpected method") }
+        let state = if sample.lane == peer.kind { sample.condition } else { PeerCondition.Healthy }
+        if state == .LostAnswer { fail conflict("network unavailable") }
+        let receipt = receipt_reply(parse(body)?)
+        let status = 201u16
+        if state == .Refused {
+            receipt.set("outcome","rejected")
+            receipt.remove("reference")
+            status = 422
+        }
+        if state == .Mismatched {
+            receipt.set("operation_id","different")
+            if peer.kind == .Event { status = 307 }
+        }
+        http.Reply { status,headers:"",body:std.bytes.of_str(std.json.encode(receipt)) }
+    }
+}
+
+priv fn check_cycle(sample: WorkerCase) -> bool
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, WorkerCredentials } fails { Fault } {
+    let s = transport_fixture("/worker/cycle.db")?
+    let w = worker_fixture(s,worker_endpoint())?
+    let index = if sample.lane == .Order { 0u64 } else { 1u64 }
+    let original = w.profile.peers[index].clone()
+    let blocked = true
+    match sample.condition {
+        .Moved => w.profile.peers[index].path = "/somewhere"
+        .Rotated => w.profile.peers[index].secret_ref_uri = "openbao://tenants/acme/other"
+        .OldRevision => w.profile.peers[index].version = 2
+        .NoKey => w.profile.peers[index].credential_env = "OPENMSP_WORKER_KEY_OFFLINE"
+        .Healthy | .LostAnswer | .Refused | .Mismatched => blocked = false
+    }
+    let first = provide { ChangingPeer(sample) } { run_cycle(w)? }
+    let order = sample.lane == .Order
+    let lost = sample.condition is .LostAnswer | .Mismatched
+    let rejected = sample.condition == .Refused
+    let delayed = !order && (lost || rejected)
+    let held = order && lost
+    if first.missing_credentials != (if sample.condition == .NoKey { 1 } else { 0 }) ||
+        first.unavailable_orders + first.unavailable_subscriptions + first.missing_credentials != (if blocked { 1 } else { 0 }) ||
+        first.submitted != (if order && blocked { 0 } else { 1 }) ||
+        first.reviewed_later != (if held { 1 } else { 0 }) ||
+        first.deferred != (if delayed { 1 } else { 0 }) ||
+        first.delivered != (if !order && sample.condition != .Healthy { 0 } else { 1 }) { return false }
+    let work = worker_result(s,"ORD-1")?
+    let state = if held { "IN_PROGRESS" } else if order && rejected { "FAILED" } else if order && blocked { "OPEN" } else { "COMPLETED" }
+    if work.text("lifecycle_state") != state || work.flag("order_needs_review") != held { return false }
+    let events = worker_events(s)?
+    if events.len() != 1 || events[0].num("attempt_count") != (if !order && blocked { 0 } else { 1 }) { return false }
+
+    // Restart on the original profile after all leases and retry delays.
+    // Lost order replies freeze. Notification failures permit redelivery.
+    std.sys.Clock.sleep(std.time.nanos(121000000000))
+    w.profile.peers[index] = original
+    let second = provide { SyntheticProvider } { run_cycle(w)? }
+    if second.submitted != (if order && blocked { 1 } else { 0 }) ||
+        second.delivered != (if !order && (blocked || delayed) { 1 } else { 0 }) { return false }
+    let event = worker_events(s)?[0]
+    if event.text("status") != "delivered" || event.num("attempt_count") != (if delayed { 2 } else { 1 }) { return false }
+    worker_result(s,"ORD-1")?.text("lifecycle_state") == (if order && blocked { "COMPLETED" } else { state })
+}
+
+impl verify.Model<WorkerCase,WorkerAction> for WorkerModel {
+    fn init(_m: Self,mut out: Vec<WorkerCase>) { out.push(WorkerCase {}) }
+    fn actions(_m: Self,_s: WorkerCase,mut out: Vec<WorkerAction>) {
+        out.push(.OtherLane)
+        for condition in PeerCondition.values() { out.push(.Set(condition)) }
+    }
+    fn step(_m: Self,s: WorkerCase,a: WorkerAction) -> Option<WorkerCase> {
+        let next = s
+        match a {
+            .OtherLane => next.lane = if s.lane == .Event { .Order } else { .Event }
+            .Set(c) => next.condition = c
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkerCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide {
+            std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys
+        } { check_cycle(s) ?? false }
+        if !ok { errors.push(verify.FailureId.invariant("worker cycle",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: peer drift and uncertain writes isolate a destination across worker restarts" {
+    let spec = verify.spec<WorkerModel,WorkerCase,WorkerAction>(WorkerModel {})
+    let run = spec.try_explore(.{ name:"worker recovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 144
+}

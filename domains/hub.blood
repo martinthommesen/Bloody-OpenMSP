@@ -67,7 +67,7 @@ priv fn outbox(mut t: Tx, from: u64) {
             let delivery = field("subscription_id", s.text("id"))
             delivery.number("jetstream_seq", c.tenant_seq)
             delivery.number("attempt_count", 0)
-            delivery.set("status", "pending")
+            delivery.put("status",DeliveryStatus.Pending)
             delivery.set("payload", payload)
             delivery.number("next_attempt_at", t.now)
             let _ = t.add("delivery", delivery)
@@ -75,60 +75,15 @@ priv fn outbox(mut t: Tx, from: u64) {
     }
 }
 
-priv fn claim_delivery(mut t: Tx, ids: Vec<str>) -> Doc {
-    for original in t.all("delivery") {
-        if !ids.contains(original.text("subscription_id")) { continue }
-        if !among(original.text("status"), "pending sending") || original.num("next_attempt_at") > t.now { continue }
-        let s = t.get("subscription", original.text("subscription_id")) ?? continue
-        if !s.flag("active") { continue }
-        let row = original.clone()
-        if row.num("attempt_count") >= 5 {
-            row.set("status","dead_letter")
-            row.remove("lease_hash")
-            row.remove("lease_actor")
-            let _ = t.save("delivery",row.text("id"),row)
-            continue
-        }
-        row.set("lease_actor",t.who.actor)
-        row.set("status", "sending")
-        row.number("next_attempt_at", t.now + 60)
-        row.number("attempt_count", original.num("attempt_count") + 1)
-        let lease = t.sign("delivery", t.id("lease"))
-        row.set("lease_hash", digest(lease))
-        let _ = t.save("delivery", row.text("id"), row)
-        row.remove("lease_hash")
-        row.set("lease", lease)
-        row.merge(s, "callback_url hmac_secret_ref_uri")
-        row.number("subscription_version",s.num("version"))
-        return field("delivery", row)
-    }
-    field("idle", true)
-}
-
 priv fn hub(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let id = q.text("subscription_id")
     if t.op == .ClaimDelivery {
-        let ids = allowed_routes(t,q,.Event)?
-        return claim_delivery(mut t,ids)
+        let (ids,unavailable) = allowed_routes(t,q,.Event)?
+        let result = claim_delivery(mut t,ids)?
+        result.number("unavailable",unavailable)
+        return result
     }
-    if t.op == .CompleteDelivery {
-        let row = t.get("delivery", q.require("delivery_id")?)?
-        if row.text("lease_actor") != t.who.actor || row.text("status") != "sending" || row.num("next_attempt_at") <= t.now ||
-            !std.crypto.ct_eq(row.text("lease_hash"), digest(q.require("lease")?)) { fail denied() }
-        let status = q.read<u64>("http_status")?
-        if status != 0 && (status < 100 || status > 599) { fail invalid("invalid delivery status") }
-        row.remove("lease_actor")
-        row.number("last_http_status", status)
-        row.remove("lease_hash")
-        if status >= 200 && status < 300 { row.set("status", "delivered") }
-        else if row.num("attempt_count") >= 5 { row.set("status", "dead_letter") }
-        else {
-            row.set("status", "pending")
-            row.number("next_attempt_at", t.now + 5 * row.num("attempt_count") * row.num("attempt_count"))
-        }
-        let _ = t.save("delivery", row.text("id"), row)
-        return field("status", row.text("status"))
-    }
+    if t.op == .CompleteDelivery { return complete_delivery(mut t,q)? }
     if t.op == .RegisterHubSubscription {
         let url = q.require("callback_url")?
         if !url.starts_with("https://") || url.contains("@") || url.contains("#") { fail invalid("HTTPS callback required") }
@@ -138,6 +93,7 @@ priv fn hub(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         check_secret_ref(t, q.text("hmac_secret_ref_uri"), false)?
         let row = q.only("tmf_api_code callback_url query_filter hmac_secret_ref_uri")
         row.put("filter", filter)
+        row.put("delivery_policy",delivery_policy(q)?)
         row.toggle("active", true)
         return field("subscription", t.add("subscription", row))
     }
@@ -163,9 +119,10 @@ priv fn hub(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if !s.flag("active") { fail conflict("inactive subscription") }
     let n: u64 = 0
     for d in t.all("delivery") {
-        if d.text("status") != "dead_letter" || d.text("subscription_id") != id { continue }
+        if d.read<DeliveryStatus>("status")? != .DeadLetter || d.text("subscription_id") != id { continue }
         let row = d.clone()
-        row.set("status", "pending")
+        row.put("status",DeliveryStatus.Pending)
+        row.remove("last_http_status")
         row.number("attempt_count", 0)
         row.number("next_attempt_at", t.now)
         let _ = t.save("delivery", row.text("id"), row)

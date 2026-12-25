@@ -1,0 +1,87 @@
+namespace openmsp
+
+@derive(Copy, Eq, Hash, Show, std.Json, std.Enum)
+@std.Json(rename_all: "snake_case")
+pub enum DeliveryStatus { Pending, Sending, Delivered, DeadLetter }
+
+@derive(Copy, Eq, Hash, Show, std.Json)
+@std.Json(deny_unknown_fields: true)
+pub struct DeliveryPolicy {
+    pub max_attempts: u64 = 5
+    pub lease_seconds: u64 = 60
+    pub retry_base_seconds: u64 = 5
+    pub retry_limit_seconds: u64 = 3600
+}
+
+priv fn delivery_policy(q: Doc) -> DeliveryPolicy fails { Fault } {
+    if !q.has("delivery_policy") { return DeliveryPolicy {} }
+    let p = q.read<DeliveryPolicy>("delivery_policy")?
+    if p.max_attempts == 0 || p.max_attempts > 25 || p.lease_seconds < 31 || p.lease_seconds > 300 ||
+        p.retry_base_seconds == 0 || p.retry_base_seconds > p.retry_limit_seconds || p.retry_limit_seconds > 86400 {
+        fail invalid("invalid delivery policy")
+    }
+    p
+}
+
+pub fn DeliveryPolicy.retry_delay(p: DeliveryPolicy, attempt: u64) -> u64 {
+    let delay = p.retry_base_seconds * attempt * attempt
+    if delay < p.retry_limit_seconds { delay } else { p.retry_limit_seconds }
+}
+
+priv fn release_delivery(mut d: Doc, state: DeliveryStatus) {
+    d.remove("lease_hash")
+    d.remove("lease_actor")
+    d.put("status",state)
+}
+
+priv fn claim_delivery(mut t: Tx, ids: Vec<str>) -> Doc fails { Fault } {
+    let result = field("expired_deliveries",0u64)
+    for original in t.all("delivery") {
+        if !ids.contains(original.text("subscription_id")) || original.num("next_attempt_at") > t.now { continue }
+        if !(original.read<DeliveryStatus>("status")? is .Pending | .Sending) { continue }
+        let s = t.get("subscription", original.text("subscription_id")) ?? continue
+        if !s.flag("active") { continue }
+        let policy = delivery_policy(s)?
+        let row = original.clone()
+        if row.num("attempt_count") >= policy.max_attempts {
+            release_delivery(mut row,.DeadLetter)
+            let _ = t.save("delivery",row.text("id"),row)
+            result.number("expired_deliveries",result.num("expired_deliveries") + 1)
+            continue
+        }
+        row.set("lease_actor",t.who.actor)
+        row.put("status",DeliveryStatus.Sending)
+        row.number("next_attempt_at",t.now + policy.lease_seconds)
+        row.number("attempt_count",original.num("attempt_count") + 1)
+        let lease = t.sign("delivery",t.id("lease"))
+        row.set("lease_hash",digest(lease))
+        let _ = t.save("delivery",row.text("id"),row)
+        row.remove("lease_hash")
+        row.set("lease",lease)
+        row.merge(s,"callback_url hmac_secret_ref_uri")
+        row.number("subscription_version",s.num("version"))
+        result.put("delivery",row)
+        return result
+    }
+    result.toggle("idle",true)
+    result
+}
+
+priv fn complete_delivery(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let row = t.get("delivery",q.require("delivery_id")?)?
+    if row.text("lease_actor") != t.who.actor || row.read<DeliveryStatus>("status")? != .Sending ||
+        row.num("next_attempt_at") <= t.now || !std.crypto.ct_eq(row.text("lease_hash"),digest(q.require("lease")?)) { fail denied() }
+    let status = q.read<u64>("http_status")?
+    if status != 0 && (status < 100 || status > 599) { fail invalid("invalid delivery status") }
+    let policy = delivery_policy(t.get("subscription",row.require("subscription_id")?)?)?
+    let attempt = row.num("attempt_count")
+    row.number("last_http_status",status)
+    if status >= 200 && status < 300 { release_delivery(mut row,.Delivered) }
+    else if attempt >= policy.max_attempts { release_delivery(mut row,.DeadLetter) }
+    else {
+        release_delivery(mut row,.Pending)
+        row.number("next_attempt_at",t.now + policy.retry_delay(attempt))
+    }
+    let _ = t.save("delivery",row.text("id"),row)
+    field("status",row.text("status"))
+}

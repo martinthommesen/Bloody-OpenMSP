@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeliveryModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DeliveryCase {
+    priv state: DeliveryStatus = .Pending
+    priv attempts: u64 = 0
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DeliveryAction { PollNow, PollDue, Succeed, Retry, OtherWorker, LateReply, Replay }
+
+impl verify.Named<DeliveryAction> for DeliveryModel {
+    fn action_name(_m: Self,a: DeliveryAction) -> str { std.text.show(a) }
+}
+
+priv fn delivery_report(ticket: Doc, code: u64) -> Doc {
+    let report = field("delivery_id",ticket.text("id"))
+    report.set("lease",ticket.text("lease"))
+    report.number("http_status",code)
+    report
+}
+
+priv fn delivery_case_matches(t: Tx, s: DeliveryCase) -> bool fails { Fault } {
+    let events = t.all("delivery")
+    if events.len() != 1 || events[0].num("attempt_count") != s.attempts ||
+        events[0].read<DeliveryStatus>("status")? != s.state { return false }
+    let sending = s.state == .Sending
+    !events[0].has("lease") && events[0].has("lease_hash") == sending && events[0].has("lease_actor") == sending
+}
+
+/// Polling actions are relative to a fresh representative of the retry
+/// window. Deadline checks at exactly zero remaining time must reject.
+priv fn delivery_step(s: DeliveryCase, a: DeliveryAction) -> DeliveryCase fails { Fault } {
+    let t = trial_tx()
+    let sub = webhook_ticket(mut t)?
+    let last = Doc {}
+    let broken = DeliveryCase { broken:true }
+    for i in 0..s.attempts {
+        t.now = t.all("delivery")[0].num("next_attempt_at")
+        last = pickup(mut t,sub)?.child("delivery")
+        let final = i + 1 == s.attempts
+        if final && s.state == .Sending { break }
+        let code = if final && s.state == .Delivered { 204u64 } else { 0u64 }
+        let _ = order_call(mut t,"CompleteDelivery",delivery_report(last,code))?
+    }
+    if !delivery_case_matches(t,s)? { return broken }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return broken
+    let next = s
+    match a {
+        .PollNow | .PollDue => {
+            if a == .PollDue { t.now = t.all("delivery")[0].num("next_attempt_at") }
+            let result = pickup(mut t,sub)?
+            if (s.state is .Pending | .Sending) && (s.attempts == 0 || a == .PollDue) {
+                if s.attempts == 5 { next.state = .DeadLetter }
+                else {
+                    next.state = .Sending
+                    next.attempts += 1
+                    let grant = result.child("delivery")
+                    if grant.text("lease").is_empty() || grant.num("next_attempt_at") != t.now + 60 { return broken }
+                    if s.attempts > 0 && (try order_call(mut t,"CompleteDelivery",delivery_report(last,200))).is_ok() { return broken }
+                }
+            }
+            if result.flag("idle") != (s.attempts == next.attempts) { return broken }
+        }
+        .Replay => {
+            t.who.role = .Admin
+            let n = order_call(mut t,"ReplayDeadLetterDeliveries",field("subscription_id",sub))?.num("requeued_count")
+            if n != (if s.state == .DeadLetter { 1 } else { 0 }) { return broken }
+            if n == 1 { next = DeliveryCase {} }
+        }
+        .Succeed | .Retry | .OtherWorker | .LateReply => {
+            if a == .OtherWorker { t.who.actor = "different" }
+            if a == .LateReply { t.now += 60 }
+            let report = delivery_report(last,if a == .Retry { 503 } else { 200 })
+            let ok = (try order_call(mut t,"CompleteDelivery",report)).is_ok()
+            if ok != (s.state == .Sending && (a is .Succeed | .Retry)) { return broken }
+            if ok {
+                if a == .Succeed { next.state = .Delivered }
+                else if s.attempts == 5 { next.state = .DeadLetter }
+                else {
+                    next.state = .Pending
+                    if t.all("delivery")[0].num("next_attempt_at") != t.now + 5 * s.attempts * s.attempts { return broken }
+                }
+            }
+        }
+    }
+    if s == next && before != std.json.encode(t.data) { return broken }
+    if delivery_case_matches(t,next)? { next } else { broken }
+}
+
+impl verify.Model<DeliveryCase,DeliveryAction> for DeliveryModel {
+    fn init(_m: Self,mut out: Vec<DeliveryCase>) { out.push(DeliveryCase {}) }
+    fn actions(_m: Self,_s: DeliveryCase,mut out: Vec<DeliveryAction>) {
+        for a in DeliveryAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: DeliveryCase,a: DeliveryAction) -> Option<DeliveryCase> {
+        .Some(delivery_step(s,a) ?? DeliveryCase { broken:true })
+    }
+    fn check(_m: Self,s: DeliveryCase,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("delivery",.Custom("unexpected lease, retry window or terminal state"))) }
+    }
+}
+
+test "model: leases reject use by another actor, stale attempts and late replies through replay" {
+    let spec = verify.spec<DeliveryModel,DeliveryCase,DeliveryAction>(DeliveryModel {})
+    let run = spec.try_explore(.{ name:"outbox replay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 112
+}
