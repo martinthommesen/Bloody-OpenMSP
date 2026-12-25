@@ -30,6 +30,10 @@ Enter the provider reference for an applied, partially applied or reversed chang
 
 If the order or step has changed, reload and check the provider evidence again. See [order fulfillment](orders.md#cancel-and-reconcile) for the command contract.
 
+## Manage integrations
+
+Administrators can [register connectors, authorize exact tools and targets, and manage webhook subscriptions](integrations.md). The **Deliveries** tab shows attempt counts, outcomes and retry timing. Worker connections require separate deployment approval.
+
 ## Use a private local store
 
 Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.

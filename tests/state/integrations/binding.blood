@@ -1,0 +1,120 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct BindingRevisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BindingRevision { Endpoint, Keys, Disable, Remove, Clear, Recovery, Duplicate, Incompatible, CrossZone, Wildcard }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct BindingRevisionCase {
+    priv edit: BindingRevision = .Endpoint
+    priv edge: bool = false
+    priv stale: bool = false
+    priv staff: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BindingRevisionStep { Edge, Stale, Staff, Edit(BindingRevision) }
+
+impl verify.Named<BindingRevisionStep> for BindingRevisionModel {
+    fn action_name(_m: Self,a: BindingRevisionStep) -> str { std.text.show(a) }
+}
+
+priv fn binding_initial(mut t: Tx,edge: bool) -> Doc fails { Fault } {
+    let config = field("endpoint_url","https://worker.test/apply")
+    let setup = parse(r#"{"name":"Worker","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","secret_ref_uri":"openbao://tenants/acme/worker"}"#)?
+    if edge {
+        setup.set("execution_plane","EDGE_MTLS")
+        setup.set("edge_zone","west")
+        setup.set("secret_ref_uri","edge-secret://tenants/acme/west/worker")
+    }
+    setup.set("config_payload_json",config.ordered())
+    setup.put("action_scope",ActionScope { tools:[.ScaleDeployment],target_uris:["sid:staging"] })
+    commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding")
+}
+
+priv fn binding_revision_case(s: BindingRevisionCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let binding = binding_initial(mut t,s.edge)?
+    let id = binding.require("id")?
+    let form = field("id",id)
+    form.number("version",if s.stale { 2 } else { 1 })
+    form.set("secret_ref_uri",binding.require("secret_ref_uri")?)
+    form.set("endpoint_url","https://worker.test/apply")
+    form.set("target_uris","sid:staging")
+    form.set("tool.k8s.scaleDeployment","true")
+    let action = match s.edit {
+        .Endpoint => { form.set("endpoint_url","https://worker.test/replace"); IntegrationEdit.EditBinding }
+        .Keys => { form.set("catalog_keys","helpdesk\nsystems"); IntegrationEdit.EditBinding }
+        .Disable => IntegrationEdit.Disable
+        .Remove => { form.set("confirmation",id); IntegrationEdit.DeleteBinding }
+        .Clear => IntegrationEdit.ClearScope
+        .Recovery => { form.set("verify_incident_recovery","true"); IntegrationEdit.Scope }
+        .Duplicate => { form.set("target_uris","sid:staging\r\nsid:staging"); IntegrationEdit.Scope }
+        .Incompatible => { form.set("tool.prometheus.queryRange","true"); IntegrationEdit.Scope }
+        .CrossZone => { form.set("secret_ref_uri","edge-secret://tenants/acme/east/worker"); IntegrationEdit.EditBinding }
+        .Wildcard => { form.set("target_uris","sid:*"); IntegrationEdit.Scope }
+    }
+    let (op,q) = binding_input(action,form)?
+    q.set("idempotency_key","binding-revision")
+    if s.staff { t.who.role = .Operator }
+    let valid = !(s.edit is .Duplicate | .Incompatible | .CrossZone | .Wildcard) && !(s.edge && s.edit == .Keys)
+    let before = std.json.encode(t.data)
+    let updated = commit_test(mut t,op,q) catch {
+        e => {
+            let expected: u64 = if s.staff { 403 } else if s.stale { 409 } else if !valid { 400 } else { 0 }
+            return expected == e.status && before == std.json.encode(t.data)
+        }
+    }
+    if s.staff || s.stale || !valid { return false }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let stored = std.json.encode(t.data)
+    let retry = commit_test(mut t,op,q)?
+    if updated.ordered() != retry.ordered() || stored != std.json.encode(t.data) { return false }
+    if s.edit == .Remove { return t.all("binding").is_empty() }
+    let row = t.get("binding",id)?
+    if row.num("version") != 2 || row.flag("enabled") != (s.edit != .Disable) { return false }
+    if row.num("provider_since") != (if s.edit == .Endpoint { 2 } else { 1 }) { return false }
+    if row.has("action_scope") != (s.edit != .Clear) { return false }
+    let scope = row.child("action_scope")
+    let previous = ApprovedPeer { id,version:1,url:"https://worker.test/apply",secret_ref_uri:form.text("secret_ref_uri") }
+    let zone = if s.edge { "west" } else { "" }
+    if approved(previous,.Tool,row,zone) { return false }
+    let current = previous.clone()
+    current.version = 2
+    let matches = approved(current,.Tool,row,zone)
+    matches == !(s.edit is .Clear | .Disable | .Endpoint) && scope.flag("verify_incident_recovery") == (s.edit == .Recovery)
+}
+
+impl verify.Model<BindingRevisionCase,BindingRevisionStep> for BindingRevisionModel {
+    fn init(_m: Self,mut out: Vec<BindingRevisionCase>) { out.push(BindingRevisionCase {}) }
+    fn actions(_m: Self,_s: BindingRevisionCase,mut out: Vec<BindingRevisionStep>) {
+        out.push(.Edge)
+        out.push(.Stale)
+        out.push(.Staff)
+        for edit in BindingRevision.values() { out.push(.Edit(edit)) }
+    }
+    fn step(_m: Self,s: BindingRevisionCase,a: BindingRevisionStep) -> Option<BindingRevisionCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .Stale => next.stale = !s.stale
+            .Staff => next.staff = !s.staff
+            .Edit(value) => next.edit = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: BindingRevisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(binding_revision_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("binding revision ownership",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: versioned connector changes preserve exact actor, provider and action scope on restart and retry" {
+    let spec = verify.spec<BindingRevisionModel,BindingRevisionCase,BindingRevisionStep>(BindingRevisionModel {})
+    let run = spec.try_explore(.{ name:"BindingRevisions",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 80 && run.space.generated_edges() == 1040
+}
