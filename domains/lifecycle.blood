@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy, Eq, Hash, Show, std.Enum, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum WorkKind { TroubleTicket, Problem, Change, ServiceOrder }
+
+@derive(Copy, Eq, Hash, Show, std.Enum, std.Json)
+@std.Json(rename_all: "SCREAMING_SNAKE_CASE")
+pub enum WorkStatus {
+    Open, Acknowledged, Scheduled, InProgress,
+    WaitingCustomer, WaitingVendor, WaitingChange, Held, Pending,
+    AwaitingClientInfo, AwaitingClientSignOff,
+    AssessingCancellation, PendingCancellation,
+    Resolved, Completed, Closed, Rejected, Cancelled, Aborted,
+    Failed, Partial, CompensationFailed,
+}
+
+@derive(Copy, Eq, Hash, Show)
+pub struct Lifecycle {
+    pub kind: WorkKind
+    pub state: WorkStatus
+}
+
+@derive(Copy, Eq, Hash, Show, std.Variants)
+pub enum WorkSource { Staff, Swarm, Fulfillment }
+
+pub fn WorkKind.prefix(kind: WorkKind) -> str {
+    match kind {
+        .TroubleTicket => "INC"
+        .Problem => "PRB"
+        .Change => "CHG"
+        .ServiceOrder => "ORD"
+    }
+}
+
+pub fn WorkKind.initial(kind: WorkKind) -> WorkStatus {
+    if kind == .Change { .Scheduled } else { .Open }
+}
+
+pub fn WorkStatus.code(state: WorkStatus) -> str { std.text.upper(state.name()) }
+
+pub fn WorkStatus.terminal(state: WorkStatus) -> bool {
+    match state {
+        .Closed | .Resolved | .Rejected | .Completed | .Cancelled | .Aborted |
+        .Failed | .Partial | .CompensationFailed => true
+        .Open | .Acknowledged | .Scheduled | .InProgress | .WaitingCustomer |
+        .WaitingVendor | .WaitingChange | .Held | .Pending | .AwaitingClientInfo |
+        .AwaitingClientSignOff | .AssessingCancellation | .PendingCancellation => false
+    }
+}
+
+/// Treat an unreadable status as stopped wherever a background action
+/// checks eligibility. Commands that change status require a valid Lifecycle.
+priv fn terminal(text: str) -> bool {
+    let state = WorkStatus.from_name(std.text.lower(text)) ?? return true
+    state.code() != text || state.terminal()
+}
+
+pub fn WorkKind.accepts(kind: WorkKind, state: WorkStatus) -> bool {
+    match state {
+        .InProgress | .Cancelled | .WaitingCustomer | .WaitingVendor | .WaitingChange => true
+        .Scheduled | .Aborted => kind == .Change
+        .Completed => kind is .Change | .ServiceOrder
+        .Closed => kind != .ServiceOrder
+        .Resolved => kind is .TroubleTicket | .Problem
+        .Open | .Acknowledged | .Rejected | .Pending | .Held | .AwaitingClientInfo |
+        .AwaitingClientSignOff => kind != .Change
+        .Failed | .Partial | .AssessingCancellation | .PendingCancellation |
+        .CompensationFailed => kind == .ServiceOrder
+    }
+}
+
+priv fn lifecycle(w: Doc) -> Lifecycle fails { Fault } {
+    let kind = w.read<WorkKind>("kind")?
+    let state = w.read<WorkStatus>("lifecycle_state")?
+    if !kind.accepts(state) { fail conflict("invalid stored lifecycle") }
+    Lifecycle { kind, state }
+}
+
+/// Operators can pause and resume unstarted orders. The fulfillment
+/// coordinator owns in-flight transitions and all terminal decisions.
+priv fn order_move(from: WorkStatus, to: WorkStatus, source: WorkSource) -> bool {
+    if from.terminal() { return false }
+    if source == .Fulfillment {
+        match from {
+            .Open | .Acknowledged => return to is .InProgress | .Rejected | .Cancelled
+            .InProgress => return to is .Completed | .Cancelled | .Failed | .Partial |
+                .CompensationFailed | .PendingCancellation | .AssessingCancellation
+            .PendingCancellation | .AssessingCancellation => return to is .Cancelled |
+                .InProgress | .Failed | .Partial | .CompensationFailed | .PendingCancellation
+            _ => return false
+        }
+    }
+    if from is .InProgress | .PendingCancellation | .AssessingCancellation { return false }
+    to is .Open | .Acknowledged | .WaitingCustomer | .WaitingVendor | .WaitingChange |
+        .Held | .Pending | .AwaitingClientInfo | .AwaitingClientSignOff
+}
+
+pub fn Lifecycle.permits(current: Lifecycle, to: WorkStatus, source: WorkSource) -> bool {
+    let from = current.state
+    if from == to || !current.kind.accepts(from) || !current.kind.accepts(to) { return false }
+    match source {
+        .Swarm => return current.kind == .TroubleTicket && !from.terminal() && to == .Resolved
+        .Fulfillment => if current.kind != .ServiceOrder { return false }
+        .Staff => {}
+    }
+    match current.kind {
+        .ServiceOrder => order_move(from,to,source)
+        .Change => {
+            if from.terminal() { return (from is .Completed | .Aborted) && to == .Closed }
+            if to == .Completed { return from == .InProgress }
+            to != .Closed
+        }
+        .TroubleTicket | .Problem => {
+            if from.terminal() {
+                return (from == .Resolved && to == .Closed) ||
+                    ((from is .Resolved | .Closed) && to == .Open)
+            }
+            to != .Closed
+        }
+    }
+}
+
+priv fn move_work(mut t: Tx, mut w: Doc, to: WorkStatus, source: WorkSource, input: Doc) fails { Fault } {
+    let current = lifecycle(w)?
+    if !current.permits(to,source) { fail conflict("transition unavailable for this work item") }
+    let reopen = current.state.terminal() && !to.terminal()
+    let reason = input.text("status_change_reason").trim()
+    if reopen && reason.is_empty() { fail invalid("explain why the work is reopening") }
+    let body = input.text("comment_md")
+    let vis = if body.is_empty() && !input.has("comment_visibility") { "PUBLIC_REQUESTER" } else { input.require("comment_visibility")? }
+    check_audience(t,vis)?
+    guard(w,to.code())?
+    w.put("lifecycle_state",to)
+    w.set("status_change_reason",tokenize(t,reason))
+    if to.terminal() {
+        if !w.has("resolved_at") { w.set("resolved_at",stamp(t.now)) }
+        resolve_pages(mut t,"work_item_id",w.text("id"))
+    } else { w.remove("resolved_at") }
+    if to == .Closed { w.set("closed_at",stamp(t.now)) } else { w.remove("closed_at") }
+    if reopen { resume_resolution(mut w) }
+    let _ = entry(mut t,w,body,vis,current.state.code(),Doc {})?
+    if vis != "PUBLIC_REQUESTER" { w.remove("status_change_reason") }
+}
