@@ -35,3 +35,9 @@ Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a co
 Use an `Idempotency-Key` for a creation retry. For an editable ticket, problem or change, send the current strong `ETag` in `If-Match`. Missing and stale preconditions return 428 and 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or JSON Patch test, add, replace and selected remove operations. A rejected change leaves the saved revision intact. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
 
 A supported hub registration records an HTTPS callback and queues matching deliveries transactionally. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the provider read check.
+
+## Track service link changes
+
+The TMF638 hub sends `io.openmsp.v1.service.removed` with `deleted: true`, `tenant_id`, `sid_uri` and `sid_layer` in the `event` object when a managed service link is removed. The enclosing `eventId` is the removal's audit hash. The same transaction commits both the order transition and the queued event. Use the ID to deduplicate delivery attempts. A reversed addition also removes a link. A confirmed restoration publishes the service again with a fresh revision.
+
+For read-only TMF638 and TMF639 detail responses, keep the entire `ETag` as an opaque validator. Its value includes a digest of the representation because changes in the contributing records or their freshness can change the response between order revisions.
