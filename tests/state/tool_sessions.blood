@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ToolTransportModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ToolCondition { Healthy, Refused, WrongPath, OldVersion, MissingKey, OtherSecret, Incomplete, MissingInfo, RepeatedHeader, SessionHeader, ShortLease, LostReply, WrongId, InvalidEvidence, Inconsistent, Redirect, Truncated, Duplicate }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ToolTransportCase {
+    priv change: ToolCondition = .Healthy
+    priv stream: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ToolTransportStep { Stream, Edit(ToolCondition) }
+
+impl verify.Named<ToolTransportStep> for ToolTransportModel {
+    fn action_name(_m: Self,a: ToolTransportStep) -> str { std.text.show(a) }
+}
+
+priv fn mcp_result_packet(q: Doc, stream: bool, extra: str) -> http.Reply {
+    let json = q.ordered()
+    let mime = if stream { "text/event-stream" } else { "application/json" }
+    let data = if stream {
+        ": status\r\n\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\nevent: message\r\ndata: $json\r\n\r\n"
+    } else { json.clone() }
+    http.Reply { status:200,headers:"Content-Type: $mime; charset=utf-8\r\n$extra",body:std.bytes.of_str(data) }
+}
+
+priv layer ModeledTool(move s: ToolTransportCase): WorkerChannel {
+    fn submit(peer: WorkerPeer, method: http.Method, headers: str, body: str) -> http.Reply fails { Fault } {
+        if peer.kind != .Tool || method != .Post || !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") ||
+            body.contains(PROVIDER_TEST_KEY) || body.contains("lease") || body.contains("Queue delays") { fail denied() }
+        let req = parse(body)?
+        if !headers.contains("MCP-Protocol-Version: 2026-07-28\r\n") || !headers.contains("Mcp-Name: k8s.scaleDeployment\r\n") ||
+            headers.contains("Session-Id") || !headers.contains("Mcp-Method: tools/call\r\n") { fail denied() }
+        if req.text("method") != "tools/call" { fail invalid("unknown tool call") }
+        if s.change == .LostReply { fail conflict("connection closed") }
+        let response = server_outcome(req,if s.change == .Refused { .Failed } else { .Succeeded })?
+        let result = response.child("result")
+        if s.change == .WrongId { response.set("id","different") }
+        if s.change == .InvalidEvidence { result.put("structuredContent",Doc {}) }
+        if s.change == .Inconsistent { result.toggle("isError",true) }
+        if s.change == .Incomplete { result.set("resultType","input_required") }
+        if s.change == .MissingInfo { result.remove("_meta") }
+        response.put("result",result)
+        let extra = match s.change {
+            .RepeatedHeader => "Content-Type: application/json\r\n"
+            .SessionHeader => "Mcp-Session-Id: session-51\r\n"
+            _ => ""
+        }
+        let packet = mcp_result_packet(response,s.stream,extra)
+        if s.change == .Redirect { packet.status = 307 }
+        if s.change == .Truncated { packet.body = std.bytes.of_str("data: {") }
+        if s.change == .Duplicate {
+            let raw = std.text.from_utf8(packet.body) ?? fail denied()
+            packet.body = std.bytes.of_str("$raw$raw")
+        }
+        packet
+    }
+}
+
+priv fn tool_transport_case(s: ToolTransportCase) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        let server = transport_fixture("/actions/tools.db")?
+        let w = tool_fixture(server,worker_endpoint(),"",if s.change == .ShortLease { 2 } else { 60 })?
+        let original = w.profile.peers[0].clone()
+        match s.change {
+            .WrongPath => w.profile.peers[0].path = "/other"
+            .OldVersion => w.profile.peers[0].version = 2
+            .MissingKey => w.profile.peers[0].credential_env = "OPENMSP_WORKER_KEY_UNSET"
+            .OtherSecret => w.profile.peers[0].secret_ref_uri = "openbao://tenants/acme/other"
+            _ => {}
+        }
+        let blocked = s.change is .WrongPath | .OldVersion | .MissingKey | .OtherSecret
+        let aborted = s.change == .ShortLease
+        let unknown = !blocked && !aborted && !(s.change is .Healthy | .Refused)
+        let first = provide { ModeledTool(s) } { run_cycle(w)? }
+        if first.tool_calls != (if blocked || aborted { 0 } else { 1 }) { return false }
+        if (first.missing_credentials + first.unavailable_tools == 1) != blocked { return false }
+        if (first.reviewed_later == 1) != unknown { return false }
+        let state = if blocked { "READY" } else if unknown { "REVIEW" } else if s.change == .Healthy { "SUCCEEDED" } else { "FAILED" }
+        let row = tool_status(server)?
+        if row.text("status") != state || row.ordered().contains("session-51") { return false }
+        w.profile.peers[0] = original
+        let second = provide { ModeledTool(ToolTransportCase {}) } { run_cycle(w)? }
+        if blocked { return second.tool_calls == 1 && tool_status(server)?.text("status") == "SUCCEEDED" }
+        second.tool_calls == 0 && tool_status(server)?.ordered() == row.ordered()
+    }
+}
+
+impl verify.Model<ToolTransportCase,ToolTransportStep> for ToolTransportModel {
+    fn init(_m: Self,mut out: Vec<ToolTransportCase>) { out.push(ToolTransportCase {}) }
+    fn actions(_m: Self,_s: ToolTransportCase,mut out: Vec<ToolTransportStep>) {
+        out.push(.Stream)
+        for change in ToolCondition.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ToolTransportCase,a: ToolTransportStep) -> Option<ToolTransportCase> {
+        let next = s
+        match a {
+            .Stream => next.stream = !s.stream
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ToolTransportCase,mut errors: Vec<verify.FailureId>) {
+        if !(tool_transport_case(s) ?? false) { errors.push(verify.FailureId.invariant("ToolTransport",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: MCP revision, binding drift and provider replies across worker restart preserve one call and explicit evidence" {
+    let spec = verify.spec<ToolTransportModel,ToolTransportCase,ToolTransportStep>(ToolTransportModel {})
+    let run = spec.try_explore(.{ name:"ToolTransport",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 684
+}
