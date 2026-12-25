@@ -55,7 +55,7 @@ Use `ListMerkleAnchors` to inspect the ranges, `GetMerkleProof` with a covered `
 
 Use `ListSubUnits` to find the stable ID and revision. Pass `sub_unit_id`, the target `slug`, `name` and `expected_version` to `UpsertSubUnit`. A different owner of the requested slug or a stale revision returns 409 and preserves both rows. Include `expected_version` on `DeleteSubUnit` to reject a stale deletion.
 
-With no ID, the slug selects the row. An unknown slug creates a sub-unit only when no expected version is supplied. Team updates require the team ID and version.
+With no ID, the slug selects the row. An unknown slug creates a sub-unit only when no expected version is supplied. Use `create_only: true` to reject an occupied slug. Team and responder updates require the team ID and version. See [organization administration](administration.md#command-contract) for roster pagination, provider settings and branding.
 
 ## Trace a request
 

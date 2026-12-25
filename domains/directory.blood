@@ -4,21 +4,25 @@ priv fn directory(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let provider = t.get("provider", "provider") ?? parse(r#"{"id":"provider","display_name":"OpenMSP","version":0}"#)?
     if t.op == .GetProvider { return field("provider", provider) }
     if t.op == .UpdateProvider {
-        if provider.num("version") != q.num("expected_version") { fail conflict("stale provider version") }
-        provider.set("display_name", q.require("display_name")?)
+        if provider.num("version") != q.read<u64>("expected_version")? { fail conflict("stale provider version") }
+        provider.set("display_name",directory_label(q.require("display_name")?)?)
         return field("provider", t.save("provider", "provider", provider))
     }
     if t.op == .ListAuthorizedTenants {
         let rows: Vec<Doc> = []
         for row in t.all("tenant") {
-            if t.who.tenant == "*" || t.who.tenant == row.text("id") { rows.push(row.clone()) }
+            if t.who.tenant == "*" || t.who.tenant == row.text("id") { rows.push(tenant_summary(t.who,row)) }
         }
         return page("tenants", rows, q)?
     }
     let creating = t.op == .CreateTenant
     let id = if creating { q.require("slug")? } else { q.require("tenant_id")? }
     if !valid_slug(id) { fail invalid("use a lowercase tenant slug") }
-    if t.op == .GetTenant { return field("tenant", t.get("tenant", id)?) }
+    if t.op == .GetTenant {
+        let out = field("tenant",tenant_summary(t.who,t.get("tenant",id)?))
+        out.set("provider_name",provider.text("display_name"))
+        return out
+    }
     let row = if creating {
         if t.data.rows.contains("tenant/$id") { fail conflict("duplicate tenant") }
         let d = field("slug", id)
@@ -40,7 +44,8 @@ priv fn directory(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         row.set("status", q.text("status"))
     }
     row.merge(q, "display_name zitadel_org_id default_autonomy_tier llm_routing_policy autonomy_governance white_label_config")
-    let _ = row.require("display_name")?
+    row.set("display_name",directory_label(row.require("display_name")?)?)
+    if q.has("white_label_config") { row.put("white_label_config",portal_brand(row)?) }
     validate_governance(row)?
     for other in t.all("tenant") {
         if other.text("id") != id && !row.text("zitadel_org_id").is_empty() &&
@@ -52,27 +57,20 @@ priv fn directory(mut t: Tx, q: Doc) -> Doc fails { Fault } {
 priv fn teams(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     let team = t.op is .DeleteTeam | .ListTeams | .SetTeamMember | .UpsertTeam
     let kind = if team { "team" } else { "sub_unit" }
-    if t.op is .ListSubUnits | .ListTeams {
-        let rows: Vec<Doc> = []
-        for d in t.all(kind) {
-            rows.push(if t.internal() { d.clone() } else { d.only("id tenant_id slug name display_name unit_kind version") })
-        }
-        return page("${kind}s", rows, q)?
-    }
+    if t.op is .ListSubUnits | .ListTeams { return directory_rows(t,kind,q)? }
     let id_key = "${kind}_id"
     let id = if q.has(id_key) { q.require(id_key)? } else { "" }
-    if team && !id.is_empty() && t.get("team", id)?.flag("scim_managed") { fail conflict("update managed team through SCIM") }
-    if t.op == .SetTeamMember {
-        let row = t.get("team", id)?
-        let actor = q.require("subject_pseudonym_id")?
-        let members = row.child("members")
-        if q.flag("remove") { members.remove(actor) } else { members.toggle(actor, q.flag("is_lead")) }
-        row.put("members", members)
-        return field("team", t.save(kind, id, row))
+    if t.op == .UpsertTeam && id.is_empty() && q.has("expected_version") {
+        fail invalid("a team revision requires team_id")
     }
+    if team && !id.is_empty() && t.get("team", id)?.flag("scim_managed") { fail conflict("update managed team through SCIM") }
+    if t.op == .SetTeamMember { return change_team_member(mut t,id,q)? }
     if t.op is .DeleteSubUnit | .DeleteTeam {
         let old = t.get(kind, id)?
         if team || q.has("expected_version") { old.check_version(q)? }
+        if q.has("confirmation") && q.require("confirmation")? != old.text("slug") {
+            fail invalid("Type the current slug to confirm removal.")
+        }
         for w in t.all("work_item") {
             if w.text(if team { "assigned_team_id" } else { "sub_unit_id" }) == id { fail conflict("referenced by work") }
         }
@@ -83,18 +81,21 @@ priv fn teams(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         t.delete(kind, id)?
         return Doc {}
     }
+    let create = q.has("create_only") && q.read<bool>("create_only")?
+    if create && !id.is_empty() { fail invalid("Do not specify an existing record when creating.") }
     let slug = q.require("slug")?
     if !valid_slug(slug) { fail invalid("invalid slug") }
     if (try t.find(kind, "slug", slug)).ok() is .Some(existing) {
-        if id.is_empty() && !team { id = existing.text("id") }
+        if id.is_empty() && !team && !create { id = existing.text("id") }
         else if id != existing.text("id") { fail conflict("duplicate slug") }
     }
     let row = if id.is_empty() { Doc {} } else { t.get(kind, id)? }
     if !team && id.is_empty() && q.has("expected_version") { fail conflict("sub-unit no longer exists") }
     if !id.is_empty() && (team || q.has("expected_version")) { row.check_version(q)? }
     if id.is_empty() { id = t.id(kind) }
-    let _ = q.require(if team { "display_name" } else { "name" })?
-    row.merge(q, "name display_name unit_kind")
+    let label = if team { "display_name" } else { "name" }
+    row.set(label,directory_label(q.require(label)?)?)
+    if !team && q.has("unit_kind") { row.set("unit_kind",directory_label(q.require("unit_kind")?)?) }
     row.set("slug",slug)
     if team { configure_paging_route(mut t,mut row,id,q)? }
     field(kind, t.save(kind, id, row))

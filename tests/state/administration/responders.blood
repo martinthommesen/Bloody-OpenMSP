@@ -1,0 +1,105 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RosterModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MembershipChange { Add, Duplicate, Promote, Remove, DeleteTeam }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ResponderState { Local, Disabled, Withdrawn, Erased, Managed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RosterCase {
+    priv edit: MembershipChange = .Add
+    priv actor: ResponderState = .Local
+    priv stale: bool = false
+    priv admin: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RosterEvent { Mode(MembershipChange), Identity(ResponderState), Version, Authority }
+
+impl verify.Named<RosterEvent> for RosterModel {
+    fn action_name(_m: Self,a: RosterEvent) -> str { std.text.show(a) }
+}
+
+priv fn roster_attempt(s: RosterCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = field("display_name","Support")
+    team.set("slug","support")
+    if s.edit != .Add { team.put("members",field("responder",false)) }
+    match s.actor {
+        .Managed => team.toggle("scim_managed",true)
+        .Disabled => { let _ = t.save("user","responder",field("active",false)) }
+        .Erased => { let _ = t.save("subject","responder",field("is_shredded",true)) }
+        .Withdrawn => {
+            let _ = t.save("subject","responder",Doc {})
+            let _ = t.save("user","responder",field("active",true))
+            t.delete("user","responder")?
+        }
+        .Local => {}
+    }
+    let _ = t.save("team","support",team)
+    if !s.admin { t.who.role = .Operator }
+    let q = field("team_id","support")
+    q.set("idempotency_key","membership")
+    q.number("expected_version",if s.stale { 2 } else { 1 })
+    let op = if s.edit == .DeleteTeam { Operation.DeleteTeam } else { Operation.SetTeamMember }
+    if s.edit == .DeleteTeam { q.set("confirmation","support") }
+    else {
+        q.set("subject_pseudonym_id","responder")
+        if s.edit is .Add | .Duplicate { q.toggle("create_only",true) }
+        if s.edit == .Promote { q.toggle("is_lead",true) }
+        if s.edit == .Remove { q.toggle("remove",true) }
+    }
+    let expected = if !s.admin { 403 }
+        else if s.actor == .Managed || s.stale || s.edit == .Duplicate { 409 }
+        else if s.actor != .Local && (s.edit is .Add | .Promote) { 400 }
+        else { 200 }
+    let before = std.json.encode(t.data)
+    let result = commit_test(mut t,op,q) catch {
+        e => return e.status == expected && before == std.json.encode(t.data)
+    }
+    if expected != 200 { return false }
+    let after = std.json.encode(t.data)
+    let repeat = commit_test(mut t,op,q)?
+    if result.ordered() != repeat.ordered() || after != std.json.encode(t.data) { return false }
+    if s.edit == .DeleteTeam { return t.all("team").is_empty() }
+    let saved = t.get("team","support")?
+    let members = saved.child("members")
+    saved.num("version") == 2 && members.has("responder") == (s.edit != .Remove) &&
+        members.flag("responder") == (s.edit == .Promote)
+}
+
+impl verify.Model<RosterCase,RosterEvent> for RosterModel {
+    fn init(_m: Self,mut out: Vec<RosterCase>) { out.push(RosterCase {}) }
+    fn actions(_m: Self,_s: RosterCase,mut out: Vec<RosterEvent>) {
+        for x in MembershipChange.values() { out.push(.Mode(x)) }
+        for actor in ResponderState.values() { out.push(.Identity(actor)) }
+        out.push(.Version)
+        out.push(.Authority)
+    }
+    fn step(_m: Self,s: RosterCase,a: RosterEvent) -> Option<RosterCase> {
+        let next = s
+        match a {
+            .Mode(x) => next.edit = x
+            .Identity(x) => next.actor = x
+            .Version => next.stale = !s.stale
+            .Authority => next.admin = !s.admin
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RosterCase,mut errors: Vec<verify.FailureId>) {
+        if !(roster_attempt(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RosterAuthority",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: stale, managed and unavailable membership changes fail atomically while obsolete responders can leave" {
+    let spec = verify.spec<RosterModel,RosterCase,RosterEvent>(RosterModel {})
+    let run = spec.try_explore(.{ name:"RosterAuthority",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 100 && run.space.generated_edges() == 1200
+}

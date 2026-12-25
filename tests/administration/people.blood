@@ -1,0 +1,129 @@
+namespace openmsp
+
+priv fn office_roster(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    provide { Web(s.clone()) } {
+        let admin = office_login("admin")?
+        let start = visit(PEOPLE_URI,admin).body_text()?
+        assert start.contains("Sub-units") && start.contains("Organization")
+        let add = office_form(start,"new_team")?
+        let created = office_post(admin,"$add&slug=help&display_name=Help+desk")
+        assert created.status == 303
+        let team = office_record(s,"teams")?
+        let path = created.header("Location") ?? ""
+        assert path.contains(team.require("id")?)
+        let detail = visit(path,admin).body_text()?
+        let invite = office_form(detail,"add_member")?
+        let stale = office_form(detail,"edit_team")?
+        let member = "$invite&subject_pseudonym_id=first&duty=member"
+        assert office_post(admin,member).status == 303
+        assert office_post(admin,member).status == 303
+        assert office_post(admin,"$stale&slug=old&display_name=Stale").status == 409
+        let roster = visit(path,admin).body_text()?
+        let duplicate = office_form(roster,"add_member")?
+        assert office_post(admin,"$duplicate&subject_pseudonym_id=first&duty=lead").status == 409
+        assert office_record(s,"teams")?.num("version") == 2
+        let promote = office_form(roster,"promote")?
+        let drop = office_form(roster,"remove_member")?
+        assert office_post(admin,promote).status == 303
+        assert office_post(admin,drop).status == 409
+        assert office_record(s,"teams")?.child("members").flag("first")
+        let changed = visit(path,admin).body_text()?
+        assert changed.contains("Team lead") && changed.contains("first")
+        assert office_post(admin,office_form(changed,"demote")?).status == 303
+        let current = visit(path,admin).body_text()?
+        assert office_post(admin,office_form(current,"remove_member")?).status == 303
+        assert office_record(s,"teams")?.child("members").fields.is_empty()
+        let edit = office_form(visit(path,admin).body_text()?,"edit_team")?
+        assert office_post(admin,"$edit&slug=support&display_name=Support").status == 303
+        let updated = office_record(s,"teams")?
+        assert updated.text("id") == team.text("id") && updated.text("slug") == "support"
+        let erase = office_form(visit(path,admin).body_text()?,"delete_team")?
+        assert office_post(admin,"$erase&confirmation=help").status == 400
+        assert office_post(admin,"$erase&confirmation=support").status == 303
+        assert test_owner(s,.ListTeams,Doc {})?.items("teams").is_empty()
+
+        let units = "$PEOPLE_URI&tab=units"
+        let new_unit = office_form(visit(units,admin).body_text()?,"new_unit")?
+        let data = "name=Billing&slug=billing&unit_kind=department"
+        assert office_post(admin,"$new_unit&$data").status == 303
+        let active = visit(units,admin).body_text()?
+        let duplicate_unit = office_form(active,"new_unit")?
+        assert office_post(admin,"$duplicate_unit&${data.replace("Billing","Overwrite")}").status == 409
+        let old = office_record(s,"sub_units")?
+        assert old.text("name") == "Billing" && old.num("version") == 1
+        let update = office_form(active,"edit_unit")?
+        let remove = office_form(active,"delete_unit")?
+        assert office_post(admin,"$update&slug=finance&name=Finance&unit_kind=department").status == 303
+        assert office_post(admin,"$remove&confirmation=billing").status == 409
+        let next = office_record(s,"sub_units")?
+        assert next.text("id") == old.text("id") && next.text("name") == "Finance"
+        let fresh = office_form(visit(units,admin).body_text()?,"delete_unit")?
+        assert office_post(admin,"$fresh&confirmation=finance").status == 303
+        assert test_owner(s,.ListSubUnits,Doc {})?.items("sub_units").is_empty()
+    }
+}
+
+test "a lead change rejects older forms and sub-unit creation cannot overwrite a matching slug" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(805)
+        office_roster(office_server()?)?
+    }
+}
+
+test "stale team changes and duplicate sub-unit creation leave the original records unchanged" {
+    let t = trial_tx()
+    let q = field("slug","support")
+    q.set("display_name","Support")
+    let team = commit_test(mut t,.UpsertTeam,q)?.child("team")
+    let add = field("team_id",team.require("id")?)
+    add.set("subject_pseudonym_id","first")
+    add.number("expected_version",team.num("version"))
+    let _ = commit_test(mut t,.SetTeamMember,add)?
+    let before = std.json.encode(t.data)
+    add.toggle("remove",true)
+    let stale = try commit_test(mut t,.SetTeamMember,add)
+    assert stale is .Err(e) && e.status == 409 && std.json.encode(t.data) == before
+    let unit = unit_input("ops","Operations")
+    let _ = save_unit(mut t,unit)?
+    let snapshot = std.json.encode(t.data)
+    unit.toggle("create_only",true)
+    unit.set("name","Unrelated")
+    let duplicate = try save_unit(mut t,unit)
+    assert duplicate is .Err(e) && e.status == 409 && std.json.encode(t.data) == snapshot
+}
+
+test "roster paging preserves the team identity, hides routing settings and shows disabled responders safely" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let id = team.require("id")?
+    let members = Doc {}
+    for i in 10..=35 { members.toggle("person-$i",false) }
+    team.put("members",members)
+    let _ = t.save("team",id,team)
+    let _ = t.save("user","person-35",field("active",false))
+    let q = field("team_id",id)
+    let page = field("page_size",25u64)
+    q.put("member_page",page)
+    let top = commit_test(mut t,.ListTeams,q)?.items("teams")[0]
+    let first = top.child("roster")
+    assert first.items("members").len() == 25 && first.child("page").text("next_page_token") == "25"
+    assert !top.has("members") && !top.has("paging_webhook") && !top.has("paging_webhook_secret_ref_uri")
+    page.number("offset",25)
+    q.put("member_page",page)
+    let last = commit_test(mut t,.ListTeams,q)?.items("teams")[0].child("roster")
+    assert !last.child("page").has("next_page_token") && last.items("members").len() == 1
+    let row = last.items("members")[0]
+    assert row.text("subject_pseudonym_id") == "person-35" && !row.flag("available")
+    t.who.role = .Client
+    let hidden = try commit_test(mut t,.ListTeams,q)
+    assert hidden is .Err(e) && e.status == 403
+    t.who.role = .Admin
+    let member = field("team_id",id)
+    member.number("expected_version",top.num("version"))
+    member.set("subject_pseudonym_id","person-35")
+    member.toggle("is_lead",true)
+    let rejected = try commit_test(mut t,.SetTeamMember,member)
+    assert rejected is .Err(e) && e.status == 400
+    member.toggle("remove",true)
+    assert !commit_test(mut t,.SetTeamMember,member)?.child("team").child("members").has("person-35")
+}

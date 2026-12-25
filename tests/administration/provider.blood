@@ -1,0 +1,124 @@
+namespace openmsp
+
+priv fn provider_roundtrip(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    provide { Web(s.clone()) } {
+        let owner = office_login(TEST_OWNER)?
+        let page = visit(PROVIDER_URI,owner).body_text()?
+        assert page.contains("Provider name") && page.contains("West") && page.contains("Acme")
+        let provider = office_form(page,"provider")?
+        let route = "/app/organizations"
+        assert office_post(owner,"$provider&display_name=Support+Central",route).status == 303
+        let requester = office_login(TEST_CLIENT)?
+        assert visit("/app/queue",requester).body_text()?.contains("Support Central")
+        let admin = office_login("admin")?
+        let settings = visit("$PEOPLE_URI&tab=organization",admin).body_text()?
+        let brand = office_form(settings,"branding")?
+        let edits = "$brand&display_name=Acme&brand_name=Studio&custom_domain=help.acme.test&accent=forest"
+        assert office_post(admin,edits).status == 303
+        let suspend = office_form(visit(PROVIDER_URI,owner).body_text()?,"suspend","acme")?
+        assert office_post(owner,"$suspend&confirmation=west",route).status == 400
+        let blocked = "$suspend&confirmation=acme"
+        assert office_post(owner,blocked,route).status == 303
+        assert office_post(owner,blocked,route).status == 303
+        assert visit("/app/queue",requester).status == 403
+        assert office_post(admin,edits).status == 403
+        assert office_post(admin,"$brand&display_name=Bypass&brand_name=X&accent=teal&custom_domain=").status == 403
+        let list = visit(PROVIDER_URI,owner).body_text()?
+        assert !list.contains("/app/queue?tenant=acme") && list.contains("/app/queue?tenant=west")
+        let resume = office_form(list,"resume","acme")?
+        assert office_post(owner,resume,route).status == 303
+        let resumed = visit("/app/queue",requester)
+        assert resumed.status == 200 && resumed.body_text()?.contains("Studio")
+        assert resumed.body_text()?.contains("data-accent=\"forest\"")
+        let active = office_tenant(s)?
+        assert active.text("status") == "ACTIVE" && active.text("display_name") == "Acme"
+        assert office_tenant(s,"west")?.num("version") == 1
+    }
+}
+
+test "provider selection never silently switches organizations across suspension and resume" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(803)
+        provider_roundtrip(office_server()?)?
+    }
+}
+
+test "the service rejects unknown branding properties, styles, external resources and malformed domain labels" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(804)
+        let s = office_server()?
+        let before = office_tenant(s)?.ordered()
+        for raw in [r#"{"logo_url":"https://other.test/pixel"}"#,r#"{"css":"display:none"}"#,r#"{"accent":"url(external)"}"#,
+            r#"{"custom_domain":"https://other.test"}"#,r#"{"custom_domain":"127.0.0.1"}"#,r#"{"brand_name":["injected"]}"#,r#"{"brand_name":"line\nbreak"}"#] {
+            let q = field("white_label_config",parse(raw)?)
+            q.number("expected_version",1)
+            let result = try test_owner(s,.UpdateTenant,q)
+            assert result is .Err(e) && e.status == 400 && office_tenant(s)?.ordered() == before
+        }
+    }
+}
+
+priv fn office_policy(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let initial = field("autonomy_governance",Governance { incident_recovery:.Supervised })
+    initial.number("expected_version",office_tenant(s)?.num("version"))
+    let _ = test_owner(s,.UpdateTenant,initial)?
+    let path = "$PEOPLE_URI&tab=policy"
+    provide { Web(s.clone()) } {
+        let admin = office_login("admin")?
+        let page = visit(path,admin).body_text()?
+        let form = office_form(page,"policy")?
+        assert page.contains("name=\"incident_recovery\"") && page.contains("value=\"SUPERVISED\" selected")
+        let limits = "tier2_max_impacted_cfs=3&tier3_max_impacted_cfs_per_call=2&tier3_hourly_cfs_blast_budget=4"
+        let timing = "max_jit_duration_secs=600&review_seconds=200&dispatch_seconds=90&lease_seconds=45"
+        let approval = "require_client_production_signoff=true&require_jit_for_msp=false&jit_approval_mode=CLIENT_CUSTOMER_LOCKBOX"
+        let scope = "denied_mcp_tools=k8s.deletePod&protected_resource_uris=sid%3Acfs%3Amonitor"
+        let tier = "default_autonomy_tier=TIER_1_SUPERVISED&min_auto_confidence=0.94&min_tier3_confidence=0.99"
+        let incomplete = "$form&$tier&$limits&$timing&$approval&$scope"
+        let request = "$incomplete&incident_recovery=SUPERVISED"
+        let before = office_tenant(s)?.ordered()
+        assert office_post(admin,incomplete).status == 400
+        assert office_post(admin,"$incomplete&incident_recovery=UNKNOWN").status == 400
+        assert office_post(admin,request.replace("seconds=45","seconds=120")).status == 400
+        assert office_post(admin,request.replace("k8s.deletePod","unknown")).status == 400
+        assert office_post(admin,request.replace("0.94","-0.1")).status == 400
+        assert office_post(admin,request.replace("true","")).status == 400
+        assert office_tenant(s)?.ordered() == before
+        assert office_post(admin,request).status == 303
+        let current = office_tenant(s)?
+        let g = governance(current)?
+        assert current.read<AutonomyTier>("default_autonomy_tier")? == .Supervised
+        assert g.incident_recovery == .Supervised
+        assert g.lease_seconds == 45 && g.require_client_production_signoff && g.min_auto_confidence == 0.94
+        assert g.denied_mcp_tools.contains(.DeletePod) && g.protected_resource_uris.contains("sid:cfs:monitor")
+        let fresh = visit(path,admin).body_text()?
+        assert fresh.contains("k8s.deletePod") && fresh.contains("sid:cfs:monitor")
+        let brand = office_form(visit("$PEOPLE_URI&tab=organization",admin).body_text()?,"branding")?
+        assert office_post(admin,"$brand&display_name=Acme&brand_name=Help&accent=teal&custom_domain=").status == 303
+        assert std.json.encode(governance(office_tenant(s)?)?) == std.json.encode(g)
+    }
+}
+
+test "automation controls enforce the tenant policy contract and survive branding edits" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(806)
+        office_policy(office_server()?)?
+    }
+}
+
+test "requester tenant reads retain portal settings without administrative or identity policy" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(807)
+        let s = office_server()?
+        let person = Principal { role:.Requester,tenant:"acme",actor:"visitor" }
+        let policy = parse(r#"{"expected_version":1,"llm_routing_policy":{"route":"private-route"},"autonomy_governance":{"denied_mcp_tools":["k8s.deletePod"]},"zitadel_org_id":"identity-org","white_label_config":{"brand_name":"Studio"}}"#)?
+        let _ = test_owner(s,.UpdateTenant,policy)?
+        let q = field("tenant_id","acme")
+        let single = run_command(s.path,s.secret,person,.GetTenant,q)?.child("tenant")
+        let list = run_command(s.path,s.secret,person,.ListAuthorizedTenants,q)?.items("tenants")
+        assert list.len() == 1 && list[0].ordered() == single.ordered()
+        assert single.text("id") == "acme" && single.child("white_label_config").text("brand_name") == "Studio"
+        for key in ["llm_routing_policy","autonomy_governance","default_autonomy_tier","zitadel_org_id"] {
+            assert !single.has(key) && office_tenant(s)?.has(key)
+        }
+    }
+}

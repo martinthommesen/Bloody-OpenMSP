@@ -47,6 +47,10 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 | Auditor | Read-only audit |
 | Worker, edge and SCIM | No interactive sign-in |
 
+## Manage an organization
+
+Open **Directory** to set the portal name and color, change approval rules, organize work by sub-unit or manage responders. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the two-role demo and command contracts.
+
 ## Trace one action
 
 **Assign to me** puts the signed-in actor on the current work item. The browser supplies the work reference and the version the operator saw. The application gets the actor from the session.
