@@ -1,0 +1,92 @@
+namespace openmsp
+
+/// Save the full partition between actions. This includes the chain,
+/// anchor rows and receipts, so any write on an idle poll is observable.
+@derive(Copy)
+priv struct SealModel {}
+
+@derive(Eq,Hash)
+priv struct SealState {
+    priv snapshot: str
+    priv incidents: u64 = 0
+    priv business_head: u64 = 0
+    priv covered: u64 = 0
+    priv broken: str = ""
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SealStep { Incident, Poll(u64) }
+
+impl verify.Named<SealStep> for SealModel {
+    fn action_name(_m: Self,a: SealStep) -> str { std.text.show(a) }
+}
+
+priv fn apply_seal_step(s: SealState,action: SealStep) -> SealState fails { Fault } {
+    let t = trial_tx()
+    t.data = std.json.decode<Partition>(s.snapshot) ?? fail conflict("invalid partition")
+    let head = t.seq()
+    let next = s.clone()
+    match action {
+        .Incident => {
+            next.incidents += 1
+            let _ = commit_test(mut t,.CreateWorkItem,audit_incident(next.incidents))?
+            next.business_head = head + 1
+            if t.seq() != next.business_head { fail conflict("expected one business entry") }
+        }
+        .Poll(batch) => {
+            let result = commit_test(mut t,.SealMerkleAnchor,audit_batch(batch))?
+            if s.business_head == s.covered {
+                if !result.flag("no_unanchored_entries") || result.has("anchor") || std.json.encode(t.data) != s.snapshot {
+                    fail conflict("idle poll changed the ledger")
+                }
+                return next
+            }
+            let lo = s.covered + 1
+            let hi = if batch == 0 { s.business_head } else { std.num.min(s.covered + batch,s.business_head) }
+            let anchor = result.read<Doc>("anchor")?
+            if anchor.num("from_seq") != lo || anchor.num("to_seq") != hi || t.seq() != head + 1 {
+                fail conflict("coverage must advance without a gap or overlap")
+            }
+            for seq in [lo,hi] {
+                let proof = commit_test(mut t,.GetMerkleProof,field("tenant_seq",seq))?
+                if !proof.flag("proof_verified") || proof.child("anchor").text("id") != anchor.text("id") {
+                    fail conflict("invalid proof at anchor boundary")
+                }
+            }
+            next.covered = hi
+        }
+    }
+    let chain = commit_test(mut t,.VerifyAuditChain,Doc {})?
+    if !chain.flag("chain_intact") || chain.num("verified_entry_count") != t.seq() ||
+        chain.num("verified_anchor_count") != t.seq() - next.incidents {
+        fail conflict("inconsistent audit counts")
+    }
+    next.snapshot = std.json.encode(t.data)
+    next
+}
+
+impl verify.Model<SealState,SealStep> for SealModel {
+    fn init(_m: Self,mut out: Vec<SealState>) {
+        out.push(SealState { snapshot:std.json.encode(Partition {}) })
+    }
+    fn actions(_m: Self,s: SealState,mut out: Vec<SealStep>) {
+        if s.incidents < 3 { out.push(.Incident) }
+        for batch in 0..=2 { out.push(.Poll(batch)) }
+    }
+    fn step(_m: Self,s: SealState,a: SealStep) -> Option<SealState> {
+        let next = apply_seal_step(s,a) catch {
+            e => SealState { snapshot:s.snapshot.clone(),broken:e.message.clone() }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SealState,mut errors: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() { errors.push(verify.FailureId.invariant("audit coverage",.Custom(s.broken.clone()))) }
+    }
+}
+
+test "model: independent seal polls cover every business change exactly once and stop when caught up" {
+    let spec = verify.spec<SealModel,SealState,SealStep>(SealModel {})
+    let run = spec.try_explore(.{ name:"audit coverage",deadlock:true,max_states:.Some(100) })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 67 && run.space.generated_edges() == 212
+}

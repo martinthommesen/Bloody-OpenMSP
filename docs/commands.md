@@ -35,6 +35,16 @@ For keyed writes, choose a fresh string of 1 to 200 UTF-8 bytes with no surround
 
 Authorization and consistency checks still run. Work records must remain visible. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store currently retains receipts for the life of the partition.
 
+## Drain a tenant's audit backlog
+
+Call `SealMerkleAnchor` as a tenant administrator or owner. Use fresh requests without an `idempotency_key` to observe progress. The [audit handler](../domains/audit.blood) verifies the journal and prior anchors before every poll. An omitted or zero `max_batch_entries` seals all pending entries. A positive limit caps each batch at that many entries, up to 100,000.
+
+Each anchor covers the inclusive range `from_seq` through `to_seq` starting immediately after its predecessor. The target is the latest tenant change outside the `anchor` collection, including secondary writes. Writing an anchor adds a journal record. A tail of only those records returns `no_unanchored_entries: true` without another write. The next tenant change brings those records into range. The journal head can therefore exceed the last covered sequence while the job is idle.
+
+Suppose an incident creates entry 1 and its anchor creates entry 2. A second incident at sequence 3 makes both 2 and 3 pending. With a one-entry limit, two polls cover 2 and then 3. The next poll is idle. Large batches reduce the number of anchor records carried into the next run.
+
+Use `ListMerkleAnchors` to inspect the ranges, `GetMerkleProof` with a covered `tenant_seq` to verify inclusion and `VerifyAuditChain` to check the entire journal and saved anchors. The [local integrity guarantees](architecture.md#trade-offs) still depend on the application's key and store.
+
 ## Rename a tenant sub-unit
 
 Use `ListSubUnits` to find the stable ID and revision. Pass `sub_unit_id`, the target `slug`, `name` and `expected_version` to `UpsertSubUnit`. A different owner of the requested slug or a stale revision returns 409 and preserves both rows. Include `expected_version` on `DeleteSubUnit` to reject a stale deletion.
