@@ -1,0 +1,90 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecoveryDecisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum VerificationCase { Independent, Requester, Planner, Dispatcher, Operator, OldWork, OldAction, WrongTarget, NewSignal, MissingKey, MissingProof, Cancelled }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecoveryDecisionCase {
+    priv change: VerificationCase = .Independent
+    priv edge: bool = false
+    priv pending: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecoveryDecisionStep { Edge, Pending, Edit(VerificationCase) }
+
+impl verify.Named<RecoveryDecisionStep> for RecoveryDecisionModel {
+    fn action_name(_m: Self,a: RecoveryDecisionStep) -> str { std.text.show(a) }
+}
+
+
+priv fn verified_confirmation(s: RecoveryDecisionCase) -> bool fails { Fault } {
+    let t = waiting_recovery(s.edge,s.pending)?
+    let q = confirmation(t)
+    let action = t.all("action")[0].clone()
+    match s.change {
+        .Requester => t.who.actor = "ada"
+        .Planner => t.who.actor = "planner"
+        .Dispatcher => t.who.actor = if s.edge { "west" } else { "worker" }
+        .Operator => t.who.role = .Operator
+        .OldWork => q.number("expected_work_version",1)
+        .OldAction => q.number("expected_version",1)
+        .WrongTarget => q.set("target_uri","sid:other")
+        .NewSignal => { let _ = raise_condition(mut t,"new observation")? }
+        .MissingKey => q.remove("idempotency_key")
+        .MissingProof => q.remove("evidence_reference")
+        .Cancelled => {
+            let cancel = field("agent_execution_id",action.text("agent_execution_id"))
+            cancel.number("expected_version",1)
+            let _ = commit_test(mut t,.CancelAgentExecution,cancel)?
+        }
+        .Independent => {}
+    }
+    let c = ViewContext { person:t.who.clone(),page:.Automation,tenant:"acme",organization:"Acme",
+        now:t.now,csrf:"token",action_key:"recovery",query:Doc {} }
+    let current = t.get("action",action.require("id")?)?
+    let details = recovery_panel(c,current)?
+    let expected = !(s.change is .Requester | .Planner | .Dispatcher | .Operator | .Cancelled)
+    if details.as_str().contains("name='observed_revision'") != expected { return false }
+    let before = std.json.encode(t.data)
+    let result = commit_test(mut t,.ConfirmIncidentRecovery,q) catch {
+        e => return s.change != .Independent && e.status >= 400 && e.status < 500 && before == std.json.encode(t.data)
+    }
+    if s.change != .Independent || result.child("action").child("recovery").text("status") != "RESOLVED" { return false }
+    let done = std.json.encode(t.data)
+    let again = commit_test(mut t,.ConfirmIncidentRecovery,q)?
+    if again.child("action").ordered() != result.child("action").ordered() || std.json.encode(t.data) != done { return false }
+    if recovery_panel(c,t.all("action")[0])?.as_str().contains("name='observed_revision'") { return false }
+    verify_journal(t).flag("chain_intact") && t.all("work_item")[0].text("lifecycle_state") == "RESOLVED"
+}
+
+impl verify.Model<RecoveryDecisionCase,RecoveryDecisionStep> for RecoveryDecisionModel {
+    fn init(_m: Self,mut out: Vec<RecoveryDecisionCase>) { out.push(RecoveryDecisionCase {}) }
+    fn actions(_m: Self,_s: RecoveryDecisionCase,mut out: Vec<RecoveryDecisionStep>) {
+        out.push(.Edge)
+        out.push(.Pending)
+        for change in VerificationCase.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: RecoveryDecisionCase,a: RecoveryDecisionStep) -> Option<RecoveryDecisionCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .Pending => next.pending = !s.pending
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecoveryDecisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(verified_confirmation(s) ?? false) { errors.push(verify.FailureId.invariant("RecoveryDecision",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: the trace offers independent confirmation and every stale or incomplete decision leaves the incident intact" {
+    let spec = verify.spec<RecoveryDecisionModel,RecoveryDecisionCase,RecoveryDecisionStep>(RecoveryDecisionModel {})
+    let run = spec.try_explore(.{ name:"RecoveryDecision",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

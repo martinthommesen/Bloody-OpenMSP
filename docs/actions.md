@@ -2,6 +2,8 @@
 
 An execution gathers evidence for one ticket. A worker proposes a tool, a typed input and an optional confidence. OpenMSP decides whether to refuse, wait for a person or allow automatic dispatch. A vote never carries a worker credential. A single durable action moves from review to one tenant-bound worker or edge zone.
 
+A tool can resolve its incident only through a [reviewed recovery](recovery.md) that pins the current work and alarms.
+
 ## Try a supervised change
 
 Use an empty, private database with `OPENMSP_DB` and `OPENMSP_SECRET` as described in [setup](../README.md#try-a-private-local-database). Stop before creating a tenant. These commands require `jq`. The local operator plays both requester and proposer. The example uses synthetic targets. It cannot send a remote change without an independently configured worker.

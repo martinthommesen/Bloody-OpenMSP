@@ -1,0 +1,117 @@
+namespace openmsp
+
+/// Execution and restoration are separate facts. A connector receipt
+/// without a verified target revision can never resolve work.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum RecoveryMode { Disabled, Supervised, Automatic }
+
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum RecoveryFinding { Converged, WaitingChange }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct RecoveryObservation {
+    pub status: RecoveryFinding
+    pub target_uri: str
+    pub reference: str
+}
+
+@derive(Copy, Eq, Show, std.Json, std.Variants)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum RecoveryStatus {
+    Planned, Reported, WaitingChange, NeedsVerification, Resolved, Blocked, Abandoned
+}
+
+@derive(Eq,std.Json)
+priv struct AlarmPin {
+    pub id: str
+    pub version: u64
+}
+
+@derive(std.Json)
+priv struct RecoveryPlan {
+    pub status: RecoveryStatus = .Planned
+    pub target_uri: str
+    pub work_version: u64
+    pub alarms: Vec<AlarmPin>
+    pub mode: RecoveryMode
+}
+
+priv fn recovery_alarms(t: Tx,id: str,target: str) -> Vec<AlarmPin> fails { Fault } {
+    let pins: Vec<AlarmPin> = []
+    for a in t.all("alarm") {
+        if a.text("work_item_id") != id || a.text("alarm_state") == "CLEARED" { continue }
+        if canonical(t,a.require("affected_resource_uri")?) != target { fail conflict("incident spans multiple resources") }
+        pins.push(AlarmPin { id:a.require("id")?,version:a.read<u64>("version")? })
+    }
+    pins.sort_by { a,b => a.id.cmp(b.id) }
+    pins
+}
+
+priv fn recovery_work(t: Tx,id: str,version: u64,target: str) -> Doc fails { Fault } {
+    let work = t.get("work_item",id)?
+    let current = lifecycle(work)?
+    if current.kind != .TroubleTicket || current.state.terminal() || version == 0 || work.num("version") != version {
+        fail conflict("recovery requires the current version of an active incident")
+    }
+    if canonical(t,work.require("primary_resource_uri")?) != target { fail conflict("incident target changed") }
+    work
+}
+
+/// A recovery changes a whole incident. Keep its execution dedicated and
+/// serialize it with other mutations to this work, even from another run.
+/// Diagnosing the same incident in a separate read-only run stays possible.
+priv fn reserve_recovery(t: Tx,action: Doc,recovery: bool,tool: AgentTool) fails { Fault } {
+    let work_id = action.require("work_item_id")?
+    let execution_id = action.require("agent_execution_id")?
+    for existing in t.all("action") {
+        if (!recovery && !existing.has("recovery")) || existing.text("work_item_id") != work_id { continue }
+        let status = action_status(existing,t.now)?
+        let live = match status {
+            .Pending | .Ready | .Leased | .Review => true
+            .Succeeded => existing.has("recovery") &&
+                (existing.read<RecoveryPlan>("recovery")?.status is .Reported | .NeedsVerification | .WaitingChange)
+            .Cancelled | .Expired | .Rejected | .Failed => false
+        }
+        if !live { continue }
+        if existing.text("agent_execution_id") == execution_id ||
+            (tool.risk() != .Read && existing.read<AgentTool>("mcp_tool_name")?.risk() != .Read) {
+            fail conflict("finish or cancel the outstanding incident action before proposing this change")
+        }
+    }
+}
+
+priv fn plan_recovery(t: Tx,mut action: Doc,input: ActionInput,tool: AgentTool,mode: RecoveryMode) fails { Fault } {
+    reserve_recovery(t,action,input.recover_incident_version.is_some(),tool)?
+    let .Some(version) = input.recover_incident_version else { return }
+    if mode == .Disabled { fail denied() }
+    if input.target_uris.len() != 1 || !(tool is .RollbackPull | .RevertMerge | .RollbackRevision |
+        .ScaleDeployment | .ScaleWorkload | .Restart | .Undo | .DeletePod) {
+        fail invalid("select one incident target and a recovery tool")
+    }
+    let target = input.target_uris[0].clone()
+    let id = action.require("work_item_id")?
+    let _ = recovery_work(t,id,version,target)?
+    let alarms = recovery_alarms(t,id,target)?
+    action.put("recovery",RecoveryPlan { target_uri:target,work_version:version,alarms,mode })
+}
+
+priv fn check_recovery(t: Tx,action: Doc,input: ActionInput) fails { Fault } {
+    if !action.has("recovery") {
+        if input.recover_incident_version.is_some() { fail conflict("unbound recovery intent") }
+        return
+    }
+    let plan = action.read<RecoveryPlan>("recovery")?
+    let id = action.require("work_item_id")?
+    let mode = governance(t.settings()?)?.incident_recovery
+    if mode == .Disabled || mode != plan.mode { fail conflict("recovery authority changed") }
+    let .Some(version) = input.recover_incident_version else { fail conflict("recovery intent removed") }
+    if input.target_uris.len() != 1 || input.target_uris[0] != plan.target_uri ||
+        (plan.status != .WaitingChange && version != plan.work_version) {
+        fail conflict("recovery proposal changed")
+    }
+    let _ = recovery_work(t,id,plan.work_version,plan.target_uri)?
+    if recovery_alarms(t,id,plan.target_uri)? != plan.alarms { fail conflict("active alarms changed") }
+}

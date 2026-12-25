@@ -1,0 +1,99 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecoveryExclusionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecoverySlot { Pending, Ready, Leased, Reported, Lost, Verifying, Cancelled, Abandoned, Failed, Rejected, Expired }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecoveryExclusionCase {
+    priv change: RecoverySlot = .Pending
+    priv edge: bool = false
+    priv mutation: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecoveryExclusionStep { Edge, Mutation, Edit(RecoverySlot) }
+
+impl verify.Named<RecoveryExclusionStep> for RecoveryExclusionModel {
+    fn action_name(_m: Self,a: RecoveryExclusionStep) -> str { std.text.show(a) }
+}
+
+
+priv fn recovery_excluded(s: RecoveryExclusionCase) -> bool fails { Fault } {
+    let t = short_recovery(s.edge)?
+    if s.change is .Verifying | .Abandoned {
+        t = waiting_recovery(s.edge,true)?
+    } else if s.change is .Pending | .Expired | .Rejected {
+        t.who = Principal { tenant:"acme",actor:"planner",role:.Worker }
+        let request = request_recovery(t)
+        let offer = commit_test(mut t,.EvaluateAgentAction,request)?
+        if s.change == .Expired { t.now = t.all("action")[0].time("expires_at")? }
+        if s.change == .Rejected {
+            t.who = Principal { tenant:"acme",actor:"reviewer",role:.Admin }
+            let vote = t.get("approval",offer.require("approval_request_id")?)?
+            let _ = decide_action(mut t,vote,false)?
+        }
+    } else if s.change is .Ready | .Cancelled {
+        let _ = admit_recovery(mut t)?
+    } else {
+        let lease = recovery_lease(mut t,s.edge)?
+        if s.change == .Lost { t.now = t.all("action")[0].num("leased_until") }
+        if s.change is .Reported | .Failed {
+            let q = recovery_evidence(lease,"CONVERGED")
+            if s.change == .Failed {
+                q.put("receipt",ToolReceipt { agent_action_id:lease.require("agent_action_id")?,outcome:.Failed,evidence_reference:"err-1" })
+            }
+            let _ = commit_test(mut t,if s.edge { .CompleteEdgeTask } else { .ReportAgentAction },q)?
+        }
+    }
+    t.who = Principal { tenant:"acme",actor:"oncall",role:.Admin }
+    if s.change is .Abandoned | .Cancelled {
+        let cancel = field("agent_execution_id",t.all("execution")[0].text("id"))
+        cancel.number("expected_version",t.all("execution")[0].num("version"))
+        let _ = commit_test(mut t,.CancelAgentExecution,cancel)?
+    }
+    let start = field("work_item_id","INC-1")
+    let execution = commit_test(mut t,.CreateAgentExecution,start)?.child("execution")
+    let request = if s.mutation { proposal(t,"sid:db") } else { request_recovery(t) }
+    request.set("agent_execution_id",execution.require("id")?)
+    request.set("idempotency_key","new-operation")
+    t.who = Principal { actor:"second",tenant:"acme",role:.Worker }
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,.EvaluateAgentAction,request)
+    if s.change is .Cancelled | .Abandoned | .Rejected | .Expired | .Failed {
+        let offer = result.ok() ?? return false
+        return offer.has("agent_action_id") && t.all("action").len() == 2
+    }
+    if result is .Err(fault) { return fault.status == 409 && before == std.json.encode(t.data) }
+    false
+}
+
+impl verify.Model<RecoveryExclusionCase,RecoveryExclusionStep> for RecoveryExclusionModel {
+    fn init(_m: Self,mut out: Vec<RecoveryExclusionCase>) { out.push(RecoveryExclusionCase {}) }
+    fn actions(_m: Self,_s: RecoveryExclusionCase,mut out: Vec<RecoveryExclusionStep>) {
+        out.push(.Edge)
+        out.push(.Mutation)
+        for change in RecoverySlot.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: RecoveryExclusionCase,a: RecoveryExclusionStep) -> Option<RecoveryExclusionCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .Mutation => next.mutation = !s.mutation
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecoveryExclusionCase,mut errors: Vec<verify.FailureId>) {
+        if !(recovery_excluded(s) ?? false) { errors.push(verify.FailureId.invariant("RecoveryExclusion",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an incident permits one recovery until the outcome is settled" {
+    let spec = verify.spec<RecoveryExclusionModel,RecoveryExclusionCase,RecoveryExclusionStep>(RecoveryExclusionModel {})
+    let run = spec.try_explore(.{ name:"RecoveryExclusion",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 44 && run.space.generated_edges() == 572
+}
