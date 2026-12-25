@@ -1,0 +1,163 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SchedulingAccess {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SchedulingViewer { Owner, Admin, Operator, Client, Requester, Auditor, Foreign }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SchedulingRevision { Current, Stale, Malformed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SchedulingCase {
+    priv action: PlanAction = .SaveRotation
+    priv viewer: SchedulingViewer = .Admin
+    priv revision: SchedulingRevision = .Current
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SchedulingStep { Choose(PlanAction), Switch(SchedulingViewer), Submit(SchedulingRevision) }
+
+impl verify.Named<SchedulingStep> for SchedulingAccess {
+    fn action_name(_m: Self,a: SchedulingStep) -> str { std.text.show(a) }
+}
+
+priv fn scheduling_actor(viewer: SchedulingViewer) -> Principal {
+    let role = match viewer {
+        .Owner => Role.Owner
+        .Admin | .Foreign => Role.Admin
+        .Operator => Role.Operator
+        .Client => Role.Client
+        .Requester => Role.Requester
+        .Auditor => Role.Auditor
+    }
+    let tenant = match viewer { .Owner => "*", .Foreign => "other", _ => "acme" }
+    Principal { tenant,role,actor:"sam" }
+}
+
+priv fn example_rotation(mut t: Tx,team: str) -> Doc fails { Fault } {
+    let q = parse(r#"{"name":"Ops","iana_timezone":"UTC","layers":[{"participant_pseudonym_ids":["sam","pat"],"rotation_interval_hours":24,"handoff_hour_local":8}]}"#)?
+    q.set("team_id",team)
+    commit_test(mut t,.UpsertOnCallSchedule,q)?.child("schedule")
+}
+
+priv fn example_escalation(mut t: Tx,team: str) -> Doc fails { Fault } {
+    let q = parse(r#"{"name":"Ops","steps":[{"target_kind":"subject","target_id":"sam"}],"repeat_cycles":1,"final_step_timeout_seconds":65}"#)?
+    q.set("team_id",team)
+    commit_test(mut t,.UpsertEscalationPolicy,q)?.child("policy")
+}
+
+priv fn scheduling_form(mut t: Tx,action: PlanAction) -> Doc fails { Fault } {
+    let team = commit_test(mut t,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Desk"}"#)?)?.child("team").require("id")?
+    let form = match action {
+        .SaveRotation | .RemoveRotation => plan_fields(.Rotations,example_rotation(mut t,team)?)?
+        .SaveEscalation | .RemoveEscalation => plan_fields(.Escalations,example_escalation(mut t,team)?)?
+        .SaveCalendar | .RemoveCalendar => {
+            let q = parse(r#"{"name":"Hours","iana_timezone":"UTC"}"#)?
+            plan_fields(.Calendars,commit_test(mut t,.UpsertBusinessCalendar,q)?.child("calendar"))?
+        }
+        .SaveTarget | .RemoveTarget => {
+            let q = parse(r#"{"name":"Urgent","target_rules":[{"response_target_secs":75}],"valid_until":"2027-02-01T00:00:00Z"}"#)?
+            plan_fields(.Targets,commit_test(mut t,.UpsertSlaPolicy,q)?.child("sla_policy"))?
+        }
+        .SaveOverride | .RemoveOverride => {
+            let id = example_rotation(mut t,team)?.require("id")?
+            let fields = parse(r#"{"responder":"Pat","starts_at":"2027-01-15T08:00","ends_at":"2027-01-15T16:00","version":"1"}"#)?
+            fields.set("id",id)
+            if action == .RemoveOverride {
+                let override = parse(r#"{"responder_pseudonym_id":"Pat","starts_at":1800000000,"ends_at":1800003600,"expected_schedule_version":1}"#)?
+                override.set("schedule_id",id)
+                let result = commit_test(mut t,.CreateOnCallOverride,override)?
+                fields.set("id",result.child("override").require("id")?)
+                fields.set("version","2")
+            }
+            fields
+        }
+        .SendPage => {
+            let policy = example_escalation(mut t,team)?.require("id")?
+            let _ = commit_test(mut t,.CreateWorkItem,parse(r#"{"title":"Incident","kind":"TROUBLE_TICKET"}"#)?)?
+            let fields = field("route","${policy}.1.1")
+            fields.set("summary","Page")
+            fields.set("work_item_id","INC-1")
+            fields
+        }
+    }
+    form.put("action",action)
+    form.set("name","Edited")
+    form.set("tenant","acme")
+    form
+}
+
+priv fn issue_scheduling_form(mut t: Tx,form: Doc) -> Doc fails { Fault } {
+    let tenant = workspace_scope(t.who,form,.OnCall)?
+    let command = plan_command(t.who,form)?
+    let q = command.input.clone()
+    q.set("tenant_id",tenant)
+    q.set("idempotency_key","plan")
+    commit_test(mut t,command.operation,q)?
+}
+
+priv fn check_scheduling_access(s: SchedulingCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let form = scheduling_form(mut t,s.action)?
+    if s.revision != .Current {
+        let version = if s.revision == .Stale { "9" } else { "1.5" }
+        if s.action == .SendPage { form.set("route",form.text("route").replace(".1.1",".$version.1")) }
+        else { form.set("version",version) }
+    }
+    t.who = scheduling_actor(s.viewer)
+    let allowed = (s.viewer is .Owner | .Admin) || (s.action == .SendPage && (s.viewer is .Operator | .Client))
+    let before = std.json.encode(t.data)
+    let result = try issue_scheduling_form(mut t,form)
+    if !allowed || s.revision != .Current {
+        if result.is_ok() || std.json.encode(t.data) != before { return false }
+        let error = result.err() ?? return false
+        return error.status == (if !allowed { 403u64 } else if s.revision == .Stale { 409u64 } else { 400u64 })
+    }
+    let first = result?
+    let after = std.json.encode(t.data)
+    let replay = issue_scheduling_form(mut t,form)?
+    if after == before || first.ordered() != replay.ordered() || after != std.json.encode(t.data) { return false }
+    match s.action {
+        .SaveRotation => first.child("schedule").text("name") == "Edited"
+        .SaveEscalation => first.child("policy").text("name") == "Edited"
+        .SaveCalendar => first.child("calendar").text("name") == "Edited"
+        .SaveTarget => first.child("sla_policy").text("name") == "Edited" && first.child("sla_policy").text("page_at") == "urgent"
+        .SaveOverride => first.child("override").text("responder_pseudonym_id") == "Pat"
+        .SendPage => first.child("page").text("current_responder_pseudonym_id") == "sam"
+        .RemoveOverride => t.all("coverage").is_empty()
+        .RemoveRotation => t.all("schedule").is_empty()
+        .RemoveEscalation => t.all("policy").is_empty()
+        .RemoveCalendar => t.all("calendar").is_empty()
+        .RemoveTarget => t.all("sla_policy").is_empty()
+    }
+}
+
+impl verify.Model<SchedulingCase,SchedulingStep> for SchedulingAccess {
+    fn init(_m: Self,mut out: Vec<SchedulingCase>) { out.push(SchedulingCase {}) }
+    fn actions(_m: Self,_s: SchedulingCase,mut out: Vec<SchedulingStep>) {
+        for a in PlanAction.values() { out.push(.Choose(a)) }
+        for viewer in SchedulingViewer.values() { out.push(.Switch(viewer)) }
+        for revision in SchedulingRevision.values() { out.push(.Submit(revision)) }
+    }
+    fn step(_m: Self,s: SchedulingCase,a: SchedulingStep) -> Option<SchedulingCase> {
+        let next = s
+        match a {
+            .Choose(value) => next.action = value
+            .Switch(value) => next.viewer = value
+            .Submit(value) => next.revision = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SchedulingCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_scheduling_access(s) ?? false) { errors.push(verify.FailureId.invariant("SchedulingAccess",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: schedule and paging forms authorize the actor, keep the reviewed version and replay exactly once" {
+    let spec = verify.spec<SchedulingAccess,SchedulingCase,SchedulingStep>(SchedulingAccess {})
+    let run = spec.try_explore(.{name:"SchedulingAccess",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 231 && run.space.generated_edges() == 4851
+}

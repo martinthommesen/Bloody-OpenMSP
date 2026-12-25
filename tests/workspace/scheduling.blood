@@ -1,0 +1,205 @@
+namespace openmsp
+
+priv const PLAN_DESK: str = "/app/on-call?tenant=acme"
+
+priv fn planning_fixture() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/workspace/plans.db")?
+    s.keys.insert("operator-login",Principal { actor:"lee",role:.Operator,tenant:"acme" })
+    s.keys.insert("client-login",Principal { actor:"sam",role:.Client,tenant:"acme" })
+    let _ = test_owner(s,.UpsertTeam,parse(r#"{"slug":"net","display_name":"Network"}"#)?)?
+    s
+}
+
+priv fn planner_body(page: str, fields: str) -> str fails { Fault } {
+    let form = page.split("id=\"planner-form\"").get(1) ?? fail missing("schedule editor")
+    let csrf = hidden_value(form,"csrf")?
+    let action = hidden_value(form,"action")?
+    let key = hidden_value(form,"action_key")?
+    let id = hidden_value(form,"id") ?? ""
+    let version = hidden_value(form,"version") ?? ""
+    "tenant=acme&csrf=$csrf&action=$action&action_key=$key&id=$id&version=$version&$fields"
+}
+
+priv fn plan_post(body: str, cookie: str) -> http.TestRes needs { http.App } {
+    http.call_req(form_request("/app/on-call",body,cookie))
+}
+
+priv fn plan_login(token: str) -> str needs { http.App } fails { Fault } {
+    form_cookie(http.call_req(form_request("/login","key=$token")))?
+}
+
+priv fn plan_team(s: Server) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    test_owner(s,.ListTeams,Doc {})?.items("teams")[0].require("id")?
+}
+
+priv fn rotation_form(team: str) -> str {
+    "name=Desk+rotation&team_id=$team&iana_timezone=UTC&rows=1&r0_members=Lee%0D%0AJo&r0_hours=24&r0_handoff=8&r0_start=2027-01-15T08%3A00"
+}
+
+test "workspace rotation handoffs and temporary cover preserve scope and reject stale changes" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = planning_fixture()?
+        let team = plan_team(s)?
+        provide { Web(s.clone()) } {
+            let owner = plan_login(TEST_OWNER)?
+            let responder = plan_login("operator-login")?
+            let requester = plan_login(TEST_CLIENT)?
+            let plans = "$PLAN_DESK&tab=rotations"
+            let setup = "$plans&edit=new"
+            let desk = visit(PLAN_DESK,owner).body_text()?
+            assert desk.contains("Rotations") && desk.contains("Escalations") && desk.contains("Calendars") && desk.contains("SLA policies")
+            assert visit(plans,requester).status == 403 && visit(setup,responder).status == 403
+            let page = visit(setup,owner).body_text()?
+            assert page.contains("Network") && page.contains("Handoff") && !page.contains("participant_pseudonym_ids")
+            let create = planner_body(page,rotation_form(team))?
+            let posted = plan_post(create,owner)
+            assert posted.status == 303 && posted.header("location") == .Some(plans)
+            assert plan_post(create,owner).status == 303
+            assert plan_post(create.replace("Desk","Other"),owner).status == 409
+            let saved = test_owner(s,.ListOnCallSchedules,Doc {})?.items("schedules")
+            assert saved.len() == 1
+            let members = saved[0].items("layers")[0].strings("participant_pseudonym_ids")
+            assert members.len() == 2 && members[0] == "Lee" && members[1] == "Jo"
+            let id = saved[0].require("id")?
+            let edit = visit("$plans&edit=$id",owner).body_text()?
+            assert edit.contains("Desk rotation") && edit.contains("Lee") && edit.contains("Jo")
+            let preview = visit("$PLAN_DESK&at=2027-01-16T08%3A00",responder).body_text()?
+            assert preview.contains("Primary") && preview.contains("Jo") && preview.contains("Lee")
+            let view = visit(plans,responder).body_text()?
+            assert view.contains("Desk rotation") && !view.contains("Add override") && !view.contains("New rotation")
+            let form = visit("$plans&cover=$id",owner).body_text()?
+            let data = "responder=Riley&starts_at=2027-01-15T07%3A00&ends_at=2027-01-15T10%3A00&reason=Training"
+            let cover = planner_body(form,data)?
+            assert plan_post(cover,owner).status == 303
+            let covered = test_owner(s,.ResolveCurrentOnCall,Doc {})?.items("responders")[0]
+            assert covered.text("primary_responder_pseudonym_id") == "Riley" && covered.flag("active_override")
+            assert visit(PLAN_DESK,responder).body_text()?.contains("Riley")
+            assert plan_post(planner_body(edit,rotation_form(team))?,owner).status == 409
+            let latest = visit(plans,owner).body_text()?
+            assert latest.contains("Training") && latest.contains("Remove override")
+            let override_id = test_owner(s,.ListOnCallOverrides,Doc {})?.items("overrides")[0].require("id")?
+            let csrf = hidden_value(latest,"csrf")?
+            let remove = "tenant=acme&csrf=$csrf&action=remove_override&action_key=remove&id=$override_id&version=2"
+            assert plan_post(remove,owner).status == 303
+            let uncovered = test_owner(s,.ResolveCurrentOnCall,Doc {})?.items("responders")[0]
+            assert uncovered.text("primary_responder_pseudonym_id") == "Lee" && !uncovered.flag("active_override")
+            let stale = "tenant=acme&csrf=$csrf&action=remove_rotation&action_key=stale&id=$id&version=1"
+            assert plan_post(stale,owner).status == 409
+            assert plan_post(stale.replace("version=1","version=3"),owner).status == 303
+            assert test_owner(s,.ListOnCallSchedules,Doc {})?.items("schedules").is_empty()
+        }
+    }
+}
+
+test "workspace escalation authoring uses an ordered draft and pins page destinations to reviewed versions" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = planning_fixture()?
+        let team = plan_team(s)?
+        let _ = test_owner(s,.CreateWorkItem,parse(r#"{"kind":"TROUBLE_TICKET","title":"Router offline"}"#)?)?
+        provide { Web(s.clone()) } {
+            let owner = plan_login(TEST_OWNER)?
+            let responder = plan_login("operator-login")?
+            let rotation = visit("$PLAN_DESK&tab=rotations&edit=new",owner).body_text()?
+            assert plan_post(planner_body(rotation,rotation_form(team))?,owner).status == 303
+            let schedule = test_owner(s,.ListOnCallSchedules,Doc {})?.items("schedules")[0].require("id")?
+            let plans = "$PLAN_DESK&tab=escalations"
+            let edit = visit("$plans&edit=new",owner).body_text()?
+            assert edit.contains("Desk rotation") && edit.contains("Team lead")
+            let inputs = "name=Core+pages&team_id=$team&r0_target=schedule.$schedule&repeat_cycles=1&final=5&final_unit=minutes&auto_priority=0"
+            let draft = plan_post(planner_body(edit,"$inputs&rows=1&append=1")?,owner)
+            assert draft.status == 200
+            let more = draft.body_text()?
+            assert more.contains("Core pages") && more.contains("r1_target")
+            assert test_owner(s,.ListEscalationPolicies,Doc {})?.items("policies").is_empty()
+            let payload = "$inputs&rows=2&r1_target=subject&r1_subject=Taylor&r1_delay=2&r1_delay_unit=minutes"
+            let saved = plan_post(planner_body(more,payload)?,owner)
+            assert saved.status == 303 && saved.header("location") == .Some(plans)
+            let policy = test_owner(s,.ListEscalationPolicies,Doc {})?.items("policies")[0]
+            let steps = policy.read<Vec<EscalationStep>>("steps")?
+            assert steps.len() == 2 && steps[0].target_kind == .Schedule && steps[0].target_id == schedule
+            assert steps[1].target_kind == .Subject && steps[1].target_id == "Taylor" && steps[1].delay_seconds == 120
+            let id = policy.require("id")?
+            let desk = visit(PLAN_DESK,responder).body_text()?
+            assert desk.contains("Send page") && desk.contains("Core pages")
+            let trigger = planner_body(desk,"route=${id}.1.1&work_item_id=INC-1&summary=Routing+failure")?
+            assert plan_post(trigger.replace("${id}.1.1","${id}.2.1"),responder).status == 409
+            assert plan_post(trigger,responder).status == 303
+            let page = test_owner(s,.ListIncidentPages,Doc {})?.items("pages")[0]
+            assert page.text("current_responder_pseudonym_id") == "Lee" && page.num("pinned_policy_version") == 1
+            std.sim.ClockCtrl.advance(120000000000)
+            let _ = test_owner(s,.Tick,Doc {})?
+            let advanced = visit(PLAN_DESK,responder).body_text()?
+            assert advanced.contains("Taylor") && advanced.contains("Routing failure") && advanced.contains("Acknowledge")
+            let csrf = hidden_value(advanced,"csrf")?
+            let page_id = page.require("id")?
+            assert plan_post("tenant=acme&csrf=$csrf&action=ack&action_key=ok&id=$page_id&version=2",responder).status == 303
+            let after = visit(PLAN_DESK,responder).body_text()?
+            assert after.contains("Acknowledged") && after.contains("Resolve")
+        }
+    }
+}
+
+test "workspace business hours and service targets drive real priorities, pauses and deadlines" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = planning_fixture()?
+        provide { Web(s.clone()) } {
+            let owner = plan_login(TEST_OWNER)?
+            let client = plan_login("client-login")?
+            let calendars = "$PLAN_DESK&tab=calendars"
+            let targets = "$PLAN_DESK&tab=targets"
+            let form = visit("$calendars&edit=new",owner).body_text()?
+            assert form.contains("Monday") && form.contains("Holidays") && !form.contains("weekly_windows_json")
+            let opening = "name=Desk+hours&iana_timezone=UTC&rows=1&r0_day1=on&r0_day5=on&r0_start=09%3A00&r0_end=17%3A00&holidays=2027-01-18"
+            let input = planner_body(form,opening)?
+            assert plan_post(input.replace("2027-01-18","2027-01-32"),owner).status == 400
+            assert test_owner(s,.ListBusinessCalendars,Doc {})?.items("calendars").is_empty()
+            let created = plan_post(input,owner)
+            assert created.status == 303 && created.header("location") == .Some(calendars)
+            let hours = test_owner(s,.ListBusinessCalendars,Doc {})?.items("calendars")[0]
+            let id = hours.require("id")?
+            assert hours.strings("holiday_iso_dates").contains("2027-01-18")
+            let edited = visit("$calendars&edit=$id",owner).body_text()?
+            assert edited.contains("2027-01-18") && edited.contains("09:00") && edited.contains("17:00")
+            let read = visit(calendars,client).body_text()?
+            assert read.contains("Desk hours") && !read.contains("New calendar")
+            assert visit("$targets&edit=new",client).status == 403
+            let csrf = hidden_value(read,"csrf")?
+            assert plan_post("tenant=acme&csrf=$csrf&action=save_calendar&action_key=forbidden&$opening",client).status == 403
+            let policy = visit("$targets&edit=new",owner).body_text()?
+            assert policy.contains("Desk hours") && policy.contains("First response") && policy.contains("Resolution")
+            let settings = "name=Priority+service&calendar_id=$id&tier_code=Fast&default_for_new_work=on&page_at=urgent&pause_HELD=on&pause_WAITING_CUSTOMER=on&rows=2"
+            let normal = "r0_kind=&r0_priority=0&r0_response=60&r0_response_unit=minutes&r0_resolution=8&r0_resolution_unit=hours"
+            let urgent = "r1_kind=TROUBLE_TICKET&r1_priority=1&r1_response=15&r1_response_unit=minutes&r1_resolution=2&r1_resolution_unit=hours"
+            let create = planner_body(policy,"$settings&$normal&$urgent")?
+            assert plan_post(create.replace("r1_response=15","r1_response=1.5"),owner).status == 400
+            let result = plan_post(create,owner)
+            assert result.status == 303 && result.header("location") == .Some(targets)
+            let saved = test_owner(s,.ListSlaPolicies,Doc {})?.items("sla_policies")[0]
+            let policy_id = saved.require("id")?
+            let pauses = saved.read<Vec<WorkStatus>>("pause_on_states")?
+            assert pauses.len() == 2 && pauses.contains(.Held) && pauses.contains(.WaitingCustomer)
+            let rules = saved.read<Vec<TargetRule>>("target_rules")?
+            assert rules.len() == 2 && rules[0].response_target_secs == 3600 && rules[1].response_target_secs == 900
+            let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Urgent","priority":1}"#)?
+            let work = test_owner(s,.CreateWorkItem,ticket)?.child("work_item")
+            assert work.text("sla_policy_id") == policy_id
+            let timers = work.read<Vec<ServiceTimer>>("sla_timers")?
+            assert timers.len() == 2 && timers[0].projected_breach_at == "2027-01-15T09:15:00Z"
+            assert timers[1].projected_breach_at == "2027-01-15T11:00:00Z"
+            let edit = visit("$targets&edit=$policy_id",owner).body_text()?
+            assert edit.contains("Priority service") && edit.contains("r1_priority")
+            let changed = planner_body(edit,"$settings&$normal&$urgent&valid_until=2027-02-01T00%3A00")?
+            assert plan_post(changed,owner).status == 303
+            let expires = visit("$targets&edit=$policy_id",owner).body_text()?
+            assert expires.contains("2027-02-01T00:00")
+            assert plan_post(planner_body(expires,"$settings&$normal&$urgent&valid_until=")?,owner).status == 303
+            assert !test_owner(s,.ListSlaPolicies,Doc {})?.items("sla_policies")[0].has("valid_until")
+            let token = hidden_value(expires,"csrf")?
+            let remove = "tenant=acme&csrf=$token&action=remove_calendar&action_key=retire&id=$id&version=1"
+            assert plan_post(remove,owner).status == 409
+        }
+    }
+}

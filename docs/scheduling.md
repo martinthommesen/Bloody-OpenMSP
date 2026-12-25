@@ -1,0 +1,33 @@
+# Schedule coverage and business time
+
+Open **On call** in the selected organization. Operators and client staff can preview coverage, send pages and respond to open pages. Administrators and owners can also edit schedules, escalation policies, business calendars and SLA policies. Requesters and auditors cannot open this workspace.
+
+## Try it with synthetic data
+
+Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responder is contacted.
+
+1. Open **On call** and review **Network support**. Under **Rotations**, choose **Add override**. Pick **Alex Kim** or enter another responder ID, set a reason and keep the proposed hour of coverage. Select **Save override**.
+2. Return to **Incident pages**. Confirm that the primary responder shows temporary cover. Use **Preview** to inspect a future time after the end, then select **Now**. Under **Rotations**, remove the override and confirm removal.
+3. Under **Escalations**, create an escalation policy for **Network operations**. Enter a new name and choose **Network support** as the first destination. Select **Add step**, choose **Named responder**, enter **Maya Chen** and leave a five-minute wait. Save the policy.
+4. Under **Incident pages**, select **Send page**. Use the new policy, pick one open item and enter a synthetic summary. Send it, acknowledge the resulting page and resolve it. The demo has no timers worker. Use the [worker](worker.md) on a configured store to process unattended timeouts.
+5. Under **Calendars**, create **Support hours** with UTC weekdays from 09:00 to 17:00. Enter one holiday per line. Save and reopen the calendar to check the selected weekdays.
+6. Under **SLA policies**, create **Support targets**. Select **Support hours**, choose a 30-minute first response and a four-hour resolution, then save. Go to **Work queue**, select **New work** and choose this policy for a test incident. Open the saved item to review its deadline.
+
+## Understand the controls
+
+| Area | Behavior |
+| --- | --- |
+| Rotation | Enter one responder ID per line in shift order. Additional layers provide parallel coverage. Handoff hours use the rotation's IANA zone. Daily boundaries follow local clock changes. One-off date and time fields use UTC. |
+| Override | An override starts at the selected instant and excludes the end. The latest applicable entry wins. The schedule revision changes on addition or removal. |
+| Escalation | The first remaining step runs immediately. Later steps wait up to a day. Choose a named responder, the team lead or a rotation on the same team. Active pages pin the policy they used. |
+| Page | Pick one open item or active alert. Enter a work item key for an item outside the first 500 options. The command checks the selected team and policy revisions. Previewing another time never changes dispatch time. |
+| Calendar | Select weekdays per window. Earlier closing times cross midnight. Overlaps count only once. Selecting all hours clears the weekly windows while preserving holidays. |
+| SLA | Enter exact targets in seconds, minutes, hours or days. Zero omits one target. Choose paused work states, optional validity bounds and a paging threshold. Defaults need an unrestricted rule. More specific rules win by work type, then priority. |
+
+**Add** on a repeating row previews the expanded form. Only **Save** commits the whole edit. Mark unwanted rows for removal and save. The editor supports up to 100 rows and a 256 KiB request. Larger rotations require the command API. The command validates duplicates, inactive responders, invalid windows and in-use deletions. Reload after a stale revision and reapply the change.
+
+## Verify or extend
+
+Trace [page routing](../workspace/operations.blood), [editor fields](../workspace/scheduling/defaults.blood) and [submission](../workspace/scheduling/submit.blood). The command handlers own authorization, validation, version checks and persistence. The [on-call guide](on-call.md) describes dispatch and the [deadline guide](deadlines.md) explains clock behavior. For an API edit, omitting `valid_until` keeps the current end. Set `clear_valid_until` to true to remove it. Combining both fields fails validation.
+
+Run `blood test tests/workspace/scheduling.blood tests/workspace/scheduling_limits.blood tests/state/scheduling.blood tests/state/scheduling_rows.blood --engine native`. See the [proof bounds](verification.md). The HTTP scenarios use Blood's simulated clock and filesystem with real application routing and storage transactions.
