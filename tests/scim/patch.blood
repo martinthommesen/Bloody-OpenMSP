@@ -1,0 +1,168 @@
+namespace openmsp
+
+priv fn directory_contact(address: str,primary: bool) -> Doc {
+    let item = field("value",address)
+    item.toggle("primary",primary)
+    item
+}
+
+priv fn contact_profile(login: str,address: str) -> Doc {
+    let user = field("userName",login)
+    if !address.is_empty() {
+        user.put<Vec<Doc>>("emails",[directory_contact(address,true)])
+    }
+    user
+}
+
+priv fn user_patch(id: str,actions: Vec<Doc>) -> Doc {
+    let q = field("id",id)
+    q.put("operations",actions)
+    q
+}
+
+priv fn assign_contact(action: str,address: str,primary: bool,path: bool) -> Doc {
+    let change = field("op",action)
+    let contacts: Vec<Doc> = [directory_contact(address,primary)]
+    if path {
+        change.set("path","emails")
+        change.put("value",contacts)
+    } else { change.put("value",field("emails",contacts)) }
+    change
+}
+
+test "adding a secondary contact preserves the primary and lookup across SCIM reads" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/directory/contacts")?
+        provide { Web(move server) } {
+            let user = contact_profile("Alex","alex@example.invalid")
+            let created = exchange(http.TestReq.post(SCIM_USERS).body_json(std.json.encode(user)),201).json<Doc>()?
+            let path = "${created.child("meta").require("location")?}?tenant_id=acme"
+            let add = r#"{"Operations":[{"op":"add","path":"emails","value":[{"value":"other@example.invalid","primary":false}]}]}"#
+            let changed = exchange(http.TestReq.patch(path).body_json(add),200).json<Doc>()?
+            let fresh = exchange(http.TestReq.get(path),200).json<Doc>()?
+            for result in [changed,fresh] {
+                let emails = result.items("emails")
+                assert emails.len() == 2
+                assert emails[0].flag("primary") && emails[0].text("value") == "alex@example.invalid"
+                assert !emails[1].flag("primary") && emails[1].text("value") == "other@example.invalid"
+            }
+            let lookup = r#"{"tenant_id":"acme","lookup_by_email":"alex@example.invalid"}"#
+            let query = http.TestReq.post("/rpc/BatchResolveSubjects").body_json(lookup)
+            let profiles = exchange(move query,200).json<Doc>()?.items("subjects")
+            assert profiles.len() == 1 && profiles[0].text("subject_pseudonym_id") == created.text("id")
+            assert !std.json.encode(profiles).contains("other@example.invalid")
+            let replace = r#"{"Operations":[{"op":"replace","path":"emails","value":[{"value":"new@example.invalid","primary":true}]}]}"#
+            let _ = exchange(http.TestReq.patch(path).body_json(replace),200)
+            let saved = exchange(http.TestReq.get(path),200).json<Doc>()?.items("emails")
+            assert saved.len() == 1 && saved[0].text("value") == "new@example.invalid"
+            let removed = http.TestReq.post("/rpc/BatchResolveSubjects").body_json(lookup)
+            assert exchange(move removed,200).json<Doc>()?.items("subjects").is_empty()
+        }
+    }
+}
+
+test "overwriting an invalid SCIM operation cannot commit the rest of a patch" {
+    let t = trial_tx()
+    let key = commit_test(mut t,.ProvisionUser,contact_profile("Alex","alex@example.invalid"))?.require("id")?
+    let _ = commit_test(mut t,.ProvisionUser,contact_profile("Bob","bob@example.invalid"))?
+    let final = parse(r#"{"op":"replace","value":{"active":false,"userName":"Alex","emails":[]}}"#)?
+    let before = std.json.encode(t.data)
+    for initial in [
+        parse(r#"{"op":"replace","path":"active","value":"yes"}"#)?,
+        parse(r#"{"op":"replace","value":{"active":"invalid"}}"#)?,
+        parse(r#"{"op":"replace","path":"userName","value":"bob"}"#)?,
+        assign_contact("replace","bob@example.invalid",true,true),
+        assign_contact("add","invalid",false,false)
+    ] {
+        let update = user_patch(key,[initial.clone(),final.clone()])
+        assert (try commit_test(mut t,.ProvisionUser,update)).is_err()
+        assert std.json.encode(t.data) == before
+    }
+    let valid = parse(r#"{"op":"replace","path":"active","value":true}"#)?
+    let patched = commit_test(mut t,.ProvisionUser,user_patch(key,[valid,final]))?
+    assert !patched.flag("active") && patched.items("emails").is_empty()
+    assert !commit_test(mut t,.GetUser,field("id",key))?.flag("active")
+}
+
+test "SCIM email comparisons have no matching element when the list is missing" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.ProvisionUser,contact_profile("No contact",""))?
+    let _ = commit_test(mut t,.ProvisionUser,contact_profile("Other","other@example.invalid"))?
+    let _ = commit_test(mut t,.ProvisionUser,contact_profile("Nora","nora@example.invalid"))?
+    let query = field("filter",r#"emails.value ne "nora@example.invalid""#)
+    let matches = commit_test(mut t,.ListUsers,query)?.items("Resources")
+    assert matches.len() == 1 && matches[0].text("userName") == "Other"
+    for literal in [r#"eq """#,r#"ne "a""#,r#"co """#,r#"sw """#,r#"ew """#,"pr"] {
+        let steps = compile_filter("user","emails.value $literal")?
+        assert !accepts(steps,Doc {})
+        assert !accepts(steps,parse(r#"{"emails":[]}"#)?)
+    }
+}
+test "SCIM validates both orders of scalar replacement and preserves prior group membership" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/directory/atomic")?
+        provide { Web(move server) } {
+            let create = http.TestReq.post(SCIM_USERS).body_json(r#"{"userName":"Pat","active":true}"#)
+            let original = exchange(move create,201).json<Doc>()?
+            let path = "${original.child("meta").require("location")?}?tenant_id=acme"
+            let group = field("displayName","Team")
+            group.put<Vec<Doc>>("members",[field("value",original.require("id")?)])
+            let _ = exchange(http.TestReq.post("/scim/v2/Groups?tenant_id=acme").body_json(std.json.encode(group)),201)
+            for raw in [
+                r#"{"Operations":[{"op":"replace","path":"active","value":"yes"}]}"#,
+                r#"{"Operations":[{"op":"replace","path":"active","value":"yes"},{"op":"replace","path":"active","value":false}]}"#,
+                r#"{"Operations":[{"op":"replace","value":{"active":false}},{"op":"replace","value":{"active":"yes"}}]}"#,
+                r#"{"Operations":[{"op":"replace","value":{"active":"yes"}},{"op":"replace","value":{"active":false}}]}"#
+            ] {
+                let _ = exchange(http.TestReq.patch(path).body_json(raw),400)
+                assert exchange(http.TestReq.get(path),200).json<Doc>()?.ordered() == original.ordered()
+            }
+            let valid = r#"{"Operations":[{"op":"replace","path":"active","value":false},{"op":"replace","value":{"active":true}}]}"#
+            assert exchange(http.TestReq.patch(path).body_json(valid),200).json<Doc>()?.flag("active")
+            assert exchange(http.TestReq.get(path),200).json<Doc>()?.flag("active")
+        }
+    }
+}
+
+test "group edits reject invalid assignments even when later operations would discard them" {
+    let t = trial_tx()
+    let group = commit_test(mut t,.ProvisionGroup,field("displayName","Ops"))?
+    let finalize = parse(r#"{"op":"replace","value":{"displayName":"Helpdesk","members":[]}}"#)?
+    let before = std.json.encode(t.data)
+    for raw in [
+        r#"{"op":"replace","path":"displayName","value":false}"#,
+        r#"{"op":"add","value":{"members":[{"value":"absent"}]}}"#,
+        r#"{"op":"add","path":"members","value":[{}]}"#
+    ] {
+        let query = user_patch(group.text("id"),[parse(raw)?,finalize.clone()])
+        assert (try commit_test(mut t,.ProvisionGroup,query)).is_err()
+        assert before == std.json.encode(t.data)
+    }
+}
+
+test "secondary addresses participate in SCIM filters and vanish on removal or erasure" {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,contact_profile("One","one@example.invalid"))?.require("id")?
+    let second = assign_contact("add","Other@example.invalid",false,false)
+    let add = user_patch(id,[second])
+    let _ = commit_test(mut t,.ProvisionUser,add)?
+    let before = std.json.encode(t.data)
+    let _ = commit_test(mut t,.ProvisionUser,add)?
+    assert std.json.encode(t.data) == before
+    let matches = field("filter",r#"emails.value eq "OTHER@example.invalid""#)
+    assert commit_test(mut t,.ListUsers,matches)?.num("totalResults") == 1
+    let remove = user_patch(id,[parse(r#"{"op":"remove","path":"emails"}"#)?])
+    let _ = commit_test(mut t,.ProvisionUser,remove)?
+    assert commit_test(mut t,.ListUsers,matches)?.num("totalResults") == 0
+    for expr in [r#"emails.value ne "missing""#,"emails.value pr",r#"emails.value co """#] {
+        assert commit_test(mut t,.ListUsers,field("filter",expr))?.num("totalResults") == 0
+    }
+    assert commit_test(mut t,.ListUsers,field("filter","not (emails.value pr)"))?.num("totalResults") == 1
+    let _ = commit_test(mut t,.ProvisionUser,add)?
+    let erase = field("subject_pseudonym_id",id)
+    erase.number("expected_profile_version",t.get("subject",id)?.num("version"))
+    erase.set("gdpr_request_reference","test-ticket")
+    let _ = commit_test(mut t,.EraseSubjectPii,erase)?
+    assert !t.get("subject",id)?.has("sealed")
+    assert commit_test(mut t,.ListUsers,matches)?.num("totalResults") == 0
+}
