@@ -1,6 +1,6 @@
 # Run the operations worker
 
-The worker advances clocks, processes approved [order steps](orders.md) and delivers subscription events. Give it a tenant, a distinct worker actor and the same private database path and key as the service. Local file access grants administrative power. Keep that account on the database host. Each transaction still uses the tenant-scoped worker role.
+The worker advances clocks, processes approved [order steps](orders.md) and [agent actions](tool-workers.md), and delivers subscription events. Give it a tenant, a distinct worker actor and the same private database path and key as the service. Local file access grants administrative power. Keep that account on the database host. Each transaction still uses the tenant-scoped worker role.
 
 ## Try a single cycle
 
@@ -18,7 +18,7 @@ Start with a private `acme` tenant from the [setup guide](../README.md#try-a-pri
 
 The first cycle reports one `order_changes`. The second reports zero. The order is complete. Without peers the worker makes no network requests. Remove `--once` to repeat. Stop the process and restart to reload configuration or keys.
 
-The defaults enable `timers` and `orders`. Set either to false to dedicate a worker. Each cycle ticks once, then alternates between eligible order steps and event deliveries, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
+The defaults enable `timers`, `orders` and `actions`. Set individual flags to false to dedicate a worker. Each cycle ticks once, then polls eligible order steps, event deliveries and agent actions, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
 
 ## Approve a destination
 
@@ -86,9 +86,10 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 
 ## Read cycle counters
 
+- `local_lookups` counts actions completed entirely inside the database transaction. `tool_calls` counts calls attempted on pinned [tool peers](tool-workers.md). `tool_failures` counts definitive failures, including a dispatch window too short to send. `unavailable_tools` counts mismatched pins. Uncertain results contribute to `reviewed_later`.
 - `submitted` counts requests handed to the provider channel. `order_changes` counts progress including local publication. `reviewed_later` calls for independent evidence. `blocked` points to a guard or binding that prevents progress.
 - `delivered`, `deferred`, `cancelled` and `dead_letters` count notifications by outcome. `timer_changes` counts page actions and work revisions during the tick. See [service deadlines](deadlines.md) for the escalation rules.
 - `missing_credentials`, `unavailable_orders` and `unavailable_subscriptions` indicate skipped destinations. Correct the environment, endpoint, record status, reference or version. Healthy peers keep running.
-- A single cycle exits 2 on a skipped destination or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order needing review. Monitor counters as well as exit status. Store contention retries are bounded. A persistent worker logs exhausted contention and tries the next cycle. Other fatal errors require a restart.
+- A single cycle exits 2 on a skipped destination, failed tool or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order or action needing review. Monitor counters as well as exit status. Store contention retries are bounded. A persistent worker logs exhausted contention and tries the next cycle. Other fatal errors require a restart.
 
 Trace the [loop](../worker/runner.blood), [profile](../worker/profile.blood), [route checks](../domains/destinations.blood), [channel](../worker/channel.blood) and [delivery transitions](../domains/deliveries.blood). The [network test](../tests/worker/network.blood) runs a disposable receiver over the actual mutually authenticated channel.
