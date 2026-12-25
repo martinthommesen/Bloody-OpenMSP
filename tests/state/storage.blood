@@ -1,0 +1,68 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct StoreModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum StoreCommand { Save, WrongKey, Read, DiskFull, Invalid }
+
+@derive(Copy, Eq, Hash)
+priv struct Durable {
+    priv saved: bool = false
+    priv broken: bool = false
+}
+
+impl verify.Named<StoreCommand> for StoreModel {
+    fn action_name(_m: Self, a: StoreCommand) -> str { std.text.show(a) }
+}
+
+/// Reconstruct both reachable states via real SQL operations. Only time,
+/// entropy and the filesystem differ from the production transaction.
+priv fn store_step(s: Durable, a: StoreCommand) -> Durable needs { std.sys.Fs, std.sys.Random, std.sim.Disk } fails { Fault, bsqlite.Error, std.sys.IoError } {
+    let path = "/state/app.db"
+    let owner = Principal { actor: "owner", role: .Owner, tenant: "*" }
+    let p = fixture().who
+    let bootstrap = parse(r#"{"slug":"acme","display_name":"Acme"}"#)?
+    let input = parse(r#"{"slug":"ops","display_name":"Operations","idempotency_key":"create"}"#)?
+    let _ = transact(path, STORE_TEST_KEY, owner, "CreateTenant", bootstrap, 1)?
+    if s.saved { let _ = transact(path, STORE_TEST_KEY, p, "UpsertTeam", input, 2)? }
+    let before = std.sys.Fs.read(path)?
+    if a == .DiskFull { std.sim.Disk.faults(.{ eio_at: 0, space: 1 }) }
+    let secret = if a == .WrongKey { OTHER_TEST_KEY } else { STORE_TEST_KEY }
+    let op = if a == .Read { "ListTeams" } else { "UpsertTeam" }
+    if a == .Invalid { input.set("slug", "bad slug") }
+    let result: Option<Doc> = try transact(path, secret, p, op, input, 3)
+    std.sim.Disk.faults(.{ eio_at: 0, space: 0 })
+    if (a == .Read || a == .Save) && result.is_none() { fail conflict("expected success") }
+    if (a == .WrongKey || a == .Invalid || (a == .DiskFull && !s.saved)) && !result.is_none() { fail conflict("expected rejection") }
+    let saved = s.saved || a == .Save
+    if s.saved == saved && std.sys.Fs.read(path)? != before { fail conflict("unexpected change") }
+    let after = transact(path, STORE_TEST_KEY, p, "ListTeams", Doc {}, 4)?.items("teams")
+    let valid = if saved { after.len() == 1 && after[0].text("display_name") == "Operations" } else { after.is_empty() }
+    Durable { saved, broken: !valid }
+}
+
+impl verify.Model<Durable, StoreCommand> for StoreModel {
+    fn init(_m: Self, mut out: Vec<Durable>) { out.push(Durable {}) }
+    fn actions(_m: Self, _s: Durable, mut out: Vec<StoreCommand>) {
+        for a in [StoreCommand.Save, StoreCommand.WrongKey, StoreCommand.Read, StoreCommand.DiskFull, StoreCommand.Invalid] {
+            out.push(a)
+        }
+    }
+    fn step(_m: Self, s: Durable, a: StoreCommand) -> Option<Durable> {
+        let next = provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            store_step(s, a) ?? Durable { broken: true }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Durable, mut broken: Vec<verify.FailureId>) {
+        if s.broken { broken.push(verify.FailureId.invariant("transaction", .Custom("incorrect durable result"))) }
+    }
+}
+
+test "model: persisted retries and rejected commands preserve encrypted state across reopens" {
+    let model = verify.spec<StoreModel, Durable, StoreCommand>(StoreModel {})
+    let run = model.try_explore(.{ name: "durable", deadlock: true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 10
+}

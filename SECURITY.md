@@ -6,6 +6,12 @@ This is a pre-production Blood implementation for local evaluation with syntheti
 
 Before reviewing, thoroughly understand the pinned Blood release as required by [AGENTS.md](AGENTS.md). Review the actual deployment and [transaction model](docs/architecture.md). External identity, policy, key custody and immutable storage systems in upstream OpenMSP do not establish guarantees for this build.
 
+## Encryption requirements
+
+Only quantum-resistant encryption is permitted. Require AES-256-GCM with 32 bytes of random key material for private persisted content. Reject unknown schemes, malformed envelopes and authentication failures before using their contents. Use vetted library operations and distinct contexts for each use. A 64-character hex string only establishes the encoding. Generate the key from the operating system and keep it separate from the database.
+
+Remote communication requires authenticated post-quantum transport with no weaker fallback. Check the actual connection, peer identity and parameters. An HTTPS URL alone is insufficient. The pinned Blood TLS package lacks post-quantum negotiation. Local development HTTP is unencrypted and must stay on trusted loopback. Never expose it directly or configure a conventional TLS proxy as a substitute. Treat provider-controlled encryption that cannot meet this policy as unsupported.
+
 ## Security review guidelines
 
 Trace a changed input from authentication through authorization, mutation, storage, response and asynchronous effects. For each trust decision, identify the trusted source and what happens when it is missing, expired, stale or malformed.

@@ -8,6 +8,12 @@ Every agent must thoroughly understand Blood **before working on this repository
 2. Study `blood guide language`, `ownership`, `effects`, `traps` and `testing` with `blood guide <topic>`. Read the relevant package source at the locked commit. For changes involving tasks, host access or binary data, also study `concurrency`, `packages`, `ffi` or `bytes` as appropriate.
 3. Before proposing a change or finding, be able to explain which values are owned, borrowed, moved or cloned, which capabilities are provided, and what each failure path drops, rolls back or propagates. Resolve uncertainty with `blood show`, a focused test or a small isolated Blood program. If the compiler is unavailable, use the pinned sources and clearly identify unverified claims.
 
+## Greenfield design
+
+Build a modern alternative to ServiceNow for MSP and enterprise teams. This is a [greenfield rewrite](docs/adr/0002-greenfield.md). Start from what the requester or operator needs to accomplish. Do not copy a product feature or workflow solely for parity. Preserve user outcomes and intent. You may break or replace any API, format, module or deployment choice to improve the project. Do not add backward compatibility, legacy aliases or migration shims. Reviewers should flag lost outcomes, unexplained trade-offs and unsafe handling of data. An intentional break alone is acceptable.
+
+Use only quantum-resistant encryption. Require authenticated AES-256 for stored content and verified post-quantum key exchange and authentication for remote traffic. Keep unsupported paths closed. Use established cryptographic libraries and the [security policy](SECURITY.md).
+
 ## Agent skills
 
 Every agent, including a reviewer, must follow the applicable project workflows. After the Blood prerequisite, choose by the requested outcome. Read `.agents/skills/<name>/SKILL.md` before that work, including when the host does not list local skills. Use the [workflow index](.agents/skills/find-skill/WORKFLOWS.md) to resolve overlaps. Carry decisions, baselines and evidence across phases. Skills do not expand the user's authorization.
@@ -64,7 +70,7 @@ Use `blood map --outline --all domains/work.blood` and `blood show --callers ope
 
 ## Change and verify
 
-Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain data migration and recovery for incompatible persistence changes. Never silently reset a store.
+Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain how to select a fresh store after incompatible persistence changes. Never silently reset a store.
 
 Run the affected tests first, then the complete gates from the package root.
 

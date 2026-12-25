@@ -1,12 +1,20 @@
 namespace openmsp
 
-priv fn read_partition(mut db: bsqlite.Database, id: str) -> Partition needs { std.sys.Fs } fails { bsqlite.Error, Fault } {
+priv fn read_partition(mut db: bsqlite.Database, secret: str, id: str) -> Partition needs { std.sys.Fs } fails { bsqlite.Error, Fault } {
     let args = [bsqlite.OwnedVal.text(id)]
     let rows = db.query_params("SELECT state FROM tenants WHERE id=?", args)?
     if rows.is_empty() { return Partition {} }
     let .Some(.Text(bytes)) = rows.cell(0, 0) else { fail conflict("invalid partition type") }
     let s = std.text.from_utf8_slice(bytes) ?? fail conflict("invalid partition text")
-    std.json.decode<Partition>(s) ?? fail conflict("invalid partition schema")
+    let sealed = std.json.decode<Envelope>(s) ?? fail conflict("unsupported store format, select a new OPENMSP_DB")
+    decrypt<Partition>(secret, id, .Partition, sealed)?
+}
+
+priv fn write_partition(mut db: bsqlite.Database, secret: str, id: str, data: Partition) needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Fault } {
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    let box = encrypt(secret, id, .Partition, data, random)?
+    let params = [bsqlite.OwnedVal.text(id), bsqlite.OwnedVal.text(std.json.encode(box))]
+    let _ = db.exec_params("INSERT OR REPLACE INTO tenants VALUES(?,?)", params)?
 }
 
 /// The writer lease covers authorization, compare-and-swap, all side effects
@@ -14,30 +22,41 @@ priv fn read_partition(mut db: bsqlite.Database, id: str) -> Partition needs { s
 priv fn transact(path: str, secret: str, who: Principal, op: str, q: Doc, now: u64) -> Doc needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Fault } {
     let r = route(op)?
     let tenant = resolve_scope(who, q, r)?
-    let db = bsqlite.Database.open_rw(path)?
+    let exists = std.sys.Fs.exists(path) ?? fail conflict("store unavailable")
+    if !r.write && !exists {
+        let empty = Tx { tenant, op: op.clone(), now, who: who.clone(), secret: secret.clone() }
+        return execute(mut empty, q)?
+    }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = if r.write { bsqlite.Database.open_rw_with_key(path, key)? } else { bsqlite.Database.open_with_key(path, key)? }
     defer bsqlite.Database.close(move db)
-    let _ = db.exec("CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, state TEXT NOT NULL); BEGIN IMMEDIATE")?
-    let data = read_partition(mut db, tenant)?
-    let directory = if tenant == "_provider" { Partition {} } else { read_partition(mut db, "_provider")? }
-    let entropy = std.enc.hex_str(std.sys.Random.bytes(32) ?? fail conflict("entropy unavailable"))
+    if r.write {
+        let _ = db.exec("BEGIN IMMEDIATE")?
+        if !exists { let _ = db.exec("CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, state TEXT NOT NULL)")? }
+    }
+    let data = read_partition(mut db, secret, tenant)?
+    let directory = if tenant == "_provider" { Partition {} } else { read_partition(mut db, secret, "_provider")? }
+    let entropy = std.enc.hex_str(std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))
     let tx = Tx { entropy, tenant: tenant.clone(), op: op.clone(), who: who.clone(), secret: secret.clone(), now, data, directory }
     if r.domain == .Relation { read_peers(mut db, mut tx, q)? }
     load_zones(mut tx, q)?
+    let original = tx.seq()
+    let receipts = tx.data.receipts.len()
+    let directory_seq = tx.directory.journal.len()
     let result = execute(mut tx, q)?
     if r.write {
-        if op == "PromoteKnowledgeEntry" {
-            let params = [bsqlite.OwnedVal.text("_provider"), bsqlite.OwnedVal.text(std.json.encode(tx.directory))]
-            let _ = db.exec_params("INSERT OR REPLACE INTO tenants VALUES(?,?)", params)?
+        if directory_seq != tx.directory.journal.len() {
+            write_partition(mut db, secret, "_provider", tx.directory)?
         }
         for peer in tx.changed_peers.items_view() {
-            let state = tx.peers.get(peer) ?? fail conflict("child transaction missing")
-            let params = [bsqlite.OwnedVal.text(peer), bsqlite.OwnedVal.text(std.json.encode(state))]
-            let _ = db.exec_params("INSERT OR REPLACE INTO tenants VALUES(?,?)", params)?
+            let state = tx.peers.get_view(peer) ?? fail conflict("child transaction missing")
+            write_partition(mut db, secret, peer, state)?
         }
-        let args = [bsqlite.OwnedVal.text(tenant), bsqlite.OwnedVal.text(std.json.encode(tx.data))]
-        let _ = db.exec_params("INSERT OR REPLACE INTO tenants VALUES(?,?)", args)?
+        if tx.seq() != original || receipts != tx.data.receipts.len() {
+            write_partition(mut db, secret, tenant, tx.data)?
+        }
+        let _ = db.exec("COMMIT")?
     }
-    let _ = db.exec("COMMIT")?
     result
 }
 
@@ -64,7 +83,7 @@ priv fn read_peers(mut db: bsqlite.Database, mut t: Tx, q: Doc) needs { std.sys.
         if !valid_slug(id) { fail denied() }
         let settings = t.directory.get("tenant", id)?
         if settings.text("status") != "ACTIVE" { fail denied() }
-        let data = read_partition(mut db, id)?
+        let data = read_partition(mut db, t.secret, id)?
         if settings.child("autonomy_governance").flag("require_jit_for_msp") {
             if data.get("jit", t.who.actor)?.num("until") <= t.now { fail denied() }
         }
