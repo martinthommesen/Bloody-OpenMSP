@@ -1,0 +1,35 @@
+# Service integrations
+
+Use the same tenant, identity, transaction, audit and retry rules as a local command. The HTTP listener is for trusted loopback development. No external identity provider or live notification destination is required for the tests.
+
+## Provision people and groups
+
+Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_seconds` and an optional description. Keep the returned token private. Send it in the Authorization header. A bearer is bound to a single tenant. Use `RevokeScimToken` with the token id to withdraw it. For an owner operating locally, supply `tenant_id` in the query.
+
+| Path | Operations |
+| --- | --- |
+| `/scim/v2/ServiceProviderConfig` | GET supported operations |
+| `/scim/v2/Users`, `/scim/v2/Groups` | GET list, POST provision |
+| `/scim/v2/Users/{id}`, `/scim/v2/Groups/{id}` | GET, PUT replacement, PATCH operations, DELETE |
+
+The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. User names are independent of primary email addresses. External user identity is immutable. A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
+
+Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Combine with `and`, `or`, `not` and parentheses. The [filter compiler](../domains/scim_filter.blood) rejects unsupported paths or operators, length above 4096 bytes and nesting beyond 32. There is no bulk endpoint, password storage, nested groups or general SCIM extension processing.
+
+## Report an alarm
+
+POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For example, an authenticated ingestion worker for one tenant can send this event.
+
+```json
+{"specversion":"1.0","source":"urn:monitor:site-a","type":"network.unavailable","id":"event-42","subject":"sid:link-oslo","data":{"severity":"major","summary":"Link down"}}
+```
+
+A successful ingestion returns 202 and an alarm id. A retry from the same principal with the same source and event id reuses its receipt. A different payload that changes the command with the same id conflicts. To clear the condition, send a **new** event id, retain the source and subject and set `data.cleared` to true. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
+
+## Integrate a service client
+
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../adapters/tmf/resources.blood) to discover any of the eleven v5 projections. These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. Follow the response's `href` using the same tenant.
+
+Use an `Idempotency-Key` for a creation retry. For an editable ticket, problem or change, send the current strong `ETag` in `If-Match`. Missing and stale preconditions return 428 and 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or JSON Patch test, add, replace and selected remove operations. A rejected change leaves the saved revision intact.
+
+A supported hub registration records an HTTPS callback and queues matching deliveries transactionally. A registration alone does not authorize a network request. Consult the [encryption policy](../SECURITY.md) before connecting a delivery worker. Use `/livez` for process liveness and `/readyz` for the provider read check.

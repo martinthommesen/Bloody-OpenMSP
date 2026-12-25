@@ -1,0 +1,101 @@
+namespace openmsp
+
+/// Exercise HTTP parsing, authentication, persisted receipts, alarm
+/// transitions, reads via TMF642 and outbox publication in the same model.
+@derive(Copy)
+priv struct EventModel {}
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Condition { Waiting, Raised, Cleared, Broken }
+
+@derive(Copy, Eq, Hash, Show)
+priv enum Signal { Alert, Clear, ConflictingRetry, WrongScope, Malformed }
+
+impl verify.Named<Signal> for EventModel {
+    fn action_name(_m: Self, a: Signal) -> str { std.text.show(a) }
+}
+
+priv fn send_event(a: Signal) -> u16 needs { http.App } fails { Fault } {
+    let e = parse(r#"{"source":"urn:agent:probe","id":"one","type":"failure","specversion":"1.0","subject":"sid:example","tenantid":"acme"}"#)?
+    match a {
+        .Clear => {
+            e.set("id","two")
+            e.put("data", field("cleared",true))
+        }
+        .ConflictingRetry => e.put("data", field("severity","critical"))
+        .WrongScope => e.set("tenantid","elsewhere")
+        .Malformed => e.remove("id")
+        .Alert => {}
+    }
+    http.call_req(http.TestReq.post("/ingest/v1/cloudevents").bearer("probe").json(e)).status
+}
+
+priv fn event_step(s: Condition, a: Signal) -> Condition needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault, std.Malformed, std.json.Bad } {
+    let server = transport_fixture("/events/app.db")?
+    server.keys.insert("probe", Principal { role: .Worker, tenant: "acme", actor: "monitor" })
+    provide { Web(move server) } {
+        let url = "/tmf-api/alarmManagement/v5/hub?tenantId=acme"
+        let sub = http.TestReq.post(url).bearer(TEST_OWNER).body_json(r#"{"callback":"https://notify.invalid/alerts"}"#)
+        if http.call_req(sub).status != 201 { return .Broken }
+        if s != .Waiting && send_event(.Alert)? != 202 { return .Broken }
+        if s == .Cleared && send_event(.Clear)? != 202 { return .Broken }
+        let code = send_event(a)?
+        let next = s
+        match a {
+            .Alert => {
+                if code != 202 { return .Broken }
+                if s == .Waiting { next = .Raised }
+            }
+            .Clear => {
+                if code != 202 { return .Broken }
+                next = .Cleared
+            }
+            .ConflictingRetry => { if code != 409 { return .Broken } }
+            .WrongScope => { if code != 403 { return .Broken } }
+            .Malformed => { if code != 400 { return .Broken } }
+        }
+        let req = http.TestReq.get("/tmf-api/alarmManagement/v5/alarm?tenantId=acme").bearer(TEST_OWNER)
+        let res = http.call_req(req)
+        if res.status != 200 { return .Broken }
+        let alarms = res.json<Vec<Doc>>()?
+        let list = http.TestReq.post("/rpc/ListWebhookDeliveries").bearer(TEST_OWNER).json(field("tenant_id","acme"))
+        let deliveries = http.call_req(list).json<Doc>()?.items("deliveries")
+        if next == .Waiting {
+            if !alarms.is_empty() || !deliveries.is_empty() { return .Broken }
+        } else {
+            if alarms.len() != 1 || deliveries.len() != (if next == .Raised { 1 } else { 2 }) { return .Broken }
+            let state = if next == .Raised { "raised" } else { "cleared" }
+            if alarms[0].text("state") != state { return .Broken }
+        }
+        next
+    }
+}
+
+impl verify.Model<Condition, Signal> for EventModel {
+    fn init(_m: Self, mut out: Vec<Condition>) { out.push(.Waiting) }
+    fn actions(_m: Self, s: Condition, mut out: Vec<Signal>) {
+        out.push(.Alert)
+        out.push(.WrongScope)
+        out.push(.Malformed)
+        if s != .Waiting {
+            out.push(.Clear)
+            out.push(.ConflictingRetry)
+        }
+    }
+    fn step(_m: Self, s: Condition, a: Signal) -> Option<Condition> {
+        let next = provide { std.sim.SimClockStore, std.sim.SimClock, std.sim.SimDisk, std.sys.SimFs, std.sys.Random.Fixed } {
+            event_step(s,a) ?? Condition.Broken
+        }
+        .Some(next)
+    }
+    fn check(_m: Self, s: Condition, mut broken: Vec<verify.FailureId>) {
+        if s == .Broken { broken.push(verify.FailureId.invariant("event", .Custom("alarm or notification mismatch"))) }
+    }
+}
+
+test "model: alerts, clearing, retries and rejected events publish exactly one delivery per change" {
+    let model = verify.spec<EventModel,Condition,Signal>(EventModel {})
+    let run = model.try_explore(.{ name: "CloudEvents", deadlock: true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 13
+}
