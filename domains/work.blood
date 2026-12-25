@@ -1,0 +1,187 @@
+namespace openmsp
+
+priv const SEVERITIES: str = "CRITICAL MAJOR MINOR WARNING INDETERMINATE CLEARED"
+priv const WORK_FIELDS: str = "sub_unit_id title severity priority visibility assigned_team_id assignee_pseudonym_id primary_resource_uri sla_policy_id custom_fields_json planned_start_at planned_end_at actual_start_at actual_end_at change_type risk_level"
+
+priv fn terminal(state: str) -> bool {
+    among(state, "CLOSED CANCELLED RESOLVED REJECTED COMPLETED ABORTED FAILED PARTIAL COMPENSATION_FAILED")
+}
+
+priv fn valid_state(kind: str, state: str) -> bool {
+    if among(state, "IN_PROGRESS CANCELLED WAITING_CUSTOMER WAITING_VENDOR WAITING_CHANGE") { return true }
+    if kind == "CHANGE" { return among(state, "SCHEDULED COMPLETED ABORTED CLOSED") }
+    if among(state, "OPEN ACKNOWLEDGED REJECTED PENDING HELD AWAITING_CLIENT_INFO AWAITING_CLIENT_SIGN_OFF") { return true }
+    if kind == "SERVICE_ORDER" {
+        return among(state, "COMPLETED FAILED PARTIAL ASSESSING_CANCELLATION PENDING_CANCELLATION COMPENSATION_FAILED")
+    }
+    among(state, "RESOLVED CLOSED")
+}
+
+priv fn check_audience(t: Tx, audience: str) fails { Fault } {
+    if !among(audience, "PUBLIC_REQUESTER TENANT_INTERNAL MSP_INTERNAL") { fail invalid("select a visibility") }
+    if !t.internal() && (audience == "MSP_INTERNAL" || (t.who.role == "requester" && audience != "PUBLIC_REQUESTER")) { fail denied() }
+}
+
+priv fn check_work(t: Tx, w: Doc) fails { Fault } {
+    let _ = w.require("title")?
+    if w.num("priority") < 1 || w.num("priority") > 5 { fail invalid("priority must be 1 through 5") }
+    if !among(w.text("severity"), SEVERITIES) { fail invalid("invalid severity") }
+    check_audience(t, w.text("visibility"))?
+    let change = w.text("change_type")
+    let risk = w.text("risk_level")
+    if !change.is_empty() || !risk.is_empty() {
+        if w.text("kind") != "CHANGE" { fail invalid("change fields require a change") }
+        if !change.is_empty() && !among(change, "standard normal emergency") { fail invalid("invalid change type") }
+        if !risk.is_empty() && !among(risk, "low medium high critical") { fail invalid("invalid risk") }
+    }
+    for pair in ["planned","actual"] {
+        let from = w.time("${pair}_start_at")?
+        let end = w.time("${pair}_end_at")?
+        if end != 0 && from > end { fail invalid("inverted $pair interval") }
+    }
+    if !w.text("assigned_team_id").is_empty() { let _ = t.get("team", w.text("assigned_team_id"))? }
+    if !w.text("sub_unit_id").is_empty() { let _ = t.get("sub_unit", w.text("sub_unit_id"))? }
+    if !w.text("custom_fields_json").is_empty() { let _ = parse(w.text("custom_fields_json"))? }
+    if w.has("impacted_cfs_uris") { let _ = w.read<Vec<str>>("impacted_cfs_uris")? }
+}
+
+priv fn work_by_ref(t: Tx, ref: str) -> Doc fails { Fault } {
+    let w = t.get("work_item", ref) ?? t.find("work_item", "display_key", ref)?
+    if !t.visible(w) { fail missing("work item") }
+    w
+}
+
+priv fn entry(mut t: Tx, w: Doc, body: str, visibility: str, previous: str, q: Doc) -> Doc fails { Fault } {
+    check_audience(t, visibility)?
+    let e = q.only("email_message_id email_in_reply_to external_chat_thread_id")
+    e.set("work_item_id", w.text("id"))
+    e.set("visibility", visibility)
+    e.set("author_pseudonym_id", t.who.actor)
+    e.set("author_kind", t.who.role)
+    e.set("body_tokenized_md", tokenize(t, body))
+    e.set("entry_type", if previous.is_empty() { "comment" } else { "status_change" })
+    if !previous.is_empty() {
+        e.set("from_lifecycle_state", previous)
+        e.set("to_lifecycle_state", w.text("lifecycle_state"))
+        e.set("status_change_reason", w.text("status_change_reason"))
+    }
+    t.add("timeline", e)
+}
+
+priv fn timeline(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let w = work_by_ref(t, q.require("work_item_id")?)?
+    if t.op == "AppendTimelineEntry" {
+        let e = entry(mut t, w, q.require("body_md")?, q.require("visibility")?, "", q)?
+        return field("entry", e)
+    }
+    let rows: Vec<Doc> = []
+    for e in t.all("timeline") {
+        if e.text("work_item_id") == w.text("id") && (try check_audience(t, e.text("visibility"))).is_ok() { rows.push(e.clone()) }
+    }
+    page("entries", rows, q)?
+}
+
+priv fn create_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let kind = q.require("kind")?
+    let prefix = match kind {
+        "TROUBLE_TICKET" => "INC"
+        "SERVICE_ORDER" => "ORD"
+        "CHANGE" => "CHG"
+        "PROBLEM" => "PRB"
+        _ => fail invalid("unknown work kind")
+    }
+    if t.who.role == "requester" && !among(kind, "TROUBLE_TICKET SERVICE_ORDER") { fail denied() }
+    let w = q.only(WORK_FIELDS)
+    w.merge(q, "kind impacted_cfs_uris blueprint_id")
+    if t.who.role == "requester" {
+        for k in ["assigned_team_id","assignee_pseudonym_id","sla_policy_id","sub_unit_id"] {
+            if !q.text(k).is_empty() { fail denied() }
+        }
+    }
+    let requester = if t.internal() && !q.text("requester_pseudonym_id").is_empty() {
+        q.text("requester_pseudonym_id")
+    } else { t.who.actor.clone() }
+    w.set("requester_pseudonym_id", requester)
+    w.set("display_key", "$prefix-${t.all("work_item").len() + 1}")
+    w.set("description_tokenized_md", tokenize(t, q.text("description_md")))
+    w.set("lifecycle_state", if kind == "CHANGE" { "SCHEDULED" } else { "OPEN" })
+    if !q.has("severity") { w.set("severity", "MINOR") }
+    if !q.has("visibility") { w.set("visibility", "PUBLIC_REQUESTER") }
+    if !q.has("priority") || q.value("priority").as_u64() == .Some(0) { w.number("priority", 2) }
+    if q.has("order_items") && kind != "SERVICE_ORDER" { fail invalid("order items require service order") }
+    check_work(t, w)?
+    t.add("work_item", w)
+}
+
+priv fn resolve_pages(mut t: Tx, key: str, id: str) {
+    for p in t.all("page") {
+        if p.text(key) == id && p.text("status") != "RESOLVED" {
+            let updated = p.clone()
+            updated.set("status", "RESOLVED")
+            updated.set("resolved_at", stamp(t.now))
+            let _ = t.save("page", p.text("id"), updated)
+        }
+    }
+}
+
+priv fn change_work(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let w = work_by_ref(t, q.require("work_item_id")?)?
+    w.check_version(q)?
+    let old = w.text("lifecycle_state")
+    if t.op == "TransitionWorkItem" {
+        let target = q.require("target_lifecycle_state")?
+        if !valid_state(w.text("kind"), target) { fail invalid("invalid state for this work kind") }
+        w.set("lifecycle_state", target)
+        w.set("status_change_reason", tokenize(t, q.text("status_change_reason")))
+        w.merge(q, "assignee_pseudonym_id")
+        if terminal(target) {
+            w.set("resolved_at", stamp(t.now))
+            resolve_pages(mut t, "work_item_id", w.text("id"))
+        } else { w.remove("resolved_at") }
+        if target == "CLOSED" { w.set("closed_at", stamp(t.now)) } else { w.remove("closed_at") }
+        let body = q.text("comment_md")
+        let vis = if body.is_empty() { "PUBLIC_REQUESTER" } else { q.require("comment_visibility")? }
+        let _ = entry(mut t, w, body, vis, old, Doc {})?
+    } else {
+        w.merge(q, WORK_FIELDS)
+        if q.has("description_md") { w.set("description_tokenized_md", tokenize(t, q.text("description_md"))) }
+        if q.flag("update_impacted_cfs_uris") { w.put("impacted_cfs_uris", q.read<Vec<str>>("replace_impacted_cfs_uris")?) }
+        check_work(t, w)?
+    }
+    t.save("work_item", w.text("id"), w)
+}
+
+priv fn matches(row: Doc, q: Doc, keys: str) -> bool {
+    for key in keys.split(" ") {
+        if !q.text(key).is_empty() && q.text(key) != row.text(key) { return false }
+    }
+    true
+}
+
+priv fn list_work(t: Tx, q: Doc) -> Doc fails { Fault } {
+    let rows: Vec<Doc> = []
+    let needle = std.text.lower(q.text("search_query"))
+    let kinds = q.strings("kinds")
+    let states = q.strings("lifecycle_states")
+    for w in t.all("work_item") {
+        if !t.visible(w) || !matches(w, q, "assigned_team_id assignee_pseudonym_id requester_pseudonym_id") { continue }
+        if !kinds.is_empty() && !kinds.contains(w.text("kind")) { continue }
+        if !states.is_empty() && !states.contains(w.text("lifecycle_state")) { continue }
+        if !q.text("impacted_cfs_uri").is_empty() && !w.strings("impacted_cfs_uris").contains(q.text("impacted_cfs_uri")) { continue }
+        if q.flag("only_sla_breached") && !w.flag("sla_breached") { continue }
+        if !needle.is_empty() && !std.text.lower("${w.text("display_key")} ${w.text("title")} ${w.text("description_tokenized_md")}").contains(needle) { continue }
+        rows.push(w.clone())
+    }
+    page("work_items", rows, q)?
+}
+
+priv fn operations(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        "ListWorkItems" => list_work(t, q)?
+        "GetWorkItem" => field("work_item", work_by_ref(t, q.require("id_or_display_key")?)?)
+        "CreateWorkItem" => field("work_item", create_work(mut t, q)?)
+        "TransitionWorkItem" | "UpdateWorkItem" => field("work_item", change_work(mut t, q)?)
+        "AppendTimelineEntry" | "ListTimelineEntries" => timeline(mut t, q)?
+        _ => fail missing("operation")
+    }
+}

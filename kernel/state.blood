@@ -1,0 +1,174 @@
+namespace openmsp
+
+/// Identity comes from trusted configuration, never the request body.
+@derive(std.Json)
+pub struct Principal {
+    pub actor: str
+    pub role: str
+    pub tenant: str
+}
+
+@derive(std.Json)
+pub struct Receipt {
+    pub fingerprint: str
+    pub result: Doc
+}
+
+/// Every persisted change, including secondary writes, gets its own chain entry.
+@derive(std.Json)
+pub struct Change {
+    pub tenant_id: str
+    pub tenant_seq: u64
+    pub occurred_at: u64
+    pub actor: str
+    pub operation: str
+    pub collection: str
+    pub entity_id: str
+    pub deleted: bool
+    pub payload_hash: str
+    pub previous_hash: str
+}
+
+@derive(std.Json)
+pub struct Entry {
+    pub change: Change
+    pub hash: str
+}
+
+@derive(std.Json)
+pub struct Partition {
+    pub rows: Map<str, Doc> = Map.new()
+    pub journal: Vec<Entry> = []
+    pub receipts: Map<str, Receipt> = Map.new()
+}
+
+/// A transaction owns one tenant and reads the provider directory. The adapter
+/// commits only on success. Discard the whole value on a failed command.
+pub struct Tx {
+    pub tenant: str
+    pub who: Principal
+    pub now: u64
+    pub op: str
+    pub secret: str
+    pub data: Partition = Partition {}
+    pub directory: Partition = Partition {}
+}
+
+priv fn stamp(seconds: u64) -> str {
+    let safe = std.num.min(seconds, 9223372036)
+    std.time.format_rfc3339(std.time.Timestamp { ns: safe.to_i64() * 1000000000 })
+}
+
+pub fn Doc.time(d: Doc, key: str) -> u64 fails { Fault } {
+    if !d.has(key) { return 0 }
+    let raw = d.num(key)
+    if raw > 0 && raw <= 9223372036 { return raw }
+    let date = std.time.parse_rfc3339(d.text(key)) ?? fail invalid("invalid date $key")
+    if date.ns < 0 { fail invalid("date precedes epoch") }
+    date.ns.to_u64() / 1000000000
+}
+
+pub fn Doc.check_version(row: Doc, q: Doc) fails { Fault } {
+    let expected = q.num("expected_version")
+    if expected == 0 { fail invalid("expected_version is required") }
+    if expected != row.num("version") { fail conflict("stale version") }
+}
+
+pub fn Partition.get(p: Partition, kind: str, id: str) -> Doc fails { Fault } {
+    p.rows.get("$kind/$id") ?? fail missing(kind)
+}
+
+pub fn Partition.all(p: Partition, kind: str) -> Vec<Doc> {
+    let rows: Vec<Doc> = []
+    let prefix = "$kind/"
+    for key in p.rows.keys_view() {
+        if key.starts_with(prefix) {
+            if p.rows.get_view(key) is .Some(row) { rows.push(row.to_owned()) }
+        }
+    }
+    rows
+}
+
+pub fn Tx.get(t: Tx, kind: str, id: str) -> Doc fails { Fault } { t.data.get(kind, id)? }
+pub fn Tx.all(t: Tx, kind: str) -> Vec<Doc> { t.data.all(kind) }
+
+pub fn Tx.find(t: Tx, kind: str, key: str, value: str) -> Doc fails { Fault } {
+    for row in t.all(kind) {
+        if row.text(key) == value { return row.clone() }
+    }
+    fail missing(kind)
+}
+
+pub fn Tx.seq(t: Tx) -> u64 { t.data.journal.len() }
+
+pub fn Tx.head(t: Tx) -> str {
+    if t.seq() == 0 { "" } else { t.data.journal[t.seq() - 1].hash.clone() }
+}
+
+pub fn Tx.id(t: Tx, kind: str) -> str {
+    let s = digest(encode_parts([t.tenant.clone(), kind.clone(), t.head(), stamp(t.now)]))
+    "${s[0..8]}-${s[8..12]}-8${s[13..16]}-a${s[17..20]}-${s[20..32]}"
+}
+
+pub fn Tx.sign(t: Tx, purpose: str, payload: str) -> str {
+    let bytes = encode_parts([t.tenant.clone(), purpose.clone(), payload.clone()])
+    std.enc.hex_32(std.crypto.hmac_sha256(t.secret, bytes))
+}
+
+pub fn Tx.record(mut t: Tx, kind: str, id: str, row: Doc, deleted: bool) {
+    let change = Change {
+        tenant_id: t.tenant.clone(), tenant_seq: t.seq() + 1, occurred_at: t.now,
+        actor: t.who.actor.clone(), operation: t.op.clone(), collection: kind.clone(),
+        entity_id: id.clone(), deleted, payload_hash: digest(std.json.encode(row)),
+        previous_hash: t.head()
+    }
+    let hash = digest(std.json.encode(change))
+    t.data.journal.push(Entry { change, hash })
+}
+
+/// Own revision, scope and timestamps here, including for internal workflow writes.
+pub fn Tx.save(mut t: Tx, kind: str, id: str, input: Doc) -> Doc {
+    let old = t.get(kind, id) ?? Doc {}
+    let row = input.clone()
+    row.set("id", id)
+    row.set("tenant_id", t.tenant)
+    row.number("version", old.num("version") + 1)
+    row.set("created_at", if old.has("created_at") { old.text("created_at") } else { stamp(t.now) })
+    row.set("updated_at", stamp(t.now))
+    t.record(kind, id, row, false)
+    t.data.rows.insert("$kind/$id", row.clone())
+    row
+}
+
+pub fn Tx.add(mut t: Tx, kind: str, row: Doc) -> Doc {
+    let id = t.id(kind)
+    t.save(kind, id, row)
+}
+
+pub fn Tx.delete(mut t: Tx, kind: str, id: str) fails { Fault } {
+    let old = t.get(kind, id)?
+    t.record(kind, id, old, true)
+    let _ = t.data.rows.shift_remove("$kind/$id")
+}
+
+pub fn Tx.review(mut t: Tx, kind: str, id: str, q: Doc) -> Doc fails { Fault } {
+    let old = t.get(kind, id)?
+    old.check_version(q)?
+    old
+}
+
+priv fn page(name: str, rows: Vec<Doc>, q: Doc) -> Doc fails { Fault } {
+    let p = q.child("page")
+    let limit = if p.num("page_size") == 0 { 100 } else { std.num.min(500, p.num("page_size")) }
+    let start = if p.text("page_token").is_empty() { p.num("offset") } else {
+        std.num.parse_u64(p.text("page_token")) ?? fail invalid("invalid page token")
+    }
+    let meta = field("total_count", rows.len())
+    let lo = std.num.min(start, rows.len())
+    let hi = std.num.min(lo + limit, rows.len())
+    if hi < rows.len() { meta.set("next_page_token", "$hi") }
+    let out = field(name, rows.slice(lo, hi))
+    out.put("page", meta)
+    out
+}
+priv fn encode_parts(parts: Vec<str>) -> str { std.json.encode(parts) }

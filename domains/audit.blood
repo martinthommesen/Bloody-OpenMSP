@@ -1,0 +1,125 @@
+namespace openmsp
+
+priv fn tree(t: Tx, lo: u64, hi: u64) -> merkle.Tree fails { Fault } {
+    if lo < 1 || hi < lo || hi > t.seq() { fail conflict("invalid anchor range") }
+    let leaves: Vec<merkle.Digest> = []
+    for i in (lo - 1)..hi {
+        let bytes = std.enc.hex_decode_vec(t.data.journal[i].hash) ?? fail conflict("invalid entry hash")
+        leaves.push(merkle.HashAlg.Sha256.hash_leaf(bytes))
+    }
+    merkle.Tree.from_leaf_hashes(.Sha256, leaves)
+}
+
+priv fn anchor_mac(t: Tx, a: Doc) -> str {
+    t.sign("anchor", std.json.encode(a.only("from_seq to_seq merkle_root_sha256 anchored_at")))
+}
+
+priv fn verify_journal(t: Tx) -> Doc {
+    let out = field("chain_intact", false)
+    let previous = ""
+    for i in 0..t.seq() {
+        let e = t.data.journal[i]
+        if e.change.tenant_seq != i + 1 || e.change.tenant_id != t.tenant ||
+            e.change.previous_hash != previous || digest(std.json.encode(e.change)) != e.hash {
+            out.number("first_corrupted_seq", i + 1)
+            return out
+        }
+        previous = e.hash.clone()
+    }
+    out.number("verified_entry_count", t.seq())
+    let next: u64 = 1
+    let anchors = t.all("anchor")
+    for a in anchors {
+        let hi = a.num("to_seq")
+        let root = try tree(t, next, hi)
+        if a.num("from_seq") != next || !std.crypto.ct_eq(a.text("signature"), anchor_mac(t, a)) ||
+            !(root is .Ok(tr) && tr.root().to_hex() == a.text("merkle_root_sha256")) {
+            out.set("corrupted_anchor_id", a.text("id"))
+            return out
+        }
+        next = hi + 1
+    }
+    out.number("verified_anchor_count", anchors.len())
+    out.toggle("chain_intact", true)
+    out
+}
+
+priv fn seal(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if !verify_journal(t).flag("chain_intact") { fail conflict("chain verification failed") }
+    let lo: u64 = 1
+    for a in t.all("anchor") { lo = a.num("to_seq") + 1 }
+    if lo > t.seq() { return field("no_unanchored_entries", true) }
+    let batch = q.num("max_batch_entries")
+    let hi = if batch == 0 { t.seq() } else { std.num.min(t.seq(), lo - 1 + std.num.min(100000, batch)) }
+    let a = field("from_seq", lo)
+    a.number("to_seq", hi)
+    a.set("merkle_root_sha256", tree(t, lo, hi)?.root().to_hex())
+    a.set("anchored_at", stamp(t.now))
+    let mac = anchor_mac(t, a)
+    a.set("signature", mac)
+    field("anchor", t.add("anchor", a))
+}
+
+priv fn inclusion(t: Tx, seq: u64) -> Doc fails { Fault } {
+    for a in t.all("anchor") {
+        let lo = a.num("from_seq")
+        let hi = a.num("to_seq")
+        if seq < lo || seq > hi { continue }
+        let tr = tree(t, lo, hi)?
+        if tr.root().to_hex() != a.text("merkle_root_sha256") ||
+            !std.crypto.ct_eq(a.text("signature"), anchor_mac(t, a)) { fail conflict("invalid anchor") }
+        let proof = tr.proof(seq - lo) ?? fail invalid("invalid proof index")
+        let hash = t.data.journal[seq - 1].hash
+        let data = std.enc.hex_decode_vec(hash) ?? fail conflict("invalid hash")
+        proof.verify_at(tr.head(), seq - lo, data) ?? fail conflict("proof failed")
+        let steps: Vec<Doc> = []
+        let index = seq - lo
+        let size = hi - lo + 1
+        for sibling in proof.siblings {
+            while index % 2 == 0 && index + 1 == size && size > 1 {
+                index /= 2
+                size = (size + 1) / 2
+            }
+            let step = field("sibling_hash_sha256", sibling.to_hex())
+            step.toggle("sibling_is_left", index % 2 == 1)
+            steps.push(step)
+            index /= 2
+            size = (size + 1) / 2
+        }
+        let out = field("anchor", a)
+        out.number("tenant_seq", seq)
+        out.set("entry_hash_sha256", hash)
+        out.set("leaf_hash_sha256", merkle.HashAlg.Sha256.hash_leaf(data).to_hex())
+        out.put("proof_path", steps)
+        out.toggle("proof_verified", true)
+        return out
+    }
+    fail missing("anchor")
+}
+
+priv fn audit(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        "SealMerkleAnchor" => seal(mut t, q)?
+        "VerifyAuditChain" => verify_journal(t)
+        "GetMerkleProof" => inclusion(t, q.num("tenant_seq"))?
+        "ListMerkleAnchors" => {
+            let anchors = t.all("anchor")
+            anchors.reverse()
+            page("anchors", anchors, q)?
+        }
+        "ListAuditEntries" => {
+            let rows: Vec<Doc> = []
+            for e in t.data.journal {
+                if e.change.tenant_seq < q.num("from_seq") || (q.num("to_seq") > 0 && e.change.tenant_seq > q.num("to_seq")) { continue }
+                let row = field("seal", e.change)
+                row.set("hash", e.hash)
+                rows.push(row)
+            }
+            if q.flag("descending") { rows.reverse() }
+            let result = page("entries", rows, q)?
+            result.number("head_seq", t.seq())
+            result
+        }
+        _ => fail missing("audit method")
+    }
+}

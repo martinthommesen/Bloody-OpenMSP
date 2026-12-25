@@ -1,0 +1,124 @@
+namespace openmsp
+
+priv const TIERS: str = "DISABLED TIER_0_OBSERVE TIER_1_SUPERVISED TIER_2_CATALOG_AUTOPILOT TIER_3_AUTONOMOUS"
+
+priv fn tier_rank(tier: str) -> u64 fails { Fault } {
+    let tiers = TIERS.split(" ")
+    for i in 0..tiers.len() { if tier == tiers[i] { return i } }
+    fail invalid("unknown autonomy tier")
+}
+
+priv fn validate_governance(d: Doc) fails { Fault } {
+    let _ = tier_rank(d.require("default_autonomy_tier")?)?
+    if !d.has("autonomy_governance") { return }
+    let g = d.read<Doc>("autonomy_governance")?
+    for key in ["tier2_max_impacted_cfs","tier3_max_impacted_cfs_per_call","tier3_hourly_cfs_blast_budget","max_jit_duration_secs"] {
+        if g.has(key) && g.read<u64>(key)? > 2147483647 { fail invalid("out of range $key") }
+    }
+    for key in ["min_auto_confidence","min_tier3_confidence"] {
+        if g.has(key) {
+            let c = g.read<f64>(key)?
+            if c < 0.0 || c > 1.0 { fail invalid("out of range $key") }
+        }
+    }
+    for key in ["denied_mcp_tools","protected_resource_uris"] {
+        if g.has(key) { let _ = g.read<Vec<str>>(key)? }
+    }
+    if g.has("jit_approval_mode") && !among(g.text("jit_approval_mode"), "SELF_SERVICE_TICKET_VERIFIED MSP_PEER_DUAL_CONTROL CLIENT_CUSTOMER_LOCKBOX") {
+        fail invalid("invalid JIT mode")
+    }
+}
+
+priv fn directory(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let provider = t.get("provider", "provider") ?? parse(r#"{"id":"provider","display_name":"OpenMSP","version":1}"#)?
+    if t.op == "GetProvider" { return field("provider", provider) }
+    if t.op == "UpdateProvider" {
+        provider.check_version(q)?
+        provider.set("display_name", q.require("display_name")?)
+        return field("provider", t.save("provider", "provider", provider))
+    }
+    if t.op == "ListAuthorizedTenants" {
+        let rows: Vec<Doc> = []
+        for row in t.all("tenant") {
+            if t.who.tenant == "*" || t.who.tenant == row.text("id") { rows.push(row.clone()) }
+        }
+        return page("tenants", rows, q)?
+    }
+    let creating = t.op == "CreateTenant"
+    let id = if creating { q.require("slug")? } else { q.require("tenant_id")? }
+    if !valid_slug(id) { fail invalid("use a lowercase tenant slug") }
+    if t.op == "GetTenant" { return field("tenant", t.get("tenant", id)?) }
+    let row = if creating {
+        if t.data.rows.contains("tenant/$id") { fail conflict("duplicate tenant") }
+        let d = field("slug", id)
+        d.set("provider_id", "provider")
+        d.set("status", "ACTIVE")
+        d.set("default_autonomy_tier", "DISABLED")
+        d
+    } else { t.review("tenant", id, q)? }
+    if t.op == "InitiateTenantOffboarding" {
+        if q.flag("shred_openbao_transit_kek") { fail conflict("no external key manager configured") }
+        row.set("status", "OFFBOARDING")
+        let _ = t.save("tenant", id, row)
+        return field("status", "OFFBOARDING")
+    }
+    if row.text("status") == "OFFBOARDING" { fail conflict("offboarding started") }
+    if q.has("status") {
+        if t.who.role != "owner" { fail denied() }
+        if !among(q.text("status"), "ACTIVE SUSPENDED") { fail invalid("invalid tenant status") }
+        row.set("status", q.text("status"))
+    }
+    row.merge(q, "display_name zitadel_org_id default_autonomy_tier llm_routing_policy autonomy_governance white_label_config")
+    let _ = row.require("display_name")?
+    validate_governance(row)?
+    for other in t.all("tenant") {
+        if other.text("id") != id && !row.text("zitadel_org_id").is_empty() &&
+            other.text("zitadel_org_id") == row.text("zitadel_org_id") { fail conflict("organization in use") }
+    }
+    field("tenant", t.save("tenant", id, row))
+}
+
+priv fn teams(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    let team = t.op.contains("Team")
+    let kind = if team { "team" } else { "sub_unit" }
+    if t.op.starts_with("List") {
+        let rows: Vec<Doc> = []
+        for d in t.all(kind) {
+            rows.push(if t.internal() { d.clone() } else { d.only("id tenant_id slug name display_name unit_kind version") })
+        }
+        return page("${kind}s", rows, q)?
+    }
+    let id = q.text("${kind}_id")
+    if t.op == "SetTeamMember" {
+        let row = t.get("team", id)?
+        let actor = q.require("subject_pseudonym_id")?
+        let members = row.child("members")
+        if q.flag("remove") { members.remove(actor) } else { members.toggle(actor, q.flag("is_lead")) }
+        row.put("members", members)
+        return field("team", t.save(kind, id, row))
+    }
+    if t.op.starts_with("Delete") {
+        let old = t.get(kind, id)?
+        if team { old.check_version(q)? }
+        for w in t.all("work_item") {
+            if w.text(if team { "assigned_team_id" } else { "sub_unit_id" }) == id { fail conflict("referenced by work") }
+        }
+        if team && ((try t.find("schedule", "team_id", id)).is_ok() || (try t.find("policy", "team_id", id)).is_ok()) {
+            fail conflict("team is on call")
+        }
+        t.delete(kind, id)?
+        return Doc {}
+    }
+    let slug = q.require("slug")?
+    if !valid_slug(slug) { fail invalid("invalid slug") }
+    if (try t.find(kind, "slug", slug)).ok() is .Some(existing) {
+        if team && id != existing.text("id") { fail conflict("duplicate slug") }
+        id = existing.text("id")
+    }
+    let row = if id.is_empty() { Doc {} } else { t.get(kind, id)? }
+    if team && !id.is_empty() { row.check_version(q)? }
+    if id.is_empty() { id = t.id(kind) }
+    let _ = q.require(if team { "display_name" } else { "name" })?
+    row.merge(q, "slug name display_name unit_kind paging_webhook paging_webhook_secret_ref_uri")
+    field(kind, t.save(kind, id, row))
+}
