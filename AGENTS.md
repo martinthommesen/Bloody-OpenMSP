@@ -76,6 +76,8 @@ blood lint
 blood build --dev -o /tmp/openmsp-check
 ```
 
+The [skill tools](.agents/skills/package.blood) form a separate Blood package. For any skill code change, run `blood pkg fetch`, `blood check`, `blood lint`, `blood test --engine native` and `blood build --dev -o /tmp/workflows` from `.agents/skills`. Keep every executable skill resource in Blood. Test with synthetic input and offline providers.
+
 A focused test can leave uncalled code unchecked. Inspect the counts for refused or skipped tests. Report commands, environment, observed results and untested boundaries. Use disposable stores and synthetic principals. For behavior changes, reproduce the failure on the base and demonstrate it passing on the proposed revision.
 
 Use a dedicated, descriptive worktree and branch such as `feat/on-call-rotation`. Use semantic commits and PR titles such as `fix(paging): stop escalation when the incident closes`. Target `main`. Follow the [PR skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md) with a small diagram, before-and-after evidence, reversibility and blast radius. Address the initial review, verify fixes and merge when authorized and ready. Do not request a repeat Codex review.

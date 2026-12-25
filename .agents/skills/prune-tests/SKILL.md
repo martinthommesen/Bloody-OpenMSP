@@ -32,40 +32,4 @@ Rerun the affected suite and any relevant build or type checks after changes. Co
 
 ## Examples
 
-Use an independently known result for the discount. Keep the original paid book and check the cart's public contents. Add a separate case with a fresh cart for a free book. Each assertion should fail if the cart drops that kind of item.
-
-```diff
---- a/pricing.test.ts
-+++ b/pricing.test.ts
-@@
- test("applies the discount", () => {
--  const price = 100;
--  expect(applyDiscount(price, 0.2)).toBe(price - price * 0.2);
-+  expect(applyDiscount(100, 0.2)).toBe(80);
- });
---- a/cart.test.ts
-+++ b/cart.test.ts
-@@
- test("adds an item to the cart", () => {
-   cart.add(book);
--  expect(cart._items.length).toBe(1);
-+  expect(cart.items()).toEqual([book]);
-+});
-+
-+test("adds a free item to the cart", () => {
-+  const cart = new Cart();
-+  const freeBook = { ...book, price: 0 };
-+  cart.add(freeBook);
-+  expect(cart.items()).toEqual([freeBook]);
- });
-```
-
-Use the actual public query available in the project. If a duplicate test only repeats the second assertion below with identical setup, keep the first test and remove the duplicate.
-
-```ts
-test("includes tax in the total", () => {
-  const cart = cartWithOneBookAt(10);
-  expect(cart.subtotal()).toBe(10);
-  expect(cart.total({ tax: 0.1 })).toBe(11);
-});
-```
+Run [the Blood examples](examples.blood) with `blood test prune-tests --engine native` from `.agents/skills`. Both examples reach the last step. Only a declined optional update allows success. Preserve the uncertain result because removing that case would let a change report an unverified write as complete. Prefer these two small scenarios over a second copy of the counter implementation in tests.

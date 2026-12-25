@@ -49,6 +49,6 @@ Finish when each in-scope finding is accounted for in the log. Link affected fil
 
 | Observed coupling | Decision and evidence | Outcome |
 | --- | --- | --- |
-| `ui/LogoutDialog.tsx:30` waits 100 ms. `ui/SettingsDialog.tsx:61` sets a global flag to prevent unwanted focus. | Let `Dialog` restore focus to its opener. Remove the wait and the flag. | Verified. The focus tests cover ordinary close, nested dialogs and return to the message input. |
-| `checkout/submit.ts:9` and `refunds/refund.ts:22` both check provider availability. | Keep the two rules separate. Refunds must still work after a provider stops accepting purchases. | Retained. A shared guard would reject valid refunds. |
-| `shortcuts/keymap.ts:18` duplicates menu bindings. | The native shortcut test cannot run here. A unit test verifies mappings but cannot exercise OS dispatch. | Blocked. Leave dispatch unchanged and report the missing integration check. |
+| A setup command and a prompt both parse the same response. | Use `selection` in `guide-setup/setup.blood`. | Check the native wizard model for acceptance, refusal and interruption. |
+| Environment names and repository paths both contain letters. | Share a letter predicate. Keep the two validation rules separate. | Test names and targets with different punctuation. |
+| A local test can observe submission but cannot verify remote state. | Keep the provider boundary in `guide-setup/github.blood`. | Report the outstanding step. Never infer remote success. |
