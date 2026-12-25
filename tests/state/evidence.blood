@@ -1,0 +1,154 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EvidenceViewer { Admin, Owner, Auditor, Operator, Client, Requester, Foreign }
+
+priv fn evidence_actor(viewer: EvidenceViewer) -> Principal {
+    let role = match viewer {
+        .Admin | .Foreign => Role.Admin
+        .Owner => Role.Owner
+        .Auditor => Role.Auditor
+        .Operator => Role.Operator
+        .Client => Role.Client
+        .Requester => Role.Requester
+    }
+    let tenant = match viewer { .Foreign => "other", .Owner => "*", _ => "acme" }
+    Principal { role,tenant,actor:"reviewer" }
+}
+
+priv fn evidence_context(viewer: EvidenceViewer,now: u64) -> ViewContext {
+    ViewContext {
+        person:evidence_actor(viewer),tenant:"acme",organization:"Acme",now,
+        csrf:"test",action_key:"test",page:.Audit,query:field("tenant","acme")
+    }
+}
+
+priv fn opens_evidence(c: ViewContext) -> bool {
+    let screen = choose_screen("audit",c.person) ?? return false
+    (workspace_scope(c.person,c.query,screen) ?? return false) == c.tenant
+}
+
+priv fn post_evidence(mut t: Tx,form: Doc) -> Doc fails { Fault } {
+    let tenant = workspace_scope(t.who,form,.Audit)?
+    let write = audit_input(t.who,form,t.now)?
+    let q = write.input.clone()
+    q.set("tenant_id",tenant)
+    q.set("idempotency_key","form")
+    commit_test(mut t,write.op,q)?
+}
+
+priv fn reviewed_submission(mut t: Tx,form: Doc,expected: u64) -> Doc fails { Fault } {
+    let initial = std.json.encode(t.data)
+    let result = try post_evidence(mut t,form)
+    if expected > 0 {
+        let error = result.err() ?? fail conflict("accepted rejected submission")
+        if error.status != expected || initial != std.json.encode(t.data) { fail conflict("unexpected failure outcome") }
+        return Doc {}
+    }
+    let response = result?
+    let saved = std.json.encode(t.data)
+    let replay = post_evidence(mut t,form)?
+    if response.ordered() != replay.ordered() || saved != std.json.encode(t.data) { fail conflict("duplicate changed the receipt") }
+    t.who = evidence_actor(.Auditor)
+    let retry = try post_evidence(mut t,form)
+    let error = retry.err() ?? fail conflict("replayed after losing authority")
+    if error.status != 403 || saved != std.json.encode(t.data) { fail conflict("unsafe retry") }
+    response
+}
+
+@derive(Copy)
+priv struct EvidenceSealing {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum JournalChange { Current, Append, Advance, Drain, Broken, Invalid }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReviewBatch {
+    priv viewer: EvidenceViewer = .Admin
+    priv change: JournalChange = .Current
+    priv limit: u64 = 1
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BatchChoice { Switch(EvidenceViewer), Interleave(JournalChange), Limit(u64) }
+
+impl verify.Named<BatchChoice> for EvidenceSealing {
+    fn action_name(_m: Self,a: BatchChoice) -> str { std.text.show(a) }
+}
+
+priv fn reviewed_batch(s: ReviewBatch) -> bool fails { Fault } {
+    let t = trial_tx()
+    for i in 1..=2 { let _ = commit_test(mut t,.CreateWorkItem,audit_incident(i))? }
+    let result_page = commit_test(mut t,.ListAuditEntries,field("verify",true))?
+    let review = result_page.read<JournalReview>("verification")?
+    let ctx = evidence_context(s.viewer,t.now)
+    if opens_evidence(ctx) != (s.viewer is .Admin | .Owner | .Auditor) { return false }
+    if opens_evidence(ctx) {
+        let summary = journal_summary(ctx,review).as_str().to_owned()
+        if summary.contains("Seal entries") != (s.viewer is .Admin | .Owner) { return false }
+        let entries = journal_entries(ctx,result_page.items("entries"),review.sealed_through)?.as_str().to_owned()
+        if entries.contains("INC-1") || !entries.contains("Awaiting a seal") { return false }
+    }
+    if !review.chain_intact || review.pending_from != 1 || review.pending_to != 2 { return false }
+    let form = field("tenant","acme")
+    form.put("action",AuditAction.Seal)
+    form.set("first","${review.pending_from}")
+    form.set("last","${review.pending_to}")
+    form.set("limit","${s.limit}")
+    match s.change {
+        .Current => {}
+        .Append => { let _ = commit_test(mut t,.CreateWorkItem,audit_incident(3))? }
+        .Advance => { let _ = commit_test(mut t,.SealMerkleAnchor,audit_batch(1))? }
+        .Drain => { let _ = commit_test(mut t,.SealMerkleAnchor,Doc {})? }
+        .Broken => t.data.journal[0].change.actor = "altered"
+        .Invalid => form.set("limit","2.5")
+    }
+    t.who = evidence_actor(s.viewer)
+    let expected = if !(s.viewer is .Owner | .Admin) { 403u64 } else {
+        match s.change { .Current | .Append => 0u64, .Invalid => 400u64, _ => 409u64 }
+    }
+    let result = reviewed_submission(mut t,form,expected)?
+    if expected > 0 { return true }
+    let hi = std.num.min(2u64,s.limit)
+    let root = result.read<Doc>("anchor")?
+    if root.num("from_seq") != 1 || root.num("to_seq") != hi { return false }
+    let batches = commit_test(mut t,.ListMerkleAnchors,field("verify",true))?
+    let state = batches.read<JournalReview>("verification")?
+    let listed = journal_batches(ctx,batches.items("anchors"))?.as_str().to_owned()
+    if !listed.contains(root.require("merkle_root_sha256")?) { return false }
+    let last = if s.change == .Append { 3u64 } else { 2u64 }
+    if !state.chain_intact || state.sealed_through != hi || state.verified_anchor_count != 1 { return false }
+    if state.pending_from != (if hi == last { 0u64 } else { hi+1 }) { return false }
+    let proof = commit_test(mut t,.GetMerkleProof,field("tenant_seq",hi))?
+    let rendered = proof_view(ctx,hi,proof)?.as_str().to_owned()
+    rendered.contains("Proof verified") && rendered.contains(root.require("merkle_root_sha256")?) &&
+        proof.flag("proof_verified") && proof.child("anchor").ordered() == root.ordered()
+}
+
+impl verify.Model<ReviewBatch,BatchChoice> for EvidenceSealing {
+    fn init(_m: Self,mut out: Vec<ReviewBatch>) { out.push(ReviewBatch {}) }
+    fn actions(_m: Self,_s: ReviewBatch,mut out: Vec<BatchChoice>) {
+        for v in EvidenceViewer.values() { out.push(.Switch(v)) }
+        for c in JournalChange.values() { out.push(.Interleave(c)) }
+        for n in [1u64,512] { out.push(.Limit(n)) }
+    }
+    fn step(_m: Self,s: ReviewBatch,a: BatchChoice) -> Option<ReviewBatch> {
+        let next = s
+        match a {
+            .Switch(v) => next.viewer = v
+            .Interleave(c) => next.change = c
+            .Limit(n) => next.limit = n
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReviewBatch,mut errors: Vec<verify.FailureId>) {
+        if !(reviewed_batch(s) ?? false) { errors.push(verify.FailureId.invariant("ReviewedBatch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: sealing commits only the reviewed prefix and checks fresh permissions before replay" {
+    let spec = verify.spec<EvidenceSealing,ReviewBatch,BatchChoice>(EvidenceSealing {})
+    let run = spec.try_explore(.{name:"ReviewedBatch",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 84 && run.space.generated_edges() == 1260
+}

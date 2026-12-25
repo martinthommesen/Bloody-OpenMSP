@@ -51,6 +51,8 @@ Suppose an incident creates entry 1 and its anchor creates entry 2. A second inc
 
 Use `ListMerkleAnchors` to inspect the ranges, `GetMerkleProof` with a covered `tenant_seq` to verify inclusion and `VerifyAuditChain` to check the entire journal and saved anchors. The [local integrity guarantees](architecture.md#trade-offs) still depend on the application's key and store.
 
+For a reviewed batch, pass `verify: true` to `ListAuditEntries` or `ListMerkleAnchors`. Check `verification.chain_intact` first. The result includes `sealed_through` and, when work remains, `pending_from` and `pending_to`. Use the first value of the pending range as `expected_from_seq` on `SealMerkleAnchor` and set a positive `max_batch_entries` no larger than the reviewed range. A different starting entry or an empty backlog returns 409 on a fresh guarded request. The [workspace](evidence.md) supplies both limits automatically.
+
 ## Rename a tenant sub-unit
 
 Use `ListSubUnits` to find the stable ID and revision. Pass `sub_unit_id`, the target `slug`, `name` and `expected_version` to `UpsertSubUnit`. A different owner of the requested slug or a stale revision returns 409 and preserves both rows. Include `expected_version` on `DeleteSubUnit` to reject a stale deletion.

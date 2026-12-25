@@ -7,7 +7,7 @@ Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 30
 1. Select Alex Kim. Open shows eight active items, Mine shows three and Unassigned shows two. Select the Oslo incident. Use **Assign to me**, select **In progress**, give a reason and save.
 2. Post an update visible to **Provider staff only**. Then post another visible to **Requester and staff**. Use the account menu to sign out.
 3. Select Casey Liu. Open the same incident. Confirm the public reply is visible and the private note is absent. Open **Service catalog** to request the new starter setup. Check that the order appears in **My requests**.
-4. Return as Alex. Under **Audit**, seal the entries. Refresh to verify the chain again. Sealing authenticates the recorded history with the local key. The [storage design](architecture.md) describes rollback and key custody limits.
+4. Return as Alex and open **Audit**. Choose **Seal entries**. Under **Sealed batches**, verify the last entry of the new batch. Follow [Review audit history and monthly usage](evidence.md) to check the journal, issue a statement or compare signed revisions.
 
 Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. A conflict means somebody has saved a newer revision. Reload and reapply the edit to that version. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
 
@@ -44,7 +44,7 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 | Admin | Work queue and organization management, including audit and integrations |
 | Operator and client | Work queue, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
 | Requester | Own requests, available catalog offerings and public knowledge |
-| Auditor | Read-only audit |
+| Auditor | Read-only audit history, batch proofs and monthly statements |
 | Worker, edge and SCIM | No interactive sign-in |
 
 ## Manage an organization

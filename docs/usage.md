@@ -2,6 +2,8 @@
 
 A tenant administrator can issue an authenticated statement for one UTC calendar month. An auditor can list statements and verify a saved revision by ID. The counters describe service activity. They do not set prices.
 
+[Use the workspace](evidence.md#reconcile-a-month) or call the commands directly.
+
 ## Issue and check a statement
 
 Start with a fresh tenant from the [private database example](../README.md#try-a-private-local-database). The local CLI runs with owner access. Omit `billing_period` to use the current UTC month.
@@ -17,6 +19,8 @@ Expect revisions 2 and 1, newest first. On a new tenant without January activity
 ```sh
 ./openmsp call VerifyUsageStatementSignature '{"tenant_id":"acme","statement_id":"<saved-id>"}'
 ```
+
+Filter `ListTenantUsageStatements` by `billing_period` to page through one month. Pass `expected_revision` alongside `allow_new_revision` to reject a stale revision before writing.
 
 The first call creates the statement. Later calls for that month return the latest saved revision unless `allow_new_revision` is true. Use a fresh [idempotency key](commands.md#retry-a-command) for each intentional revision. A revision recomputes the measurements, so it also works for a month first measured after the next month began. Existing signed records stay available. Symmetric authentication requires the original secret and a trusted local database. See the [storage limits](architecture.md#storage-protection).
 
