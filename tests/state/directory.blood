@@ -1,0 +1,104 @@
+namespace openmsp
+
+/// Project the directory down to one user, one group and one membership.
+/// Rehydrate the production records before each transition so timestamps and
+/// version counters cannot make the finite membership graph infinite.
+@derive(Copy)
+priv struct DirectoryModel {}
+
+@derive(Copy, Eq, Hash)
+priv enum Membership { Outside, Inside, Withdrawn, Broken }
+
+@derive(Copy, Eq, Hash)
+priv enum DirectoryAction { Add, Remove, Delete, Erase }
+
+impl verify.Named<DirectoryAction> for DirectoryModel {
+    fn action_name(_m: Self, a: DirectoryAction) -> str {
+        match a {
+            .Add => "add member"
+            .Remove => "remove member"
+            .Delete => "delete directory link"
+            .Erase => "erase profile"
+        }
+    }
+}
+
+priv fn member_transition(state: Membership, action: DirectoryAction) -> Membership fails { Fault } {
+    let t = trial_tx()
+    t.op = "ProvisionUser"
+    let profile = field("userName", "one@example.invalid")
+    let subject = execute(mut t, profile)?.require("id")?
+    let item = field("value", subject)
+    let members: Vec<Doc> = [item]
+    let create = field("displayName", "Support")
+    if state == .Inside { create.put("members", members) }
+    t.op = "ProvisionGroup"
+    let group = execute(mut t, create)?.require("id")?
+    if state == .Withdrawn {
+        t.op = "DeleteUser"
+        let _ = execute(mut t, field("id", subject))?
+    }
+    let expected = match action {
+        .Erase => {
+            let q = field("subject_pseudonym_id", subject)
+            q.number("expected_profile_version", 1)
+            q.set("gdpr_request_reference", "fixture")
+            t.op = "EraseSubjectPii"
+            let _ = execute(mut t, q)?
+            if !t.get("subject", subject)?.flag("is_shredded") { return .Broken }
+            Membership.Withdrawn
+        }
+        .Delete => {
+            t.op = "DeleteUser"
+            let _ = execute(mut t, field("id", subject))?
+            if t.get("subject", subject)?.flag("is_shredded") { return .Broken }
+            Membership.Withdrawn
+        }
+        .Add | .Remove => {
+            let patch = field("id", group)
+            let operation = field("op", if action == .Add { "add" } else { "remove" })
+            operation.set("path", "members")
+            operation.put("value", members)
+            let operations: Vec<Doc> = [operation]
+            patch.put("operations", operations)
+            t.op = "ProvisionGroup"
+            if state == .Withdrawn {
+                if (try execute(mut t, patch)).is_ok() { return .Broken }
+                return .Withdrawn
+            }
+            let _ = execute(mut t, patch)?
+            if action == .Add { Membership.Inside } else { Membership.Outside }
+        }
+    }
+    let actual = t.get("group", group)?.items("members")
+    if (try t.get("user", subject)).is_err() != (expected == .Withdrawn) { return .Broken }
+    if expected == .Inside {
+        if actual.len() != 1 || actual[0].text("value") != subject { return .Broken }
+    } else if !actual.is_empty() { return .Broken }
+    expected
+}
+
+impl verify.Model<Membership, DirectoryAction> for DirectoryModel {
+    fn init(_m: Self, mut out: Vec<Membership>) { out.push(.Outside) }
+    fn actions(_m: Self, s: Membership, mut out: Vec<DirectoryAction>) {
+        out.push(.Add)
+        if s != .Withdrawn {
+            out.push(.Remove)
+            out.push(.Delete)
+            out.push(.Erase)
+        }
+    }
+    fn step(_m: Self, s: Membership, a: DirectoryAction) -> Option<Membership> {
+        .Some(member_transition(s, a) ?? Membership.Broken)
+    }
+    fn check(_m: Self, s: Membership, mut broken: Vec<verify.FailureId>) {
+        if s == .Broken { broken.push(verify.FailureId.invariant("membership", .Custom("orphan or duplicate"))) }
+    }
+}
+
+test "model: deletion and erasure withdraw membership and cannot resurrect a missing user" {
+    let spec = verify.spec<DirectoryModel, Membership, DirectoryAction>(DirectoryModel {})
+    let graph = spec.try_explore(.{ name: "directory membership", deadlock: true })
+    graph.verdict.assert_proved()
+    assert graph.space.states_len() == 3 && graph.space.generated_edges() == 9
+}

@@ -30,23 +30,39 @@ priv fn scim_admin(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     }
     if t.op == "ListScimGroupRoleMappings" { return field("mappings", t.all("mapping")) }
     if t.op == "DeleteScimGroupRoleMapping" {
-        t.delete("mapping", q.require("mapping_id")?)?
+        let id = q.require("mapping_id")?
+        let group = t.get("group", id)?
+        t.delete("mapping", id)?
+        sync_group(mut t, group, false)?
         return Doc {}
     }
     let group = q.require("group_id")?
     let _ = t.get("group", group)?
     let _ = q.require("spicedb_relation")?
-    field("mapping", t.save("mapping", group, q.only("group_id spicedb_relation")))
+    let saved = t.save("mapping", group, q.only("group_id spicedb_relation"))
+    let record = t.get("group", group)?
+    sync_group(mut t, record, false)?
+    field("mapping", saved)
 }
 
 priv fn scim_view(t: Tx, kind: str, row: Doc) -> Doc fails { Fault } {
     let d = row.only("id externalId active members displayName")
+    let resource = if kind == "user" { "User" } else { "Group" }
+    let meta = field("resourceType", resource)
+    meta.set("created", row.text("created_at"))
+    meta.set("lastModified", row.text("updated_at"))
+    meta.set("location", "/scim/v2/${resource}s/${row.text("id")}")
+    d.put("meta", meta)
     let schemas: Vec<str> = [""]
     if kind == "user" {
         let p = reveal(t, t.get("subject", row.text("id"))?)?
         d.set("userName", p.text("email"))
         d.set("displayName", p.text("display_name"))
-        let emails: Vec<Doc> = [field("value", p.text("email"))]
+        if p.has("scim_external_id") { d.set("externalId", p.text("scim_external_id")) }
+        let primary = field("value", p.text("email"))
+        primary.toggle("primary", true)
+        primary.set("type", "work")
+        let emails: Vec<Doc> = [primary]
         d.put("emails", emails)
         schemas[0] = "urn:ietf:params:scim:schemas:core:2.0:User"
     } else { schemas[0] = "urn:ietf:params:scim:schemas:core:2.0:Group" }
@@ -54,15 +70,17 @@ priv fn scim_view(t: Tx, kind: str, row: Doc) -> Doc fails { Fault } {
     d
 }
 
-priv fn provision(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+priv fn provision(mut t: Tx, input: Doc) -> Doc fails { Fault } {
+    let q = input.clone()
     let kind = if t.op.contains("User") { "user" } else { "group" }
     let id = q.text("id")
     if t.op.starts_with("Get") { return scim_view(t, kind, t.get(kind, id)?)? }
     if t.op.starts_with("List") {
         let rows: Vec<Doc> = []
+        let steps = compile_filter(kind, q.text("filter"))?
         for record in t.all(kind) {
             let item = scim_view(t, kind, record)?
-            if matches(item, q, "userName displayName externalId id") { rows.push(item) }
+            if accepts(steps, item) && matches(item, q, "userName displayName externalId id") { rows.push(item) }
         }
         let out = field("totalResults", rows.len())
         let start = std.num.min(rows.len(), std.num.max(1, q.num("startIndex")) - 1)
@@ -73,40 +91,112 @@ priv fn provision(mut t: Tx, q: Doc) -> Doc fails { Fault } {
         return out
     }
     if t.op.starts_with("Delete") {
-        t.delete(kind, id)?
-        if kind == "group" && t.data.rows.contains("mapping/$id") { t.delete("mapping", id)? }
-        if kind == "user" {
-            for g in t.all("group") {
-                let members = g.items("members")
-                let kept = members.filter { m => m.text("value") != id }
-                if kept.len() != members.len() {
-                    let copy = g.clone()
-                    copy.put("members", kept)
-                    let _ = t.save("group", g.text("id"), copy)
-                }
-            }
+        let existing = t.get(kind, id)?
+        if kind == "user" { withdraw_identity(mut t, id)? }
+        else {
+            sync_group(mut t, existing, true)?
+            t.delete(kind, id)?
+            if t.data.rows.contains("mapping/$id") { t.delete("mapping", id)? }
         }
         return Doc {}
     }
+    if q.has("operations") { q = patch_scim(t, kind, input)? }
     let row = if id.is_empty() { Doc {} } else { t.get(kind, id)? }
-    row.merge(q, "externalId")
     if kind == "user" {
         let details = if id.is_empty() { Doc {} } else { reveal(t, t.get("subject", id)?)? }
-        if q.has("userName") { details.set("email", q.require("userName")?) }
+        if details.flag("is_shredded") { fail conflict("profile erased") }
+        if q.has("userName") { details.set("email", std.text.lower(q.require("userName")?)) }
+        if q.has("emails") {
+            for email in q.read<Vec<Doc>>("emails")? {
+                details.set("email", std.text.lower(email.require("value")?))
+                if email.flag("primary") { break }
+            }
+        }
         if q.has("displayName") { details.set("display_name", q.text("displayName")) }
-        if id.is_empty() { row.set("identity", t.id("identity")) }
+        else if q.has("name") {
+            let name = q.read<Doc>("name")?
+            details.set("display_name", name.require("formatted") ?? "${name.text("givenName")} ${name.text("familyName")}".trim())
+        }
+        if id.is_empty() {
+            if !details.has("display_name") { details.set("display_name", q.require("userName") ?? details.text("email")) }
+            details.set("scim_external_id", q.require("externalId") ?? (q.require("userName") ?? details.text("email")))
+            let identity = t.sign("scim-subject", details.require("scim_external_id")?)
+            if (try t.find("user", "identity", identity)).is_ok() { fail conflict("external identity in use") }
+            row.set("identity", identity)
+        } else {
+            if q.has("externalId") && q.text("externalId") != details.text("scim_external_id") { fail invalid("external identity is immutable") }
+            details.toggle("is_privileged_nis2_role", t.get("subject", id)?.flag("is_privileged_nis2_role"))
+        }
         details.set("external_idp_subject", "scim:${row.text("identity")}")
         id = subjects(mut t, details)?.require("subject_pseudonym_id")?
         if q.has("active") { row.toggle("active", q.read<bool>("active")?) }
         if !row.has("active") { row.toggle("active", true) }
     } else {
         if id.is_empty() { id = t.id("group") }
-        row.merge(q, "displayName members")
+        row.merge(q, "displayName members externalId")
         let _ = row.require("displayName")?
         if row.has("members") {
-            for m in row.read<Vec<Doc>>("members")? { let _ = t.get("user", m.require("value")?)? }
+            let seen = Set.new<str>()
+            let members: Vec<Doc> = []
+            for m in row.read<Vec<Doc>>("members")? {
+                let user = m.require("value")?
+                let _ = t.get("user", user)?
+                if seen.insert(user.clone()) { members.push(field("value", user)) }
+            }
+            row.put("members", members)
         }
     }
     let saved = t.save(kind, id, row)
+    if kind == "group" { sync_group(mut t, saved, false)? }
+    else if q.has("active") { refresh_membership(mut t, id, false)? }
     scim_view(t, kind, saved)?
+}
+
+/// Expand SCIM patch instructions within the writer transaction so replacing
+/// members cannot overwrite a concurrent add or remove.
+priv fn patch_scim(t: Tx, kind: str, q: Doc) -> Doc fails { Fault } {
+    let previous = t.get(kind, q.require("id")?)?
+    let out = q.only("id")
+    let ops = q.read<Vec<Doc>>("operations")?
+    if ops.is_empty() { fail invalid("empty patch") }
+    let members = previous.items("members")
+    for op in ops {
+        let action = std.text.lower(op.require("op")?)
+        if !among(action, "add remove replace") { fail invalid("unsupported SCIM operation") }
+        let path = scim_attribute(op.text("path"))
+        if path.is_empty() {
+            let value = op.read<Doc>("value")?
+            if value.has("members") { members = value.read<Vec<Doc>>("members")? }
+            out.merge(value, "displayName userName active externalId name emails")
+        } else if kind == "group" && path == "members" {
+            if action == "replace" { members = op.read<Vec<Doc>>("value")? }
+            else if action == "remove" && !op.has("value") { members = [] }
+            else {
+                for item in op.read<Vec<Doc>>("value")? {
+                    let id = item.require("value")?
+                    let remaining = members.filter { m => m.text("value") != id }
+                    members = remaining
+                    if action == "add" { members.push(item.clone()) }
+                }
+            }
+        } else if kind == "group" && path.starts_with("members[value eq ") && path.ends_with("]") && action == "remove" {
+            let value = std.json.decode<str>(path[17..(path.len() - 1)]) ?? fail invalid("invalid membership filter")
+            let keep = members.filter { m => m.text("value") != value }
+            members = keep
+        } else if among(path, "displayName externalId") || (kind == "user" && among(path,"userName active name emails")) {
+            if action == "remove" { fail invalid("cannot remove required attribute") }
+            out.fields.insert(path, op.value("value"))
+        } else { fail invalid("unsupported patch path") }
+    }
+    if kind == "group" { out.put("members", members) }
+    out
+}
+priv fn scim_attribute(raw: str) -> str {
+    match std.text.lower(raw) {
+        "username" | "emails.value" => "userName"
+        "displayname" | "name.formatted" => "displayName"
+        "externalid" => "externalId"
+        "members" | "emails" | "name" | "active" => std.text.lower(raw)
+        _ => raw.clone()
+    }
 }

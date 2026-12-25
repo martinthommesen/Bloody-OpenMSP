@@ -1,0 +1,118 @@
+namespace openmsp
+
+priv const TEST_OWNER: str = "owner-for-local-fixture-only"
+priv const TEST_CLIENT: str = "requester-for-local-fixture-only"
+
+priv fn transport_fixture(path: str) -> Server needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+    let admin = Principal { role: .Owner, tenant: "*", actor: "tester" }
+    let requester = Principal { role: .Requester, tenant: "acme", actor: "client" }
+    let keys = Map.new<str, Principal>()
+    keys.insert(TEST_OWNER.clone(), admin.clone())
+    keys.insert(TEST_CLIENT.clone(), requester)
+    let secret = STORE_TEST_KEY
+    let _ = run_command(path, secret, admin, "CreateTenant", parse(r#"{"slug":"acme","display_name":"Acme"}"#)?)?
+    Server { path: path.clone(), secret, keys }
+}
+
+/// Call through the public HTTP/1.1 parser and router, including middleware.
+priv fn exchange(move request: http.TestReq, status: u16, token: str = TEST_OWNER) -> http.TestRes needs { http.App, std.test.Asserts } {
+    let res = http.call_req(request.bearer(token))
+    assert res.error.is_none()
+    assert res.status == status
+    res
+}
+
+test "SCIM post, filter, patch, group membership, withdrawal and token revocation" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scim")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("scim.db")?)?
+        provide { Web(move server) } {
+            let create = http.TestReq.post("/rpc/CreateScimToken").body_json(r#"{"tenant_id":"acme","ttl_seconds":300}"#)
+            let credential = exchange(move create, 200).json<Doc>()?
+            let token = credential.require("plaintext_bearer_token")?
+            let post = http.TestReq.post("/scim/v2/Users").body_json(r#"{"userName":"alex","name":{"formatted":"Alex K"},"emails":[{"value":"a@example.invalid","primary":true}]}"#)
+            let user = exchange(move post, 201, token).json<Doc>()?
+            assert user.flag("active")
+            assert user.text("userName") == "a@example.invalid"
+            let location = user.child("meta").require("location")?
+            let filter = "/scim/v2/Users?filter=active%20eq%20true%20and%20userName%20sw%20%22a%40%22"
+            let list = exchange(http.TestReq.get(filter), 200, token).json<Doc>()?
+            assert list.num("totalResults") == 1
+            assert list.items("Resources")[0].text("displayName") == "Alex K"
+            let patch = http.TestReq.patch(location).body_json(r#"{"Operations":[{"op":"Replace","path":"active","value":false}]}"#)
+            assert !exchange(move patch, 200, token).json<Doc>()?.flag("active")
+            assert exchange(http.TestReq.get(filter), 200, token).json<Doc>()?.num("totalResults") == 0
+            let group_request = http.TestReq.post("/scim/v2/Groups").body_json(r#"{"displayName":"Ops"}"#)
+            let group = exchange(move group_request, 201, token).json<Doc>()?.child("meta").require("location")?
+            let add = http.TestReq.patch(group).body_json("{\"Operations\":[{\"op\":\"add\",\"path\":\"members\",\"value\":[{\"value\":\"${user.text("id")}\"}]}]}")
+            assert exchange(move add, 200, token).json<Doc>()?.items("members").len() == 1
+            let bad = http.TestReq.patch(group).body_json(r#"{"Operations":[{"op":"remove","path":"members"},{"op":"add","path":"members","value":[{"value":"missing"}]}]}"#)
+            let _ = exchange(move bad, 404, token)
+            assert exchange(http.TestReq.get(group), 200, token).json<Doc>()?.items("members").len() == 1
+            let _ = exchange(http.TestReq.delete(location), 204, token)
+            assert exchange(http.TestReq.get(location), 404, token).json<Doc>()?.text("status") == "404"
+            assert exchange(http.TestReq.get(group), 200, token).json<Doc>()?.items("members").is_empty()
+            let _ = exchange(http.TestReq.get("/scim/v2/Groups?tenant_id=other"), 403, token)
+            let revoke = field("tenant_id", "acme")
+            revoke.set("token_id", credential.text("token_id"))
+            let _ = exchange(http.TestReq.post("/rpc/RevokeScimToken").json(revoke), 200)
+            let _ = exchange(http.TestReq.get(group), 403, token)
+        }
+    }
+}
+
+test "every TMF discovery path lists a live collection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tmf")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("tmf.db")?)?
+        provide { Web(move server) } {
+            let codes = Set.new<str>()
+            for api in apis() {
+                assert codes.insert(api.code.clone())
+                let req = http.TestReq.get("/openapi/tmf/${api.code}.json")
+                let doc = http.call_req(req).json<Doc>()?
+                assert doc.text("openapi") == "3.0.3"
+                let base = "/tmf-api/${api.path}"
+                assert doc.child("paths").child(base).has("get")
+                let _ = exchange(http.TestReq.get("$base?tenantId=acme"), 200).json<Vec<Doc>>()?
+                let schema = http.TestReq.get("/tmf-api/schema/v5/${api.entity}.schema.json")
+                assert http.call_req(schema).json<Doc>()?.text("title") == api.entity
+            }
+            assert codes.len() == 11
+            let _ = exchange(http.TestReq.get("/openapi/tmf/TMF999.json"), 404)
+        }
+    }
+}
+
+test "TMF edits, guarded transitions and JSON patch tests share one compare and swap" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("tmf")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("work.db")?)?
+        provide { Web(move server) } {
+            let base = "/tmf-api/troubleTicket/v5/troubleTicket"
+            let post = http.TestReq.post(base).body_json(r#"{"name":"Link down","priority":"3"}"#)
+            let created = exchange(move post, 201, TEST_CLIENT)
+            let ticket = created.json<Doc>()?
+            assert ticket.text("status") == "acknowledged" && ticket.text("priority") == "3"
+            let url = "${ticket.text("href")}?tenantId=acme"
+            let _ = exchange(http.TestReq.get("$base?tenantId=other"), 403, TEST_CLIENT)
+            let limited = exchange(http.TestReq.get("$base?fields=name&limit=1"), 200, TEST_CLIENT).json<Vec<Doc>>()?
+            assert limited.len() == 1 && !limited[0].has("priority")
+            let tag = "\"1\""
+            assert (created.header("etag") ?? "") == tag
+            let patch = http.TestReq.patch(url).header("If-Match", tag).header("Content-Type", "application/json-patch+json")
+            let ops = r#"[{"op":"test","path":"/name","value":"Link down"},{"op":"replace","path":"/name","value":"Repairing"},{"op":"replace","path":"/status","value":"inProgress"}]"#
+            let after = exchange(patch.body_text(ops), 200)
+            assert after.json<Doc>()?.text("status") == "inProgress"
+            assert (after.header("etag") ?? "") == "\"2\""
+            let stale = http.TestReq.patch(url).header("If-Match", tag).body_json(r#"{"name":"Stale"}"#)
+            let _ = exchange(move stale, 409)
+            let bad = http.TestReq.patch(url).header("If-Match", "\"2\"").body_json(r#"{"status":"invalid","name":"Discard"}"#)
+            let _ = exchange(move bad, 400)
+            assert exchange(http.TestReq.get(url), 200).json<Doc>()?.text("name") == "Repairing"
+        }
+    }
+}
