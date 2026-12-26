@@ -50,6 +50,14 @@ Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id`, `duty` and relevant `service_id`, `resource_id` and `asset_id`. For multiple affected resources on one service, send `service_id` and a nonempty list of distinct `resource_ids`. Omit the singular resource and asset fields. Optional `at` is an RFC 3339 whole second, defaulting to now. Returns `decision`, `customer_clocks` and `supplier_clocks` for the verified paths. For multiple paths, `decision.subject` names the delivery and `decision.paths` gives each linked resource and equipment. This provider-only assessment does not create cases, notify anyone or start clocks.
 
+A live assessment without `at` also returns `coverage_token`. This provider-specific check covers the entire decision, affected subjects, versions, supplier commitments, specifications and pinned schedules. Its value stays stable as the clock advances until the evidence changes. It never grants access.
+
+## ListBindingDuties
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id` and the same path selectors as `ResolveAgreement`. Omit `duty` and `at`. Returns paged candidate `duties` for the verified paths, each with a `duty` label. All selected paths must support the duty and agree on accountability. Always resolve the selected duty again for the combined decision.
+
 ## ListSupportDuties
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
@@ -66,13 +74,13 @@ Requires a live `VIEW` right on `site_id`. Supply `duty` and optionally a delive
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Bind one open incident to the current support commitments. Supply `work_item_id`, the work item's `expected_version`, `site_id`, `duty`, `reason` and any relevant `service_id`, `resource_id` and `asset_id`. For multiple affected resources use `service_id` and `resource_ids` as in `ResolveAgreement`. Returns the private `binding`, including verified `paths` when several apply. See [work deadlines](../work-deadlines.md) for the distinction between manual binding and automatic case creation.
+Bind one open incident to the current support commitments. Supply `work_item_id`, the work item's `expected_version`, `site_id`, `duty`, `reason` and any relevant `service_id`, `resource_id` and `asset_id`. For multiple affected resources use `service_id` and `resource_ids` as in `ResolveAgreement`. A service case already belongs to its own binding workflow. Include `expected_coverage_token` from the live assessment to require the exact reviewed commitments. Returns the private `binding`, including verified `paths` when several apply. See [work deadlines](../work-deadlines.md) for the distinction between manual binding and automatic case creation.
 
 ## AddSupplierDuties
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply `work_item_id`, the binding's `expected_version`, `reason` and the additional affected `resource_id` or `asset_id`. The original site, service and duty stay fixed. Returns the new `binding` and `added` count. No customer clock changes.
+Supply `work_item_id`, the binding's `expected_version`, `reason` and the additional affected `resource_id` or `asset_id`. The original site, service and duty stay fixed. For a reviewed addition use `expected_coverage_token` from a live `ResolveAgreement` on that new path with those original selectors. Returns the new `binding` and `added` count. No customer clock changes.
 
 ## TransitionSupplierDuty
 
@@ -84,10 +92,10 @@ Record an independently verified supplier update. Supply `work_item_id`, `duty_i
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Supply `work_item_id` for the current `binding`, `customer` and `supplier` duties, plus paged `history`. Each duty contains a revision, status, original agreement and clause references, and live clocks. Use `page` for earlier events.
+Supply `work_item_id` for the current `binding`, `customer` and `supplier` duties, plus paged `history`. Each duty contains a revision, status, original agreement and clause references, and live clocks. Use `page` for earlier events. When `include_unbound` is `true`, an incident without a binding returns `bound: false` instead of a missing-record fault. A failed lookup of a linked obligation still fails the whole read.
 
 ## GetWorkDeadlines
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and `work_item_id`. Both current `VIEW` access at the bound site and visibility of the work item are required. Returns projected customer `deadlines`. Supplier records, party IDs, agreement terms and internal evidence stay private.
+Supply `site_id` and `work_item_id`. Both current `VIEW` access at the bound site and visibility of the work item are required. A service case uses this work route internally. External recipients must use the authorized case view. Returns projected customer `deadlines`. Supplier records, party IDs, agreement terms and internal evidence stay private.

@@ -88,11 +88,11 @@ Run `blood test tests/agreements tests/state/agreements tests/state/terms tests/
 
 | Production model | States | Edges | Scope |
 | --- | ---: | ---: | --- |
-| [Authority](../tests/state/agreements/authority.blood) | 70 | 1,190 | Seven principals and ten commands |
-| [Discovery](../tests/state/agreements/discovery.blood) | 20 | 220 | Ten agreement states with site-wide and service-specific access |
+| [Authority](../tests/state/agreements/authority.blood) | 77 | 1,386 | Seven principals and eleven commands |
+| [Discovery](../tests/state/agreements/discovery.blood) | 20 | 220 | Ten agreement states with paired provider and customer discovery for sites and services |
 | [Binding](../tests/state/agreements/binding.blood) | 52 | 1,404 | Twenty-six inputs for preview and publication of a creation or replacement |
 | [Windows](../tests/state/agreements/history.blood) | 36 | 360 | Six instants, three revision histories and both retry choices |
-| [Concurrent paths](../tests/state/agreements/parallel.blood) | 48 | 672 | Automatic binding across a reroute, withdrawals, mixed duties, substituted clock data, path order and restart |
+| [Concurrent paths](../tests/state/agreements/parallel.blood) | 48 | 672 | Picker and automatic binding across a reroute, withdrawals, mixed duties, substituted clock data, path order and restart |
 | [Paths](../tests/state/agreements/paths.blood) | 22 | 264 | Eleven paths across up to three sites, including suspended intermediaries and stale equipment claims |
 | [Clocks](../tests/state/agreements/clocks.blood) | 40 | 480 | Ten overlapping promises, two calendars and intact or missing supplier snapshots |
 
