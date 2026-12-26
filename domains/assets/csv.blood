@@ -1,49 +1,94 @@
 namespace openmsp
 
-priv fn purchase_cell(record: csv.OwnedRecord,index: u64) -> str fails { Fault } {
-    std.text.from_utf8_slice(record.field(index)) ?? fail invalid("expected UTF-8 purchase data")
-}
-
-priv fn csv_unit_price(raw: str) -> u64 fails { Fault } {
-    for i in 0..raw.len() {
-        if !std.text.is_ascii_digit(raw.byte(i)) { fail invalid("expected unsigned minor units") }
-    }
-    std.num.parse_u64(raw) ?? fail invalid("expected unsigned minor units")
-}
-
 priv fn purchase_columns() -> Vec<str> {
-    ["line_ref","manufacturer","model","sku","serial","asset_tag","unit_amount_minor","warranty_ends_at"]
+    ["line_ref","manufacturer","model","sku","quantity","serial","asset_tag","unit_amount_minor","warranty_ends_at"]
 }
 
-/// Each CSV record describes one delivered unit. Use structured lines
-/// for quantities awaiting delivery or several units sharing one line.
-priv fn purchase_csv(raw: str) -> Vec<OrderedAssetLine> fails { Fault } {
-    let header = purchase_columns()
+priv fn delivery_columns() -> Vec<str> { ["line_ref","serial","asset_tag"] }
+
+priv fn stock_rows(raw: str,header: Vec<str>) -> Vec<Vec<str>> fails { Fault } {
     let options = csv.Options { strict_quotes:true,max_field_bytes:1024,max_fields_per_row:header.len() }
     let bytes: [u8] = raw
     let cursor = csv.Cursor.new(csv.bom_len(bytes),1)
     let record = csv.OwnedRecord.new()
-    let rows: Vec<OrderedAssetLine> = []
+    let rows: Vec<Vec<str>> = []
     let first = true
     loop {
-        let row = cursor.next_record(bytes,options,mut record) ?? fail invalid("invalid CSV near record ${rows.len()+1}")
+        let number: u64 = if first { 1 } else { rows.len()+2 }
+        let row = cursor.next_record(bytes,options,mut record) ?? fail invalid("Check CSV quoting and fields at record $number.")
         if row.is_none() { break }
-        if record.len() != header.len() { fail invalid("purchase CSV requires eight columns") }
-        if first {
-            for i in 0..header.len() {
-                if purchase_cell(record,i)? != header[i] { fail invalid("unexpected purchase CSV header") }
-            }
-            first = false
-            continue
+        if record.len() != header.len() { fail invalid("CSV record $number requires ${header.len()} columns.") }
+        if rows.len() >= PURCHASE_UNIT_LIMIT { fail invalid("Include at most $PURCHASE_UNIT_LIMIT CSV data rows.") }
+        let fields: Vec<str> = []
+        for i in 0..header.len() {
+            let value = std.text.from_utf8_slice(record.field(i)) ?? fail invalid("Use UTF-8 purchase data.")
+            if first && value != header[i] { fail invalid("Expected ${header[i]} in CSV column ${i+1}.") }
+            fields.push(value)
         }
-        if rows.len() >= PURCHASE_UNIT_LIMIT { fail invalid("too many purchase records") }
-        let unit = IncomingAsset { serial:purchase_cell(record,4)?,asset_tag:purchase_cell(record,5)? }
-        rows.push(OrderedAssetLine {
-            line_ref:purchase_cell(record,0)?,manufacturer:purchase_cell(record,1)?,
-            model:purchase_cell(record,2)?,sku:purchase_cell(record,3)?,
-            quantity:1,unit_amount_minor:csv_unit_price(purchase_cell(record,6)?)?,
-            warranty_ends_at:purchase_cell(record,7)?,units:[unit]
-        })
+        if first { first = false } else { rows.push(fields) }
     }
+    if rows.is_empty() { fail invalid("Include the header and at least one data row.") }
     rows
+}
+
+priv fn stock_number(raw: str,name: str,number: u64) -> u64 fails { Fault } {
+    for i in 0..raw.len() {
+        if !std.text.is_ascii_digit(raw.byte(i)) { fail invalid("Use digits for $name on CSV record $number.") }
+    }
+    std.num.parse_u64(raw) ?? fail invalid("Check $name on CSV record $number.")
+}
+
+priv fn same_order_line(left: OrderedAssetLine,right: OrderedAssetLine) -> bool {
+    left.line_ref == right.line_ref && left.manufacturer == right.manufacturer && left.model == right.model &&
+        left.sku == right.sku && left.quantity == right.quantity && left.unit_amount_minor == right.unit_amount_minor &&
+        left.warranty_ends_at == right.warranty_ends_at
+}
+
+/// A repeated line describes a further serial, never another ordered
+/// quantity. An outstanding line without any serial must appear once.
+priv fn purchase_csv(raw: str) -> Vec<OrderedAssetLine> fails { Fault } {
+    let lines: Vec<OrderedAssetLine> = []
+    let indexes = Map.new<str,u64>()
+    let number: u64 = 1
+    for row in stock_rows(raw,purchase_columns())? {
+        number += 1
+        let line = OrderedAssetLine {
+            line_ref:row[0].clone(),manufacturer:row[1].clone(),model:row[2].clone(),sku:row[3].clone(),
+            quantity:stock_number(row[4],"quantity",number)?,unit_amount_minor:stock_number(row[7],"unit cost",number)?,
+            warranty_ends_at:row[8].clone()
+        }
+        let key = inventory_key(line.line_ref)?
+        if row[5].is_empty() && !row[6].is_empty() { fail invalid("Asset tag without a serial at CSV record $number.") }
+        let index = indexes.get(key) ?? lines.len()
+        if index == lines.len() {
+            indexes.insert(key,index)
+            lines.push(line)
+        } else if !same_order_line(lines[index],line) || lines[index].units.is_empty() || row[5].is_empty() {
+            fail invalid("Conflicting or repeated empty order line at CSV record $number.")
+        }
+        if !row[5].is_empty() {
+            lines[index].units.push(IncomingAsset { serial:row[5].clone(),asset_tag:row[6].clone() })
+        }
+    }
+    lines
+}
+
+priv fn delivery_csv(raw: str,lines: Vec<PurchaseLine>) -> Vec<DeliveryLine> fails { Fault } {
+    let numbers = Map.new<str,u64>()
+    for line in lines { numbers.insert(inventory_key(line.line_ref)?,line.line_number) }
+    let deliveries: Vec<DeliveryLine> = []
+    let indexes = Map.new<u64,u64>()
+    let number: u64 = 1
+    for row in stock_rows(raw,delivery_columns())? {
+        number += 1
+        let n = numbers.get(inventory_key(row[0])?) ?? fail invalid("Unknown purchase line at CSV record $number.")
+        if row[1].is_empty() { fail invalid("Enter the delivered serial at CSV record $number.") }
+        let index = indexes.get(n) ?? deliveries.len()
+        if index == deliveries.len() {
+            indexes.insert(n,index)
+            deliveries.push(DeliveryLine { line_number:n,units:[] })
+        }
+        deliveries[index].units.push(IncomingAsset { serial:row[1].clone(),asset_tag:row[2].clone() })
+    }
+    deliveries
 }

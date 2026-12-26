@@ -1,0 +1,110 @@
+namespace openmsp
+
+/// Current custody, placement and state change during an asset's life.
+/// The original purchase site and immutable acquisition details must not.
+priv fn acquisition_hash(units: Vec<Doc>) -> str {
+    let entries: Vec<Doc> = []
+    let identity = "id tenant_id purchase_id purchase_site_id line_number line_ref manufacturer model sku serial asset_tag"
+    let keys = "$identity received_at unit_amount_minor currency warranty_ends_at"
+    for unit in units { entries.push(unit.only(keys)) }
+    digest(field("assets",entries).ordered())
+}
+
+priv fn receipt_units(t: Tx,purchase: Doc,receipt: Doc,mut seen: Set<str>) -> Vec<Doc> fails { Fault } {
+    let ids = receipt.read<Vec<str>>("asset_ids")?
+    if ids.len() != receipt.read<u64>("batch_quantity")? || ids.len() > PURCHASE_UNIT_LIMIT {
+        fail conflict("Incomplete purchase receipt.")
+    }
+    let units: Vec<Doc> = []
+    for id in ids {
+        let unit = t.get("asset",id) ?? fail conflict("Missing received asset.")
+        if unit.text("tenant_id") != t.tenant || unit.text("purchase_id") != purchase.text("id") ||
+            unit.text("purchase_site_id") != purchase.text("site_id") { fail denied() }
+        if !seen.insert(id.clone()) { fail conflict("Asset appears on multiple receipts.") }
+        units.push(unit)
+    }
+    if receipt.text("assets_sha256") != acquisition_hash(units) { fail conflict("Acquisition evidence differs from the received assets.") }
+    units
+}
+
+priv fn purchase_receipts(t: Tx,order: Doc) -> Vec<Doc> fails { Fault } {
+    let id = order.require("id")?
+    let receipts: Vec<Doc> = []
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("asset_purchase_receipt/") { continue }
+        let entry = t.data.rows.get_view(key) ?? continue
+        if entry.text("purchase_id") != id || entry.text("tenant_id") != t.tenant || entry.text("site_id") != order.text("site_id") { continue }
+        receipts.push(entry.to_owned())
+    }
+    if receipts.is_empty() || receipts.len() != order.read<u64>("version")? || receipts.len() > PURCHASE_UNIT_LIMIT+1 {
+        fail conflict("Purchase receipt history is incomplete.")
+    }
+    receipts.sort_by { a,b => b.num("purchase_version").cmp(a.num("purchase_version")) }
+    let lines = order.read<Vec<PurchaseLine>>("lines")?
+    let complete = purchase_totals(lines)?
+    check_recorded_totals(order,complete)?
+    for i in 0..lines.len() { lines[i].received_quantity = 0 }
+    let seen = Set.new<str>()
+    let prior = purchase_totals(lines)?
+    for version in 1..=receipts.len() {
+        let record = receipts[receipts.len()-version]
+        let kind: IntakeKind = if version == 1 { .Order } else { .Delivery }
+        if record.num("purchase_version") != version || record.read<IntakeKind>("kind")? != kind {
+            fail conflict("Purchase receipts are out of sequence.")
+        }
+        for unit in receipt_units(t,order,record,mut seen)? {
+            let n = unit.read<u64>("line_number")?
+            if n == 0 || n > lines.len() { fail conflict("Missing received line.") }
+            lines[n-1].received_quantity += 1
+        }
+        let totals = purchase_totals(lines)?
+        if intake_amounts(prior,totals).ordered() != record.only(INTAKE_AMOUNTS).ordered() {
+            fail conflict("Receipt totals differ from the delivered assets.")
+        }
+        prior = totals
+    }
+    if complete != prior || order.only("lines").ordered() != field("lines",lines).ordered() {
+        fail conflict("Purchase lines differ from the received assets.")
+    }
+    receipts
+}
+
+priv fn reconcile_purchase(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let commit = t.op is .ImportAssetPurchase | .ReceiveAssetPurchase
+    let kind: IntakeKind = if t.op is .PreviewAssetPurchase | .ImportAssetPurchase { .Order } else { .Delivery }
+    let review = prepare_purchase(t,q,kind,commit)?
+    if !commit {
+        let response = field("preview",review.summary)
+        response.put("purchase",review.purchase)
+        response.put("units",review.units)
+        response.set("review_token",review.token)
+        return response
+    }
+    if !std.crypto.ct_eq(q.read<str>("review_token")?,review.token) {
+        fail conflict("Review the current site, purchase and delivery data before confirming.")
+    }
+    // Issue identifiers and recording timestamps only inside the successful
+    // commit. A preview has no inventory, journal or receipt side effects.
+    let id = if kind == .Order { t.id("asset_purchase") } else { review.purchase.require("id")? }
+    let order = t.save("asset_purchase",id,review.purchase)
+    let receipt = review.summary
+    let note = AssetEvidence { reference:receipt.require("evidence_reference")?,reason:"Received against purchase" }
+    let accepted: Vec<Doc> = []
+    let ids: Vec<str> = []
+    for item in review.units {
+        let unit = item.clone()
+        unit.set("purchase_id",id)
+        let saved = record_movement(mut t,Doc {},unit,.Received,note)
+        ids.push(saved.require("id")?)
+        accepted.push(saved)
+    }
+    receipt.set("purchase_id",id)
+    receipt.number("purchase_version",order.read<u64>("version")?)
+    receipt.set("recorded_by",t.who.actor)
+    receipt.put("asset_ids",ids)
+    receipt.set("assets_sha256",acquisition_hash(accepted))
+    let result = field("purchase",order)
+    result.put("assets",accepted)
+    result.put("receipt",t.add("asset_purchase_receipt",receipt))
+    result
+}

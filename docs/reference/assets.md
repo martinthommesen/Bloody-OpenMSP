@@ -4,29 +4,45 @@
 
 Owners, administrators and operators manage the company's inventory. The `staff` route also admits clients at the command boundary, so the asset handler checks the narrower role list before returning commercial data, history or a saved write receipt. Clients and requesters can read selected installation details with a live `VIEW` grant and an explicit site.
 
+## PreviewAssetPurchase
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `source`, `purchase_ref`, `supplier`, active `site_id`, `purchased_at`, `currency`, `amount_minor`, `evidence_reference`, `expected_quantity` and `expected_received_quantity`. Choose structured `lines` or a `csv` string in the [purchase format](../assets.md#purchase-format). Supply `received_at` exactly when receiving units. The company must never have recorded this source and reference pair.
+
+Returns the projected `purchase`, incoming `units`, a `preview` of checked quantities and values, a SHA-256 source digest and a `review_token`. The preview creates no purchase, units, receipts or journal entries.
+
 ## ImportAssetPurchase
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `source`, `purchase_ref`, `supplier`, `site_id`, `purchased_at`, `currency`, `amount_minor` and `evidence_reference`. Choose structured `lines` or a `csv` string in the [purchase format](../assets.md#purchase-format). Optionally set `received_at` when importing delivered units. Returns `purchase` and the new `assets`. The source and reference pair must be unique within the company.
+After checking [PreviewAssetPurchase](#previewassetpurchase), send its unchanged fields, returned `review_token` and an idempotency key. The server repeats the checks under the same actor and role at the same active site revision. Returns `purchase`, newly received `assets` and the immutable `receipt` for this order. No inventory is created for units that have yet to arrive.
+
+## PreviewAssetDelivery
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `purchase_id`, the original `site_id`, current `expected_version`, `received_at`, a new `evidence_reference` for this purchase and the `expected_quantity` in this delivery. Optionally supply `amount_minor` for this delivery alone. Choose `lines` or [delivery CSV](../assets.md#delivery-csv). Each structured line names one original `line_number` and supplies a nonempty `units` array. Each unit requires a `serial` and accepts an optional `asset_tag`.
+
+Returns `purchase`, `units`, `preview` and `review_token`. Values use the original unit prices. A changed version, duplicate reference, duplicate identity or excess quantity prevents posting the batch.
 
 ## ReceiveAssetPurchase
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `purchase_id`, `site_id`, `expected_version`, `received_at`, `evidence_reference` and `lines`. Each delivery line names one original `line_number` and supplies a nonempty `units` array. Each unit requires a `serial` and accepts an optional `asset_tag`. Returns the updated `purchase` and only the new `assets`. An invalid unit rejects the whole delivery.
+Send the unchanged [PreviewAssetDelivery](#previewassetdelivery) input with `review_token` and an idempotency key. Returns the updated `purchase`, only the new `assets` and the delivery `receipt`. A rejected unit leaves the entire order, inventory and receipts unchanged. After a lost response, retry with the identical request and key.
 
 ## GetAssetPurchase
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `purchase_id` to read the `purchase`, including its original lines, amounts, ordered and received quantities and current version. Use `ListAssets` with the same ID to trace individual units.
+Supply `purchase_id` and its original active `site_id`. Returns `purchase` with its lines, ordered and received amounts and quantities, status and version. The `receipts` are newest first and include source digest, controls, accepted asset IDs, evidence reference, operator and server recording time. The service verifies the original acquisition details independently of later custody moves. Use `ListAssets` with the same purchase ID to trace units.
 
 ## ListAssetPurchases
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `purchases` in reverse creation order. Filter by the original `site_id` or `status` of `ORDERED`, `PARTIALLY_RECEIVED` or `RECEIVED`.
+Supply the original active `site_id`. Filter by `source`, `purchase_ref`, or `status` of `ORDERED`, `PARTIALLY_RECEIVED` or `RECEIVED`. Source and reference use the same case-insensitive matching as duplicate detection. Returns a page of `purchases`, newest first with ascending ID for ties.
 
 ## GetAsset
 
