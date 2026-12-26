@@ -1,0 +1,92 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct ServiceConsumer {
+    priv service_id: str
+    priv name: str
+    priv site_name: str
+    priv version: u64
+    priv before: openmsp.topology.Status
+    priv after: openmsp.topology.Status
+    priv tracking: bool
+    priv response_version: u64
+}
+
+@derive(std.Json)
+priv struct ServicePreview {
+    priv reviewed_at: u64
+    priv status: openmsp.topology.Status
+    priv before: Option<openmsp.topology.Status> = .None
+    priv consumers: Vec<ServiceConsumer> = []
+    priv tracking: bool = false
+    priv response_version: u64 = 0
+    priv review_token: str = ""
+}
+
+priv fn change_definition(q: Doc) -> Doc {
+    let fields = q.clone()
+    for name in ["tenant_id","idempotency_key","consistency","review_token","reviewed_at"] { fields.remove(name) }
+    fields
+}
+
+priv fn preview_consumer(t: Tx,before: ServiceAssessment,after: ServiceAssessment,move id: str)
+    -> ServiceConsumer fails { Fault } {
+    let node = before.records.get_view(id) ?? fail denied()
+    let site = require_site(t,node.site_id,.View)?
+    if site.read<SiteStatus>("status")? != .Active { fail conflict("review dependent sites before changing this service") }
+    let prior = before.report.nodes.get_view(id) ?? fail denied()
+    let next = after.report.nodes.get_view(id) ?? fail denied()
+    let response = t.get("service_response",id) ?? Doc {}
+    ServiceConsumer {
+        service_id:move id,name:node.name.clone(),site_name:site.require("name")?,
+        version:node.version,before:prior.status,after:next.status,tracking:response.flag("enabled"),
+        response_version:response.num("version")
+    }
+}
+
+/// Stage the same definition and graph checks as the write. Keep the
+/// provisional ID of a new node out of the decision so an unrelated
+/// journal append cannot invalidate the preview.
+priv fn review_service_change(t: Tx,input: Doc,kind: openmsp.topology.NodeKind,at: u64) -> ServicePreview fails { Fault } {
+    let editing = input.has(service_key(kind))
+    let staged = t.clone()
+    let saved = write_service(mut staged,input,kind,editing)?.child(service_field(kind))
+    let id = saved.require("id")?
+    let after = evaluate_service_map(staged)?
+    let result = after.report.nodes.get_view(id) ?? fail denied()
+    let plan = ServicePreview { reviewed_at:at,status:result.status }
+    if editing {
+        let before = evaluate_service_map(t)?
+        let prior = before.report.nodes.get_view(id) ?? fail denied()
+        plan.before = .Some(prior.status)
+        let response = t.get("service_response",id) ?? Doc {}
+        plan.tracking = response.flag("enabled")
+        plan.response_version = response.num("version")
+        for consumer in result.dependent_services {
+            plan.consumers.push(preview_consumer(t,before,after,consumer.clone())?)
+        }
+    }
+    let terms = field("kind",kind)
+    terms.put("input",input)
+    terms.put("plan",plan)
+    plan.review_token = site_decision_token(t,"service-change",terms)
+    plan
+}
+
+priv fn preview_service_change(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"definition kind")?
+    let input = q.read<Doc>("definition")?
+    if change_definition(input).ordered() != input.ordered() { fail invalid("use only definition fields") }
+    let plan = review_service_change(t,input,q.read<openmsp.topology.NodeKind>("kind")?,t.now)?
+    field("preview",plan).read<Doc>("preview")?
+}
+
+priv fn define_service(mut t: Tx,q: Doc,kind: openmsp.topology.NodeKind,editing: bool) -> Doc fails { Fault } {
+    if !q.has("review_token") && !q.has("reviewed_at") { return write_service(mut t,q,kind,editing)? }
+    let at = q.read<u64>("reviewed_at")?
+    if at > t.now || t.now-at > 900 { fail conflict("preview the change again") }
+    let input = change_definition(q)
+    let plan = review_service_change(t,input,kind,at)?
+    if !std.crypto.ct_eq(plan.review_token,q.read<str>("review_token")?) { fail conflict("review the latest service impact") }
+    write_service(mut t,input,kind,editing)?
+}
