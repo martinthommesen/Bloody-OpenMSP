@@ -4,6 +4,14 @@ Track how often a customer’s delivered service meets its objective, including 
 
 A reliability objective counts **sampled intervals**. It does not estimate exact minutes of downtime, exclude maintenance, assess financial credits or change the [response and resolution clocks](agreements.md) for individual incidents. Only one period can run on a delivery at a time. Keep separate evidence for agreements that use other measures.
 
+## In the workspace
+
+Open **Services**, select the site and delivery, then choose **Reliability**. The default report covers today and the preceding 27 days in UTC. Choose **Objective history** to open a previous period. Set the first and last day for a range of up to 366 days. **Update dates** recalculates the range using complete intervals.
+
+Use **Download CSV** for one row per reported UTC day. Each row carries the site, service, objective and revision along with the policy, measurement counts and outcome. Rates in the file use parts per million. For example, 999000 represents 99.9%. The download checks your current site permissions again. It omits staff notes, causes and monitor identities.
+
+An administrator can start a period on a delivery with active response tracking. Enter the interval, availability target and minimum coverage. Both percentages accept up to four decimal places. For a service that must keep a backup available, choose **Count reduced redundancy as a failure**. Enter a reason, confirm and choose **Start objective**. To stop measuring, open **End this period** on the latest objective. Ending it keeps the recorded evidence.
+
 ## Start a period
 
 1. [Enable response tracking](impacts.md#enroll-a-delivery) on the current delivery revision. Verify the expected paths and thresholds. Select a measurement interval that the feeds, worker and store can sustain.
