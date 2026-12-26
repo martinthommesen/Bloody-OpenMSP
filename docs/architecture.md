@@ -28,6 +28,12 @@ Each tenant has a separate active SQLite row and [sealed journal segments](#jour
 
 A failed local transaction can discard its provisional writes. It cannot undo a request already sent to a provider. The [worker](worker.md) closes the transaction before making a network call, then records the result in a separate command. Uncertain changes need [reconciliation](orders.md).
 
+## Read a collection
+
+Use the [partition methods](../kernel/state.blood) after checking the caller's scope. `t.get(kind,id)` looks up a known ID. `t.find(kind,key,value)` returns the first matching record. `t.select(kind) { row => … }` visits the collection in insertion order and copies only matches. Its predicate borrows each record and can propagate a failure. Use `t.all(kind)` when the caller needs the whole snapshot, such as a sweep that changes the collection.
+
+A selection is independent of the stored records. Sort before paging when a command promises a specific order. Editing a selected document alone leaves the partition unchanged. Use the domain's write path to check the revision, maintain indexes and journal the change.
+
 ## Storage protection
 
 [Encryption](../kernel/encryption.blood) seals the current state, each retry page and each completed journal segment before SQLite receives them. This covers receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
