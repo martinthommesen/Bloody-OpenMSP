@@ -26,7 +26,7 @@ Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII let
 
 Read · Access `any` · Scope `directory` · Retry `read_only`
 
-Read a page of `tenants`. Owners can see all organizations. Other eligible roles see at most their assigned organization. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
+Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Other eligible roles see at most their assigned organization. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
 
 ## GetTenant
 
@@ -213,3 +213,9 @@ Pass `team_id`, `expected_version` and `department_id` or the empty string for a
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Read current service health, open cases, replies, unread notices and pending reviews at accessible active sites. Optionally select one exact `site_id`, search names and codes with `search` or filter by `focus` and `page`. See the [scope and count rules](../overview.md#what-the-counts-mean).
+
+## GetCompanyOperations
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured.
