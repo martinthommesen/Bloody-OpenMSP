@@ -1,0 +1,110 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AlarmAudienceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmRoute { List, Detail, Acknowledge, Clear, Snapshot, Resume, Pages, Trigger }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmAudienceCase {
+    priv change: AlarmRoute = .List
+    priv client: bool = false
+    priv restored: bool = false
+    priv shared: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmAudienceStep { Client, Restored, Shared, Edit(AlarmRoute) }
+
+impl verify.Named<AlarmAudienceStep> for AlarmAudienceModel {
+    fn action_name(_m: Self,a: AlarmAudienceStep) -> str { std.text.show(a) }
+}
+
+priv fn alert_permission(s: AlarmAudienceCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let policy = pager_policy(mut t,team.text("id"),true)?
+    let uri = "sid:equipment:plant"
+    if s.shared {
+        let q = field("primary_resource_uri",uri)
+        q.set("visibility","TENANT_INTERNAL")
+        q.set("kind","TROUBLE_TICKET")
+        q.set("title","Shared update")
+        q.number("priority",4)
+        let _ = commit_test(mut t,.CreateWorkItem,q)?
+    }
+    let actor = Principal { tenant:"acme",actor:"casey",role:if s.client { .Client } else { .Operator } }
+    let baseline = t.clone()
+    baseline.who = actor.clone()
+    let before = commit_test(mut baseline,.BootstrapSyncSnapshot,Doc {})?
+    let input = field("affected_resource_uri",uri)
+    input.set("external_alarm_id","measurement")
+    input.set("specific_problem","Provider sensor")
+    input.set("perceived_severity","MAJOR")
+    let row = commit_test(mut t,.IngestAlarm,input)?.child("alarm")
+    let id = row.require("id")?
+    if s.restored { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    t.who = actor
+    let saved = std.json.encode(t.data)
+    let query = field("alarm_id",id)
+    let allowed = !s.client
+    let ok = match s.change {
+        .List => (try commit_test(mut t,.ListAlarms,Doc {})).is_ok() == allowed
+        .Detail => (try commit_test(mut t,.GetAlarm,query)).is_ok() == allowed
+        .Acknowledge => (try commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true))).is_ok() == allowed
+        .Clear => {
+            query.number("expected_version",1)
+            (try commit_test(mut t,.ClearAlarm,query)).is_ok() == allowed
+        }
+        .Snapshot => {
+            let visible = commit_test(mut t,.BootstrapSyncSnapshot,Doc {})?
+            visible.has("alarms") == allowed && visible.items("work_items").len() == (if allowed || s.shared { 1 } else { 0 }) &&
+                visible.ordered().contains("Provider sensor") == allowed
+        }
+        .Resume => {
+            let delta = commit_test(mut t,.StreamDeltas,resume_request(Doc {},before))?
+            delta.ordered().contains("Provider sensor") == allowed && delta.ordered().contains(id) == allowed
+        }
+        .Pages => {
+            let pages = commit_test(mut t,.ListIncidentPages,Doc {})?
+            pages.ordered().contains(id) == allowed
+        }
+        .Trigger => {
+            query.set("escalation_policy_id",policy.require("id")?)
+            query.set("summary","Review signal")
+            (try commit_test(mut t,.TriggerIncidentPage,query)).is_ok() == allowed
+        }
+    }
+    ok && (allowed || saved == std.json.encode(t.data))
+}
+
+impl verify.Model<AlarmAudienceCase,AlarmAudienceStep> for AlarmAudienceModel {
+    fn init(_m: Self,mut out: Vec<AlarmAudienceCase>) { out.push(AlarmAudienceCase {}) }
+    fn actions(_m: Self,_s: AlarmAudienceCase,mut out: Vec<AlarmAudienceStep>) {
+        out.push(.Client)
+        out.push(.Restored)
+        out.push(.Shared)
+        for change in AlarmRoute.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: AlarmAudienceCase,a: AlarmAudienceStep) -> Option<AlarmAudienceCase> {
+        let next = s
+        match a {
+            .Client => next.client = !s.client
+            .Restored => next.restored = !s.restored
+            .Shared => next.shared = !s.shared
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmAudienceCase,mut errors: Vec<verify.FailureId>) {
+        if !(alert_permission(s) ?? false) { errors.push(verify.FailureId.invariant("AlarmAudience",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: technical conditions remain private when work is shared, even after restart" {
+    let spec = verify.spec<AlarmAudienceModel,AlarmAudienceCase,AlarmAudienceStep>(AlarmAudienceModel {})
+    let run = spec.try_explore(.{ name:"AlarmAudience",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 704
+}
