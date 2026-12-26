@@ -6,7 +6,7 @@ Use this workflow when the installer gives you a list of resources and the servi
 
 In one company, create sites with codes `shop` and `plant`. Register an enabled monitor named by code `grid` at `plant`. It needs an availability or performance measure. In this example a cold room at the shop depends on cooling at the plant. The cooling system in turn needs power.
 
-Send this JSON to `PreviewServiceMapImport` with the [client](runtime.md).
+Use this JSON for the workspace upload or send it to `PreviewServiceMapImport` with the [client](runtime.md).
 
 ```json
 {
@@ -43,7 +43,14 @@ A physical resource can also include `asset_id`. Choose an installed, in-service
 
 Send 1–128 new rows, at most 2,048 member references and at most 256 KiB of normalized JSON per import. The combined company must stay within the [topology limits](topology.md#bounds-and-verification). For larger installations, import independent sources first. Give each batch its own source reference.
 
-## Check and commit
+## Import from the workspace
+
+1. Open **Services** in the right company and choose **Import map**. The import can include several sites in that company.
+2. Select a UTF-8 JSON file of at most 256 KiB. Enter the total number of new records from the installer’s work order. Choose **Review map**. The file’s declared count, actual number of rows and your count must agree.
+3. Check the sites, equipment, monitors and requirements for every row. Review any existing dependencies and their revisions. Choose **Cancel** to leave without saving.
+4. Confirm the review and choose **Import service map** within 15 minutes. If a site or dependency changed, start a new review. The receipt links each new record to its current details. **All imports** opens the company’s previous receipts.
+
+## Check and commit with the client
 
 1. Compare the planned names, codes, requirements and counts in `review.nodes` with the installer’s list. Check the resolved site, monitor revision, resource identity and serial number in `review.bindings`. Review each existing dependency once in `review.external`.
 2. With the same identity, role and company, send the original input to `ImportServiceMap` within 15 minutes. Include the returned `review_token` and `reviewed_at` and a new `idempotency_key`. Keep optional fields exactly as submitted. Do not substitute the normalized review for the input.
