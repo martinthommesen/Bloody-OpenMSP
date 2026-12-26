@@ -40,7 +40,7 @@ Use **Statement copies** for a reader's spreadsheet report or the complete JSON 
 4. If the system explicitly refused the entire file, **Record rejection** with its receipt and reason. After resolving the problem, prepare a replacement file and use the same transfer reference. The previous download link is no longer valid.
 5. If the result is unknown or the system imported only part of the file, leave the transfer pending. Check with the receiving operator before taking further action. Never record a rejection to clear an uncertain outcome.
 
-A pending file can be downloaded again at the same version. An old form cannot overwrite a newer receipt. Each external reference identifies one result per company and system. **Transfer history** keeps the attempt, operator, destination, file digest, outcome and dates. Do not enter credentials, names or private notes into these fields.
+A pending file can be downloaded again at the same version. An old form cannot overwrite a newer receipt. Each external reference identifies one result per company and system. **Transfer history** keeps the attempt, operator, destination, file digest, outcome and dates. Do not enter credentials, names or private notes into these fields. As with other writes, authorized company auditors can inspect the journal operation, actor, timestamp, record ID and payload hash. The journal does not carry the receipt body.
 
 ## Cut over an existing account
 
