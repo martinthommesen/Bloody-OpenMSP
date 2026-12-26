@@ -2,6 +2,8 @@
 
 All 108 reports through issue #139 were closed as completed after the relevant changes reached [13bc1b0](https://github.com/martinthommesen/Bloody-OpenMSP/commit/13bc1b0fc4347d51f2f407f72b8e91891560c8ea) or an earlier ancestor. This is a historical record. For current checks and proof limits see [Verify a change](verification.md).
 
+See the [later regression index](regressions.md) for subsequent service, integration and operations reports.
+
 ## Reproduce the checks
 
 On 64-bit Linux with Blood 0.0.23 and the [native dependencies](transport.md#dependencies), [the main branch run](https://github.com/martinthommesen/Bloody-OpenMSP/actions/runs/51858017814) passed type checking, lint, both builds and the following tests. Every run reported zero failures, skips and refusals. The 84 state checks are a subset of the 359 application tests.
