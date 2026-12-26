@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ContractModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ContractStart { Pending, Active, Suspended, Expired, Cancelled }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ContractRequest { Resize, Suspend, Resume, Renew, Cancel }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ContractCase {
+    priv state: ContractStart = .Active
+    priv action: ContractRequest = .Suspend
+    priv stale: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ContractStep { Begin(ContractStart), Choose(ContractRequest), Stale }
+
+impl verify.Named<ContractStep> for ContractModel {
+    fn action_name(_m: Self,a: ContractStep) -> str { std.text.show(a) }
+}
+
+priv fn expected_contract(s: ContractCase) -> str {
+    if s.stale || s.state is .Pending | .Cancelled { return "" }
+    if s.state == .Expired { return if s.action == .Renew { "ACTIVE" } else { "" } }
+    match s.action {
+        .Cancel => "CANCELLED"
+        .Suspend => if s.state == .Active { "SUSPENDED" } else { "" }
+        .Resume => if s.state == .Suspended { "ACTIVE" } else { "" }
+        .Resize | .Renew => if s.state == .Suspended { "SUSPENDED" } else { "ACTIVE" }
+    }
+}
+
+priv fn contract_scenario(s: ContractCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","central")?
+    let plan = configured_plan(mut t,"managed","NOK",7000)?
+    let start = if s.state == .Pending { t.now+30 } else { t.now-60 }
+    let order = subscription_order(site,plan,2,start,"managed-1")
+    order.set("ends_at",stamp(if s.state == .Expired { t.now } else { t.now+60 }))
+    let subject = sold_contract(mut t,order)?
+    if s.state is .Suspended | .Cancelled {
+        let action = if s.state == .Suspended { "SUSPEND" } else { "CANCEL" }
+        subject = revised_contract(mut t,contract_edit(subject,action,t.now-1))?
+    }
+    let prior = match s.state {
+        .Pending => "PENDING"
+        .Active => "ACTIVE"
+        .Suspended => "SUSPENDED"
+        .Expired => "EXPIRED"
+        .Cancelled => "CANCELLED"
+    }
+    if subject.text("status") != prior || subject.flag("active") != (prior == "ACTIVE") { return false }
+    let action = match s.action {
+        .Resize => "CHANGE"
+        .Suspend => "SUSPEND"
+        .Resume => "RESUME"
+        .Renew => "RENEW"
+        .Cancel => "CANCEL"
+    }
+    let q = contract_edit(subject,action,t.now)
+    q.set("idempotency_key","transition")
+    if s.action == .Resize { q.number("quantity",3) }
+    if s.action == .Renew { q.set("ends_at",stamp(t.now+240)) }
+    if s.stale { q.number("expected_version",99) }
+    let expected = expected_contract(s)
+    if expected.is_empty() { return commerce_rejection(mut t,"ChangeSubscription",q,409) }
+    let result = revised_contract(mut t,q)?
+    if result.text("status") != expected || result.flag("active") != (expected == "ACTIVE") ||
+        result.num("version") != subject.num("version")+1 || result.num("quantity") != (if s.action == .Resize { 3 } else { 2 }) {
+        return false
+    }
+    let stored = t.get("commercial_subscription",result.require("id")?)?
+    if subscription_live(stored,t.now)? != (expected == "ACTIVE") { return false }
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved) ?? return false
+    if revised_contract(mut t,q)?.ordered() != result.ordered() || saved != std.json.encode(t.data) { return false }
+    let until = if s.action == .Renew { t.now+240 } else { t.now+60 }
+    let final_status = if expected == "CANCELLED" { "CANCELLED" } else { "EXPIRED" }
+    contract_at(mut t,result,until-1)?.text("status") == expected &&
+        contract_at(mut t,result,until)?.text("status") == final_status &&
+        contract_at(mut t,result,t.now-60)?.text("status") == "ACTIVE"
+}
+
+impl verify.Model<ContractCase,ContractStep> for ContractModel {
+    fn init(_m: Self,mut out: Vec<ContractCase>) { out.push(ContractCase {}) }
+    fn actions(_m: Self,_s: ContractCase,mut out: Vec<ContractStep>) {
+        for state in ContractStart.values() { out.push(.Begin(state)) }
+        for action in ContractRequest.values() { out.push(.Choose(action)) }
+        out.push(.Stale)
+    }
+    fn step(_m: Self,s: ContractCase,a: ContractStep) -> Option<ContractCase> {
+        let next = s
+        match a {
+            .Begin(value) => next.state = value
+            .Choose(value) => next.action = value
+            .Stale => next.stale = !s.stale
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ContractCase,mut errors: Vec<verify.FailureId>) {
+        if !(contract_scenario(s) ?? false) { errors.push(verify.FailureId.invariant("Contracts",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: subscription states and revision checks control every transition, retry and expiry" {
+    let spec = verify.spec<ContractModel,ContractCase,ContractStep>(ContractModel {})
+    let run = spec.try_explore(.{name:"Contracts",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 50 && run.space.generated_edges() == 550
+}
