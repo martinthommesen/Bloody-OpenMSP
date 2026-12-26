@@ -14,13 +14,17 @@ As the provider owner in the supplying company, send `resource_id`, `expected_ve
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-As the provider owner in the supplying company, use optional `page` to list outbound `offers` and statuses. Includes the source resource, revision and receiving company. Omits the receiving company's topology.
+As the provider owner in the supplying company, list outbound `offers`. Filter by `site_id`, `resource_id`, `offer_id` or effective `status`. The server applies the filters before `page`. Each row includes the source `resource_id`, offered `host_revision`, current `resource_name`, `site_id`, `site_active` and receiving company. The receiving company’s topology stays private. `can_revoke` shows when the current caller may withdraw or disconnect the offer.
 
 ## ListSharedOffers
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-List this company's incoming `offers` with optional `page`. A company administrator receives a `review_token` for each open invitation. Pending offers do not convey a reading. Only the receiving company sees its chosen `site_id` and `inlet_id` here.
+List incoming `offers` for this company. Use `offer_id` to select one invitation or `status` to narrow the page. Both lists accept `OFFERED`, `ACCEPTED`, `REJECTED`, `REVOKED`, `EXPIRED` and `SUPERSEDED`. The status includes the effect of time at the start of the read. Omit unused selectors. Incoming queries cannot search supplier identities or resources.
+
+Only an independent receiving administrator sees `review_token` and `can_approve` on an open invitation. A false value permits rejection while the source company is unavailable. The token binds the company, offer, reviewer and role. Each administrator must read the offer independently.
+
+An accepted connection includes the local site and resource references and a single `signal` of `HEALTHY`, `IMPAIRED`, `FAILED` or `UNKNOWN`. A stale reading, suspended site or unavailable supply returns `UNKNOWN`. Other statuses omit the signal. The receiving company sees its own local names and IDs. `can_revoke` identifies current recipient withdrawal rights. Supplier metrics, observation times, equipment, reviewers and other recipients stay private.
 
 ## DecideSharedOffer
 
@@ -38,4 +42,4 @@ A provider owner at the source or administrator in the receiving company can end
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-As the provider owner in the supplying company, list `outages` with optional `resource_id`, `status` (`OPEN`, `RECOVERED` or `ENDED`) and `page`. Returns supplier-side detection and recovery times. See [shared infrastructure](../sharing.md) for the difference between recovery and an ended observation.
+As the provider owner in the supplying company, list `outages` with optional `site_id`, `resource_id`, `status` (`OPEN`, `RECOVERED` or `ENDED`) and `page`. Each row includes the current resource label, site and access state, recorded resource version, worst signal, observation and detection times. Escalation, recovery and end times appear when those events occur. These event clocks use Unix seconds. See [shared infrastructure](../sharing.md) for the difference between recovery and an ended observation.
