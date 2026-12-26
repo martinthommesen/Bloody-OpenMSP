@@ -1,0 +1,173 @@
+namespace openmsp
+
+priv fn desk_sample(path: str) -> Server needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let s = Server { path:path.clone(),secret:STORE_TEST_KEY,keys:Map.new(),workspace:WorkspaceSettings { demo:true } }
+    seed_demo(s)?
+    s
+}
+
+test "catalog validation preserves answers and context on the selected revision" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("catalog-form")?
+        defer dir.close_quiet()
+        provide { Web(desk_sample(dir.join("catalog.db")?)?) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+            let hint = help_transition(cookie,help_session(cookie)?,"ask","&question=I+need+access+to+analytics")?
+            let chosen = help_transition(cookie,hint,"choose")?
+            let id = hidden_value(help_fragment(chosen,"review")?,"id")?
+            let page = visit(address(.Catalog,"northstar",id),cookie).body_text()?
+            let form = help_fragment(page,"order")?
+            assert form.contains("aria-required='true' required")
+            let body = help_payload(page,"order")?
+            let bad = http.call_req(form_request("/app/catalog","$body&field.access=&description_md=Keep+me",cookie))
+            let retry = bad.body_text()?
+            assert bad.status == 400 && retry.contains("Access level") && retry.contains("Keep me") && retry.contains("role=")
+            let corrected = help_payload(retry,"order")?
+            assert http.call_req(form_request("/app/catalog","$corrected&field.access=View+reports&description_md=Keep+me",cookie)).status == 303
+        }
+    }
+}
+
+test "only the content-addressed stylesheet is cacheable across visits" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("public-style")?
+        defer dir.close_quiet()
+        provide { Web(desk_sample(dir.join("styles.db")?)?) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let path = "/workspace.css?v=${digest(styles())}"
+            for screen in ["/app/queue","/app/item?id=INC-1"] {
+                let page = visit(screen,cookie)
+                assert page.header("Cache-Control") == .Some("no-store") && page.body_text()?.contains(path)
+            }
+            let css = visit(path,"")
+            assert css.body_text()? == styles() && (css.header("Cache-Control") ?? "").contains("immutable")
+            assert visit("/workspace.css?v=previous",cookie).header("Cache-Control") == .Some("no-store")
+            assert visit("/workspace.css","").header("Cache-Control") == .Some("no-store")
+        }
+    }
+}
+
+test "approval has no default decision and returns a receipt for a deliberate rejection" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("decisions")?
+        defer dir.close_quiet()
+        provide { Web(desk_sample(dir.join("decisions.db")?)?) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let a = example_action(.Approvals,cookie)?
+            let page = visit(a.path,cookie).body_text()?
+            assert page.contains("Record decision") && page.contains("Choose a decision")
+            assert !page.contains(">Approve</button>")
+            let body = a.payload.replace("&vote=approve","&action_key=decision")
+            assert http.call_req(form_request(a.path,body,cookie)).status == 400
+            assert visit(a.path,cookie).body_text()?.contains("Record decision")
+            let res = http.call_req(form_request(a.path,"$body&vote=reject",cookie))
+            assert res.status == 303
+            let receipt = visit(res.header("Location") ?? "",cookie).body_text()?
+            assert receipt.contains("Temporary access") && receipt.contains("Rejected") && receipt.contains("role=")
+            assert visit(a.path,cookie).body_text()?.contains("No requests to review")
+        }
+    }
+}
+
+test "clearing an alarm requires an explicit confirmation of page resolution" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("clear-alarm")?
+        defer dir.close_quiet()
+        provide { Web(desk_sample(dir.join("alert.db")?)?) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let a = example_action(.Alerts,cookie)?
+            let body = a.payload.replace("action=ack","action=clear&action_key=clearing")
+            assert http.call_req(form_request(a.path,body,cookie)).status == 400
+            assert visit(a.path,cookie).body_text()?.contains("resolve linked pages")
+            assert http.call_req(form_request(a.path,"$body&confirm_clear=yes",cookie)).status == 303
+            assert !visit(a.path,cookie).body_text()?.contains("resolve linked pages")
+        }
+    }
+}
+
+test "a reason without a transition and a stale edit retain the draft without changing work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("work-edits")?
+        defer dir.close_quiet()
+        let s = desk_sample(dir.join("work.db")?)?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let path = "/app/item?tenant=northstar&id=INC-1"
+            let first = visit(path,cookie).body_text()?
+            let csrf = hidden_value(first,"csrf")?
+            let version = hidden_value(first,"version")?
+            let body = "action=edit&id=INC-1&csrf=$csrf&version=$version&priority=2&assignee=Alex+Kim"
+            let q = field("id_or_display_key","INC-1")
+            let initial = sample_command(s,.GetWorkItem,q)?.ordered()
+            let invalid = http.call_req(form_request("/app/item","$body&reason=My+draft&action_key=invalid",cookie))
+            assert invalid.status == 400 && invalid.body_text()?.contains("My draft")
+            let typo = body.replace("Alex+Kim","Alexx")
+            let unknown = http.call_req(form_request("/app/item","$typo&action_key=typo",cookie))
+            assert unknown.status == 400 && unknown.body_text()?.contains("Alexx")
+            assert sample_command(s,.GetWorkItem,q)?.ordered() == initial
+            assert http.call_req(form_request("/app/item","$body&action_key=win",cookie)).status == 303
+            let winner = sample_command(s,.GetWorkItem,q)?.ordered()
+            assert winner != initial
+            let lost = http.call_req(form_request("/app/item","$body&action_key=lost&state=IN_PROGRESS&reason=Check+VPN",cookie))
+            let page = lost.body_text()?
+            assert lost.status == 409 && page.contains("Check VPN") && page.contains("Open latest version")
+            assert page.contains("INC-1") && page.contains("Save changes")
+            assert sample_command(s,.GetWorkItem,q)?.ordered() == winner
+            let reviewed = help_payload(page,"edit")?
+            let retry = "$reviewed&assignee=Alex+Kim&priority=2&state=IN_PROGRESS&reason=Check+VPN"
+            assert http.call_req(form_request("/app/item",retry,cookie)).status == 303
+            let saved = sample_command(s,.GetWorkItem,q)?
+            assert saved.child("work_item").text("lifecycle_state") == "IN_PROGRESS"
+            assert http.call_req(form_request("/logout","csrf=$csrf",cookie)).status == 303
+            let expired = http.call_req(form_request("/app/item","$body&action_key=next&reason=Private+draft",cookie)).body_text()?
+            assert expired == visit("/",cookie).body_text()? && !expired.contains("Private draft")
+            assert sample_command(s,.GetWorkItem,q)?.ordered() == saved.ordered()
+        }
+    }
+}
+
+test "confirming an outside responder applies only to that exact ID" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("work-assignee")?
+        defer dir.close_quiet()
+        let s = desk_sample(dir.join("work.db")?)?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let first = visit("/app/item?tenant=northstar&id=INC-1",cookie).body_text()?
+            let q = field("id_or_display_key","INC-1")
+            let initial = sample_command(s,.GetWorkItem,q)?.ordered()
+            let fields = help_payload(first,"edit")?
+            let mismatch = "$fields&priority=2&assignee=Vendor-2&confirm_assignee=Vendor-1"
+            let rejected = http.call_req(form_request("/app/item",mismatch,cookie))
+            assert rejected.status == 400
+            let page = rejected.body_text()?
+            assert page.contains("name=\"confirm_assignee\" value=\"Vendor-2\"")
+            assert sample_command(s,.GetWorkItem,q)?.ordered() == initial
+            let reviewed = help_payload(page,"edit")?
+            let confirmed = "$reviewed&priority=2&assignee=Vendor-2&confirm_assignee=Vendor-2"
+            assert http.call_req(form_request("/app/item",confirmed,cookie)).status == 303
+            let saved = sample_command(s,.GetWorkItem,q)?.child("work_item")
+            assert saved.text("assignee_pseudonym_id") == "Vendor-2"
+        }
+    }
+}
+
+test "queue context, ownership and deadlines remain available through the detail link" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-return")?
+        defer dir.close_quiet()
+        provide { Web(desk_sample(dir.join("queue.db")?)?) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let page = visit("/app/queue?tab=mine&sort=deadline&priority=1&q=Payroll",cookie).body_text()?
+            assert page.contains("Updated ") && page.contains("UTC") && page.contains("queue-context")
+            let clear = page.split(">Clear filters")[0]
+            assert clear.ends_with("q=Payroll\"") || clear.ends_with("sort=deadline\"")
+            let href = page.split(" class=\"subject\"")[0].split("<td><a href=\"").get(1) ?? fail missing("result")
+            let path = href.split("\"")[0].replace("&amp;","&")
+            let item = visit(path,cookie).body_text()?
+            assert item.contains("priority=1") && item.contains("sort=deadline") && item.contains("tab=mine") && item.contains("q=Payroll")
+            assert item.contains("Northstar") && item.contains("INC-2") && item.contains("Reply to requester")
+            assert item.contains("Internal note") && item.contains("#update") && item.contains("#files")
+        }
+    }
+}
