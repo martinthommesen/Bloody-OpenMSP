@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CloseSubmission {
+    Exact, UndeclaredSite, Count, Total, LostScope, NoConfirm, NoSkip, Stale, WrongActor, Proof,
+    Upload, DuplicateFile, ChangedReceipt, MeterField, EmptySelection, ExtraSite, WrongControl, FileRole
+}
+
+@derive(Copy)
+priv struct CloseSubmissionModel {}
+
+priv fn compare_after_issue(o: BillingOffice,edit: CloseSubmission,provider: str,viewer: str) -> bool
+    needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let raw = accept_closed_credit(o)?
+    let text = if edit == .ChangedReceipt { raw.replace("private-import","amended") } else { raw }
+    let form = compare_upload_fields(visit(APRIL_CLOSE,provider).body_text()?)?
+    let expected = match edit {
+        .Upload | .ChangedReceipt => 200u16
+        .DuplicateFile => 400u16
+        .MeterField => { form.set("source","vendor"); 400u16 }
+        .EmptySelection => { form.remove("pick_0"); 400u16 }
+        .ExtraSite => { form.set("pick_1","on"); 400u16 }
+        .WrongControl => { form.set("expected_total_minor","-499"); 200u16 }
+        .FileRole => {
+            form.set("csrf",hidden_value(visit(o.home,viewer).body_text()?,"csrf")?)
+            403u16
+        }
+        _ => return false
+    }
+    let user = if edit == .FileRole { viewer.clone() } else { provider.clone() }
+    let before = test_owner(o.api,.VerifyAuditChain,Doc {})?.num("verified_entry_count")
+    let result = post_csv_file("/app/finance",user,form,text,edit == .DuplicateFile)
+    if result.status != expected { return false }
+    if result.status == 200 {
+        let page = result.body_text()?
+        if page.contains("All statements match") != (edit == .Upload) || !page.contains("USD 5.00 outstanding") ||
+            !page.contains(digest(text)) { return false }
+    }
+    test_owner(o.api,.VerifyAuditChain,Doc {})?.num("verified_entry_count") == before
+}
+
+priv fn closing_submission(edit: CloseSubmission) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let o = close_workspace("/billing/closing.db")?
+    provide { Web(o.api.clone()) } {
+        let user = evidence_login(TEST_OWNER)?
+        let customer = evidence_login(TEST_CLIENT)?
+        let page = visit(APRIL_CLOSE,user).body_text()?
+        let choose = finance_fields(page,"review-close")?
+        let reviewed = billing_post("$choose&pick_0=on",user)
+        if reviewed.status != 200 { return false }
+        let summary = reviewed.body_text()?
+        let confirm = finance_fields(summary,"issue-close")?
+        let total = if edit == .Total { "-501" } else { "-500" }
+        let count = if edit == .Count { 2u64 } else { 1u64 }
+        let input = "$confirm&expected_site_count=$count&expected_total_minor=$total"
+        if edit != .NoConfirm { input = "$input&confirm=on" }
+        if edit != .NoSkip { input = "$input&confirm_skips=on" }
+        match edit {
+            .UndeclaredSite => input = "$input&site_ids=other"
+            .Proof => input = input.replace("proof=","proof=z")
+            .LostScope => {
+                let suspend = field("site_id",o.site)
+                suspend.set("status","SUSPENDED")
+                suspend.number("expected_version",1)
+                suspend.set("reason","Pending control review")
+                suspend.set("idempotency_key","suspend")
+                let _ = test_owner(o.api,.UpdateSite,suspend)?
+            }
+            .Stale => {
+                let sale = field("site_id",o.site)
+                sale.set("id",o.subscription)
+                let extra = correction_request(sale,"UNBILLED","omitted",20,"2026-03")
+                extra.set("idempotency_key","pending-late")
+                let _ = test_owner(o.api,.ProposeBillingAdjustment,extra)?
+            }
+            _ => {}
+        }
+        let actor = if edit == .WrongActor { customer.clone() } else { user.clone() }
+        let status = match edit {
+            .Exact => 303u16
+            .UndeclaredSite | .NoConfirm | .NoSkip => 400u16
+            .Proof | .LostScope | .WrongActor => 403u16
+            .Stale | .Count | .Total => 409u16
+            _ => {
+                if billing_post(input,actor).status != 303 { return false }
+                return compare_after_issue(o,edit,user,customer)?
+            }
+        }
+        let before = test_owner(o.api,.VerifyAuditChain,Doc {})?.num("verified_entry_count")
+        if billing_post(input,actor).status != status || billing_post(input,actor).status != status { return false }
+        let after = test_owner(o.api,.VerifyAuditChain,Doc {})?
+        let writes = if edit == .Exact { 2u64 } else { 0u64 }
+        after.flag("chain_intact") && after.num("verified_entry_count") == before+writes
+    }
+}
+
+priv fn closing_submission_holds(edit: CloseSubmission) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        closing_submission(edit) ?? false
+    }
+}
+
+impl verify.Named<CloseSubmission> for CloseSubmissionModel {
+    fn action_name(_m: Self,a: CloseSubmission) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CloseSubmission,CloseSubmission> for CloseSubmissionModel {
+    fn init(_m: Self,mut out: Vec<CloseSubmission>) { out.push(.Exact) }
+    fn actions(_m: Self,_s: CloseSubmission,mut out: Vec<CloseSubmission>) {
+        for a in CloseSubmission.values() { out.push(a) }
+    }
+    fn step(_m: Self,_s: CloseSubmission,a: CloseSubmission) -> Option<CloseSubmission> { .Some(a) }
+    fn check(_m: Self,s: CloseSubmission,mut errors: Vec<verify.FailureId>) {
+        if !closing_submission_holds(s) { errors.push(verify.FailureId.invariant("CloseSubmission",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: monthly close binds consent, controls and live authority through issue, retry and accounting upload" {
+    let spec = verify.spec<CloseSubmissionModel,CloseSubmission,CloseSubmission>(CloseSubmissionModel {})
+    let run = spec.try_explore(.{name:"CloseSubmission",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 18 && run.space.generated_edges() == 324
+}
