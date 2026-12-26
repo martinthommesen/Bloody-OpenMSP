@@ -32,6 +32,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Approve and verify a planned asset substitution | [Observed replacements](reference/replacements.md) |
 | Connect an external service signal and follow a shared outage | [Shared infrastructure](reference/sharing.md) |
 | Investigate an interruption and verify recovery | [Service impacts](reference/impacts.md) |
+| Compare physical reports with expected connections | [Observed connections](reference/observed-links.md) |
 | Measure service availability and evidence gaps | [Service reliability](reference/reliability.md) |
 | Authorize service response and follow customer cases | [Service cases and notices](reference/assurance.md) |
 

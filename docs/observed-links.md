@@ -4,6 +4,33 @@ The warehouse switch reports a cable from its first port to a port on the branch
 
 The [Blood library](../domains/links/compare.blood) accepts evidence for one company at a time. The caller must select approved observers, authenticate each source, check its registration revision and supply the original document and the actual observation time. Neither decoder connects to a device or follows a reported address.
 
+## Review a reported connection
+
+Use the [connection commands](reference/observed-links.md) with [authenticated clients](transport.md#call-from-a-client). The example uses two resources in one company, each at an active site. Only owners, administrators and operators can inspect this technical evidence.
+
+1. As an administrator, create a [service resource](service-map.md) for each end. Use `RegisterLinkSource` once for each resource. Bind the current revision and choose the exact worker account that publishes its observations. The first device might use this registration.
+
+   ```json
+   {
+     "site_id": "site-id",
+     "resource_id": "resource-id",
+     "resource_version": 1,
+     "source_actor": "plant-observer",
+     "profile": {"format": "DECLARED", "device": {"kind": "LOCAL", "value": "chiller"}},
+     "stale_after_secs": 180,
+     "idempotency_key": "plant-chiller-enrollment"
+   }
+   ```
+
+2. Register the other resource using its own site, revision, device identity and collector. Use `tank` for its device value. Keep the source ID and revision returned for each registration.
+3. As the first worker, send `RecordLinkSnapshot` with the source ID, `expected_version`, `observed_at` and the original UTF-8 document below as a JSON string in `snapshot_json`. The other worker reports the tank intake connected to the chiller outlet. The worker cannot choose a different observer identity.
+4. As an operator, call `GetObservedTopology`. Review each end's source, device, port, reported time and lifetime. Only a corroborated pair can become expected. This verifies two reports. It cannot prove that their collectors are independent or correct.
+5. To record an expectation, copy the exact `connection` and `review_token` and send the comparison time as `reviewed_at` to `AcceptObservedLink`. Supply an evidence reference, reason and idempotency key. The server checks both participants again. Even a newer observation of the same connection requires refreshing the review.
+
+A later mismatch leaves the accepted pair visible. Compare the last eight snapshots with `ListLinkHistory` and `GetLinkSnapshot`. Inspect the physical installation before changing an expectation. Use `WithdrawExpectedLink` with the current version to free a port before accepting a different pairing. Acceptance and withdrawal have no effect on dependency definitions, readiness or service health.
+
+A changed resource revision pauses the observer until an administrator confirms the current resource in `UpdateLinkSource`. A site or observer revision invalidates older observations for current comparisons. A stale plan remains visible with `plan.current` false. Recheck both device reports and review the expectation again. The active site checks apply to history and retries as well as the live view.
+
 ## Choose a format
 
 For a switch, pass `OPEN_CONFIG_LLDP` in the [profile](../domains/links/snapshot.blood) and supply a complete `openconfig-lldp:lldp` JSON tree. The decoder uses [OpenConfig LLDP 1.2.0](https://github.com/openconfig/public/blob/master/release/models/lldp/openconfig-lldp.yang) and its [identifier types](https://github.com/openconfig/public/blob/master/release/models/lldp/openconfig-lldp-types.yang).
@@ -50,4 +77,4 @@ The earlier of the observer's freshness limit and its remaining advertisement li
 
 The decoder accepts at most 256 KiB, 24 nested containers, 1,024 interfaces and 1,024 reports per observer. Comparison accepts 4,096 observers, 32,768 directions and 8,192 plans. Do not truncate evidence to fit. Divide collection into authorized scopes or reduce the configured input.
 
-Run `blood test tests/links tests/state/links --engine native`. The [decoding model](../tests/state/links/advertisement.blood) varies identity, form and lifetime. The [pairing model](../tests/state/links/compare.blood) varies ordering, expectations, withdrawals, conflicting claims and cutoff times.
+Run `blood test tests/links tests/state/links tests/link_evidence tests/state/link_evidence --engine native`. The [decoding model](../tests/state/links/advertisement.blood) varies identity, form and lifetime. The [pairing model](../tests/state/links/compare.blood) varies ordering, expectations, withdrawals, conflicting claims and cutoff times.
