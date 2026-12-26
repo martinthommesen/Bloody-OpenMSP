@@ -1,0 +1,97 @@
+namespace openmsp
+
+priv struct FrozenLine {
+    priv site: str
+    priv currency: str
+    priv period_end: u64
+    priv origin: LineOrigin
+    priv previous: Option<LineOrigin>
+}
+
+/// The subscription and term revision alone cannot identify a charge.
+/// Activation and service may share both, even for part of a month.
+priv fn frozen_line(t: Tx,site: str,id: str,number: u64) -> FrozenLine fails { Fault } {
+    let bill = commercial_record(t,"site_bill",site,id)?
+    if bill.text("id") != id { fail denied() }
+    let report = assess_bill(t,bill)?
+    if !report.reconciled { fail conflict("Reconcile the original bill before correcting it.") }
+    let lines = bill.read<Vec<BillLine>>("lines")?
+    if number == 0 { fail invalid("Line numbers start at one.") }
+    let source = lines.swap_remove(number-1) ?? fail invalid("Choose a numbered line on the issued bill.")
+    let origin = LineOrigin {
+        bill_id:report.bill_id,digest:report.digest,billing_period:report.billing_period,
+        line_number:number,entry:source.entry
+    }
+    FrozenLine { site:site.clone(),currency:report.currency,period_end:bill.time("period_end")?,origin,previous:source.origin }
+}
+
+priv fn reversal_direction(entry: BillEntry) -> AdjustmentDirection {
+    if entry.amount_minor < 0 { .Debit } else { .Credit }
+}
+
+priv struct LineBalance {
+    priv remaining: u64
+    priv pending: u64 = 0
+    priv rows: Vec<Doc> = []
+}
+
+priv fn apply_reversal(remaining: u64,amount: u64) -> u64 fails { Fault } {
+    if amount == 0 || amount > remaining { fail conflict("The reversal exceeds the remaining line amount.") }
+    remaining-amount
+}
+
+/// Include approved amounts even before their destination month closes.
+/// Pending proposals do not reserve an amount. A later decision must
+/// prove it was reviewed against the same remaining balance.
+priv fn line_balance(t: Tx,source: FrozenLine,history: bool = false) -> LineBalance fails { Fault } {
+    let balance = LineBalance { remaining:std.i64.unsigned_abs(source.origin.entry.amount_minor) }
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("billing_adjustment/") { continue }
+        let row = t.data.rows.get_view(key) ?? continue
+        if row.text("site_id") != source.site || row.text("tenant_id") != t.tenant || !row.has("origin") { continue }
+        let link = billing_evidence<LineOrigin>(row,"origin")?
+        if link.bill_id != source.origin.bill_id || link.line_number != source.origin.line_number { continue }
+        if link != source.origin || row.text("currency") != source.currency ||
+            row.text("subscription_id") != link.entry.subscription_id ||
+            row.read<AdjustmentDirection>("direction")? != reversal_direction(link.entry) {
+            fail conflict("The correction history differs from the original line.")
+        }
+        match row.read<AdjustmentStatus>("status")? {
+            .Approved => balance.remaining = apply_reversal(balance.remaining,row.read<u64>("amount_minor")?)?
+            .Rejected => {}
+            .Proposed | .Disputed | .Accepted => balance.pending += 1
+        }
+        if history { balance.rows.push(adjustment_view(t,row)) }
+    }
+    balance
+}
+
+priv fn check_reversal(t: Tx,source: FrozenLine,target: Doc,expected: u64) fails { Fault } {
+    if source.origin.entry.subscription_id != target.require("subscription_id")? ||
+        source.currency != target.require("currency")? || source.period_end > commercial_month(target)?.start {
+        fail invalid("Choose an earlier line for this subscription in the same currency.")
+    }
+    let current = line_balance(t,source)?
+    if current.remaining != expected { fail conflict("The line balance changed. Review it before proposing a new amount.") }
+    let _ = apply_reversal(current.remaining,target.read<u64>("amount_minor")?)?
+}
+
+priv fn link_reversal(t: Tx,q: Doc,mut row: Doc) fails { Fault } {
+    let id = service_id_field(q,"related_bill_id")?
+    let source = frozen_line(t,row.require("site_id")?,id,q.read<u64>("related_line_number")?)?
+    if source.origin.digest != q.read<str>("related_bill_digest")? { fail conflict("Review the original bill digest.") }
+    let remaining = q.read<u64>("expected_remaining_minor")?
+    check_reversal(t,source,row,remaining)?
+    row.put("direction",reversal_direction(source.origin.entry))
+    row.number("expected_remaining_minor",remaining)
+    row.put("origin",source.origin)
+}
+
+priv fn recheck_reversal(t: Tx,row: Doc) fails { Fault } {
+    let origin = billing_evidence<LineOrigin>(row,"origin")?
+    let source = frozen_line(t,row.require("site_id")?,origin.bill_id,origin.line_number)?
+    if source.origin != origin || row.read<AdjustmentDirection>("direction")? != reversal_direction(source.origin.entry) {
+        fail conflict("The correction does not match the original line.")
+    }
+    check_reversal(t,source,row,row.read<u64>("expected_remaining_minor")?)?
+}

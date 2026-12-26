@@ -117,14 +117,42 @@ If a request exceeds this range, check the currency, unit scale, quantities and 
 
 1. Reconcile the preview and posted charges. Resolve any pending adjustments. A debit needs customer acceptance first. A disputed proposal can only be rejected. A credit or debit requires an explicit approval by a provider owner distinct from the proposer and customer reviewer. Only approved adjustments affect the balance.
 2. At or after midnight UTC on the first day of the following month, send [IssueSiteBill](reference/subscriptions.md#issuesitebill) with the preview selectors, `expected_digest` copied from `bill.digest` and a new idempotency key. Review again after a conflict. Close months in sequence for each site and currency, starting with the first subscription start month. Close empty months too.
-3. Keep `bill.id`. Use [GetSiteBill](reference/subscriptions.md#getsitebill) to read the frozen record. To correct a past charge, propose an adjustment for a later open month and supply the earlier `related_bill_id`. The referenced bill must include that subscription.
+3. Keep `bill.id`. Use [GetSiteBill](reference/subscriptions.md#getsitebill) to read the frozen record. [Correct a line](#reverse-an-issued-line) in a later open month, including after the customer cancels service.
 4. [ExportSiteBill](reference/subscriptions.md#exportsitebill) returns the issued record as JSON or line items as CSV. Verify `sha256` over the exact UTF-8 content, preserving CRLF in CSV. CSV escapes quoted fields and adds an apostrophe to text starting outside ASCII letters or digits. Use JSON for exact original labels. Neither export includes private order references, actor identities or adjustment reasons.
 
 The preview digest identifies what was reviewed. The export hash covers the delivered text. These local records do not process payments, apply taxes or exchange rates, send invoices or integrate with a statutory accounting system. The separate [usage statements](usage.md) measure platform activity. They never create commercial charges.
 
+## Reverse an issued line
+
+To return part of a service fee, look up [GetSiteBillLine](reference/subscriptions.md#getsitebillline) with the site, issued bill and one-based line number. Monthly service and activation can have the same subscription and source revision. Use the number on the frozen statement. For each correction record a customer-safe reference that no other correction at this site uses.
+
+For a USD 14.00 February line with no earlier reversal, propose a USD 5.25 credit with [ProposeBillingAdjustment](reference/subscriptions.md#proposebillingadjustment). Replace the selectors and digest with the reviewed line. The target month must still be open.
+
+```json
+{
+  "tenant_id": "acme",
+  "site_id": "SITE_ID",
+  "subscription_id": "SUBSCRIPTION_ID",
+  "billing_period": "2026-03",
+  "purpose": "REVERSAL",
+  "adjustment_ref": "service-credit-17",
+  "related_bill_id": "BILL_ID",
+  "related_bill_digest": "REVIEWED_DIGEST",
+  "related_line_number": 2,
+  "expected_remaining_minor": 1400,
+  "amount_minor": 525,
+  "reason": "Agreed reduction for interrupted support",
+  "idempotency_key": "credit-17-submit"
+}
+```
+
+Approval leaves 875 minor units available. Pending proposals do not reserve this amount. If two proposals used the same balance, the first approval makes the other stale even when both amounts would fit. Reject and re-propose against the new balance. A retry of an earlier write returns that write’s receipt. Read the line again for its current balance.
+
+A correction is a new entry. An approved reversal of a credit creates a debit after customer acceptance. It leaves the earlier charge’s consumed allowance intact. Trace `origin.bill_id` and `origin.line_number` one step at a time to inspect a longer history. A `GOODWILL` credit or an `UNBILLED` debit stands on its own and must omit all four reversal fields.
+
 ## Verify or extend
 
-Start at [the dispatcher](../domains/subscriptions.blood). [Plans](../domains/subscriptions/plans.blood), [term history](../domains/subscriptions/history.blood), [changes](../domains/subscriptions/changes.blood), [posted charges](../domains/subscriptions/charges.blood), [adjustments](../domains/subscriptions/adjustments.blood), [pricing](../domains/subscriptions/rating.blood), [monthly closure](../domains/subscriptions/bills.blood) and [export](../domains/subscriptions/export.blood) each own one decision. The provider finance check is centralized in the dispatcher module. The [verification index](verification.md) lists the finite model bounds.
+Start at [the dispatcher](../domains/subscriptions.blood). [Plans](../domains/subscriptions/plans.blood), [term history](../domains/subscriptions/history.blood), [changes](../domains/subscriptions/changes.blood), [posted charges](../domains/subscriptions/charges.blood), [adjustments](../domains/subscriptions/adjustments.blood), [line balances](../domains/subscriptions/corrections/source.blood), [pricing](../domains/subscriptions/rating.blood), [monthly closure](../domains/subscriptions/bills.blood) and [export](../domains/subscriptions/export.blood) each own one decision. The provider finance check is centralized in the dispatcher module. The [verification index](verification.md) lists the finite model bounds.
 
 [Charge checks](../domains/subscriptions/capacity.blood) and [contract forecasts](../domains/subscriptions/horizon.blood) share the statement pricing rules. The sum of peak rates, activation fees and absolute posted amounts gives a conservative upper bound. Only when this bound is too large does the forecast need to price individual months. It checks the month of each effective date and end, each following month, and each month with a posted charge or approved correction. Between those dates, an ordinary full month costs the same for every calendar length. The calculation covers complete UTC months supported by the time library.
 

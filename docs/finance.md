@@ -26,7 +26,11 @@ For example, February support priced at USD 28.00, one USD 1.00 activation and t
 
 ## Resolve differences
 
-Choose **Correct** on a preview or statement line. Select an open month through the current month. A credit reduces the balance and a debit increases it. Enter a positive amount in minor units and a reason suitable for both parties. A correction to an issued bill links back to it and changes a later month only.
+On an issued bill, select **Correct** on the affected line. Check the service interval, original amount, remaining balance and earlier decisions. Use a positive amount in minor units and a unique reference suitable for customers and accounting staff. The reference appears on the next bill and its exports. Reversing a charge gives a credit. Reversing a credit gives a debit.
+
+Choose an open month after the original bill, through the current UTC month. Approval consumes the amount immediately, including while the next bill is still a draft. A second proposal based on the old balance must be rejected and reviewed again. The [line history](subscriptions.md#reverse-an-issued-line) links each approval to the bill that eventually carried it. An exported bill, its files and receipts stay unchanged.
+
+For compensation beyond the price of the service, choose **Separate goodwill credit or unbilled item**. This also lets you add a debit for an omitted service. **Correct** on a preview opens the same independent options. These proposals do not consume an issued line.
 
 Under **Corrections**, the customer can accept or dispute the proposal. Every debit needs customer acceptance. An independent provider owner can approve an accepted debit or an undisputed credit. The proposer cannot authorize their own correction. The person giving a customer decision cannot also decide as provider. Resolve a dispute by rejecting the proposal before proposing revised terms.
 

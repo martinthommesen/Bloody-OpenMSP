@@ -4,13 +4,17 @@ namespace openmsp
 @std.Json(rename_all:"SCREAMING_SNAKE_CASE")
 priv enum BillLineKind { Monthly, Activation, Usage, OneTime, Debit, Credit }
 
-@derive(std.Json)
-@std.Json(deny_unknown_fields:true)
-priv struct BillLine {
+/// A single priced item, shared by the statement and a reference to it.
+/// Keeping the reference one level deep avoids copying the entire chain
+/// when a correction is itself reversed on a subsequent statement.
+@derive(Eq,std.Json)
+priv struct BillEntry {
     priv kind: BillLineKind
     priv subscription_id: str
     priv source_id: str
     priv source_version: u64
+    @std.Json(omit_empty:true) priv term_index: Option<u64> = .None
+    @std.Json(omit_empty:true) priv term_effective_at: str = ""
     @std.Json(omit_empty:true) priv plan_id: str = ""
     @std.Json(omit_empty:true) priv plan_version: Option<u64> = .None
     @std.Json(omit_empty:true) priv plan_code: str = ""
@@ -19,11 +23,38 @@ priv struct BillLine {
     @std.Json(omit_empty:true) priv service_start: str = ""
     @std.Json(omit_empty:true) priv service_end: str = ""
     @std.Json(omit_empty:true) priv covered_seconds: Option<u64> = .None
-    @std.Json(omit_empty:true) priv related_bill_id: str = ""
+    @std.Json(omit_empty:true) priv purpose: Option<AdjustmentPurpose> = .None
+    @std.Json(omit_empty:true) priv adjustment_ref: str = ""
     priv unit: str
     priv quantity: u64
     priv unit_minor: u64
     priv amount_minor: i64
+}
+
+@derive(Eq,std.Json)
+priv struct LineOrigin {
+    priv bill_id: str
+    priv digest: str
+    priv billing_period: str
+    priv line_number: u64
+    @std.Json(flatten:true) priv entry: BillEntry
+}
+
+@derive(Eq,std.Json)
+priv struct BillLine {
+    @std.Json(flatten:true) priv entry: BillEntry
+    @std.Json(omit_empty:true) priv origin: Option<LineOrigin> = .None
+}
+
+/// Blood 0.0.23 cannot combine flattened fields with deny_unknown_fields.
+/// Compare the canonical typed value so an extra field, null or omitted
+/// required member cannot silently disappear from historical evidence.
+priv fn billing_evidence<T: std.Json>(row: Doc,key: str) -> T fails { Fault } {
+    let value = row.read<T>(key)?
+    if row.only(key).ordered() != field(key,value).ordered() {
+        fail conflict("The saved billing evidence does not match its declared fields.")
+    }
+    value
 }
 
 priv struct BillLines {
@@ -37,7 +68,7 @@ priv fn bill_sum(due: i64,amount: i64) -> i64 fails { Fault } {
 }
 
 priv fn append_charge(mut result: BillLines,line: BillLine) fails { Fault } {
-    result.total = bill_sum(result.total,line.amount_minor)?
+    result.total = bill_sum(result.total,line.entry.amount_minor)?
     result.lines.push(line.clone())
 }
 
@@ -68,11 +99,12 @@ priv fn monthly_share(mut fraction: Proration,rate: u64,seconds: u64) -> i64 fai
     charge
 }
 
-priv fn contract_line(term: ContractTerm,id: str,version: u64,kind: BillLineKind,amount: i64) -> BillLine {
+priv fn contract_line(term: ContractTerm,id: str,index: u64,kind: BillLineKind,amount: i64) -> BillEntry {
     let price = term.price
     let rate = if kind == .Monthly { price.monthly_unit_minor } else { price.activation_unit_minor }
-    BillLine {
-        kind,subscription_id:id.clone(),source_id:id.clone(),source_version:version,
+    BillEntry {
+        kind,subscription_id:id.clone(),source_id:id.clone(),source_version:index+1,
+        term_index:.Some(index),term_effective_at:stamp(term.effective_at),
         plan_id:price.plan_id.clone(),plan_code:price.code.clone(),plan_version:.Some(price.plan_version),
         unit:price.unit.clone(),quantity:term.quantity,unit_minor:rate,amount_minor:amount
     }
@@ -95,20 +127,20 @@ priv fn rate_subscription(mut result: BillLines,id: str,terms: Vec<ContractTerm>
             activated = true
             if term.effective_at >= month.start && term.price.activation_unit_minor > 0 {
                 let fee = extended_price(term.price.activation_unit_minor,term.quantity)?
-                let line = contract_line(term,id,i+1,.Activation,minor_value(fee)?)
+                let line = contract_line(term,id,i,.Activation,minor_value(fee)?)
                 line.occurred_at = stamp(term.effective_at)
-                append_charge(mut result,line)?
+                append_charge(mut result,BillLine { entry:line })?
             }
         }
         let start = std.num.max(month.start,term.effective_at)
         if end <= start || term.price.monthly_unit_minor == 0 { continue }
         let rate = extended_price(term.price.monthly_unit_minor,term.quantity)?
         let amount = monthly_share(mut fraction,rate,end-start)?
-        let line = contract_line(term,id,i+1,.Monthly,amount)
+        let line = contract_line(term,id,i,.Monthly,amount)
         line.service_start = stamp(start)
         line.service_end = stamp(end)
         line.covered_seconds = .Some(end-start)
-        append_charge(mut result,line)?
+        append_charge(mut result,BillLine { entry:line })?
     }
 }
 
@@ -117,24 +149,39 @@ priv fn posted_line(row: Doc) -> BillLine fails { Fault } {
         .Usage => BillLineKind.Usage
         .OneTime => BillLineKind.OneTime
     }
-    BillLine {
+    let entry = BillEntry {
         kind,subscription_id:row.require("subscription_id")?,source_id:row.require("id")?,source_version:row.read<u64>("version")?,
+        term_index:.Some(row.read<u64>("term_index")?),term_effective_at:row.require("term_effective_at")?,
         plan_id:row.require("plan_id")?,plan_code:row.require("plan_code")?,plan_version:.Some(row.read<u64>("plan_version")?),
         meter_code:row.text("meter_code"),occurred_at:row.require("occurred_at")?,unit:row.require("unit")?,
         quantity:row.read<u64>("quantity")?,unit_minor:row.read<u64>("unit_minor")?,amount_minor:row.read<i64>("amount_minor")?
     }
+    BillLine { entry }
 }
 
 priv fn adjustment_line(row: Doc) -> BillLine fails { Fault } {
     let credit = row.read<AdjustmentDirection>("direction")? == .Credit
     let amount = row.read<u64>("amount_minor")?
     let value = minor_value(amount)?
-    BillLine {
+    let purpose = row.read<AdjustmentPurpose>("purpose")?
+    let origin: Option<LineOrigin> = if purpose == .Reversal { .Some(billing_evidence<LineOrigin>(row,"origin")?) } else { .None }
+    let entry = BillEntry {
         kind:if credit { .Credit } else { .Debit },subscription_id:row.require("subscription_id")?,
         source_id:row.require("id")?,source_version:row.read<u64>("version")?,
-        related_bill_id:row.text("related_bill_id"),unit:"adjustment",quantity:1,
-        unit_minor:amount,amount_minor:if credit { -value } else { value }
+        purpose:.Some(purpose),adjustment_ref:row.require("adjustment_ref")?,
+        unit:"adjustment",quantity:1,unit_minor:amount,amount_minor:if credit { -value } else { value }
     }
+    // Carry the service term even when reversing a previous correction.
+    // The new amount, direction and source revision belong to this entry.
+    if origin is .Some(parent) {
+        entry.term_index = parent.entry.term_index
+        entry.term_effective_at = parent.entry.term_effective_at.clone()
+        entry.plan_id = parent.entry.plan_id.clone()
+        entry.plan_version = parent.entry.plan_version
+        entry.plan_code = parent.entry.plan_code.clone()
+        entry.meter_code = parent.entry.meter_code.clone()
+    }
+    BillLine { entry,origin }
 }
 
 priv fn rate_adjustment(mut result: BillLines,row: Doc) fails { Fault } {
