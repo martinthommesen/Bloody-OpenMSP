@@ -26,7 +26,7 @@ The default has no metrics listener. To enable one on `serve` or `gateway`, bind
 ```
 
 2. Set `OPENMSP_RUNTIME_PROFILE` to the profile path. Provision a dedicated value from `openmsp generate-key` as `OPENMSP_RUNTIME_TOKEN` at each end. Pass secrets through the process environment. Use the [normal settings](runtime.md#settings) for the application.
-3. Start the application. A missing token, a malformed profile, reuse of a store or application key, or a shared port stops startup. If either server exits on error the other must stop too. Check both listeners after a restart.
+3. Start the application. A missing token, a malformed profile, reuse of a store or application key, or a shared port stops startup. If either server exits, OpenMSP cancels its sibling and waits for both listeners to return. Check both listeners after a restart.
 4. Have the authenticated collector send `GET /metrics` with `Authorization: Bearer <runtime token>` and the metrics host. Leave the query and body empty. Expect Prometheus text format 0.0.4 with `Cache-Control: no-store`. Missing or invalid authorization returns 401. Fix the client configuration before retrying.
 
 ## Interpret a scrape
@@ -42,4 +42,4 @@ Connection setup, rejected TLS handshakes, requests discarded before reaching th
 sum by (surface) (rate(openmsp_http_requests_total{status="5xx"}[5m]))
 ```
 
-No metric value comes from a request path, business identifier, principal or error message. Validate new routes against the [fixed vocabulary](../observability/requests.blood). Run `blood test tests/observability tests/state/observability --engine native` for the handler and listener checks. A collector which cannot establish the required cryptographic profile cannot scrape this endpoint.
+No metric value comes from a request path, business identifier, principal or error message. Validate new routes against the [fixed vocabulary](../observability/requests.blood). Run `blood test tests/observability tests/state/observability --engine native` for the handler and listener checks. The [socket test](../tests/observability/pair.blood) occupies each port in turn and binds both again after shutdown. The [lifetime model](../tests/state/observability/lifecycle.blood) runs both exit orders with and without failures, then checks a fresh start. A collector which cannot establish the required cryptographic profile cannot scrape this endpoint.

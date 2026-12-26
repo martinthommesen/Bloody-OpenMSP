@@ -24,7 +24,7 @@ priv fn runtime_setup(s: Server,app: ApplicationSocket,profile: RuntimeProfile,t
 }
 
 priv fn run_application(socket: ApplicationSocket)
-    needs { http.App,std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
+    needs { http.App,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
     match socket {
         .Loopback(port) => {
             let options = http.ServeOptions { tick_ms:.Some(100u64) }
@@ -44,40 +44,64 @@ priv fn runtime_listener(profile: RuntimeProfile,token: str)
     }
 }
 
-/// Only the process counters cross between listeners. If binding or
-/// serving either socket fails, stop the sibling and join it before exit.
-priv fn serve_measured(move s: Server,app: ApplicationSocket,path: str)
+@derive(Copy,Eq)
+priv enum ListenerSide { Application, Metrics }
+
+priv service RuntimeSockets {
+    fn listen(side: ListenerSide,stop: std.tasks.CancelToken) fails { Fault };
+}
+
+priv layer ProcessSockets(app: ApplicationSocket,profile: RuntimeProfile,token: str): RuntimeSockets
+    needs { http.App,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Stdio,
+        openmsp.transport.NativeTls,std.tasks.Tasks,openmsp.observability.Recorder } {
+    fn listen(side: ListenerSide,stop: std.tasks.CancelToken) fails { Fault } {
+        if stop.is_cancelled() { return }
+        match side {
+            .Application => run_application(app)?
+            .Metrics => runtime_listener(profile,token)?
+        }
+    }
+}
+
+priv fn watch_listener(side: ListenerSide,stop: std.tasks.CancelToken) -> Result<(),Fault>
+    needs { RuntimeSockets,std.tasks.Tasks } {
+    defer stop.cancel()
+    try RuntimeSockets.listen(side,stop)
+}
+
+/// Each task owns one socket. Either exit cancels the whole pair. Inspect
+/// both results after joining so teardown never outlives a failed start.
+priv fn supervise_listeners() needs { RuntimeSockets,std.tasks.Tasks } fails { Fault } {
+    let result = scope {
+        let stop = std.tasks.scope_token()
+        let task: std.tasks.Task<Result<(),Fault>,std.tasks.NoError> = fork { watch_listener(.Metrics,stop) }
+        let app = watch_listener(.Application,stop)
+        let reader = std.tasks.Task.join_ok<Result<(),Fault>>(move task)
+        if reader.is_err() { reader } else { app }
+    }
+    if result is .Err(error) { fail error }
+}
+
+priv fn serve_measured(move s: Server,app: ApplicationSocket,profile: RuntimeProfile,token: str)
     needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
-    let profile = std.json.decode<RuntimeProfile>(profile_text(path)?) ?? fail invalid("Invalid runtime metrics profile.")
-    let token = std.sys.Env.var("OPENMSP_RUNTIME_TOKEN") ?? fail invalid("Configure OPENMSP_RUNTIME_TOKEN.")
-    defer std.text.zeroize(mut token)
     runtime_setup(s,app,profile,token) catch {
         RuntimeSetup.SameListener => fail invalid("Use a separate port for runtime metrics.")
         RuntimeSetup.BadToken | RuntimeSetup.ReusedKey => fail invalid("Use a dedicated runtime token from generate-key.")
         reason => fail network_failure(reason)
     }
-    provide { openmsp.observability.ProcessCounters } {
-        let result = scope {
-            let stop = std.tasks.scope_token()
-            let reader: std.tasks.Task<Result<(),Fault>,std.tasks.NoError> = fork {
-                defer stop.cancel()
-                try runtime_listener(profile,token)
-            }
-            let serving = provide { Web(move s),openmsp.observability.CountRequests } {
-                try run_application(app)
-            }
-            stop.cancel()
-            let observer = std.tasks.Task.join_ok<Result<(),Fault>>(move reader)
-            if observer.is_err() { observer } else { serving }
-        }
-        if result is .Err(error) { fail error }
+    provide { openmsp.observability.ProcessCounters,Web(move s),openmsp.observability.CountRequests,
+        ProcessSockets(app,profile,token) } {
+        supervise_listeners()?
     }
 }
 
 priv fn serve_application(move s: Server,app: ApplicationSocket)
     needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
     if std.sys.Env.var("OPENMSP_RUNTIME_PROFILE") is .Some(path) {
-        serve_measured(move s,app,path)?
+        let profile = std.json.decode<RuntimeProfile>(profile_text(path)?) ?? fail invalid("Invalid runtime metrics profile.")
+        let token = std.sys.Env.var("OPENMSP_RUNTIME_TOKEN") ?? fail invalid("Configure OPENMSP_RUNTIME_TOKEN.")
+        defer std.text.zeroize(mut token)
+        serve_measured(move s,app,profile,token)?
         return
     }
     provide { Web(move s) } { run_application(app)? }
