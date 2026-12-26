@@ -158,7 +158,7 @@ Send `site_id` to read `site` with your effective `rights`. A caller with no sit
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read a page of visible `sites`. Optionally `search` by a fragment of the name, address or site code, ignoring case. Company administrators and operators can filter by `department_id`. The server applies access checks before counting and paging.
+Read a page of visible `sites`. Optionally `search` by a fragment of the name, address or site code, ignoring case. Company administrators and operators can filter by `department_id`. Supply `required_right` to restrict the list to sites where you have that right, such as `BILLING`. Set `active_only` to true to exclude suspended sites. The server applies access checks before counting and paging.
 
 ## GrantSiteAccess
 

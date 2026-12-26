@@ -33,6 +33,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Site order** | A [purchase request](docs/site-orders.md) for a quantity of one **site offer**, subject to independent approval. Successful fulfillment starts a **product subscription**. |
 | **Product subscription** | A customer's [purchase](docs/subscriptions.md) of a plan for a site over time. It keeps the agreed prices across changes to the published plan. A hub subscription separately routes events. |
 | **Site bill** | A frozen record of charges and approved corrections for one site, currency and UTC calendar month. |
+| **Bill transfer** | A provider reservation for one issued statement. The receiving system confirms acceptance or rejection with its own receipt. |
 | **Billing adjustment** | A proposed debit or credit. Only the provider can authorize it. A debit also needs customer acceptance. |
 | **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |
 | **Service activation** | A [customer-approved assignment](docs/service-activation.md) of **site order** items to a **delivery** at the same **site**. It links the **product subscription** to the service and records the support handover. |

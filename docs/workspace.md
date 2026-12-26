@@ -58,6 +58,10 @@ For cross-company dependencies, use [Shared supply](sharing-workspace.md) under 
 
 Open **Service impacts** to check customers affected by one input, record an assessment or claim an investigation. The [impact guide](impacts.md#use-the-review-queue) explains recovery evidence and the difference between permission to act and a case or notice that was actually created.
 
+## Check site charges and bills
+
+Open **Billing** to [preview a period, compare a statement or request a correction](finance.md). Provider owners can also record metered usage and keep a private receipt for a bill imported into the accounting system.
+
 ## Check equipment at a site
 
 Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.

@@ -8,6 +8,8 @@ Use [site orders](site-orders.md) for customer purchases with approval and insta
 
 To inspect effective rates or change a subscription in the browser, open [Service orders](workspace.md#buy-a-service-at-a-site), select the site and choose **Subscriptions**.
 
+For the signed-in workspace and the handoff to an external accounting system, see [Reconcile and deliver a site bill](finance.md).
+
 ## Set authority
 
 | Actor | Allowed work |
