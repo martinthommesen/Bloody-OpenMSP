@@ -72,7 +72,11 @@ Choose a [private database and key](../README.md#try-a-private-local-database) f
 
 A restored database needs its original key. [Verify the copy](store-recovery.md) against a trusted checkpoint before resuming work. If the build rejects the format, preserve the file and follow the [store format guide](store-formats.md). There is no migration command.
 
-The authenticated partition includes [secondary keys](../kernel/lookups.blood) for work references, catalog editions, tenant overrides and inventory subjects. [TM Forum detail requests](protocols.md#integrate-a-service-client) use those keys after authorization. The [store audit](../application/store_audit.blood) rebuilds them from the live rows and checks that both agree. The store retains [usage evidence](usage.md), ordered retry fingerprints, approved order terms, connector ownership history and revision-bound actions.
+The authenticated partition includes [secondary keys](../kernel/lookups.blood) for work references, catalog editions, tenant overrides and inventory subjects. [TM Forum detail requests](protocols.md#integrate-a-service-client) use those keys after authorization.
+
+The [application](../application/details.blood) pairs each collection with its command and result key. For one item the adapter supplies the collection and ID. The lookup rejects writes, a different command or an empty ID before reading a row. The HTTP adapter builds the representation and validator after the read.
+
+The [store audit](../application/store_audit.blood) rebuilds the keys from the live rows and checks that both agree. The store retains [usage evidence](usage.md), ordered retry fingerprints, approved order terms, connector ownership history and revision-bound actions.
 
 ## Journal segments
 
