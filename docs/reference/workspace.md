@@ -1,0 +1,119 @@
+# Work, updates and files
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Use a work item ID or display key such as `INC-1` for a work reference. Assign `visibility` as `PUBLIC_REQUESTER`, `TENANT_INTERNAL` or `MSP_INTERNAL` within your access. The record and its notes and files have separate audience checks. See [work states](../work.md), [the queue](../../domains/queue.blood) and [file transfer limits](../attachments.md).
+
+## CreateWorkItem
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2, severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version. Requesters can submit incidents and orders but cannot set assignments or select an SLA policy.
+
+## GetWorkItem
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect the read time. This call does not record deadline events.
+
+## ListWorkItems
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Returns a page of `work_items`. Narrow the result with `search_query`, `kinds`, `lifecycle_states`, assignment, requester, impacted service or `only_sla_breached`. Use arrays for both classification filters. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
+
+## UpdateWorkItem
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to true and provide `replace_impacted_cfs_uris` to replace the service list. Returns the revised `work_item`. Accepted order inputs are immutable.
+
+## TransitionWorkItem
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
+
+## AppendTimelineEntry
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
+
+## ListTimelineEntries
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Pass `work_item_id` for a page of visible `entries`, newest first. The service filters notes by audience before pagination and preserves reverse posting order for equal timestamps.
+
+## LinkWorkItems
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Supply distinct `source_work_item_id` and `target_work_item_id` with `link_kind` set to `caused_by`, `mitigated_by`, `duplicate_of`, `known_error_for` or `blocks`. Returns the directed `link`. A repeated relationship returns the existing link.
+
+## ListWorkItemLinks
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `work_item_id` for `links` in both directions. The caller must be able to view both endpoints to see a relationship.
+
+## UnlinkWorkItems
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Remove one relationship by `link_id`. The operation checks both work items and preserves them. No link record is returned.
+
+## UploadAttachment
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. The server checks size, file format and any supplied digest before saving. For a controller log beginning with `BMC`, specify `text/plain` and supply UTF-8 text. Returns `attachment_id` and the verified `upload_status`.
+
+## CreateAttachmentUploadUrl
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. Use the same identity to upload raw bytes and confirm before the five-minute window closes.
+
+## PutAttachment
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`. The command returns `stored` after checking the pending file's digest and size. Confirmation must follow before readers can download it.
+
+## ConfirmAttachmentUpload
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+As the uploader, supply `attachment_id` after the PUT finishes. Returns the verified `attachment`. Missing bytes or an expired pending upload prevent publication.
+
+## ListAttachments
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `upload_visibilities` and `max_upload_bytes`. Only the uploader sees pending files. Verified entries carry short-lived download links.
+
+## CreateAttachmentDownloadUrl
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Pass a verified `attachment_id` for the file metadata, `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes.
+
+## ReadAttachment
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+The authenticated GET route passes `attachment_id`, `expires` and `signature` from a download URL. The command rechecks access and returns `filename` and base64 `data`. The object route serves the decoded file.
+
+## DeleteAttachment
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+Supply `attachment_id` and, optionally, `work_item_id` as a guard. The uploader may remove their file. Provider staff can remove verified files they can see. Removes metadata and bytes together and returns `cleanup_pending` as false.
+
+## Tick
+
+Write · Access `worker` · Scope `tenant` · Retry `replay`
+
+Run one [worker](../worker.md) clock pass for the selected tenant. It processes pending recovery, pages, delivery eligibility and SLA timers. Inspect `changes`, `recoveries`, `recovery_reviews`, `deadline_events` and `journal_changes`. A new tick needs a fresh request.

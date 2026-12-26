@@ -48,7 +48,7 @@ Use GitHub Issues for this project. Consult the [domain vocabulary](docs/agents/
 
 ## Find the behavior
 
-Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command. Use [the command guide](docs/commands.md) and `./openmsp methods --json` to find its route and access requirements.
+Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command. Use the [command reference](docs/reference.md), [extension guide](docs/commands.md) and `./openmsp methods --json` to find its route and access requirements. When a command changes, update its reference entry and verify the behavior against the handler. The [registry check](tests/state/reference.blood) enforces the names and route metadata.
 
 | Question | Start here |
 | --- | --- |

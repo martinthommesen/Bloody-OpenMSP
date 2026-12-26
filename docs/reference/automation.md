@@ -1,0 +1,137 @@
+# Agent execution, approval and dispatch
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+An execution groups observations and action proposals for one work item. A policy decision can refuse a proposal, require review or make it ready. Only a separate claim authorizes dispatch. Follow [the decision walkthrough](../actions.md), [tool worker](../tool-workers.md), [edge worker](../edge.md) and [recovery](../recovery.md) guides for complete examples.
+
+## CreateAgentExecution
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Send `work_item_id` for active work, optionally recording `llm_provider_model`. Input defaults to untrusted. Non-provider staff cannot clear `tainted_untrusted_input`. Returns a running `execution` with the effective autonomy tier. Creating it does not contact a model or a tool.
+
+## GetAgentExecution
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `agent_execution_id` to read `execution`. The underlying work must still be visible. If supplying `work_item_id` as an extra check, use the stable work ID or the display key.
+
+## ListAgentExecutions
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Returns a page of visible `executions`. Filter by `work_item_id` (ID or display key) or `status` (`RUNNING`, `CANCELLED` or `COMPLETED`).
+
+## CancelAgentExecution
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Pass `agent_execution_id`, `expected_version` and an optional `reason`. Include `work_item_id` to check the linked ID or display key. Returns the cancelled `execution`. Pending dispatch stops. An action already sent can require independent review.
+
+## CompleteAgentExecution
+
+Write · Access `worker` · Scope `tenant` · Retry `replay`
+
+Pass `agent_execution_id`, `expected_version` and an optional `reason` for a running execution. The command checks outstanding actions before returning the completed `execution`. It does not close the linked work item.
+
+## AppendAgentTraceFrames
+
+Write · Access `worker` · Scope `tenant` · Retry `replay`
+
+For a running `agent_execution_id`, send 1–128 `frames` with `frame_id`, `phase` and `summary`. A supplied `step_index` must be next in sequence. A repeated frame ID must describe exactly the original observation. Keep `tokenized_detail_json` redacted. Returns `latest_step_index`.
+
+## StreamAgentTrace
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `agent_execution_id` and, to resume, `since_step_index`. Returns a finite, ordered `frames` array after that position and the `latest_step_index`.
+
+## EvaluateAgentAction
+
+Write · Access `worker` · Scope `tenant` · Retry `require_key`
+
+Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`, `deny_reasons`, `agent_action_id` and any `approval_request_id`. A retry returns the original decision.
+
+## ListApprovalRequests
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Read a page of visible `items`. Filter by `work_item_id` (ID or display key), `agent_execution_id`, `subject_kind` or `status`. Eligibility and expiry can change while a form is open.
+
+## GetApprovalRequest
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Use `approval_request_id` for the current `approval`, including the version, proposed payload and digest. Review all three before deciding.
+
+## DecideApprovalRequest
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Send `approval_request_id`, `expected_version` and `expected_payload_digest`. For a vote, add `approved` and `decision_reason`. To amend an action, send `modified_input` separately. Check the returned `approval` and `quorum_fully_satisfied`. One vote may leave review pending.
+
+## ListAgentActions
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Read a page of `actions` and their effective status. Filter by `agent_execution_id`, `work_item_id` (ID or display key), `status` or `execution_plane`. Check unresolved evidence before closing an incident.
+
+## GetAgentAction
+
+Read · Access `worker` · Scope `tenant` · Retry `read_only`
+
+Use `agent_action_id` for the current `action` after a proposal, lost reply or lease timeout. A lookup never renews a lease or grants permission to send.
+
+## ClaimAgentAction
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for direct claims. Optionally select `agent_action_id`. Check `has_action`. A remote claim returns `action` and a private `lease`. A local discovery completes during the claim.
+
+## HeartbeatAgentAction
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+As the claimant, send `agent_action_id` and `lease`. Stop work on `cancel_requested`. A heartbeat cannot extend the action's overall authorization deadline.
+
+## ReportAgentAction
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Send `agent_action_id`, `lease` and the provider `receipt` with matching action ID, outcome and evidence reference. The returned `action` reports the recorded state. An unknown outcome requires review before any further change.
+
+## ReconcileAgentAction
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call.
+
+## ConfirmIncidentRecovery
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+An independent administrator supplies `agent_action_id`, `expected_version`, `work_item_id`, `expected_work_version`, `target_uri`, `observed_revision`, `evidence_reference`, `reason` and an `idempotency_key`. Either the stable ID or the display key identifies the work. Only a successful action awaiting confirmation qualifies. The service rechecks the pinned incident and returns the updated `action` with recovery evidence.
+
+## PollEdgeTask
+
+Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
+
+Claim work for the authenticated edge zone using the approved `destinations` and `zone`, or direct `bindings`. A zone mismatch fails. Check `has_action` before using the returned `action` and `lease`.
+
+## HeartbeatEdgeTask
+
+Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
+
+Use the claiming zone's identity, `agent_action_id` and `lease`. A true `cancel_requested` means the worker must stop. Never start a second send after losing contact.
+
+## CompleteEdgeTask
+
+Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
+
+Submit `agent_action_id`, `lease` and the matching `receipt` through the claiming zone. The result follows the same evidence rules as `ReportAgentAction`.
+
+## StreamEdgeAssertions
+
+Write · Access `edge` · Scope `tenant` · Retry `replay`
+
+Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_version` and `chunk_index`. The binding must belong to the authenticated edge zone. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).

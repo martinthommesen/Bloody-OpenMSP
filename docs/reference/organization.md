@@ -1,0 +1,137 @@
+# Organizations, teams and access
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+A tenant is the organization boundary. A team groups responders. A sub-unit groups work. [Administration](../administration.md) describes the workspace. [Directory provisioning](directory.md) owns synchronized membership. Membership, profiles and party roles do not by themselves create login credentials.
+
+## GetProvider
+
+Read · Access `any` · Scope `directory` · Retry `read_only`
+
+Send an empty object to read `provider`. An unconfigured installation returns the name OpenMSP and version zero.
+
+## UpdateProvider
+
+Write · Access `owner` · Scope `directory` · Retry `replay`
+
+Send `display_name` and the exact `expected_version`, including zero for the first change. Returns `provider`. Portals without a custom name inherit this name.
+
+## CreateTenant
+
+Write · Access `owner` · Scope `directory` · Retry `replay`
+
+Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII letters, digits or hyphens and cannot start or end with a hyphen. It becomes the permanent tenant ID. A new `tenant` defaults to `ACTIVE` with autonomy disabled.
+
+## ListAuthorizedTenants
+
+Read · Access `any` · Scope `directory` · Retry `read_only`
+
+Read a page of `tenants`. Owners can see all organizations. Other eligible roles see at most their assigned organization. Settings depend on the caller and tenant status.
+
+## GetTenant
+
+Read · Access `any` · Scope `directory` · Retry `read_only`
+
+Send `tenant_id` for `tenant` and `provider_name`. An owner or active tenant administrator can inspect configuration. Other eligible callers receive a summary with branding.
+
+## UpdateTenant
+
+Write · Access `admin` · Scope `directory` · Retry `replay`
+
+Supply `tenant_id`, `expected_version` and the settings to change. Use `white_label_config` for branding, `default_autonomy_tier` and `autonomy_governance` for policy. If replacing governance, include `incident_recovery` to keep its mode. Omitting it from the replacement disables new [recovery plans](../recovery.md). Only owners may change `status` between `ACTIVE` and `SUSPENDED`. Returns the saved `tenant`. Suspension blocks tenant operations while existing browser sessions keep their original expiry.
+
+## InitiateTenantOffboarding
+
+Write · Access `owner` · Scope `directory` · Retry `replay`
+
+Send `tenant_id` and `expected_version` to enter `OFFBOARDING`. This closes normal tenant access and prevents later settings changes. The command does not destroy the store. Requests for external key shredding fail.
+
+## UpsertTeam
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. Use the provisioning source for a managed group.
+
+## ListTeams
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Read a page of `teams`. Pass `team_id` to select one. Administrators can include `member_page` with pagination fields to read the nested `roster` of responders and their availability.
+
+## SetTeamMember
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Send `team_id`, `expected_version` and `subject_pseudonym_id`. Set `is_lead` to true for a lead, `create_only` to reject duplicates or `remove` to withdraw an assignment. All three flags are booleans and default to false. Removing an absent member returns 404. Returns the revised `team`. Unavailable responders can be removed.
+
+## DeleteTeam
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Supply a local `team_id` and `expected_version`. Optional `confirmation` must match the current slug. Work or on-call references block removal.
+
+## UpsertSubUnit
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Otherwise, without `sub_unit_id` a matching slug selects the existing row. To rename safely pass `sub_unit_id` and `expected_version`. Returns `sub_unit`.
+
+## ListSubUnits
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Returns a page of `sub_units`. Use a saved ID and version when changing or removing one.
+
+## DeleteSubUnit
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Supply `sub_unit_id`. Include `expected_version` and `confirmation` with the current slug to guard the removal. A reference from work prevents it.
+
+## UpsertSubject
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Pass `external_idp_subject` and a unique `email`. Optional fields include `display_name`, `is_external_guest` and `is_privileged_nis2_role`. The external identity selects the profile. Returns `subject_pseudonym_id` and `profile_version`. [Storage](../architecture.md) protects the profile separately.
+
+## BatchResolveSubjects
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Send `subject_pseudonym_ids` or `lookup_by_email`. Returns matching `subjects` with profile versions and available contact details. Treat this output as personal data.
+
+## EraseSubjectPii
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Send `subject_pseudonym_id`, `expected_profile_version` and `gdpr_request_reference`. Retained privileged profiles cannot be erased. Otherwise the service withdraws the identity, replaces the profile with an erasure marker and returns `profile_erased`. This does not erase historical backups or all free text.
+
+## UpsertPartyRole
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Pass `engaged_subject_id` and `spicedb_relation` with an optional `role_name`. The service trims surrounding whitespace from the subject and relation before identifying and saving the assignment. Set `create_only` to reject a repeat. Returns `party_role_id`.
+
+## ListPartyRoles
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Read a page of `party_roles`. A `scim_group_id` marks an assignment managed through directory provisioning.
+
+## RevokePartyRole
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Remove a local assignment by `party_role_id`. A synchronized assignment requires a change through its group mapping.
+
+## RequestJitElevation
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+An operator or owner supplies an active `verified_work_item_id`, `justification` and positive `duration_seconds` within the policy limit. The response gives `state` and `expires_at`. For `PENDING`, follow `pending_approval_request_id` through [approval](automation.md#decideapprovalrequest).
+
+## RevokeJitElevation
+
+Write · Access `staff` · Scope `tenant` · Retry `replay`
+
+Use the acting principal and tenant. Withdraws that actor's active elevation and cancels any pending elevation approvals for the actor in that tenant. It takes no target actor argument.

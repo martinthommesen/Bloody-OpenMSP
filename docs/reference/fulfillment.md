@@ -1,0 +1,113 @@
+# Catalog and fulfillment
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Start with [the catalog](../catalog.md) and [order processing](../orders.md). To place an order, submit a reviewed `catalog_request` with [CreateWorkItem](workspace.md#createworkitem). A service specification, tenant override, accepted order and provider operation each have a distinct identity.
+
+## ValidateBlueprintManifest
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Provide `manifest` with a native `schema` object and optional `source_ref`. Returns the normalized `manifest` and `manifest_sha256` without creating a revision. Review [the admitted schema and expression subset](../blueprint-releases.md#write-a-manifest).
+
+## PlanBlueprintRelease
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Pass `manifest` and `source_ref`. Inspect `action`, `can_publish`, `in_sync`, `changes` and any `target_changes`. Keep `plan_digest` with the exact input you reviewed. This operation leaves source ownership unchanged.
+
+## PublishBlueprintRelease
+
+Write · Access `owner` · Scope `directory` · Retry `replay`
+
+Repeat the reviewed input with `expected_plan_digest`. The server recomputes the plan, rejects drift and saves the edition and ownership together. Returns `blueprint`, `source`, `action` and `manifest_sha256`.
+
+## ExportBlueprintManifest
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Supply `key`, optional `owner_tenant_id` and `major_version` (default 1). Add `minor_version` for an exact edition or omit it for the newest in that major series. Returns the normalized `manifest`, its digest and `source`.
+
+## ReleaseBlueprintSource
+
+Write · Access `owner` · Scope `directory` · Retry `replay`
+
+Copy `expected_source` from the latest plan or export. Clears source ownership for the owner and key across all major versions. Returns the inactive `source` at a new version. Existing editions remain.
+
+## ApplyBlueprint
+
+Write · Access `owner` · Scope `directory` · Retry `replay`
+
+For a directly maintained edition, send a unique `key`, `title` and encoded `json_schema`. Choose version, kind, lifecycle status and workflow. A published edition cannot be edited in place except for deprecation. A managed key requires the source release path. Returns `blueprint`.
+
+## GetBlueprint
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `blueprint_id` as an exact revision ID or key. A key selects the newest visible published revision. An explicit ID selects one permitted revision. Returns `blueprint`.
+
+## ListBlueprints
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read a page of `blueprints`, optionally filtered by `kind`. Provider staff can also review drafts and deprecated editions. Use `ResolveEffectiveCatalog` to find services the tenant can currently request.
+
+## ResolveEffectiveCatalog
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Returns a page of `effective_catalog_specs` with current tenant restrictions. An optional `blueprint_id` selects an exact current offering. Disabled and ineligible offerings stay out of this list.
+
+## ApplyTenantBlueprintOverride
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Select `blueprint_key` and `compatible_major_version`. Set `enabled`, `schema_subtype_patch_json`, `cel_guard_extensions` or `autonomy_cap` to restrict a published series. `enabled` accepts a boolean and defaults to true on each write. Supply the current `expected_override_id` and `expected_override_version` on replacement. Send the complete desired settings. Returns `override`.
+
+## GetTenantBlueprintOverride
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `blueprint_key` and `compatible_major_version` to read the current `override`. Capture its ID and override version before making changes.
+
+## ListTenantBlueprintOverrides
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Returns a page of `overrides` for the selected organization, including disabled series.
+
+## DeleteTenantBlueprintOverride
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+Supply `blueprint_key`, `compatible_major_version`, `expected_override_id` and `expected_override_version`. Removes the restriction for future selections. Review the resulting offering before accepting new orders.
+
+## ClaimOrderStep
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Optionally choose `order_work_item_id` and supply approved `destinations` or `connector_binding_ids`. Without remote destinations only local progress is possible. Check `action`. Only `dispatch` calls for a send. Keep the 120-second lease private and report the outcome before expiry.
+
+## ReportOrderStep
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Pass the claimant's `lease` and a `receipt` containing `operation_id`, `outcome` and the required provider reference. For an applied role grant, include `requester_pseudonym_id` and `expires_at` in the receipt. The service checks the exact authorized instant across time zone offsets. A definitive outcome can be published by a later claim. An unknown result requires review. Never resend a change to recover a missing acknowledgement.
+
+## GetOrderJournal
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Send `order_work_item_id` for the order revision and saved `steps`. Inspect the operation, phase, pinned destination, receipts and current `review_rights` before resolving uncertainty.
+
+## CancelServiceOrder
+
+Write · Access `any` · Scope `tenant` · Retry `replay`
+
+Supply `order_work_item_id`, `expected_version` and a requester-visible `reason` of up to 750 bytes. Returns `work_item`. An unstarted order can stop immediately. A started order waits for outstanding observations and reverses confirmed changes in dependency order, starting with dependents.
+
+## ReconcileOrderStep
+
+Write · Access `admin` · Scope `tenant` · Retry `replay`
+
+An independent administrator supplies `order_work_item_id`, `expected_order_version`, `expected_version` of the step, `evidence_reference`, `decision_reason` and a definitive `receipt`. An applied role grant requires the observed requester and exact expiry instant. Set `retain_applied` only after a confirmed refusal to undo an already published change. Check [the decision rules](../orders.md#cancel-and-reconcile).

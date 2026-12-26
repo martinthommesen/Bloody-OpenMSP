@@ -1,0 +1,56 @@
+# Command reference
+
+Find a command by outcome below. Use the exact heading as the argument to `openmsp call` or `openmsp request`, or as the final segment of `POST /rpc/` on an [authenticated connection](transport.md). See [the runtime guide](runtime.md) for setup, [the command guide](commands.md) for retries and [the glossary](../GLOSSARY.md) for record names.
+
+## Choose a task
+
+| Task | Start here |
+| --- | --- |
+| Record an incident, find a queue, post a note or attach a file | [Work, updates and files](reference/workspace.md) |
+| Acknowledge alerts, page a responder or broadcast an update | [Alarms and incident response](reference/incidents.md) |
+| Set business calendars, SLA targets, shifts or escalations | [Service hours and on-call response](reference/coverage.md) |
+| Publish a service, place an order or settle a provider outcome | [Catalog and fulfillment](reference/fulfillment.md) |
+| Configure a tenant, organize staff or grant temporary access | [Organizations, teams and access](reference/organization.md) |
+| Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
+| Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
+| Bind a destination, subscribe to events or retry delivery | [Connectors and event delivery](reference/delivery.md) |
+| Resolve identifiers or explain which services a change affects | [Service context and impact](reference/context.md) |
+| Refresh a view, inspect a journal or verify monthly usage | [Discovery, synchronization and evidence](reference/evidence.md) |
+| Find, edit or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |
+
+## Read an entry
+
+Each entry gives the operation's effect, required access, primary partition, retry policy and main request and response fields. A write can change several records. A read can return a new projection as time passes. Use `openmsp methods --json` to discover the [same route metadata](commands.md) from your executable.
+
+| Access | Roles with this capability |
+| --- | --- |
+| `owner` | Owner only |
+| `admin` | Owner, administrator |
+| `staff` | Owner, administrator, operator, client |
+| `any` | Owner, administrator, operator, client, requester |
+| `audit` | Owner, administrator, auditor |
+| `ingest` | Owner, administrator, operator, worker |
+| `worker` | Owner, worker |
+| `edge` | Owner, edge |
+| `scim` | Owner, administrator, SCIM principal |
+
+[Access](../kernel/access.blood) is the first check. A handler can restrict visibility, require an independent actor, or check the current state of the selected records. A requester can see their own requester-visible work. A client can see requester-visible and organization-internal work. Provider-only content stays restricted.
+
+## Common fields
+
+- **Scope** — A `tenant` call uses one active organization. Supply `tenant_id` when acting as the owner. A bound principal defaults to its own tenant. A `directory` call addresses the provider partition. The operation can still require a tenant selector. Do not combine selectors that name different tenants.
+- **Revision** — Copy the saved record's `version` into `expected_version` when an edit requires it. Reread the result after a conflict and review the change before resubmitting. Some operations require additional revisions, such as the current team and schedule.
+- **Retry** — For `replay` and `omit_secret`, a fresh `idempotency_key` is optional. For `require_key` it is mandatory. Retry with the original key and body to recover the saved response. For `no_receipt`, inspect current state before acting again. See [receipt behavior](commands.md#retry-a-command).
+- **Pagination** — Operations using [standard pagination](../kernel/state.blood) take a `page` object. Set `page_size` to request up to 500 rows. Missing or zero means 100. Copy `page.next_page_token` to `page.page_token` for the next call. Keep the filters unchanged. These offsets can shift when rows change. For a consistent local projection follow [synchronization](sync.md).
+- **Consistency** — To require a minimum committed position, pass `consistency.min_jetstream_seq`. Use `consistency.expected_store_epoch_id` to reject a different store epoch. A mismatch returns a conflict.
+
+## Example
+
+As a local owner with the [sample organization](../README.md#try-a-private-local-database), read the first incident and its visible comments.
+
+```sh
+./openmsp call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'
+./openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1","page":{"page_size":10}}'
+```
+
+The first result contains `work_item`. A new incident without comments can have an empty `entries` array. Its creation still appears in the audit journal.

@@ -49,7 +49,7 @@ export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\
 
 Enter the value of `TOKEN` in the [workspace sign-in form](http://127.0.0.1:3000/). This example signs in as the Acme administrator. Keep the key out of URLs, logs and screenshots. API clients can POST `{}` to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The development server binds to loopback. Use the [command guide](docs/commands.md) for access, retry behavior and field naming.
 
-Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. Use `./openmsp methods --json` to [find a command](docs/commands.md), its access requirement and whether it writes. See [verification](docs/verification.md) for state models, full checks and counterexamples.
+Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. [Find a command by task](docs/reference.md) or [inspect the registry](docs/commands.md) with `./openmsp methods --json`. See [verification](docs/verification.md) for state models, full checks and counterexamples.
 
 ## Run background work
 
