@@ -93,6 +93,7 @@ The evaluator processes dependencies first. Two Blood bit sets per node mark eve
 
 ```sh
 blood test tests/topology tests/state/topology tests/topology.blood --engine native
+blood test tests/state/observation_sources.blood tests/state/assertion_validity.blood --engine native
 ```
 
 | Model | Scope |
