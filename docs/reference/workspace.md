@@ -68,13 +68,13 @@ Remove one relationship by `link_id`. The operation checks both work items and p
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. The server checks size, file format and any supplied digest before saving. For a controller log beginning with `BMC`, specify `text/plain` and supply UTF-8 text. Returns `attachment_id` and the verified `upload_status`.
+Supply `work_item_id`, `filename`, `visibility` and standard base64 `data`. Add `content_type` if known. Use `MSP_INTERNAL` for a provider ticket linked to a service case. The server checks size, file format and any supplied digest before saving. For a controller log beginning with `BMC`, specify `text/plain` and supply UTF-8 text. Returns `attachment_id` and the verified `upload_status`.
 
 ## CreateAttachmentUploadUrl
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. Use the same identity to upload raw bytes and confirm before the five-minute window closes.
+To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and the hexadecimal `sha256_digest`. A ticket linked to a service case accepts `MSP_INTERNAL` files only. Returns `attachment_id`, `presigned_put_url` and `upload_expires_at`. Use the same identity to upload raw bytes and confirm before the five-minute window closes.
 
 ## PutAttachment
 
