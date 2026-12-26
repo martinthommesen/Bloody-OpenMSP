@@ -1,0 +1,101 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PageReplayModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PageReplayTime { Current, Deadline, Acknowledged, Private, Rerouted, Delivered }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PageReplayCase {
+    priv change: PageReplayTime = .Current
+    priv stale: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PageReplayStep { Stale, Restart, Edit(PageReplayTime) }
+
+impl verify.Named<PageReplayStep> for PageReplayModel {
+    fn action_name(_m: Self,a: PageReplayStep) -> str { std.text.show(a) }
+}
+
+priv fn page_replay_holds(s: PageReplayCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let page = pager_fixture(mut t,.Some(DeliveryPolicy { max_attempts:1 }))?
+    let team = t.all("team")[0].clone()
+    let id = team.require("paging_subscription_id")?
+    let sent = pager_claim(mut t,id)?.child("delivery")
+    let complete = s.change == .Delivered
+    let status = pager_reply(mut t,sent,if complete { 202 } else { 503 })?
+    if status != (if complete { "delivered" } else { "dead_letter" }) { return false }
+    let q = field("subscription_id",id)
+    if !refused_command(mut t,.GetHubSubscription,q,404) ||
+        !refused_command(mut t,.UnregisterHubSubscription,q,404) ||
+        !commit_test(mut t,.ListHubSubscriptions,Doc {})?.items("subscriptions").is_empty() { return false }
+    match s.change {
+        .Current => t.now = page.num("deadline")-1
+        .Deadline => t.now = page.num("deadline")
+        .Acknowledged => { let _ = acknowledge_page(mut t,page,false)? }
+        .Private => {
+            let update = page.only("work_item_id")
+            update.set("visibility","MSP_INTERNAL")
+            update.number("expected_version",1)
+            let _ = commit_test(mut t,.UpdateWorkItem,update)?
+        }
+        .Rerouted => {
+            let update = team.only("slug display_name")
+            update.set("team_id",team.require("id")?)
+            update.number("expected_version",team.num("version"))
+            update.set("paging_webhook","https://other.test/new")
+            let _ = commit_test(mut t,.UpsertTeam,update)?
+        }
+        .Delivered => {}
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    q.number("expected_version",if s.stale { 2 } else { 1 })
+    q.set("idempotency_key","send-current-page")
+    if s.stale || s.change == .Rerouted { return refused_command(mut t,.ReplayDeadLetterDeliveries,q,409) }
+    let result = commit_test(mut t,.ReplayDeadLetterDeliveries,q)?
+    let current = s.change == .Current
+    if result.read<u64>("requeued_count")? != (if current { 1 } else { 0 }) { return false }
+    let saved = std.json.encode(t.data)
+    if commit_test(mut t,.ReplayDeadLetterDeliveries,q)?.ordered() != result.ordered() || saved != std.json.encode(t.data) { return false }
+    let list = commit_test(mut t,.ListWebhookDeliveries,field("subscription_id",id))?.items("deliveries")
+    for item in list {
+        if item.text("id") != sent.text("id") { continue }
+        let expected: DeliveryStatus = if current { .Pending } else if complete { .Delivered } else { .Cancelled }
+        return item.read<DeliveryStatus>("status")? == expected && item.text("page_id") == page.text("id") &&
+            !item.has("payload") && !item.has("lease_hash") && !item.has("lease") &&
+            item.num("attempt_count") == (if current { 0 } else { 1 })
+    }
+    false
+}
+
+impl verify.Model<PageReplayCase,PageReplayStep> for PageReplayModel {
+    fn init(_m: Self,mut out: Vec<PageReplayCase>) { out.push(PageReplayCase {}) }
+    fn actions(_m: Self,_s: PageReplayCase,mut out: Vec<PageReplayStep>) {
+        out.push(.Stale)
+        out.push(.Restart)
+        for change in PageReplayTime.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: PageReplayCase,a: PageReplayStep) -> Option<PageReplayCase> {
+        let next = s
+        match a {
+            .Stale => next.stale = !s.stale
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PageReplayCase,mut errors: Vec<verify.FailureId>) {
+        if !(page_replay_holds(s) ?? false) { errors.push(verify.FailureId.invariant("PageReplay",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only the current failed page may reenter delivery through a reviewed hub replay" {
+    let spec = verify.spec<PageReplayModel,PageReplayCase,PageReplayStep>(PageReplayModel {})
+    let run = spec.try_explore(.{ name:"PageReplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}
