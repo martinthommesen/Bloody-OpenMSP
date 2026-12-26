@@ -2,6 +2,8 @@
 
 A monitor watches one resource at a [company site](sites.md). Collect a typed value from a temperature controller or select operational status and counters from an enrolled network feed. The same [metric engine](telemetry.md) checks continuity, evaluates thresholds and retains evidence. The [command reference](reference/performance.md) lists required fields and permissions.
 
+Use the [operator workspace](monitoring-workspace.md) to inspect alerts, view charts and configure measurements in the browser.
+
 ## Enrol a source
 
 An owner or company administrator chooses an active site, a unique monitor code, a resource identifier and a collector. Use the exact authenticated worker actor for `source_actor`. Only a worker can push, claim or complete a measurement. An owner with a matching name cannot act as that worker. Keep each actor and credential dedicated to its source and company. A monitor definition contains no credential or executable address. A resource identifier names a thing and is never fetched. Bind a stable identifier. An existing alias resolves at registration.
@@ -68,7 +70,7 @@ For an uplink use a profile like this one. Change `format` to `OPEN_CONFIG` for 
 
 ## Review a signal
 
-- Operators and administrators use `GetMonitor` and `ListMonitorAlerts`. Acknowledgement records a person and time. It leaves the alarm active. Lost visibility makes health unknown even if an alert is still firing.
+- Operators and administrators use `GetMonitor` and `ListMonitorAlerts`. Acknowledgement records a person, time and any operator note. It leaves the alarm active. Lost visibility makes health unknown even if an alert is still firing.
 - Use `GetPerformanceHistory` with `metric_key` and the optional inclusive `since` second. The window describes all matching retained points across pages. A truncated series has already discarded older points. Read the exact fractions in [the window guide](telemetry.md).
 - `UpdateMonitor` requires the current version, a reason and a change. Resolve firing conditions first. A new version starts new histories even on a name change. Supply `profile_version` to query an older history. To move a monitor or change its collector, use a distinct registration.
 - A customer with `VIEW` at this site can use `GetSiteHealth`. The response omits raw data and equipment IDs. Among enabled monitors a confirmed availability failure takes precedence, then uncertainty, then performance degradation. Missing, stale and unconfirmed signals count as unknown. No monitors, or only informational measures, cannot establish health. A resource alarm alone cannot prove a service outage where another path could carry traffic.
