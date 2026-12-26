@@ -74,7 +74,7 @@ Supply approved `destinations` for the worker, or explicit `subscription_ids` fo
 
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
-As the claimant, send `delivery_id`, the current `lease` and `http_status` before expiry. Use zero for a transport failure or a skipped send while the lease is still live. Once expired, claim again using the same route and discard late responses. A 2xx response completes delivery. Other outcomes can schedule a retry, cancel delivery or move it to the dead-letter queue. Read the returned `status`.
+As the claimant, send `delivery_id`, the current `lease` and `http_status` before expiry. Use zero for a transport failure or a skipped send while the lease is still live. The claim consumes one attempt either way. Status zero on the last active attempt creates a dead letter. Once expired, claim again using the same route and discard late responses. A 2xx response completes delivery. Other outcomes can schedule a retry, cancel delivery or move it to the dead-letter queue. Read the returned `status`.
 
 ## ReplayDeadLetterDeliveries
 
