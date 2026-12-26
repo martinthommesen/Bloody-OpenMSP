@@ -1,0 +1,89 @@
+namespace openmsp
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ExpectedPosition {
+    priv source_key: str
+    priv asset_id: str
+    priv expected_version: u64
+    @std.Json(omit_empty:true) priv parent_key: Option<str> = .None
+}
+
+priv fn unclaimed_assets(t: Tx,id: str,positions: Vec<ExpectedPosition>) fails { Fault } {
+    let ids = Set.new<str>()
+    for position in positions {
+        if !ids.insert(position.asset_id.clone()) { fail invalid("duplicate asset") }
+    }
+    for other in t.all("inventory_manifest") {
+        let source = other.require("source_id")?
+        if source == id || !t.get("inventory_source",source)?.read<bool>("enabled")? { continue }
+        for item in other.read<Vec<ExpectedPosition>>("positions")? {
+            if ids.contains(item.asset_id) { fail conflict("another enabled source covers this equipment") }
+        }
+    }
+}
+
+priv fn installed_at(asset: Doc,site: str) -> bool fails { Fault } {
+    asset.require("site_id")? == site && (asset.read<AssetStatus>("status")? is .Installed | .InService | .Maintenance)
+}
+
+priv fn check_manifest(t: Tx,site: str,positions: Vec<ExpectedPosition>) fails { Fault } {
+    if positions.is_empty() || positions.len() > openmsp.discovery.MAX_COMPONENTS { fail invalid("choose one to 1024 positions") }
+    let keys = Map.new<str,Option<str>>()
+    for item in positions {
+        let key = item.source_key
+        if keys.contains(key) || key.len() > 128 || !openmsp.assets.valid_source_text(key) { fail invalid("invalid or duplicate source key") }
+        keys.insert(key.clone(),item.parent_key.clone())
+        let asset = t.get("asset",item.asset_id)?
+        if !installed_at(asset,site)? || asset.read<u64>("version")? != item.expected_version {
+            fail conflict("confirm the installed unit and revision at this site")
+        }
+    }
+    check_positions(keys)?
+}
+
+/// Walk each edge at most once. A completed parent chain can be reused
+/// without following an untrusted hierarchy recursively.
+priv fn check_positions(parents: Map<str,Option<str>>) fails { Fault } {
+    let done = Set.new<str>()
+    for start in parents.keys_view() {
+        let chain = Map.new<str,bool>()
+        let key = start.clone()
+        while !done.contains(key) {
+            if chain.contains(key) { fail invalid("cyclic position") }
+            chain.insert(key.clone(),true)
+            let parent = parents.get(key) ?? fail invalid("missing parent position")
+            let .Some(next) = parent else { break }
+            key = next.clone()
+        }
+        for visited in chain.keys_view() { let _ = done.insert(visited.clone()) }
+    }
+}
+
+priv fn store_manifest(mut t: Tx,source: Doc,positions: Vec<ExpectedPosition>,reason: str) -> Doc {
+    let id = source.text("id")
+    if (try t.get("inventory_manifest",id)) is .Ok(last) { let _ = t.add("inventory_revision",field("manifest",last)) }
+    let row = field("source_id",id)
+    row.set("site_id",source.text("site_id"))
+    row.set("author",t.who.actor)
+    row.set("reason",reason)
+    row.put("positions",positions)
+    t.save("inventory_manifest",id,row)
+}
+
+priv fn set_expected_inventory(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"source_id expected_version expected_manifest_version positions reason")?
+    let id = q.require("source_id")?
+    let source = t.get("inventory_source",id)?
+    if !inventory_active(t,source)? { fail denied() }
+    service_revision(source,q)?
+    let old = t.get("inventory_manifest",id) ?? Doc {}
+    if old.num("version") != q.read<u64>("expected_manifest_version")? { fail conflict("manifest changed") }
+    let positions = q.read<Vec<ExpectedPosition>>("positions")?
+    check_manifest(t,source.require("site_id")?,positions)?
+    unclaimed_assets(t,id,positions)?
+    positions.sort_by { a,b => a.source_key.cmp(b.source_key) }
+    if old.has("id") && old.read<Vec<ExpectedPosition>>("positions")? == positions { fail invalid("change the expected equipment") }
+    let reason = directory_label(q.require("reason")?)?
+    field("manifest",store_manifest(mut t,source,positions,reason))
+}
