@@ -12,15 +12,55 @@ Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_second
 | `/scim/v2/Users`, `/scim/v2/Groups` | GET list, POST provision |
 | `/scim/v2/Users/{id}`, `/scim/v2/Groups/{id}` | GET, PUT replacement, PATCH operations, DELETE |
 
-The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. User names are independent of primary email addresses. Only an explicit `emails` attribute supplies contact information. Omitting it in a PUT, replacing it with an empty list or removing `emails` with PATCH clears the address. Removing `userName` rejects the whole patch. A configuration probe validates a scoped token without opening individual profiles. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization is ambiguous and returns 400. External user identity is immutable. A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Adding a group member again preserves the member order, revision, team and `meta.lastModified` unless another change in the same request requires a write. Independent role grants survive a directory change. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
+### Read only the fields you need
 
-The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Adding a secondary address with or without a path preserves the current primary. An explicit new primary demotes the old one. A replacement supplies the complete set. With no primary, the first address becomes primary. An exact repeat after case folding keeps its place. A user can have up to 64 addresses. Only the primary is indexed for subject lookups. Secondary addresses remain inside the encrypted profile and are visible through SCIM.
+For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/scim.blood). Combining them returns HTTP 400.
 
-[Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. An add can supply a new label. An ambiguous selector rejects the patch. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
+| Example | Fields in each resource |
+| --- | --- |
+| `GET /scim/v2/Users?attributes=userName,name.givenName` | `id`, `schemas`, login and given name when present |
+| `GET /scim/v2/Users?excludedAttributes=emails` | Default user fields except email addresses |
+| `GET /scim/v2/Groups?attributes=displayName` | `id`, `schemas` and the group label |
+| `GET /scim/v2/Groups?excludedAttributes=members` | Default group fields except members |
 
-A PATCH to `name.givenName`, `name.familyName` or the corresponding fields of a `name` object keeps omitted components. A component edit recomposes the display label, falling back to the login when both parts are gone. An explicit formatted name or display name can override the label. A PUT replaces the profile. Both components support string filters and remain inside the encrypted profile.
+The [field selector](../domains/directory/read.blood) accepts comma-separated core paths up to 4,096 UTF-8 bytes. Names ignore ASCII case. You can qualify a path with its core User or Group schema. An empty or unsupported path returns 400. Every resource includes `id` and `schemas`, even if excluded. Select `emails.type` to receive the address type without its value. Select `name` to receive all stored name parts. Empty projected objects and arrays are omitted.
 
-Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. Negative counts request zero items. A start below one begins at one. The result count describes all matches before pagination. Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. Each `emails.value` comparison, including `ne`, needs a matching element. To find people with no address use `not (emails.value pr)`. Invalid expressions return HTTP 400 with `scimType` set to `invalidFilter`. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Combine with `and`, `or`, `not` and parentheses. The [filter compiler](../domains/scim_filter.blood) rejects unsupported paths or operators, length above 4096 bytes and nesting beyond 32. There is no bulk endpoint, password storage, nested groups or general SCIM extension processing.
+### Filter and page a collection
+
+Lists use one-based `startIndex`, `count` capped at 500 and an optional `filter`. Negative counts request zero items. A start below one begins at one. Filtering sees the complete resource even when you omit the comparison field from the response. `totalResults` counts every match before pagination. Field selection affects only the returned resources.
+
+Omit `filter` for an unfiltered list. An empty, blank or malformed expression returns HTTP 400 with `scimType` set to `invalidFilter`, even for an empty collection. The [filter compiler](../domains/scim_filter.blood) limits the decoded expression to 4,096 UTF-8 bytes including whitespace. Parentheses and negation consume up to 32 nesting levels. A chain of `and` or `or` terms consumes none. Negation binds first, then `and`, then `or`.
+
+Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Each `emails.value` comparison, including `ne`, needs a matching element. To find people without an address use `not (emails.value pr)`.
+
+### Provision or edit a profile
+
+The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token without opening profiles.
+
+The [PATCH interpreter](../domains/directory/patch.blood) checks each of up to 256 operations against the result of the previous one. If any step is invalid, no profile, role, team or journal change commits. Attribute names, including those inside PATCH values, ignore ASCII case. Submitting the same name twice with different capitalization returns 400.
+
+A PATCH to `name.givenName`, `name.familyName` or the corresponding fields of a `name` object keeps omitted components. Adding the stored value again preserves the label, `name.formatted`, profile version and modification time. A genuine change recomposes the label, falling back to the login when both parts are gone. An explicit formatted name or display name can override the label. A PUT replaces the profile. Both components support string filters and remain inside the encrypted profile.
+
+A user’s external identity is immutable. Creating a duplicate login or external identity returns 409 with `scimType` set to `uniqueness`. Removing `userName` rejects the whole patch. Deleting a user withdraws their directory link. Profile erasure is a separate retention-checked command.
+
+### Manage email addresses
+
+User names are independent of primary email addresses. Only an explicit `emails` attribute supplies contact information. Omitting it in a PUT, replacing it with an empty list or removing `emails` with PATCH clears the address. Adding a secondary address with or without a path preserves the current primary. An explicit new primary demotes the old one. A replacement supplies the complete set. With no primary, the first address becomes primary. An exact repeat after case folding keeps its place. A user can have up to 64 addresses. Only the primary is indexed for subject lookups. Secondary addresses remain inside the encrypted profile and are visible through SCIM.
+
+[Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. A valid selector with no match returns 400 with `scimType` set to `noTarget`. A malformed or ambiguous selector rejects the patch. An add can supply a new label. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
+
+### Maintain groups
+
+A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Adding a group member again preserves member order, revision, team and `meta.lastModified` unless another operation in the same request requires a write.
+
+To clear a group’s optional external ID, PATCH its `meta.location` with `{"Operations":[{"op":"remove","path":"externalId"}]}`. The group ID, display name and membership remain intact. You can assign another external ID later in the same PATCH. Removing the required `displayName` rejects the entire batch.
+
+The [SCIM checks](verification.md) exercise these operations through HTTP with simulated storage.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test domains/scim_filter.blood tests/scim \
+  tests/state/scim_*.blood tests/state/directory.blood tests/transport.blood --engine native
+```
 
 ## Report an alarm
 
@@ -32,11 +72,17 @@ POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For e
 
 Omitting `data.severity` selects warning. Explicit values must be known. In descending order the accepted labels are `critical|p1|page`, `major|high|error|p2`, `minor|medium|p3`, `warning|warn|low|p4|p5`, `indeterminate` and `cleared|ok|resolved`. Unknown values return 400 without an alarm or notification.
 
-A successful ingestion returns 202 and an alarm id. A retry from the same principal with the same source and event id reuses its receipt. A different payload that changes the command with the same id conflicts. To clear the condition, send a **new** event id, retain the source and subject and set `data.cleared` to true. A missing `data.sidUri` selects the subject. Repeating that same value in `data.sidUri` identifies the [same condition](../tests/state/condition_identity.blood). For a distinct resource, send the same `data.sidUri` again when clearing. A supplied subject or resource must be a nonempty string. Without either, the event type distinguishes conditions at a source. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
+A successful ingestion returns 202 and an alarm ID. Use a nonempty string for `id`. Each character counts, including spaces at the beginning or end. The server stores that exact string as `external_alarm_id`. A retry from the same principal with the same source and event ID reuses its receipt. Changing the command under that ID returns 409.
+
+To clear the condition, send a **new** event ID, retain the source and subject and set `data.cleared` to true. A missing `data.sidUri` selects the subject. Repeating that same value in `data.sidUri` identifies the [same condition](../tests/state/condition_identity.blood). For a distinct resource, send the same `data.sidUri` again when clearing. A supplied subject or resource must be a nonempty string. Without either, the event type distinguishes conditions at a source. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
 
 Use `UpsertMaintenanceWindow` to schedule suppression or a change freeze. Provide a positive interval ending in the future. A window includes its start and excludes its end. For an edit, include `maintenance_window_id` and the current `expected_version` before the stored start. To end a scheduled or active window early, call `CancelMaintenanceWindow` with those fields. Expiry and cancellation close the record permanently. A retry with the original idempotency key returns the original result. Schedule a new window for later maintenance.
 
+To narrow `ListAlarms`, pass `states` as an array of strings. For example, `["RAISED","UPDATED"]` selects active alarms. An empty array or an omitted field includes every visible state. A scalar, `null` or a non-string list element returns 400.
+
 For direct `IngestAlarm` calls, an active fingerprint is scoped to its source. Keep its resource and connector fixed until it clears. Use a different fingerprint for an independent condition. A known resource alias and its canonical name select the same maintenance window and active incident. Clear all linked alarms before retargeting a ticket.
+
+To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expected_version` and `acknowledged` set to true. Repeating the acknowledgement with the current version preserves the first responder and time. Set it to false to release the alarm. A repeated release leaves the alarm unchanged. A stale version or a cleared alarm returns 409. Incident pages have a [separate acknowledgement](on-call.md).
 
 `ClearAlarm`, a report of state `CLEARED` and a report of severity `CLEARED` set both alarm fields to `CLEARED` and resolve its open pages. The incident retains its own severity and lifecycle. To change either, review and edit the ticket itself.
 
@@ -52,10 +98,16 @@ Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patc
 
 A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. Supply an exact [HTTPS destination and optional string filter](worker.md#event-contract). Use `callback` and `query` on the TMF hub or `callback_url` and `query_filter` on `RegisterHubSubscription`. An invalid host or filter returns 400 and leaves the tenant journal unchanged.
 
-The resource registry supplies the filter for both reads and events. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the provider read check.
+The resource registry supplies the filter for both reads and events. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the [provider read check](runtime.md#check-readiness).
 
 ## Track service link changes
 
 The TMF638 hub sends `io.openmsp.v1.service.removed` with `deleted: true`, `tenant_id`, `sid_uri` and `sid_layer` in the `event` object when a managed service link is removed. The enclosing `eventId` is the removal's audit hash. The same transaction commits both the order transition and the queued event. Use the ID to deduplicate delivery attempts. A reversed addition also removes a link. A confirmed restoration publishes the service again with a fresh revision.
 
 For read-only TMF638 and TMF639 detail responses, keep the entire `ETag` as an opaque validator. Its value includes a digest of the representation because changes in the contributing records or their freshness can change the response between order revisions.
+
+## Interpret assertion history
+
+Use `IngestAssertions` to report a node or relationship. Send `NODE_UPSERT` or `NODE_RETIRE` for a node. Send `EDGE_UPSERT` or `EDGE_RETIRE` for a relationship and repeat the predicate and both endpoints. An unsupported kind rejects the entire batch.
+
+The [projection](../domains/assertions.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.

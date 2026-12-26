@@ -44,6 +44,12 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 
 Each [principal](../kernel/access.blood) has a nonempty `actor`, a `role` and a `tenant`. Use `*` for an owner and a lowercase tenant slug for every other static role. Generate separate random keys. The [binding parser](../adapters/remote.blood) accepts bearer strings of 24 to 1,024 bytes using ASCII letters, digits and `_-.~+/=`. The `scim.` prefix and SCIM role are reserved for [directory provisioning](protocols.md). An invalid binding prevents startup.
 
+## Check readiness
+
+For a database-backed server, `GET /livez` returns 200 while the process can respond. `GET /readyz` also reads the provider record. Expect 503 if a file blocks a parent directory, a link is dangling, the configured filename is a directory, the store cannot open or the key cannot authenticate that record. Check `OPENMSP_DB`, the key and directory permissions. Correcting the blocked path takes effect on the next probe.
+
+The pinned SQLite pager requires the database itself to be a regular file. A parent may be a link to a directory. A missing database can serve a fresh installation. A probe returns 200 without creating the file or its parent directories. The first write creates them. Readiness does not reserve disk space, test future write access or verify every tenant.
+
 ## Read the result
 
 - `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A retry after a lost reply needs the [original body and key](commands.md#retry-a-command).

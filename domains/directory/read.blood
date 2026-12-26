@@ -1,0 +1,99 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum ScimFieldMode { Default, Include, Exclude }
+
+priv struct ScimFields {
+    priv mode: ScimFieldMode = .Default
+    priv paths: Set<str> = Set.new()
+}
+
+priv fn core_field(kind: str,path: str) -> bool {
+    match path {
+        "id" | "schemas" | "externalid" | "displayname" | "meta" | "meta.resourcetype" |
+        "meta.created" | "meta.lastmodified" | "meta.location" => true
+        "username" | "active" | "name" | "name.givenname" | "name.familyname" | "name.formatted" |
+        "emails" | "emails.value" | "emails.primary" | "emails.type" => kind == "user"
+        "members" | "members.value" => kind == "group"
+        _ => false
+    }
+}
+
+priv fn scim_fields(kind: str,q: Doc) -> ScimFields fails { Fault } {
+    let include = q.has("attributes")
+    let exclude = q.has("excludedAttributes")
+    if include && exclude { fail invalid("choose attributes or excludedAttributes") }
+    if !include && !exclude { return ScimFields {} }
+    let key = if include { "attributes" } else { "excludedAttributes" }
+    let fields = ScimFields { mode:if include { .Include } else { .Exclude } }
+    let prefix = "urn:ietf:params:scim:schemas:core:2.0:$kind:"
+    let raw = q.read<str>(key)?
+    if raw.is_empty() || raw.len() > 4096 { fail invalid("invalid attribute list length") }
+    for entry in raw.split(",") {
+        let path = std.text.ascii_lower_str(entry.trim())
+        if path.starts_with(prefix) { path = path[prefix.len()..path.len()].clone() }
+        if !core_field(kind,path) { fail invalid("unsupported SCIM attribute path") }
+        let _ = fields.paths.insert(move path)
+    }
+    fields
+}
+
+priv fn scim_parts(fields: ScimFields,name: str,record: Doc) -> Doc {
+    let subset = Doc {}
+    for key in record.fields.keys_view() {
+        let part = std.text.ascii_lower_str(key)
+        if fields.paths.contains("$name.$part") == (fields.mode == .Include) {
+            subset.fields.insert(key.clone(),record.value(key))
+        }
+    }
+    subset
+}
+
+/// Apply selection only to the public SCIM representation. A complete
+/// resource is still available to the filter, even on a narrow projection.
+priv fn scim_project(fields: ScimFields,move resource: Doc) -> Doc {
+    if fields.mode == .Default { return move resource }
+    let projected = resource.only("id schemas")
+    for key in resource.fields.keys_view() {
+        if key == "schemas" || key == "id" { continue }
+        let name = std.text.ascii_lower_str(key)
+        if fields.paths.contains(name) {
+            if fields.mode == .Include { projected.fields.insert(key.clone(),resource.value(key)) }
+        } else if name == "name" || name == "meta" {
+            let parts = scim_parts(fields,name,resource.child(key))
+            if !parts.fields.is_empty() { projected.put(key,parts) }
+        } else if name == "emails" || name == "members" {
+            let items: Vec<Doc> = []
+            for record in resource.items(key) {
+                let parts = scim_parts(fields,name,record)
+                if !parts.fields.is_empty() { items.push(parts) }
+            }
+            if !items.is_empty() { projected.put(key,items) }
+        } else if fields.mode == .Exclude { projected.fields.insert(key.clone(),resource.value(key)) }
+    }
+    projected
+}
+
+priv fn read_scim(t: Tx,kind: str,q: Doc) -> Doc fails { Fault } {
+    let fields = scim_fields(kind,q)?
+    if t.op is .GetGroup | .GetUser {
+        let record = t.get(kind,q.require("id")?)?
+        return scim_project(fields,scim_view(t,kind,record)?)
+    }
+    let steps: Vec<FilterStep> = if q.has("filter") { compile_filter(kind,q.read<str>("filter")?)? } else { [] }
+    let skip = std.num.max(1,q.num("startIndex")) - 1
+    let count = if q.has("count") { std.num.min(500,q.num("count")) } else { 100 }
+    let page: Vec<Doc> = []
+    let total: u64 = 0
+    for record in t.all(kind) {
+        let item = scim_view(t,kind,record)?
+        if !accepts(steps,item) || !matches(item,q,"userName displayName externalId id") { continue }
+        if total >= skip && page.len() < count { page.push(scim_project(fields,move item)) }
+        total += 1
+    }
+    let reply = field("totalResults",total)
+    reply.number("startIndex",std.num.min(total,skip) + 1)
+    reply.number("itemsPerPage",page.len())
+    reply.put("Resources",page)
+    reply
+}

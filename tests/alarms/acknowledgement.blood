@@ -1,0 +1,57 @@
+namespace openmsp
+
+priv fn alarm_ack(id: str,version: u64,claim: bool) -> Doc {
+    let input = field("alarm_id",id)
+    input.number("expected_version",version)
+    input.toggle("acknowledged",claim)
+    input
+}
+
+priv fn acknowledge_rpc(q: Doc,actor: str,status: u16 = 200) -> Doc
+    needs { http.App,std.test.Asserts } fails { std.json.Bad,std.Malformed } {
+    exchange(http.TestReq.post("/rpc/AcknowledgeAlarm").json(q),status,actor).json<Doc>()?
+}
+
+priv fn only_alarm() -> Doc needs { http.App,std.test.Asserts } fails { std.json.Bad,std.Malformed } {
+    let rows = condition_read(.ListAlarms)?.items("alarms")
+    assert rows.len() == 1
+    rows[0].clone()
+}
+
+test "a new alarm acknowledgement preserves the first responder until release" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(187)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let server = transport_fixture("/alarm/ack.db")?
+        for actor in ["first","second"] {
+            server.keys.insert(actor.clone(),Principal { tenant:"acme",role:.Admin,actor:actor.clone() })
+        }
+        let raised = parse(r#"{"external_alarm_id":"f","perceived_severity":"WARNING"}"#)?
+        let id = test_owner(server,.IngestAlarm,raised)?.child("alarm").require("id")?
+        provide { Web(move server) } {
+            let q = alarm_ack(id,1,true)
+            q.set("idempotency_key","accept-once")
+            let claimed = acknowledge_rpc(q,"first")?
+            let prior = claimed.child("alarm")
+            assert prior.text("ack_actor_pseudonym_id") == "first" && prior.num("version") == 2
+            let journal = condition_read(.ListAuditEntries)?.num("head_seq")
+            std.sim.ClockCtrl.advance(2000000000)
+            for actor in ["first","second"] {
+                let same = acknowledge_rpc(alarm_ack(id,2,true),actor)?
+                assert same.child("alarm").ordered() == prior.ordered() && !same.has("audit_seal")
+            }
+            let _ = acknowledge_rpc(alarm_ack(id,1,true),"second",409)?
+            assert acknowledge_rpc(q,"first")?.ordered() == claimed.ordered()
+            assert only_alarm()?.ordered() == prior.ordered()
+            assert condition_read(.ListAuditEntries)?.num("head_seq") == journal
+            let released = acknowledge_rpc(alarm_ack(id,2,false),"second")?.child("alarm")
+            assert !released.has("ack_actor_pseudonym_id") && !released.has("ack_at") && released.num("version") == 3
+            let position = condition_read(.ListAuditEntries)?.num("head_seq")
+            assert acknowledge_rpc(alarm_ack(id,3,false),"first")?.child("alarm").ordered() == released.ordered()
+            assert condition_read(.ListAuditEntries)?.num("head_seq") == position
+            let next = acknowledge_rpc(alarm_ack(id,3,true),"second")?.child("alarm")
+            assert next.text("ack_actor_pseudonym_id") == "second" && next.num("version") == 4
+            assert next.time("ack_at")? > prior.time("ack_at")? && only_alarm()?.ordered() == next.ordered()
+        }
+    }
+}

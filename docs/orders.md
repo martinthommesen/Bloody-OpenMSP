@@ -24,6 +24,12 @@ Use the display key from creation if this tenant already has work. The order sho
 - Requesters order an `ADD` with an assigned destination. Provider staff may specify the target or use `MODIFY`, `DELETE` or `NO_CHANGE` for a service previously established by that offering and binding. Verification checks existence. Role, namespace and GitOps requests support additions only.
 - The first reservation takes all destinations in the tenant transaction. A second order waits while conflicting work is active. For additions, both submission and reservation check existing service links, active assertions and aliases. The target must still match the accepted snapshot after waiting.
 
+## Check the current service name
+
+A published order link keeps a service eligible for the portal even without a current subscription. A discovered customer-facing service appears while a `SUBSCRIBES_TO` relationship is active. `ListPortalServices` returns each eligible SID once with only `sid_uri` and `display_name`.
+
+After a rename, compare the label with `GetNode` and the TMF638 detail at the returned [service link](protocols.md#track-service-link-changes). Adding or retiring a subscription leaves the current name intact. The order line retains the item code originally submitted.
+
 ## Connector changes
 
 A binding records the first revision of its current provider identity in `provider_since`. A new order for a managed service may use a later revision of the same provider and offering. Descriptions, labels, display names, notes, metadata and catalog selection can change without altering that identity. The current connector must still opt into the offering. An endpoint, account, credential reference or other operational change starts a new identity. The check is conservative even if someone later restores the old values.
