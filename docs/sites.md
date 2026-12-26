@@ -2,6 +2,15 @@
 
 A company owns a warehouse. Finance and operations both work there. When finance moves to a different building, the warehouse keeps its identity, service history and access grants. Each company owns its own site record even if two companies occupy the same building. Use one tenant per company. See the [organization design](service-platform.md#company-structure).
 
+## In the workspace
+
+1. Open **Sites**. Search by name, code or address. The count and pages cover only sites you can view.
+2. As an owner or administrator, choose **Add site**. Keep the company selected, give the site a permanent code and choose its time zone. Associate departments if useful. Change those links later in **Settings**.
+3. Open the site and select **Access**. Choose an account ID and role, permissions and a UTC interval. To let the recipient grant a subset to someone else, include **Delegate site access**. The recipient expands **Delegate from this grant** under their own grant.
+4. For company-wide access use **Sites → Company access**. Type the exact company ID to confirm. Review the scope on the grant before revoking it. Revoking a company-wide grant affects every site, even when you reach the control through one site.
+
+**Overview** shows equipment health from the [site's monitors](monitoring.md). An empty site has no readings to report. Suspended sites pause collection. A failed monitor can have a working backup path.
+
 ## Register a site
 
 Use an owner or company administrator. Send [RegisterSite](reference/organization.md#registersite) with a unique lowercase site code, a display name and a fresh idempotency key. A code permits letters, digits and interior hyphens, up to 64 bytes. A department is optional. Choose an IANA time zone installed on the host or omit it for UTC.
