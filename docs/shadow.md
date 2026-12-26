@@ -115,6 +115,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ShadowLatency | Four eligibility states, either lane delayed, four onset and four recovery delays. Timing boundaries are inclusive. | 128 | 1,664 |
 | ShadowAdmission | Ten source conditions and four receipt times. Only a currently bound source can write. | 40 | 560 |
 | ShadowCancellation | Four actors, three observation phases and two revisions. Cancellation preserves evidence without a verdict. | 24 | 192 |
+| ParallelPoll | Four leased poll outcomes across uninterrupted and restarted trials. A failed poll leaves a gap and retries cannot fill two slots. | 8 | 40 |
 | ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
 
 An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
