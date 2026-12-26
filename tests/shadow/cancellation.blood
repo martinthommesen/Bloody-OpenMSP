@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv fn cancel_trial(record: Doc) -> Doc {
+    let q = shadow_revision(record)
+    q.set("reason","Selected the wrong maintenance window")
+    q.set("idempotency_key","cancel-${record.text("id")}")
+    q
+}
+
+test "an administrator can stop collection while preserving exactly the observed evidence and releasing the series" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    let id = plan.entities[0].candidate.feed_id
+    let first = reference_input(row,0)?
+    let _ = reference_sample(mut t,first)?
+    let _ = monitor_sample(mut t,id,"DECLARED",true)?
+    let repeat = first.clone()
+    repeat.set("idempotency_key","repeat-first")
+    let _ = reference_sample(mut t,repeat)?
+    let disputed = repeat.clone()
+    disputed.set("idempotency_key","disputed-first")
+    disputed.put("reading",openmsp.shadow.Reading { observed_at:t.now,signal:.Impaired,notice:.Raised })
+    let _ = reference_sample(mut t,disputed)?
+    let cancel = cancel_trial(row)
+    let missing = cancel.clone()
+    missing.remove("reason")
+    let before = t.seq()
+    assert (try scoped_call(mut t,"CancelShadowComparison",missing)).is_err() && t.seq() == before
+    t.now += 1
+    let stopped = scoped_call(mut t,"CancelShadowComparison",cancel)?
+    let frozen = stopped.child("comparison")
+    let counts = frozen.child("evidence_counts")
+    assert frozen.text("status") == "CANCELLED" && !frozen.has("verdict") && !frozen.has("report_id")
+    assert frozen.text("cancelled_by") == t.who.actor && frozen.time("cancelled_at")? == t.now
+    assert frozen.text("cancellation_reason") == cancel.text("reason")
+    assert counts.num("reference") == 1 && counts.num("candidate") == 1
+    assert counts.num("duplicate_slots") == 1 && counts.num("conflicting_slots") == 1
+    let after = t.seq()
+    assert scoped_call(mut t,"CancelShadowComparison",cancel)?.ordered() == stopped.ordered()
+    let extra = first.clone()
+    extra.set("idempotency_key","later")
+    assert (try reference_sample(mut t,extra)).is_err()
+    assert (try scoped_call(mut t,"SealShadowComparison",shadow_revision(frozen))).is_err()
+    assert (try scoped_call(mut t,"ReviewShadowReport",shadow_decision(frozen,"INVESTIGATE"))).is_err()
+    let cancelled = scoped_call(mut t,"ListShadowComparisons",field("status","CANCELLED"))?.items("comparisons")
+    assert cancelled.len() == 1 && !cancelled[0].flag("ready_to_seal")
+    assert t.seq() == after
+    let request = shadow_plan_input(t.now,plan.site_id,id)
+    let fresh = scoped_call(mut t,"StartShadowComparison",request)?.child("comparison")
+    let _ = monitor_sample(mut t,id,"DECLARED",true)?
+    for run in [row,fresh] {
+        let query = comparison_query(run)
+        query.set("entity_key","cooler")
+        let status = scoped_call(mut t,"GetShadowComparison",query)?
+        let point = status.items("intervals")[0].child("candidate").child("reading")
+        assert point.num("observed_at") == run.child("plan").num("starts_at")
+    }
+    assert t.all("shadow_report").is_empty() && t.all("shadow_review").is_empty()
+}
+
+test "cancelling an interrupted collection cannot release a reservation in a newer site epoch" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    let id = plan.entities[0].candidate.feed_id
+    t.now += 1
+    change_site_state(mut t,plan.site_id,"SUSPENDED")?
+    t.now += 1
+    change_site_state(mut t,plan.site_id,"ACTIVE")?
+    t.now += 1
+    let request = shadow_plan_input(t.now,plan.site_id,id)
+    let active = scoped_call(mut t,"StartShadowComparison",request)?.child("comparison")
+    let _ = scoped_call(mut t,"CancelShadowComparison",cancel_trial(row))?
+    assert (try scoped_call(mut t,"StartShadowComparison",request)).is_err()
+    let _ = monitor_sample(mut t,id,"DECLARED",true)?
+    let query = comparison_query(active)
+    query.set("entity_key","cooler")
+    assert scoped_call(mut t,"GetShadowComparison",query)?.items("intervals")[0].has("candidate")
+}

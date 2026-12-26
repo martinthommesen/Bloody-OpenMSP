@@ -1,0 +1,82 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ShadowWatch {
+    priv comparison_id: str
+    priv entity_index: u64
+    priv collection_epoch: u64
+    priv close_at: u64
+}
+
+priv fn shadow_contributor(plan: openmsp.shadow.Plan,actor: str) -> bool {
+    for entity in plan.entities {
+        if actor == entity.reference.source_actor || actor == entity.candidate.source_actor { return true }
+    }
+    false
+}
+
+priv fn shadow_binding(monitor: Doc,site: str,entity: openmsp.shadow.Entity) -> bool {
+    let bound = entity.candidate
+    monitor.flag("enabled") && monitor.text("id") == bound.feed_id && monitor.num("version") == bound.revision &&
+        monitor.text("site_id") == site && monitor.text("resource_uri") == entity.resource_uri &&
+        monitor.text("source_actor") == bound.source_actor
+}
+
+priv fn shadow_eligibility(t: Tx,site: Doc,epoch: u64,entity: openmsp.shadow.Entity,interval: u64)
+    -> openmsp.shadow.Eligibility fails { Fault } {
+    if site.read<SiteStatus>("status")? != .Active { return .SiteSuspended }
+    if site.time("resumed_at")? != epoch { return .SiteResumed }
+    let monitor = t.get("monitor",entity.candidate.feed_id) ?? return .SourceChanged
+    if !shadow_binding(monitor,site.text("id"),entity) { return .SourceChanged }
+    let profile = monitor.read<MonitorProfile>("profile")?
+    if profile.interval_secs != interval { return .SourceChanged }
+    for item in profile.measures {
+        if item.key == entity.candidate.metric_key && item.policy.threshold.is_some() { return .Current }
+    }
+    .SourceChanged
+}
+
+/// Keep one live reservation per native series. A monitor update or a
+/// site suspension cannot redirect evidence to a replacement stream.
+priv fn reserve_shadow(mut t: Tx,binding: openmsp.shadow.Binding,watch: ShadowWatch) fails { Fault } {
+    let key = stream_id(binding.feed_id,binding.revision,binding.metric_key)
+    if (try t.get("shadow_watch",key)) is .Ok(row) {
+        let prior = row.read<ShadowWatch>("watch")?
+        if prior.collection_epoch == watch.collection_epoch && t.now < prior.close_at {
+            fail conflict("monitor measure already reserved for a comparison")
+        }
+    }
+    let _ = t.save("shadow_watch",key,field("watch",watch))
+}
+
+priv fn start_comparison(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"plan")?
+    let plan = q.read<openmsp.shadow.Plan>("plan")?
+    let bounds = openmsp.shadow.schedule(plan) catch { e => fail shadow_fault(e) }
+    let site = require_site(t,plan.site_id,.Administer)?
+    let epoch = site.time("resumed_at")?
+    if plan.starts_at < t.now || (site.has("resumed_at") && plan.starts_at <= epoch) {
+        fail conflict("choose a future window in the current site epoch")
+    }
+    if shadow_contributor(plan,t.who.actor) { fail denied() }
+    for entity in plan.entities {
+        if shadow_eligibility(t,site,epoch,entity,plan.policy.interval_secs)? != .Current {
+            fail conflict("select the exact enabled site monitor, metric, cadence and revision")
+        }
+    }
+    let row = field("site_id",plan.site_id)
+    row.set("opened_by",t.who.actor)
+    row.put("plan",plan)
+    row.put("status",ComparisonStatus.Collecting)
+    row.number("collection_epoch",epoch)
+    row.number("close_at",bounds.close_at)
+    let saved = t.add("shadow_comparison",row)
+    for i in 0..plan.entities.len() {
+        let watch = ShadowWatch {
+            comparison_id:saved.require("id")?,entity_index:i,collection_epoch:epoch,close_at:bounds.close_at
+        }
+        reserve_shadow(mut t,plan.entities[i].candidate,watch)?
+    }
+    field("comparison",saved)
+}

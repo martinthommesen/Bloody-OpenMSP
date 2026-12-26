@@ -1,0 +1,140 @@
+namespace openmsp
+
+test "start validates the actual site, monitor, metric and collection actor and rolls back reservations together" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","warehouse")?
+    let other = site_fixture(mut t,"","office")?
+    let id = demo_monitor(mut t,site,"cooler")?
+    let next = demo_monitor(mut t,site,"second")?
+    let plan = shadow_plan_input(t.now,site,id).read<openmsp.shadow.Plan>("plan")?
+    let before = t.seq()
+    for issue in 0..9 {
+        let bad = plan.clone()
+        match issue {
+            0 => bad.site_id = other.clone()
+            1 => bad.entities[0].candidate.revision = 2
+            2 => bad.entities[0].resource_uri = "another"
+            3 => bad.entities[0].candidate.source_actor = "different-worker"
+            4 => bad.entities[0].candidate.metric_key = "pressure"
+            5 => bad.entities[0].reference.source_actor = t.who.actor.clone()
+            6 => bad.policy.interval_secs = 1
+            7 => { bad.starts_at -= 1; bad.ends_at -= 1 }
+            _ => bad.entities[0].reference.feed_id = id.clone()
+        }
+        assert (try scoped_call(mut t,"StartShadowComparison",field("plan",bad))).is_err()
+    }
+    assert t.seq() == before && t.all("shadow_watch").is_empty()
+    let _ = scoped_call(mut t,"StartShadowComparison",field("plan",plan))?
+    let another = plan.clone()
+    another.entities[0].resource_uri = "urn:asset:second"
+    another.entities[0].candidate.feed_id = next
+    another.entities[0].reference.feed_id = "proof-02"
+    another.entities[0].key = "another"
+    let both = another.clone()
+    both.entities.push(plan.entities[0].clone())
+    let saved = std.json.encode(t.data)
+    assert (try scoped_call(mut t,"StartShadowComparison",field("plan",both))).is_err()
+    assert std.json.encode(t.data) == saved
+    let _ = scoped_call(mut t,"StartShadowComparison",field("plan",another))?
+    assert t.all("shadow_watch").len() == 2 && t.all("shadow_comparison").len() == 2
+}
+
+test "suspension, resumption and source revision changes invalidate both lanes and their retry authority" {
+    for state in ["SUSPENDED","RESUMED","REVISED"] {
+        let t = trial_tx()
+        let row = shadow_fixture(mut t)?
+        let plan = row.read<openmsp.shadow.Plan>("plan")?
+        let id = plan.entities[0].candidate.feed_id
+        let first = reference_input(row,0)?
+        let _ = reference_sample(mut t,first)?
+        t.now += 1
+        if state == "REVISED" {
+            let revise = field("monitor_id",id)
+            revise.number("expected_version",1)
+            revise.set("name","Corrected source")
+            revise.set("reason","Recheck source binding")
+            let _ = scoped_call(mut t,"UpdateMonitor",revise)?
+        } else {
+            change_site_state(mut t,plan.site_id,"SUSPENDED")?
+            if state == "RESUMED" {
+                t.now += 1
+                change_site_state(mut t,plan.site_id,"ACTIVE")?
+            }
+        }
+        t.now = plan.starts_at + 5
+        let before = t.seq()
+        assert (try reference_sample(mut t,first)).is_err()
+        let second = reference_input(row,1)?
+        assert (try reference_sample(mut t,second)).is_err()
+        assert t.seq() == before
+        if state == "RESUMED" {
+            let _ = monitor_sample(mut t,id,"DECLARED",true)?
+            assert t.all("shadow_cell").len() == 1
+            let fresh = shadow_plan_input(t.now,plan.site_id,id)
+            let _ = scoped_call(mut t,"StartShadowComparison",fresh)?
+        }
+        t.now = plan.ends_at+2
+        let sealed = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?
+        let report = sealed.child("report").read<openmsp.shadow.Report>("assessment")?
+        let reason: openmsp.shadow.Eligibility = match state {
+            "SUSPENDED" => .SiteSuspended
+            "RESUMED" => .SiteResumed
+            _ => .SourceChanged
+        }
+        assert report.verdict == .Insufficient && report.assessments[0].eligibility == reason
+    }
+}
+
+test "staff-only interval pages keep missing slots and deny untrusted filter widening" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    let request = reference_input(row,0)?
+    let _ = reference_sample(mut t,request)?
+    let query = comparison_query(row)
+    query.set("entity_key","cooler")
+    let p = field("page_size",2u64)
+    query.put("page",p)
+    let first = scoped_call(mut t,"GetShadowComparison",query)?
+    let rows = first.items("intervals")
+    assert rows.len() == 2 && rows[0].has("reference") && !rows[1].has("reference")
+    assert !rows[0].has("candidate") && first.child("page").num("total_count") == 5
+    p.set("page_token",first.child("page").require("next_page_token")?)
+    query.put("page",p)
+    let next = scoped_call(mut t,"GetShadowComparison",query)?.items("intervals")
+    assert next.len() == 2 && next[0].num("index") == 2 && next[1].num("index") == 3
+    for key in ["site_id","status","extra"] {
+        assert (try scoped_call(mut t,"ListShadowComparisons",field(key,true))).is_err()
+    }
+    query.set("entity_key","unknown")
+    assert (try scoped_call(mut t,"GetShadowComparison",query)).is_err()
+    let before = t.seq()
+    for role in [Role.Client,Role.Requester,Role.Worker,Role.Auditor] {
+        t.who.role = role
+        assert (try scoped_call(mut t,"GetShadowComparison",comparison_query(row))).is_err()
+        assert (try scoped_call(mut t,"ListShadowComparisons",Doc {})).is_err()
+    }
+    assert t.seq() == before
+}
+
+test "an obsolete binding cannot be confirmed even when the sealed report passed" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    paired_stream(mut t,row)?
+    let sealed = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?
+    let report = sealed.child("report")
+    assert report.read<openmsp.shadow.Report>("assessment")?.verdict == .Passed
+    let change = field("monitor_id",plan.entities[0].candidate.feed_id)
+    change.number("expected_version",1)
+    change.set("name","Another revision")
+    change.set("reason","Record a policy change")
+    let _ = scoped_call(mut t,"UpdateMonitor",change)?
+    t.who.actor = "independent"
+    let current = sealed.child("comparison")
+    let before = t.seq()
+    assert (try scoped_call(mut t,"ReviewShadowReport",shadow_decision(current,"CONFIRM"))).is_err()
+    assert t.seq() == before
+    let _ = scoped_call(mut t,"ReviewShadowReport",shadow_decision(current,"INVESTIGATE"))?
+    let inspected = scoped_call(mut t,"GetShadowComparison",comparison_query(row))?
+    assert inspected.child("report").ordered() == report.ordered()
+}

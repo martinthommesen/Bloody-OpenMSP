@@ -1,0 +1,69 @@
+namespace openmsp
+
+priv fn comparison_rpc(name: str,input: Doc,actor: str = TEST_OWNER,status: u16 = 200) -> Doc
+    needs { http.App,std.test.Asserts } fails { std.json.Bad,std.Malformed } {
+    let q = input.clone()
+    q.set("tenant_id","acme")
+    exchange(http.TestReq.post("/rpc/$name").json(q),status,actor).json<Doc>()?
+}
+
+test "HTTP comparison evidence survives monitor retries, encrypted store reopen and independent review" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("shadow")?
+        defer dir.close_quiet()
+        let path = dir.join("comparison.db")?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let server = transport_fixture(path)?
+            for actor in ["source-1","reference-1"] {
+                server.keys.insert(actor.clone(),Principal { tenant:"acme",role:.Worker,actor:actor.clone() })
+            }
+            server.keys.insert("review",Principal { tenant:"acme",role:.Operator,actor:"other-staff" })
+            let row = Doc {}
+            provide { Web(server.clone()) } {
+                let site = site_input("","cold-store")
+                site.set("idempotency_key","register-site")
+                let site_id = comparison_rpc("RegisterSite",site)?.child("site").require("id")?
+                let monitor = monitor_definition(site_id,"cooler","DECLARED")?
+                monitor.set("idempotency_key","register-thermometer")
+                let id = comparison_rpc("RegisterMonitor",monitor)?.child("monitor").require("id")?
+                let q = shadow_plan_input(1800000000,site_id,id)
+                q.set("idempotency_key","compare-temperature")
+                row = comparison_rpc("StartShadowComparison",q)?.child("comparison")
+                let _ = comparison_rpc("GetShadowComparison",comparison_query(row),TEST_CLIENT,403)?
+                for i in 0..5 {
+                    if i != 0 { std.sim.ClockCtrl.advance(5000000000) }
+                    let report = field("monitor_id",id)
+                    report.number("expected_version",1)
+                    report.number("observed_at",1800000000+5*i)
+                    let up = if i == 0 || i >= 3 { 1u64 } else { 0u64 }
+                    report.put("values",field("ready",field("value",up)))
+                    let _ = comparison_rpc("RecordMonitorSnapshot",report,"source-1")?
+                    assert comparison_rpc("RecordMonitorSnapshot",report,"source-1")?.flag("duplicate")
+                    let reference = reference_input(row,i)?
+                    let receipt = comparison_rpc("RecordShadowEvidence",reference,"reference-1")?
+                    assert comparison_rpc("RecordShadowEvidence",reference,"reference-1")?.ordered() == receipt.ordered()
+                }
+            }
+            std.sim.ClockCtrl.advance(7000000000)
+            let report = Doc {}
+            provide { Web(server.clone()) } {
+                let q = shadow_revision(row)
+                q.set("idempotency_key","freeze")
+                let sealed = comparison_rpc("SealShadowComparison",q)?
+                report = sealed.child("report")
+                assert report.read<openmsp.shadow.Report>("assessment")?.verdict == .Passed
+                let decision = shadow_decision(sealed.child("comparison"),"CONFIRM")
+                decision.set("idempotency_key","separate-review")
+                let _ = comparison_rpc("ReviewShadowReport",decision,TEST_OWNER,403)?
+                let _ = comparison_rpc("ReviewShadowReport",decision,"review")?
+            }
+            provide { Web(move server) } {
+                let view = comparison_rpc("GetShadowComparison",comparison_query(row))?
+                assert view.child("report").ordered() == report.ordered()
+                assert view.child("review").text("disposition") == "CONFIRM"
+                assert view.child("comparison").text("status") == "REVIEWED"
+            }
+        }
+    }
+}

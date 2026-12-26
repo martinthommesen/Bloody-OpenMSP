@@ -1,0 +1,47 @@
+# Parallel monitoring
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Use the [comparison guide](../shadow.md) to enroll independent streams. Internal staff can inspect both lanes. A customer role cannot read the evidence. None of these methods changes the production monitor or promotes a source.
+
+## StartShadowComparison
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Provide `plan` with the active `site_id`, `starts_at`, `ends_at`, timing `policy` and `entities`. Select a current threshold-bearing monitor per entity and a separate reference actor and feed. The authenticated author cannot supply either stream. Returns a `comparison` with its frozen plan, ID, version, collection epoch and `close_at` deadline.
+
+## CancelShadowComparison
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Before `ends_at`, supply `comparison_id`, `expected_version` and a one-line `reason`. Neither source can cancel the run. Returns a `CANCELLED` comparison with retained evidence counts (`reference`, `candidate`, `duplicate_slots`, `conflicting_slots`) and the actor, time and reason. The monitor continues collecting independently. A cancelled run cannot be sealed or reviewed.
+
+## RecordShadowEvidence
+
+Write · Access `worker` · Scope `tenant` · Retry `require_key`
+
+Use the exact reference worker. Echo `comparison_id`, `site_id`, `entity_key`, `resource_uri`, `feed_id`, `revision` and `metric_key`. Submit a `reading` with `observed_at`, `signal` and optional `notice`. The server supplies receipt time. Reuse the idempotency key on retry. A new submission to an occupied interval records a `duplicate` or `conflict` flag once per kind. Further repeated submissions fail. The candidate lane is filled by the native [monitor](performance.md#recordmonitorsnapshot).
+
+## SealShadowComparison
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+At or after `close_at`, provide `comparison_id` and `expected_version`. A source contributor cannot seal the run. Returns the updated `comparison` and immutable `report`. A failed or incomplete run can always be reported. A second seal cannot replace the first.
+
+## ReviewShadowReport
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Supply `comparison_id`, `expected_version`, `report_id`, `disposition`, a one-line `reason` and an opaque `evidence_reference`. Choose `CONFIRM` only for a passing report with current bindings, or `INVESTIGATE` for any result. The reviewer must differ from the opener, sealer and all sources. Returns the updated `comparison` and a separate `review`. A review never changes the report.
+
+## GetShadowComparison
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Provide `comparison_id` to read the plan, sealed report and review when present. Include `entity_key` to read a page of `intervals` with optional `reference` and `candidate` evidence. A missing side remains empty and retains its interval position. Supply `page` only with an entity.
+
+## ListShadowComparisons
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Returns a page of `comparisons` and the `ready_to_seal` flag. Optionally filter by `site_id` and `status` (`COLLECTING`, `CANCELLED`, `SEALED` or `REVIEWED`). Use `page` for pagination.
