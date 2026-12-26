@@ -1,0 +1,105 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupportResolutionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReplyControl { Answer, WorkChanged, CaseChanged, BadEvidence, NoResponse, TerminalShortcut, Swarm, Reporter, ClientStaff, WrongSite }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupportResolutionCase {
+    priv change: ReplyControl = .Answer
+    priv progress: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SupportResolutionStep { Progress, Restart, Edit(ReplyControl) }
+
+impl verify.Named<SupportResolutionStep> for SupportResolutionModel {
+    fn action_name(_m: Self,a: SupportResolutionStep) -> str { std.text.show(a) }
+}
+
+priv fn report_settlement(s: SupportResolutionCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let site = d.item.site
+    t.who = site_principal("lee")
+    let id = scoped_call(mut t,"RequestServiceSupport",request_for(d))?.child("case").require("id")?
+    t.who = trial_tx().who
+    if s.progress { let _ = scoped_call(mut t,"PostServiceCaseMessage",case_message(site,id,1,"We have your report."))? }
+    let incident = t.all("work_item")[0]
+    let version = incident.num("version")
+    let current = t.get("service_case",id)?.num("version")
+    let q = case_message(site,id,current,"The seals are dry.")
+    q.set("idempotency_key","report-settled")
+    q.set("evidence_reference","engineering/438")
+    q.set("reason","Condition checked")
+    q.number("expected_work_version",version)
+    let op = "ResolveReportedCase"
+    match s.change {
+        .Answer => {}
+        .WorkChanged => q.number("expected_work_version",version+1)
+        .CaseChanged => q.number("expected_version",current+1)
+        .BadEvidence => q.set("evidence_reference"," ")
+        .NoResponse => q.remove("message")
+        .TerminalShortcut => {
+            op = "TransitionWorkItem"
+            q = field("work_item_id",incident.require("id")?)
+            q.set("target_lifecycle_state","RESOLVED")
+            q.number("expected_version",version)
+        }
+        .Swarm => {
+            let seq = t.seq()
+            return (try move_work(mut t,mut incident,.Resolved,.Swarm,Doc {})).is_err() && t.seq() == seq
+        }
+        .Reporter => t.who = site_principal("lee")
+        .ClientStaff => {
+            let rights = site_permission(t,"lee","site_id",site,["VIEW","SUPPORT"])
+            rights.set("subject_role","client")
+            let _ = scoped_call(mut t,"GrantSiteAccess",rights)?
+            t.who = site_principal("lee")
+            t.who.role = .Client
+        }
+        .WrongSite => q.set("site_id",site_fixture(mut t,"","canal")?)
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let before = t.seq()
+    let outcome = try scoped_call(mut t,op,q)
+    if s.change != .Answer { return outcome.is_err() && before == t.seq() }
+    let .Ok(receipt) = outcome else { return false }
+    let accepted = t.seq()
+    if receipt.ordered() != scoped_call(mut t,op,q)?.ordered() || t.seq() != accepted { return false }
+    t.who = site_principal("lee")
+    let view = scoped_call(mut t,"GetServiceCase",conversation(site,id))?
+    view.child("case").text("lifecycle_state") == "RESOLVED" && view.items("messages").len() == current+1 &&
+        view.items("messages")[0].text("kind") == "RESOLUTION" && !view.ordered().contains("engineering/438")
+}
+
+impl verify.Model<SupportResolutionCase,SupportResolutionStep> for SupportResolutionModel {
+    fn init(_m: Self,mut out: Vec<SupportResolutionCase>) { out.push(SupportResolutionCase {}) }
+    fn actions(_m: Self,_s: SupportResolutionCase,mut out: Vec<SupportResolutionStep>) {
+        out.push(.Progress)
+        out.push(.Restart)
+        for change in ReplyControl.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SupportResolutionCase,a: SupportResolutionStep) -> Option<SupportResolutionCase> {
+        let next = s
+        match a {
+            .Progress => next.progress = !s.progress
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SupportResolutionCase,mut errors: Vec<verify.FailureId>) {
+        if !(report_settlement(s) ?? false) { errors.push(verify.FailureId.invariant("SupportResolution",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: close a report only with a staff response and current case and incident revisions" {
+    let spec = verify.spec<SupportResolutionModel,SupportResolutionCase,SupportResolutionStep>(SupportResolutionModel {})
+    let run = spec.try_explore(.{ name:"SupportResolution",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

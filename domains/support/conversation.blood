@@ -1,0 +1,79 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum CaseNote { Report, Reply, Resolution }
+
+priv fn correspondence_text(t: Tx,q: Doc) -> str fails { Fault } {
+    let body = q.require("message")?
+    if body.len() > 4000 { fail invalid("use up to 4000 bytes for a message") }
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == 127 || (b < 32 && b != 9 && b != 10 && b != 13) { fail invalid("enter a plain text message") }
+    }
+    tokenize(t,body,false)
+}
+
+priv fn append_case_note(mut t: Tx,id: str,body: str,kind: CaseNote) {
+    let row = field("case_id",id)
+    row.set("body",body)
+    row.put("kind",kind)
+    row.set("author",t.who.actor)
+    row.put("role",t.who.role)
+    let _ = t.add("service_case_message",row)
+}
+
+/// No internal progress update can consume the first-response deadline.
+/// Replying resumes a request for information, never a supplier wait.
+priv fn reported_transition(t: Tx,row: Doc,to: WorkStatus,source: WorkSource) fails { Fault } {
+    if source == .CustomerReply {
+        if t.op != .PostServiceCaseMessage || site_staff(t) || to != .InProgress { fail denied() }
+        let _ = accessible_case(t,assurance_site(t,row,true)?,row.require("id")?)?
+        return
+    }
+    if source != .Staff || !site_staff(t) { fail denied() }
+    if to.terminal() {
+        if to != .Resolved || t.op != .ResolveReportedCase { fail conflict("send the resolution to the reporter") }
+    } else if !row.has("first_reply_at") && t.op != .PostServiceCaseMessage {
+        fail conflict("reply to the customer first")
+    }
+}
+
+priv fn resolve_report(mut t: Tx,mut row: Doc,mut work: Doc,q: Doc) fails { Fault } {
+    if !site_staff(t) { fail denied() }
+    if work.num("version") != q.read<u64>("expected_work_version")? { fail conflict("review the latest work") }
+    let evidence = asset_note(q)?
+    row.set("evidence_reference",tokenize(t,evidence.reference,false))
+    row.set("resolution_reason",tokenize(t,evidence.reason,false))
+    move_work(mut t,mut work,.Resolved,.Staff,field("status_change_reason",evidence.reason))?
+}
+
+priv fn answer_service_issue(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let resolving = t.op == .ResolveReportedCase
+    let common = "site_id case_id expected_version message"
+    service_input(q,if resolving { "$common expected_work_version reason evidence_reference" } else { common })?
+    let id = service_id_field(q,"case_id")?
+    let row = accessible_case(t,assurance_site(t,q,true)?,id)?
+    service_revision(row,q)?
+    if row.read<ServiceCaseOrigin>("origin")? != .Customer { fail conflict("open a related support request") }
+    let work = linked_case_work(t,row)?
+    let state = lifecycle(work)?.state
+    if state.terminal() { fail conflict("open a follow-up request") }
+    let body = correspondence_text(t,q)?
+    let staff = site_staff(t)
+    if resolving {
+        resolve_report(mut t,mut row,mut work,q)?
+    } else if staff && !row.has("first_reply_at") {
+        move_work(mut t,mut work,.InProgress,.Staff,Doc {})?
+    } else if !staff && (state is .WaitingCustomer | .AwaitingClientInfo) {
+        move_work(mut t,mut work,.InProgress,.CustomerReply,Doc {})?
+    }
+    if state != lifecycle(work)?.state {
+        let _ = settle_deadlines(mut t,mut work,work.text("sla_policy_id"))?
+        let _ = t.save("work_item",work.require("id")?,work)
+    }
+    if staff && !row.has("first_reply_at") { row.set("first_reply_at",stamp(t.now)) }
+    row.toggle("last_from_staff",staff)
+    append_case_note(mut t,id,body,if resolving { CaseNote.Resolution } else { CaseNote.Reply })
+    case_receipt(t.save("service_case",id,row))
+}
