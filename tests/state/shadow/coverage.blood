@@ -1,0 +1,104 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ConditionCoverageModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CoverageChange { Current, Limit, Old, Clock, Unreviewed, Investigate, NewSource, Disabled, Suspended, Resumed, Cancelled, Scheduled }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ConditionCoverageCase {
+    priv change: CoverageChange = .Current
+    priv reopen: bool = false
+    priv filter: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ConditionCoverageStep { Reopen, Filter, Edit(CoverageChange) }
+
+impl verify.Named<ConditionCoverageStep> for ConditionCoverageModel {
+    fn action_name(_m: Self,a: ConditionCoverageStep) -> str { std.text.show(a) }
+}
+
+priv fn reviewed_conditions(s: ConditionCoverageCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = shadow_fixture(mut t)?
+    paired_stream(mut t,first)?
+    let sealed = scoped_call(mut t,"SealShadowComparison",shadow_revision(first))?.child("comparison")
+    let plan = first.read<openmsp.shadow.Plan>("plan")?
+    let id = plan.entities[0].candidate.feed_id
+    if s.change != .Unreviewed {
+        let _ = review_trial_as_peer(mut t,sealed,if s.change == .Investigate { "INVESTIGATE" } else { "CONFIRM" })?
+    }
+    let expected = match s.change {
+        .Current => "CONFIRMED"
+        .Limit => { t.now = plan.ends_at+299; "CONFIRMED" }
+        .Old => { t.now = plan.ends_at+300; "EXPIRED" }
+        .Clock => { t.now = plan.ends_at; "CLOCK_SKEW" }
+        .Unreviewed => "AWAITING_REVIEW"
+        .Investigate => "INVESTIGATE"
+        .NewSource => { replace_observer(mut t,id)?; "NO_RUN" }
+        .Disabled => {
+            let q = field("monitor_id",id)
+            q.number("expected_version",1)
+            q.toggle("enabled",false)
+            q.set("reason","Pause this trial")
+            let _ = scoped_call(mut t,"UpdateMonitor",q)?
+            "DISABLED"
+        }
+        .Suspended | .Resumed => {
+            change_site_state(mut t,plan.site_id,"SUSPENDED")?
+            if s.change == .Resumed {
+                t.now += 1
+                change_site_state(mut t,plan.site_id,"ACTIVE")?
+                "CHANGED"
+            } else { "SUSPENDED" }
+        }
+        .Cancelled | .Scheduled => {
+            let proposal = shadow_plan_input(t.now+30,plan.site_id,id)
+            let second = scoped_call(mut t,"StartShadowComparison",proposal)?.child("comparison")
+            if s.change == .Cancelled {
+                let cancel = shadow_revision(second)
+                cancel.set("reason","Replace the exercise")
+                let _ = scoped_call(mut t,"CancelShadowComparison",cancel)?
+                "CANCELLED"
+            } else { "SCHEDULED" }
+        }
+    }
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let before = t.seq()
+    let q = exercise_criteria()
+    if s.filter { q.set("state",expected) }
+    let answer = read_trial_coverage(mut t,q)?
+    let totals = answer.child("totals")
+    condition_state(answer)? == expected && totals.flag("all_confirmed") == (expected == "CONFIRMED") &&
+        totals.num("conditions") == 1 && t.seq() == before
+}
+
+impl verify.Model<ConditionCoverageCase,ConditionCoverageStep> for ConditionCoverageModel {
+    fn init(_m: Self,mut out: Vec<ConditionCoverageCase>) { out.push(ConditionCoverageCase {}) }
+    fn actions(_m: Self,_s: ConditionCoverageCase,mut out: Vec<ConditionCoverageStep>) {
+        out.push(.Reopen)
+        out.push(.Filter)
+        for change in CoverageChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ConditionCoverageCase,a: ConditionCoverageStep) -> Option<ConditionCoverageCase> {
+        let next = s
+        match a {
+            .Reopen => next.reopen = !s.reopen
+            .Filter => next.filter = !s.filter
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ConditionCoverageCase,mut errors: Vec<verify.FailureId>) {
+        if !(reviewed_conditions(s) ?? false) { errors.push(verify.FailureId.invariant("ConditionCoverage",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: current monitor coverage follows the latest reservation and the complete review through restart" {
+    let spec = verify.spec<ConditionCoverageModel,ConditionCoverageCase,ConditionCoverageStep>(ConditionCoverageModel {})
+    let run = spec.try_explore(.{ name:"ConditionCoverage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

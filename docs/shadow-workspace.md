@@ -2,6 +2,17 @@
 
 Open **Monitoring → Parallel runs**. Use synthetic feeds in a disposable company. The workspace collects evidence and records a review. No action here changes production routing, promotes a monitor or disables alerts.
 
+## Check company coverage
+
+Choose **Evidence coverage** to see which conditions need a new exercise. Start with the company totals. The list can focus on a selected site, monitor or result. The totals still include every site, even one that has never run a comparison.
+
+- Each availability or performance threshold counts once. A disabled monitor or suspended site cannot supply a passing condition. A site with no thresholds contributes one gap. Informational measures have no alarm to compare and appear only in their own count.
+- The latest reservation of the current monitor revision and measurement must use it as a candidate. A replacement revision starts without evidence. A new exercise supersedes the old one even if it was cancelled or reserved the measure as a reference.
+- The whole run must pass, receive independent confirmation and keep all of its bindings current. Choose **Inspect comparison** to trace a condition to its intervals. Use **Plan a comparison** to cover a missing candidate.
+- The defaults require a reported reference, an hour or more of observation and a run ending less than seven days ago. For a short lab exercise, set **Minimum run** to its duration. Choose **Reported or enrolled** to include both kinds of reference. Two enrolled feeds share the same evaluator. A reported feed needs separate verification of how its data was collected.
+
+These are [read-time criteria](reference/shadow.md#getshadowcoverage). They do not change sealed reports. For example, a warehouse with two alarms and a clinic without a monitor have three conditions to address. Confirming both warehouse alarms leaves the clinic gap visible even while viewing only confirmed rows.
+
 ## Plan one run
 
 1. A company administrator or provider owner chooses **Plan a comparison**, then an active site. Choose a monitor with a threshold. Enroll a [monitor](monitoring-workspace.md) first if the measurement is missing.
