@@ -149,6 +149,7 @@ In a disposable Linux loopback run with Blood 0.0.23 and the v10 store, one work
 | 100 | 38.593 | 0.551 |
 
 The same development binary handled both paths. Times include the server process for each three-round run. At 100 monitors both stores reopened with 1,319 verified journal entries, matching alert counts, healthy final site status and the expected history lengths on the first and last monitors. This is a single synthetic comparison. It gives no capacity guarantee for WAN polling, active case creation, large existing stores or sustained operation.
+
 ## Settle a poll sweep
 
 Use [ClaimMonitorSweep](reference/performance.md#claimmonitorsweep) to reserve several due sources in one transaction. Only the enrolled worker may claim them. Use a private list of approved endpoints. Send each request to the corresponding peer without forwarding the lease.
