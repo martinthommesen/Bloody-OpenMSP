@@ -59,3 +59,13 @@ Owners, company administrators and operators can inspect all alarm conditions in
 The response includes `as_of` in epoch seconds, applied `criteria`, company-wide `totals`, paged `conditions` and `page`. The optional `site_id`, `monitor_id` and [`state`](../../domains/shadow/workflow/coverage/policy.blood) selectors only narrow `conditions`. A row includes a `comparison_id` and `entity_key` when the current reservation used that condition as a candidate. Use them with [GetShadowComparison](#getshadowcomparison) for evidence.
 
 `totals.all_confirmed` requires at least one condition and no gaps under the supplied criteria. An empty company cannot qualify. See [how sites and measurements are counted](../shadow-workspace.md#check-company-coverage). This read cannot promote a monitor or authorize a cutover.
+
+## GetServiceMonitoringEvidence
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `site_id` and `service_id` for a delivery at an active company site. Use the same optional `criteria` as [GetShadowCoverage](#getshadowcoverage). A `page` selects rows from `inputs`. Every row represents one active node on the delivery's path. The response includes the root, standby members and upstream sites. It counts a reused node once. Suspended inputs contribute to `totals.suspended` without disclosing their identities.
+
+Inspect `response` (`MISSING`, `DISABLED`, `CHANGED` or `CURRENT`), any open `impact_id` and `impact_status`, and each input's `sign_off`, `status` and `basis`. A current local monitor includes `conditions` with an assessment state, comparison and entity when available. For a confirmed condition, `before_change` means the run started at or before `path_updated_at`. All timestamps on this report are epoch seconds.
+
+The [service evidence rules](../shadow-workspace.md#check-a-delivery) define `totals` and `evidence_complete`. Both cover the full path on every page. This read never seals a report, approves a change or switches collectors.
