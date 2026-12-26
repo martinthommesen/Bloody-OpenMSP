@@ -1,0 +1,76 @@
+# Collect and interpret measurements
+
+A monitor watches one resource at a [company site](sites.md). Collect a typed value from a temperature controller or select operational status and counters from an enrolled network feed. The same [metric engine](telemetry.md) checks continuity, evaluates thresholds and retains evidence. The [command reference](reference/performance.md) lists required fields and permissions.
+
+## Enrol a source
+
+An owner or company administrator chooses an active site, a unique monitor code, a resource identifier and a collector. Use the exact authenticated worker actor for `source_actor`. Keep each actor and credential dedicated to its source and company. A monitor definition contains no credential or executable address. A resource identifier names a thing and is never fetched. Bind a stable identifier. An existing alias resolves at registration.
+
+Send `RegisterMonitor` after replacing the site ID and actor. This example measures temperature in tenths of a degree Celsius with an unsigned offset of 500. Thus 580 means 8°C. Choose the same scale at the producer. With fresh observations every 30 seconds, three readings at or above 8°C raise a performance alert. Two at or below 5°C clear it.
+
+```json
+{
+  "tenant_id": "acme",
+  "site_id": "site-id",
+  "code": "north-cooling",
+  "name": "North dock temperature",
+  "resource_uri": "urn:acme:cooler:12",
+  "source_actor": "cooling-feed",
+  "idempotency_key": "north-cooling-first",
+  "profile": {
+    "format": "DECLARED", "channel": "PUSH", "interval_secs": 30,
+    "measures": [{
+      "key": "temperature",
+      "impact": "PERFORMANCE",
+      "policy": {
+        "kind": "GAUGE", "unit": "tenths_c_offset_500", "max_value": 2000,
+        "stale_after_secs": 90, "history_limit": 120,
+        "threshold": {"direction": "HIGH", "trigger": 580, "clear": 550, "fire_after": 3, "clear_after": 2}
+      }
+    }]
+  }
+}
+```
+
+Save `monitor.id` and `monitor.version`. A profile contains 1–16 distinct lowercase metric slugs. The interval is 1–86,400 seconds. Each metric's freshness period must exceed the interval. Set `AVAILABILITY` for a failure signal and `PERFORMANCE` for a degraded condition. Both require thresholds. Use `INFORMATIONAL` without a threshold for a chart alone. `PUSH` accepts measurements from the assigned actor. A `POLL` profile rejects pushes and needs a separately configured polling worker. Registration alone contacts no peer.
+
+## Send a complete reading
+
+Use `RecordMonitorSnapshot` as the enrolled collector. Substitute the ID, version and the actual Unix observation second. Omit the idempotency key. Identical retained readings replay without a second write. Each accepted snapshot updates all measures atomically. If any member fails, none advance.
+
+```json
+{
+  "monitor_id": "monitor-id",
+  "expected_version": 1,
+  "observed_at": 1800000000,
+  "values": {"temperature": {"value": 576}}
+}
+```
+
+Provide every declared key exactly once. An empty object for a measure means the producer could not obtain a value. Counters may include `discontinuity_ns`. Use a different key or revision when changing the source's units. Future or expired new samples fail, as do samples preceding the revision. Suspending a site stops collection. On resumption, take a fresh measurement **after** the resumption second. Counter rates and consecutive confirmations start over. Any already firing alert still needs measured recovery.
+
+## Read an interface feed
+
+For an uplink use a profile like this one. Change `format` to `OPEN_CONFIG` for the other [native snapshot shape](telemetry.md). Supply the matching interface object under `snapshot` in place of `values`. Keep the precise interface name, JSON types, counter width and reset marker required by the format.
+
+```json
+{
+  "format": "IETF", "channel": "PUSH", "interface_name": "uplink", "interval_secs": 15,
+  "measures": [
+    {"key": "ready", "metric": "OPER_UP", "impact": "AVAILABILITY",
+     "policy": {"kind": "GAUGE", "unit": "boolean", "stale_after_secs": 60,
+       "threshold": {"direction": "LOW", "trigger": 0, "clear": 1, "fire_after": 2, "clear_after": 2}}},
+    {"key": "received", "metric": "IN_OCTETS", "impact": "INFORMATIONAL",
+     "policy": {"kind": "COUNTER", "unit": "octets", "stale_after_secs": 60}}
+  ]
+}
+```
+
+## Review a signal
+
+- Operators and administrators use `GetMonitor` and `ListMonitorAlerts`. Acknowledgement records a person and time. It leaves the alarm active. Lost visibility makes health unknown even if an alert is still firing.
+- Use `GetPerformanceHistory` with `metric_key` and the optional inclusive `since` second. The window describes all matching retained points across pages. A truncated series has already discarded older points. Read the exact fractions in [the window guide](telemetry.md).
+- `UpdateMonitor` requires the current version, a reason and a change. Resolve firing conditions first. A new version starts new histories even on a name change. Supply `profile_version` to query an older history. To move a monitor or change its collector, use a distinct registration.
+- A customer with `VIEW` at this site can use `GetSiteHealth`. The response omits raw data and equipment IDs. Among enabled monitors a confirmed availability failure takes precedence, then uncertainty, then performance degradation. Missing, stale and unconfirmed signals count as unknown. No monitors, or only informational measures, cannot establish health. A resource alarm alone cannot prove a service outage where another path could carry traffic.
+
+Keep the [local storage limits](architecture.md#trade-offs) in mind. Each measure keeps a bounded number of points. The audit journal, previous versions and alert records grow with use. Use synthetic feeds, measure the complete write path and verify independent results before making an operational decision.

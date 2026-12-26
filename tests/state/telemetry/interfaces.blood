@@ -1,0 +1,101 @@
+namespace openmsp.telemetry
+
+@derive(Copy)
+priv struct AdapterModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Edit {
+    Original, Other, Unknown, MissingCounter, Overflow, Numeric, DuplicateKey,
+    DuplicateName, NoInterface, FutureEpoch, NullCounter, Extension
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AdapterCase {
+    priv format: Format = .Ietf
+    priv edit: Edit = .Original
+    priv down: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AdapterStep { Model(Format), Modify(Edit), Down }
+
+impl verify.Named<AdapterStep> for AdapterModel {
+    fn action_name(_m: Self,a: AdapterStep) -> str { std.text.show(a) }
+}
+
+priv fn adapter_agrees(s: AdapterCase) -> bool fails { Problem } {
+    let raw = snapshot(s.format)
+    let key = "uplink"
+    let now = SNAPSHOT_TIME
+    let up = if s.format == .Ietf { r#""up""# } else { r#""UP""# }
+    let down = if s.format == .Ietf { r#""down""# } else { r#""DOWN""# }
+    match s.edit {
+        .Original => {}
+        .Other => key = "other"
+        .Unknown => raw = raw.replace(up,if s.format == .Ietf { r#""unknown""# } else { r#""UNKNOWN""# })
+        .MissingCounter => raw = raw.replace(r#""out-octets":"4200","#,"")
+        .Overflow => raw = raw.replace("4200","18446744073709551616")
+        .Numeric => raw = raw.replace(r#""4200""#,"4200")
+        .DuplicateKey => raw = raw.replace(r#""out-octets":"4200""#,r#""out-octets":"4200","out-octets":"1""#)
+        .DuplicateName => raw = raw.replace(r#""other""#,r#""uplink""#)
+        .NoInterface => key = "missing"
+        .FutureEpoch => now = 1
+        .NullCounter => raw = raw.replace(r#""4200""#,"null")
+        .Extension => raw = raw.replace(r#""4200""#,r#""4200","vendor:temperature":24"#)
+    }
+    if s.down { raw = raw.replace(up,down) }
+    let result = try read_interface(s.format,raw,key,now)
+    if s.edit == .NoInterface { return result is .Err(.MissingInterface) }
+    if !(s.edit is .Original | .Other | .Unknown | .MissingCounter | .Extension) {
+        return result is .Err(.InvalidPayload)
+    }
+    let .Ok(rows) = result else { return false }
+    let seen = Set.new<Metric>()
+    for row in rows {
+        if row.sample.observed_at != now || !seen.insert(row.metric) { return false }
+        if row.metric == .OperUp && row.kind != .Gauge { return false }
+        if row.metric != .OperUp && row.kind != .Counter { return false }
+    }
+    for metric in Metric.values() { if !seen.contains(metric) { return false } }
+    let oper = find_measurement(rows,.OperUp)?
+    let expected: Option<u64> = if s.edit == .Unknown { .None } else if s.down || s.edit == .Other { .Some(0) } else { .Some(1) }
+    if oper.sample.value != expected || oper.sample.discontinuity_ns.is_some() { return false }
+    let outgoing = find_measurement(rows,.OutOctets)?
+    let series = start(Policy { kind:outgoing.kind,unit:outgoing.unit.clone() })?
+    let first = observe(mut series,outgoing.sample,now)?
+    if s.edit is .Other | .MissingCounter {
+        return first.status.quality == .Absent && outgoing.sample.value.is_none() && outgoing.sample.discontinuity_ns.is_none()
+    }
+    first.status.quality == .Baseline && outgoing.sample.value == .Some(4200) &&
+        outgoing.sample.discontinuity_ns == .Some(1704067200123456789)
+}
+
+impl verify.Model<AdapterCase,AdapterStep> for AdapterModel {
+    fn init(_m: Self,mut out: Vec<AdapterCase>) { out.push(AdapterCase {}) }
+    fn actions(_m: Self,_s: AdapterCase,mut out: Vec<AdapterStep>) {
+        out.push(.Down)
+        for format in Format.values() { out.push(.Model(format)) }
+        for edit in Edit.values() { out.push(.Modify(edit)) }
+    }
+    fn step(_m: Self,s: AdapterCase,a: AdapterStep) -> Option<AdapterCase> {
+        let next = s
+        match a {
+            .Down => next.down = !s.down
+            .Model(value) => next.format = value
+            .Modify(value) => next.edit = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AdapterCase,mut errors: Vec<verify.FailureId>) {
+        if !(adapter_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("interface snapshot",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: two interface schemas preserve unknowns, require exact counters and reject ambiguous inputs" {
+    let spec = verify.spec<AdapterModel,AdapterCase,AdapterStep>(AdapterModel {})
+    let run = spec.try_explore(.{ name:"TelemetryInterfaces",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 720
+}
