@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv struct CurrentComparison {
+    priv plan: openmsp.shadow.Plan
+    priv status: ConditionEvidence
+    priv epoch: u64
+}
+
+/// A watch records the most recent reservation of one revision and
+/// measure. A later run, cancellation or turn as a reference supersedes
+/// the old candidate. Never search backwards for a passing result.
+priv fn coverage_for_signal(t: Tx,mut cache: Map<str,CurrentComparison>,mut row: Doc,
+    rules: ComparisonCriteria) -> ConditionEvidence fails { Fault } {
+    let id = row.require("monitor_id")?
+    let revision = row.read<u64>("revision")?
+    let key = row.require("metric_key")?
+    let stream = stream_id(id,revision,key)
+    let current = t.get("shadow_watch",stream) ?? return .NoRun
+    let watch = current.read<ShadowWatch>("watch")?
+    if watch.lane != .Candidate { return .NoRun }
+    if !cache.contains(watch.comparison_id) {
+        let trial = t.get("shadow_comparison",watch.comparison_id)?
+        let plan = trial.read<openmsp.shadow.Plan>("plan")?
+        let status = comparison_evidence_status(t,trial,plan)?
+        let summary = CurrentComparison { plan,status,epoch:trial.read<u64>("collection_epoch")? }
+        cache.insert(watch.comparison_id.clone(),summary)
+    }
+    let checked = cache.get_view(watch.comparison_id) ?? fail conflict("Missing comparison.")
+    let plan = checked.plan
+    if plan.site_id != row.text("site_id") || watch.collection_epoch != checked.epoch ||
+        watch.entity_index >= plan.entities.len() { fail conflict("Invalid comparison reservation.") }
+    let entity = plan.entities[watch.entity_index]
+    if entity.candidate.feed_id != id || entity.candidate.revision != revision || entity.candidate.metric_key != key {
+        fail conflict("A different alarm condition owns this reservation.")
+    }
+    row.set("comparison_id",watch.comparison_id)
+    row.set("entity_key",entity.key)
+    row.put("reference_mode",entity.reference_mode)
+    row.number("starts_at",plan.starts_at)
+    row.number("ends_at",plan.ends_at)
+    if checked.status != .Confirmed { return checked.status }
+    condition_evidence(rules,entity.reference_mode,plan.starts_at,plan.ends_at,t.now)
+}
+
+@derive(std.Json)
+priv struct CoverageTotals {
+    priv sites: u64 = 0
+    priv without_alarm: u64 = 0
+    priv disabled_monitors: u64 = 0
+    priv informational: u64 = 0
+    priv conditions: u64 = 0
+    priv confirmed: u64 = 0
+    priv all_confirmed: bool = false
+}
+
+priv struct CoverageSurvey {
+    priv totals: CoverageTotals = CoverageTotals {}
+    priv locations: Set<str> = Set.new<str>()
+    priv cache: Map<str,CurrentComparison> = Map.new<str,CurrentComparison>()
+    priv selected: Vec<Doc> = []
+}
+
+priv fn survey_add(mut survey: CoverageSurvey,q: Doc,move row: Doc,status: ConditionEvidence) {
+    survey.totals.conditions += 1
+    if status == .Confirmed { survey.totals.confirmed += 1 }
+    row.put("state",status)
+    if matches(row,q,"state site_id monitor_id") { survey.selected.push(row) }
+}
+
+priv fn condition_site(site: Doc) -> Doc fails { Fault } {
+    let row = field("site_id",site.require("id")?)
+    row.set("site_name",site.require("name")?)
+    row
+}
+
+priv fn survey_monitor(t: Tx,q: Doc,rules: ComparisonCriteria,mut survey: CoverageSurvey,monitor: Doc) fails { Fault } {
+    let site = t.get("site",monitor.require("site_id")?)?
+    let suspended = site.read<SiteStatus>("status")? != .Active
+    let disabled = !monitor.read<bool>("enabled")?
+    if disabled { survey.totals.disabled_monitors += 1 }
+    for metric in monitor.read<MonitorProfile>("profile")?.measures {
+        if metric.impact == .Informational {
+            survey.totals.informational += 1
+            continue
+        }
+        let row = condition_site(site)?
+        let _ = survey.locations.insert(row.text("site_id"))
+        row.set("monitor_id",monitor.require("id")?)
+        row.set("monitor_name",monitor.require("name")?)
+        row.number("revision",monitor.read<u64>("version")?)
+        row.set("metric_key",metric.key)
+        row.put("impact",metric.impact)
+        let state: ConditionEvidence = if suspended { .Suspended } else if disabled { .Disabled }
+            else { coverage_for_signal(t,mut survey.cache,mut row,rules)? }
+        survey_add(mut survey,q,move row,state)
+    }
+}
+
+/// Filters and pagination only narrow the detail list. The totals must
+/// still account for unmonitored sites and all the other alarm conditions.
+priv fn shadow_coverage(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"criteria site_id monitor_id state page")?
+    for key in ["site_id","monitor_id"] {
+        if q.has(key) { let _ = service_id_field(q,key)? }
+    }
+    if q.has("state") { let _ = q.read<ConditionEvidence>("state")? }
+    let rules = comparison_criteria(q)?
+    let survey = CoverageSurvey {}
+    for row in t.all("monitor") { survey_monitor(t,q,rules,mut survey,row)? }
+    for site in t.all("site") {
+        survey.totals.sites += 1
+        if survey.locations.contains(site.require("id")?) { continue }
+        survey.totals.without_alarm += 1
+        survey_add(mut survey,q,condition_site(site)?,.NoAlarm)
+    }
+    survey.totals.all_confirmed = survey.totals.conditions > 0 && survey.totals.confirmed == survey.totals.conditions
+    survey.selected.sort_by { a,b => condition_order(a,b) }
+    let result = page("conditions",survey.selected,q)?
+    result.put("totals",survey.totals)
+    result.put("criteria",rules)
+    result.number("as_of",t.now)
+    result
+}
+
+priv fn condition_order(a: Doc,b: Doc) -> std.Ordering {
+    for key in ["site_name","site_id","monitor_name","monitor_id","metric_key"] {
+        let order = a.text(key).cmp(b.text(key))
+        if order != .Equal { return order }
+    }
+    .Equal
+}
