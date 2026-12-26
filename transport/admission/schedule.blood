@@ -1,0 +1,110 @@
+namespace openmsp.transport
+
+/// The application supplies a verified binding. Before a user signs in,
+/// all requests share one bounded allowance under the authenticated peer.
+@derive(Eq)
+pub enum Client {
+    Guest
+    Metrics
+    Principal { tenant: str, actor: str, role: str }
+}
+
+pub service ClientSource {
+    /// None means the identity source is temporarily unavailable.
+    fn capacity_client(request: http.Request) -> Option<Client>
+}
+
+@derive(Eq)
+priv struct Audience {
+    priv peer: str
+    priv client: Client
+}
+
+priv struct Ticket {
+    priv lane: u64
+    priv until: u64
+    priv audience: Audience
+}
+
+priv struct Schedule {
+    priv active: Vec<Ticket> = []
+    priv waiting: Vec<Ticket> = []
+    priv last: Option<Audience> = .None
+}
+
+@derive(Copy,Eq,Show)
+priv enum Decision { Run, Wait, Expired, ClientFull, PeerFull }
+
+@derive(Copy,Eq,Show)
+priv enum Departure { Setup, Released, Wake(u64) }
+
+priv fn client_load(items: Vec<Ticket>,who: Audience) -> u64 {
+    let count = 0u64
+    for item in items { if item.audience == who { count += 1 } }
+    count
+}
+
+/// At the end of every transition either all workers are busy or every
+/// waiting client is at its own running limit. An independent client may
+/// take an idle worker even if the waiting list is full.
+priv fn admit(mut q: Schedule,limits: Limits,move job: Ticket,now: u64) -> Decision {
+    if time_left_ns(now,job.until).is_none() { return .Expired }
+    if q.active.len() < limits.workers && client_load(q.active,job.audience) < limits.client_workers {
+        q.last = .Some(job.audience.clone())
+        q.active.push(move job)
+        return .Run
+    }
+    if client_load(q.waiting,job.audience) >= limits.client_queue { return .ClientFull }
+    if q.waiting.len() >= limits.ready { return .PeerFull }
+    q.waiting.push(move job)
+    .Wait
+}
+
+priv fn next_ready(q: Schedule,limits: Limits,now: u64) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0..q.waiting.len() {
+        let job = q.waiting[i]
+        if time_left_ns(now,job.until).is_none() || client_load(q.active,job.audience) >= limits.client_workers { continue }
+        if q.last is .Some(previous) && previous == job.audience {
+            if fallback.is_none() { fallback = .Some(i) }
+            continue
+        }
+        return .Some(i)
+    }
+    fallback
+}
+
+/// Keep each client's order. Give every other queued client a turn before
+/// the winner's remaining requests. A new arrival cannot jump the queue.
+priv fn promote(mut q: Schedule,limits: Limits,now: u64) -> Departure {
+    let index = next_ready(q,limits,now) ?? return .Released
+    let winner = q.waiting.remove(index) ?? return .Released
+    let lane = winner.lane
+    let others: Vec<Ticket> = []
+    let same: Vec<Ticket> = []
+    for item in q.waiting {
+        if item.audience == winner.audience { same.push(item.clone()) }
+        else { others.push(item.clone()) }
+    }
+    for item in move same { others.push(move item) }
+    q.waiting = others
+    q.last = .Some(winner.audience.clone())
+    q.active.push(move winner)
+    .Wake(lane)
+}
+
+/// The lane owns its connection until close. Leaving before admission
+/// returns one setup slot. Leaving a running lane can start one successor.
+priv fn depart(mut q: Schedule,limits: Limits,lane: u64,now: u64) -> Departure {
+    for i in 0..q.active.len() {
+        if q.active[i].lane != lane { continue }
+        let _ = q.active.swap_remove(i) ?? return .Released
+        return promote(mut q,limits,now)
+    }
+    for i in 0..q.waiting.len() {
+        if q.waiting[i].lane != lane { continue }
+        let _ = q.waiting.remove(i) ?? return .Released
+        return .Released
+    }
+    .Setup
+}

@@ -1,0 +1,82 @@
+namespace openmsp.transport
+
+/// A lane holds its own TLS state and socket across setup, waiting, the
+/// transaction and the authenticated reply. Only the permits change hands.
+priv struct Pool {
+    priv peer: str
+    priv limits: Limits
+    priv state: std.sync.Mutex<Schedule>
+    priv setup: std.sync.Semaphore
+    priv turns: Vec<std.sync.Semaphore>
+}
+
+priv fn new_pool(peer: str,limits: Limits) -> Pool {
+    let turns = Vec.new<std.sync.Semaphore>()
+    for _ in 0..lanes(limits) { turns.push(std.sync.Semaphore.new(0)) }
+    Pool { peer:peer.clone(),limits,turns,setup:std.sync.Semaphore.new(limits.setups),state:std.sync.Mutex.new<Schedule>(Schedule {}) }
+}
+
+priv fn close_pool(move pool: Pool) {
+    let Pool { state,.. } = move pool
+    let _ = std.sync.Mutex.into_inner(move state)
+}
+
+priv fn reserve(pool: Pool,lane: u64,who: Client,until: u64) -> Decision needs { std.sys.Clock } {
+    let result = std.sync.Mutex.with<Schedule,Decision>(pool.state,|mut q: Schedule| {
+        let audience = Audience { peer:pool.peer.clone(),client:who.clone() }
+        admit(mut q,pool.limits,Ticket { lane,until,audience },std.sys.Clock.now())
+    })
+    if result is .Run | .Wait { pool.setup.release(1) }
+    result
+}
+
+priv fn release_lane(pool: Pool,lane: u64) needs { std.sys.Clock } {
+    std.sync.Mutex.with<Schedule,()>(pool.state,|mut q: Schedule| {
+        // A grant can race a timeout. Signal under the same lock as removal
+        // and consume a late signal before this lane can take another socket.
+        match depart(mut q,pool.limits,lane,std.sys.Clock.now()) {
+            .Setup => pool.setup.release(1)
+            .Released => {}
+            .Wake(next) => pool.turns[next].release(1)
+        }
+        let _ = pool.turns[lane].try_acquire_one()
+    })
+}
+
+priv fn before_cutoff(until: u64) -> bool needs { std.sys.Clock } {
+    !std.tasks.scope_cancelled() && time_left_ns(std.sys.Clock.now(),until).is_some()
+}
+
+priv fn await_turn(pool: Pool,lane: u64,until: u64) -> bool needs { std.sys.Clock,ConnectionStatus } {
+    while !std.tasks.scope_cancelled() && ConnectionStatus.connected() {
+        let remaining = time_left_ns(std.sys.Clock.now(),until) ?? return false
+        let slice = std.time.nanos(std.num.min(remaining,50000000))
+        if pool.turns[lane].acquire_timeout(1,slice) { return before_cutoff(until) }
+    }
+    false
+}
+
+priv fn backoff(status: u16) -> http.Response {
+    http.Response.text(status,"Request not started. Retry after one second using the same request key.\n")
+        .with_header("Retry-After","1").with_header("Cache-Control","no-store")
+}
+
+/// Blood's HTTP codec calls this layer once, after receiving the whole
+/// request from a verified peer. The inner application still authorizes
+/// the operation against current state when the client gets its turn.
+priv layer AdmissionGate(pool: Pool,lane: u64,until: u64): http.App needs { http.App,ClientSource,std.sys.Clock,ConnectionStatus } {
+    fn handle(mut req: http.Request) -> http.Response {
+        if !before_cutoff(until) { return http.Response.status(408) }
+        let who = ClientSource.capacity_client(req) ?? return backoff(503)
+        match reserve(pool,lane,who,until) {
+            .Run => {}
+            .Wait => if !await_turn(pool,lane,until) { return http.Response.status(408) }
+            .Expired => return http.Response.status(408)
+            .ClientFull => return backoff(429)
+            .PeerFull => return backoff(503)
+        }
+        if !ConnectionStatus.connected() || !before_cutoff(until) { return http.Response.status(408) }
+        http.App.handle(mut req)
+    }
+    ..
+}
