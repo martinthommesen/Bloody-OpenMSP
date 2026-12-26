@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum AdjustmentDirection { Debit, Credit }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum AdjustmentStatus { Proposed, Accepted, Disputed, Approved, Rejected }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum AdjustmentDecision { Accept, Dispute, Approve, Reject }
+
+priv fn adjustment_view(t: Tx,row: Doc) -> Doc {
+    if provider_finance(t) { return row.clone() }
+    row.only("id tenant_id site_id subscription_id currency billing_period amount_minor direction status version created_at updated_at reason related_bill_id customer_reason customer_at review_reason reviewed_at")
+}
+
+/// Corrections reference a line in the original bill. The amount always
+/// belongs to a new open period, never to the referenced month.
+priv fn check_bill_reference(t: Tx,site: str,sale: Doc,id: str,month: UsageMonth) fails { Fault } {
+    let bill = commercial_record(t,"site_bill",site,id)?
+    if bill.require("currency")? != sale.require("currency")? || bill.time("period_end")? > month.start {
+        fail invalid("Select an earlier bill in the same currency.")
+    }
+    for line in bill.read<Vec<BillLine>>("lines")? {
+        if line.subscription_id == sale.require("id")? { return }
+    }
+    fail invalid("The earlier bill has no line for this subscription.")
+}
+
+priv fn propose_billing_adjustment(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id subscription_id billing_period direction amount_minor reason related_bill_id")?
+    let site = billing_site(t,q)?
+    let id = q.require("subscription_id")?
+    let sale = site_contract(t,site,id)?
+    let currency = sale.require("currency")?
+    let month = commercial_month(q)?
+    if month.end <= sale.time("starts_at")? || month.start > t.now { fail invalid("Choose an elapsed or current contract month.") }
+    require_open_period(t,site,currency,month.start)?
+    let direction = q.read<AdjustmentDirection>("direction")?
+    let amount = q.read<u64>("amount_minor")?
+    if minor_value(amount)? == 0 { fail invalid("An adjustment needs a positive amount.") }
+    let row = field("site_id",site)
+    row.set("subscription_id",id)
+    row.set("billing_period",q.require("billing_period")?)
+    row.set("currency",currency)
+    row.put("direction",direction)
+    row.number("amount_minor",amount)
+    row.set("reason",directory_label(q.require("reason")?)?)
+    if q.has("related_bill_id") {
+        let bill = q.require("related_bill_id")?
+        check_bill_reference(t,site,sale,bill,month)?
+        row.set("related_bill_id",bill)
+    }
+    row.put("status",AdjustmentStatus.Proposed)
+    row.set("proposed_by",t.who.actor)
+    let saved = t.add("billing_adjustment",row)
+    field("adjustment",adjustment_view(t,saved))
+}
+
+priv fn adjustment_authority(t: Tx,site: str,decision: AdjustmentDecision) fails { Fault } {
+    match decision {
+        .Accept | .Dispute => {
+            if !(t.who.role is .Requester | .Client) { fail denied() }
+            let _ = require_site(t,site,.Approve)?
+        }
+        .Approve | .Reject => require_finance(t)?
+    }
+}
+
+/// A customer's decision is consent or dispute only. The provider must
+/// expressly authorize every amount, independently of both prior actors.
+priv fn adjustment_transition(current: AdjustmentStatus,direction: AdjustmentDirection,decision: AdjustmentDecision) -> AdjustmentStatus fails { Fault } {
+    if current is .Approved | .Rejected { fail conflict("This adjustment already has a final decision.") }
+    match decision {
+        .Accept | .Dispute => {
+            if current != .Proposed { fail conflict("The customer has already responded.") }
+            if decision == .Accept { .Accepted } else { .Disputed }
+        }
+        .Approve => {
+            if current == .Disputed { fail conflict("Reject this dispute before submitting revised terms.") }
+            if direction == .Debit && current != .Accepted { fail conflict("A debit requires customer acceptance.") }
+            .Approved
+        }
+        .Reject => .Rejected
+    }
+}
+
+priv fn decide_billing_adjustment(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id adjustment_id expected_version decision reason")?
+    let site = billing_site(t,q)?
+    let decision = q.read<AdjustmentDecision>("decision")?
+    adjustment_authority(t,site,decision)?
+    let id = q.require("adjustment_id")?
+    let row = commercial_record(t,"billing_adjustment",site,id)?
+    service_revision(row,q)?
+    let month = commercial_month(row)?
+    require_open_period(t,site,row.require("currency")?,month.start)?
+    if decision == .Approve && row.require("proposed_by")? == t.who.actor { fail denied() }
+    if (decision is .Approve | .Reject) && row.text("customer_actor") == t.who.actor { fail denied() }
+    let status = adjustment_transition(row.read<AdjustmentStatus>("status")?,row.read<AdjustmentDirection>("direction")?,decision)?
+    let reason = directory_label(q.require("reason")?)?
+    row.put("status",status)
+    if decision is .Accept | .Dispute {
+        row.set("customer_actor",t.who.actor)
+        row.set("customer_at",stamp(t.now))
+        row.set("customer_reason",reason)
+    } else {
+        row.set("reviewed_by",t.who.actor)
+        row.set("reviewed_at",stamp(t.now))
+        row.set("review_reason",reason)
+    }
+    let saved = t.save("billing_adjustment",id,row)
+    field("adjustment",adjustment_view(t,saved))
+}

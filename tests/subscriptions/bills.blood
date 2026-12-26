@@ -1,0 +1,156 @@
+namespace openmsp
+
+test "monthly snapshots preserve pauses, quantity changes, expiry gaps and corrections across month boundaries" {
+    let t = finance_tx()
+    let provider = t.who.clone()
+    let site = site_fixture(mut t,"","brook")?
+    let other = site_fixture(mut t,"","valley")?
+    let plan = configured_plan(mut t,"care","USD",2800)?
+    let euro = configured_plan(mut t,"care-eu","EUR",2100)?
+    let order = subscription_order(site,plan,2,FEB_1,"sub-1")
+    order.set("ends_at",stamp(MAR_1+5*86400))
+    let sale = sold_contract(mut t,order)?
+    let different_currency = sold_contract(mut t,subscription_order(site,euro,1,FEB_1,"sub-2"))?
+    let neighbor = sold_contract(mut t,subscription_order(other,plan,3,FEB_1,"sub-3"))?
+    sale = revised_contract(mut t,contract_edit(sale,"SUSPEND",FEB_1+7*86400))?
+    let resize = contract_edit(sale,"CHANGE",FEB_1+14*86400)
+    resize.number("quantity",1)
+    sale = revised_contract(mut t,resize)?
+    sale = revised_contract(mut t,contract_edit(sale,"RESUME",FEB_1+14*86400))?
+    let renewal = contract_edit(sale,"RENEW",MAR_1+10*86400)
+    renewal.set("ends_at",stamp(MAR_1+31*86400))
+    sale = revised_contract(mut t,renewal)?
+    let feb = bill_period(site,"2026-02")
+    let before = quote_month(mut t,feb)?
+    assert before.num("total_minor") == 3000 && before.num("line_count") == 3
+    assert before.text("period_start") == stamp(FEB_1) && before.text("period_end") == stamp(MAR_1)
+    assert quote_month(mut t,bill_period(site,"2026-02","EUR"))?.num("total_minor") == 2200
+    assert quote_month(mut t,bill_period(other,"2026-02"))?.num("total_minor") == 8700
+    let mar = bill_period(site,"2026-03")
+    let upcoming = quote_month(mut t,mar)?
+    assert upcoming.num("total_minor") == 2348 && upcoming.num("line_count") == 2
+    assert commerce_rejection(mut t,"IssueSiteBill",bill_issuance(upcoming),409)
+    let _ = posted_charge(mut t,metered_request(sale,FEB_1,3,"traffic"))?
+    let _ = posted_charge(mut t,single_request(sale,MAR_1-1,"extra"))?
+    let _ = posted_charge(mut t,metered_request(sale,MAR_1,1,"next-month"))?
+    assert commerce_rejection(mut t,"IssueSiteBill",bill_issuance(before),409)
+    let proposal = proposed_change(mut t,adjustment_input(sale,"CREDIT"))?
+    let blocked = quote_month(mut t,feb)?
+    assert blocked.num("pending_adjustment_count") == 1 && blocked.num("total_minor") == 3521
+    assert commerce_rejection(mut t,"IssueSiteBill",bill_issuance(blocked),409)
+    t.who = commerce_reviewer()
+    let _ = decided_change(mut t,adjustment_vote(proposal,"APPROVE"))?
+    t.who = provider
+    let checked = quote_month(mut t,feb)?
+    assert checked.num("total_minor") == 3401 && checked.num("pending_adjustment_count") == 0
+    assert charge_sum(checked,"MONTHLY")? == 2800 && charge_sum(checked,"ACTIVATION")? == 200
+    assert charge_sum(checked,"USAGE")? == 21 && charge_sum(checked,"ONE_TIME")? == 500
+    assert charge_sum(checked,"CREDIT")? == -120
+    let issue = bill_issuance(checked)
+    issue.set("idempotency_key","frozen-feb")
+    let bill = issued_month(mut t,issue)?
+    assert bill.text("digest") == checked.text("digest") && bill.num("version") == 1
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved)?
+    assert issued_month(mut t,issue)?.ordered() == bill.ordered() && saved == std.json.encode(t.data)
+    issue.remove("idempotency_key")
+    assert commerce_rejection(mut t,"IssueSiteBill",issue,409)
+    assert commerce_rejection(mut t,"RecordSubscriptionCharge",single_request(sale,MAR_1-1,"late"),409)
+    assert commerce_rejection(mut t,"CreateSubscription",subscription_order(site,plan,1,FEB_1,"late"),409)
+    assert commerce_rejection(mut t,"ProposeBillingAdjustment",adjustment_input(sale,"CREDIT"),409)
+    let wrong_site = adjustment_input(neighbor,"CREDIT","2026-03")
+    wrong_site.set("related_bill_id",bill.text("id"))
+    assert commerce_rejection(mut t,"ProposeBillingAdjustment",wrong_site,403)
+    let wrong_currency = adjustment_input(different_currency,"CREDIT","2026-03")
+    wrong_currency.set("related_bill_id",bill.text("id"))
+    assert commerce_rejection(mut t,"ProposeBillingAdjustment",wrong_currency,400)
+    let plan_change = field("plan_id",plan.text("id"))
+    plan_change.number("expected_version",1)
+    plan_change.number("monthly_unit_minor",9999)
+    let _ = scoped_call(mut t,"ConfigureSubscriptionPlan",plan_change)?
+    let correction = adjustment_input(sale,"CREDIT","2026-03")
+    correction.set("related_bill_id",bill.text("id"))
+    let fix = proposed_change(mut t,correction)?
+    t.who = commerce_reviewer()
+    let _ = decided_change(mut t,adjustment_vote(fix,"APPROVE"))?
+    let reviewed = quote_month(mut t,mar)?
+    let march = issued_month(mut t,bill_issuance(reviewed))?
+    assert march.num("total_minor") == 2235 && charge_sum(march,"ACTIVATION")? == 0
+    let closed = scoped_call(mut t,"GetSiteBill",bill_query(bill))?.child("bill")
+    assert closed.ordered() == bill.ordered()
+    let listed = scoped_call(mut t,"ListSiteBills",feb)?.items("bills")
+    assert listed.len() == 1 && listed[0].text("id") == bill.text("id") && !listed[0].has("lines")
+    assert t.all("site_bill").len() == 2 && verify_journal(t).flag("chain_intact")
+}
+
+test "no activation for a cancelled start, one half-up rounding per subscription, exact large amounts and overflow rejection" {
+    let t = finance_tx()
+    let site = site_fixture(mut t,"","annex")?
+    let q = sale_plan("penny","USD",1)
+    q.number("activation_unit_minor",0)
+    let plan = scoped_call(mut t,"ConfigureSubscriptionPlan",q)?.child("plan")
+    let first = sold_contract(mut t,subscription_order(site,plan,1,FEB_1,"penny"))?
+    let suspended = revised_contract(mut t,contract_edit(first,"SUSPEND",FEB_1+7*86400))?
+    let resumed = revised_contract(mut t,contract_edit(suspended,"RESUME",FEB_1+14*86400))?
+    let _ = revised_contract(mut t,contract_edit(resumed,"CANCEL",FEB_1+21*86400))?
+    let cancelled = configured_plan(mut t,"cancel","USD",10000)?
+    let sale = sold_contract(mut t,subscription_order(site,cancelled,10,FEB_1,"cancelled"))?
+    let _ = revised_contract(mut t,contract_edit(sale,"CANCEL",FEB_1))?
+    let feb = bill_period(site,"2026-02")
+    let rounded = quote_month(mut t,feb)?
+    assert rounded.num("total_minor") == 1 && rounded.num("line_count") == 2
+    let max_price = sale_plan("maximum","USD",9223372036854775807)
+    max_price.number("activation_unit_minor",0)
+    let large = scoped_call(mut t,"ConfigureSubscriptionPlan",max_price)?.child("plan")
+    let _ = sold_contract(mut t,subscription_order(site,large,1,FEB_1,"large"))?
+    assert commerce_rejection(mut t,"PreviewSiteBill",feb,400)
+    let second = site_fixture(mut t,"","maximum")?
+    let _ = sold_contract(mut t,subscription_order(second,large,1,FEB_1,"limit"))?
+    assert quote_month(mut t,bill_period(second,"2026-02"))?.num("total_minor") == 9223372036854775807
+}
+
+test "bill downloads keep stable minor units, neutralize spreadsheet formulas and never contain free-text reasons or actors" {
+    let t = finance_tx()
+    let site = site_fixture(mut t,"","forest")?
+    let input = sale_plan("per-seat","USD",1)
+    input.set("unit","=SUM(1,2) \"seats\"")
+    input.number("activation_unit_minor",0)
+    let plan = scoped_call(mut t,"ConfigureSubscriptionPlan",input)?.child("plan")
+    let sale = sold_contract(mut t,subscription_order(site,plan,1,FEB_1,"private-order"))?
+    let proposed = proposed_change(mut t,adjustment_input(sale,"CREDIT"))?
+    t.who = commerce_reviewer()
+    let _ = decided_change(mut t,adjustment_vote(proposed,"APPROVE"))?
+    let quote = quote_month(mut t,bill_period(site,"2026-02"))?
+    let bill = issued_month(mut t,bill_issuance(quote))?
+    assert bill.read<i64>("total_minor")? == -119
+    let csv_file = scoped_call(mut t,"ExportSiteBill",bill_export(bill,"CSV"))?
+    let data = csv_file.require("content")?
+    assert data.contains("\"'=SUM(1,2) \"\"seats\"\"\"") && data.contains("\r\n")
+    assert csv_file.text("content").ends_with("\r\n") && csv_file.text("sha256") == digest(csv_file.text("content"))
+    assert csv_file.text("filename").ends_with(".csv") && csv_file.text("content_type").starts_with("text/csv")
+    let rows = csv.Cursor.new(0,1)
+    let row = csv.OwnedRecord.new()
+    let total = 0i64
+    let count = 0u64
+    while rows.next_record(data,csv.Options.rfc4180(),mut row)? is .Some(_) {
+        assert row.len() == 22
+        if count > 0 {
+            assert std.text.from_utf8_slice(row.field(0))? == bill.require("id")?
+            assert std.text.from_utf8_slice(row.field(4))? == "USD"
+            total += std.num.parse_i64_bytes(row.field(21))?
+        }
+        count += 1
+    }
+    assert count == 3 && total == -119
+    let json_file = scoped_call(mut t,"ExportSiteBill",bill_export(bill,"JSON"))?
+    let json = json_file.require("content")?
+    assert parse(json)?.ordered() == bill.ordered() && digest(json) == json_file.text("sha256")
+    assert !json.contains("Partial service outage") && !json.contains("private-order") && !json.contains("reviewer")
+    assert !data.contains("private-order") && !data.contains("Partial service outage") && !data.contains("reviewer")
+    assert commerce_rejection(mut t,"ExportSiteBill",bill_export(bill,"PDF"),400)
+    let wrong = bill_query(bill)
+    wrong.set("site_id",site_fixture(mut t,"","airport")?)
+    assert commerce_rejection(mut t,"GetSiteBill",wrong,403)
+    wrong.set("format","JSON")
+    assert commerce_rejection(mut t,"ExportSiteBill",wrong,403)
+}

@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CommercialAccessModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommercialSeat { Provider, Administrator, Operator, Viewer, Subscriber, Customer, Company, OtherRole }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommercialGate { Live, Revoked, Expired, Suspended, OtherTenant }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CommercialAccessCase {
+    priv seat: CommercialSeat = .Provider
+    priv gate: CommercialGate = .Live
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommercialAccessStep { Seat(CommercialSeat), Gate(CommercialGate) }
+
+impl verify.Named<CommercialAccessStep> for CommercialAccessModel {
+    fn action_name(_m: Self,a: CommercialAccessStep) -> str { std.text.show(a) }
+}
+
+priv fn commercial_action(mut t: Tx,method: str,q: Doc,allowed: bool) -> bool {
+    if !allowed { return commerce_rejection(mut t,method,q,403) }
+    (try scoped_call(mut t,method,q)).is_ok()
+}
+
+priv fn access_scenario(s: CommercialAccessCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    let site = site_fixture(mut t,"","metro")?
+    let plan = configured_plan(mut t,"managed","USD",19)?
+    let order = subscription_order(site,plan,1,FEB_1,"site-order")
+    order.set("idempotency_key","order")
+    let sale = sold_contract(mut t,order)?
+    let quote = quote_month(mut t,bill_period(site,"2026-02"))?
+    let issue = bill_issuance(quote)
+    issue.set("idempotency_key","issued")
+    let bill = issued_month(mut t,issue)?
+    let proposal = proposed_change(mut t,adjustment_input(sale,"DEBIT","2026-03"))?
+    let rights: Vec<str> = match s.seat {
+        .Viewer => ["VIEW"]
+        .Subscriber => ["VIEW","SUBSCRIPTIONS"]
+        .Customer => ["VIEW","BILLING"]
+        _ => ["VIEW","BILLING","APPROVE","SUBSCRIPTIONS"]
+    }
+    let grant = site_permission(t,"customer","site_id",site,rights)
+    if s.seat == .Company {
+        grant.remove("site_id")
+        grant.toggle("company_wide",true)
+        grant.set("subject_role","client")
+    }
+    let grant_id = scoped_call(mut t,"GrantSiteAccess",grant)?.child("grant").require("id")?
+    if s.gate == .Revoked { let _ = site_revoke(mut t,grant_id)? }
+    if s.gate == .Expired { t.now += 3600 }
+    if s.gate == .Suspended {
+        let suspend = field("site_id",site)
+        suspend.number("expected_version",1)
+        suspend.set("status","SUSPENDED")
+        suspend.set("reason","site closed")
+        let _ = scoped_call(mut t,"UpdateSite",suspend)?
+    }
+    if s.seat != .Provider { t.who = site_principal("customer") }
+    if s.seat is .OtherRole | .Company { t.who.role = .Client }
+    if s.seat == .Operator { t.who.role = .Operator }
+    if s.seat == .Administrator {
+        t.who.role = .Admin
+        order.set("external_order_ref","second-order")
+        order.set("starts_at",stamp(t.now))
+    }
+    if s.gate == .OtherTenant { t.who.tenant = "other" }
+    let owner = s.seat == .Provider && s.gate != .OtherTenant
+    let manager = (s.seat is .Provider | .Administrator) && !(s.gate is .OtherTenant | .Suspended)
+    let subscription = manager || (s.gate == .Live && (s.seat is .Subscriber | .Company))
+    let finance = manager || (s.gate == .Live && (s.seat is .Customer | .Company))
+    let scope = field("site_id",site)
+    commercial_action(mut t,"GetSubscription",contract_query(sale),subscription) &&
+        commercial_action(mut t,"ListSubscriptions",scope,subscription) &&
+        commercial_action(mut t,"ListSubscriptionPlans",scope,subscription) &&
+        commercial_action(mut t,"ListSubscriptionCharges",scope,finance) &&
+        commercial_action(mut t,"ListBillingAdjustments",scope,finance) &&
+        commercial_action(mut t,"PreviewSiteBill",bill_period(site,"2026-03"),finance) &&
+        commercial_action(mut t,"DecideBillingAdjustment",adjustment_vote(proposal,"ACCEPT"),s.seat == .Company && s.gate == .Live) &&
+        commercial_action(mut t,"ProposeBillingAdjustment",adjustment_input(sale,"CREDIT","2026-03"),finance) &&
+        commercial_action(mut t,"ListSiteBills",scope,finance) &&
+        commercial_action(mut t,"GetSiteBill",bill_query(bill),finance) &&
+        commercial_action(mut t,"ExportSiteBill",bill_export(bill,"JSON"),finance) &&
+        commercial_action(mut t,"ExportSiteBill",bill_export(bill,"CSV"),finance) &&
+        commercial_action(mut t,"CreateSubscription",order,manager) &&
+        commercial_action(mut t,"ConfigureSubscriptionPlan",sale_plan("additional","USD",5),owner) &&
+        commercial_action(mut t,"RecordSubscriptionCharge",single_request(sale,MAR_1,"charge"),owner && manager) &&
+        commercial_action(mut t,"ChangeSubscription",contract_edit(sale,"SUSPEND",MAR_1+1),owner && manager) &&
+        commercial_action(mut t,"IssueSiteBill",issue,owner && manager)
+}
+
+impl verify.Model<CommercialAccessCase,CommercialAccessStep> for CommercialAccessModel {
+    fn init(_m: Self,mut out: Vec<CommercialAccessCase>) { out.push(CommercialAccessCase {}) }
+    fn actions(_m: Self,_s: CommercialAccessCase,mut out: Vec<CommercialAccessStep>) {
+        for seat in CommercialSeat.values() { out.push(.Seat(seat)) }
+        for gate in CommercialGate.values() { out.push(.Gate(gate)) }
+    }
+    fn step(_m: Self,s: CommercialAccessCase,a: CommercialAccessStep) -> Option<CommercialAccessCase> {
+        let next = s
+        match a {
+            .Seat(value) => next.seat = value
+            .Gate(value) => next.gate = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CommercialAccessCase,mut errors: Vec<verify.FailureId>) {
+        if !(access_scenario(s) ?? false) { errors.push(verify.FailureId.invariant("CommercialAccess",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: current company, site, role and specific entitlement gate every subscription and bill surface" {
+    let spec = verify.spec<CommercialAccessModel,CommercialAccessCase,CommercialAccessStep>(CommercialAccessModel {})
+    let run = spec.try_explore(.{name:"CommercialAccess",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 520
+}

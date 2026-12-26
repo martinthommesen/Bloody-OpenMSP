@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv struct BillScope {
+    priv site: str
+    priv currency: str
+    priv period: str
+    priv month: UsageMonth
+}
+
+/// Stable source order makes a reviewed digest reproducible after a reload.
+priv fn bill_sources(t: Tx,scope: BillScope,table: str) -> Vec<str> {
+    let ids: Vec<str> = []
+    for row in t.all(table) {
+        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { continue }
+        if table != "commercial_subscription" && row.text("billing_period") != scope.period { continue }
+        ids.push(row.text("id"))
+    }
+    ids.sort()
+    ids
+}
+
+/// Close a contiguous calendar for each site and currency. Skipping a
+/// month would lock unreviewed service and pending corrections forever.
+priv fn next_bill_start(t: Tx,scope: BillScope,sales: Vec<str>) -> u64 fails { Fault } {
+    if sales.is_empty() { fail missing("subscription in this currency") }
+    let first = std.u64.MAX
+    for id in sales {
+        let row = t.get("commercial_subscription",id)?
+        first = std.num.min(first,row.time("starts_at")?)
+    }
+    let next = usage_month(first).start
+    for bill in t.all("site_bill") {
+        if bill.text("site_id") == scope.site && bill.text("currency") == scope.currency {
+            next = std.num.max(next,bill.time("period_end")?)
+        }
+    }
+    next
+}
+
+priv fn site_bill_quote(t: Tx,scope: BillScope,next: u64,sales: Vec<str>) -> Doc fails { Fault } {
+    let result = BillLines {}
+    for id in sales {
+        rate_subscription(mut result,t.get("commercial_subscription",id)?,scope.month)?
+    }
+    for id in bill_sources(t,scope,"subscription_charge") {
+        append_charge(mut result,posted_line(t.get("subscription_charge",id)?)?)?
+    }
+    for id in bill_sources(t,scope,"billing_adjustment") {
+        rate_adjustment(mut result,t.get("billing_adjustment",id)?)?
+    }
+    let bill = field("site_id",scope.site)
+    bill.set("tenant_id",t.tenant)
+    bill.set("currency",scope.currency)
+    bill.set("billing_period",scope.period)
+    bill.set("period_start",stamp(scope.month.start))
+    bill.set("period_end",stamp(scope.month.end))
+    bill.set("proration","UTC_SECOND_HALF_UP_PER_SUBSCRIPTION")
+    bill.number("pending_adjustment_count",result.pending)
+    bill.number("line_count",result.lines.len())
+    bill.put("lines",result.lines)
+    bill.put("total_minor",result.total)
+    if next < scope.month.start {
+        let first = stamp(next)
+        bill.set("earlier_open_period",first[0..7].clone())
+    }
+    let reviewed = digest(bill.ordered())
+    bill.set("digest",reviewed)
+    bill
+}
+
+priv fn prepare_site_bill(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let issue = t.op == .IssueSiteBill
+    if issue { require_finance(t)? }
+    let fields = "site_id currency billing_period"
+    service_input(q,if issue { "$fields expected_digest" } else { fields.clone() })?
+    let scope = BillScope {
+        site:billing_site(t,q)?,currency:billing_currency(q)?,period:q.require("billing_period")?,month:commercial_month(q)?
+    }
+    let sales = bill_sources(t,scope,"commercial_subscription")
+    let next = next_bill_start(t,scope,sales)?
+    if scope.month.start < next { fail conflict("That month is closed or predates the subscription.") }
+    let bill = site_bill_quote(t,scope,next,sales)?
+    if !issue { return field("bill",bill) }
+    if scope.month.end > t.now { fail conflict("Wait until the UTC month ends.") }
+    if scope.month.start != next { fail conflict("Issue the earlier open month first.") }
+    if bill.num("pending_adjustment_count") != 0 { fail conflict("Resolve all outstanding adjustments first.") }
+    if q.require("expected_digest")? != bill.require("digest")? { fail conflict("Review a fresh bill preview.") }
+    bill.set("issued_at",stamp(t.now))
+    field("bill",t.add("site_bill",bill))
+}
+
+priv fn read_site_bills(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let site = billing_site(t,q)?
+    if t.op != .ListSiteBills {
+        let export = t.op == .ExportSiteBill
+        service_input(q,if export { "site_id bill_id format" } else { "site_id bill_id" })?
+        let bill = commercial_record(t,"site_bill",site,q.require("bill_id")?)?
+        if export { return export_site_bill(bill,q.read<BillFormat>("format")?)? }
+        return field("bill",bill)
+    }
+    service_input(q,"site_id billing_period currency page")?
+    if q.has("billing_period") { let _ = commercial_month(q)? }
+    if q.has("currency") { let _ = billing_currency(q)? }
+    let rows: Vec<Doc> = []
+    for bill in t.all("site_bill") {
+        if bill.text("site_id") != site { continue }
+        if q.has("billing_period") && bill.text("billing_period") != q.text("billing_period") { continue }
+        if q.has("currency") && bill.text("currency") != q.text("currency") { continue }
+        rows.push(bill.only("id version tenant_id site_id currency billing_period period_start period_end issued_at digest line_count total_minor"))
+    }
+    page("bills",rows,q)?
+}

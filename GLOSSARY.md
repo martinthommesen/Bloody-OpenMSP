@@ -25,7 +25,9 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Team** | Responders in one company. A team can report to a department or serve the whole company. |
 | **Site** | A location owned by one company. Multiple departments can use it. A site can host several services. |
 | **Agreement** | Terms assigning responsibilities, entitlements and service targets to parties for a scope and interval. Multiple agreements may apply. |
-| **Product subscription** | The customer's purchase of an offering over time. A hub subscription separately routes events. |
+| **Product subscription** | A customer's [purchase](docs/subscriptions.md) of a plan for a site over time. It keeps the agreed prices across changes to the published plan. A hub subscription separately routes events. |
+| **Site bill** | A frozen record of charges and approved corrections for one site, currency and UTC calendar month. |
+| **Billing adjustment** | A proposed debit or credit. Only the provider can authorize it. A debit also needs customer acceptance. |
 | **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |
 | **Asset** | Something tracked through acquisition, custody and disposal. A leased device can provide a service even when the customer owns no asset. |
 | **Resource** | A physical or logical dependency of a service. It can support several customers. |

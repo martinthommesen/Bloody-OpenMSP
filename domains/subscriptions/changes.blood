@@ -1,0 +1,109 @@
+namespace openmsp
+
+/// An issued month closes that site and currency through its exclusive end.
+/// It also freezes earlier periods, even when no bill was issued for a gap.
+priv fn require_open_period(t: Tx,site: str,currency: str,at: u64) fails { Fault } {
+    for bill in t.all("site_bill") {
+        if bill.text("site_id") == site && bill.text("currency") == currency && at < bill.time("period_end")? {
+            fail conflict("The billing period is closed. Use a new period for corrections.")
+        }
+    }
+}
+
+priv fn validate_term(term: ContractTerm) fails { Fault } {
+    let _ = extended_price(term.price.monthly_unit_minor,term.quantity)?
+    let _ = extended_price(term.price.activation_unit_minor,term.quantity)?
+}
+
+priv fn create_subscription(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id plan_id expected_plan_version quantity starts_at ends_at external_order_ref")?
+    let site = q.require("site_id")?
+    let _ = require_site(t,site,.Subscriptions)?
+    let price = reviewed_price(t,q)?
+    let start = if q.has("starts_at") { exact_second(q.require("starts_at")?)? } else { t.now }
+    if start < t.now && !provider_finance(t) { fail denied() }
+    require_open_period(t,site,price.currency,start)?
+    let row = field("site_id",site)
+    row.set("currency",price.currency)
+    row.set("starts_at",stamp(start))
+    if q.has("external_order_ref") {
+        let reference = directory_label(q.require("external_order_ref")?)?
+        if (try t.find("commercial_subscription","external_order_ref",reference)).is_ok() {
+            fail conflict("This order reference already has a subscription.")
+        }
+        row.set("external_order_ref",reference)
+    }
+    let term = ContractTerm { price,quantity:q.read<u64>("quantity")?,effective_at:start }
+    if q.has("ends_at") {
+        term.ends_at = exact_second(q.require("ends_at")?)?
+        if term.ends_at <= start { fail invalid("The end must follow the start.") }
+    }
+    validate_term(term)?
+    row.put<Vec<ContractTerm>>("terms",[term])
+    let saved = t.add("commercial_subscription",row)
+    field("subscription",subscription_projection(saved,t.now)?)
+}
+
+priv fn changed_term(t: Tx,prior: ContractTerm,action: SubscriptionAction,at: u64,q: Doc) -> ContractTerm fails { Fault } {
+    let status = contract_status(prior,at)
+    if status is .Pending | .Cancelled || (status == .Expired && action != .Renew) {
+        fail conflict("Review the effective subscription dates and status.")
+    }
+    let term = prior.clone()
+    term.effective_at = at
+    match action {
+        .Change => {
+            if q.has("plan_id") || q.has("expected_plan_version") {
+                term.price = reviewed_price(t,q)?
+                if term.price.currency != prior.price.currency { fail invalid("A plan change must keep the same currency.") }
+            }
+            if q.has("quantity") { term.quantity = q.read<u64>("quantity")? }
+            if term.price == prior.price && term.quantity == prior.quantity { fail invalid("Change the plan or quantity.") }
+            validate_term(term)?
+        }
+        .Renew => {
+            let end = exact_second(q.require("ends_at")?)?
+            if prior.ends_at == 0 || end <= prior.ends_at || end <= at { fail invalid("Extend a fixed term to a later end.") }
+            term.ends_at = end
+        }
+        .Suspend => {
+            if status != .Active { fail conflict("Only active subscriptions can be suspended.") }
+            term.mode = .Suspended
+        }
+        .Resume => {
+            if status != .Suspended { fail conflict("Only suspended subscriptions can resume.") }
+            term.mode = .Active
+        }
+        .Cancel => term.mode = .Cancelled
+    }
+    term
+}
+
+priv fn change_subscription(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    require_finance(t)?
+    let action = q.read<SubscriptionAction>("action")?
+    let extra = match action {
+        .Change => "plan_id expected_plan_version quantity"
+        .Renew => "ends_at"
+        .Suspend | .Resume | .Cancel => ""
+    }
+    service_input(q,"site_id subscription_id expected_version action effective_at $extra")?
+    let site = q.require("site_id")?
+    let _ = require_site(t,site,.Subscriptions)?
+    let id = q.require("subscription_id")?
+    let subscription = site_contract(t,site,id)?
+    service_revision(subscription,q)?
+    let at = if q.has("effective_at") { exact_second(q.require("effective_at")?)? } else { t.now }
+    require_open_period(t,site,subscription.text("currency"),at)?
+    for charge in t.all("subscription_charge") {
+        if charge.text("subscription_id") == id && charge.time("occurred_at")? >= at {
+            fail conflict("A recorded charge depends on these terms.")
+        }
+    }
+    let terms = contract_history(subscription)?
+    let next = changed_term(t,terms[terms.len()-1],action,at,q)?
+    terms.push(next)
+    subscription.put("terms",terms)
+    let saved = t.save("commercial_subscription",id,subscription)
+    field("subscription",subscription_projection(saved,t.now)?)
+}
