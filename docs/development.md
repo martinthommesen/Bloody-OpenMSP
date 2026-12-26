@@ -1,6 +1,6 @@
 # Develop OpenMSP on your computer
 
-Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
+Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. Editors with [EditorConfig](../.editorconfig) use UTF-8, four spaces for Blood and two for YAML. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
 
 | Host | Prerequisites | Install Blood 0.0.23 |
 | --- | --- | --- |
