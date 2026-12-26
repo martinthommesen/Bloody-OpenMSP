@@ -75,3 +75,39 @@ Owners, administrators and operators send `site_id`, `case_id`, `expected_versio
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Send the [proposed settings](#setserviceactionpolicy) without a review token. Inspect `review.settings`, including the team, site acceptances and input revisions. When enabling, compare `subscription_ok`, direct service permissions and any projected decision under the current evidence. `would_open` and `would_notify` predict new effects after checking the affected paths and prior actions. The next assessment checks authority again. Returns `review_token` for the same actor, company and proposal. This command creates no policy, case or notice.
+
+## ProposeServiceNoticeRoute
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+As provider owner, propose delivery of future site notices for one `site_id`, `service_id` and `service_version`. Send `worker_actor`, `callback_url`, `ends_at` (UTC seconds or RFC 3339), `max_age_seconds` and `reason`. Optional `hmac_secret_ref_uri` and `delivery_policy` follow the [worker contract](../worker.md). Returns a proposed `route`. See [site notice delivery](../notice-delivery.md) for the consent and destination rules.
+
+## ListServiceNoticeRoutes
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id`, `service_id` and optional `page`. Returns current and historical `routes` newest first. Use `status` to distinguish a pending decision, active route, rejection, revocation, expiry or changed scope. Each entry includes the approved or proposed destination and delivery policy.
+
+## GetServiceNoticeRoute
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id`, `service_id`, `route_id` and optional `page`. Returns `route` and newest-first `deliveries` with attempt counts and last HTTP status. A company administrator eligible to decide a pending route receives a `review_token` for the exact proposal. No payloads or worker leases are returned.
+
+## DecideServiceNoticeRoute
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+A company administrator distinct from both proposer and worker sends `site_id`, `service_id`, `route_id`, `expected_version`, `review_token`, `decision` (`APPROVE` or `REJECT`) and `reason`. Approval requires a current site, unchanged service and sufficient remaining consent. Returns `route`. Use its ID as the event subscription ID and its approved version in the pinned worker profile.
+
+## RevokeServiceNoticeRoute
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `service_id`, `route_id`, `expected_version` and `reason` to end a pending or approved route. Both the provider owner and company administrator can revoke. Future attempts stop. A send already underway may reach the recipient. Returns `route`.
+
+## RetryServiceNoticeDelivery
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+For a single dead letter, send `site_id`, `service_id`, `route_id`, `delivery_id`, the delivery’s `expected_version` and `reason`. Rechecks permission and freshness. Returns the requeued `delivery` with the same event and delivery IDs. The worker must check eligibility again before sending.

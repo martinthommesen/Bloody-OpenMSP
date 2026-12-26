@@ -1,0 +1,125 @@
+namespace openmsp
+
+/// Only the fields in a customer's site inbox may cross the boundary.
+/// Event IDs identify a notice even if two approved destinations receive it.
+/// A delivery ID stays stable across attempts at one destination.
+priv fn notice_event(t: Tx,notice: Doc) -> str {
+    let event = field("specversion","1.0")
+    event.set("id",notice.text("id"))
+    event.set("source","urn:openmsp:tenant:${t.tenant}")
+    event.set("type","io.openmsp.service.notice.v1")
+    event.set("time",notice.text("created_at"))
+    event.set("datacontenttype","application/json")
+    event.put("data",public_notice(notice))
+    std.json.encode(event)
+}
+
+/// Run in the same staged transaction as publication. Activating a route
+/// later cannot make it a subscriber to earlier notices.
+priv fn enqueue_service_notice(mut t: Tx,notice: Doc,episode: Doc) fails { Fault } {
+    let sequence = t.seq()
+    for route in t.all("subscription") {
+        if !route.has("notice_scope") || !route.flag("active") ||
+            route.text("service_id") != notice.text("service_id") || route.text("site_id") != notice.text("site_id") { continue }
+        if notice_route_state(t,route)? != .Active { continue }
+        let id = route.require("id")?
+        cancel_route_deliveries(mut t,id,.Superseded)?
+        let delivery = field("subscription_id",id)
+        delivery.set("notice_id",notice.require("id")?)
+        delivery.set("notice_kind",notice.require("kind")?)
+        delivery.set("impact_id",episode.require("id")?)
+        delivery.number("jetstream_seq",sequence)
+        delivery.number("attempt_count",0)
+        delivery.put("status",DeliveryStatus.Pending)
+        delivery.set("payload",notice_event(t,notice))
+        delivery.number("next_attempt_at",t.now)
+        let _ = t.add("delivery",delivery)
+    }
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum NoticeStop { Revoked, ConsentEnded, TooOld, Superseded, EvidenceChanged, PermissionChanged }
+
+priv fn cancel_service_notice(mut t: Tx,delivery: Doc,reason: NoticeStop) fails { Fault } {
+    let row = delivery.clone()
+    row.put("cancellation_reason",reason)
+    cancel_delivery(mut t,row)?
+}
+
+priv fn cancel_route_deliveries(mut t: Tx,id: str,reason: NoticeStop) fails { Fault } {
+    for row in t.all("delivery") {
+        if row.text("subscription_id") == id { cancel_service_notice(mut t,row,reason)? }
+    }
+}
+
+priv fn notice_window(t: Tx,route: Doc,d: Doc) -> Option<NoticeStop> fails { Fault } {
+    if notice_route_state(t,route)? != .Active { return .Some(.ConsentEnded) }
+    let scope = route.read<NoticeScope>("notice_scope")?
+    let lease_end = t.now+delivery_policy(route)?.lease_seconds
+    if lease_end >= scope.ends_at { return .Some(.ConsentEnded) }
+    let created = d.time("created_at")?
+    if created > t.now || lease_end >= created+scope.max_age_seconds { return .Some(.TooOld) }
+    .None
+}
+
+priv fn within_notice_scope(route: Doc,record: Doc) -> bool {
+    record.text("tenant_id") == route.text("tenant_id") && record.text("service_id") == route.text("service_id") &&
+        record.text("site_id") == route.text("site_id")
+}
+
+/// Rebuild the same plan that authorized publication. A customer may
+/// still read a historical notice after an agreement or signal expires,
+/// but a queued copy needs current authority to leave the company.
+priv fn notice_authority(t: Tx,route: Doc,d: Doc) -> Option<NoticeStop> fails { Fault } {
+    if notice_window(t,route,d)? is .Some(reason) { return .Some(reason) }
+    let service = route.require("service_id")?
+    let notice = t.get("service_notice",d.require("notice_id")?)?
+    let id = d.require("impact_id")?
+    let episode = t.get("service_impact",id)?
+    let action = t.get("service_action",id)?
+    let policy = t.get("service_action_policy",service)?
+    let response = t.get("service_response",service)?
+    if !within_notice_scope(route,notice) || !within_notice_scope(route,episode) ||
+        !within_notice_scope(route,action) || !within_notice_scope(route,policy) ||
+        !within_notice_scope(route,response) { return .Some(.PermissionChanged) }
+    if d.text("subscription_id") != route.text("id") || d.text("payload") != notice_event(t,notice) ||
+        action.num("notice_policy_version") != policy.num("version") { return .Some(.PermissionChanged) }
+    let kind = notice.read<ServiceNoticeKind>("kind")?
+    let restored = kind == .Restored
+    let latest = if restored { "restored_notice_id" } else { "notice_id" }
+    if action.text(latest) != notice.text("id") || (!restored && action.has("restored_notice_id")) {
+        return .Some(.Superseded)
+    }
+    let current = live_impact(t,service)?
+    if (restored && current.has("id")) || (!restored && current.text("id") != id) { return .Some(.Superseded) }
+    let map = evaluate_service_map(t)?
+    let state = map.report.nodes.get_view(service) ?? fail missing("service result")
+    let required = match kind {
+        .Outage => ImpactStatus.Outage
+        .Impaired => ImpactStatus.Impaired
+        .Restored => ImpactStatus.Recovered
+    }
+    let observed = impact_level(state.status)
+    if episode.read<ImpactStatus>("status")? != required ||
+        observed != (if restored { ImpactStatus.Verifying } else { required }) { return .Some(.EvidenceChanged) }
+    let plan = plan_service_action(t,map,response,policy,episode,action)?
+    if !plan.notify || !(plan.gate is .Assessed | .Restored) { return .Some(.PermissionChanged) }
+    .None
+}
+
+priv fn retry_service_notice(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id service_id route_id delivery_id expected_version reason")?
+    let route = selected_notice_route(t,q)?
+    let id = service_id_field(q,"delivery_id")?
+    let row = t.get("delivery",id)?
+    if !row.has("notice_id") || row.text("subscription_id") != route.text("id") { fail missing("delivery") }
+    service_revision(row,q)?
+    if row.read<DeliveryStatus>("status")? != .DeadLetter { fail conflict("Only a dead letter can be retried.") }
+    if notice_authority(t,route,row)? is .Some(_) { fail conflict("The notice is no longer eligible for delivery.") }
+    row.set("retried_by",t.who.actor)
+    row.set("retry_reason",service_text(q,"reason")?)
+    requeue_delivery(mut row,t.now)
+    let saved = t.save("delivery",id,row)
+    field("delivery",route_receipt(saved))
+}

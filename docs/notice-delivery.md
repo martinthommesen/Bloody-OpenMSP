@@ -1,0 +1,66 @@
+# Send service notices to a customer system
+
+A store manager wants their operations system to receive an interruption and its confirmed recovery. First check that the [service action policy and agreements](assurance.md) permit the notice. The site inbox works without an external route. The external route needs a separate, time-limited company decision. It has no access to cases, internal work, agreement details, topology or another service at that site.
+
+## Agree on the destination
+
+1. A provider owner calls [ProposeServiceNoticeRoute](reference/assurance.md#proposeservicenoticeroute). Replace the selectors below with an active service and an approved HTTPS destination. Use a future deadline. The optional signing reference belongs to this company. Keep the key on the worker.
+2. A company administrator reads [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) with the site, service and route IDs. Check the service revision, exact URL, worker account, consent deadline, delivery policy and maximum age. The reviewer must be different from both the proposer and the worker.
+3. Send the returned token and version to [DecideServiceNoticeRoute](reference/assurance.md#decideservicenoticeroute). Choose `APPROVE` or `REJECT` with a reason. A changed proposal or another administrator’s token fails. No earlier notices are sent.
+4. Pin the approved ID, version, destination and optional signing reference in a [worker event peer](worker.md#approve-a-destination). Use the approved actor and the receiver’s exact name, numeric address and post-quantum trust material. A subscription ID on its own cannot claim a service notice.
+
+```json
+{
+  "tenant_id": "acme",
+  "site_id": "site-id",
+  "service_id": "service-id",
+  "service_version": 1,
+  "callback_url": "https://customer.example.test/notices",
+  "worker_actor": "customer-relay",
+  "hmac_secret_ref_uri": "openbao://tenants/acme/notices",
+  "max_age_seconds": 600,
+  "ends_at": "2030-12-31T00:00:00Z",
+  "reason": "Forward notices to the branch operations desk",
+  "idempotency_key": "desk-routing-1"
+}
+```
+
+An active service may reserve up to 16 distinct destinations across active and proposed routes. The optional `delivery_policy` uses the [webhook retry settings](worker.md#event-contract). Set `max_age_seconds` above the lease length and no higher than 86,400. A proposed change to the service revision, worker, terms or receiver needs a new route. Use [RevokeServiceNoticeRoute](reference/assurance.md#revokeservicenoticeroute) to stop an old route. Either the company administrator or provider owner can stop it. Changing a site’s address preserves consent. Suspending and resuming the site invalidates it.
+
+## Receive the event
+
+The worker sends a structured [CloudEvents 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md) envelope with `Content-Type: application/cloudevents+json` over [mutually authenticated TLS](transport.md). Validate the [worker headers](worker.md#event-contract) including the optional signature against the original body. Record the event ID with its source before returning a 2xx response. Repeat delivery after a lost reply is possible. Use the delivery ID to deduplicate retries to a single destination.
+
+```json
+{
+  "specversion": "1.0",
+  "source": "urn:openmsp:tenant:acme",
+  "type": "io.openmsp.service.notice.v1",
+  "id": "notice-id",
+  "time": "2026-10-02T11:42:00Z",
+  "datacontenttype": "application/json",
+  "data": {
+    "id": "notice-id",
+    "site_id": "site-id",
+    "service_id": "service-id",
+    "service_name": "Cold room monitoring",
+    "kind": "OUTAGE",
+    "created_at": "2026-10-02T11:42:00Z"
+  }
+}
+```
+
+The notice kind is `OUTAGE`, `IMPAIRED` or `RESTORED`. A newer notice replaces unsent copies of earlier notices for the same route. The site inbox retains the history. A receiver may see recovery first or receive an older request already in flight. Use the notice time as evidence of publication. Read current service health before acting on late or conflicting events.
+
+## Resolve a failed delivery
+
+Open [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) to inspect the newest attempts. A 2xx records receipt by the system. A person’s acknowledgement is separate.
+
+- **Pending** means the worker can consider the next attempt at `next_attempt_at`. Check its assignment, pinned destination, credentials and trust material.
+- **Sending** means the named worker holds a lease. A report after expiry cannot complete a later attempt.
+- **Dead letter** means the current attempt budget is exhausted. A current delivery shows `may_retry`. If false, `retry_block` explains why. Check the receiver for an earlier successful effect. Use [RetryServiceNoticeDelivery](reference/assurance.md#retryservicenoticedelivery) on the exact delivery version after correction. A retry keeps both identifiers.
+- **Cancelled** ends further attempts. Check `cancellation_reason`. A worker needs a full lease inside the consent and age limits. Each claim rechecks the current outage or verified recovery, subscription, policy, support readiness and agreements. When permission or evidence changes, check the service before taking further action. Stopping delivery cannot recall a request already sent.
+
+## Verify locally
+
+Use `blood test tests/notice_delivery tests/state/notice_delivery.blood --engine native`. The [loopback check](../tests/notice_delivery/network.blood) reopens an encrypted store and verifies the signature and customer projection with a synthetic receiver. The [state model](../tests/state/notice_delivery.blood) checks route changes before the first attempt and after a temporary failure. No test contacts a live customer system.
