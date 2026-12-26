@@ -66,6 +66,8 @@ The [state check](../tests/state/journeys/shared.blood) also takes the radio off
 
 Run a second, independent synthetic observation stream [in parallel](shadow.md). Compare the same entities and intervals, including quiet periods. Account for missing samples, clock skew, counter resets, disagreement, duplicate alarms, detection lag and recovery lag. Exercise stale topology, maintenance, supplier silence and partial recovery. Fail a comparison with missing evidence. Preserve discrepancies for an accountable decision.
 
+Use a [service exercise](service-exercises.md) to compare availability, impact transitions, investigations, cases and notices with an independently prepared timeline for each customer.
+
 A local pass describes only the tested sources, workload and intervals. It cannot authorize a production change. Real deployment requires approved source access, acceptable coverage and lag, an accountable operator, a rollback plan and a separate cutover decision.
 
 ## Reference points
