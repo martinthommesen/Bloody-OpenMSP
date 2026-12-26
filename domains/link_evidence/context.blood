@@ -1,0 +1,78 @@
+namespace openmsp
+
+/// Materialize one company snapshot. Resource metadata is keyed by the
+/// authorized resource ID, never looked up from an untrusted device name.
+priv struct LinkContext {
+    priv members: Map<str,Doc> = Map.new()
+    priv plans: Map<openmsp.links.Connection,Doc> = Map.new()
+    priv findings: Vec<openmsp.links.Finding> = []
+}
+
+priv fn current_observer(t: Tx,source: Doc,mut members: Map<str,Doc>) -> openmsp.links.Observer fails { Fault } {
+    let id = source.require("id")?
+    let item = source.require("resource_id")?
+    let info = source.only("id site_id resource_id resource_version version")
+    let resource = t.get("service_resource",item)?
+    let site = t.get("site",source.require("site_id")?)?
+    info.number("site_version",site.read<u64>("version")?)
+    info.set("site_name",site.require("name")?)
+    info.merge(resource,"code name")
+    let instrument = openmsp.links.Observer {
+        device:link_profile(source)?.device,resource_id:item.clone(),observed_at:0,
+        stale_after_secs:source.read<u64>("stale_after_secs")?
+    }
+    let latest = t.get("link_latest",id) ?? Doc {}
+    if observer_enabled(t,source)? && latest.num("source_version") == source.num("version") &&
+        latest.num("site_version") == site.num("version") {
+        let sample = prior_observation(t,id,latest.num("sequence"))?
+        if link_header(sample).ordered() != link_header(latest).ordered() { fail conflict("inconsistent link evidence") }
+        instrument.observed_at = sample.read<u64>("observed_at")?
+        instrument.readings = sample.read<Vec<openmsp.links.Reading>>("readings")?
+        info.merge(latest,"payload_hash sequence observed_at")
+    }
+    members.insert(item,info)
+    instrument
+}
+
+priv fn link_context(t: Tx) -> LinkContext fails { Fault } {
+    let view = LinkContext {}
+    let inputs: Vec<openmsp.links.Observer> = []
+    let enrolled = Set.new<str>()
+    let agreed: Vec<openmsp.links.Connection> = []
+    for source in t.all("link_source") {
+        if source.text("tenant_id") != t.tenant { fail denied() }
+        if !service_site_active(t,source.require("site_id")?)? { continue }
+        let _ = enrolled.insert(source.require("id")?)
+        inputs.push(current_observer(t,source,mut view.members)?)
+    }
+    for plan in t.all("expected_link") {
+        if !enrolled.contains(plan.text("source_a")) || !enrolled.contains(plan.text("source_b")) { continue }
+        let pair = plan.read<openmsp.links.Connection>("connection")?
+        if plan.flag("expected") { agreed.push(pair.clone()) }
+        view.plans.insert(pair,plan.clone())
+    }
+    view.findings = openmsp.links.compare(inputs,agreed,t.now) catch {
+        e => fail conflict("check the enrolled observers (${std.text.show(e)})")
+    }
+    view
+}
+
+/// Keep the decision current through ordinary collector updates. A change
+/// in site, observer, resource or either binding revision requires review.
+priv fn observer_basis(info: Doc) -> Doc {
+    info.only("id site_id site_version version resource_id resource_version")
+}
+
+priv fn link_scope(view: LinkContext,item: openmsp.links.Finding) -> Doc {
+    let a = view.members.get(item.a.resource_id) ?? Doc {}
+    let b = view.members.get(item.b.resource_id) ?? Doc {}
+    let row = field("a",observer_basis(a))
+    row.put("b",observer_basis(b))
+    row
+}
+
+priv fn active_agreement(view: LinkContext,item: openmsp.links.Finding) -> bool {
+    if !item.expected { return false }
+    let plan = view.plans.get_view(item.connection) ?? return false
+    plan.child("basis").ordered() == link_scope(view,item).ordered()
+}
