@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct BenefitLedgerModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BenefitLedgerAction { Consume, Allocate, Release, Revoke }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BenefitLedgerWindow { Active, Paused, Expired, StaleTerm, StaleUsage, StaleVersion, OtherSite, Rollover }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct BenefitLedgerCase {
+    priv action: BenefitLedgerAction = .Consume
+    priv window: BenefitLedgerWindow = .Active
+    priv retry: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BenefitLedgerStep { SetAction(BenefitLedgerAction), SetWindow(BenefitLedgerWindow), ToggleRetry }
+
+impl verify.Named<BenefitLedgerStep> for BenefitLedgerModel {
+    fn action_name(_m: Self,a: BenefitLedgerStep) -> str { std.text.show(a) }
+}
+
+priv fn benefit_ledger_scenario(s: BenefitLedgerCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    if s.window == .Rollover { t.now = exact_second("2028-02-29T23:59:58Z")? }
+    let sale = benefit_sale(mut t,1)?
+    let other = site_fixture(mut t,"","another")?
+    let initial = benefits(mut t,sale)?
+    let hold = post_benefit(mut t,benefit_event(initial,"ALLOCATE","rack",2)?)?
+    t.now += 1
+    if s.window == .Paused { let _ = revised_contract(mut t,contract_edit(sale,"SUSPEND",t.now))? }
+    if s.window == .Expired { t.now = sale.time("ends_at")? }
+    let summary = benefits(mut t,sale)?
+    let release = s.action is .Release | .Revoke
+    let kind = match s.action {
+        .Consume => "CONSUME"
+        .Allocate => "ALLOCATE"
+        .Release => "RELEASE"
+        .Revoke => "REVOKE"
+    }
+    let allocation = if release { hold.require("id")? } else { "" }
+    let q = benefit_event(summary,kind,"new",6,allocation)?
+    match s.window {
+        .StaleTerm => q.number("expected_term_index",9)
+        .StaleUsage => q.number("expected_usage_version",0)
+        .StaleVersion => q.number("expected_version",9)
+        .OtherSite => q.set("site_id",other)
+        .Rollover => t.now += 1
+        _ => {}
+    }
+    let inactive = s.window is .Paused | .Expired
+    if s.window == .OtherSite { return commerce_rejection(mut t,"RecordEntitlementUsage",q,403) }
+    let valid_return = inactive && release
+    let carries_over = s.window == .Rollover && s.action != .Consume
+    if s.window != .Active && !valid_return && !carries_over {
+        return commerce_rejection(mut t,"RecordEntitlementUsage",q,409)
+    }
+    let instant = stamp(t.now)
+    let month = bill_period(sale.require("site_id")?,instant[0..7].clone(),"NOK")
+    let preview = quote_month(mut t,month)?
+    let recorded = post_benefit(mut t,q)?
+    if preview.require("digest")? != quote_month(mut t,month)?.require("digest")? { return false }
+    let before = std.json.encode(t.data)
+    if s.retry {
+        t.data = std.json.decode<Partition>(before) ?? return false
+        if post_benefit(mut t,q)?.ordered() != recorded.ordered() { return false }
+        let edited = q.clone()
+        edited.set("external_usage_ref","other")
+        if !commerce_rejection(mut t,"RecordEntitlementUsage",edited,409) { return false }
+    }
+    let status = benefits(mut t,sale)?
+    let ports: u64 = if release { 0 } else if s.action == .Allocate { 8 } else { 2 }
+    let visits: u64 = if s.action == .Consume { 6 } else { 0 }
+    before == std.json.encode(t.data) && t.all("subscription_charge").is_empty() && status.num("usage_version") == 2 &&
+        check_balance(status,"ports",ports,if inactive { 0 } else { 8-ports })? &&
+        check_balance(status,"visits",visits,if inactive { 0 } else { 6-visits })?
+}
+
+impl verify.Model<BenefitLedgerCase,BenefitLedgerStep> for BenefitLedgerModel {
+    fn init(_m: Self,mut out: Vec<BenefitLedgerCase>) { out.push(BenefitLedgerCase {}) }
+    fn actions(_m: Self,_s: BenefitLedgerCase,mut out: Vec<BenefitLedgerStep>) {
+        for value in BenefitLedgerAction.values() { out.push(.SetAction(value)) }
+        for value in BenefitLedgerWindow.values() { out.push(.SetWindow(value)) }
+        out.push(.ToggleRetry)
+    }
+    fn step(_m: Self,s: BenefitLedgerCase,a: BenefitLedgerStep) -> Option<BenefitLedgerCase> {
+        let next = s
+        match a {
+            .SetAction(value) => next.action = value
+            .SetWindow(value) => next.window = value
+            .ToggleRetry => next.retry = !s.retry
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: BenefitLedgerCase,mut broken: Vec<verify.FailureId>) {
+        let ok = benefit_ledger_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("BenefitLedger",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: usage validates the live term and cumulative limits before one atomic reservation or release" {
+    let spec = verify.spec<BenefitLedgerModel,BenefitLedgerCase,BenefitLedgerStep>(BenefitLedgerModel {})
+    let run = spec.try_explore(.{ name:"BenefitLedger",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 832
+}

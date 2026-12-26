@@ -1,0 +1,144 @@
+namespace openmsp
+
+priv fn subscription_workspace_sale(s: Server) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let setup = site_input("","warehouse")
+    setup.set("idempotency_key","setup")
+    let site = test_owner(s,.RegisterSite,setup)?.child("site").require("id")?
+    let _ = purchase_grant(s,site,"client",.Requester,["VIEW","ORDER","SUBSCRIPTIONS"])?
+    let _ = purchase_grant(s,site,"staff",.Client,["VIEW","SUBSCRIPTIONS"])?
+    let _ = purchase_grant(s,site,"peer",.Requester,["VIEW","BILLING"])?
+    let rates = allowance_plan("standard",31)
+    rates.set("idempotency_key","storage")
+    let plan = test_owner(s,.ConfigureSubscriptionPlan,rates)?.read<Doc>("plan")?
+    let purchase = subscription_order(site,plan,2,1800000000,"storage")
+    purchase.set("idempotency_key","manual-entry")
+    test_owner(s,.CreateSubscription,purchase)?.read<Doc>("subscription")?
+}
+
+priv fn subscription_path(sale: Doc) -> str fails { Fault } {
+    purchase_link(sale.require("site_id")?,"subscriptions",sale.require("id")?)
+}
+
+priv fn request_quantity(s: Server,sale: Doc,client: str,owner: str) -> str
+    needs { http.App,std.test.Asserts,std.sys.Fs,std.sys.Random } fails { Fault,std.Malformed } {
+    let path = subscription_path(sale)?
+    let first = visit(path,client).body_text()?
+    assert first.contains("Request a change") && first.contains("View entitlements") && !first.contains("change_subscription")
+    let editor = visit("$path&goal=request",client).body_text()?
+    let form = purchase_form(editor,"preview_subscription_change","term_index change")?
+    let date = stamp(1800001200)
+    let schedule = date[0..19].clone()
+    let encoded = "$form&effective_at=$schedule&quantity=4&reason=Agreed"
+    let before = std.json.encode(order_storage(s)?)
+    let response = purchase_post(client,encoded)
+    assert response.status == 200
+    let preview = response.body_text()?
+    assert preview.contains("NOK 19.98") && preview.contains("NOK 39.96")
+    assert preview.contains("Review change") && preview.contains("Submit request") && preview.contains("UTC")
+    assert preview.contains("Support") && preview.contains("Installed ports")
+    let request = purchase_form(preview,"request_subscription_change","term_index change quantity reason effective_at request_token")?
+    assert purchase_post(client,request.replace("quantity=4","quantity=9")).status == 409
+    assert purchase_post(client,"$request&subscription_id=foreign").status == 400
+    let staff = desk_login("staff")?
+    let token = hidden_value(visit(path,staff).body_text()?,"csrf")?
+    assert purchase_post(staff,request.replace(hidden_value(preview,"csrf")?,token)).status == 403
+    assert before == std.json.encode(order_storage(s)?)
+    let placed = purchase_post(client,request)
+    assert placed.status == 303
+    let destination = (placed.header("Location") ?? fail missing("subscription request")).to_owned()
+    let read = visit(destination,client).body_text()?
+    assert read.contains("withdraw_subscription_change") && !read.contains("review_token")
+    let approved = visit(destination,owner).body_text()?
+    assert approved.contains("NOK 19.98") && approved.contains("NOK 39.96") && approved.contains("decide_subscription_change")
+    assert !approved.contains("withdraw_subscription_change")
+    let pending = std.json.encode(order_storage(s)?)
+    assert purchase_post(client,request).status == 303 && pending == std.json.encode(order_storage(s)?)
+    destination
+}
+
+test "customer preview, provider decision and withdrawal of a schedule use the browser and encrypted command boundary" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(981)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = desk_server()?
+        let sale = subscription_workspace_sale(s)?
+        provide { Web(s.clone()) } {
+            let client = desk_login(TEST_CLIENT)?
+            let owner = desk_login(TEST_OWNER)?
+            let path = request_quantity(s,sale,client,owner)?
+            let view = visit(path,owner).body_text()?
+            let vote = purchase_form(view,"decide_subscription_change","review_token")?
+            let payload = "$vote&decision=APPROVE&reason=Agreed"
+            let before = std.json.encode(order_storage(s)?)
+            assert purchase_post(owner,payload.replace(hidden_value(view,"review_token")?,"different")).status == 409
+            assert before == std.json.encode(order_storage(s)?)
+            assert purchase_post(owner,payload).status == 303
+            let reader = visit(path,client).body_text()?
+            assert reader.contains("Scheduled") && !reader.contains("revoke_subscription_change")
+            let signed = visit(path,owner).body_text()?
+            let undo = purchase_form(signed,"revoke_subscription_change","review_token scheduled_version")?
+            assert purchase_post(owner,"$undo&reason=Deferred").status == 303
+            assert visit(path,client).body_text()?.contains("Revoked")
+            let query = contract_query(sale)
+            query.set("at",stamp(1800001200))
+            let original = test_owner(s,.GetSubscription,query)?.child("subscription")
+            assert original.num("quantity") == 2 && !original.has("next_change_at")
+        }
+    }
+}
+
+priv fn monthly_consumption(page: str) -> str fails { Fault } {
+    for form in page.split("<form") {
+        let fragment = form.split("</form>")[0].clone()
+        if fragment.contains("name='usage_kind' value='CONSUME'") {
+            let extra = "term_index usage_version usage_kind entitlement_code expected_reset_at"
+            return purchase_form(fragment,"record_entitlement_usage",extra)?
+        }
+    }
+    fail missing("monthly allowance")
+}
+
+test "a customer sees the available capacity and history while only the owner handles source evidence and release" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(982)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = desk_server()?
+        let sale = subscription_workspace_sale(s)?
+        let root = subscription_path(sale)?
+        let page = "$root&goal=entitlements"
+        provide { Web(s.clone()) } {
+            let client = desk_login(TEST_CLIENT)?
+            let owner = desk_login(TEST_OWNER)?
+            let desk = visit(page,owner).body_text()?
+            assert desk.contains("Installed ports") && desk.contains("Support visits")
+            let action = purchase_form(desk,"record_entitlement_usage","term_index usage_version usage_kind entitlement_code")?
+            let payload = "$action&units=4&external_usage_ref=private-rack"
+            let shopper = visit(page,client).body_text()?
+            assert !shopper.contains("record_entitlement_usage")
+            let token = hidden_value(shopper,"csrf")?
+            assert purchase_post(client,payload.replace(hidden_value(desk,"csrf")?,token)).status == 403
+            assert purchase_post(owner,payload).status == 303
+            let state = std.json.encode(order_storage(s)?)
+            assert purchase_post(owner,payload).status == 303 && state == std.json.encode(order_storage(s)?)
+            let visible = visit(page,client).body_text()?
+            assert !visible.contains("private-rack") && visible.contains("4 of 8") && visible.contains("Allocated")
+            let reserved = visit(page,owner).body_text()?
+            assert reserved.contains("private-rack")
+            let release = purchase_form(reserved,"release_entitlement","term_index usage_version allocation_id")?
+            assert purchase_post(owner,"$release&external_usage_ref=returned").status == 303
+            let available = visit(page,client).body_text()?
+            assert available.contains("8 of 8") && available.contains("Released") && !available.contains("returned")
+            let latest = visit(page,owner).body_text()?
+            let usage = monthly_consumption(latest)?
+            let request = "$usage&units=2&external_usage_ref=inspection"
+            let reset = hidden_value(latest,"expected_reset_at")?
+            assert purchase_post(owner,request.replace(reset,stamp(1800000000))).status == 409
+            assert purchase_post(owner,request).status == 303
+            assert purchase_post(owner,request).status == 303
+            let checked = visit(page,client).body_text()?
+            assert checked.contains("4 of 6 available") && !checked.contains("inspection")
+            assert order_storage(s)?.all("subscription_charge").is_empty()
+        }
+    }
+}

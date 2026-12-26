@@ -1,0 +1,128 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum AmendmentDecision { Approve, Reject }
+
+/// The preview and every read stay side-effect free. Persist a previously
+/// stale result when replacing it so a later recovery cannot revive it.
+priv fn reserve_review(mut t: Tx,subscription: str) fails { Fault } {
+    for row in t.all("subscription_change") {
+        if row.text("subscription_id") != subscription || row.read<AmendmentStatus>("status")? != .Pending { continue }
+        let state = amendment_status(t,row)?
+        if state == .Pending { fail conflict("Resolve the existing subscription request first.") }
+        let closed = row.clone()
+        closed.put("status",state)
+        let _ = t.save("subscription_change",row.require("id")?,closed)
+    }
+}
+
+priv fn request_amendment(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let action = q.read<SubscriptionAction>("action")?
+    let extra = subscription_change_fields(action)
+    let fields = "site_id subscription_id expected_version expected_term_index action effective_at respond_by reason $extra"
+    let preview = t.op == .PreviewSubscriptionChange
+    service_input(q,if preview { fields.clone() } else { "$fields request_token" })?
+    let intent = q.only(fields)
+    intent.set("reason",tokenize(t,site_order_reason(q)?))
+    let quote = quote_amendment(t,t.who,intent)?
+    let token = site_decision_token(t,"subscription-request",quote.record)
+    if preview {
+        let reply = quote.record.read<Doc>("quote")?
+        reply.set("request_token",token)
+        return field("change",reply)
+    }
+    if !std.crypto.ct_eq(token,service_id_field(q,"request_token")?) { fail conflict("Review the updated request.") }
+    reserve_review(mut t,quote.record.require("subscription_id")?)?
+    let row = quote.record
+    row.put("status",AmendmentStatus.Pending)
+    field("change",amendment_receipt(t.add("subscription_change",row),.Pending)?)
+}
+
+priv fn save_amendment(mut t: Tx,mut row: Doc,state: AmendmentStatus) -> Doc fails { Fault } {
+    let id = row.require("id")?
+    row.put("status",state)
+    let saved = t.save("subscription_change",id,row)
+    field("change",amendment_receipt(saved,state,provider_finance(t))?)
+}
+
+priv fn withdraw_amendment(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id change_id expected_version reason")?
+    let row = visible_amendment(t,q)?
+    if !issued_amendment(t,row)? { fail denied() }
+    service_revision(row,q)?
+    if amendment_status(t,row)? != .Pending { fail conflict("Only a pending request can be withdrawn.") }
+    row.set("withdrawn_at",stamp(t.now))
+    row.set("withdrawal_reason",tokenize(t,site_order_reason(q)?))
+    save_amendment(mut t,mut row,.Withdrawn)?
+}
+
+priv fn reviewed_amendment(t: Tx,q: Doc,state: AmendmentStatus) -> Doc fails { Fault } {
+    let row = visible_amendment(t,q)?
+    if !owner_decision(t,row)? { fail denied() }
+    service_revision(row,q)?
+    if row.read<AmendmentStatus>("status")? != state ||
+        !std.crypto.ct_eq(service_id_field(q,"review_token")?,amendment_token(t,row)) {
+        fail conflict("Review the current subscription request.")
+    }
+    row
+}
+
+priv fn decide_amendment(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id change_id expected_version review_token decision reason")?
+    let row = reviewed_amendment(t,q,.Pending)?
+    let revised = require_same_amendment(t,row)?
+    let decision = q.read<AmendmentDecision>("decision")?
+    row.set("decided_at",stamp(t.now))
+    row.set("decided_by",t.who.actor)
+    row.set("decision_reason",tokenize(t,site_order_reason(q)?))
+    if decision == .Reject { return save_amendment(mut t,mut row,.Rejected)? }
+    let saved = t.save("commercial_subscription",row.require("subscription_id")?,revised)
+    row.number("scheduled_version",saved.read<u64>("version")?)
+    save_amendment(mut t,mut row,.Scheduled)?
+}
+
+/// A same-second correction normally supersedes an earlier term. An
+/// approved customer change needs its own effective interval, or an
+/// explicit revocation while the schedule is still reversible.
+priv fn preserve_approved_instant(t: Tx,sale: Doc) fails { Fault } {
+    let subscription = sale.require("id")?
+    let version = sale.read<u64>("version")?
+    for change in t.all("subscription_change") {
+        if change.text("subscription_id") != subscription || change.read<AmendmentStatus>("status")? != .Scheduled { continue }
+        if change.read<u64>("scheduled_version")? == version {
+            fail conflict("Choose a later instant or revoke the scheduled change before it starts.")
+        }
+    }
+}
+
+/// Only remove the unstarted last term that this request added. A later
+/// operator change, even one farther in the future, blocks this reversal.
+priv fn revocable_terms(t: Tx,row: Doc) -> Doc fails { Fault } {
+    let sale = site_contract(t,row.require("site_id")?,row.require("subscription_id")?)?
+    let at = row.child("quote").time("effective_at")?
+    let terms = contract_history(sale)?
+    if sale.read<u64>("version")? != row.read<u64>("scheduled_version")? || t.now >= at ||
+        terms.len() < 2 || terms[terms.len()-1].effective_at != at {
+        fail conflict("Only the latest future change can be revoked.")
+    }
+    let _ = terms.pop() ?? fail conflict("Missing scheduled term.")
+    require_entitlement_compatibility(entitlement_ledger(t,sale,t.now)?,terms[terms.len()-1])?
+    sale.put("terms",terms)
+    ensure_terms_billable(t,sale,at)?
+    sale
+}
+
+priv fn revoke_amendment(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id change_id expected_version expected_subscription_version review_token reason")?
+    let row = reviewed_amendment(t,q,.Scheduled)?
+    if row.read<u64>("scheduled_version")? != q.read<u64>("expected_subscription_version")? {
+        fail conflict("Review the scheduled revision.")
+    }
+    let revised = revocable_terms(t,row)?
+    row.set("revoked_at",stamp(t.now))
+    row.set("revoked_by",t.who.actor)
+    row.set("revocation_reason",tokenize(t,site_order_reason(q)?))
+    let _ = t.save("commercial_subscription",row.require("subscription_id")?,revised)
+    save_amendment(mut t,mut row,.Revoked)?
+}

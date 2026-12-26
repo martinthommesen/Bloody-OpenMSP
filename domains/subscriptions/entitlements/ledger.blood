@@ -1,0 +1,116 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum EntitlementUse { Consume, Allocate, Release, Revoke }
+
+priv struct EntitlementLedger {
+    priv records: Vec<Doc> = []
+    priv current: u64 = 0
+    priv latest_at: u64 = 0
+    priv known: Map<str,EntitlementRule> = Map.new()
+    priv used: Map<str,u64> = Map.new()
+    priv allocations: Map<str,Doc> = Map.new()
+}
+
+priv fn compatible_rule(original: EntitlementRule,current: EntitlementRule) -> bool {
+    original.kind == current.kind && original.unit == current.unit
+}
+
+/// A release closes one allocation. Monthly totals reset on the UTC
+/// boundary, while a reservation can span several months and prices.
+priv fn apply_entitlement_use(mut book: EntitlementLedger,row: Doc,period: UsageMonth) fails { Fault } {
+    let rule = row.read<EntitlementRule>("rule")?
+    if book.known.get_view(rule.code) is .Some(original) && !compatible_rule(original,rule) {
+        fail conflict("Inconsistent entitlement history.")
+    }
+    book.known.insert(rule.code.clone(),rule.clone())
+    let used = book.used.get(rule.code) ?? 0
+    let units = row.read<u64>("units")?
+    match row.read<EntitlementUse>("kind")? {
+        .Consume => if !includes_time(period,row.time("occurred_at")?) { return }
+        .Allocate => book.allocations.insert(row.require("id")?,row.clone())
+        .Release | .Revoke => {
+            let held = book.allocations.shift_remove(row.require("allocation_id")?) ?? fail conflict("Missing allocation.")
+            if held.num("units") != units || held.text("entitlement_code") != rule.code || units > used {
+                fail conflict("Inconsistent allocation balance.")
+            }
+            book.used.insert(rule.code,used-units)
+            return
+        }
+    }
+    book.used.insert(rule.code,std.u64.checked_add(used,units) ?? fail conflict("Invalid entitlement balance."))
+}
+
+/// Subscription-local sequence numbers order events that share an instant.
+/// Apply the selected prefix so past balances never include a later release.
+priv fn entitlement_ledger(t: Tx,sale: Doc,at: u64) -> EntitlementLedger fails { Fault } {
+    let id = sale.require("id")?
+    let site = sale.require("site_id")?
+    let book = EntitlementLedger {}
+    let rows: Vec<Doc> = []
+    for event in t.all("entitlement_usage") {
+        if event.text("subscription_id") != id { continue }
+        if event.text("site_id") != site || event.text("tenant_id") != t.tenant { fail denied() }
+        rows.push(event.clone())
+    }
+    rows.sort_by { a,b => a.num("usage_version").cmp(b.num("usage_version")) }
+    let period = usage_month(at)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let occurred = row.time("occurred_at")?
+        if row.num("usage_version") != i+1 || occurred < book.latest_at { fail conflict("Invalid usage sequence.") }
+        book.latest_at = occurred
+        if occurred > at { continue }
+        book.current = i+1
+        apply_entitlement_use(mut book,row,period)?
+    }
+    book.records = rows
+    book
+}
+
+priv fn require_entitlement_compatibility(book: EntitlementLedger,term: ContractTerm) fails { Fault } {
+    for code in book.known.keys_view() {
+        let existing = book.known.get_view(code) ?? fail conflict("Missing entitlement rule.")
+        let next = entitlement_rule(term,code)
+        if next is .Some(rule) && !compatible_rule(existing,rule) {
+            fail conflict("Use another entitlement code when the kind or unit changes.")
+        }
+        if existing.kind != .Capacity { continue }
+        let held = book.used.get(code) ?? 0
+        if held == 0 { continue }
+        if term.mode == .Cancelled || next.is_none() {
+            fail conflict("Release the outstanding capacity before removing this entitlement.")
+        }
+        let rule = next ?? fail conflict("Missing capacity.")
+        if held > included_units(rule,term.quantity)? {
+            fail conflict("Release the outstanding capacity before reducing the quantity.")
+        }
+    }
+}
+
+@derive(Copy)
+priv struct EntitlementBalance {
+    priv limit: u64
+    priv used: u64
+    priv available: u64
+}
+
+priv fn available_entitlement(book: EntitlementLedger,terms: Vec<ContractTerm>,index: u64,at: u64,rule: EntitlementRule) -> EntitlementBalance fails { Fault } {
+    let current = terms[index]
+    let limit = included_units(rule,current.quantity)?
+    let used = book.used.get(rule.code) ?? 0
+    let usable = if contract_status(current,at) == .Active { limit } else { 0u64 }
+    // Open reservations must also fit the smallest later commitment.
+    // A scheduled cancellation leaves no room for a new reservation.
+    for i in (index+1)..terms.len() {
+        let next = terms[i]
+        let inclusion = entitlement_rule(next,rule.code)
+        if inclusion is .Some(other) && !compatible_rule(rule,other) { usable = 0; break }
+        if rule.kind != .Capacity { continue }
+        if next.mode == .Cancelled || inclusion.is_none() { usable = 0; break }
+        let reserved = inclusion ?? fail conflict("Missing capacity.")
+        usable = std.num.min(usable,included_units(reserved,next.quantity)?)
+    }
+    EntitlementBalance { limit,used,available:if usable > used { usable-used } else { 0 } }
+}

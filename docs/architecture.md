@@ -30,7 +30,9 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant, purpose and, for a profile, the subject. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). Version 11 records whether a monitor supplies candidate or reference observations in a [parallel comparison](shadow.md). Older reservations lack that distinction. Each report also retains the selected reference mode.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). Version 12 records the initial duration and included entitlements on the purchased plan. Earlier orders and contracts lack this evidence. Looking up a current plan could change the rights the buyer purchased.
+
+Version 11 records whether a monitor supplies candidate or reference observations in a [parallel comparison](shadow.md). Older reservations lack that distinction. Each report also retains the selected reference mode.
 
 Version 10 bound the published field titles to each order’s approved terms. Earlier orders lack that evidence. Looking up the latest catalog could change the unit the buyer saw. Shared resource connections also remain part of the signed handover.
 
