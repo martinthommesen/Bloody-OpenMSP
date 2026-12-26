@@ -1,0 +1,79 @@
+# Performance telemetry and alarms
+
+Use [openmsp.telemetry](../domains/telemetry/) to evaluate **one series per tenant, authenticated source, resource, metric and policy revision**. A reading may be unavailable while an alarm remains active. Show both facts to the operator.
+
+## Integration
+
+The five entry points have no host effects. They return typed values or fail with [Problem](../domains/telemetry/types.blood).
+
+1. Validate the policy with `start(policy)`. Assign a new series on policy or source changes. Route outstanding alarms from the old revision for explicit reconciliation.
+2. Accept a typed `Sample` or select the configured metric from `read_interface(format,payload,name,observed_at)`. Check the kind and unit against the profile. Only the authenticated binding may choose the series and observation time. Enforce the [transport and storage rules](../SECURITY.md).
+3. In one authorized transaction, restore `row.read<openmsp.telemetry.Series>("series")?`, call `observe(mut series,sample,now)` and persist accepted state with `row.put("series",series)`. Record `Raised` or `Cleared` in the same transaction. A `Duplicate` emits nothing and needs no write. Never accept saved state from a client.
+4. Use `status(series,now)` for live quality and alarm state. Use `window(series,since,now)` for historical statistics. Neither read acknowledges an alarm or advances the persisted clock.
+
+Example policy for utilization measured in hundredths of a percent
+
+```json
+{"kind":"GAUGE","unit":"basis_points","stale_after_secs":90,"history_limit":120,
+ "threshold":{"direction":"HIGH","trigger":9000,"clear":8000,"fire_after":3,"clear_after":2}}
+```
+
+A sample such as `{"observed_at":30,"value":9100}` contributes one high reading. Three consecutive readings at or above 90% raise the alarm. Two at or below 80% clear it. `LOW` reverses the comparisons. Each limit is inclusive. The limits must be strictly ordered. A value in between cancels a pending streak. Omit `threshold` to collect data alone.
+
+| Setting | Meaning and bounds |
+| --- | --- |
+| `kind` | `GAUGE` is an unsigned level. `COUNTER` is cumulative and its threshold applies to units per second. |
+| `unit` | Defaults to `count`. Use `[a-z][a-z0-9_]{0,47}` for tenant units such as `microseconds`. The gauge units `boolean` and `basis_points` are capped at 1 and 10,000 respectively. |
+| `max_value` | Optional positive ceiling on raw values and numeric limits, bounded by the unit cap or `u64.MAX`. No floating point or implicit conversion. |
+| `fire_after`, `clear_after` | Each defaults to 1. Range 1–65,535. |
+| `stale_after_secs` | Defaults to 300. Range 1–31,536,000. Counters and streaks longer than one require at least two seconds. Choose a freshness interval longer than the largest expected reporting delay. |
+| `history_limit` | Defaults to 120. Range 1–256 points, including unavailable reports. |
+
+## Time, retries and counter arithmetic
+
+Use Unix seconds for source time `observed_at` and server receipt time `now`. Keep receipt time monotone. Calls before the last stored receipt fail. A new sample must satisfy `observed_at <= now` and `now - observed_at < stale_after_secs`. A retained timestamp with identical evidence returns `Duplicate` and current status even after expiry. Different evidence at that timestamp fails with `Conflict`. Older unretained evidence fails with `OutOfOrder`. All rejections leave the series intact.
+
+- A missing value is `Absent`. A missing report becomes `Stale` exactly at expiry. Both hide the current reading, reset the pending streak and preserve any active alarm.
+- Counter rates need two consecutive, fresh values. The first reading, first after absence, or first after a gap is a `Baseline`. At receipt of the new point the previous observation must still be fresh.
+- A decrease or a changed, added or removed `discontinuity_ns` marks a `Discontinuity` and establishes a new origin. A marker requires a present counter and cannot fall in a later second than its observation. No wrap size is assumed. A reset to a higher value without a changed marker is undetectable.
+- Only `Current` readings contribute to crossings or averages. A reading is exactly `whole + remainder / period_secs`. The period is one for gauges and the actual source timestamp difference for counters. Fractional rates survive comparisons, including inclusive low thresholds.
+
+[Window statistics](../domains/telemetry/window.blood) count samples, readings, absences, baselines and discontinuities. The inclusive range `[since,now]` selects intervals by their **ending** timestamp, including the whole interval if its origin was evicted. `truncated` flags a request extending before the earliest retained point after eviction. Min, max and mean are absent when no reading qualifies. The mean weights gauges equally and rates by elapsed seconds. It returns `whole + remainder / divisor` and accumulates divided integers to avoid overflowing a raw sum.
+
+## Declared interface snapshots
+
+[Interface adapters](../domains/telemetry/interfaces/) read filtered YANG JSON from a trusted collector. They perform no network access. Accept at most **65,536 UTF-8 bytes** and 256 interface rows. Select one exact name of 1–255 bytes with no surrounding whitespace or ASCII controls. Duplicate names and duplicate fields in consumed objects are rejected. Unknown extensions are ignored. This checks the consumed fields only.
+
+- `Format.Ietf` uses [RFC 8343, section 5](https://www.rfc-editor.org/rfc/rfc8343#section-5). The selected row provides `oper-status` or `statistics`. Statistics require `discontinuity-time`, a nonnegative RFC 3339 instant representable exactly in signed 64-bit nanoseconds. Errors and discards are 32-bit JSON numbers.
+- `Format.OpenConfig` uses [OpenConfig interfaces](https://github.com/openconfig/public/blob/master/release/models/interfaces/openconfig-interfaces.yang) (2026-10-05 revision). The selected `state` provides `oper-status` or `counters`. A repeated `state/name` must match the key. Optional `last-clear` is a Unix nanosecond timestamp.
+- Under [RFC 7951, section 6](https://www.rfc-editor.org/rfc/rfc7951#section-6), both octet counters and all consumed OpenConfig counters and timestamps use canonical unsigned decimal strings for 64-bit values.
+
+Synthetic reports for `uplink` at Unix second 30
+
+```json
+{"ietf-interfaces:interfaces":{"interface":[{"name":"uplink","oper-status":"up",
+ "statistics":{"discontinuity-time":"1970-01-01T00:00:10Z","in-octets":"120","out-errors":1}}]}}
+```
+
+```json
+{"openconfig-interfaces:interfaces":{"interface":[{"name":"uplink","state":{"oper-status":"UP",
+ "counters":{"last-clear":"10000000000","in-octets":"120","out-errors":"1"}}}]}}
+```
+
+Both yield seven observations. `OPER_UP` is a boolean gauge. Up maps to 1, down and lower-layer-down to 0. Testing, unknown, dormant and not-present mean unavailable. `IN_OCTETS`, `OUT_OCTETS`, `IN_ERRORS`, `OUT_ERRORS`, `IN_DISCARDS` and `OUT_DISCARDS` are cumulative counters in octets, errors or discards. Omitted metrics become absent samples. Only use this adapter for snapshots covering the configured metrics. Deliver individual samples for a sparse update stream. A missing interface fails selection and cannot establish recovery.
+
+## Cost and verification
+
+Updates and reads replay retained transitions in O(history length) time with bounded storage. [Integrity checks](../domains/telemetry/integrity.blood) validate the first retained checkpoint after eviction, but cannot reconstruct discarded facts. Authenticated storage and a stable series binding remain essential. The [native performance test](../tests/telemetry/performance.blood) enforces zero heap allocations and zero buffer copies during status, append with eviction, retry and aggregation on warmed 256-point series. This budget excludes growth, JSON, adapters and persistence. It gives no wall-clock guarantee.
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/telemetry tests/state/telemetry --engine native`. [Scenarios](../tests/telemetry/) include record codec round trips, near-maximum values, nonfinite input, clock reversal and fractional rates. [Blood models](../tests/state/telemetry/) require exhaustive `Proved` results and exact counts.
+
+| Model | Finite scope and invariant | States | Edges |
+| --- | --- | ---: | ---: |
+| TelemetryAlarms | Three reports from five bands, both directions, initial alarm states and one or two confirmations. Only uninterrupted qualifying evidence toggles the alarm. | 1,000 | 18,000 |
+| TelemetryCounters | Nine evidence variants, three intervals and two arrival delays. Rate, continuity and retry outcomes agree. | 54 | 702 |
+| TelemetryWindow | Two kinds, three retention sizes, five range starts and three traces. Statistics match the selected readings. | 90 | 1,080 |
+| TelemetryInterfaces | Two formats, twelve payload variants and two link states. Selection and normalized evidence agree. | 48 | 720 |
+| TelemetryIntegrity | Seventeen state variants, two kinds and two retention cases. Reject invalid persisted state before mutation. | 68 | 1,292 |
+
+For a shadow comparison, replay paired synthetic reports offline with identical policies, source times and receipt times. Disable notifications and external writes. Compare quality, streak, latched alarm, transition and exact window fractions after every event, including retries, missing data, reset, restart and staleness. Investigate mismatches at the first divergent point before enabling effects. These finite checks do not cover device behavior, transport, authorization or crash recovery. See [verification](verification.md) for the wider gates.

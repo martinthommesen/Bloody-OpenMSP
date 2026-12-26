@@ -1,0 +1,92 @@
+namespace openmsp.telemetry
+
+priv fn observed(at: u64,value: u64) -> Sample {
+    Sample { observed_at:at,value:.Some(value) }
+}
+
+priv fn observe_value(mut series: Series,at: u64,value: u64) -> Update fails { Problem } {
+    observe(mut series,observed(at,value),at)?
+}
+
+priv fn latency_policy() -> Policy {
+    let rule = Threshold { direction:.High,trigger:100,clear:80,fire_after:2,clear_after:2 }
+    Policy { kind:.Gauge,unit:"microseconds",history_limit:3,stale_after_secs:10,threshold:.Some(rule) }
+}
+
+test "a threshold crossing needs consecutive checks on each side of the hysteresis band" {
+    let series = start(latency_policy())?
+    let empty = status(series,0)?
+    assert empty.quality == .Absent && empty.observed_at.is_none() && !empty.active
+    let first = observe_value(mut series,1,100)?
+    assert first.status.streak == 1 && first.transition == .Unchanged
+    assert observe_value(mut series,2,90)?.status.streak == 0
+    assert observe_value(mut series,3,101)?.status.streak == 1
+    assert observe_value(mut series,4,100)?.transition == .Raised
+    assert observe_value(mut series,5,100)?.transition == .Unchanged
+    let recovering = observe_value(mut series,6,80)?
+    assert recovering.status.active && recovering.status.streak == 1
+    assert observe_value(mut series,7,81)?.status.streak == 0
+    assert observe_value(mut series,8,79)?.status.active
+    let cleared = observe_value(mut series,9,80)?
+    assert cleared.transition == .Cleared && !cleared.status.active && cleared.status.streak == 0
+    assert series.history.len() == 3 && series.truncated && series.history[0].sample.observed_at == 7
+}
+
+test "absence and stale gaps suspend recovery without closing a firing alarm" {
+    let series = start(latency_policy())?
+    let _ = observe_value(mut series,10,100)?
+    assert observe_value(mut series,11,100)?.transition == .Raised
+    assert observe_value(mut series,12,20)?.status.streak == 1
+    let missing = observe(mut series,Sample { observed_at:13 },13)?
+    assert missing.status.quality == .Absent && missing.status.streak == 0 && missing.status.active
+    assert observe_value(mut series,14,20)?.status.streak == 1
+    let saved = std.json.encode(series)
+    assert status(series,23)?.quality == .Current
+    let stale = status(series,24)?
+    assert stale.quality == .Stale && stale.active && stale.streak == 0 && stale.reading.is_none()
+    assert saved == std.json.encode(series)
+    // Arrival is ten seconds after the previous sample even though source timestamps are closer.
+    let later = observe(mut series,observed(23,70),24)?
+    assert later.transition == .Unchanged && later.status.active && later.status.streak == 1
+    assert observe_value(mut series,25,70)?.transition == .Cleared
+}
+
+test "exact retries cannot advance state and conflicting, stale or reordered reports never partially append" {
+    let series = start(latency_policy())?
+    let _ = observe_value(mut series,10,100)?
+    let before = std.json.encode(series)
+    assert observe(mut series,observed(10,100),11)?.transition == .Duplicate
+    assert (try observe(mut series,observed(10,101),11)) is .Err(.Conflict)
+    assert (try observe(mut series,observed(9,99),11)) is .Err(.OutOfOrder)
+    assert (try observe(mut series,observed(12,101),11)) is .Err(.Future)
+    assert (try observe(mut series,observed(12,101),22)) is .Err(.Stale)
+    assert (try observe(mut series,observed(12,101),9)) is .Err(.Clock)
+    assert (try status(series,9)) is .Err(.Clock)
+    let retry = observe(mut series,observed(10,100),20)?
+    assert retry.transition == .Duplicate && retry.status.quality == .Stale
+    assert before == std.json.encode(series)
+    assert observe_value(mut series,21,101)?.status.streak == 1
+    assert observe(mut series,observed(10,100),21)?.transition == .Duplicate
+    assert observe_value(mut series,22,101)?.transition == .Raised
+}
+
+test "bounded profile units and the strict JSON request shape retain integer precision" {
+    let binary = start(Policy { kind:.Gauge,unit:"boolean",threshold:.Some(Threshold { direction:.Low,trigger:0,clear:1 }) })?
+    let before = std.json.encode(binary)
+    assert (try observe_value(mut binary,2,2)) is .Err(.InvalidSample)
+    assert std.json.encode(binary) == before
+    assert observe_value(mut binary,2,0)?.transition == .Raised
+    assert observe_value(mut binary,3,1)?.transition == .Cleared
+    let capacity = start(Policy { kind:.Gauge,unit:"basis_points" })?
+    assert (try observe_value(mut capacity,7,10001)) is .Err(.InvalidSample)
+    assert observe_value(mut capacity,7,10000)?.status.reading == .Some(Reading { whole:10000 })
+    let custom = start(Policy { kind:.Gauge,unit:"queue_depth",max_value:.Some(42) })?
+    assert (try observe_value(mut custom,3,43)) is .Err(.InvalidSample)
+    assert observe_value(mut custom,3,42)?.status.reading == .Some(Reading { whole:42 })
+    let huge = std.json.decode<Sample>(r#"{"observed_at":8,"value":18446744073709551615}"#)?
+    assert huge.value == .Some(std.u64.MAX)
+    for bad in [r#"{"observed_at":8,"value":18446744073709551616}"#,r#"{"observed_at":8,"value":0.1}"#,
+        r#"{"observed_at":8,"value":-1}"#,r#"{"observed_at":8,"value":2,"value":3}"#,r#"{"observed_at":8,"raw":"0"}"#] {
+        assert (try std.json.decode<Sample>(bad)).is_err()
+    }
+}

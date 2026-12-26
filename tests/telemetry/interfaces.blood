@@ -1,0 +1,93 @@
+namespace openmsp.telemetry
+
+priv const SNAPSHOT_TIME: u64 = 1704067210
+priv const IETF_SNAPSHOT: str = r#"{"ietf-interfaces:interfaces":{"interface":[{"name":"other","oper-status":"down"},{"name":"uplink","type":"iana-if-type:ethernetCsmacd","oper-status":"up","statistics":{"discontinuity-time":"2024-01-01T00:00:00.123456789Z","in-octets":"18446744073709551615","out-octets":"4200","in-errors":4294967295,"out-errors":0,"in-discards":7,"out-discards":3}}]}}"#
+priv const OC_SNAPSHOT: str = r#"{"openconfig-interfaces:interfaces":{"interface":[{"name":"other","state":{"oper-status":"DOWN"}},{"name":"uplink","state":{"name":"uplink","oper-status":"UP","counters":{"last-clear":"1704067200123456789","in-octets":"18446744073709551615","out-octets":"4200","in-errors":"4294967295","out-errors":"0","in-discards":"7","out-discards":"3"}}}]}}"#
+
+priv fn snapshot(format: Format) -> str {
+    match format { .Ietf => IETF_SNAPSHOT.clone(), .OpenConfig => OC_SNAPSHOT.clone() }
+}
+
+priv fn find_measurement(rows: Vec<Observation>,metric: Metric) -> Observation fails { Problem } {
+    for row in rows { if row.metric == metric { return row.clone() } }
+    fail Problem.InvalidPayload
+}
+
+test "IETF and OpenConfig interface snapshots map to identical typed measurements" {
+    let ietf = read_interface(.Ietf,IETF_SNAPSHOT,"uplink",SNAPSHOT_TIME)?
+    let oc = read_interface(.OpenConfig,OC_SNAPSHOT,"uplink",SNAPSHOT_TIME)?
+    assert ietf == oc && ietf.len() == 7
+    let oper = find_measurement(ietf,.OperUp)?
+    assert oper.kind == .Gauge && oper.unit == "boolean" && oper.sample == observed(SNAPSHOT_TIME,1)
+    for row in ietf {
+        if row.metric == .OperUp { continue }
+        assert row.kind == .Counter && row.sample.discontinuity_ns == .Some(1704067200123456789)
+    }
+    assert find_measurement(ietf,.InOctets)?.sample.value == .Some(std.u64.MAX)
+    assert find_measurement(ietf,.OutOctets)?.sample.value == .Some(4200)
+    assert find_measurement(ietf,.InErrors)?.sample.value == .Some(4294967295)
+    assert find_measurement(ietf,.OutErrors)?.sample.value == .Some(0)
+    assert find_measurement(ietf,.InDiscards)?.sample.value == .Some(7)
+    assert find_measurement(ietf,.OutDiscards)?.sample.value == .Some(3)
+    let older = IETF_SNAPSHOT.replace("00:00:00.123456789Z","01:00:00.123456789+01:00")
+    assert read_interface(.Ietf,older,"uplink",SNAPSHOT_TIME)? == ietf
+}
+
+test "a last-clear or discontinuity-time change blocks a rate for both schema families" {
+    for format in Format.values() {
+        let raw = snapshot(format)
+        let first = read_interface(format,raw,"uplink",SNAPSHOT_TIME)?
+        let next = raw.replace("123456789","123456790").replace("4200","4300")
+        let updated = read_interface(format,next,"uplink",SNAPSHOT_TIME+1)?
+        let initial = find_measurement(first,.OutOctets)?
+        let series = start(Policy { kind:initial.kind,unit:initial.unit.clone() })?
+        assert observe(mut series,initial.sample,SNAPSHOT_TIME)?.status.quality == .Baseline
+        let reset = observe(mut series,find_measurement(updated,.OutOctets)?.sample,SNAPSHOT_TIME+1)?
+        assert reset.status.quality == .Discontinuity && reset.status.reading.is_none()
+    }
+}
+
+test "RFC 7951 counter widths, exact decimal strings, timestamps and interface names are mandatory" {
+    let t = SNAPSHOT_TIME
+    for invalid in [
+        IETF_SNAPSHOT.replace("4294967295","4294967296"),
+        IETF_SNAPSHOT.replace("4294967295",r#""42""#),
+        IETF_SNAPSHOT.replace("discontinuity-time","unknown"),
+        IETF_SNAPSHOT.replace(".123456789Z",".1234567891Z"),
+        IETF_SNAPSHOT.replace("2024-","2025-"),
+        IETF_SNAPSHOT.replace("2024-","bad-"),
+        IETF_SNAPSHOT.replace("up\"","DOWN\""),
+        IETF_SNAPSHOT.replace("4200","NaN")
+    ] { assert (try read_interface(.Ietf,invalid,"uplink",t)) is .Err(.InvalidPayload) }
+    for invalid in [
+        OC_SNAPSHOT.replace(r#""4294967295""#,"42"),
+        OC_SNAPSHOT.replace(r#""name":"uplink","oper-status""#,r#""name":"wrong","oper-status""#),
+        OC_SNAPSHOT.replace("1704067200123456789","1704067239000000000"),
+        OC_SNAPSHOT.replace("4200","-1"),
+        OC_SNAPSHOT.replace("4200","4.2e3"),
+        OC_SNAPSHOT.replace("4200","04200")
+    ] { assert (try read_interface(.OpenConfig,invalid,"uplink",t)) is .Err(.InvalidPayload) }
+    let large = " "
+    for _i in 0..16 { let more = large.clone(); large.push(more) }
+    assert (try read_interface(.Ietf,"$large$IETF_SNAPSHOT","uplink",t)) is .Err(.InvalidPayload)
+    assert (try read_interface(.Ietf,IETF_SNAPSHOT," uplink",t)) is .Err(.InvalidPayload)
+    assert (try read_interface(.Ietf,IETF_SNAPSHOT,"missing",t)) is .Err(.MissingInterface)
+}
+
+test "a partial counter set and unknown operational state cannot supply invented recovery evidence" {
+    let rule = Threshold { direction:.Low,trigger:0,clear:1,clear_after:2 }
+    let series = start(Policy { kind:.Gauge,unit:"boolean",threshold:.Some(rule) })?
+    let raw = r#"{"openconfig-interfaces:interfaces":{"interface":[{"name":"uplink","state":{"oper-status":"UP","counters":{"in-octets":"5"}}}]}}"#
+    let words: Vec<str> = ["LOWER_LAYER_DOWN","UP","TESTING","UP","UP"]
+    for i in 0..words.len() {
+        let frame = raw.replace("UP",words[i])
+        let rows = read_interface(.OpenConfig,frame,"uplink",i)?
+        let incoming = find_measurement(rows,.InOctets)?
+        assert incoming.sample.value == .Some(5) && incoming.sample.discontinuity_ns.is_none()
+        assert find_measurement(rows,.OutOctets)?.sample.value.is_none()
+        let update = observe(mut series,find_measurement(rows,.OperUp)?.sample,i)?
+        assert update.status.active == (i < 4)
+        if i == 2 { assert update.status.quality == .Absent && update.status.streak == 0 }
+        if i == 4 { assert update.transition == .Cleared }
+    }
+}

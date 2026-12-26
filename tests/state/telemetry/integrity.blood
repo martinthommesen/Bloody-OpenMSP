@@ -1,0 +1,100 @@
+namespace openmsp.telemetry
+
+@derive(Copy)
+priv struct IntegrityModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Condition {
+    Valid, OneSecond, NoRetention, ExcessRetention, Lifetime, Unit, Hysteresis, TooManyChecks, Ceiling,
+    Receipt, Timestamp, Fraction, Streak, StalePoint, Overfull, Empty, Clock
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct IntegrityCase {
+    priv issue: Condition = .Valid
+    priv counter: bool = false
+    priv trimmed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum IntegrityStep { Issue(Condition), Kind, Evict }
+
+impl verify.Named<IntegrityStep> for IntegrityModel {
+    fn action_name(_m: Self,a: IntegrityStep) -> str { std.text.show(a) }
+}
+
+priv fn integrity_case(s: IntegrityCase) -> bool fails { Problem } {
+    let rule = Threshold { direction:.High,trigger:10,clear:3,fire_after:2 }
+    let policy = Policy { kind:if s.counter { .Counter } else { .Gauge },history_limit:if s.trimmed { 1 } else { 3 } }
+    let invalid = true
+    match s.issue {
+        .OneSecond => policy.stale_after_secs = 1
+        .NoRetention => policy.history_limit = 0
+        .ExcessRetention => policy.history_limit = MAX_HISTORY+1
+        .Lifetime => policy.stale_after_secs = MAX_AGE+1
+        .Unit => policy.unit = "unbounded/s"
+        .Hysteresis => rule.clear = rule.trigger
+        .TooManyChecks => rule.clear_after = MAX_STREAK+1
+        .Ceiling => policy.max_value = .Some(5)
+        _ => invalid = false
+    }
+    policy.threshold = .Some(rule)
+    if invalid { return (try start(policy)) is .Err(.InvalidPolicy) }
+    let series = start(policy)?
+    for i in 1..4 { let _ = observe_value(mut series,i,(i-1)*10+1)? }
+    let last = series.history.len()-1
+    match s.issue {
+        .Receipt => series.history[last].received_at = 0
+        .Timestamp => series.history[last].status.observed_at = .Some(1)
+        .Fraction => series.history[last].status.reading = .Some(Reading { whole:std.u64.MAX,remainder:1,period_secs:2 })
+        .Streak => series.history[last].status.streak = std.u64.MAX
+        .StalePoint => series.history[last].status.quality = .Stale
+        .Overfull => { let more = series.history[last].clone(); series.history.push(more) }
+        .Empty => { series.history.clear(); series.truncated = true }
+        .Clock | .Valid => {}
+        _ => return false
+    }
+    let bytes = std.json.encode(series)
+    let restored = std.json.decode<Series>(bytes) ?? return false
+    if s.issue == .Valid {
+        let row = status(restored,3)?
+        return row.active && row.streak == 0 && restored.truncated == s.trimmed && window(restored,0,3)?.samples == policy.history_limit
+    }
+    let time: u64 = if s.issue == .Clock { 2 } else { 4 }
+    let expected = if s.issue == .Clock { Problem.Clock } else { Problem.InvalidState }
+    let read = try status(restored,time)
+    let summary = try window(restored,0,time)
+    let saved = try observe_value(mut restored,time,1)
+    (read is .Err(e) && e == expected) && (summary is .Err(e) && e == expected) &&
+        (saved is .Err(e) && e == expected) && bytes == std.json.encode(restored)
+}
+
+impl verify.Model<IntegrityCase,IntegrityStep> for IntegrityModel {
+    fn init(_m: Self,mut out: Vec<IntegrityCase>) { out.push(IntegrityCase {}) }
+    fn actions(_m: Self,_s: IntegrityCase,mut out: Vec<IntegrityStep>) {
+        out.push(.Kind)
+        out.push(.Evict)
+        for issue in Condition.values() { out.push(.Issue(issue)) }
+    }
+    fn step(_m: Self,s: IntegrityCase,a: IntegrityStep) -> Option<IntegrityCase> {
+        let next = s
+        match a {
+            .Kind => next.counter = !s.counter
+            .Evict => next.trimmed = !s.trimmed
+            .Issue(value) => next.issue = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: IntegrityCase,mut errors: Vec<verify.FailureId>) {
+        if !(integrity_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("series integrity",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: profiles and saved telemetry reject impossible bounds, damage and clock rollback without mutation" {
+    let spec = verify.spec<IntegrityModel,IntegrityCase,IntegrityStep>(IntegrityModel {})
+    let run = spec.try_explore(.{ name:"TelemetryIntegrity",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 68 && run.space.generated_edges() == 1292
+}

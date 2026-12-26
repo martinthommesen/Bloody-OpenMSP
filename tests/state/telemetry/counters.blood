@@ -1,0 +1,100 @@
+namespace openmsp.telemetry
+
+@derive(Copy)
+priv struct CounterModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CounterInput { Increase, Flat, Decline, ChangeEpoch, LoseEpoch, Absent, Repeat, Conflict, Old }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Interval { One, Three, Gap }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CounterCase {
+    priv input: CounterInput = .Increase
+    priv period: Interval = .One
+    priv delayed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CounterStep { Report(CounterInput), Period(Interval), Delay }
+
+impl verify.Named<CounterStep> for CounterModel {
+    fn action_name(_m: Self,a: CounterStep) -> str { std.text.show(a) }
+}
+
+priv fn counter_contract(c: CounterCase) -> bool fails { Problem } {
+    let series = start(Policy { kind:.Counter,stale_after_secs:5,history_limit:1 })?
+    let original = counter_sample(10,100,1)
+    if observe(mut series,original,10)?.status.quality != .Baseline { return false }
+    let duration: u64 = match c.period { .One => 1, .Three => 3, .Gap => 5 }
+    let time = 10 + duration
+    let received = if c.delayed { time+2 } else { time }
+    let sample = match c.input {
+        .Increase => counter_sample(time,110,1)
+        .Flat => counter_sample(time,100,1)
+        .Decline => counter_sample(time,99,1)
+        .ChangeEpoch => counter_sample(time,110,2)
+        .LoseEpoch => observed(time,110)
+        .Absent => Sample { observed_at:time }
+        .Repeat => original
+        .Conflict => counter_sample(10,100,2)
+        .Old => observed(8,100)
+    }
+    let before = std.json.encode(series)
+    let outcome = try observe(mut series,sample,received)
+    if c.input is .Conflict | .Old | .Repeat {
+        if std.json.encode(series) != before { return false }
+        return match c.input {
+            .Conflict => outcome is .Err(.Conflict)
+            .Old => outcome is .Err(.OutOfOrder)
+            .Repeat => outcome is .Ok(retry) && retry.transition == .Duplicate
+            _ => false
+        }
+    }
+    let .Ok(updated) = outcome else { return false }
+    let row = updated.status
+    if updated.transition != .Unchanged || row.active || row.streak != 0 { return false }
+    if series.history.len() != 1 || !series.truncated || series.history[0].sample != sample { return false }
+    let restored = std.json.decode<Series>(std.json.encode(series)) ?? return false
+    if status(restored,received)? != row { return false }
+    if c.input == .Absent { return row.quality == .Absent && row.reading.is_none() }
+    if received >= 15 { return row.quality == .Baseline && row.reading.is_none() }
+    if c.input is .Decline | .ChangeEpoch | .LoseEpoch {
+        return row.quality == .Discontinuity && row.reading.is_none()
+    }
+    let .Some(rate) = row.reading else { return false }
+    let delta: u64 = if c.input == .Flat { 0 } else { 10 }
+    row.quality == .Current && rate.period_secs == duration && rate.remainder < duration &&
+        rate.whole*duration + rate.remainder == delta
+}
+
+impl verify.Model<CounterCase,CounterStep> for CounterModel {
+    fn init(_m: Self,mut out: Vec<CounterCase>) { out.push(CounterCase {}) }
+    fn actions(_m: Self,_s: CounterCase,mut out: Vec<CounterStep>) {
+        out.push(.Delay)
+        for input in CounterInput.values() { out.push(.Report(input)) }
+        for period in Interval.values() { out.push(.Period(period)) }
+    }
+    fn step(_m: Self,s: CounterCase,a: CounterStep) -> Option<CounterCase> {
+        let next = s
+        match a {
+            .Delay => next.delayed = !s.delayed
+            .Report(value) => next.input = value
+            .Period(value) => next.period = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CounterCase,mut errors: Vec<verify.FailureId>) {
+        if !(counter_contract(s) ?? false) {
+            errors.push(verify.FailureId.invariant("counter interval",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: retained rates use event time and a continuous source, even after reopening a single-point history" {
+    let spec = verify.spec<CounterModel,CounterCase,CounterStep>(CounterModel {})
+    let run = spec.try_explore(.{ name:"TelemetryCounters",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 54 && run.space.generated_edges() == 702
+}
