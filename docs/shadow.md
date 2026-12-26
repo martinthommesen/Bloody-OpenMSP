@@ -89,6 +89,19 @@ At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the co
 
 Use [ReviewShadowReport](reference/shadow.md#reviewshadowreport) with a distinct staff actor. Bind the comparison version and report ID. Record a reason and an opaque evidence reference starting with an ASCII letter or digit, up to 160 bytes. Subsequent characters may include letters, digits, periods, slashes, hyphens or underscores. No link is followed. `CONFIRM` requires a passing report with still-current bindings. `INVESTIGATE` records follow-up against any report. Neither decision alters the result. A rerun creates a separate comparison.
 
+## Reproduce a two-source trial
+
+Use the [interface observations](monitoring.md) with two separate monitors at one synthetic site. Choose `IETF` and `OPEN_CONFIG`, an availability threshold of one sample in either direction on `OPER_UP`, a two-second cadence and a 20-second freshness limit. For each resource give the independent reference worker its own feed ID. Allow one second of skew, three seconds for receipt and two seconds each for detection and recovery.
+
+Run five consecutive intervals. Send independent healthy, impaired, impaired, healthy and healthy reference readings, with notices on entry into impairment and recovery. Use up, down, down, up and up on the candidate interfaces. Repeat each candidate's first down message exactly. It must have no additional effect. Seal each run after the receipt allowance.
+
+| Run | Changes | Observed on the local HTTP server |
+| --- | --- | --- |
+| 1 | Omit the last IETF reference reading. Keep the OpenConfig candidate up for the first impaired interval. | IETF coverage 80%. OpenConfig coverage 100% with one false negative and two seconds of detection lag. The overall report was `INSUFFICIENT`. Confirmation failed. |
+| 2 | Use all readings with their original timestamps relative to the new start. | Both covered five of five intervals. Each matched its one failure and one recovery, with no false positives or negatives. The report `PASSED`. |
+
+Use a third person to investigate the first report and confirm the second. Restart the local server with the same synthetic store. Compare the decoded reports, both review dispositions and the audit chain. The local exercise used 70 HTTP commands including access denials and retries. Its two short windows demonstrate how to reject bad evidence. Production sizing, alert routing and sustained parallel operation need separate evidence.
+
 ## Verify the rules
 
 Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
