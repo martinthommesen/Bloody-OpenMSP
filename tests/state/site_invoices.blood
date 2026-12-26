@@ -1,0 +1,90 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SiteInvoiceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InvoiceAdjustment { Pending, Disputed, Accepted, Credit, Debit, Rejected }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteInvoiceCase {
+    priv scenario: InvoiceAdjustment = .Pending
+    priv incomplete: bool = false
+    priv stale: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteInvoiceStep { Case(InvoiceAdjustment), Incomplete, Stale }
+
+impl verify.Named<SiteInvoiceStep> for SiteInvoiceModel {
+    fn action_name(_m: Self,a: SiteInvoiceStep) -> str { std.text.show(a) }
+}
+
+priv fn invoice_scenario(s: SiteInvoiceCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    t.now = if s.incomplete { MAR_1-1 } else { MAR_1 }
+    let site = site_fixture(mut t,"","cove")?
+    let plan = configured_plan(mut t,"staff","USD",1200)?
+    let sale = sold_contract(mut t,subscription_order(site,plan,1,FEB_1,"cove-1"))?
+    let direction = if s.scenario == .Credit { "CREDIT" } else { "DEBIT" }
+    let change = proposed_change(mut t,adjustment_input(sale,direction))?
+    if s.scenario is .Accepted | .Disputed | .Debit {
+        let _ = commerce_grant(mut t,"customer",site,["VIEW","BILLING","APPROVE"])?
+        t.who = site_principal("customer")
+        let choice = if s.scenario == .Disputed { "DISPUTE" } else { "ACCEPT" }
+        change = decided_change(mut t,adjustment_vote(change,choice))?
+    }
+    t.who = commerce_reviewer()
+    if s.scenario is .Credit | .Debit | .Rejected {
+        let choice = if s.scenario == .Rejected { "REJECT" } else { "APPROVE" }
+        let _ = decided_change(mut t,adjustment_vote(change,choice))?
+    }
+    let preview = quote_month(mut t,bill_period(site,"2026-02"))?
+    let due = match s.scenario {
+        .Credit => 1180u64
+        .Debit => 1420u64
+        _ => 1300u64
+    }
+    let blocked = s.scenario is .Pending | .Disputed | .Accepted
+    if preview.num("total_minor") != due || (preview.num("pending_adjustment_count") > 0) != blocked { return false }
+    let q = bill_issuance(preview)
+    q.set("idempotency_key","issue")
+    if s.stale { q.set("expected_digest",digest("outdated")) }
+    if s.stale || s.incomplete || blocked { return commerce_rejection(mut t,"IssueSiteBill",q,409) }
+    let issued = issued_month(mut t,q)?
+    let data = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(data) ?? return false
+    if issued_month(mut t,q)?.ordered() != issued.ordered() || data != std.json.encode(t.data) { return false }
+    if !commerce_rejection(mut t,"ChangeSubscription",contract_edit(sale,"SUSPEND",MAR_1-1),409) { return false }
+    let _ = revised_contract(mut t,contract_edit(sale,"SUSPEND",MAR_1))?
+    let closed = scoped_call(mut t,"GetSiteBill",bill_query(issued))?.child("bill")
+    closed.num("total_minor") == due && closed.ordered() == issued.ordered() && t.all("site_bill").len() == 1
+}
+
+impl verify.Model<SiteInvoiceCase,SiteInvoiceStep> for SiteInvoiceModel {
+    fn init(_m: Self,mut out: Vec<SiteInvoiceCase>) { out.push(SiteInvoiceCase {}) }
+    fn actions(_m: Self,_s: SiteInvoiceCase,mut out: Vec<SiteInvoiceStep>) {
+        for scenario in InvoiceAdjustment.values() { out.push(.Case(scenario)) }
+        out.push(.Incomplete)
+        out.push(.Stale)
+    }
+    fn step(_m: Self,s: SiteInvoiceCase,a: SiteInvoiceStep) -> Option<SiteInvoiceCase> {
+        let next = s
+        match a {
+            .Case(value) => next.scenario = value
+            .Incomplete => next.incomplete = !s.incomplete
+            .Stale => next.stale = !s.stale
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SiteInvoiceCase,mut errors: Vec<verify.FailureId>) {
+        if !(invoice_scenario(s) ?? false) { errors.push(verify.FailureId.invariant("SiteInvoice",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only reviewed closed months with resolved adjustments can freeze an invoice" {
+    let spec = verify.spec<SiteInvoiceModel,SiteInvoiceCase,SiteInvoiceStep>(SiteInvoiceModel {})
+    let run = spec.try_explore(.{name:"SiteInvoice",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}
