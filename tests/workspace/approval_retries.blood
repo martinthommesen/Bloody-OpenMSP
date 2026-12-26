@@ -1,0 +1,72 @@
+namespace openmsp
+
+priv fn pending_scale(s: Server) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let execution_id = worker_execution(s)?
+    let binding = parse(r#"{"name":"Billing","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","action_scope":{"tools":["k8s.scaleDeployment"],"target_uris":["sid:queue"]}}"#)?
+    let destination = test_owner(s,.RegisterConnectorBinding,binding)?.child("binding").require("id")?
+    let proposal = field("agent_execution_id",execution_id)
+    proposal.put("mcp_tool_name",AgentTool.ScaleDeployment)
+    proposal.set("connector_binding_id",destination)
+    proposal.set("idempotency_key","review-scale")
+    proposal.put("tool_input",ActionInput { target_uris:["sid:queue"],expected_revision:"r5",parameters:field("replicas",5u64) })
+    test_owner(s,.EvaluateAgentAction,proposal)?.require("approval_request_id")?
+}
+
+priv fn approval_submission(page: str,edit: bool) -> str fails { Fault } {
+    let operation = if edit { "amend" } else { "review" }
+    let body = desk_form(page,operation)?
+    body.push("&digest=${hidden_value(page,"digest")?}")
+    if edit {
+        body.push("&vote=amend&modified_input=")
+        let changed = ActionInput { target_uris:["sid:queue"],expected_revision:"r5",parameters:field("replicas",8u64) }
+        std.url.encode_component(mut body,std.json.encode(changed))
+    } else {
+        body.push("&vote=approve&decision_reason=Checked+the+queue")
+    }
+    body
+}
+
+test "each approval submission retries once and rejects its stale sibling with reload guidance" {
+    for edit in [false,true] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(391)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture("/approval/retry.db")?
+            let id = pending_scale(s)?
+            s.keys.insert("reviewer",Principal { tenant:"acme",actor:"first",role:.Admin })
+            s.keys.insert("other",Principal { tenant:"acme",actor:"second",role:.Admin })
+            provide { Web(s.clone()) } {
+                let reviewer = office_login("reviewer")?
+                let path = "/app/approvals"
+                let page = visit(path,reviewer).body_text()?
+                assert page.contains("5 replicas") && page.contains("Save amendment")
+                let winner = approval_submission(page,edit)?
+                let sibling = approval_submission(page,!edit)?
+                assert office_post(reviewer,winner,path).status == 303
+                let stored = std.json.encode(order_storage(s)?)
+                assert office_post(reviewer,winner,path).status == 303
+                let stale = office_post(reviewer,sibling,path)
+                assert stale.status == 409 && stale.body_text()?.contains("Reload Approvals")
+                assert !stale.body_text()?.contains("idempotency")
+                assert std.json.encode(order_storage(s)?) == stored
+                let get = field("approval_request_id",id)
+                let saved = test_owner(s,.GetApprovalRequest,get)?.child("approval")
+                assert saved.num("version") == 2 && saved.items("decisions").len() == (if edit { 0u64 } else { 1 })
+                let page2 = visit(path,reviewer).body_text()?
+                assert !page2.contains("Record decision") && !page2.contains("Save amendment")
+                if edit {
+                    assert tool_status(s)?.text("status") == "PENDING"
+                    let other = office_login("other")?
+                    let updated = visit(path,other).body_text()?
+                    assert updated.contains("8 replicas") && updated.contains("Record decision")
+                    let current = approval_submission(updated,false)?
+                    assert office_post(other,current,path).status == 303
+                    assert office_post(other,current,path).status == 303
+                }
+                let final = test_owner(s,.GetApprovalRequest,get)?.child("approval")
+                assert final.items("decisions").len() == 1 && final.num("version") == (if edit { 3u64 } else { 2 })
+                assert tool_status(s)?.text("status") == "READY"
+            }
+        }
+    }
+}
