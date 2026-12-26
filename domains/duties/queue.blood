@@ -1,0 +1,137 @@
+namespace openmsp
+
+priv struct DeadlineFilter {
+    priv bucket: DeadlineBucket = .Active
+    priv window: u64 = 3600
+    priv site: str = ""
+    priv party: str = ""
+    priv work: str = ""
+    priv search: str = ""
+    priv side: Option<openmsp.terms.Promise> = .None
+    priv metric: Option<ServiceMetric> = .None
+}
+
+priv struct DeadlineItem {
+    priv rank: u64
+    priv due: u64
+    priv key: str
+    priv row: Doc
+}
+
+priv struct DeadlineQueue {
+    priv customer: DeadlineTotals = DeadlineTotals {}
+    priv supplier: DeadlineTotals = DeadlineTotals {}
+    priv rows: Vec<DeadlineItem> = []
+}
+
+priv fn deadline_filter(t: Tx,q: Doc) -> DeadlineFilter fails { Fault } {
+    service_input(q,"bucket window_seconds promise site_id party_id work_item_id search metric_kind page")?
+    let filter = DeadlineFilter { site:path_selector(q,"site_id")?,party:path_selector(q,"party_id")? }
+    if q.has("work_item_id") { filter.work = work_by_ref(t,service_id_field(q,"work_item_id")?)?.require("id")? }
+    if q.has("bucket") { filter.bucket = q.read<DeadlineBucket>("bucket")? }
+    if q.has("promise") { filter.side = .Some(q.read<openmsp.terms.Promise>("promise")?) }
+    if q.has("metric_kind") { filter.metric = .Some(q.read<ServiceMetric>("metric_kind")?) }
+    if q.has("search") { filter.search = std.text.lower(directory_label(q.read<str>("search")?)?) }
+    if q.has("window_seconds") {
+        filter.window = q.read<u64>("window_seconds")?
+        if filter.window == 0 || filter.window > 604800 { fail invalid("Select a window from one second to seven days.") }
+    }
+    filter
+}
+
+priv fn deadline_names(t: Tx,work: Doc,duty: WorkDuty) -> Doc fails { Fault } {
+    let party = t.get("agreement_party",duty.party_id)?
+    let item = work.only("display_key title lifecycle_state")
+    item.set("party",party.require("name")?)
+    if !duty.subject.site_id.is_empty() {
+        let site = t.get("site",duty.subject.site_id)?
+        item.set("site",site.require("name")?)
+        item.set("site_id",duty.subject.site_id)
+    }
+    item
+}
+
+priv fn named_deadline(row: Doc,term: str) -> bool {
+    if term.is_empty() { return true }
+    for key in ["party","site","display_key","title"] {
+        if std.text.lower(row.text(key)).contains(term) { return true }
+    }
+    false
+}
+
+priv fn deadline_entries(t: Tx,work: Doc,ids: Vec<str>,side: openmsp.terms.Promise,filter: DeadlineFilter,mut queue: DeadlineQueue,collect: bool)
+    fails { Fault } {
+    if filter.side is .Some(selected) && selected != side { return }
+    for id in ids {
+        let (_,duty) = read_work_duty(t,work.require("id")?,id,side)?
+        if !filter.party.is_empty() && duty.party_id != filter.party { continue }
+        if !filter.site.is_empty() && duty.subject.site_id != filter.site { continue }
+        let names = if collect || !filter.search.is_empty() { deadline_names(t,work,duty)? } else { Doc {} }
+        if !named_deadline(names,filter.search) { continue }
+        // Project from the durable cursor without writing warning events.
+        // The scheduler and the next transition still own those effects.
+        let state = duty.state
+        let _ = advance_duty(t,mut duty,state)?
+        for clock in duty.clocks {
+            let timer = clock.timer
+            if filter.metric is .Some(metric) && metric != timer.metric_kind { continue }
+            let value = deadline_signal(timer,t.now,filter.window)?
+            match side {
+                .Customer => account_deadline(mut queue.customer,value)
+                .Supplier => account_deadline(mut queue.supplier,value)
+            }
+            if !collect || !deadline_selected(value,filter.bucket) { continue }
+            let row = names.clone()
+            row.set("work_item_id",duty.work_item_id)
+            row.set("duty_id",id)
+            row.put("promise",duty.promise)
+            row.put("state",duty.state)
+            row.set("agreement_id",duty.agreement_id)
+            row.number("agreement_version",duty.agreement_version)
+            row.set("clause_id",duty.clause_id)
+            row.set("party_id",duty.party_id)
+            row.put("status",value.status)
+            row.toggle("attention",value.attention)
+            row.toggle("upcoming",value.upcoming)
+            row.toggle("business_time",!clock.calendar_id.is_empty())
+            row.put("timer",timer)
+            let key = "$id/${field("metric",timer.metric_kind).text("metric")}"
+            let due = if timer.completed_at.is_empty() { value.due } else {
+                std.u64.MAX-field("at",timer.completed_at).time("at")?
+            }
+            queue.rows.push(DeadlineItem { rank:deadline_order(value),due,key,row })
+        }
+    }
+}
+
+priv fn company_deadlines(t: Tx,filter: DeadlineFilter,collect: bool) -> DeadlineQueue fails { Fault } {
+    let queue = DeadlineQueue {}
+    for head in t.all("work_agreement") {
+        let id = head.require("id")?
+        if !filter.work.is_empty() && filter.work != id { continue }
+        let work = t.get("work_item",id)?
+        if work.text("tenant_id") != t.tenant || head.text("tenant_id") != t.tenant { fail denied() }
+        deadline_entries(t,work,head.read<Vec<str>>("customer_ids")?,.Customer,filter,mut queue,collect)?
+        deadline_entries(t,work,head.read<Vec<str>>("supplier_ids")?,.Supplier,filter,mut queue,collect)?
+    }
+    queue
+}
+
+priv fn agreement_deadlines(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let filter = deadline_filter(t,q)?
+    let queue = company_deadlines(t,filter,true)?
+    queue.rows.sort_by { a,b =>
+        if a.rank != b.rank { a.rank.cmp(b.rank) }
+        else if a.due != b.due { a.due.cmp(b.due) }
+        else { a.key.cmp(b.key) }
+    }
+    let rows: Vec<Doc> = []
+    for item in queue.rows { rows.push(item.row.clone()) }
+    let out = page("deadlines",rows,q)?
+    out.put("customer",queue.customer)
+    out.put("supplier",queue.supplier)
+    out.put("bucket",filter.bucket)
+    out.number("window_seconds",filter.window)
+    out.number("as_of",t.now)
+    out
+}
