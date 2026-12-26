@@ -1,0 +1,89 @@
+namespace openmsp
+
+priv struct SupplierDispatch {
+    priv id: str
+    priv grant: Doc
+    priv reply: Doc
+    priv request: Doc
+    priv delayed: Operation
+}
+
+priv fn delayed_dispatch(mut t: Tx,edge: bool) -> SupplierDispatch fails { Fault } {
+    let proposal = profile_scene(mut t,600,"",false,edge)?
+    let id = approved_profile(mut t,proposal)?
+    if edge { t.who = Principal { actor:"west",role:.Edge,tenant:"acme" } }
+    let method = if edge { Operation.PollEdgeTask } else { Operation.ClaimAgentAction }
+    let grant = commit_test(mut t,method,action_claim(t))?
+    let action = grant.read<Doc>("action")?
+    let reply = profile_report(id,grant)?
+    let request = action.only("connector_binding_id connector_binding_version payload_digest")
+    request.set("agent_action_id",id)
+    request.number("expected_version",action.read<u64>("version")?)
+    request.put("receipt",reply.read<Doc>("receipt")?)
+    if edge { request.set("zone","west") }
+    let name = if edge { "RecordDelayedEdgeReceipt" } else { "RecordDelayedSupplierReceipt" }
+    SupplierDispatch { id,grant,reply,request,delayed:operation(name)? }
+}
+
+priv fn refused_delayed(mut t: Tx,op: Operation,input: Doc,status: u64) -> bool {
+    let before = std.json.encode(t.data)
+    let attempt = try commit_test(mut t,op,input)
+    attempt is .Err(e) && e.status == status && before == std.json.encode(t.data)
+}
+
+test "late supplier answers survive restart as evidence only and require independent read-back" {
+    for edge in [false,true] {
+        let t = trial_tx()
+        let dispatch = delayed_dispatch(mut t,edge)?
+        let request = dispatch.request
+        let worker = t.who.clone()
+        let op = dispatch.delayed
+        let active = if edge { Operation.CompleteEdgeTask } else { Operation.ReportAgentAction }
+        let poll = if edge { Operation.PollEdgeTask } else { Operation.ClaimAgentAction }
+        assert refused_delayed(mut t,op,request,409)
+        t.now = dispatch.grant.child("action").num("leased_until")
+        assert refused_delayed(mut t,active,dispatch.reply,409)
+        let stale = request.clone()
+        stale.set("lease",dispatch.grant.require("lease")?)
+        assert refused_delayed(mut t,op,stale,400)
+        let first = commit_test(mut t,op,request)?.child("action")
+        assert first.text("status") == "REVIEW" && first.num("version") == request.num("expected_version")+1
+        let row = t.get("action",dispatch.id)?
+        assert !row.has("receipt") && !row.has("lease_hash") && !row.has("completed_at")
+        assert row.child("delayed_receipt").child("receipt").child("profile").text("revision") == "rev-20"
+        assert !commit_test(mut t,poll,action_claim(t))?.flag("has_action")
+        let snapshot = std.json.encode(t.data)
+        t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("reopen supplier receipt")
+        t.now += 1
+        assert commit_test(mut t,op,request)?.child("action").ordered() == first.ordered()
+        assert std.json.encode(t.data) == snapshot
+        let conflict_input = request.clone()
+        let other = conflict_input.child("receipt")
+        other.set("evidence_reference","supplier/change/29")
+        conflict_input.put("receipt",other)
+        assert refused_delayed(mut t,op,conflict_input,409)
+        t.who = Principal { actor:"reviewer",role:.Admin,tenant:"acme" }
+        let view = commit_test(mut t,.ListAgentActions,field("status","REVIEW"))?.items("actions")[0]
+        let page = supplier_verification(supplier_view(t),view)?.into_str()
+        assert page.contains("Delayed supplier report") && page.contains("supplier/change/28")
+        assert page.contains("rev-20") && page.contains("Record outcome")
+        assert !view.has("lease_hash") && !view.has("delayed_fingerprint") && !page.contains(dispatch.grant.require("lease")?)
+        let form = settlement_fields(view)?
+        let decision = supplier_result_input(form)?
+        let wrong = decision.clone()
+        wrong.put("receipt",request.child("receipt"))
+        assert refused_delayed(mut t,.ReconcileAgentAction,wrong,400)
+        wrong.put("receipt",decision.child("receipt"))
+        wrong.number("expected_version",request.num("expected_version"))
+        assert refused_delayed(mut t,.ReconcileAgentAction,wrong,409)
+        t.who.actor = worker.actor.clone()
+        assert refused_delayed(mut t,.ReconcileAgentAction,decision,403)
+        t.who.actor = "reviewer"
+        assert settle_supplier_form(mut t,form)?.child("action").text("status") == "SUCCEEDED"
+        let confirmed = t.get("action",dispatch.id)?
+        assert confirmed.child("receipt").text("evidence_reference") == "supplier/record/28"
+        assert row.child("delayed_receipt").ordered() == confirmed.child("delayed_receipt").ordered()
+        t.who = worker
+        assert refused_delayed(mut t,op,request,409)
+    }
+}
