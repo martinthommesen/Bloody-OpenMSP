@@ -4,8 +4,10 @@ A warehouse uses two carriers. One circuit supports the trading floor on its own
 
 ## Enroll a delivery
 
+In **Services**, select the delivery and open **Response settings**. Choose a recovery hold and explain the change. Select **Review monitoring** and check the current evidence before saving. Changing monitoring can suspend automatic actions until an owner reviews the policy. To complete the same task through the API, follow the steps below.
+
 1. As a company administrator or provider owner, check the enrolled monitors, active company sites, installed equipment and required capacity. Verify the current delivery and its dependency versions. Inspect `EvaluateServiceMap` and confirm that each expected path has evidence.
-2. Call [ConfigureServiceResponse](reference/impacts.md#configureserviceresponse) with the current site and delivery IDs, `service_version`, `enabled: true`, a reason and the required recovery interval. Use `expected_version: 0` for a first enrollment. Use the response version from `ListServiceResponses` for a change.
+2. Call [PreviewServiceResponse](reference/impacts.md#previewserviceresponse) with the current site and delivery IDs, `service_version`, `enabled: true`, a reason and the required recovery interval. Use `expected_version: 0` for a first enrollment. Use the response version from `ListServiceResponses` for a change. Inspect the projected impact and any required policy review. Call [ConfigureServiceResponse](reference/impacts.md#configureserviceresponse) with the same fields, the returned `review_token` and a new idempotency key.
 3. Call `AssessServiceImpacts` to assess current evidence. Use a new idempotency key for each distinct write. Reuse the original key and input to recover the response after a lost reply.
 4. Keep [worker timers](worker.md) running. The worker assesses every enrolled delivery on `Tick`, even if a missing or expired feed sends nothing. An accepted, nonduplicate local monitor snapshot immediately evaluates affected deliveries in the same transaction. This captures short failures between worker cycles. An external supply is assessed on the next customer cycle.
 
