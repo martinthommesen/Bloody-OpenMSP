@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv struct EndpointModel { priv router: http.Router }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RouteOutcome { Matched, Missing, WrongMethod }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EndpointCase {
+    priv endpoint: WebEndpoint
+    priv outcome: RouteOutcome = .Matched
+}
+
+impl verify.Named<RouteOutcome> for EndpointModel {
+    fn action_name(_m: Self,a: RouteOutcome) -> str { std.text.show(a) }
+}
+
+// Derive the expected audience and metric from public paths independently
+// of the handler. Keep user input out of both classifications.
+priv fn public_contract(path: str) -> (CapacitySource,openmsp.observability.Surface) {
+    if path.starts_with("/rpc/") { return (.Credential,.Rpc) }
+    if path.starts_with("/scim/") { return (.Credential,.Scim) }
+    if path.starts_with("/objects/") { return (.Credential,.Objects) }
+    if path.starts_with("/ingest/") { return (.Credential,.Events) }
+    if path.starts_with("/openapi/") || path.starts_with("/tmf-api/schema/") { return (.Guest,.Schema) }
+    if path.starts_with("/tmf-api/") { return (.Credential,.Tmf) }
+    if path == "/healthz" || path == "/livez" || path == "/readyz" { return (.Guest,.Probe) }
+    if path == "/login" { return (.Guest,.Workspace) }
+    (.Session,.Workspace)
+}
+
+priv fn endpoint_agrees(router: http.Router,s: EndpointCase) -> bool {
+    let id = s.endpoint.index().to_u32()
+    let status: u16 = match s.outcome { .Matched => 200, .Missing => 404, .WrongMethod => 405 }
+    let endpoint = web_endpoint(id,status)
+    if s.outcome != .Matched {
+        return endpoint.is_none() && request_surface(endpoint) == .Unmatched && capacity_source(endpoint) == .Session
+    }
+    if endpoint != .Some(s.endpoint) { return false }
+    let (method,path,_) = web_route(s.endpoint)
+    let pattern = router.route_pattern(id) ?? return false
+    let policy = router.policy(id) ?? return false
+    let expected: Option<u64> = if path == "/files" { .Some(MAX_UPLOAD_FORM) } else { .None }
+    if pattern != path || policy.max_body != expected { return false }
+    let hit = http.Hit { index:0,params:[],query:"" }
+    let .Some { index } = router.resolve(method,path,"",mut hit) else { return false }
+    let (source,group) = public_contract(path)
+    index == id.to_u64() && capacity_source(endpoint) == source && request_surface(endpoint) == group
+}
+
+impl verify.Model<EndpointCase,RouteOutcome> for EndpointModel {
+    fn init(_m: Self,mut out: Vec<EndpointCase>) {
+        for endpoint in WebEndpoint.values() { out.push(EndpointCase { endpoint }) }
+    }
+    fn actions(_m: Self,s: EndpointCase,mut out: Vec<RouteOutcome>) {
+        if s.outcome == .Matched { out.push(.Missing); out.push(.WrongMethod) }
+        else { out.push(.Matched) }
+    }
+    fn step(_m: Self,s: EndpointCase,a: RouteOutcome) -> Option<EndpointCase> {
+        .Some(EndpointCase { endpoint:s.endpoint,outcome:a })
+    }
+    fn check(m: Self,s: EndpointCase,mut failures: Vec<verify.FailureId>) {
+        if !endpoint_agrees(m.router,s) {
+            failures.push(verify.FailureId.invariant("HTTP endpoint",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: each registered HTTP endpoint has an unambiguous handler, capacity rule and metric" {
+    let b = http.RouterBuilder.new()
+    register_endpoints(mut b)?
+    let router = b.compile()?
+    let n = WebEndpoint.count()
+    assert n > 0 && router.len() == n
+    assert web_endpoint(http.NO_ROUTE,0).is_none() && web_endpoint(n.to_u32(),200).is_none()
+    let spec = verify.spec<EndpointModel,EndpointCase,RouteOutcome>(EndpointModel { router })
+    let run = spec.try_explore(.{ name:"HTTP endpoints",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == n*3 && run.space.generated_edges() == n*4
+}
