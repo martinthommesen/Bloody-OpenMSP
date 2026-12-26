@@ -36,6 +36,8 @@ Replace each sample identifier, version and date with current values from your s
 
 One site has one open plan at a time. An approved swap changes the signed manifest. Start the next plan with the resulting revisions. Stock is not reserved by the proposal. A stock movement or change to the installation invalidates the reviewed pair.
 
+A [service resource](service-map.md) attached to the old unit is part of the plan. Changing the resource or monitor profile after approval requires a new review. After an exact match, the resource points at the new unit and keeps the same dependencies. Its health is unknown until a later observation arrives. An old reading cannot clear an outage on the new unit.
+
 ## Review the exact pair
 
 A different customer reviewer must hold both `APPROVE` and `SIGN_OFF` at this site. Read [ListAssetReplacements](reference/replacements.md#listassetreplacements). Check the notice, dates and both model descriptions. The opaque unit references distinguish units of the same model without sharing serials or stock records. Confirm the two references with the provider before approving.
