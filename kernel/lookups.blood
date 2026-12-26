@@ -1,0 +1,98 @@
+namespace openmsp
+
+/// These secondary keys live inside the same authenticated partition as the
+/// rows. Every hit is still subject to the current caller's visibility rules.
+@derive(Eq,std.Json)
+priv struct Lookups {
+    priv work: Map<str,str> = Map.new()
+    priv overrides: Map<str,str> = Map.new()
+    priv subjects: Map<str,Vec<str>> = Map.new()
+    priv editions: Map<str,EditionHead> = Map.new()
+    priv published: u64 = 0
+}
+
+@derive(Eq,std.Json)
+priv struct EditionHead {
+    priv id: str
+    priv major: u64
+    priv minor: u64
+    priv position: u64
+}
+
+priv fn preferred_edition(a: EditionHead,b: EditionHead) -> bool {
+    if a.major != b.major { return a.major > b.major }
+    if a.minor != b.minor { return a.minor > b.minor }
+    // Shared and tenant editions may have the same version. Preserve the
+    // provider directory's insertion order for that tie.
+    a.position < b.position
+}
+
+priv fn edition_slot(owner: str,key: str,major: u64) -> str { encode_parts([owner.clone(),key.clone(),"$major"]) }
+
+priv fn override_slot(key: str,major: u64) -> str { encode_parts([key.clone(),"$major"]) }
+
+priv fn index_edition(mut index: Lookups,row: Doc) {
+    if row.text("status") != "PUBLISHED" { return }
+    let head = EditionHead {
+        id:row.text("id"),major:row.num("major_version"),minor:row.num("minor_version"),position:index.published
+    }
+    index.published += 1
+    // Major zero denotes the current edition across all published series.
+    for series in [0u64,head.major] {
+        let slot = edition_slot(row.text("owner_tenant_id"),row.text("key"),series)
+        if index.editions.get_view(slot) is .Some(old) && preferred_edition(old,head) { continue }
+        index.editions.insert(slot,head.clone())
+    }
+}
+
+priv fn index_row(mut index: Lookups,kind: str,row: Doc) {
+    match kind {
+        "work_item" => index.work.insert(row.text("display_key"),row.text("id"))
+        "override" => index.overrides.insert(override_slot(row.text("blueprint_key"),row.num("compatible_major_version")),row.text("id"))
+        "blueprint" => index_edition(mut index,row)
+        "node" | "assertion" => {
+            if kind == "assertion" && row.has("predicate") { return }
+            // A digest names a bucket, never an identity. Keep every fact
+            // for the subject in the same order as the full projection.
+            let sid = row.text(if kind == "node" { "sid_uri" } else { "subject_uri" })
+            let key = digest(sid)
+            let keys = index.subjects.remove(key) ?? []
+            keys.push("$kind/${row.text("id")}")
+            index.subjects.insert(key,keys)
+        }
+        _ => {}
+    }
+}
+
+priv fn lookup_kind(kind: str) -> bool {
+    among(kind,"work_item override blueprint node assertion")
+}
+
+priv fn rebuilt_lookups(data: Partition) -> Lookups {
+    let index = Lookups {}
+    for key in data.rows.keys_view() {
+        let parts = std.text.split_once(key,"/") ?? continue
+        if !lookup_kind(parts.before) { continue }
+        if data.rows.get_view(key) is .Some(row) { index_row(mut index,parts.before,row) }
+    }
+    index
+}
+
+/// Work keys, override series, node SIDs and recorded facts are immutable.
+/// Publication can promote an old draft or retire a current winner. Rebuild
+/// on those changes and deletions to recover the next eligible candidate.
+priv fn put_row(mut data: Partition,kind: str,id: str,row: Doc) {
+    let key = "$kind/$id"
+    let refresh = false
+    if lookup_kind(kind) {
+        if data.rows.contains(key) { refresh = kind == "blueprint" }
+        else { index_row(mut data.lookups,kind,row) }
+    }
+    data.rows.insert(key,row.clone())
+    if refresh { data.lookups = rebuilt_lookups(data) }
+}
+
+priv fn drop_row(mut data: Partition,kind: str,id: str) {
+    let _ = data.rows.shift_remove("$kind/$id")
+    if lookup_kind(kind) { data.lookups = rebuilt_lookups(data) }
+}

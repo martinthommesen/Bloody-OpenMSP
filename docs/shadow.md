@@ -4,7 +4,7 @@ Use a parallel comparison to check whether two collectors report the same servic
 
 **A passing report describes one bounded exercise. No comparison or review switches production traffic, suppresses alerts or changes a monitor.** See the [service plan](service-platform.md#before-any-monitoring-cutover) for the evidence needed outside this workflow.
 
-Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Format v21 groups evidence by entity, lane and interval range. The store rejects earlier formats even when no comparisons have been recorded. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
+Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Format v22 includes authenticated [lookup indexes](../kernel/lookups.blood) in each partition. It keeps evidence grouped by entity, lane and interval range. The store rejects earlier formats even when no comparisons have been recorded. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
 
 Use [Parallel runs](shadow-workspace.md) for the browser workflow. The examples below use typed commands and the same evidence and review rules.
 

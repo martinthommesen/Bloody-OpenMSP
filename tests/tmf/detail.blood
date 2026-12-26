@@ -1,0 +1,179 @@
+namespace openmsp
+
+/// A transaction reads the wall clock once after pinning the snapshot.
+/// Count those reads without substituting a list or detail implementation.
+priv layer SnapshotCounter(calls: std.sync.Atomic<u64>): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        let _ = calls.fetch_add(1,.Relaxed)
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+priv fn scoped_inventory(s: Server,tenant: str,count: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let rows: Vec<Doc> = []
+    for i in 0..count {
+        let sid = if i == 0 { "site/first" } else { "site-$i" }
+        rows.push(inventory_link_node(sid,"$tenant $i"))
+    }
+    let q = field("tenant_id",tenant)
+    q.put("assertions",rows)
+    let owner = Principal { role:.Owner,tenant:"*",actor:"operator" }
+    let _ = run_command(s.path,s.secret,owner,.IngestAssertions,q)?
+}
+
+priv fn inspect_inventory(tenant: str,count: u64,calls: std.sync.Atomic<u64>)
+    needs { http.App,std.test.Asserts } fails { std.json.Bad,std.Malformed,Fault } {
+    let list = "$RESOURCE_LINKS?tenantId=$tenant&limit=1"
+    for offset in [0u64,count-1] {
+        calls.store(0,.Relaxed)
+        let page = exchange(http.TestReq.get("$list&offset=$offset"),200)
+        assert calls.load(.Relaxed) == 1
+        assert (page.header("X-Total-Count") ?? "") == "$count" && page.header("X-Result-Count") == .Some("1")
+        let rows = page.json<Vec<Doc>>()?
+        assert rows.len() == 1 && rows[0].text("name") == "$tenant $offset"
+        let row = rows[0]
+        let path = "${row.require("href")?}?tenantId=$tenant"
+        calls.store(0,.Relaxed)
+        let detail = exchange(http.TestReq.get(path),200)
+        assert calls.load(.Relaxed) == 1
+        assert detail.json<Doc>()?.ordered() == row.ordered()
+        let tag = "\"0-${digest(std.json.encode(row))}\""
+        assert detail.header("ETag") == .Some(tag.clone())
+        calls.store(0,.Relaxed)
+        let cached = exchange(http.TestReq.get(path).header("If-None-Match","W/$tag"),304)
+        assert cached.header("ETag") == .Some(tag) && calls.load(.Relaxed) == 1
+    }
+    calls.store(0,.Relaxed)
+    let missing = http.TestReq.get("$RESOURCE_LINKS/absent?tenantId=$tenant").header("If-None-Match","*")
+    assert exchange(move missing,404).header("ETag").is_none()
+    assert calls.load(.Relaxed) == 1
+}
+
+priv fn inspect_companies(s: Server,calls: std.sync.Atomic<u64>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { std.json.Bad,std.Malformed,Fault } {
+    provide { SnapshotCounter(calls),Web(s.clone()) } {
+        inspect_inventory("other",3,calls)?
+        inspect_inventory("acme",TMF_PAGE_MAX+1,calls)?
+    }
+}
+
+test "first, last and absent TMF resources each need one snapshot across company and page boundaries" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/detail.db")?
+        let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"other","display_name":"Other"}"#)?)?
+        scoped_inventory(s,"acme",TMF_PAGE_MAX+1)?
+        scoped_inventory(s,"other",3)?
+        for tenant in ["acme","other"] {
+            let data = order_storage(s,tenant)?
+            let last = if tenant == "acme" { TMF_PAGE_MAX } else { 2u64 }
+            assert data.lookups.subjects.len() == last+1
+            assert inventory_rows(data,digest("site/first")).len() == 1
+            assert inventory_rows(data,digest("site-$last")).len() == 1
+            assert inventory_rows(data,digest("absent")).is_empty()
+        }
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        inspect_companies(s,calls)?
+    }
+}
+
+test "a TMF inventory alias resolves to the authorized canonical link and entity tag" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/alias.db")?
+        scoped_inventory(s,"acme",1)?
+        let alias = field("alias_uri","lobby")
+        alias.set("canonical_sid_uri","site/first")
+        let _ = test_owner(s,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[alias]))?
+        provide { Web(move s) } {
+            let canonical = "$RESOURCE_LINKS/${inventory_selector("site/first")}"
+            let direct = exchange(http.TestReq.get("$canonical?tenantId=acme"),200)
+            let path = "$RESOURCE_LINKS/lobby?tenantId=acme"
+            let indirect = exchange(http.TestReq.get(path),200)
+            assert indirect.json<Doc>()?.ordered() == direct.json<Doc>()?.ordered()
+            assert indirect.header("Location") == .Some(canonical) && indirect.header("ETag") == direct.header("ETag")
+            let _ = exchange(http.TestReq.get("$SERVICE_LINKS/lobby?tenantId=acme").header("If-None-Match","*"),404)
+        }
+    }
+}
+
+priv fn inspect_work_links(s: Server,calls: std.sync.Atomic<u64>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { std.json.Bad,std.Malformed,Fault } {
+    provide { SnapshotCounter(calls),Web(s.clone()) } {
+        for kind in ["TROUBLE_TICKET","PROBLEM"] {
+            let create = field("kind",kind)
+            create.set("title","Shared evidence")
+            let work = test_owner(s,.CreateWorkItem,create)?.child("work_item")
+            let key = work.require("display_key")?
+            let id = work.require("id")?
+            let problem = "/tmf-api/serviceProblemManagement/v5/serviceProblem"
+            let base = if kind == "PROBLEM" { problem.clone() } else { TICKET_API }
+            let other = if kind == "PROBLEM" { TICKET_API } else { problem.clone() }
+            let data = order_storage(s)?
+            assert (data.lookups.work.get(key) ?? "") == id
+            let page = exchange(http.TestReq.get("$base?tenantId=acme"),200).json<Vec<Doc>>()?
+            assert page.len() == 1 && page[0].text("id") == id
+            for selector in [id.clone(),key.clone()] {
+                let path = "$base/$selector?tenantId=acme"
+                calls.store(0,.Relaxed)
+                let got = exchange(http.TestReq.get(path),200)
+                assert calls.load(.Relaxed) == 1 && got.json<Doc>()?.ordered() == page[0].ordered()
+                let etag = (got.header("ETag") ?? fail missing("tag")).to_owned()
+                let cached = exchange(http.TestReq.get(path).header("If-None-Match",etag),304)
+                assert cached.body_text()?.is_empty()
+                // A requester cannot enter the problem API. Ticket
+                // visibility is evaluated inside a tenant snapshot.
+                let refusal = if kind == "PROBLEM" { 403u16 } else { 404 }
+                let denied = exchange(http.TestReq.get(path).header("If-None-Match",etag),refusal,TEST_CLIENT)
+                assert denied.header("ETag").is_none()
+                let wrong = http.TestReq.get("$other/$selector?tenantId=acme").header("If-None-Match","*")
+                assert exchange(move wrong,404).header("ETag").is_none()
+                assert calls.load(.Relaxed) == (if kind == "PROBLEM" { 3u64 } else { 4 })
+            }
+        }
+    }
+}
+
+test "display and internal keys agree for tickets and problems after visibility and kind checks" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/work.db")?
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        inspect_work_links(s,calls)?
+    }
+}
+
+test "catalog edition promotion, retirement and equal version precedence survive a reopened directory" {
+    let t = trial_tx()
+    let shared = field("id","shared")
+    shared.set("key","vpn")
+    shared.number("major_version",2)
+    shared.number("minor_version",3)
+    shared.set("status","DRAFT")
+    put_row(mut t.directory,"blueprint","shared",shared)
+    let local = shared.clone()
+    local.set("id","local")
+    local.set("owner_tenant_id","acme")
+    local.set("status","PUBLISHED")
+    put_row(mut t.directory,"blueprint","local",local)
+    assert blueprint(t,"vpn",.KeyOrId)?.text("id") == "local"
+    shared.set("status","PUBLISHED")
+    put_row(mut t.directory,"blueprint","shared",shared)
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory))?
+    assert blueprint(t,"vpn",.PublishedMajor(2))?.text("id") == "shared"
+    shared.set("status","DEPRECATED")
+    put_row(mut t.directory,"blueprint","shared",shared)
+    assert blueprint(t,"vpn",.KeyOrId)?.text("id") == "local"
+    drop_row(mut t.directory,"blueprint","local")
+    assert (try blueprint(t,"vpn",.KeyOrId)).is_err()
+    assert t.directory.lookups == rebuilt_lookups(t.directory)
+}
+
+test "the store review checks authenticated secondary keys against the journal's current rows" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.IngestAssertions,field<Vec<Doc>>("assertions",[inventory_link_node("a/b","Lobby")]))?
+    let _ = verify_live_rows(t)?
+    t.data.lookups = Lookups {}
+    assert (try verify_live_rows(t)) is .Err(e) && e.status == 409
+}
