@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReplacementFormModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReplacementFormCase {
+    Confirm, Revise, NoConsent, NoCsrf, NewSession, OtherBuyer,
+    OtherSite, OtherKey, OtherPurpose, ChangedBody, AlteredPayload, Suspended,
+    Cancelled, Repriced, Withdrawn, Superseded
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReplacementFormState {
+    priv prices: bool = false
+    priv attempt: ReplacementFormCase = .Confirm
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReplacementFormStep { TogglePrices, SetAttempt(ReplacementFormCase) }
+
+impl verify.Named<ReplacementFormStep> for ReplacementFormModel {
+    fn action_name(_m: Self,a: ReplacementFormStep) -> str { std.text.show(a) }
+}
+
+priv fn replacement_form_scenario(s: ReplacementFormState) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = desk_server()?
+    let offer = test_reviewed_offering(server,cold_room_offer(server)?)?.child("offering")
+    let site = offer.require("site_id")?
+    let other = site_input("","annex")
+    other.set("idempotency_key","other-site")
+    let annex = test_owner(server,.RegisterSite,other)?.child("site").require("id")?
+    let _ = purchase_grant(server,site,"peer",.Requester,["VIEW","ORDER"])?
+    if s.prices { let _ = purchase_grant(server,site,"client",.Requester,["VIEW","SUBSCRIPTIONS"])? }
+    let input = storefront_request(offer)?
+    input.put("values",field("storage",field("temperature","-18")))
+    let old = order_actor(server,.Requester,"client",.PlaceSiteOrder,input)?.child("order")
+    let path = purchase_link(site,"orders",old.require("id")?)
+    let published = renamed_room_offer(server,offer)?
+    provide { Web(server.clone()) } {
+        let buyer = desk_login(TEST_CLIENT)?
+        let editor = visit("$path&goal=replace",buyer).body_text()?
+        let fields = purchase_form(editor,"preview_site_order_replacement","offering_version item.0")?
+        let form = "$fields&quantity=4&value.0.temperature=-15&reason=Additional+capacity"
+        let before = std.json.encode(order_storage(server)?)
+        let page = purchase_post(buyer,form).body_text()?
+        if before != std.json.encode(order_storage(server)?) || editor.contains("NOK") != s.prices ||
+            page.contains("NOK") != s.prices || !page.contains("Cold room plus") || !page.contains("Additional capacity") { return false }
+        let command = publication_confirmation(page,"replace_site_order")?
+        let session = buyer.clone()
+        let expected: u16 = 403
+        match s.attempt {
+            .Confirm => expected = 303
+            .Revise => { command = command.replace("confirm=on","edit=draft"); expected = 200 }
+            .NoConsent => { command = command.replace("&confirm=on",""); expected = 400 }
+            .NoCsrf => command = command.replace("csrf=","csrf=wrong")
+            .NewSession | .OtherBuyer => {
+                session = desk_login(if s.attempt == .NewSession { TEST_CLIENT } else { "peer" })?
+                let fresh = hidden_value(visit(purchase_link(site),session).body_text()?,"csrf")?
+                command = command.replace(hidden_value(page,"csrf")?,fresh)
+            }
+            .OtherSite => command = command.replace("site=$site","site=$annex")
+            .OtherKey => command = command.replace("action_key=","action_key=stale")
+            .OtherPurpose => command = command.replace("replace_site_order","publish_site_offer")
+            .ChangedBody => { command.push("&quantity=5"); expected = 400 }
+            .AlteredPayload => command = command.replace("review=","review=other")
+            .Suspended => pause_cold_room(server,published,true)?
+            .Cancelled => {
+                let _ = order_actor(server,.Requester,"client",.CancelSiteOrder,storefront_cancel(old)?)?
+                expected = 409
+            }
+            .Repriced | .Withdrawn => {
+                let event: PurchaseEdit = if s.attempt == .Withdrawn { .Withdrawn } else { .PriceChanged }
+                let _ = edited_purchase(server,published,"","",event)?
+                expected = 409
+            }
+            .Superseded => {
+                if purchase_post(buyer,command).status != 303 { return false }
+                expected = 303
+            }
+        }
+        let stored = std.json.encode(order_storage(server)?)
+        let reply = purchase_post(session,command)
+        if reply.status != expected { return false }
+        if s.attempt == .Revise && !reply.body_text()?.contains("value='-15'") { return false }
+        let after = order_storage(server)?
+        if s.attempt != .Confirm { return stored == std.json.encode(after) }
+        after.all("site_order").len() == 2 && after.all("work_item").is_empty() && after.all("commercial_subscription").is_empty()
+    }
+}
+
+impl verify.Model<ReplacementFormState,ReplacementFormStep> for ReplacementFormModel {
+    fn init(_m: Self,mut out: Vec<ReplacementFormState>) { out.push(ReplacementFormState {}) }
+    fn actions(_m: Self,_s: ReplacementFormState,mut out: Vec<ReplacementFormStep>) {
+        out.push(.TogglePrices)
+        for value in ReplacementFormCase.values() { out.push(.SetAttempt(value)) }
+    }
+    fn step(_m: Self,s: ReplacementFormState,a: ReplacementFormStep) -> Option<ReplacementFormState> {
+        let next = s
+        match a {
+            .TogglePrices => next.prices = !s.prices
+            .SetAttempt(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReplacementFormState,mut broken: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(774)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            replacement_form_scenario(s) ?? false
+        }
+        if !ok { broken.push(verify.FailureId.invariant("ReplacementForm",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: signed order replacements require a matching site, session, buyer and live review through confirmation" {
+    let spec = verify.spec<ReplacementFormModel,ReplacementFormState,ReplacementFormStep>(ReplacementFormModel {})
+    let run = spec.try_explore(.{ name:"ReplacementForm",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 544
+}
