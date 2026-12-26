@@ -60,7 +60,9 @@ Supply `outage_id` to page through private coordinator claims, handoffs, evidenc
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-In one receiving company, send `offer_id` for a current connection. The owner needs independent access to this company. Read the fresh signal and a page of dependent services. Check `health` separately from the latest active `impact` and its recorded `action`. A read never issues a case or notice.
+In one receiving company, send `offer_id` for a current connection. The owner needs independent access to this company. Read `signal`, `as_of` (Unix seconds) and a page of dependent `services` on active paths. Check `health` separately from the latest active `impact` and its recorded `action`. A read never issues a case or notice.
+
+`summary` covers all services on this connection before paging. Each contributes once to `services` and one of `healthy`, `reduced`, `unknown`, `impaired` or `failed`. `monitored` counts enabled service response policies. `impacts` counts active assessments and includes `uncertain` and `verifying`. `cases` and `notices` count services with recorded links from these assessments. They establish neither cause nor receipt of a notification. A service can appear under more than one connection.
 
 ## ClaimSharedOutage
 
