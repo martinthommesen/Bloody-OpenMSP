@@ -32,19 +32,19 @@ Supply `impact_id` and optional `page`. Returns the latest `action`, the newest 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply an active `site_id` with view and support rights. Optionally filter by `service_id` or continue with `page`. Returns `cases` with origin, reference, service label, initial impact or subject, status and dates. Private reports are limited to the reporter in their original role and authorized provider staff. Visibility applies before pagination.
+Supply an active `site_id` with view and support rights. Use `service_id`, `state` and `page` to narrow results. `state` takes `ALL` (default), `ACTIVE`, `CLOSED` or `NEEDS_REPLY`. The last selects open customer reports whose latest message came from the reporter. Returns `cases` with origin, reference, service label, initial impact or subject, status and dates. Private reports are limited to the reporter in their original role and authorized provider staff. Visibility applies before pagination.
 
 ## GetServiceCase
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and a visible `case_id` from `ListServiceCases`. Requires site view and support. Returns `case`, customer `deadlines` and `messages` newest first. Continue with `page`. Provider staff also see `work_item_id`, `work_version` and any resolution evidence. Resource paths and supplier clocks stay private.
+Supply `site_id` and a visible `case_id` from `ListServiceCases`. Requires site view and support. Returns `case`, customer `deadlines` and `messages` newest first. Continue with `page`. Provider staff also see `work_item_id`, `work_version`, eligible `work_states` for staff transitions and any resolution evidence. Resource paths and supplier clocks stay private.
 
 ## ListServiceNotices
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply an active `site_id` with view rights. Optionally filter by `service_id` or continue with `page`. Returns `notices` newest first. Each carries a service, `kind` and creation time. An `acknowledged_at` belongs to this principal.
+Supply an active `site_id` with view rights. Optionally filter by `service_id` or `unread: true` before pagination with `page`. Returns `notices` newest first. Each carries a service, `kind` and creation time. An `acknowledged_at` belongs to this principal.
 
 ## AcknowledgeServiceNotice
 
