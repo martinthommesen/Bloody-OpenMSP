@@ -1,0 +1,97 @@
+namespace openmsp
+
+priv fn shadow_traces(t: Tx,row: Doc,plan: openmsp.shadow.Plan,bounds: openmsp.shadow.Schedule)
+    -> Vec<openmsp.shadow.Trace> fails { Fault } {
+    let site = t.get("site",plan.site_id)?
+    let id = row.require("id")?
+    let epoch = row.read<u64>("collection_epoch")?
+    let traces: Vec<openmsp.shadow.Trace> = []
+    for i in 0..plan.entities.len() {
+        let entity = plan.entities[i]
+        let valid = shadow_eligibility(t,site,epoch,entity,plan.policy.interval_secs)?
+        let trace = openmsp.shadow.Trace { entity_key:entity.key.clone(),eligibility:valid,intervals:[] }
+        for index in 0..bounds.intervals {
+            trace.intervals.push(shadow_interval(t,id,i,index)?)
+        }
+        traces.push(trace)
+    }
+    traces
+}
+
+/// A closed window produces a single immutable report, including missing
+/// cells and invalidated bindings. Nothing in a request supplies a verdict.
+priv fn seal_comparison(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"comparison_id expected_version")?
+    let id = q.require("comparison_id")?
+    let row = t.get("shadow_comparison",id)?
+    service_revision(row,q)?
+    if row.read<ComparisonStatus>("status")? != .Collecting { fail conflict("comparison sealed") }
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    if shadow_contributor(plan,t.who.actor) { fail denied() }
+    let bounds = openmsp.shadow.schedule(plan) catch { e => fail shadow_fault(e) }
+    if t.now < bounds.close_at { fail shadow_fault(.Incomplete) }
+    let traces = shadow_traces(t,row,plan,bounds)?
+    let assessment = openmsp.shadow.assess(plan,traces,t.now) catch { e => fail shadow_fault(e) }
+    let report = field("comparison_id",id)
+    report.set("sealed_by",t.who.actor)
+    report.put("assessment",assessment)
+    let frozen = t.add("shadow_report",report)
+    row.set("report_id",frozen.require("id")?)
+    row.put("status",ComparisonStatus.Sealed)
+    row.put("verdict",assessment.verdict)
+    let result = field("comparison",t.save("shadow_comparison",id,row))
+    result.put("report",frozen)
+    result
+}
+
+priv fn evidence_reference(text: str) -> bool {
+    if text.is_empty() || text.len() > 160 || !std.text.is_ascii_alnum(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '_' && c != '-' && c != '.' && c != '/' { return false }
+    }
+    true
+}
+
+/// Review records how the evidence was handled. A later change of source
+/// or site can require investigation without rewriting the sealed facts.
+priv fn review_shadow(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"comparison_id expected_version report_id disposition reason evidence_reference")?
+    let id = q.require("comparison_id")?
+    let row = t.get("shadow_comparison",id)?
+    service_revision(row,q)?
+    if row.read<ComparisonStatus>("status")? != .Sealed || row.require("report_id")? != q.text("report_id") {
+        fail conflict("select the sealed report awaiting review")
+    }
+    let report = t.get("shadow_report",row.require("report_id")?)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    if report.require("comparison_id")? != id || report.require("sealed_by")? == t.who.actor ||
+        row.require("opened_by")? == t.who.actor || shadow_contributor(plan,t.who.actor) { fail denied() }
+    let decision = q.read<EvidenceDecision>("disposition")?
+    let outcome = report.read<openmsp.shadow.Report>("assessment")?
+    if t.now < outcome.finalized_at { fail conflict("report time is ahead of the server clock") }
+    if decision == .Confirm {
+        if outcome.verdict != .Passed { fail conflict("investigate discrepancies before a new comparison") }
+        let site = t.get("site",plan.site_id)?
+        for entity in plan.entities {
+            if shadow_eligibility(t,site,row.read<u64>("collection_epoch")?,entity,plan.policy.interval_secs)? != .Current {
+                fail conflict("the comparison scope changed")
+            }
+        }
+    }
+    let reason = directory_label(q.require("reason")?)?
+    let reference = q.text("evidence_reference")
+    if !evidence_reference(reference) { fail invalid("supply a bounded evidence reference") }
+    let review = field("comparison_id",id)
+    review.set("report_id",report.require("id")?)
+    review.set("reviewed_by",t.who.actor)
+    review.set("reason",tokenize(t,reason))
+    review.set("evidence_reference",reference)
+    review.put("disposition",decision)
+    let saved = t.add("shadow_review",review)
+    row.set("review_id",saved.require("id")?)
+    row.put("status",ComparisonStatus.Reviewed)
+    let result = field("comparison",t.save("shadow_comparison",id,row))
+    result.put("review",saved)
+    result
+}

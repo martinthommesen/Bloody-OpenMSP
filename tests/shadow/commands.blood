@@ -1,0 +1,109 @@
+namespace openmsp
+
+test "paired monitoring captures real native alerts and preserves the sealed result through independent review" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    assert row.text("status") == "COLLECTING" && row.num("version") == 1
+    assert (try scoped_call(mut t,"SealShadowComparison",shadow_revision(row))).is_err()
+    paired_stream(mut t,row)?
+    t.now -= 1
+    assert (try scoped_call(mut t,"SealShadowComparison",shadow_revision(row))).is_err()
+    t.now += 1
+    let closed = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?
+    let frozen = closed.child("report")
+    let result = frozen.read<openmsp.shadow.Report>("assessment")?
+    assert result.verdict == .Passed && result.assessments[0].coverage_bps == 10000
+    assert result.assessments[0].candidate.impaired == 2 && result.assessments[0].detection.matched == 1
+    let current = closed.child("comparison")
+    assert current.text("status") == "SEALED" && current.text("report_id") == frozen.text("id")
+    let q = shadow_decision(current,"CONFIRM")
+    let seq = t.seq()
+    assert (try scoped_call(mut t,"ReviewShadowReport",q)).is_err()
+    assert (try scoped_call(mut t,"SealShadowComparison",shadow_revision(row))).is_err()
+    assert t.seq() == seq
+    t.who = Principal { actor:"reviewer",role:.Operator,tenant:"acme" }
+    q.set("idempotency_key","review-evidence")
+    let reviewed = scoped_call(mut t,"ReviewShadowReport",q)?
+    assert reviewed.child("comparison").text("status") == "REVIEWED"
+    assert reviewed.child("review").text("reviewed_by") == "reviewer"
+    let before = t.seq()
+    assert scoped_call(mut t,"ReviewShadowReport",q)?.ordered() == reviewed.ordered()
+    let query = comparison_query(row)
+    query.set("entity_key","cooler")
+    let detail = scoped_call(mut t,"GetShadowComparison",query)?
+    assert detail.child("report").ordered() == frozen.ordered() && detail.items("intervals").len() == 5
+    let event = detail.items("intervals")[2].child("candidate").child("reading")
+    assert event.text("signal") == "IMPAIRED" && event.text("notice") == "RAISED"
+    let list = scoped_call(mut t,"ListShadowComparisons",field("status","REVIEWED"))?
+    assert list.items("comparisons").len() == 1 && t.seq() == before
+}
+
+test "a reviewer cannot certify a gap or rewrite a frozen result" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    t.now += 27
+    let result = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?
+    let current = result.child("comparison")
+    let frozen = result.child("report")
+    let report = frozen.read<openmsp.shadow.Report>("assessment")?
+    assert report.verdict == .Insufficient && report.assessments[0].reference.missing == 5
+    assert report.assessments[0].candidate.missing == 5
+    let late = reference_input(row,4)?
+    assert (try reference_sample(mut t,late)).is_err()
+    t.who.actor = "second-person"
+    let q = shadow_decision(current,"INVESTIGATE")
+    let before = t.seq()
+    for key in ["disposition","report_id","expected_version","reason","evidence_reference","verdict","cutover"] {
+        let invalid = q.clone()
+        match key {
+            "disposition" => invalid.set("disposition","CONFIRM")
+            "report_id" => invalid.set("report_id","another-report")
+            "expected_version" => invalid.number("expected_version",1)
+            "verdict" => invalid.set("verdict","PASSED")
+            "cutover" => invalid.toggle("cutover",true)
+            _ => invalid.remove(key)
+        }
+        assert (try scoped_call(mut t,"ReviewShadowReport",invalid)).is_err()
+    }
+    assert t.seq() == before
+    let review = scoped_call(mut t,"ReviewShadowReport",q)?
+    assert review.child("review").text("disposition") == "INVESTIGATE"
+    assert (try scoped_call(mut t,"ReviewShadowReport",q)).is_err()
+    let detail = scoped_call(mut t,"GetShadowComparison",comparison_query(row))?
+    assert detail.child("report").ordered() == frozen.ordered()
+}
+
+test "a reference worker is tied to the exact tenant, site, entity, resource, feed, revision and metric" {
+    let t = trial_tx()
+    let row = shadow_fixture(mut t)?
+    let q = reference_input(row,0)?
+    let before = t.seq()
+    assert (try reference_sample(mut t,q,"source-1")).is_err()
+    assert (try scoped_call(mut t,"RecordShadowEvidence",q)).is_err()
+    for key in ["tenant_id","comparison_id","site_id","entity_key","resource_uri","feed_id","revision","metric_key","source_actor","received_at"] {
+        let invalid = q.clone()
+        if key == "revision" { invalid.number("revision",4) }
+        else { invalid.set(key,"another") }
+        assert (try reference_sample(mut t,invalid)).is_err()
+    }
+    assert t.seq() == before
+    let first = reference_sample(mut t,q)?
+    let seq = t.seq()
+    assert reference_sample(mut t,q)?.ordered() == first.ordered()
+    assert t.seq() == seq
+    let repeat = q.clone()
+    repeat.set("idempotency_key","another-measurement")
+    assert reference_sample(mut t,repeat)?.flag("duplicate")
+    let repeated = t.seq()
+    repeat.set("idempotency_key","third-measurement")
+    assert (try reference_sample(mut t,repeat)).is_err() && t.seq() == repeated
+    let clash = q.clone()
+    clash.put("reading",openmsp.shadow.Reading { observed_at:t.now,signal:.Impaired,notice:.Raised })
+    assert (try reference_sample(mut t,clash)).is_err()
+    clash.set("idempotency_key","contradiction")
+    assert reference_sample(mut t,clash)?.flag("conflict")
+    let details = comparison_query(row)
+    details.set("entity_key","cooler")
+    let status = scoped_call(mut t,"GetShadowComparison",details)?.items("intervals")[0].child("reference")
+    assert status.flag("duplicate") && status.flag("conflict") && status.child("reading").text("signal") == "HEALTHY"
+}
