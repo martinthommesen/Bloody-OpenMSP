@@ -1,13 +1,20 @@
 namespace openmsp
 
-priv fn evidence_id(run: str,entity: u64,index: u64,lane: openmsp.shadow.Lane) -> str {
+priv fn evidence_block_id(run: str,entity: u64,index: u64,lane: openmsp.shadow.Lane) -> str {
     let side = match lane { .Reference => "reference", .Candidate => "candidate" }
-    "$run/$entity/$index/$side"
+    let first = openmsp.shadow.first_slot(index)
+    "$run/$entity/$first/$side"
 }
 
-priv fn shadow_cell(t: Tx,key: str) -> Option<openmsp.shadow.Cell> fails { Fault } {
-    let row = t.get("shadow_cell",key) ?? return .None
-    .Some(row.read<openmsp.shadow.Cell>("cell")?)
+priv fn evidence_block(t: Tx,key: str,index: u64) -> openmsp.shadow.Block fails { Fault } {
+    let row = t.get("shadow_evidence",key) catch {
+        error => {
+            if error.status != 404 { fail error }
+            return openmsp.shadow.empty_block(index) catch { e => fail shadow_fault(e) }
+        }
+    }
+    let data = row.read<str>("columns")?
+    openmsp.shadow.open_block(index,data) ?? fail conflict("invalid comparison evidence")
 }
 
 /// A repeated manual assertion can be rejected. A monitor still has a
@@ -16,26 +23,45 @@ priv fn shadow_cell(t: Tx,key: str) -> Option<openmsp.shadow.Cell> fails { Fault
 @derive(Copy)
 priv enum ShadowInput { Reported, Observed(openmsp.shadow.Lane) }
 
-/// Store at most three revisions per cell. A command receipt handles a
-/// transport retry. Distinct submissions can add each anomaly flag once.
+/// Journal every changed interval. The row names its lane and block,
+/// and the payload binds the exact slot changed in this revision.
 priv fn save_shadow_cell(mut t: Tx,id: str,bounds: openmsp.shadow.Schedule,entity: u64,
     input: ShadowInput,reading: openmsp.shadow.Reading) -> openmsp.shadow.Cell fails { Fault } {
     let lane = match input { .Reported => openmsp.shadow.Lane.Reference, .Observed(value) => value }
     let index = openmsp.shadow.slot(bounds,reading.observed_at) catch { e => fail shadow_fault(e) }
-    let key = evidence_id(id,entity,index,lane)
-    let prior = shadow_cell(t,key)?
-    let result = openmsp.shadow.capture(bounds,prior,reading,t.now) catch { e => fail shadow_fault(e) }
+    let key = evidence_block_id(id,entity,index,lane)
+    let block = evidence_block(t,key,index)?
+    let prior = block.at(index) catch { e => fail shadow_fault(e) }
+    let result = block.arrive(bounds,reading,t.now) catch { e => fail shadow_fault(e) }
     if prior == .Some(result) {
         if input is .Reported { fail conflict("this interval already records the repeated observation") }
         return result
     }
-    let _ = t.save("shadow_cell",key,field("cell",result))
+    let row = field("columns",block.pack())
+    row.number("changed_interval",index)
+    let _ = t.save("shadow_evidence",key,row)
     result
 }
 
-priv fn shadow_interval(t: Tx,id: str,entity: u64,index: u64) -> openmsp.shadow.Interval fails { Fault } {
-    openmsp.shadow.Interval {
-        reference:shadow_cell(t,evidence_id(id,entity,index,.Reference))?,
-        candidate:shadow_cell(t,evidence_id(id,entity,index,.Candidate))?
+/// Decode each lane once per block for paging, cancellation and sealing.
+priv fn shadow_range(t: Tx,id: str,entity: u64,start: u64,count: u64) -> Vec<openmsp.shadow.Interval> fails { Fault } {
+    if start > openmsp.shadow.MAX_INTERVALS || count > openmsp.shadow.MAX_INTERVALS-start {
+        fail conflict("invalid comparison interval range")
     }
+    let pairs: Vec<openmsp.shadow.Interval> = []
+    let index = start
+    let end = start+count
+    while index < end {
+        let left = evidence_block(t,evidence_block_id(id,entity,index,.Reference),index)?
+        let right = evidence_block(t,evidence_block_id(id,entity,index,.Candidate),index)?
+        let next = std.num.min(end,openmsp.shadow.first_slot(index)+openmsp.shadow.BLOCK_WIDTH)
+        while index < next {
+            pairs.push(openmsp.shadow.Interval {
+                reference:left.at(index) catch { e => fail shadow_fault(e) },
+                candidate:right.at(index) catch { e => fail shadow_fault(e) }
+            })
+            index += 1
+        }
+    }
+    pairs
 }
