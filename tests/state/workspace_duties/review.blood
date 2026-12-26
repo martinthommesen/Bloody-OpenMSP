@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DutyGesture { BadForm, Altered, Withdrawn, Bind, Extend, Invalid, Report, Retry }
+
+priv fn duty_gesture(stage: DutyGesture) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = transport_fixture("/workspace/obligations.db")?
+    let plan = incident_plan(s)?
+    let url = incident_browser_link(plan)
+    let service = "$url&site=${plan.site}&service=${plan.service}"
+    let query = field("work_item_id",plan.work)
+    query.toggle("include_unbound",true)
+    provide { Web(s.clone()) } {
+        let owner = evidence_login(TEST_OWNER)?
+        let page = visit(service,owner).body_text()?
+        if stage == .BadForm {
+            let input = incident_selection(page,plan)?
+            let res = agreement_form("$input&component=ASSET:x",owner)
+            return res.status == 400 && !test_owner(s,.GetWorkAgreement,query)?.has("binding")
+        }
+        let review = incident_review(page,plan,owner)?
+        let fields = duty_form_fields(review,"bind-work")?
+        let accept = "$fields&confirm=on"
+        if stage == .Altered {
+            let res = agreement_form(accept.replace("action_key=","action_key=x"),owner)
+            return res.status == 403 && !test_owner(s,.GetWorkAgreement,query)?.has("binding")
+        }
+        if stage == .Withdrawn {
+            let agreements = test_owner(s,.ListAgreements,Doc {})?.items("agreements")
+            for agreement in agreements {
+                if agreement.text("code") != "carrier-fiber" { continue }
+                let end = end_repair(agreement.require("id")?,1)
+                end.set("idempotency_key","withdraw")
+                let _ = test_owner(s,.WithdrawAgreement,end)?
+            }
+            let res = agreement_form(accept,owner)
+            return res.status == 409 && !test_owner(s,.GetWorkAgreement,query)?.has("binding")
+        }
+        if agreement_form(accept,owner).status != 303 { return false }
+        let bound = test_owner(s,.GetWorkAgreement,query)?
+        if bound.items("customer").len() != 1 || bound.items("supplier").len() != 2 { return false }
+        if stage == .Bind { return bound.child("binding").items("paths").len() == 2 }
+        let active = visit(url,owner).body_text()?
+        if stage == .Extend {
+            let add = duty_form_fields(active,"add-component")?
+            let after = agreement_form("$add&component=RESOURCE:${plan.spare}&reason=Backup",owner)
+            let extra = duty_form_fields(after.body_text()?,"add-supplier")?
+            if agreement_form("$extra&confirm=on",owner).status != 303 { return false }
+        } else {
+            let id = bound.items("supplier")[0].require("id")?
+            let report = duty_form_fields(active,"report-$id")?
+            let next = if stage == .Invalid { "COMPLETED" } else { "IN_PROGRESS" }
+            let update = "$report&target_lifecycle_state=$next&reason=Active&evidence_reference=case-28"
+            let response = agreement_form(update,owner)
+            if stage == .Invalid {
+                if response.status == 303 { return false }
+            } else if response.status != 303 { return false }
+            if stage == .Retry && agreement_form(update,owner).status != 303 { return false }
+        }
+        let saved = test_owner(s,.GetWorkAgreement,query)?
+        let expected = if stage is .Report | .Retry { "IN_PROGRESS" } else { "OPEN" }
+        let suppliers = if stage == .Extend { 3u64 } else { 2u64 }
+        let events = if stage == .Invalid { 1u64 } else { 2u64 }
+        saved.items("supplier").len() == suppliers && saved.items("supplier")[0].text("state") == expected &&
+            saved.items("customer").len() == 1 && saved.items("customer")[0].text("state") == "OPEN" &&
+            saved.items("history").len() == events && test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+priv fn work_timer_review_case(s: WorkTimerReviewCase) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        duty_gesture(s.gesture) ?? false
+    }
+}
+
+@derive(Copy)
+priv struct WorkTimerReviewModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkTimerReviewCase {
+    priv gesture: DutyGesture = .BadForm
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkTimerReviewStep { Gesture(DutyGesture) }
+
+impl verify.Named<WorkTimerReviewStep> for WorkTimerReviewModel {
+    fn action_name(_m: Self,a: WorkTimerReviewStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<WorkTimerReviewCase,WorkTimerReviewStep> for WorkTimerReviewModel {
+    fn init(_m: Self,mut out: Vec<WorkTimerReviewCase>) { out.push(WorkTimerReviewCase {}) }
+    fn actions(_m: Self,_s: WorkTimerReviewCase,mut out: Vec<WorkTimerReviewStep>) {
+        for value in DutyGesture.values() { out.push(.Gesture(value)) }
+    }
+    fn step(_m: Self,s: WorkTimerReviewCase,a: WorkTimerReviewStep) -> Option<WorkTimerReviewCase> {
+        let next = s
+        match a {
+            .Gesture(value) => next.gesture = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkTimerReviewCase,mut errors: Vec<verify.FailureId>) {
+        if !(work_timer_review_case(s) ?? false) { errors.push(verify.FailureId.invariant("WorkTimerReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: provider agreement forms retain the reviewed path, evidence and independent supplier state" {
+    let spec = verify.spec<WorkTimerReviewModel,WorkTimerReviewCase,WorkTimerReviewStep>(WorkTimerReviewModel {})
+    let run = spec.try_explore(.{name:"WorkTimerReview",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 64
+}
