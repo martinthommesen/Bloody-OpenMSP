@@ -32,7 +32,7 @@ Send `browser_device_fingerprint` for base64 `aes256_gcm_key_material`, `tenant_
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range.
+Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range. For a monitoring comparison, `seal.entity_id` names the block and `seal.member_index` gives the absolute zero-based interval in that change. Other rows can omit the index.
 
 ## VerifyAuditChain
 
@@ -75,3 +75,11 @@ Read a page of saved `statements` in reverse creation order. Filter by `billing_
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
 Supply `statement_id` to recompute `computed_sha256` and verify the saved `statement`. Check both `digest_valid` and `signature_valid`. This verifies the record's integrity and authenticity within the deployment.
+
+## ExportTenantUsageStatements
+
+Read · Access `audit` · Scope `tenant` · Retry `read_only`
+
+Supply `statement_id` for one saved revision. Optionally add `billing_period` in `YYYY-MM` to require that exact UTC month. Supply only `billing_period` for all its saved revisions in ascending order. The [usage CSV](../usage.md#export-verified-usage) includes the signed counters, generation time and verification evidence. Returns `billing_period`, `row_count`, `filename`, `content_type`, `sha256` and the UTF-8 CSV in `content`.
+
+A missing selector or a paging option returns 400. An empty month, a missing ID or a revision in a different month returns 404. Failed verification, a gap in the selected month’s revision sequence or more than 500 revisions in a monthly export returns 409. No partial file is returned. Use the individual revision selector for larger histories.

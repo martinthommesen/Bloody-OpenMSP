@@ -1,0 +1,81 @@
+namespace openmsp
+
+priv const PAGER_ORIGIN: str = "https://server.test:4533"
+
+/// Keep every path component valid, including the last one. These cases
+/// isolate the complete address limit from segment and path limits.
+priv fn pager_address(bytes: u64) -> str {
+    let url = "$PAGER_ORIGIN/"
+    let segment = std.text.repeat("a",120)
+    while url.len()+121 < bytes { url.push("$segment/") }
+    url.push(std.text.repeat("b",bytes-url.len()))
+    url
+}
+
+priv fn paging_edit(team: Doc,url: str) -> Doc {
+    let input = team.only("slug display_name")
+    input.set("team_id",team.text("id"))
+    input.number("expected_version",team.num("version"))
+    input.set("paging_webhook",url)
+    input.set("idempotency_key","switch-receiver")
+    input
+}
+
+test "callback registration and team changes check the entire HTTPS destination before parsing" {
+    for bytes in [2047u64,2048,2049] {
+        let url = pager_address(bytes)
+        assert url.len() == bytes && safe_target(url[PAGER_ORIGIN.len()..url.len()])
+        let t = trial_tx()
+        let team = pager_team(mut t)?
+        let edit = paging_edit(team,url)
+        let sub = field("tmf_api_code","TMF621")
+        sub.set("callback_url",url)
+        if bytes <= 2048 {
+            assert commit_test(mut t,.UpsertTeam,edit)?.child("team").text("paging_webhook") == url
+            assert commit_test(mut t,.RegisterHubSubscription,sub)?.child("subscription").text("callback_url") == url
+        } else {
+            assert refused_command(mut t,.UpsertTeam,edit,400)
+            assert refused_command(mut t,.RegisterHubSubscription,sub,400)
+        }
+    }
+}
+
+test "a rejected paging destination leaves its pending page intact after reopen and a corrected retry switches once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("page-route")?
+        defer dir.close_quiet()
+        let path = dir.join("pages.db")?
+        let server = transport_fixture(path)?
+        let team = test_owner(server,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support","paging_webhook":"https://server.test:4533/events","paging_webhook_secret_ref_uri":"openbao://tenants/acme/events"}"#)?)?.child("team")
+        let original = team.require("paging_subscription_id")?
+        let rule = parse(r#"{"name":"SRE","auto_trigger_max_priority":1,"steps":[{"target_kind":"subject","target_id":"primary"}]}"#)?
+        rule.set("team_id",team.text("id"))
+        let _ = test_owner(server,.UpsertEscalationPolicy,rule)?
+        let incident = parse(r#"{"kind":"TROUBLE_TICKET","priority":1,"title":"Service interrupted"}"#)?
+        incident.set("assigned_team_id",team.text("id"))
+        let _ = test_owner(server,.CreateWorkItem,incident)?
+        let before = worker_events(server)?
+        assert before.len() == 1 && before[0].text("status") == "pending" && before[0].text("subscription_id") == original
+        let rejected = try test_owner(server,.UpsertTeam,paging_edit(team,pager_address(2049)))
+        assert rejected is .Err(problem) && problem.status == 400
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        let read = test_owner(reopened,.ListTeams,field("team_id",team.require("id")?))?
+        assert read.items("teams")[0].ordered() == team.ordered()
+        assert std.json.encode(worker_events(reopened)?) == std.json.encode(before)
+        let worker = Principal { actor:"dispatcher",tenant:"acme",role:.Worker }
+        let peer = WorkerPeer {
+            kind:.Event,id:original.clone(),path:"/events",client:worker_endpoint(),
+            secret_ref_uri:"openbao://tenants/acme/events",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+        }
+        let query = field<Vec<ApprovedPeer>>("destinations",[peer.approval()?])
+        let lease = run_command(reopened.path,reopened.secret,worker,.ClaimDelivery,query)?.child("delivery")
+        assert lease.text("callback_url") == peer.url()? && lease.text("id") == before[0].text("id")
+        let corrected = paging_edit(team,pager_address(2048))
+        let accepted = test_owner(reopened,.UpsertTeam,corrected)?
+        assert test_owner(reopened,.UpsertTeam,corrected)?.ordered() == accepted.ordered()
+        assert accepted.child("team").require("paging_subscription_id")? != original
+        let after = worker_events(reopened)?
+        assert after.len() == 1 && after[0].text("id") == before[0].text("id") && after[0].text("status") == "cancelled"
+        assert run_command(reopened.path,reopened.secret,worker,.ClaimDelivery,query)?.flag("idle")
+    }
+}

@@ -19,6 +19,7 @@ The server uses the tenant's local signing context. A successful check authentic
 2. Expand **Issue a statement**, choose the current month or any supported earlier month and select **Open or issue**. This opens the latest revision for that month or signs its first snapshot. The open month can still change.
 3. Choose **Verify** to check the digest and signature of any saved revision. A failure hides the counters and revision action. Read the issue time to distinguish a partial snapshot from a statement issued after the month closed.
 4. To pick up changes recorded since issuance, open the latest revision, expand **Recalculate** and choose **Create new revision**. This signs a permanent copy. Older snapshots and their digests remain available. If another administrator already advanced the month, reload the latest revision before deciding again.
+5. Choose **Download revision CSV** to keep one verified snapshot. After filtering by month, choose **Download month CSV** to compare all saved revisions. Each row covers the same period. Use [the export guide](usage.md#export-verified-usage) to check the file and preserve exact counts.
 
 Retry the same submitted form when a response is lost. The saved receipt returns the original result. Loading another form starts a different request. The counts describe usage, without prices. See [monthly measurement rules](usage.md) for seat eligibility, SLA minutes, delayed observations and token attribution.
 
