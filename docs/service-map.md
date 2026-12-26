@@ -24,13 +24,21 @@ Before taking equipment out of service, call [ForecastServiceImpact](reference/s
 {"node_ids":["primary-resource-id","backup-resource-id"]}
 ```
 
-Use `resource_uris` instead when planning around monitored equipment. An exact stored URI can match several definitions. A site without an active mapping may still depend on that equipment. Investigate anything in `unmapped` and check the dependency map before deciding it is safe to proceed.
+For a physical outage, pass `resource_uris` with up to 32 distinct exact identifiers. At the current company snapshot, the forecast resolves each input and each enrolled monitor through the [alias directory](reference/context.md#upsertentityaliases). If the primary and standby circuits share one power supply under different names, selecting either name withdraws both mapped paths. Passing both names together fails as a duplicate. Select just one graph node by ID to simulate a local loss.
+
+Only active mappings at authorized sites enter the simulation. A site without an active mapping may still depend on the equipment. Investigate each spelling returned in `unmapped` before scheduling work. Recalculate after editing aliases or dependencies. An earlier forecast does not reserve the graph or prevent later changes.
 
 The forecast uses one snapshot of the company's active services. It treats the chosen nodes as failed, then recalculates every requirement. Each delivery appears once, including services that would continue on backup capacity. Compare the observed `before.status` with `after.status`. If `best` and `worst` differ, a missing or uncertain signal could change the outcome. A live outage can leave a service in the same failed state under both conditions.
 
 With two working links and a minimum of one, losing a single link leaves the service operating with less redundancy. Losing both interrupts it. The same calculation applies to power supplies for a cold store. If both supplies use the same switchboard, withdrawing that one shared input can also interrupt service.
 
 The [forecast](../domains/topology/forecast.blood) produces no live evidence. It cannot send notices, open a case, confirm recovery or reserve a maintenance window. It only covers the active paths represented in the selected company. It cannot infer traffic, physical capacity or a downstream customer's impact from a shared supply agreement. Check the actual signals again when the work starts.
+
+### Check suspended paths
+
+A suspended intermediate site breaks a path. A delivery that also uses a selected input through an active detour still appears once. The [reverse lookup](../domains/service_map/queries.blood) collects distinct consumers of all selected inputs from the same evaluation. It checks active dependencies at most once per candidate when a site is unavailable. The [path model](../tests/state/service_map/forecast_paths.blood) covers explicit selections and suspended endpoints.
+
+To repeat a larger check in a disposable company, connect 60 deliveries directly to the same 32 inputs. At another site add a bridge resource using those inputs. Connect one more delivery only to the bridge, and another to the bridge and the final input. Select all 32 inputs for loss. Expect 62 deliveries. Suspend the bridge site and repeat. Expect 61. Selecting only the first input now returns 60. Compare the returned IDs and check that forecast reads leave the audit sequence unchanged.
 
 ## Review a definition before applying it
 
