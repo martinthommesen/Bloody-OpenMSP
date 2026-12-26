@@ -75,3 +75,15 @@ The claiming worker submits `monitor_id`, `expected_version` and `lease` with th
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Supply one Unix `observed_at` second and `readings` for 1–128 distinct push monitors enrolled to this worker in the same company. Each row contains `monitor_id`, `expected_version` and either `values` or `snapshot`. [Simultaneous readings](../monitoring.md#submit-simultaneous-readings) advance together. Returns `observed_at`, `monitors`, counts of new `samples`, `raised` and `cleared` alerts, and `duplicate`. Retry all rows together.
+
+## ClaimMonitorSweep
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Supply 1–128 enrolled `monitors` bindings, each with an `id` and `version`, and a `limit` from 1 to 16. Receives `tasks` in due order, `idle` and `unavailable`. Each task includes the same private, one-use lease and deadline as [ClaimMonitorPoll](#claimmonitorpoll).
+
+## ReportMonitorSweep
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Send 1–16 `reports` for distinct monitors. Each has the [single-poll fields](#reportmonitorpoll). The reply contains `results` in request order. Check each `outcome` even on success. A denied or expired lease returns `DENIED` and cannot consume a newer claim. [Settle a poll sweep](../monitoring.md#settle-a-poll-sweep) explains failure handling.

@@ -1,0 +1,98 @@
+namespace openmsp
+
+priv const MONITOR_SWEEP_LIMIT: u64 = 16
+
+priv fn claim_monitor_sweep(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"monitors limit")?
+    let limit = q.read<u64>("limit")?
+    if limit == 0 || limit > MONITOR_SWEEP_LIMIT { fail invalid("Choose 1 to $MONITOR_SWEEP_LIMIT polls.") }
+    let route = poll_contract(.Monitor)
+    let choice = due_sources(t,route,q)?
+    let tasks: Vec<Doc> = []
+    for selection in choice.eligible {
+        if tasks.len() == limit { break }
+        tasks.push(lease_poll(mut t,route,selection.row)?)
+    }
+    let reply = field("tasks",tasks)
+    reply.toggle("idle",tasks.is_empty())
+    reply.number("unavailable",choice.unavailable)
+    reply
+}
+
+priv struct SweepPosition {
+    priv slot: u64
+    priv id: str
+    priv observed: u64
+}
+
+/// Check the outer envelope before touching a lease. Observations at
+/// different seconds must keep their chronology, even if peers finished
+/// out of order. Results still correspond to the submitted order.
+priv fn sweep_chronology(rows: Vec<Doc>) -> Vec<SweepPosition> fails { Fault } {
+    if rows.is_empty() || rows.len() > MONITOR_SWEEP_LIMIT { fail invalid("Supply 1 to $MONITOR_SWEEP_LIMIT reports.") }
+    let order: Vec<SweepPosition> = []
+    let seen = Set.new<str>()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let fields = if row.has("failure") { "failure" } else { "observed_at values snapshot" }
+        declared_members(row,"monitor_id expected_version lease $fields")?
+        let id = service_id_field(row,"monitor_id")?
+        if !seen.insert(id.clone()) { fail invalid("Report each monitor only once.") }
+        let _ = row.read<u64>("expected_version")?
+        let _ = row.read<str>("lease")?
+        let observed = 0u64
+        if row.has("failure") { let _ = row.read<FeedFailure>("failure")? }
+        else { observed = row.read<u64>("observed_at")? }
+        order.push(SweepPosition { slot:i,id,observed })
+    }
+    order.sort_by { a,b => if a.observed != b.observed { a.observed.cmp(b.observed) } else { a.id.cmp(b.id) } }
+    order
+}
+
+/// A rejected lease may already belong to a newer worker. Do not end it.
+/// Data from an authorized but unusable response closes only its own
+/// lease and starts its retry delay. Internal write failures abort the sweep.
+priv fn settle_measurement(mut t: Tx,route: PollContract,row: Doc,mut changed: Vec<str>) -> Doc fails { Fault } {
+    let lease = verify_poll(t,route,row) catch {
+        e => {
+            if e.status != 403 { fail e }
+            let skipped = row.only("monitor_id")
+            skipped.set("outcome","DENIED")
+            return skipped
+        }
+    }
+    if row.has("failure") { return finish_poll(mut t,route,lease,.Failed(row.read<FeedFailure>("failure")?))? }
+    let source = lease.target.source
+    let profile = source.read<MonitorProfile>("profile")?
+    let pending = stage_measurements(t,source,profile,row) catch {
+        e => {
+            if e.status != 400 && e.status != 409 { fail e }
+            return finish_poll(mut t,route,lease,.Failed(.Unreadable))?
+        }
+    }
+    let updated = apply_measurements(mut t,source,profile,pending)?
+    if !updated.duplicate { changed.push(updated.monitor_id.clone()) }
+    let summary = parse(std.json.encode(updated))?
+    finish_poll(mut t,route,lease,.Measured(pending.at,summary))?
+}
+
+priv fn report_monitor_sweep(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"reports")?
+    let rows = q.read<Vec<Doc>>("reports")?
+    let order = sweep_chronology(rows)?
+    let route = poll_contract(.Monitor)
+    let results: Vec<Doc> = []
+    for _ in 0..rows.len() { results.push(Doc {}) }
+    let at = order[0].observed
+    let changed: Vec<str> = []
+    for item in order {
+        if item.observed != at {
+            assess_monitor_changes(mut t,changed)?
+            changed = []
+            at = item.observed
+        }
+        results[item.slot] = settle_measurement(mut t,route,rows[item.slot],mut changed)?
+    }
+    assess_monitor_changes(mut t,changed)?
+    field("results",results)
+}
