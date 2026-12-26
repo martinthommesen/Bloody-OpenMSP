@@ -69,3 +69,9 @@ Send a `monitors` array containing 1–128 distinct `id` and `version` bindings 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 The claiming worker submits `monitor_id`, `expected_version` and `lease` with the snapshot fields of `RecordMonitorSnapshot` or one `failure` of `TRANSPORT`, `REFUSED`, `CREDENTIAL` or `UNREADABLE`. Read `outcome`, `consecutive_failures` and `next_poll_at`. An expired lease cannot report. Omit idempotency keys for both polling commands.
+
+## RecordMonitorFrame
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Supply one Unix `observed_at` second and `readings` for 1–128 distinct push monitors enrolled to this worker in the same company. Each row contains `monitor_id`, `expected_version` and either `values` or `snapshot`. [Simultaneous readings](../monitoring.md#submit-simultaneous-readings) advance together. Returns `observed_at`, `monitors`, counts of new `samples`, `raised` and `cleared` alerts, and `duplicate`. Retry all rows together.

@@ -51,6 +51,24 @@ Use `RecordMonitorSnapshot` as the enrolled collector. Substitute the ID, versio
 
 Provide every declared key exactly once. An empty object for a measure means the producer could not obtain a value. Counters may include `discontinuity_ns`. Use a different key or revision when changing the source's units. Future or expired new samples fail, as do samples preceding the revision. Suspending a site stops collection. On resumption, take a fresh measurement **after** the resumption second. Counter rates and consecutive confirmations start over. Any already firing alert still needs measured recovery.
 
+## Submit simultaneous readings
+
+Use `RecordMonitorFrame` when a collector measures multiple resources at the same instant. For example, a primary circuit can fail just as its backup starts carrying traffic. Recording the two changes separately can temporarily make both paths appear down. A frame records all changes before assessing affected services once. Each monitor retains its own profile, thresholds, history and alerts.
+
+```json
+{
+  "observed_at": 1800000000,
+  "readings": [
+    {"monitor_id": "primary-id", "expected_version": 1, "values": {"ready": {"value": 0}}},
+    {"monitor_id": "reserve-id", "expected_version": 1, "values": {"ready": {"value": 1}}}
+  ]
+}
+```
+
+Include 1–128 distinct push monitors from one company assigned to this worker. Use the same complete `values` or `snapshot` as for an individual reading. The server processes monitors in ID order. A stale version, invalid reading, suspended site or unauthorized monitor aborts the whole frame. Omit the idempotency key. Retry the same set and timestamp after an uncertain response. A full replay of retained samples returns `duplicate: true` and zero new samples. A mix of new and already recorded readings fails.
+
+Keep redundant paths together. Separate frames, separate collectors and polled measurements make independent assessments. Never combine readings from different times to save requests.
+
 ## Read an interface feed
 
 For an uplink use a profile like this one. Change `format` to `OPEN_CONFIG` for the other [native snapshot shape](telemetry.md). Supply the matching interface object under `snapshot` in place of `values`. Keep the precise interface name, JSON types, counter width and reset marker required by the format.
