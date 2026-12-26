@@ -104,7 +104,7 @@ An independent provider owner sends `site_id`, `change_id`, `expected_version`, 
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id`, `subscription_id`, current contract `expected_version`, `occurred_at`, positive integer `quantity`, company-unique `external_charge_ref` and `kind`. For `USAGE` give a `meter_code` from the purchased plan. For `ONE_TIME` supply `unit` and positive `unit_minor`. Returns the posted `charge`, rated at the occurrence instant.
+Supply `site_id`, `subscription_id`, current contract `expected_version`, `occurred_at`, positive integer `quantity`, company-unique `external_charge_ref` and `kind`. For `USAGE` give a `meter_code` from the purchased plan. For `ONE_TIME` supply `unit` and positive `unit_minor`. Returns the posted `charge`, rated at the occurrence instant. Its zero-based `term_index` and `term_effective_at` identify the historical term even if the sale now uses a different plan.
 
 ## ListSubscriptionCharges
 
@@ -116,13 +116,19 @@ Requires `BILLING` for `site_id`. Optional `subscription_id` and `billing_period
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period` through the current month, `direction` of `CREDIT` or `DEBIT`, positive `amount_minor` and `reason`. Optional `related_bill_id` identifies a previous invoice containing the same subscription. Returns the proposed `adjustment`. Proposals cannot change a balance on their own.
+Requires `BILLING` at `site_id`. Send `subscription_id`, an open `billing_period` through the current UTC month, `purpose`, `adjustment_ref`, positive `amount_minor` and `reason`. The reference is visible to both parties and on exports. It must be unique per site even after rejection, ignoring case and surrounding spaces. Use the same request and key to retry. Returns the proposed `adjustment` with its calculated `direction`.
+
+| Purpose | Additional fields | Effect after approval |
+| --- | --- | --- |
+| `REVERSAL` | Copy the [issued line](#getsitebillline) selectors as `related_bill_id`, `related_bill_digest`, `related_line_number` and `expected_remaining_minor` | Offsets that line in a later month of the same site, subscription and currency. A charge produces a credit. A credit produces a debit. |
+| `GOODWILL` | None | Independent credit that may exceed the service price. |
+| `UNBILLED` | None | Independent debit for a previously omitted item. |
 
 ## DecideBillingAdjustment
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send `site_id`, `adjustment_id`, `expected_version`, `decision` and `reason`. A requester or client with `BILLING` and `APPROVE` can `ACCEPT` or `DISPUTE`. An independent provider owner may `APPROVE` an undisputed credit or an accepted debit. The provider owner may `REJECT` any unresolved proposal. Returns `adjustment` with the outcome.
+Send `site_id`, `adjustment_id`, `expected_version`, `decision` and `reason`. A requester or client with `BILLING` and `APPROVE` can `ACCEPT` or `DISPUTE`. An independent provider owner may `APPROVE` an undisputed credit or an accepted debit. The provider owner may `REJECT` any unresolved proposal. Returns `adjustment` with the outcome. A reversal rechecks the original line and remaining amount on acceptance and approval. Reject a stale proposal and submit a fresh one with a new reference.
 
 ## ListBillingAdjustments
 
@@ -154,8 +160,14 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Requires `BILLING` at `site_id` and matching `bill_id`. Returns the stored `bill` including every line and source revision.
 
+## GetSiteBillLine
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Requires `BILLING` at `site_id`. Supply `bill_id` and a one-based `line_number` in the issued bill. The result contains `line`, `digest`, `billing_period`, `currency`, `reversed_minor`, `remaining_minor`, `pending_count` and paginated `corrections`. Amounts cover the full history. Each approved correction acquires `issued_bill_id` when posted. The statement must reconcile with its sources. A line that reverses another carries the immediate predecessor in `line.origin`.
+
 ## ExportSiteBill
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` at `site_id` and matching `bill_id`. Choose `format` of `CSV` for a spreadsheet-safe line report or `JSON` for the complete issued record. Returns text `content`, its `sha256`, suggested `filename`, `content_type` and `bill_id`. The caller controls where the downloaded text goes. To transfer a bill to an accounting system with a tracked receipt, [reserve the file](finance.md#preparesitebilldelivery).
+Requires `BILLING` at `site_id` and matching `bill_id`. Choose `format` of `CSV` for a spreadsheet-safe line report or `JSON` for the complete issued record. Returns text `content`, its `sha256`, suggested `filename`, `content_type` and `bill_id`. CSV includes one-based `line_number`, `bill_digest`, correction reference and purpose, with `related_` columns for the original entry. JSON gives the same original evidence in `origin`. The caller controls where the downloaded text goes. To transfer a bill to an accounting system with a tracked receipt, [reserve the file](finance.md#preparesitebilldelivery).
