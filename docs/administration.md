@@ -25,8 +25,8 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 ## Organize responders and work
 
 - **Teams** lists local teams and SCIM groups. Open a team to view a page of up to 25 responders sorted by pseudonymous ID. Local administrators can add, promote, demote and remove members. Team membership alone grants no login or role. A disabled, withdrawn or erased profile cannot be added or promoted. Remove obsolete assignments from local teams. Change managed groups through their source directory.
-- **Sub-units** organize work by department, office or another named unit. Expand a unit to rename it or change its type while keeping its ID. Creating a duplicate slug never replaces the existing unit.
-- Deleting a team or sub-unit requires the current slug and revision. Work references prevent deletion. Check attached schedules and escalation policies before deleting a team.
+- **Departments** organize work by department, office or another named unit. Expand a unit to rename it or change its type while keeping its ID. Creating a duplicate slug never replaces the existing unit.
+- Deleting a team or department requires the current slug and revision. Work references prevent deletion. Check attached schedules and escalation policies before deleting a team.
 
 ## Command contract
 
@@ -39,6 +39,6 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 | `UpsertTeam` | Create with `slug` and `display_name`. For an edit, include both `team_id` and its `expected_version`, even when renaming the team. |
 | `UpsertPartyRole` | The stored `engaged_subject_id` and `spicedb_relation` drop surrounding whitespace. Set `create_only` to `true` to reject a duplicate pair. |
 | `SetTeamMember` | Supply `team_id`, `subject_pseudonym_id` and the team's `expected_version`. Use Boolean `is_lead`, `remove` or `create_only`. Omitted flags default to `false`. Removing an absent member returns 404. Each accepted change advances the team version. |
-| `UpsertSubUnit` | Send `create_only: true` on the first write to reject an occupied slug. Use the stable ID and current revision for [edits](commands.md#rename-a-tenant-sub-unit). |
+| `UpsertDepartment` | Send `create_only: true` on the first write to reject an occupied slug. Use the stable ID and current revision for [edits](commands.md#rename-a-tenant-department). |
 
 Run `blood test tests/administration tests/state/administration --engine native` for the [HTTP paths](../tests/administration) and [bounded models](../tests/state/administration). The models exercise the production decisions. They cannot prove a browser's color rendering, directory availability, real-time freshness or arbitrary concurrent edits.
