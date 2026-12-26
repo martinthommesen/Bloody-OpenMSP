@@ -4,7 +4,7 @@ Use a parallel comparison to check whether two collectors report the same servic
 
 **A passing report describes one bounded exercise. No comparison or review switches production traffic, suppresses alerts or changes a monitor.** See the [service plan](service-platform.md#before-any-monitoring-cutover) for the evidence needed outside this workflow.
 
-Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Reservations now pin the capture lane in `ShadowWatch.lane` and every report records the reference mode. A store with earlier comparison records is incompatible. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
+Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Format v21 groups evidence by entity, lane and interval range. The store rejects earlier formats even when no comparisons have been recorded. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
 
 Use [Parallel runs](shadow-workspace.md) for the browser workflow. The examples below use typed commands and the same evidence and review rules.
 
@@ -141,6 +141,12 @@ In a synthetic loopback trial, a single observer reported 32 conditions over fiv
 
 An earlier run with individual writes missed the six-second receipt deadline under load. Repeat both methods with the same interval, delay limit and signal schedule on a fresh store. Include one impairment and recovery per condition. Check the sealed report for missing or late evidence before comparing times. These development timings depend on host load and store size.
 
+## How evidence is stored
+
+Each comparison keeps its reference and candidate histories separate. The [storage module](../domains/shadow/storage.blood) groups up to 32 consecutive intervals for a single entity and lane. It stores only populated positions and uses absolute indexes so a missing interval stays missing. The reader checks every column length, slot order and receipt time. It also verifies each observation against the comparison schedule. The store check links each block to its plan, entity, lane and last changed interval.
+
+Each first observation or newly recorded anomaly changes one block revision and appends one journal entry. Each [audit entry](reference/evidence.md#listauditentries) keeps the absolute interval in `seal.member_index`, even after another write to the block. An exact command retry reuses its receipt. To count observations, read the interval pairs or the cancellation totals. The row count in `verify-store` includes the physical blocks.
+
 ## Seal and investigate
 
 At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity with its reference mode. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
@@ -212,6 +218,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
 | GroupedOutcomes | All combinations of four port outcomes. A missing reading on either side makes the run insufficient while a missed alarm stays visible on the affected port. | 256 | 4,096 |
 | ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
+| [EvidenceBlocks](../tests/state/shadow/storage.blood) | Six interval positions through slot 4,095, either lane, both anomaly flags, both arrival orders and restart. The first value persists and adjacent gaps stay empty. | 192 | 2,112 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
 | ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
 | ShadowEvidence | Twelve changes in each of five slots on both sides. Bad evidence cannot pass. | 120 | 2,160 |

@@ -34,7 +34,9 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 20. Use the same version for every reader and writer.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 21. Use the same version for every reader and writer.
+
+Version 21 stores [paired observations](shadow.md#how-evidence-is-stored) in sparse blocks. An earlier reader would mistake populated intervals for missing evidence. Keep a comparison on one build until review is complete.
 
 Version 20 identifies an [active CloudEvents alarm](protocols.md#report-an-alarm) by its resolved resource. The delivery receipt still binds the submitted name. Mixing versions could leave an earlier alarm open when the sender switches between an alias and a canonical SID. Earlier receipts also fingerprinted a different command.
 

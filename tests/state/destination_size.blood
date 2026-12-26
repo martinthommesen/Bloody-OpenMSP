@@ -1,0 +1,120 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DestinationSizeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DestinationEntry { Team, Hub, Connector, Notice, EventPeer, OrderPeer, ToolPeer }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AddressInput { Below, AtLimit, Over, BadPath, ForeignReference }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DestinationSizeCase {
+    priv entry: DestinationEntry = .Team
+    priv address: AddressInput = .Below
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DestinationSizeChoice { Via(DestinationEntry), Address(AddressInput) }
+
+impl verify.Named<DestinationSizeChoice> for DestinationSizeModel {
+    fn action_name(_m: Self,a: DestinationSizeChoice) -> str { std.text.show(a) }
+}
+
+priv fn destination_command(mut t: Tx,entry: DestinationEntry,url: str,secret: str,notice: Doc) fails { Fault } {
+    match entry {
+        .Team => {
+            let q = paging_edit(t.all("team")[0],url)
+            q.set("paging_webhook_secret_ref_uri",secret)
+            let _ = commit_test(mut t,.UpsertTeam,q)?
+        }
+        .Hub => {
+            let q = field("callback_url",url)
+            q.set("tmf_api_code","TMF621")
+            q.set("hmac_secret_ref_uri",secret)
+            let _ = commit_test(mut t,.RegisterHubSubscription,q)?
+        }
+        .Connector => {
+            let q = order_binding_fixture()?
+            let config = parse(q.require("config_payload_json")?)?
+            config.set("endpoint_url",url)
+            q.set("config_payload_json",config.ordered())
+            q.set("secret_ref_uri",secret)
+            let _ = commit_test(mut t,.RegisterConnectorBinding,q)?
+        }
+        .Notice => {
+            let q = notice.clone()
+            q.set("callback_url",url)
+            q.set("hmac_secret_ref_uri",secret)
+            let _ = offer_notices(mut t,q)?
+        }
+        .EventPeer | .OrderPeer | .ToolPeer => {
+            let peer = WorkerPeer {
+                kind:if entry == .EventPeer { .Event } else if entry == .OrderPeer { .Order } else { .Tool },
+                id:"shared",path:url[PAGER_ORIGIN.len()..url.len()].clone(),client:worker_endpoint(),
+                secret_ref_uri:secret.clone(),credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+            }
+            validate_worker(WorkerProfile { actor:"dispatch",tenant_id:"acme",peers:[peer] },"")?
+        }
+    }
+}
+
+priv fn destination_size_agrees(s: DestinationSizeCase) -> bool fails { Fault } {
+    let url = match s.address {
+        .Below => pager_address(2047)
+        .Over => pager_address(2049)
+        .BadPath => "$PAGER_ORIGIN/bad/../route"
+        .AtLimit | .ForeignReference => pager_address(2048)
+    }
+    let tenant = if s.address == .ForeignReference { "bravo" } else { "acme" }
+    let t = trial_tx()
+    let allowed = s.address is .Below | .AtLimit
+    let prior = if s.entry == .Team {
+        let _ = pager_fixture(mut t)?
+        t.all("team")[0].require("paging_subscription_id")?
+    } else { "" }
+    let notice = if s.entry == .Notice {
+        let item = response_setup(mut t)?
+        notice_proposal(t,item)
+    } else { Doc {} }
+    let before = std.json.encode(t.data)
+    let result = try destination_command(mut t,s.entry,url,"openbao://tenants/$tenant/events",notice)
+    if result.is_ok() != allowed { return false }
+    if !allowed && (!(result is .Err(e) && e.status == 400) || before != std.json.encode(t.data)) { return false }
+    if s.entry != .Team { return true }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let team = t.all("team")[0].clone()
+    let current = team.require("paging_subscription_id")?
+    if (prior != current) != allowed || t.get("subscription",prior)?.flag("active") == allowed { return false }
+    if allowed && (team.text("paging_webhook") != url || !pager_claim(mut t,current)?.flag("idle")) { return false }
+    pager_claim(mut t,prior)?.flag("idle") == allowed
+}
+
+impl verify.Model<DestinationSizeCase,DestinationSizeChoice> for DestinationSizeModel {
+    fn init(_m: Self,mut out: Vec<DestinationSizeCase>) { out.push(DestinationSizeCase {}) }
+    fn actions(_m: Self,_s: DestinationSizeCase,mut out: Vec<DestinationSizeChoice>) {
+        for e in DestinationEntry.values() { out.push(.Via(e)) }
+        for a in AddressInput.values() { out.push(.Address(a)) }
+    }
+    fn step(_m: Self,s: DestinationSizeCase,a: DestinationSizeChoice) -> Option<DestinationSizeCase> {
+        let next = s
+        match a {
+            .Via(entry) => next.entry = entry
+            .Address(address) => next.address = address
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DestinationSizeCase,mut errors: Vec<verify.FailureId>) {
+        if !(destination_size_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("DestinationSize",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: subscriptions and worker profiles agree on complete destination limits" {
+    let spec = verify.spec<DestinationSizeModel,DestinationSizeCase,DestinationSizeChoice>(DestinationSizeModel {})
+    let run = spec.try_explore(.{name:"DestinationSize",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 35 && run.space.generated_edges() == 420
+}
