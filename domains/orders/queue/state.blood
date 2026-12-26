@@ -1,0 +1,72 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OrderReviewState { Eligible, NeedsPeer, Expired, Retained }
+
+@derive(Copy,std.Json)
+priv struct OrderReviewCounts {
+    priv eligible: u64 = 0
+    priv needs_peer: u64 = 0
+    priv expired: u64 = 0
+    priv retained: u64 = 0
+}
+
+priv fn OrderReviewCounts.pending(summary: OrderReviewCounts) -> u64 {
+    summary.eligible + summary.needs_peer + summary.expired
+}
+
+priv fn count_order_review(mut counts: OrderReviewCounts,state: OrderReviewState) {
+    match state {
+        .Eligible => counts.eligible += 1
+        .NeedsPeer => counts.needs_peer += 1
+        .Expired => counts.expired += 1
+        .Retained => counts.retained += 1
+    }
+}
+
+priv struct OrderReviewNotice {
+    priv state: OrderReviewState
+    priv since: u64
+    priv direction: OrderDirection
+    priv item_code: str
+}
+
+/// Retention is a closed outcome after a confirmed refusal to reverse a
+/// published change. Only a journal can explain which operation remains.
+priv fn retained_order(t: Tx,work: Doc) -> OrderReviewNotice fails { Fault } {
+    for line in work.read<Vec<OrderLine>>("order_items")? {
+        if line.item_state != .CompensationFailed { continue }
+        let reversal = load_step(t,line.operation(.Reverse))?
+        if reversal.work_item_id != work.text("id") || reversal.phase != .Published ||
+            reversal.direction != .Reverse || reversal.reviewed_by.is_empty() { break }
+        return OrderReviewNotice {
+            state:.Retained,since:reversal.published_at,direction:.Reverse,item_code:line.item_code.clone()
+        }
+    }
+    fail conflict("The retained order needs its published reversal record.")
+}
+
+/// An elapsed lease is visible immediately. Only the worker can freeze
+/// the operation for review. Reading a queue must never cause a dispatch.
+priv fn order_review_notice(t: Tx,work: Doc) -> Option<OrderReviewNotice> fails { Fault } {
+    if work.text("lifecycle_state") == "COMPENSATION_FAILED" { return .Some(retained_order(t,work)?) }
+    if !work.has("active_operation_id") { return .None }
+    let id = work.require("active_operation_id")?
+    let row = t.get("order_step",id)?
+    let step = row.read<OrderStep>("step")?
+    if step.work_item_id != work.text("id") || step.operation_id != id { fail conflict("Mismatched order journal.") }
+    let decision = match step.phase {
+        .Recorded | .Published => return .None
+        .Sending => {
+            if step.deadline > t.now { return .None }
+            OrderReviewState.Expired
+        }
+        .Review => {
+            let rights = review_rights(t,work,matching_line(work,step)?,step)?
+            if rights == .Ineligible { OrderReviewState.NeedsPeer } else { OrderReviewState.Eligible }
+        }
+    }
+    let since = if decision == .Expired { step.deadline } else { row.time("updated_at")? }
+    .Some(OrderReviewNotice { state:decision,since,direction:step.direction,item_code:step.item_code.clone() })
+}
