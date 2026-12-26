@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ObserverCase { Admin, Operator, Client, Visitor, Company, Department, Suspended, Revoked, WrongRole, NoGrant, WrongSite, OtherTenant }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct InventoryView {
+    priv reader: ObserverCase = .Admin
+    priv active: bool = false
+    priv expired: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ViewAction { Reader(ObserverCase), Expire, Activate }
+
+@derive(Copy)
+priv struct InventoryViewModel {}
+
+impl verify.Named<ViewAction> for InventoryViewModel {
+    fn action_name(_m: Self,a: ViewAction) -> str { std.text.show(a) }
+}
+
+priv fn inventory_visibility(s: InventoryView) -> bool fails { Fault } {
+    let t = trial_tx()
+    let unit = site_unit(mut t,"operations")?
+    let west = site_fixture(mut t,unit,"west")?
+    let east = site_fixture(mut t,unit,"east")?
+    let pair = stock_pair(mut t,west)?
+    let device = if s.active { working_fixture(mut t,pair[0])? } else { pair[0].clone() }
+    let staff = s.reader is .Admin | .Operator
+    let observer = site_principal("visitor")
+    match s.reader {
+        .Admin => observer.role = .Admin
+        .Operator => observer.role = .Operator
+        .Client => {
+            observer.role = .Client
+            let q = site_permission(t,"visitor","site_id",west,["VIEW"])
+            q.set("subject_role","client")
+            let _ = scoped_call(mut t,"GrantSiteAccess",q)?
+        }
+        .Department => { let _ = site_delegate(mut t,"visitor",east)? }
+        .NoGrant => {}
+        .Company => { let _ = site_delegate(mut t,"visitor","")? }
+        .Visitor | .Suspended | .Revoked | .WrongRole | .WrongSite | .OtherTenant => {
+            let grant = site_delegate(mut t,"visitor",west)?
+            if s.reader == .WrongRole { observer.role = .Client }
+            if s.reader == .OtherTenant { observer.tenant = "another" }
+            if s.reader == .Revoked { let _ = site_revoke(mut t,grant)? }
+            if s.reader == .Suspended {
+                let update = field("site_id",west)
+                update.number("expected_version",1)
+                update.set("status","SUSPENDED")
+                update.set("reason","inventory count")
+                let _ = scoped_call(mut t,"UpdateSite",update)?
+            }
+        }
+    }
+    t.now += if s.expired { 3600 } else { 3599 }
+    t.who = observer
+    let viewer = !s.expired && (s.reader is .Client | .Visitor | .Company)
+    let site = if s.reader == .WrongSite { east } else { west }
+    let query = field("site_id",site)
+    let request = field("asset_id",device.require("id")?)
+    request.set("site_id",site)
+    let result = try scoped_call(mut t,"GetAsset",request)
+    let listing = try scoped_call(mut t,"ListAssets",query)
+    if result.is_ok() != (staff || (viewer && s.active)) || listing.is_ok() != (staff || viewer) { return false }
+    if (try scoped_call(mut t,"ListAssets",Doc {})).is_ok() != staff ||
+       (try scoped_call(mut t,"ListAssetHistory",request)).is_ok() != staff ||
+       (try scoped_call(mut t,"ListAssetPurchases",Doc {})).is_ok() != staff { return false }
+    let purchase = field("purchase_id",device.require("purchase_id")?)
+    if (try scoped_call(mut t,"GetAssetPurchase",purchase)).is_ok() != staff { return false }
+    if !staff && !unchanged_asset_failure(mut t,"TransitionAsset",movement_input(pair[1],"ASSIGN")?,403) { return false }
+    if listing is .Ok(body) {
+        let count: u64 = if staff { 2 } else if s.active { 1 } else { 0 }
+        if body.items("assets").len() != count || body.child("page").num("total_count") != count { return false }
+        if !staff && (body.ordered().contains("N-102") || body.ordered().contains("purchase_id")) { return false }
+    }
+    if result is .Ok(body) {
+        let item = body.child("asset")
+        if item.text("id") != device.text("id") || item.has("purchase_id") != staff ||
+           item.has("custodian_ref") != (staff && s.active) { return false }
+    }
+    true
+}
+
+impl verify.Model<InventoryView,ViewAction> for InventoryViewModel {
+    fn init(_m: Self,mut out: Vec<InventoryView>) { out.push(InventoryView {}) }
+    fn actions(_m: Self,_s: InventoryView,mut out: Vec<ViewAction>) {
+        for view in ObserverCase.values() { out.push(.Reader(view)) }
+        out.push(.Expire)
+        out.push(.Activate)
+    }
+    fn step(_m: Self,s: InventoryView,a: ViewAction) -> Option<InventoryView> {
+        let next = s
+        match a {
+            .Reader(view) => next.reader = view
+            .Expire => next.expired = !s.expired
+            .Activate => next.active = !s.active
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: InventoryView,mut failures: Vec<verify.FailureId>) {
+        if !(inventory_visibility(s) ?? false) { failures.push(verify.FailureId.invariant("InventoryView",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: customer inventory follows active site grants without exposing stock, history or procurement" {
+    let spec = verify.spec<InventoryViewModel,InventoryView,ViewAction>(InventoryViewModel {})
+    let run = spec.try_explore(.{ name:"InventoryView",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

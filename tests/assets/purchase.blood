@@ -1,0 +1,94 @@
+namespace openmsp
+
+priv const STOCK_HEADER: str = "line_ref,manufacturer,model,sku,serial,asset_tag,unit_amount_minor,warranty_ends_at"
+priv const STOCK_ROW_A: str = "10,\"Fjord, East\",\"Edge \"\"Lite\"\"\",SW-4,N-101,B-12,12000,2028-01-01T00:00:00Z"
+priv const STOCK_ROW_B: str = "20,Valley,Power 7,P-7,V-1,,12000,"
+
+test "a company purchase may arrive in parts without creating inventory for missing units" {
+    let t = trial_tx()
+    let shop = site_fixture(mut t,"","shop")?
+    let q = goods_order(shop,"P-42")?
+    replace_goods_units(mut q,[])?
+    let op = operation("ImportAssetPurchase")?
+    let missing_key = try commit_test(mut t,op,q)
+    assert missing_key is .Err(e) && e.status == 400
+    q.set("idempotency_key","new-order")
+    let saved = scoped_call(mut t,"ImportAssetPurchase",q)?
+    let order = saved.child("purchase")
+    assert order.text("status") == "ORDERED" && order.num("quantity") == 2 && order.num("received_quantity") == 0
+    assert saved.read<Vec<Doc>>("assets")?.is_empty() && t.all("asset").is_empty()
+    let first = delivery_input(order,"N-001")?
+    first.set("idempotency_key","first-box")
+    let delivery = scoped_call(mut t,"ReceiveAssetPurchase",first)?
+    let partial = delivery.child("purchase")
+    assert partial.text("status") == "PARTIALLY_RECEIVED" && partial.num("received_quantity") == 1
+    let items = delivery.items("assets")
+    assert items.len() == 1 && items[0].text("serial") == "N-001" && items[0].text("status") == "IN_STOCK"
+    assert items[0].text("manufacturer") == "Fjord" && items[0].text("sku") == "SW-4"
+    assert items[0].text("warranty_ends_at") == "2028-01-01T00:00:00Z"
+    assert items[0].text("purchase_id") == order.text("id") && items[0].num("line_number") == 1
+    assert unchanged_asset_failure(mut t,"ReceiveAssetPurchase",delivery_input(order,"N-002")?,409)
+    assert unchanged_asset_failure(mut t,"ReceiveAssetPurchase",delivery_input(partial," n-001 ")?,409)
+    let second = delivery_input(partial,"N-002")?
+    let arrived = scoped_call(mut t,"ReceiveAssetPurchase",second)?.child("purchase")
+    assert arrived.text("status") == "RECEIVED" && arrived.num("received_quantity") == 2 && arrived.num("version") == 3
+    assert unchanged_asset_failure(mut t,"ReceiveAssetPurchase",delivery_input(arrived,"N-003")?,409)
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before)?
+    assert scoped_call(mut t,"ImportAssetPurchase",q)?.ordered() == saved.ordered()
+    assert scoped_call(mut t,"ReceiveAssetPurchase",first)?.ordered() == delivery.ordered()
+    assert std.json.encode(t.data) == before
+    q.set("supplier","Another supplier")
+    assert unchanged_asset_failure(mut t,"ImportAssetPurchase",q,409)
+    let key = field("purchase_id",arrived.require("id")?)
+    assert scoped_call(mut t,"GetAssetPurchase",key)?.child("purchase").ordered() == arrived.ordered()
+    assert scoped_call(mut t,"ListAssetPurchases",field("site_id",shop))?.items("purchases").len() == 1
+}
+
+test "CSV uses the same admission rules and preserves quoted text, leading zeros and exact minor amounts" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","office")?
+    let q = goods_order(site,"P-99")?
+    q.remove("lines")
+    q.set("csv","$STOCK_HEADER\r\n$STOCK_ROW_A\r\n${STOCK_ROW_B.replace("V-1","0001")}\r\n")
+    let saved = scoped_call(mut t,"ImportAssetPurchase",q)?
+    let assets = saved.items("assets")
+    assert saved.child("purchase").num("amount_minor") == 24000 && assets.len() == 2
+    assert assets[0].text("line_ref") == "10" && assets[0].text("manufacturer") == "Fjord, East" && assets[0].text("model") == "Edge \"Lite\""
+    assert assets[1].text("serial") == "0001" && assets[1].text("warranty_ends_at").is_empty()
+    q.set("purchase_ref","p-99")
+    q.set("csv","$STOCK_HEADER\n${STOCK_ROW_A.replace("N-101","N-201").replace("B-12","T-8")}\n$STOCK_ROW_B")
+    assert unchanged_asset_failure(mut t,"ImportAssetPurchase",q,409)
+    q.set("purchase_ref","P-100")
+    let _ = scoped_call(mut t,"ImportAssetPurchase",q)?
+    assert t.all("asset").len() == 4
+}
+
+test "a collision on a late unit leaves neither a purchase nor a journal entry on disk" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(802)
+        let s = transport_fixture("/goods/orders.db")?
+        let site = site_input("","west")
+        site.set("idempotency_key","new-site")
+        let id = test_owner(s,.RegisterSite,site)?.child("site").require("id")?
+        let q = goods_order(id,"P-101")?
+        q.set("purchased_at","1970-01-01T00:00:00Z")
+        q.set("idempotency_key","invoice")
+        let op = operation("ImportAssetPurchase")?
+        let order = test_owner(s,op,q)?
+        let seq = test_owner(s,.ListAuditEntries,Doc {})?.num("head_seq")
+        let other = q.clone()
+        other.set("purchase_ref","P-102")
+        other.set("idempotency_key","extra-invoice")
+        replace_goods_units(mut other,[field("serial","N-300"),field("serial","n-102")])?
+        let conflict = try test_owner(s,op,other)
+        assert conflict is .Err(e) && e.status == 409
+        assert test_owner(s,op,q)?.ordered() == order.ordered()
+        assert test_owner(s,.ListAuditEntries,Doc {})?.num("head_seq") == seq
+        let purchases = test_owner(s,operation("ListAssetPurchases")?,Doc {})?.items("purchases")
+        assert purchases.len() == 1 && purchases[0].text("purchase_ref") == "P-101"
+        let assets = test_owner(s,operation("ListAssets")?,Doc {})?.items("assets")
+        assert assets.len() == 2
+        for unit in assets { assert unit.text("serial") != "N-300" }
+    }
+}

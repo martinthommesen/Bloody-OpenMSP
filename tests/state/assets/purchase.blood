@@ -1,0 +1,147 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IntakeExample {
+    Complete, Ordered, Partial, OtherMaker, Quoted, ExactAmount, MissingInvoice, Total, Overflow, Fractional,
+    LateCollision, SameTag, Mismatch, MissingSite, UnknownField, WrongDate, WrongCurrency, UnknownHeader,
+    BadQuote, ShortRow, EmptyCsv, CompetingInputs, TooMany, MissingPrice, Free, ExtraUnitField, MissingSerial, ReusedReference
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct IntakeState {
+    priv attempt: IntakeExample = .Complete
+    priv repeat: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum IntakeGesture { Send(IntakeExample), Retry }
+
+@derive(Copy)
+priv struct PurchaseModel {}
+
+impl verify.Named<IntakeGesture> for PurchaseModel {
+    fn action_name(_m: Self,a: IntakeGesture) -> str { std.text.show(a) }
+}
+
+priv fn intake_example(s: IntakeState) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","warehouse")?
+    let q = goods_order(site,"P-21")?
+    q.set("idempotency_key","receive-purchase")
+    let expected = "RECEIVED"
+    let count: u64 = 2
+    let status: u64 = 400
+    let lines = q.items("lines")
+    let text = ""
+    let valid = match s.attempt {
+        .Complete => true
+        .Ordered => { expected = "ORDERED"; count = 0; lines[0].remove("units"); true }
+        .Partial => {
+            expected = "PARTIALLY_RECEIVED"
+            count = 1
+            lines[0].put<Vec<Doc>>("units",[field("serial","N-301")])
+            true
+        }
+        .OtherMaker => {
+            let _ = stock_pair(mut t,site)?
+            lines[0].set("manufacturer","另一家")
+            lines[0].put<Vec<Doc>>("units",[field("serial","N-101"),field("serial","N-102")])
+            true
+        }
+        .Quoted => { text = "$STOCK_HEADER\n$STOCK_ROW_A\n$STOCK_ROW_B"; true }
+        .ExactAmount => {
+            lines[0].number("unit_amount_minor",9007199254740993)
+            q.number("amount_minor",18014398509481986)
+            true
+        }
+        .Free => { lines[0].number("unit_amount_minor",0); q.number("amount_minor",0); true }
+        .MissingPrice => { lines[0].remove("unit_amount_minor"); q.number("amount_minor",0); false }
+        .ExtraUnitField => {
+            let submitted = lines[0].items("units")
+            submitted[1].set("status","IN_SERVICE")
+            lines[0].put("units",submitted)
+            false
+        }
+        .MissingSerial => {
+            lines[0].put<Vec<Doc>>("units",[Doc {}])
+            false
+        }
+        .ReusedReference => {
+            lines[0].set("line_ref","A")
+            let extra = lines[0].clone()
+            extra.remove("units")
+            extra.set("line_ref"," a ")
+            lines.push(extra)
+            q.number("amount_minor",48000)
+            false
+        }
+        .MissingInvoice => { q.remove("evidence_reference"); false }
+        .Total => { q.number("amount_minor",23999); false }
+        .Overflow => { lines[0].number("unit_amount_minor",std.u64.MAX); false }
+        .Fractional => { lines[0].merge(parse(r#"{"unit_amount_minor":12000.5}"#)?,"unit_amount_minor"); false }
+        .LateCollision => {
+            status = 409
+            let _ = stock_pair(mut t,site)?
+            lines[0].set("manufacturer","  FJORD ")
+            lines[0].put<Vec<Doc>>("units",[field("serial","N-400"),field("serial","n-102")])
+            false
+        }
+        .SameTag => {
+            status = 409
+            lines[0].put<Vec<Doc>>("units",[parse(r#"{"serial":"ab","asset_tag":"west"}"#)?,parse(r#"{"serial":"ac","asset_tag":"WEST"}"#)?])
+            false
+        }
+        .Mismatch => { lines[0].number("quantity",1); q.number("amount_minor",12000); false }
+        .MissingSite => { status = 403; q.set("site_id","unknown"); false }
+        .UnknownField => { lines[0].set("role","owner"); false }
+        .WrongDate => { lines[0].set("warranty_ends_at","2025-01-02T00:00:00Z"); false }
+        .WrongCurrency => { q.set("currency","USD1"); false }
+        .UnknownHeader => { text = "${STOCK_HEADER.replace("serial","stock")}\n$STOCK_ROW_A\n$STOCK_ROW_B"; false }
+        .BadQuote => { text = "$STOCK_HEADER\n$STOCK_ROW_A\n20,a\"b,c,d,e,f,12000,"; false }
+        .ShortRow => { text = "$STOCK_HEADER\n$STOCK_ROW_A\n20,unit,2"; false }
+        .EmptyCsv => { text = "$STOCK_HEADER\n"; false }
+        .CompetingInputs => { q.set("csv","$STOCK_HEADER\n$STOCK_ROW_A\n$STOCK_ROW_B"); false }
+        .TooMany => { lines[0].number("quantity",257); q.number("amount_minor",3084000); false }
+    }
+    if text.is_empty() { q.put("lines",lines) } else { q.remove("lines"); q.set("csv",text) }
+    if !valid {
+        if !unchanged_asset_failure(mut t,"ImportAssetPurchase",q,status) { return false }
+        return !s.repeat || unchanged_asset_failure(mut t,"ImportAssetPurchase",q,status)
+    }
+    let saved = scoped_call(mut t,"ImportAssetPurchase",q)?
+    let purchase = saved.child("purchase")
+    if purchase.text("status") != expected || purchase.num("amount_minor") != q.num("amount_minor") ||
+        purchase.num("received_quantity") != count || saved.items("assets").len() != count { return false }
+    for asset in saved.items("assets") {
+        if asset.text("status") != "IN_STOCK" || asset.text("site_id") != site ||
+           asset.num("version") != 1 || unit_history(mut t,asset)?.len() != 1 { return false }
+    }
+    if !s.repeat { return true }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return false
+    let repeated = scoped_call(mut t,"ImportAssetPurchase",q)?
+    repeated.ordered() == saved.ordered() && before == std.json.encode(t.data)
+}
+
+impl verify.Model<IntakeState,IntakeGesture> for PurchaseModel {
+    fn init(_m: Self,mut out: Vec<IntakeState>) { out.push(IntakeState {}) }
+    fn actions(_m: Self,_s: IntakeState,mut out: Vec<IntakeGesture>) {
+        for row in IntakeExample.values() { out.push(.Send(row)) }
+        out.push(.Retry)
+    }
+    fn step(_m: Self,s: IntakeState,a: IntakeGesture) -> Option<IntakeState> {
+        let next = s
+        match a { .Send(example) => next.attempt = example, .Retry => next.repeat = !s.repeat }
+        .Some(next)
+    }
+    fn check(_m: Self,s: IntakeState,mut failures: Vec<verify.FailureId>) {
+        if !(intake_example(s) ?? false) { failures.push(verify.FailureId.invariant("PurchaseIntake",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: intake validates one entire purchase and admits only received units, including after retry" {
+    let spec = verify.spec<PurchaseModel,IntakeState,IntakeGesture>(PurchaseModel {})
+    let run = spec.try_explore(.{ name:"PurchaseIntake",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 1624
+}

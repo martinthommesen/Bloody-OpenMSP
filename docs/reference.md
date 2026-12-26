@@ -11,6 +11,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Set business calendars, SLA targets, shifts or escalations | [Service hours and on-call response](reference/coverage.md) |
 | Publish a service, place an order or settle a provider outcome | [Catalog and fulfillment](reference/fulfillment.md) |
 | Configure a tenant, organize staff or grant temporary access | [Organizations, teams and access](reference/organization.md) |
+| Receive purchases, transfer equipment or document disposal | [Purchases and physical assets](reference/assets.md) |
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
 | Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
 | Bind a destination, subscribe to events or retry delivery | [Connectors and event delivery](reference/delivery.md) |
