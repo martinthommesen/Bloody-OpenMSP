@@ -63,7 +63,7 @@ Open **Sites** to find a location by name, code or address. Select one for equip
 
 ## Check service health
 
-Choose **Services** and a site. Search by name, code or category. Choose a health count to narrow the list. Select a delivery for its current health and assessment time. Staff can [trace dependencies](service-map.md#follow-a-service-in-the-workspace) across company sites. A customer sees only the deliveries at a site they can view. Provider staff can [preview and apply a definition](service-map.md#review-a-definition-before-applying-it) and check which services might change.
+Choose **Services** and a site. Search by name, code or category. Choose a health count to narrow the list. Select a delivery for its current health and assessment time. Staff can [trace dependencies](service-map.md#follow-a-service-in-the-workspace) across company sites. A customer sees only the deliveries at a site they can view. Provider staff can [preview and apply a definition](service-map.md#review-a-definition-before-applying-it) and check which services might change. For a new installation, choose [Import map](service-map-import.md#import-from-the-workspace) to review a file and open receipts for the company.
 
 Choose [Reliability](reliability.md#in-the-workspace) on a delivery to review its measured availability, gaps and daily results. Select **Objective history** for an older period. Customers with current site access can download the report.
 
