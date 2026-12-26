@@ -1,0 +1,97 @@
+namespace openmsp
+
+priv struct CreditOffice {
+    priv office: BillingOffice
+    priv credit: Doc
+    priv charge: Doc
+    priv page: str
+    priv targets: str
+    priv selection: str
+}
+
+priv fn office_posting(o: BillingOffice,period: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let quote = test_owner(o.api,.PreviewSiteBill,bill_period(o.site,period))?.read<Doc>("bill")?
+    let q = bill_issuance(quote)
+    q.set("idempotency_key",period)
+    let issued = test_owner(o.api,.IssueSiteBill,q)?.read<Doc>("bill")?
+    let prepared = test_owner(o.api,.PrepareSiteBillDelivery,transfer_input(issued))?.read<Doc>("delivery")?
+    let accepted = transfer_outcome(prepared,prepared.time("prepared_at")?,true,"private-$period")
+    test_owner(o.api,.ConfirmSiteBillDelivery,accepted)?.read<Doc>("delivery")?
+}
+
+priv fn credit_office(path: str) -> CreditOffice
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let o = billing_office(path)?
+    let charge = office_posting(o,"2026-02")?
+    let contract = field("site_id",o.site)
+    contract.set("id",o.subscription)
+    let q = adjustment_input(contract,"CREDIT","2026-03")
+    q.number("amount_minor",3400)
+    q.set("idempotency_key","customer-credit")
+    let customer = o.api.keys.get(TEST_CLIENT) ?? fail denied()
+    let proposed = run_command(o.api.path,o.api.secret,customer,.ProposeBillingAdjustment,q)?.read<Doc>("adjustment")?
+    let approve = adjustment_vote(proposed,"APPROVE")
+    approve.set("idempotency_key","approve")
+    let _ = test_owner(o.api,.DecideBillingAdjustment,approve)?
+    let credit = office_posting(o,"2026-03")?
+    let id = credit.require("bill_id")?
+    let page = "${o.home}&tab=credit&id=$id"
+    let targets = "${o.home}&tab=credit_targets&id=$id"
+    let target = charge.require("bill_id")?
+    let selection = "$page&target=$target"
+    CreditOffice { office:o,credit,charge,page,targets,selection }
+}
+
+priv fn office_credit_fields(page: str,credit: Doc,apply: bool,amount: u64,reference: str) -> str fails { Fault } {
+    let marker = if apply { "apply-credit" } else { "refund-credit" }
+    let fields = finance_fields(page,marker)?
+    let at = plan_show_instant(credit,"received_at")?
+    "$fields&amount_minor=$amount&external_reference=$reference&occurred_at=$at"
+}
+
+test "a signed credit form reconciles two bills, refuses a stale refund and keeps evidence private across reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("credit-office")?
+        defer dir.close_quiet()
+        let m = credit_office(dir.join("credit.db")?)?
+        let summary = m.page.replace("tab=credit","tab=statement")
+        let original = ""
+        provide { Web(m.office.api.clone()) } {
+            let user = evidence_login(TEST_OWNER)?
+            let customer = evidence_login(TEST_CLIENT)?
+            let report = visit(summary,user).body_text()?
+            assert report.contains("USD 6.00 outstanding") && report.contains("Credit history")
+            let page = visit(m.page,user).body_text()?
+            let previous = office_credit_fields(page,m.credit,false,500,"stale")?
+            let links = visit(m.targets,user).body_text()?
+            assert links.contains("2026-02") && links.contains("USD 29.00") && links.contains("Select bill")
+            let form = visit(m.selection,user).body_text()?
+            assert form.contains("2026-02") && form.contains("2026-03") && form.contains("accounts")
+            let apply = office_credit_fields(form,m.credit,true,150,"private-offset")?
+            original = "$apply&confirm=on"
+            assert billing_redirect(billing_post(original,user))? == m.page
+            assert billing_post("$previous&confirm=on",user).status == 409
+            let updated = visit(m.page,user).body_text()?
+            assert updated.contains("USD 4.50 outstanding") && updated.contains("private-offset")
+            let rest = office_credit_fields(updated,m.credit,false,450,"private-return")?
+            assert billing_post("$rest&confirm=on",user).status == 303
+            assert billing_post(original,user).status == 303
+            let public_view = visit(m.page,customer).body_text()?
+            assert public_view.contains("USD 1.50") && public_view.contains("USD 4.50")
+            assert !public_view.contains("accounts") && !public_view.contains("private-") && !public_view.contains("refund-credit")
+            assert visit(m.targets,customer).status == 403 && visit(m.selection,customer).status == 403
+        }
+        provide { Web(m.office.api.clone()) } {
+            let owner = evidence_login(TEST_OWNER)?
+            let latest = visit(summary,owner).body_text()?
+            assert latest.contains("Applied and refunded") && !latest.contains("USD 6.00 outstanding")
+            let history = visit(m.page,owner).body_text()?
+            assert history.contains("private-return") && history.contains("private-offset") && !history.contains("refund-credit")
+            assert billing_post(original,owner).status == 403
+            let charge = test_owner(m.office.api,.GetSiteBillCredit,credit_query(m.charge))?
+            assert charge.num("remaining_minor") == 2750 && charge.num("version") == 1
+            assert test_owner(m.office.api,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        }
+    }
+}
