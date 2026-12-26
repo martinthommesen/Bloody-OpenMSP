@@ -60,7 +60,9 @@ Keep identifiers free of contact details and secrets. Existing privacy filters s
 
 A resumed `APPROVALS` subscription receives a replacement collection even if the journal sequence is unchanged. Replace the prior view, including expired requests. A pending request becomes expired at its deadline without a database write.
 
-Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond precision. Reusing a frame ID with a different offset for the same instant is a replay. A different instant is a conflict. Use the original frame ID, phase, summary, redacted detail and step index when retrying.
+Submit 1–128 frames for a running execution. OpenMSP trims surrounding whitespace from `frame_id` and `phase` before validation, storage and comparison. Each must be nonempty. The limits are 160 and 80 UTF-8 bytes respectively. Only system recovery can use the case-sensitive prefixes `openmsp.recovery/` for IDs or `RECOVERY_` for phases. Choose an ordinary name, correct the rejected batch and retry. A failed append consumes no step or request key.
+
+Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond precision. Reusing a frame ID with a different offset for the same instant is a replay. A different instant is a conflict. Use the original frame ID, phase, summary, redacted detail and step index when retrying. A replay with a saved request key requires the original request body. See [monthly token limits](usage.md#read-the-counters) for delays and adjustments.
 
 ## Worker contract
 

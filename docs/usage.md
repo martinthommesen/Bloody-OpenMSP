@@ -66,7 +66,11 @@ The period includes its start and excludes the next month's midnight. Supply `bi
 | Discovered resources | Each canonical resource URI observed for a positive interval in the month counts once. The interval starts at the later of receipt and validity. Expiry or newer evidence from that source ends it. A stale observation is still present until superseded, retired or expired. |
 | SLA results and excess minutes | Each metric counts at most once per month with a completion, breach crossing or active time beyond target. A breach takes precedence over a met result that month. Each metric's excess seconds round up once per month. |
 
-Use unsigned integers or decimal digit strings for `prompt_tokens` and `completion_tokens` inside the frame's `tokenized_detail_json`. Missing counters contribute zero. Invalid counters reject the frame batch. A sum outside the unsigned 64-bit range stops issuance without saving a partial result.
+Use unsigned integers or decimal digit strings for `prompt_tokens` and `completion_tokens` inside the frame's `tokenized_detail_json`. Missing counters contribute zero. Each counter can reach 18,446,744,073,709,551,615 per company and UTC month. The check includes all executions and each distinct new frame in the batch. A repeated observation adds nothing.
+
+A bad counter or a monthly overflow rejects the whole append, including frames for other months. A conflict names the period and counter. Compare the frame IDs, timestamps and counters against your source. Correct the rejected input and retry with the same request key. Never split a genuine charge into another period or truncate a counter. After accepting late evidence, request `allow_new_revision: true` to include it in a new statement.
+
+If earlier evidence already exceeds the limit, retain the evidence and any signed revisions. Retrieve the last statement without requesting a revision. If none exists, issuance for that month remains blocked. Use `StreamAgentTrace` for each affected execution to reconcile the month against the source, record the adjustment separately with billing and preserve the original journal. OpenMSP cannot represent that larger total in a new revision. Other months remain usable. Do not reset the store.
 
 ## Explain a month-end breach
 
@@ -79,7 +83,7 @@ A [service clock](deadlines.md) splits business seconds at UTC month boundaries 
 Start with [issue and verify](../domains/usage.blood), [seat evidence](../domains/usage/seats.blood), [work and timers](../domains/usage/work.blood), [business-time allocation](../domains/sla/monthly.blood), [execution and trace counts](../domains/usage/agents.blood) or [observation intervals](../domains/usage/resources.blood). The [exporter](../domains/usage/export.blood) takes its counter names and order from `UsageTotals`. Review the wire format whenever those fields change.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/workspace/usage_export.blood --engine native
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/state/monthly_frames.blood tests/workspace/usage_export.blood --engine native
 blood test tests/usage_csv_cells.blood --engine vm
 ```
 
