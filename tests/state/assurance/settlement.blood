@@ -1,0 +1,87 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HeldSettlementModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ResolutionChange { Resolve, Work, Close }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct HeldSettlementCase {
+    priv change: ResolutionChange = .Resolve
+    priv stale: bool = false
+    priv blocked: bool = false
+    priv customer: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum HeldSettlementStep { Stale, Blocked, Customer, Edit(ResolutionChange) }
+
+impl verify.Named<HeldSettlementStep> for HeldSettlementModel {
+    fn action_name(_m: Self,a: HeldSettlementStep) -> str { std.text.show(a) }
+}
+
+priv fn check_held_settlement(s: HeldSettlementCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let service = supported_delivery(mut t)?
+    let item = service.item
+    let _ = scoped_call(mut t,"SetServiceActionPolicy",action_configuration(item))?
+    response_sample(mut t,item,false)?
+    let id = impact_row(mut t,item)?.require("id")?
+    let work = t.all("service_case")[0].require("work_item_id")?
+    let incident = t.get("work_item",work)?
+    let spec = field("cel_rules",field("transition_guard_expr",r#"to_state != "RESOLVED" || priority == 3"#))
+    spec.set("json_schema",r#"{"type":"object","properties":{}}"#)
+    incident.put("pinned_spec",spec)
+    let saved = t.save("work_item",work,incident)
+    response_sample(mut t,item,true)?
+    let action = t.get("service_action",id)?
+    if action.text("gate") != "REVIEW_REQUIRED" || !action.flag("closure_pending") ||
+        action.text("status") != "RECOVERED" || t.all("service_notice").len() != 1 { return false }
+    if s.customer { t.who = site_principal("lee") }
+    let q = field("work_item_id",work)
+    q.set("target_lifecycle_state",match s.change { .Resolve => "RESOLVED", .Work => "IN_PROGRESS", .Close => "CLOSED" })
+    q.set("status_change_reason","Recovery proof and repair verified by shift lead")
+    q.number("expected_version",if s.stale { 0 } else { saved.read<u64>("version")? })
+    if !s.blocked { q.number("priority",3) }
+    let before = t.seq()
+    let changed = try scoped_call(mut t,"TransitionWorkItem",q)
+    let allowed = !s.customer && !s.stale && (s.change == .Work || (s.change == .Resolve && !s.blocked))
+    if changed.is_ok() != allowed || (!allowed && t.seq() != before) { return false }
+    let after = t.get("service_action",id)?
+    let resolved = allowed && s.change == .Resolve
+    if after.flag("closure_pending") == resolved || t.all("service_notice").len() != 1 { return false }
+    if !resolved { return after.ordered() == action.ordered() }
+    after.text("gate") == "SETTLED_BY_STAFF" && after.text("settled_by") == t.who.actor &&
+        t.get("work_item",work)?.text("lifecycle_state") == "RESOLVED"
+}
+
+impl verify.Model<HeldSettlementCase,HeldSettlementStep> for HeldSettlementModel {
+    fn init(_m: Self,mut out: Vec<HeldSettlementCase>) { out.push(HeldSettlementCase {}) }
+    fn actions(_m: Self,_s: HeldSettlementCase,mut out: Vec<HeldSettlementStep>) {
+        out.push(.Stale)
+        out.push(.Blocked)
+        out.push(.Customer)
+        for change in ResolutionChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: HeldSettlementCase,a: HeldSettlementStep) -> Option<HeldSettlementCase> {
+        let next = s
+        match a {
+            .Stale => next.stale = !s.stale
+            .Blocked => next.blocked = !s.blocked
+            .Customer => next.customer = !s.customer
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: HeldSettlementCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_held_settlement(s) ?? false) { errors.push(verify.FailureId.invariant("HeldSettlement",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a verified recovery awaiting manual settlement requires current staff, a passing guard and a valid transition" {
+    let spec = verify.spec<HeldSettlementModel,HeldSettlementCase,HeldSettlementStep>(HeldSettlementModel {})
+    let run = spec.try_explore(.{ name:"HeldSettlement",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 144
+}

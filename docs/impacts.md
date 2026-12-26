@@ -44,6 +44,8 @@ Each new `UNCERTAIN` or `REDUNDANCY_LOST` finding opens a private investigation.
 
 The live episode follows its monitoring evidence independently. A conclusion never creates a case, issues a notice, changes a service reading or rewrites an earlier decision.
 
+For confirmed outages, [set an action policy](assurance.md) and check the contractual decision before expecting a case or notice.
+
 ## Prove recovery
 
 Every relevant input, including backups, must be current, healthy and strictly newer than both the affected state and the last edit anywhere on the path. A new binding, equipment change or completed suppression window moves this cutoff forward. Each verification and recovery record preserves the individual observations and evidence IDs, even when the monitor history rotates. `proof.path_updated_at` and `watch.after` are Unix seconds. A spare's old healthy sample cannot close a failure after a reroute.
