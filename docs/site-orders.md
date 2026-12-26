@@ -6,7 +6,7 @@ Use [site orders](reference/site-orders.md) for work that purchases a plan. [Ord
 
 ## Prepare the offer as the provider
 
-Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. [Version 10](architecture.md#storage-protection) keeps the published labels and units with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
+Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. The [storage format](architecture.md#storage-protection) keeps the published labels and units with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
 
 ```sh
 ./openmsp call RegisterSite '{"tenant_id":"acme","code":"clinic","name":"North clinic","address":"Building 12","iana_timezone":"UTC","idempotency_key":"clinic-site"}'

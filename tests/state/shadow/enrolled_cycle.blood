@@ -1,0 +1,137 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EnrolledCycleModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EnrolledChange { None, MissingReference, MissingCandidate, BlindCandidate, ExtraReadings, ChangedReference, ChangedCandidate, Resumed, ChangedAfterSeal }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EnrolledCycle {
+    priv change: EnrolledChange = .None
+    priv restart: bool = false
+    priv reference_first: bool = false
+    priv confirm: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EnrolledAction { Apply(EnrolledChange), Restart, ReferenceFirst, Confirm }
+
+impl verify.Named<EnrolledAction> for EnrolledCycleModel {
+    fn action_name(_m: Self,a: EnrolledAction) -> str { std.text.show(a) }
+}
+
+priv fn paired_measurements(mut t: Tx,pair: EnrolledPair,s: EnrolledCycle) -> bool fails { Fault } {
+    let start = t.now
+    for i in 0..5 {
+        t.now = start + 5*i
+        let up = i == 0 || i >= 3
+        for observer in [s.reference_first,!s.reference_first] {
+            if observer {
+                if s.change == .MissingReference && i == 4 { continue }
+                let _ = observed_sample(mut t,pair.reference,up)?
+            } else {
+                if s.change == .MissingCandidate && i == 4 { continue }
+                let _ = monitor_sample(mut t,pair.candidate,"IETF",up || s.change == .BlindCandidate)?
+            }
+        }
+        if s.change == .ExtraReadings && i == 0 {
+            for _ in 0..2 {
+                t.now += 1
+                let _ = observed_sample(mut t,pair.reference,true)?
+                let _ = monitor_sample(mut t,pair.candidate,"IETF",true)?
+            }
+        }
+        if s.restart && i == 2 { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    }
+    t.now += 1
+    match s.change {
+        .ChangedReference => replace_observer(mut t,pair.reference)?
+        .ChangedCandidate => replace_observer(mut t,pair.candidate)?
+        .Resumed => {
+            change_site_state(mut t,pair.site,"SUSPENDED")?
+            t.now += 1
+            change_site_state(mut t,pair.site,"ACTIVE")?
+        }
+        .None | .ChangedAfterSeal | .MissingReference | .MissingCandidate | .BlindCandidate | .ExtraReadings => {}
+    }
+    t.now = start+27
+    true
+}
+
+priv fn expected_pair_result(edit: EnrolledChange,result: Doc) -> bool {
+    if result.text("reference_mode") != "ENROLLED" { return false }
+    let status = result.text("verdict")
+    match edit {
+        .None | .ChangedAfterSeal => status == "PASSED" && result.num("coverage_bps") == 10000 &&
+            result.child("detection").num("matched") == 1 && result.child("recovery").num("matched") == 1
+        .MissingReference | .MissingCandidate => {
+            let lane = if edit == .MissingCandidate { "candidate" } else { "reference" }
+            status == "INSUFFICIENT" && result.num("coverage_bps") == 8000 && result.child(lane).num("missing") == 1
+        }
+        .ExtraReadings => status == "FAILED" && result.num("coverage_bps") == 8000 &&
+            result.child("reference").num("conflicting_slots") == 1 && result.child("candidate").num("conflicting_slots") == 1
+        .BlindCandidate => status == "FAILED" && result.num("false_negatives") > 0 && result.num("coverage_bps") == 10000
+        .Resumed => status == "INSUFFICIENT" && result.text("eligibility") == "SITE_RESUMED"
+        .ChangedCandidate | .ChangedReference => status == "INSUFFICIENT" && result.text("eligibility") == "SOURCE_CHANGED"
+    }
+}
+
+priv fn valid_pair_outcome(s: EnrolledCycle) -> bool fails { Fault } {
+    let t = trial_tx()
+    let pair = enrolled_pair(mut t)?
+    let started = scoped_call(mut t,"StartShadowComparison",pair.proposal)?.child("comparison")
+    if !paired_measurements(mut t,pair,s)? { return false }
+    let end = scoped_call(mut t,"SealShadowComparison",shadow_revision(started))?
+    let report = end.child("report")
+    let assessments = report.child("assessment").items("assessments")
+    if assessments.len() != 1 || !expected_pair_result(s.change,assessments[0]) { return false }
+    if s.change == .ChangedAfterSeal { replace_observer(mut t,pair.reference)? }
+    t.who.actor = "independent"
+    let decision = if s.confirm { "CONFIRM" } else { "INVESTIGATE" }
+    let q = shadow_decision(end.child("comparison"),decision)
+    q.set("idempotency_key","record-review")
+    let before = std.json.encode(t.data)
+    let verdict = try scoped_call(mut t,"ReviewShadowReport",q)
+    if s.confirm && s.change != .None { return verdict.is_err() && before == std.json.encode(t.data) }
+    let .Ok(reply) = verdict else { return false }
+    let saved = t.seq()
+    if s.restart {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        t.now += 120
+    }
+    let retry = scoped_call(mut t,"ReviewShadowReport",q)?
+    let current = scoped_call(mut t,"GetShadowComparison",comparison_query(started))?
+    t.seq() == saved && retry.ordered() == reply.ordered() && current.child("review").text("disposition") == decision &&
+        current.child("report").ordered() == report.ordered()
+}
+
+impl verify.Model<EnrolledCycle,EnrolledAction> for EnrolledCycleModel {
+    fn init(_m: Self,mut out: Vec<EnrolledCycle>) { out.push(EnrolledCycle {}) }
+    fn actions(_m: Self,_s: EnrolledCycle,mut out: Vec<EnrolledAction>) {
+        out.push(.Restart)
+        out.push(.ReferenceFirst)
+        out.push(.Confirm)
+        for change in EnrolledChange.values() { out.push(.Apply(change)) }
+    }
+    fn step(_m: Self,s: EnrolledCycle,a: EnrolledAction) -> Option<EnrolledCycle> {
+        let next = s
+        match a {
+            .Restart => next.restart = !s.restart
+            .ReferenceFirst => next.reference_first = !s.reference_first
+            .Confirm => next.confirm = !s.confirm
+            .Apply(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EnrolledCycle,mut errors: Vec<verify.FailureId>) {
+        if !(valid_pair_outcome(s) ?? false) { errors.push(verify.FailureId.invariant("comparison of enrolled monitors",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: either worker can arrive first, missing evidence and drift never pass, review preserves sealed facts on retry" {
+    let spec = verify.spec<EnrolledCycleModel,EnrolledCycle,EnrolledAction>(EnrolledCycleModel {})
+    let run = spec.try_explore(.{ name:"EnrolledCycle",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 72 && run.space.generated_edges() == 864
+}

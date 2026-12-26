@@ -8,7 +8,7 @@ Use the [comparison guide](../shadow.md) to enroll independent streams. Internal
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Provide `plan` with the active `site_id`, `starts_at`, `ends_at`, timing `policy` and `entities`. Select a current threshold-bearing monitor per entity and a separate reference actor and feed. The authenticated author cannot supply either stream. Returns a `comparison` with its frozen plan, ID, version, collection epoch and `close_at` deadline.
+Provide `plan` with the active `site_id`, `starts_at`, `ends_at`, timing `policy` and `entities`. Select a current threshold-bearing monitor per entity and a separate reference actor and feed. Per entity, use `reference_mode` `REPORTED` (default) for a separately reported stream or `ENROLLED` for a second current monitor with compatible thresholds. [Reference matching](../shadow.md#choose-a-reference-for-each-entity) describes the required fields and limitations. Every enrolled lane reserves its exact series. The authenticated author cannot supply either stream. Returns a `comparison` with its frozen plan, ID, version, collection epoch and `close_at` deadline.
 
 ## CancelShadowComparison
 
@@ -20,13 +20,13 @@ Before `ends_at`, supply `comparison_id`, `expected_version` and a one-line `rea
 
 Write · Access `worker` · Scope `tenant` · Retry `require_key`
 
-Use the exact reference worker. Echo `comparison_id`, `site_id`, `entity_key`, `resource_uri`, `feed_id`, `revision` and `metric_key`. Submit a `reading` with `observed_at`, `signal` and optional `notice`. The server supplies receipt time. Reuse the idempotency key on retry. A new submission to an occupied interval records a `duplicate` or `conflict` flag once per kind. Further repeated submissions fail. The candidate lane is filled by the native [monitor](performance.md#recordmonitorsnapshot).
+Only a `REPORTED` entity accepts this command. An `ENROLLED` reference is captured from the second monitor snapshot. Use the exact reference worker. Echo `comparison_id`, `site_id`, `entity_key`, `resource_uri`, `feed_id`, `revision` and `metric_key`. Submit a `reading` with `observed_at`, `signal` and optional `notice`. The server supplies receipt time. Reuse the idempotency key on retry. A new submission to an occupied interval records a `duplicate` or `conflict` flag once per kind. Further repeated submissions fail. The candidate lane is filled by the native [monitor](performance.md#recordmonitorsnapshot).
 
 ## SealShadowComparison
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-At or after `close_at`, provide `comparison_id` and `expected_version`. A source contributor cannot seal the run. Returns the updated `comparison` and immutable `report`. A failed or incomplete run can always be reported. A second seal cannot replace the first.
+At or after `close_at`, provide `comparison_id` and `expected_version`. A source contributor cannot seal the run. Returns the updated `comparison` and immutable `report`. Every entry in `report.assessment.assessments` records the entity’s `reference_mode`. A failed or incomplete run can always be reported. A second seal cannot replace the first.
 
 ## ReviewShadowReport
 

@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EnrolledPollModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PairedGatewayEvent { Current, Replay, CrossedWorker, StaleVersion, LostCandidate, LostReference, Disagreement }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EnrolledPollCase {
+    priv event: PairedGatewayEvent = .Current
+    priv reload: bool = false
+    priv observer_first: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EnrolledPollStep { Reload, Reverse, Set(PairedGatewayEvent) }
+
+impl verify.Named<EnrolledPollStep> for EnrolledPollModel {
+    fn action_name(_m: Self,step: EnrolledPollStep) -> str { std.text.show(step) }
+}
+
+priv fn leased_observation(mut t: Tx,s: EnrolledPollCase,pair: EnrolledPair,i: u64,observer: bool) -> bool fails { Fault } {
+    let id = if observer { pair.reference } else { pair.candidate }
+    let actor = if observer { "reference-1" } else { "source-1" }
+    let job = polling_worker(mut t,"ClaimMonitorPoll",monitor_routes(id),actor)?
+    if job.flag("idle") || job.text("monitor_id") != id { return false }
+    if i == 2 && s.reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let up = i == 0 || i >= 3 || (!observer && s.event == .Disagreement)
+    let q = sample_input(t,id,if observer { "OPEN_CONFIG" } else { "IETF" },up)?
+    q.set("lease",job.require("lease")?)
+    if s.event is .CrossedWorker | .StaleVersion {
+        let before = t.seq()
+        let altered = q.clone()
+        if s.event == .StaleVersion { altered.number("expected_version",2) }
+        let other = if observer { "source-1" } else { "reference-1" }
+        let attempted = polling_worker_as(mut t,altered,if s.event == .CrossedWorker { other } else { actor })
+        if attempted || t.seq() != before { return false }
+    }
+    if i == 4 && s.event == (if observer { PairedGatewayEvent.LostReference } else { PairedGatewayEvent.LostCandidate }) {
+        q.remove("observed_at")
+        q.remove("snapshot")
+        q.set("failure","TRANSPORT")
+    }
+    let _ = polling_worker(mut t,"ReportMonitorPoll",q,actor)?
+    if s.event == .Replay {
+        let seq = t.seq()
+        if polling_worker_as(mut t,q,actor) || t.seq() != seq { return false }
+    }
+    true
+}
+
+priv fn polling_worker_as(mut t: Tx,q: Doc,actor: str) -> bool {
+    (try polling_worker(mut t,"ReportMonitorPoll",q,actor)).is_ok()
+}
+
+priv fn leased_comparison(s: EnrolledPollCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","district")?
+    let observer = polling_instrument(enrolled_observer(site)?)
+    let candidate = polling_instrument(monitor_definition(site,"cooler","IETF")?)
+    let pair = make_monitor_pair(mut t,site,observer,candidate)?
+    let run = scoped_call(mut t,"StartShadowComparison",pair.proposal)?.child("comparison")
+    let at = t.now
+    for i in 0..5 {
+        t.now = at+5*i
+        for right in [s.observer_first,!s.observer_first] {
+            if !leased_observation(mut t,s,pair,i,right)? { return false }
+        }
+    }
+    t.now = at+27
+    let sealed = scoped_call(mut t,"SealShadowComparison",shadow_revision(run))?
+    let report = sealed.child("report").read<openmsp.shadow.Report>("assessment")?
+    let a = report.assessments[0]
+    if a.reference_mode != .Enrolled || a.candidate.duplicate_slots > 0 || a.reference.duplicate_slots > 0 { return false }
+    match s.event {
+        .LostReference | .LostCandidate => report.verdict == .Insufficient && a.coverage_bps == 8000 &&
+            a.reference.missing == (if s.event == .LostReference { 1u64 } else { 0u64 }) &&
+            a.reference.missing+a.candidate.missing == 1
+        .Disagreement => report.verdict == .Failed && a.false_negatives == 2
+        .Current | .Replay | .CrossedWorker | .StaleVersion => report.verdict == .Passed && a.coverage_bps == 10000 &&
+            a.detection.matched == 1 && a.recovery.matched == 1
+    }
+}
+
+impl verify.Model<EnrolledPollCase,EnrolledPollStep> for EnrolledPollModel {
+    fn init(_m: Self,mut out: Vec<EnrolledPollCase>) { out.push(EnrolledPollCase {}) }
+    fn actions(_m: Self,_s: EnrolledPollCase,mut out: Vec<EnrolledPollStep>) {
+        out.push(.Reload)
+        out.push(.Reverse)
+        for event in PairedGatewayEvent.values() { out.push(.Set(event)) }
+    }
+    fn step(_m: Self,s: EnrolledPollCase,action: EnrolledPollStep) -> Option<EnrolledPollCase> {
+        let next = s
+        match action {
+            .Reload => next.reload = !s.reload
+            .Reverse => next.observer_first = !s.observer_first
+            .Set(event) => next.event = event
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EnrolledPollCase,mut errors: Vec<verify.FailureId>) {
+        if !(leased_comparison(s) ?? false) {
+            errors.push(verify.FailureId.invariant("paired gateway evidence",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: ordered leased gateway polls stay separate through loss, disagreement, retries and restart" {
+    let spec = verify.spec<EnrolledPollModel,EnrolledPollCase,EnrolledPollStep>(EnrolledPollModel {})
+    let run = spec.try_explore(.{ name:"EnrolledPoll",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 252
+}
