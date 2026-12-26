@@ -14,6 +14,8 @@ Keep the public `token_id` with your rotation record. For each write, including 
 | `/scim/v2/Users`, `/scim/v2/Groups` | GET list, POST provision |
 | `/scim/v2/Users/{id}`, `/scim/v2/Groups/{id}` | GET, PUT replacement, PATCH operations, DELETE |
 
+On a successful POST, the `Location` header and `meta.location` in the body contain the same path. Use it for subsequent requests. For example, a POST to `/scim/v2/USERS` returns a path under `/scim/v2/Users/`. Preserve the ID exactly. An owner must still include `tenant_id` in each query.
+
 ### Read only the fields you need
 
 For either a detail or a collection GET, use one of the following query parameters. Omitting both returns the full [core representation](../domains/scim.blood). Combining them returns HTTP 400.
@@ -77,7 +79,7 @@ A group owns a team and optionally a role mapping. Only active users inherit mem
 
 To clear a group’s optional external ID, PATCH its `meta.location` with `{"Operations":[{"op":"remove","path":"externalId"}]}`. The group ID, display name and membership remain intact. You can assign another external ID later in the same PATCH. Removing the required `displayName` rejects the entire batch.
 
-The [SCIM checks](verification.md) exercise these operations through HTTP with simulated storage.
+The [resource table](../domains/directory/resource.blood) maps each collection to its commands. The [route checks](../tests/scim/routes.blood) compare it with the command registry. The [HTTP model](../tests/state/scim/routing.blood) follows creation, search, retrieval, replacement, partial edits and deletion through simulated storage.
 
 ```sh
 blood test domains/scim_filter.blood tests/scim tests/state/scim tests/state/directory.blood tests/transport.blood --engine native
