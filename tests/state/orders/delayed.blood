@@ -1,0 +1,167 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LateDispatchModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DispatchWindow { Active, Deadline, Frozen, Unanswered, Answered, Published }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LateProviderReport {
+    Applied, Refused, Partial, Unknown, WrongReceipt, EmptyReference, AnotherWorker, Owner,
+    WrongBinding, BindingRevision, WrongDigest, StaleStep, StaleWork, WithLease
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LateDispatchCase {
+    priv reverse: bool = false
+    priv window: DispatchWindow = .Active
+    priv report: LateProviderReport = .Applied
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LateDispatchStep { Reverse, At(DispatchWindow), Report(LateProviderReport) }
+
+impl verify.Named<LateDispatchStep> for LateDispatchModel {
+    fn action_name(_m: Self,a: LateDispatchStep) -> str { std.text.show(a) }
+}
+
+priv fn dispatch_scene(mut t: Tx,reverse: bool) -> Doc fails { Fault } {
+    let id = ordered_fixture(mut t,true,2)?.require("id")?
+    t.who.actor = "provider-worker"
+    let first = reserve_next(mut t,id)?
+    if !reverse { return first }
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(first,"applied"))?
+    let _ = reserve_next(mut t,id)?
+    let _ = stop_order(mut t,id)?
+    t.who.actor = "reverse-worker"
+    reserve_next(mut t,id)?
+}
+
+priv fn late_dispatch_at(mut t: Tx,task: Doc,s: LateDispatchCase) fails { Fault } {
+    let deadline = task.time("deadline")?
+    let id = task.require("order_work_item_id")?
+    match s.window {
+        .Active => t.now = deadline-1
+        .Deadline => t.now = deadline
+        .Frozen => {
+            t.now = deadline
+            let _ = reserve_next(mut t,id)?
+        }
+        .Unanswered => { let _ = order_call(mut t,"ReportOrderStep",provider_report(task,"unknown"))? }
+        .Answered => {
+            let answer = if s.reverse { "rejected" } else { "applied" }
+            let _ = order_call(mut t,"ReportOrderStep",provider_report(task,answer))?
+        }
+        .Published => {
+            let _ = order_call(mut t,"ReportOrderStep",provider_report(task,"applied"))?
+            let _ = reserve_next(mut t,id)?
+        }
+    }
+    if s.window != .Active && s.window != .Deadline { t.now = deadline+1 }
+}
+
+priv fn dispatch_variation(mut t: Tx,task: Doc,edit: LateProviderReport) -> Doc fails { Fault } {
+    let report = order_dispatch_ids(task)
+    let receipt = provider_report(task,"applied").child("receipt")
+    let step = t.get("order_step",task.require("operation_id")?)?
+    let work = t.get("work_item",task.require("order_work_item_id")?)?
+    report.number("expected_order_version",work.read<u64>("version")?)
+    report.number("expected_version",step.read<u64>("version")?)
+    match edit {
+        .Applied => {}
+        .Partial => receipt.set("outcome","partial")
+        .Refused => receipt = provider_report(task,"rejected").child("receipt")
+        .Unknown => receipt = provider_report(task,"unknown").child("receipt")
+        .WrongReceipt => receipt.set("operation_id","other")
+        .EmptyReference => receipt.remove("reference")
+        .AnotherWorker => t.who.actor = "a-different-worker"
+        .Owner => t.who.role = .Owner
+        .WrongBinding => report.set("connector_binding_id","different")
+        .BindingRevision => report.number("connector_binding_version",task.num("connector_binding_version")+1)
+        .WrongDigest => report.set("payload_digest","changed")
+        .StaleStep => report.number("expected_version",0)
+        .StaleWork => report.number("expected_order_version",0)
+        .WithLease => report.set("lease",task.require("lease")?)
+    }
+    report.put("receipt",receipt)
+    report
+}
+
+priv fn late_dispatch_visible(mut t: Tx,task: Doc) -> bool fails { Fault } {
+    t.who = Principal { role:.Admin,actor:"reviewer",tenant:"acme" }
+    let queue = late_order_call(mut t,"ListOrderReviews",Doc {})?
+    let rows = queue.items("orders")
+    if rows.len() != 1 || !rows[0].flag("delayed") || rows[0].text("state") != "ELIGIBLE" { return false }
+    let c = ViewContext {
+        person:t.who.clone(),page:.Queue,tenant:"acme",organization:"Acme",now:t.now,csrf:"token",action_key:"review",query:Doc {}
+    }
+    if !order_review_entry(c,rows[0])?.as_str().contains("Delayed reply") { return false }
+    let id = task.require("operation_id")?
+    let journal = late_order_call(mut t,"GetOrderJournal",task.only("order_work_item_id"))?
+    for step in journal.read<Vec<JournalStep>>("steps")? {
+        if step.operation_id == id {
+            let panel = delayed_order_panel(step).into_str()
+            if panel.contains("Initial report") != step.receipt.is_some() { return false }
+            return step.phase == .Review && panel.contains("Verify the effect independently") &&
+                !panel.contains(task.text("payload_digest")) && !panel.contains(task.text("lease"))
+        }
+    }
+    false
+}
+
+priv fn exercise_late_dispatch(s: LateDispatchCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let task = dispatch_scene(mut t,s.reverse)?
+    late_dispatch_at(mut t,task,s)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let request = dispatch_variation(mut t,task,s.report)?
+    let before = std.json.encode(t.data)
+    let waiting = s.window is .Deadline | .Frozen | .Unanswered
+    let wrong = s.report is .Owner | .AnotherWorker | .WrongDigest | .WrongBinding | .BindingRevision
+    let read = try late_order_call(mut t,"GetOrderDispatchProgress",order_dispatch_ids(request))
+    if read.is_ok() != (waiting && !wrong) || before != std.json.encode(t.data) { return false }
+    let reply = try late_order_call(mut t,"RecordDelayedOrderReceipt",request)
+    if !waiting || !(s.report is .Applied | .Partial | .Refused) {
+        return reply.is_err() && before == std.json.encode(t.data)
+    }
+    let response = reply.ok() ?? return false
+    let id = task.require("order_work_item_id")?
+    let step = load_step(t,task.require("operation_id")?)?
+    if response.text("action") != "review" || step.phase != .Review || !step.lease_hash.is_empty() { return false }
+    let late = step.delayed_receipt ?? return false
+    if late.initial_receipt.is_some() != (s.window == .Unanswered) { return false }
+    if late.receipt != request.read<ProviderReceipt>("receipt")? { return false }
+    let confirmed = std.json.encode(t.data)
+    let repeat = late_order_call(mut t,"RecordDelayedOrderReceipt",request)?
+    same_late_ack(response,repeat) && reserve_next(mut t,id)?.text("action") == "idle" &&
+        late_dispatch_visible(mut t,task)? && confirmed == std.json.encode(t.data) && t.all("order_lock").len() == 2
+}
+
+impl verify.Model<LateDispatchCase,LateDispatchStep> for LateDispatchModel {
+    fn init(_m: Self,mut out: Vec<LateDispatchCase>) { out.push(LateDispatchCase {}) }
+    fn actions(_m: Self,_s: LateDispatchCase,mut out: Vec<LateDispatchStep>) {
+        out.push(.Reverse)
+        for window in DispatchWindow.values() { out.push(.At(window)) }
+        for report in LateProviderReport.values() { out.push(.Report(report)) }
+    }
+    fn step(_m: Self,s: LateDispatchCase,a: LateDispatchStep) -> Option<LateDispatchCase> {
+        let next = s
+        match a {
+            .Reverse => next.reverse = !s.reverse
+            .At(value) => next.window = value
+            .Report(value) => next.report = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LateDispatchCase,mut errors: Vec<verify.FailureId>) {
+        if !(exercise_late_dispatch(s) ?? false) { errors.push(verify.FailureId.invariant("LateDispatch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an overdue application or reversal can only add evidence to its original unresolved operation" {
+    let spec = verify.spec<LateDispatchModel,LateDispatchCase,LateDispatchStep>(LateDispatchModel {})
+    let run = spec.try_explore(.{ name:"LateDispatch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 168 && run.space.generated_edges() == 3528
+}
