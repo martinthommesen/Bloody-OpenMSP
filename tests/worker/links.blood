@@ -1,0 +1,60 @@
+namespace openmsp
+
+priv layer LinkFixture(move fault: InventoryFault): WorkerChannel needs { std.sys.Clock } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if peer.kind != .Link || method != .Get || !body.is_empty() ||
+            !headers.contains("X-OpenMSP-Link-Source: ${peer.id}\r\n") || headers.contains("lease") ||
+            !headers.contains("X-OpenMSP-Revision: 1\r\n") || headers.contains("X-OpenMSP-Inventory") { fail denied() }
+        let header = std.text.split_once(headers,"X-OpenMSP-Site: ") ?? fail denied()
+        let site = std.text.split_once(header.after,"\r\n") ?? fail denied()
+        let packet = equipment_envelope(peer.id,site.before,wall_seconds())
+        packet.set("snapshot_json",r#"{"device":{"kind":"LOCAL","value":"plant"},"readings":[]}"#)
+        test_inventory_reply(packet,fault)?
+    }
+}
+
+priv fn link_worker(s: Server) -> Worker needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let facility = site_input("","plant")
+    facility.set("idempotency_key","poll-site")
+    let site = test_owner(s,.RegisterSite,facility)?.child("site").require("id")?
+    let node = map_input(site,"power")
+    node.set("idempotency_key","poll-power")
+    let resource = test_owner(s,.RegisterServiceResource,node)?.child("resource")
+    let observer = parse(r#"{"profile":{"format":"DECLARED","device":{"kind":"LOCAL","value":"plant"}}}"#)?
+    observer.set("idempotency_key","poll-observer")
+    observer.set("site_id",site)
+    observer.set("resource_id",resource.require("id")?)
+    observer.number("resource_version",1)
+    observer.number("stale_after_secs",120)
+    observer.number("poll_interval_secs",10)
+    observer.set("source_actor","observer")
+    let peer = provider_peer()
+    peer.id = test_owner(s,.RegisterLinkSource,observer)?.child("source").require("id")?
+    peer.path = "/connections"
+    peer.kind = .Link
+    let profile = WorkerProfile {
+        tenant_id:"acme",actor:"observer",orders:false,actions:false,timers:false,peers:[peer]
+    }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(profile))? }
+}
+
+test "a scheduled connection feed rejects another site, waits for retry and keeps a valid empty observation" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        std.sim.ClockCtrl.set_wall_base(300_000_000_000)
+        let s = transport_fixture("/links/observer.db")?
+        let worker = link_worker(s)?
+        let id = field("source_id",worker.profile.peers[0].id)
+        let blocked = provide { LinkFixture(.WrongSite) } { run_cycle(worker)? }
+        assert blocked.link_poll_failures == 1 && blocked.links_collected == 0 && blocked.inventory_poll_failures == 0
+        let waiting = provide { LinkFixture(.Fresh) } { run_cycle(worker)? }
+        assert waiting.links_collected == 0 && waiting.link_poll_failures == 0
+        assert test_owner(s,.ListLinkHistory,id)?.items("snapshots").is_empty()
+        std.sim.ClockCtrl.set_wall_base(310_000_000_000)
+        let ok = provide { LinkFixture(.Fresh) } { run_cycle(worker)? }
+        assert ok.links_collected == 1 && ok.link_poll_failures == 0 && ok.link_duplicates == 0
+        let source = test_owner(s,.GetLinkSource,id)?.child("source")
+        assert source.child("poll").text("outcome") == "COLLECTED"
+        assert source.child("latest").num("sequence") == 1 && source.child("latest").num("reading_count") == 0
+        assert !source.ordered().contains(PROVIDER_TEST_KEY)
+    }
+}

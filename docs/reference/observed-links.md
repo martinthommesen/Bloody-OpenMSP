@@ -8,19 +8,19 @@ Compare [observed connections](../observed-links.md) within one company. Each ob
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Send `site_id`, `resource_id`, `resource_version`, `source_actor`, `profile` and `stale_after_secs` in the range 1–2,592,000. Only the named actor with the worker role in this company can report. A resource and device identity can each have one enrollment. Returns `source`.
+Send `site_id`, `resource_id`, `resource_version`, `source_actor`, `profile` and `stale_after_secs` in the range 1–2,592,000. Optional `poll_interval_secs` enables [scheduled collection](../observed-links.md#poll-a-known-source) when positive and shorter than freshness. Only the named actor with the worker role in this company can report. A resource and device identity can each have one enrollment. Returns `source`.
 
 ## UpdateLinkSource
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Send `source_id`, `expected_version`, `resource_version` and `reason`. Change `enabled`, `source_actor`, `profile` or `stale_after_secs`, or confirm a new resource revision. Withdraw expected links before replacing the device identity. Returns `source`. A new revision requires a fresh report.
+Send `source_id`, `expected_version`, `resource_version` and `reason`. Change `enabled`, `source_actor`, `profile`, `stale_after_secs` or `poll_interval_secs`, or confirm a new resource revision. Zero disables polling. Withdraw expected links before replacing the device identity. Returns `source`. A new revision requires a fresh report.
 
 ## GetLinkSource
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Supply `source_id`. Returns `source` with the current resource name and revision, the latest submission header if any and `collecting`. The last field describes binding eligibility. Check the latest evidence separately for freshness.
+Supply `source_id`. Returns `source` with the current resource name and revision, the latest submission header if any and `collecting`. The last field describes binding eligibility. Scheduled observers include `poll` for collection status. Check the latest evidence separately for freshness.
 
 ## ListLinkSources
 
@@ -32,7 +32,7 @@ Optionally supply `site_id` and `page`. Returns `sources` at active sites, inclu
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Send `source_id`, `expected_version`, `observed_at` as Unix seconds and `snapshot_json` as the original text. Omit an idempotency key. Returns `snapshot` and `duplicate`. A repeat of the latest fresh document at the same time and source revision makes no write. Conflicting or older observations fail. [Prepare an observation](../observed-links.md#choose-a-format).
+For a direct source only, send `source_id`, `expected_version`, `observed_at` as Unix seconds and `snapshot_json` as the original text. Omit an idempotency key. Returns `snapshot` and `duplicate`. A repeat of the latest fresh document at the same time and source revision makes no write. Conflicting or older observations fail. [Prepare an observation](../observed-links.md#choose-a-format).
 
 ## GetLinkSnapshot
 
@@ -63,3 +63,15 @@ Copy `connection` and `review_token` from a corroborated result. Send its `as_of
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 Supply `link_id`, `expected_version`, `reason` and `evidence_reference`. Returns `link` with `expected` false. Current readings still appear in the comparison. Withdrawals need access to both sites and do not depend on current readings.
+
+## ClaimLinkPoll
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Supply `sources` with 1–128 distinct `{id, version}` bindings. Returns `idle`, `unavailable` and, if due, a single source and a 45-second `lease`. The worker must match the enrolled actor and approved peer. [Configure polling](../observed-links.md#poll-a-known-source).
+
+## ReportLinkPoll
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Supply `source_id`, `expected_version`, `lease` and either `observed_at` with `snapshot_json` or `failure` (`CREDENTIAL`, `TRANSPORT`, `REFUSED` or `UNREADABLE`). Returns `outcome`, `consecutive_failures` and `next_poll_at`. A valid failure ends only this claim. Reclaim after expiry if delivery was uncertain.
