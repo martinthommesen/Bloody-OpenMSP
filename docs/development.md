@@ -147,6 +147,8 @@ A successful run prints the native state results, the full suite results and the
 | Application types, [module boundaries](architecture.md#module-boundaries), lint, state models, full suite, build and CLI store check | `blood run .agents/skills/check.blood -- app` |
 | [Contributor tool](../.agents/skills/package.blood) types, lint, native tests and build | `blood run .agents/skills/check.blood -- skills` |
 
+See [editor setup and debugging](editors.md) for optional VS Code tasks, language support and caller lookup.
+
 The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
 
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
