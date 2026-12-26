@@ -1,0 +1,111 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EvidenceStatements {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StatementIntent { First, Reopen, Revise, Concurrent, Missing, Malformed, Future }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReviewStatement {
+    priv viewer: EvidenceViewer = .Admin
+    priv intent: StatementIntent = .First
+    priv closed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StatementChoice { Switch(EvidenceViewer), Try(StatementIntent), Close(bool) }
+
+impl verify.Named<StatementChoice> for EvidenceStatements {
+    fn action_name(_m: Self,a: StatementChoice) -> str { std.text.show(a) }
+}
+
+priv fn checked_revision(mut t: Tx,row: Doc,ctx: ViewContext,latest: bool) -> bool fails { Fault } {
+    let q = field("statement_id",row.require("id")?)
+    let verified = commit_test(mut t,.VerifyUsageStatementSignature,q)?
+    let detail = statement_detail(ctx,verified,latest)?.as_str().to_owned()
+    let revisable = latest && (ctx.person.role is .Admin | .Owner)
+    if detail.contains("revise-statement") != revisable || !detail.contains(row.require("statement_sha256")?) { return false }
+    let issued = if row.time("generated_at")? < row.time("period_end")? { "Partial month" } else { "Closed month" }
+    if !detail.contains(issued) || !detail.contains("No SLA evaluations") { return false }
+    verified.flag("signature_valid") && verified.flag("digest_valid") && row.ordered() == verified.child("statement").ordered()
+}
+
+priv fn reviewed_statement(s: ReviewStatement) -> bool fails { Fault } {
+    let t = billing_tx()
+    let _ = billable_ticket(mut t,1)?
+    let old = if s.intent is .Reopen | .Revise | .Concurrent { monthly_statement(mut t,"2026-01")? } else { Doc {} }
+    let _ = billable_ticket(mut t,4)?
+    if s.closed {
+        t.now = FEB_1
+        let _ = billable_ticket(mut t,2)?
+        let _ = monthly_statement(mut t,"2026-02")?
+    }
+    if s.intent == .Concurrent { let _ = monthly_statement(mut t,"2026-01",true)? }
+    let form = field("tenant","acme")
+    let revision = s.intent is .Revise | .Concurrent | .Missing
+    form.put("action",if revision { AuditAction.Revise } else { AuditAction.Issue })
+    form.set("version","1")
+    let period = match s.intent { .Malformed => "2026-00", .Future => "2026-03", _ => "2026-01" }
+    form.set("billing_period",period)
+    let ctx = evidence_context(s.viewer,t.now)
+    if opens_evidence(ctx) {
+        let controls = statement_controls(ctx,period).as_str().to_owned()
+        if controls.contains("issue-statement") != (s.viewer is .Admin | .Owner) { return false }
+        if old.has("id") && !checked_revision(mut t,old,ctx,s.intent != .Concurrent)? { return false }
+    }
+    t.who = evidence_actor(s.viewer)
+    let expected = if !(s.viewer is .Owner | .Admin) { 403u64 } else {
+        match s.intent { .Concurrent | .Missing => 409u64, .Malformed | .Future => 400u64, _ => 0u64 }
+    }
+    let result = reviewed_submission(mut t,form,expected)?
+    if expected > 0 { return true }
+    let row = result.read<Doc>("statement")?
+    let count = if revision { 2u64 } else { 1u64 }
+    if row.num("statement_revision") != count || !checked_revision(mut t,row,ctx,true)? { return false }
+    if row.num("work_items_total") != (if s.intent == .Reopen { 1u64 } else { 2u64 }) { return false }
+    if row.num("p1_p2_incidents_count") != 1 || row.text("billing_period") != period { return false }
+    let q = field("billing_period",period)
+    q.put("page",field("page_size",1u64))
+    let latest = commit_test(mut t,.ListTenantUsageStatements,q)?
+    if latest.child("page").num("total_count") != count || latest.items("statements").len() != 1 { return false }
+    if latest.items("statements")[0].ordered() != row.ordered() { return false }
+    let lines = statement_list(ctx,latest.items("statements"))?.as_str().to_owned()
+    if !lines.contains("$period · Revision $count") { return false }
+    if s.intent == .Reopen && old.ordered() != row.ordered() { return false }
+    if revision {
+        q.put("page",field("offset",1u64))
+        let previous = commit_test(mut t,.ListTenantUsageStatements,q)?.items("statements")
+        if previous.len() != 1 || previous[0].ordered() != old.ordered() || !checked_revision(mut t,old,ctx,false)? { return false }
+    }
+    true
+}
+
+impl verify.Model<ReviewStatement,StatementChoice> for EvidenceStatements {
+    fn init(_m: Self,mut out: Vec<ReviewStatement>) { out.push(ReviewStatement {}) }
+    fn actions(_m: Self,_s: ReviewStatement,mut out: Vec<StatementChoice>) {
+        for v in EvidenceViewer.values() { out.push(.Switch(v)) }
+        for i in StatementIntent.values() { out.push(.Try(i)) }
+        out.push(.Close(true))
+        out.push(.Close(false))
+    }
+    fn step(_m: Self,s: ReviewStatement,a: StatementChoice) -> Option<ReviewStatement> {
+        let next = s
+        match a {
+            .Switch(v) => next.viewer = v
+            .Try(i) => next.intent = i
+            .Close(closed) => next.closed = closed
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReviewStatement,mut errors: Vec<verify.FailureId>) {
+        if !(reviewed_statement(s) ?? false) { errors.push(verify.FailureId.invariant("ReviewedStatement",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: issuing and revising a monthly statement preserves signed history under concurrent and retried forms" {
+    let spec = verify.spec<EvidenceStatements,ReviewStatement,StatementChoice>(EvidenceStatements {})
+    let run = spec.try_explore(.{name:"ReviewedStatement",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 98 && run.space.generated_edges() == 1568
+}

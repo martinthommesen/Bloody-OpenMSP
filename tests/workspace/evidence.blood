@@ -1,0 +1,217 @@
+namespace openmsp
+
+priv const EVIDENCE_HOME: str = "/app/audit?tenant=acme"
+
+priv fn evidence_fixture() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/workspace/audit.db")?
+    s.keys.insert("manager-login",Principal { role:.Admin,tenant:"acme",actor:"manager" })
+    s.keys.insert("reviewer-login",Principal { role:.Auditor,tenant:"acme",actor:"reviewer" })
+    s.keys.insert("staff-login",Principal { role:.Operator,tenant:"acme",actor:"operator" })
+    let writer = Principal { role:.Admin,tenant:"acme",actor:"private-identity@example.invalid" }
+    for priority in [1u64,3,4] {
+        let q = field("title","Never disclose this private incident")
+        q.set("kind","TROUBLE_TICKET")
+        q.number("priority",priority)
+        let _ = run_command(s.path,s.secret,writer,.CreateWorkItem,q)?
+    }
+    s
+}
+
+priv fn evidence_login(account: str) -> str needs { http.App } fails { Fault } {
+    form_cookie(http.call_req(form_request("/login","key=$account")))?
+}
+
+priv fn evidence_form(page: str,marker: str,tenant: str = "acme") -> str fails { Fault } {
+    let form = page.split("id=\"$marker\"").get(1) ?? fail missing(marker)
+    let key = hidden_value(form,"action_key")?
+    let csrf = hidden_value(form,"csrf")?
+    let action = hidden_value(form,"action")?
+    "tenant=$tenant&csrf=$csrf&action=$action&action_key=$key"
+}
+
+priv fn submit_evidence(body: str,cookie: str) -> http.TestRes needs { http.App } {
+    http.call_req(form_request("/app/audit",body,cookie))
+}
+
+test "workspace audit verifies journal ranges, seals only reviewed entries and inspects signed inclusion paths" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = evidence_fixture()?
+        let raw = test_owner(s,.ListAuditEntries,Doc {})?.items("entries")
+        assert raw.len() == 3
+        let first = raw[0].child("seal")
+        provide { Web(s.clone()) } {
+            let manager = evidence_login("manager-login")?
+            let reviewer = evidence_login("reviewer-login")?
+            let staff = evidence_login("staff-login")?
+            assert visit(EVIDENCE_HOME,staff).status == 403
+            let page = visit(EVIDENCE_HOME,manager).body_text()?
+            assert page.contains("Chain verified") && page.contains("Sealed batches") && page.contains("Monthly usage")
+            assert page.contains("CreateWorkItem") && page.contains(raw[0].text("hash"))
+            assert !page.contains(first.require("entity_id")?) && !page.contains("private-identity") && !page.contains("Never disclose")
+            let filtered = visit("$EVIDENCE_HOME&from=2&to=3",reviewer).body_text()?
+            assert filtered.contains("id=\"entry-2\"") && filtered.contains("id=\"entry-3\"") && !filtered.contains("id=\"entry-1\"")
+            assert !filtered.contains("Seal entries")
+            assert visit("$EVIDENCE_HOME&from=3&to=1",reviewer).status == 400
+            assert visit("$EVIDENCE_HOME&proof=0",reviewer).status == 400
+            assert visit("$EVIDENCE_HOME&proof=4",reviewer).status == 404
+            let read_token = hidden_value(filtered,"csrf")?
+            let forged = "tenant=acme&csrf=$read_token&action=seal&action_key=forged&first=1&last=3&limit=2"
+            assert submit_evidence(forged,reviewer).status == 403
+            let fields = evidence_form(page,"seal-batch")?
+            let request = "$fields&first=1&last=3&limit=2"
+            let stale = evidence_form(visit(EVIDENCE_HOME,manager).body_text()?,"seal-batch")?
+            assert submit_evidence(request.replace("limit=2","limit=0"),manager).status == 400
+            assert submit_evidence(request.replace("action=seal","action=unknown"),manager).status == 400
+            assert test_owner(s,.ListMerkleAnchors,Doc {})?.items("anchors").is_empty()
+            let sealed = submit_evidence(request,manager)
+            let batches = "$EVIDENCE_HOME&tab=anchors"
+            assert sealed.status == 303 && sealed.header("location") == .Some(batches)
+            assert submit_evidence(request,manager).status == 303
+            assert submit_evidence("$stale&first=1&last=3&limit=2",manager).status == 409
+            let anchors = test_owner(s,.ListMerkleAnchors,Doc {})?.items("anchors")
+            assert anchors.len() == 1 && anchors[0].num("from_seq") == 1 && anchors[0].num("to_seq") == 2
+            let root = anchors[0].require("merkle_root_sha256")?
+            let listed = visit(batches,reviewer).body_text()?
+            assert listed.contains(root) && !listed.contains("seal-batch")
+            let expected = test_owner(s,.GetMerkleProof,field("tenant_seq",2u64))?
+            let proof = visit("$EVIDENCE_HOME&proof=2",reviewer).body_text()?
+            assert proof.contains("Proof verified") && proof.contains(root)
+            assert proof.contains(expected.require("leaf_hash_sha256")?)
+            assert proof.contains(expected.items("proof_path")[0].require("sibling_hash_sha256")?)
+            assert visit("$EVIDENCE_HOME&proof=3",reviewer).body_text()?.contains("Awaiting a seal")
+            let second = evidence_form(visit(batches,manager).body_text()?,"seal-batch")?
+            let _ = test_owner(s,.CreateWorkItem,audit_incident(4))?
+            assert submit_evidence("$second&first=3&last=3&limit=512",manager).status == 303
+            let next = test_owner(s,.ListMerkleAnchors,Doc {})?.items("anchors")[0]
+            assert next.num("from_seq") == 3 && next.num("to_seq") == 3
+            let rest = evidence_form(visit(EVIDENCE_HOME,manager).body_text()?,"seal-batch")?
+            assert submit_evidence("$rest&first=4&last=5&limit=512",manager).status == 303
+            let closed = visit(EVIDENCE_HOME,manager).body_text()?
+            assert closed.contains("No entries waiting") && !closed.contains("seal-batch")
+            assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        }
+    }
+}
+
+test "workspace closes a historical month, verifies immutable revisions and keeps auditors read-only" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = evidence_fixture()?
+        std.sim.ClockCtrl.set_wall_base(1801440000000000000)
+        let _ = test_owner(s,.CreateWorkItem,audit_incident(4))?
+        provide { Web(s.clone()) } {
+            let admin = evidence_login(TEST_OWNER)?
+            let reviewer = evidence_login("reviewer-login")?
+            let claimant = evidence_login(TEST_CLIENT)?
+            let history = "$EVIDENCE_HOME&tab=usage"
+            assert visit(history,claimant).status == 403
+            assert visit("/app/audit?tenant=other&tab=usage",reviewer).status == 403
+            let empty = visit(history,admin).body_text()?
+            assert empty.contains("No statements") && empty.contains("2027-02")
+            let fields = evidence_form(empty,"issue-statement")?
+            assert submit_evidence("$fields&billing_period=2027-13",admin).status == 400
+            assert submit_evidence("$fields&billing_period=2027-03",admin).status == 400
+            assert test_owner(s,.ListTenantUsageStatements,Doc {})?.items("statements").is_empty()
+            let body = "$fields&billing_period=2027-01"
+            let issued = submit_evidence(body,admin)
+            let january = (issued.header("location") ?? fail missing("statement link")).to_owned()
+            assert issued.status == 303 && january.contains("tab=usage") && january.contains("month=2027-01")
+            assert submit_evidence(body,admin).header("location") == .Some(january)
+            assert submit_evidence("$fields&billing_period=2027-02",admin).status == 409
+            let first = test_owner(s,.ListTenantUsageStatements,Doc {})?.items("statements")[0]
+            assert first.num("work_items_total") == 3 && first.num("p1_p2_incidents_count") == 1
+            let detail = visit(january,reviewer).body_text()?
+            assert detail.contains("Statement verified") && detail.contains(first.require("statement_sha256")?)
+            assert detail.contains("Work items</dt><dd>3</dd>") && detail.contains("P1 and P2 incidents</dt><dd>1</dd>")
+            assert detail.contains("No SLA evaluations") && !detail.contains("100.00%")
+            assert !detail.contains("issue-statement") && !detail.contains("revise-statement")
+            assert !detail.contains("CSV") && !detail.contains("Never disclose") && !detail.contains("private-identity")
+            let token = hidden_value(detail,"csrf")?
+            assert submit_evidence("tenant=acme&csrf=$token&action=issue&action_key=forged&billing_period=2027-01",reviewer).status == 403
+            let selected = visit(january,admin).body_text()?
+            let revise = evidence_form(selected,"revise-statement")?
+            let other = evidence_form(visit(january,admin).body_text()?,"revise-statement")?
+            let revision = "$revise&billing_period=2027-01&version=1"
+            let second = submit_evidence(revision,admin)
+            let updated = (second.header("location") ?? fail missing("revision link")).to_owned()
+            assert second.status == 303 && updated != january
+            assert submit_evidence(revision,admin).header("location") == .Some(updated)
+            assert submit_evidence("$other&billing_period=2027-01&version=1",admin).status == 409
+            let previous = visit(january,admin).body_text()?
+            assert previous.contains(first.require("statement_sha256")?) && !previous.contains("revise-statement")
+            let issue = evidence_form(visit(history,admin).body_text()?,"issue-statement")?
+            let feb = (submit_evidence("$issue&billing_period=2027-02",admin).header("location") ?? fail missing("February statement")).to_owned()
+            let latest = visit(feb,reviewer).body_text()?
+            assert latest.contains("Work items</dt><dd>1</dd>")
+            let filtered = visit("$history&month=2027-01",reviewer).body_text()?
+            assert filtered.contains("2027-01 · Revision 2") && filtered.contains("2027-01 · Revision 1")
+            assert !filtered.contains("2027-02 · Revision")
+            assert visit(january.replace("month=2027-01","month=2027-02"),reviewer).status == 404
+            let jan = test_owner(s,.ListTenantUsageStatements,field("billing_period","2027-01"))?.items("statements")
+            assert jan.len() == 2 && jan[0].num("statement_revision") == 2
+            assert jan[1].ordered() == first.ordered()
+            assert visit(history,reviewer).body_text()?.contains("2027-02 · Revision 1")
+        }
+    }
+}
+
+test "audit review preserves month and range pagination and hides unauthenticated totals" {
+    let c = ViewContext {
+        person:Principal { role:.Admin,actor:"manager",tenant:"acme" },tenant:"acme",organization:"Acme",
+        now:1800000000,csrf:"synthetic",action_key:"synthetic",page:.Audit,
+        query:query_params("from=20&to=90&proof=40&offset=50")?
+    }
+    let link = link_with(c,"offset","25")
+    assert link.contains("from=20") && link.contains("to=90") && !link.contains("proof=")
+    assert link.contains("offset=25") && !link.contains("offset=50")
+    assert link_with(c,"proof","20").contains("offset=50")
+    c.query = query_params("tab=usage&month=2026-01&id=selected")?
+    let next = link_with(c,"offset","25")
+    assert next.contains("month=2026-01") && next.contains("tab=usage") && !next.contains("selected")
+    let result = field("statement",field("work_items_total",42u64))
+    for key in ["signature_valid","digest_valid"] {
+        result.toggle(key,true)
+        let detail = statement_detail(c,result,true)?.as_str().to_owned()
+        assert detail.contains("verification failed") && !detail.contains("42") && !detail.contains("revise-statement")
+        result.toggle(key,false)
+    }
+    assert usage_percentage(UsageTotals {}) == "No SLA evaluations"
+    assert usage_percentage(UsageTotals { sla_evaluated_count:1 }) == "100.00%"
+    assert usage_percentage(UsageTotals { sla_evaluated_count:10000,sla_compliance_basis_points:9705 }) == "97.05%"
+    assert usage_percentage(UsageTotals { sla_evaluated_count:10000,sla_compliance_basis_points:60 }) == "0.60%"
+}
+
+test "a reviewer can return to older filtered entries and verify the demo organization totals" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = Server { path:"/demo/data.db",secret:STORE_TEST_KEY,keys:Map.new(),workspace:WorkspaceSettings { demo:true } }
+        seed_demo(sample)?
+        let total = sample_command(sample,.VerifyAuditChain,Doc {})?.num("verified_entry_count")
+        assert total > 25
+        provide { Web(move sample) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
+            let home = "/app/audit?tenant=northstar"
+            let journal = visit(home,cookie).body_text()?
+            let first = hidden_value(journal,"first")?
+            let last = hidden_value(journal,"last")?
+            assert first == "1" && last == "$total"
+            let fields = evidence_form(journal,"seal-batch","northstar")?
+            assert submit_evidence("$fields&first=$first&last=$last&limit=2",cookie).status == 303
+            let offset = ((total-1)/25)*25
+            let page = "$home&from=1&to=$total&offset=$offset"
+            let previous = visit(page,cookie).body_text()?
+            assert previous.contains("entry-1\"") && previous.contains("Review pending entries")
+            assert !previous.contains("seal-batch") && !previous.contains("Casey Liu")
+            let details = visit("$page&proof=1",cookie).body_text()?
+            assert details.contains("Proof verified") && details.contains("offset=$offset")
+            let usage = visit("$home&tab=usage",cookie).body_text()?
+            let issue = evidence_form(usage,"issue-statement","northstar")?
+            let response = submit_evidence("$issue&billing_period=2027-01",cookie)
+            let link = response.header("location") ?? fail missing("demo usage")
+            let statement = visit(link.to_owned(),cookie).body_text()?
+            let count = scenarios().len()
+            assert statement.contains("Statement verified") && statement.contains("Work items</dt><dd>$count</dd>")
+        }
+    }
+}
