@@ -12,6 +12,8 @@ Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
 Supply `perceived_severity` and either `dedup_fingerprint` or `external_alarm_id`. Include `affected_resource_uri` and `source_connector_binding_id` when available. A matching active fingerprint from the same source updates the alarm. A new unsuppressed alarm can create or reuse an incident. Inspect `alarm`, `deduplicated`, `suppressed_by_maintenance` and `correlated_work_item_id`.
 
+Use the [CloudEvents endpoint](../protocols.md#report-an-alarm) for structured events. It sets `cloud_condition` with `source`, `subject` and `fallback_type` and pairs the event ID with a delivery key. The [resolver](../../domains/alarms/condition.blood) checks those fields separately from direct fingerprints and connector bindings. Combining the two modes returns 400.
+
 ## GetAlarm
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
