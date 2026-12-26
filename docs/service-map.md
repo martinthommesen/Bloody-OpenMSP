@@ -12,6 +12,24 @@ Open **Services**, then the site and delivery. **Requirements** shows how many m
 
 Open **Signals and history** for a direct monitor, or **View unit** for linked equipment. **Possible causes** identifies the inputs contributing to the current assessment. **Shared dependencies** identifies common points across paths, including dependencies used by healthy branches. A suspended site has no link. **Unknown** calls for evidence. Check the source and freshness before treating a signal as failed or recovered.
 
+## Forecast a loss
+
+Open **Services** and choose **Loss forecast**. Alternatively, choose **Forecast loss** on a resource or delivery. Add inputs one by one across sites, then compare live and projected outcomes. Use **Remove** to test an alternative plan. The selection is in the page link. **Recalculate** reloads the inputs using current signals and permissions.
+
+Before taking equipment out of service, call [ForecastServiceImpact](reference/service-map.md#forecastserviceimpact) as an operator, administrator or owner. Select all the inputs that may go offline together. For example, compare the result for one carrier with the result for both paths.
+
+```json
+{"node_ids":["primary-resource-id","backup-resource-id"]}
+```
+
+Use `resource_uris` instead when planning around monitored equipment. An exact stored URI can match several definitions. A site without an active mapping may still depend on that equipment. Investigate anything in `unmapped` and check the dependency map before deciding it is safe to proceed.
+
+The forecast uses one snapshot of the company's active services. It treats the chosen nodes as failed, then recalculates every requirement. Each delivery appears once, including services that would continue on backup capacity. Compare the observed `before.status` with `after.status`. If `best` and `worst` differ, a missing or uncertain signal could change the outcome. A live outage can leave a service in the same failed state under both conditions.
+
+With two working links and a minimum of one, losing a single link leaves the service operating with less redundancy. Losing both interrupts it. The same calculation applies to power supplies for a cold store. If both supplies use the same switchboard, withdrawing that one shared input can also interrupt service.
+
+The [forecast](../domains/topology/forecast.blood) produces no live evidence. It cannot send notices, open a case, confirm recovery or reserve a maintenance window. It only covers the active paths represented in the selected company. It cannot infer traffic, physical capacity or a downstream customer's impact from a shared supply agreement. Check the actual signals again when the work starts.
+
 ## Review a definition before applying it
 
 1. Open **Services**, choose a site and select **New service**. For a supporting component, choose **Resources** and **New resource**. To revise an existing definition, open it and choose **Edit definition**. Change a shared inlet through the [sharing agreement](sharing.md).
