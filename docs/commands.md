@@ -27,6 +27,8 @@ Use an explicit `tenant_id` for a tenant command from an [owner](runtime.md#bind
 
 ## Retry a command
 
+If a command returns 503 with `store_busy`, another connection prevented the transaction from completing. Pause before resending the same request with the same key. A 409 needs separate handling. Read the error and check the current record before changing a revision or the request body.
+
 Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` field before resending a request after a lost response.
 
 | Policy | Behavior |

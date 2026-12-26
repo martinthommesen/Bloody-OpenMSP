@@ -1,0 +1,87 @@
+namespace openmsp
+
+priv fn busy_input() -> Doc {
+    let q = field("name","Concourse")
+    q.set("code","concourse")
+    q.set("idempotency_key","register-concourse")
+    q
+}
+
+priv fn verify_exhaustion(s: Server) -> bool needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let writer = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move writer)
+    let _ = writer.exec("BEGIN IMMEDIATE")?
+    let w = Worker { path:s.path.clone(),secret:s.secret.clone(),profile:WorkerProfile { tenant_id:"acme",actor:"feed" } }
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        let begin = std.sys.Clock.now()
+        let first = try test_owner(s,.RegisterSite,busy_input())
+        let .Err(e) = first else { return false }
+        if e.status != 503 || e.code != "store_busy" || std.sys.Clock.now()-begin != 1000000000 { return false }
+        let after = std.sys.Clock.now()
+        let second = try worker_call(w,.Tick,Doc {})
+        let .Err(f) = second else { return false }
+        if f.status != 503 || f.code != "store_busy" || std.sys.Clock.now()-after != 1000000000 { return false }
+    }
+    let _ = writer.exec("ROLLBACK")?
+    true
+}
+
+test "a blocked command and a worker spend one bounded wait budget and leave no pending write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp-full-lock")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("contention.db")?)?
+        assert verify_exhaustion(server)?
+        assert test_owner(server,.ListSites,Doc {})?.items("sites").is_empty()
+        let result = test_owner(server,.RegisterSite,busy_input())?.child("site")
+        let again = test_owner(server,.RegisterSite,busy_input())?.child("site")
+        assert result.ordered() == again.ordered()
+        assert test_owner(server,.ListSites,Doc {})?.items("sites").len() == 1
+        assert test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+/// The test releases the competing writer only after the first busy
+/// signal. It does not depend on which task the scheduler runs first.
+priv layer ReleaseWriter(waiting: std.sync.Latch,released: std.sync.Latch): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        waiting.count_down()
+        let _ = released.wait_timeout(std.time.millis(4000))
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+priv fn waiting_site(s: Server,waiting: std.sync.Latch,released: std.sync.Latch) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } {
+    provide { ReleaseWriter(waiting,released) } {
+        (try test_owner(s,.RegisterSite,busy_input())).is_ok()
+    }
+}
+
+test "a short competing write clears before a new site is evaluated" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("msp-short-lock")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("short.db")?)?
+        let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+        let writer = bsqlite.Database.open_rw_with_key(s.path,key)?
+        defer bsqlite.Database.close(move writer)
+        let _ = writer.exec("BEGIN IMMEDIATE")?
+        let waiting = std.sync.Latch.new(1)
+        let released = std.sync.Latch.new(1)
+        let ok = scope {
+            let job = fork { waiting_site(s,waiting,released) }
+            let observed = waiting.wait_timeout(std.time.millis(4000))
+            let unlocked = (try writer.exec("COMMIT")).is_ok()
+            released.count_down()
+            match std.tasks.Task.join<bool,std.tasks.NoError>(move job) {
+                .Ok(v) => v && observed && unlocked
+                .Err { .. } => false
+            }
+        }
+        assert ok
+        assert test_owner(s,.ListSites,Doc {})?.items("sites").len() == 1
+    }
+}
