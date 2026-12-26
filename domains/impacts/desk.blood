@@ -1,0 +1,152 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum ImpactBucket { Active, Attention, Unassigned, Assigned, Mine, Concluded, Recovered }
+
+@derive(std.Json)
+priv struct ImpactCounts {
+    priv active: u64 = 0
+    priv attention: u64 = 0
+    priv unassigned: u64 = 0
+    priv assigned: u64 = 0
+    priv mine: u64 = 0
+    priv concluded: u64 = 0
+    priv recovered: u64 = 0
+}
+
+priv struct ImpactSelection {
+    priv bucket: ImpactBucket
+    priv term: str = ""
+    priv site: str = ""
+    priv service: str = ""
+    priv episode: str = ""
+    priv cause: str = ""
+    priv version: u64 = 0
+}
+
+priv fn desk_criteria(q: Doc) -> ImpactSelection fails { Fault } {
+    service_input(q,"bucket site_id service_id impact_id search cause_id cause_version page")?
+    let filter = ImpactSelection {
+        bucket:q.read<ImpactBucket>("bucket")?,site:path_selector(q,"site_id")?,
+        service:path_selector(q,"service_id")?,episode:path_selector(q,"impact_id")?,
+        cause:path_selector(q,"cause_id")?
+    }
+    if q.has("search") { filter.term = std.text.lower(directory_label(q.read<str>("search")?)?) }
+    if q.has("cause_version") || q.has("cause_id") {
+        filter.version = q.read<u64>("cause_version")?
+        if filter.cause.is_empty() || filter.version == 0 { fail invalid("select a cause and its revision") }
+    }
+    filter
+}
+
+/// Correlation requires a common recorded input revision. A matching
+/// label, or a new device in the same position, cannot join the incidents.
+priv fn includes_cause(filter: ImpactSelection,finding: Doc) -> bool fails { Fault } {
+    if filter.cause.is_empty() { return true }
+    for cause in finding.child("proof").read<Vec<CandidateCause>>("causes")? {
+        if cause.node_id == filter.cause && cause.version == filter.version { return true }
+    }
+    false
+}
+
+priv fn desk_delivery(t: Tx,finding: Doc) -> Doc fails { Fault } {
+    let node = action_service(t,finding)?
+    let site = t.get("site",finding.require("site_id")?)?
+    let out = finding.only("site_id service_id")
+    out.set("site_name",site.require("name")?)
+    out.set("service_name",node.require("name")?)
+    out.set("service_code",node.require("code")?)
+    out.number("service_version",node.read<u64>("version")?)
+    out.toggle("active_site",service_site_active(t,site.require("id")?)?)
+    out
+}
+
+priv fn matches_impact_scope(filter: ImpactSelection,row: Doc,episode: str) -> bool {
+    (filter.site.is_empty() || filter.site == row.text("site_id")) &&
+        (filter.service.is_empty() || filter.service == row.text("service_id")) &&
+        (filter.episode.is_empty() || filter.episode == episode)
+}
+
+priv fn matches_desk_term(filter: ImpactSelection,labels: Doc) -> bool {
+    let text = filter.term
+    text.is_empty() || std.text.lower(labels.text("site_name")).contains(text) ||
+        std.text.lower(labels.text("service_name")).contains(text) || labels.text("service_code").contains(text)
+}
+
+priv fn impact_action_summary(t: Tx,id: str) -> Doc {
+    let action = t.get("service_action",id) ?? return Doc {}
+    action.only("impact_version policy_version gate case_id closure_pending case_allowed notice_allowed notice_id restored_notice_id")
+}
+
+priv fn response_needs_attention(action: Doc,recovered: bool) -> bool fails { Fault } {
+    if action.flag("closure_pending") { return true }
+    if !action.has("gate") { return false }
+    match action.read<ActionGate>("gate")? {
+        .ReviewRequired => true
+        .MonitoringChanged | .SignOffChanged | .SubscriptionRequired | .AgreementReview | .NoSupport => !recovered
+        .ImpactReview | .UnderReview | .OutsidePolicy | .Verifying | .Disabled | .Restored |
+        .PolicyChanged | .Assessed | .SettledByStaff => false
+    }
+}
+
+priv fn count_episode(mut counts: ImpactCounts,selected: ImpactBucket,recovered: bool,attention: bool) -> bool {
+    if recovered { counts.recovered += 1 } else { counts.active += 1 }
+    if attention { counts.attention += 1 }
+    (selected == .Active && !recovered) || (selected == .Recovered && recovered) ||
+        (selected == .Attention && attention)
+}
+
+priv fn count_investigation(mut counts: ImpactCounts,selected: ImpactBucket,state: InvestigationState,mine: bool) -> bool {
+    match state {
+        .Open => {
+            counts.unassigned += 1
+            selected == .Unassigned
+        }
+        .InReview => {
+            counts.assigned += 1
+            if mine { counts.mine += 1 }
+            selected == .Assigned || (mine && selected == .Mine)
+        }
+        .Closed => {
+            counts.concluded += 1
+            selected == .Concluded
+        }
+    }
+}
+
+priv fn impact_worklist(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let filter = desk_criteria(q)?
+    let counts = ImpactCounts {}
+    let items: Vec<Doc> = []
+    for row in t.all("service_impact") {
+        let id = row.require("id")?
+        if !matches_impact_scope(filter,row,id) || !includes_cause(filter,row)? { continue }
+        let labels = desk_delivery(t,row)?
+        if !matches_desk_term(filter,labels) { continue }
+        let action = impact_action_summary(t,id)
+        let recovered = row.read<ImpactStatus>("status")? == .Recovered
+        let attention = response_needs_attention(action,recovered)?
+        if !count_episode(mut counts,filter.bucket,recovered,attention) { continue }
+        labels.merge(row,"id status detected_at recovered_at review version")
+        labels.put("action",action)
+        labels.toggle("needs_attention",attention)
+        labels.number("causes",row.child("proof").items("causes").len())
+        items.push(labels)
+    }
+    items.reverse()
+    // An operator must still find an older, unclaimed investigation when
+    // the live episode has since recovered or changed its likely cause.
+    for row in t.all("impact_investigation") {
+        if !matches_impact_scope(filter,row,row.require("impact_id")?) { continue }
+        if !filter.cause.is_empty() && !includes_cause(filter,original_finding(t,row)?)? { continue }
+        let labels = desk_delivery(t,row)?
+        if !matches_desk_term(filter,labels) { continue }
+        if !count_investigation(mut counts,filter.bucket,row.read<InvestigationState>("state")?,investigation_owner(t,row)) { continue }
+        labels.merge(row,"id impact_id impact_version status state created_at version assigned_to assigned_role outcome")
+        items.push(labels)
+    }
+    let result = page("items",items,q)?
+    result.put("counts",counts)
+    result
+}

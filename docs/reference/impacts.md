@@ -63,3 +63,9 @@ Claim an open `investigation_id` for the current actor and role. Supply `expecte
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
 As the assigned actor and role, supply `investigation_id`, `expected_version`, `outcome` (`CONFIRMED`, `NO_IMPACT` or `INCONCLUSIVE`), `reason` and `evidence_reference`. Returns the closed `investigation`. The finding and service health remain unchanged.
+
+## ListImpactQueue
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Select `bucket` from `ACTIVE`, `ATTENTION`, `UNASSIGNED`, `ASSIGNED`, `MINE`, `CONCLUDED` and `RECOVERED`. Narrow by `site_id`, `service_id`, `impact_id`, `search` or the exact pair `cause_id` and `cause_version`. Use `page` to continue. Returns `items` and pre-pagination `counts` for every bucket. A held action also belongs to its active or recovered group. The assigned queue includes your work. Investigation filters use the original finding. Names and links describe the current directory.
