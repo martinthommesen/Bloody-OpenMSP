@@ -101,7 +101,7 @@ Supply `site_id`. Optional `source`, `billing_period` and `currency` narrow the 
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Supply `billing_period` in UTC `YYYY-MM` and a three-letter uppercase `currency`. Optionally pass `page` and a [closing status](../monthly-close.md#read-the-site-list) in `status`. Returns a page of `sites` sorted by site code and ID, plus `suspended_site_count`. The list covers sites with a subscription in this currency that started before the end of the chosen month. Each issued row includes its transfer status and remaining credit information. A skipped month links to its governing `close_id`.
+Supply `billing_period` in UTC `YYYY-MM` and a three-letter uppercase `currency`. Optionally pass `page` and a [closing status](../monthly-close.md#read-the-site-list) in `status`. Returns a page of `sites` sorted by site code and ID, plus `suspended_site_count`. The list covers sites with a subscription in this currency that started before the end of the chosen month. Each issued row includes its transfer status and remaining credit information. Grouped and skipped rows link to their governing `close_id`. While any site in the group is inaccessible, they return `close_restricted: true` instead.
 
 ## PreviewCompanyClose
 

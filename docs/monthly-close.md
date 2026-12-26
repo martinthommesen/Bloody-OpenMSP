@@ -6,7 +6,7 @@ Before you start, post all known [meter readings](meter-import.md), check one-ti
 
 ## Read the site list
 
-The list includes sites with a subscription in the selected currency before the end of the month. Suspended sites only contribute to the suspended count. Narrow by status or change the month. Choose sites individually or use all the sites in one section of the current page. The full-group checkbox covers only the names shown when that page opened. Clear individual boxes first.
+The list includes sites with a subscription in the selected currency before the end of the month. Suspended sites only contribute to the suspended count. A suspension hides the group receipt until all its sites are active again. Issued and skipped months stay closed. You can still open and compare statements for the other sites. Narrow by status or change the month. Choose sites individually or use all the sites in one section of the current page. The full-group checkbox covers only the names shown when that page opened. Clear individual boxes first.
 
 | Status | Action |
 | --- | --- |
