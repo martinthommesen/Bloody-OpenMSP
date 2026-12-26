@@ -48,7 +48,7 @@ A different person must sign off. Use a company administrator or a client or req
 }
 ```
 
-The signed-off record identifies an authenticated business decision. It does not supply a legally certified digital signature. Keep the referenced document in the approved record system.
+A new approval creates a distinct internal acceptance ID. This lets staff follow an approved scope across inventory events. The signed-off record identifies an authenticated business decision. It does not supply a legally certified digital signature. Keep the referenced document in the approved record system.
 
 ## Maintain support
 
@@ -57,4 +57,4 @@ The signed-off record identifies an authenticated business decision. It does not
 - `REJECTED` and `WITHDRAWN` stop the handover. Use [WithdrawSiteReadiness](reference/readiness.md#withdrawsitereadiness) to withdraw a pending or signed-off handover with its current version and a reason. This retains the original decision, history and evidence.
 - After sign-off a failure in a selected monitor calls for support. The failure does not invalidate the agreement to provide it. Evaluate health, impact and entitlements independently. A technical readiness result alone grants no new customer entitlement and sends no notification.
 
-Use [ListReadinessHistory](reference/readiness.md#listreadinesshistory) as staff to inspect the recorded actors, revisions and exact evidence references at each decision. Run `blood test tests/readiness tests/state/readiness --engine native` for [the verification scopes](verification.md).
+Use [ListReadinessHistory](reference/readiness.md#listreadinesshistory) as staff to inspect the recorded actors, revisions and exact evidence references at each decision. Staff can inspect `evidence.signals` for the health, observation times, units, readings and threshold states evaluated at submission and decision. The snapshots survive rotation of monitor history. New samples change the live assessment without rewriting the signed record. Run `blood test tests/readiness tests/state/readiness --engine native` for [the verification scopes](verification.md).
