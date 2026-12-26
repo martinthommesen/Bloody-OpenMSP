@@ -52,7 +52,7 @@ Read [the local execution model](docs/architecture.md) and [security guidance](S
 
 | Question | Start here |
 | --- | --- |
-| How does the request arrive? | [CLI](main.blood), [gateway](docs/transport.md) and [HTTP](adapters/http.blood) |
+| How does the request arrive? | [CLI](main.blood), [listener startup](gateway/start.blood), [HTTP routes](gateway/http.blood) and [gateway policy](docs/transport.md) |
 | Who can do this and in which tenant? | [Typed commands](kernel/operation.blood), [routes](kernel/routes.blood) and [authorization](kernel/access.blood) |
 | What commits or replays? | [Command boundary](kernel/command.blood), [transaction](adapters/database.blood) and [state](kernel/state.blood) |
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
