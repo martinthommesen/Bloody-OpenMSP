@@ -76,4 +76,4 @@ BLOOD_NO_VERDICT_CACHE=1 blood test tests/performance tests/state/performance te
 | BucketMath | Both measurement kinds and all triples of eight input classes agree with full-window recomputation after each step | 1,024 | 25,600 |
 | HistoryRetention | Two kinds, three capacities and seven mutations preserve authority over each retained slot, ordering and rollback | 42 | 462 |
 | HistoryOptions | Two monitor sizes and thirteen form variations exercise limits, authorization and HTTP retries | 26 | 364 |
-| HistoryDisplay | Three readers see only the permitted evidence across ten collection and revision states | 30 | 390 |
+| HistoryDisplay | Three readers see only the permitted evidence across eleven collection, revision and paging states | 33 | 462 |
