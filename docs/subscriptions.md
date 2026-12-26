@@ -6,7 +6,7 @@ Use the [command reference](reference/subscriptions.md) for all fields. Start wi
 
 Use [site orders](site-orders.md) for customer purchases with approval and installation. Completion creates one subscription with a server-assigned `site_order_id`. Direct subscription entry cannot set that field or start fulfillment.
 
-To inspect effective rates or change a subscription in the browser, open [Service orders](workspace.md#buy-a-service-at-a-site), select the site and choose **Subscriptions**.
+To inspect effective rates or change a subscription in the browser, open [Service orders](workspace.md#buy-a-service-at-a-site), select the site and choose **Subscriptions**. See [included use and customer changes](entitlements.md) to track allowances, reserve capacity and review requests.
 
 For the signed-in workspace and the handoff to an external accounting system, see [Reconcile and deliver a site bill](finance.md).
 
@@ -16,7 +16,7 @@ For the signed-in workspace and the handoff to an external accounting system, se
 | --- | --- |
 | Provider owner | Publish prices, record usage or one-time items, change terms, review adjustments and issue bills. |
 | Company administrator | Purchase an available plan at its published rate starting now or later, inspect terms, propose corrections and access bills for the company. |
-| Client or requester with `SUBSCRIPTIONS` | Read offered plans and effective contracts at the granted site. |
+| Client or requester with `SUBSCRIPTIONS` | Read offered plans, effective contracts and entitlement balances at the granted site. With `ORDER`, request a change and track its outcome. |
 | Client or requester with `BILLING` | Read charges, preview bills, propose adjustments and download issued bills at the granted site. |
 | Client or requester with `BILLING` and `APPROVE` | Accept or dispute a proposed adjustment. |
 
@@ -48,7 +48,7 @@ Send this body to [CreateSubscription](reference/subscriptions.md#createsubscrip
 }
 ```
 
-The response includes `subscription.id`. Read it with [GetSubscription](reference/subscriptions.md#getsubscription). The purchased plan and meter rates remain pinned when another revision is published or a plan is withdrawn. A new sale must use the available revision. Quantity changes and new plan revisions take effect only through [ChangeSubscription](reference/subscriptions.md#changesubscription), preserving the currency and identity.
+The response includes `subscription.id`. Read it with [GetSubscription](reference/subscriptions.md#getsubscription). The purchased plan and meter rates remain pinned when another revision is published or a plan is withdrawn. A new sale must use the available revision. The provider owner can use [ChangeSubscription](reference/subscriptions.md#changesubscription) directly or [approve a customer request](entitlements.md#follow-a-request). A change preserves the subscription ID, currency and end date. Renewal extends the end of a fixed term.
 
 For example, reduce coverage to one room halfway through February. Use the returned subscription version.
 
@@ -111,7 +111,7 @@ If a request exceeds this range, check the currency, unit scale, quantities and 
 - Submit changes in effective time order. A later revision at the same instant supersedes the earlier one. Query `at` to inspect scheduled terms. The returned `version` always identifies the current record for a new edit.
 - `SUSPEND` stops active service and recurring charges. `RESUME` reactivates a suspended subscription. `CANCEL` is final. To cancel a pending sale before its first charge, schedule cancellation at its start.
 - `RENEW` extends a fixed term. A late renewal leaves any gap uncharged. A renewal does not remove a suspension.
-- A new term cannot precede an already scheduled revision, rewrite a posted occurrence at or after its effective instant or enter a closed month. Correct billed amounts with an adjustment.
+- A new term must start after the instant of an approved customer change. It cannot precede an already scheduled revision, rewrite a posted occurrence at or after its effective instant or enter a closed month. Correct billed amounts with an adjustment.
 
 ## Close the month
 

@@ -6,7 +6,7 @@ Use [site orders](reference/site-orders.md) for work that purchases a plan. [Ord
 
 ## Prepare the offer as the provider
 
-Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. The [storage format](architecture.md#storage-protection) keeps the published labels and units with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
+Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. The [storage format](architecture.md#storage-protection) keeps the published labels, units, duration and included entitlements with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
 
 ```sh
 ./openmsp call RegisterSite '{"tenant_id":"acme","code":"clinic","name":"North clinic","address":"Building 12","iana_timezone":"UTC","idempotency_key":"clinic-site"}'
@@ -45,7 +45,7 @@ Use [authenticated requests](transport.md#call-from-a-client) to select distinct
 }
 ```
 
-3. As the reviewer, use `GetSiteOrder` with `{"site_id":"SITE","site_order_id":"ORDER"}`. Verify the buyer, site, components, typed values, unit count, monthly rate, activation charge, currency and any meter rates. For this example each room costs NOK 23 per full month plus NOK 1 at activation.
+3. As the reviewer, use `GetSiteOrder` with `{"site_id":"SITE","site_order_id":"ORDER"}`. Verify the buyer, site, components, typed values, unit count, duration, included entitlements, monthly rate, activation charge, currency and any meter rates. For this example each room costs NOK 23 per full month plus NOK 1 at activation.
 4. Send `DecideSiteOrder` with the exact version and digest from that review. Use `REJECT` to decline the purchase. An actor cannot decide their own order by switching roles.
 
 ```json
@@ -70,7 +70,7 @@ Approval checks whether service could start now within the [site billing limits]
 
 Remote orders carry `site_id`, `site_order_id` and `quantity` separately from the submitted characteristics. While a site is suspended, an existing provider lease can report an outcome. Dispatch and publication wait for reactivation. Keep unresolved observations under [independent review](orders.md#cancel-and-reconcile). Never repeat a send after an uncertain outcome.
 
-The buyer or site staff can use `CancelSiteOrder` while an order is pending or approved. Staff can also open the protected work item in the workspace and choose **Cancel order**. Suspending a site hides that control and blocks submission. Staff cannot change the approved inputs or make this work item public. Read the current order version and any work version first. Pending purchases and unstarted work cancel immediately. Active work enters `CANCELLING` while the worker reconciles outstanding effects and reverses applied changes. A change that the provider cannot reverse ends in `COMPENSATION_FAILED` and requires operator follow-up. No cancelled, inconclusive or incomplete order starts billing. Once billing starts, manage future changes through [ChangeSubscription](reference/subscriptions.md#changesubscription). The order remains a record of what was originally purchased.
+The buyer or site staff can use `CancelSiteOrder` while an order is pending or approved. Staff can also open the protected work item in the workspace and choose **Cancel order**. Suspending a site hides that control and blocks submission. Staff cannot change the approved inputs or make this work item public. Read the current order version and any work version first. Pending purchases and unstarted work cancel immediately. Active work enters `CANCELLING` while the worker reconciles outstanding effects and reverses applied changes. A change that the provider cannot reverse ends in `COMPENSATION_FAILED` and requires operator follow-up. No cancelled, inconclusive or incomplete order starts billing. Once billing starts, manage future changes through [ChangeSubscription](reference/subscriptions.md#changesubscription). The order remains a record of what was originally purchased. For fixed-duration subscriptions, included allowances and customer requests see [entitlements and changes](entitlements.md).
 
 Site grants govern the order and subscription views. Administrators and provider owners inspect the internal fulfillment journal. Company-wide order callbacks and the general service portal do not publish site order results. After verifying installation, use [service activation](service-activation.md) to connect the purchase to the actual delivery. Evaluate support duties under the applicable agreement.
 

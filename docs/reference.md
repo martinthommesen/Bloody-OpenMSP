@@ -15,7 +15,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Receive purchases, transfer equipment or document disposal | [Purchases and physical assets](reference/assets.md) |
 | Publish a site offer, request a purchase or approve the terms | [Site offers and customer orders](reference/site-orders.md) |
 | Assign purchased items to a delivery and obtain customer sign-off | [Service activation](reference/service-activation.md) |
-| Price a service, sell a subscription, review an adjustment or issue a bill | [Subscriptions and site billing](reference/subscriptions.md) |
+| Price a service, track entitlements, amend subscriptions or issue bills | [Subscriptions and site billing](reference/subscriptions.md) |
 | Reconcile a statement, reserve an export and record acceptance | [Billing controls and external receipts](reference/finance.md) |
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
 | Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
