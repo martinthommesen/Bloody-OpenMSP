@@ -75,6 +75,8 @@ Use [GetInventoryReconciliation](reference/inventory.md#getinventoryreconciliati
 
 The same reported discrepancy stays in one open review. Even after report rotation, [ListInventoryReviews](reference/inventory.md#listinventoryreviews) retains the initial discrepancy and a reference to the original observation. Inspect the installation. Fix the physical condition or correct recorded expectations through an authorized change. After fresh evidence matches all positions, use [DecideInventoryReview](reference/inventory.md#decideinventoryreview) with the review ID and version, a brief reason and an opaque reference to the inspection. A closure never marks a missing device as disposed.
 
+For a missing component or incorrect model with other confirmed equipment, consider [a time-limited risk exception](exceptions.md). It leaves reconciliation in `DRIFT`. Only [site handover](readiness.md) can use the independently approved exception.
+
 Only staff and company administrators can inspect source reports. A client with delegated site access sees the approved asset projection through [ListAssets](reference/assets.md#listassets). Company groups and department associations confer no additional access.
 
 Run `blood test tests/discovery tests/state/discovery tests/inventory tests/state/inventory --engine native` for the decoder, command scenarios and finite models. See [verification bounds](verification.md) for their limits.

@@ -24,6 +24,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Compare installed equipment with enrolled reports | [Inventory observations and reconciliation](reference/inventory.md) |
 | Compare independent monitoring streams and review their evidence | [Parallel monitoring](reference/shadow.md) |
 | Check support coverage and sign off a site | [Site readiness](reference/readiness.md) |
+| Accept, inspect and revoke bounded risks | [Inventory exceptions](reference/exceptions.md) |
 
 ## Read an entry
 
