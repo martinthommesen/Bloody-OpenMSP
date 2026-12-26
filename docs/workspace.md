@@ -34,6 +34,10 @@ The workspace uses [knowledge search and catalog recommendations](knowledge.md) 
 
 Open **Sites** to find a location by name, code or address. Select one for equipment health and your effective access. Company administrators can add sites and manage permissions. A delegate can issue a shorter grant with fewer rights. Follow the [site guide](sites.md#in-the-workspace) to set up or revoke access.
 
+## Check equipment at a site
+
+Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
+
 ## Manage a service order
 
 Open the order in **My requests** or the work queue. **Fulfillment** shows each requested change, its prerequisites and the latest result. Refresh for new results. Requesters can cancel their own visible orders. Staff can cancel orders they can access. Expand **Cancel order** and enter a reason visible to the requester and staff. A queued order stops immediately. For work in progress, cancellation stops unstarted items and waits for the worker to check and reverse existing changes.

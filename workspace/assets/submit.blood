@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum EquipmentAction { MoveAsset, SwapAssets, OrderUnits, ImportDelivery, ReceiveUnits }
+
+priv fn check_equipment_input(action: EquipmentAction,q: Doc) fails { Fault } {
+    let allowed = "tenant csrf action_key action site_id evidence_reference"
+    if action is .OrderUnits | .ImportDelivery {
+        allowed.push(" source supplier purchase_ref purchased_at currency amount_minor")
+    } else { allowed.push(" id version") }
+    match action {
+        .MoveAsset => {
+            let extra = action_fields(q.read<AssetAction>("step")?)
+            allowed.push(" step reason")
+            if !extra.is_empty() { allowed.push(" $extra") }
+        }
+        .SwapAssets => allowed.push(" spare spare_version reason rma_reference")
+        .OrderUnits => allowed.push(" manufacturer model sku quantity unit_amount_minor warranty_ends_at")
+        .ImportDelivery => allowed.push(" received_at csv")
+        .ReceiveUnits => allowed.push(" received_at line_number serials")
+    }
+    declared_members(q,allowed)?
+}
+
+priv fn new_purchase_input(q: Doc,importing: bool) -> Doc fails { Fault } {
+    let input = q.only("site_id source supplier purchase_ref evidence_reference currency")
+    input.set("purchased_at",plan_instant(q.require("purchased_at")?)?)
+    input.number("amount_minor",plan_number(q.require("amount_minor")?,"purchase total")?)
+    if importing {
+        input.set("csv",q.read<str>("csv")?)
+        input.set("received_at",plan_instant(q.require("received_at")?)?)
+    } else {
+        let line = OrderedAssetLine {
+            manufacturer:q.require("manufacturer")?,model:q.require("model")?,sku:q.require("sku")?,
+            quantity:plan_number(q.require("quantity")?,"quantity")?,
+            unit_amount_minor:plan_number(q.require("unit_amount_minor")?,"unit cost")?
+        }
+        if !q.text("warranty_ends_at").is_empty() { line.warranty_ends_at = plan_instant(q.text("warranty_ends_at"))? }
+        input.put<Vec<OrderedAssetLine>>("lines",[line])
+    }
+    input
+}
+
+priv fn receipt_form_input(q: Doc) -> Doc fails { Fault } {
+    let input = directory_revision(q)?
+    input.merge(q,"site_id evidence_reference")
+    input.set("purchase_id",q.require("id")?)
+    input.set("received_at",plan_instant(q.require("received_at")?)?)
+    let units: Vec<IncomingAsset> = []
+    // A leading or trailing tab is a column separator in a pasted receipt.
+    for row in q.read<str>("serials")?.split("\n") {
+        if !row.contains("\t") && row.trim().is_empty() { continue }
+        let fields = row.split("\t")
+        if fields.len() > 2 { fail invalid("Enter one serial and an optional tag per line.") }
+        if fields[0].trim().is_empty() { fail invalid("Enter a serial number in the first column.") }
+        let tag = if fields.len() == 2 { fields[1].trim() } else { "" }
+        units.push(IncomingAsset { serial:fields[0].trim(),asset_tag:tag })
+    }
+    if units.is_empty() { fail invalid("Enter a serial number.") }
+    let line = DeliveryLine { line_number:plan_number(q.require("line_number")?,"purchase line")?,units }
+    input.put<Vec<DeliveryLine>>("lines",[line])
+    input
+}
+
+priv fn custody_input(q: Doc,swap: bool) -> Doc fails { Fault } {
+    let input = directory_revision(q)?
+    input.merge(q,"site_id reason evidence_reference")
+    if swap {
+        input.set("old_asset_id",q.require("id")?)
+        input.set("new_asset_id",q.require("spare")?)
+        input.set("new_asset_site_id",q.require("site_id")?)
+        input.number("expected_new_version",plan_number(q.require("spare_version")?,"replacement version")?)
+        if !q.text("rma_reference").trim().is_empty() { input.set("rma_reference",q.text("rma_reference")) }
+    } else {
+        let step = q.read<AssetAction>("step")?
+        input.put("action",step)
+        input.set("asset_id",q.require("id")?)
+        let extra = action_fields(step)
+        if !extra.is_empty() { input.merge(q,extra) }
+    }
+    input
+}
+
+priv fn equipment_submit(s: Server,c: ViewContext) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if !inventory_staff(c) { fail denied() }
+    let q = c.query
+    let action = q.read<EquipmentAction>("action")?
+    check_equipment_input(action,q)?
+    match action {
+        .MoveAsset | .SwapAssets => {
+            let swap = action == .SwapAssets
+            let op = if swap { Operation.SwapAssets } else { Operation.TransitionAsset }
+            let result = commit_form(s,c,op,custody_input(q,swap)?)?
+            let unit = result.child(if swap { "new_asset" } else { "asset" })
+            redirect(equipment_url(c,unit.require("site_id")?,unit.require("id")?))
+        }
+        .OrderUnits | .ImportDelivery | .ReceiveUnits => {
+            let receive = action == .ReceiveUnits
+            let input = if receive { receipt_form_input(q)? } else { new_purchase_input(q,action == .ImportDelivery)? }
+            let op = if receive { Operation.ReceiveAssetPurchase } else { Operation.ImportAssetPurchase }
+            let order = commit_form(s,c,op,input)?.child("purchase")
+            redirect(purchase_url(c,order.require("site_id")?,order.require("id")?))
+        }
+    }
+}

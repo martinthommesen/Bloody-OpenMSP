@@ -6,6 +6,16 @@ Use [inventory reconciliation](inventory.md) to compare an installation with equ
 
 The [asset commands](reference/assets.md) use the same [local and authenticated remote interface](runtime.md). The [handler](../domains/assets.blood) allows owners, administrators and operators to manage inventory for an active company. Every write needs an idempotency key and active sites. A stale version returns a conflict. Check the latest placement and evidence before proposing a new move. To recover from a lost response, resend the original request and key. The server checks the original and current sites before releasing the saved result.
 
+## In the workspace
+
+Open **Assets** and choose a company site, or follow **View assets** on a site. A customer with access can check installed equipment by serial number and status. The page shows the manufacturer, model, serial number, site and current state. Only authorized staff can see procurement, stock, placement and movement evidence.
+
+- **Record purchase** enters an order for one product. Use whole amounts in the currency's smallest unit. The total must match quantity times unit cost. Use the [structured import](reference/assets.md#importassetpurchase) for multiple undelivered products on the same purchase.
+- **Purchases → Receive units** records all or part of one outstanding line. Enter a serial on each line. When pasting an asset tag from a spreadsheet, separate it from the serial with one tab. A bad line rejects the entire delivery.
+- **Import CSV** receives the delivered units on a new purchase. Paste the [delivery format](#purchase-format) with the exact header, one unit per line and distinct line references. Enter dates and times in UTC.
+- Open a unit to check its history or choose a permitted move. **Transfer** changes the site of a stocked unit in this company. The purchase stays with the receiving site. **Replace unit** takes a spare from local stock. A unit linked to a service needs a reviewed replacement plan.
+- To retire deployed equipment, finish maintenance, deactivate the unit, remove any service bindings and return the unit to stock. **Dispose** requires a method and a certificate reference. The record and reserved identifiers remain.
+
 ## Try a partial delivery
 
 Start with a [fresh local store](../README.md#try-a-private-local-database) through `CreateTenant`. Use the same shell for both examples. These commands use `jq` and synthetic equipment. Each check prints `true`.
@@ -113,4 +123,4 @@ Clients and requesters must name one active site with a live `VIEW` grant. They 
 
 These commands record physical inventory. They do not contact suppliers, verify the contents of an invoice or certificate, authorize changes to a dependent service or infer an installation from discovery. Custodian and document references are operator-supplied identifiers. The [local store](architecture.md) loads a company partition, and delivery scans existing identities. Measure capacity with representative synthetic data before using large inventories.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/assets tests/state/assets tests/state/reference.blood --engine native` from the package root. See the [verification scope](verification.md) for the model boundaries.
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/assets tests/state/assets tests/workspace/assets tests/state/equipment_ui.blood tests/state/reference.blood --engine native` from the package root. See the [verification scope](verification.md) for the model boundaries.
