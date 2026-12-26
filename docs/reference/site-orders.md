@@ -30,7 +30,7 @@ Requires `VIEW` and `ORDER` at `site_id`. Supply `offering_id`, its `expected_ve
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and `site_order_id`. The current buyer with `ORDER`, a reviewer with `APPROVE` and `SUBSCRIPTIONS`, or site staff can inspect `order`. The response includes the submitted forms, ordered items, quantity and any `work_version`, `work_status` or review flag. `can_decide` and `can_cancel` describe the caller’s actions for this order state. Only staff see `work_item_id`. On completed purchases with an eligible active subscription, staff also receive `activation_basis`. Copy this object into [ProposeServiceActivation](service-activation.md#proposeserviceactivation). Only readers with `SUBSCRIPTIONS` see `price`, `terms_digest` and any `subscription_id`.
+Supply `site_id` and `site_order_id`. The current buyer with `ORDER`, a reviewer with `APPROVE` and `SUBSCRIPTIONS`, or site staff can inspect `order`. The response includes the submitted forms, ordered items, quantity and any `work_version`, `work_status` or review flag. `can_decide` and `can_cancel` describe the caller’s actions for this order state. On an open decision, `GetSiteOrder` adds `can_approve`. It checks buyer access, the offer, rates and selected provider without creating work. A reviewer may still reject a stale order. Only staff see `work_item_id`. On completed purchases with an eligible active subscription, staff also receive `activation_basis`. Copy this object into [ProposeServiceActivation](service-activation.md#proposeserviceactivation). Only readers with `SUBSCRIPTIONS` see `price`, `terms_digest` and any `subscription_id`.
 
 ## ListSiteOrders
 

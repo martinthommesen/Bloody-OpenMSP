@@ -18,7 +18,7 @@ Each item requires `item_code`, `service_id` and `expected_service_version`. Inc
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and `activation_id`. A site staff member, a customer with `SIGN_OFF` or `SUBSCRIPTIONS`, or the buyer with `ORDER` may read the assignment. All need `VIEW`. Only a customer who can decide receives a `review_token`. It is bound to their identity, role and reviewed proposal. Only `SUBSCRIPTIONS` reveals the `subscription_id`.
+Supply `site_id` and `activation_id`. A site staff member, a customer with `SIGN_OFF` or `SUBSCRIPTIONS`, or the buyer with `ORDER` may read the assignment. All need `VIEW`. Only a customer who can decide receives a `review_token`. It is bound to their identity, role and reviewed proposal. On `GetServiceActivation`, the reviewer also receives `can_accept`. This repeats the approval checks without saving a decision. If the proposal is stale the reviewer can still reject it. Only `SUBSCRIPTIONS` reveals the `subscription_id`.
 
 The `activation` contains the `proposal` and `accepted` assignments when present. Each lists the item codes, deliveries, quantity and summary. `ACTIVE` records customer acceptance. `commercial_active` checks that assignment against the current contract. `handover_current` checks whether the original handover remains on record. `readiness_current` reports whether the site still meets its current handover requirements. An accepted delivery can keep its earlier handover while a changed dependency blocks readiness. A service outage alone preserves the accepted commercial link.
 
