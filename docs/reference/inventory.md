@@ -8,7 +8,7 @@ Use the [inventory workflow](../inventory.md) to map a physical installation to 
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stale_after_secs` (1–2,592,000) and `profile` with [format](../discovery-formats.md) and optional `skip_unserialized_logical`. Returns the enabled `source`. The site and code stay fixed. Set `poll_interval_secs` from 1 through one less than `stale_after_secs` for scheduled inventory. Omission or 0 selects direct submission.
+Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stale_after_secs` (1–2,592,000) and `profile` with [format](../discovery-formats.md) and optional `skip_unserialized_logical`. Returns the enabled `source`. The site and code stay fixed. Set `poll_interval_secs` from 1 through one less than `stale_after_secs` for [scheduled inventory](../inventory-worker.md). Omission or 0 selects direct submission.
 
 ## UpdateInventorySource
 

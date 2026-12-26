@@ -1,24 +1,7 @@
 namespace openmsp
 
-/// The database selects a due monitor. Only the local profile can select
-/// a recipient, credential and HTTP path for this GET.
-priv fn monitor_bindings(p: WorkerProfile,mut cycle: Cycle) -> Vec<PollBinding> needs { WorkerCredentials } {
-    let out: Vec<PollBinding> = []
-    for peer in p.peers {
-        if peer.kind != .Monitor { continue }
-        if (try check_credential(peer)).is_err() {
-            cycle.missing_credentials += 1
-            continue
-        }
-        out.push(PollBinding { id:peer.id.clone(),version:peer.version })
-    }
-    out
-}
-
-priv fn decode_feed(task: Doc,reply: http.Reply) -> Doc fails { FeedFailure } {
-    if reply.status != 200 { fail FeedFailure.Refused }
-    if reply.body.len() > 65536 { fail FeedFailure.Unreadable }
-    let body = std.text.from_utf8_slice(reply.body) ?? fail FeedFailure.Unreadable
+priv fn decode_monitor_feed(task: Doc,reply: http.Reply) -> Doc fails { FeedFailure } {
+    let body = feed_text(reply,65536)?
     let input = parse(body) ?? fail FeedFailure.Unreadable
     declared_members(input,"tenant_id monitor_id profile_version resource_uri observed_at values snapshot") ?? fail FeedFailure.Unreadable
     let version = input.read<u64>("profile_version") ?? fail FeedFailure.Unreadable
@@ -26,66 +9,4 @@ priv fn decode_feed(task: Doc,reply: http.Reply) -> Doc fails { FeedFailure } {
         version != task.num("expected_version") || input.text("resource_uri") != task.text("resource_uri") ||
         input.has("values") == input.has("snapshot") || !input.has("observed_at") { fail FeedFailure.Unreadable }
     input.only("observed_at values snapshot")
-}
-
-priv fn read_feed(p: WorkerProfile,task: Doc) -> Doc
-    needs { WorkerCredentials, WorkerChannel, std.sys.Clock } fails { FeedFailure } {
-    let id = task.text("monitor_id")
-    let peer = p.find_peer(.Monitor,id) ?? fail FeedFailure.Credential
-    if !safe_segment(id) || peer.version != task.num("expected_version") || p.tenant_id != task.text("tenant_id") ||
-        p.actor != task.text("source_actor") { fail FeedFailure.Credential }
-    let token = WorkerCredentials.read(peer.credential_env) ?? fail FeedFailure.Credential
-    defer std.text.zeroize(mut token)
-    if !valid_bearer(token) { fail FeedFailure.Credential }
-    let headers = "Accept: application/json\r\nCache-Control: no-cache\r\nAuthorization: Bearer $token\r\nX-OpenMSP-Monitor: $id\r\nX-OpenMSP-Revision: ${peer.version}\r\n"
-    defer std.text.zeroize(mut headers)
-    let deadline = wall_seconds() + (peer.client.timeout_ms + 999) / 1000
-    if deadline >= task.num("expires_at") { fail FeedFailure.Transport }
-    let response = WorkerChannel.submit(peer,.Get,headers,"") ?? fail FeedFailure.Transport
-    decode_feed(task,response)?
-}
-
-/// A malformed measurement aborts its transaction. Complete only the same
-/// lease with a coarse failure classification so no partial sample survives.
-priv fn complete_feed(worker: Worker,task: Doc)
-    -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials } fails { Fault } {
-    let request = task.only("monitor_id expected_version lease")
-    let evidence = try read_feed(worker.profile,task)
-    match evidence {
-        .Err(reason) => request.put("failure",reason)
-        .Ok(sample) => {
-            let record = request.clone()
-            record.merge(sample,"observed_at values snapshot")
-            let saved = try worker_call(worker,.ReportMonitorPoll,record)
-            match saved {
-                .Ok(result) => return result
-                .Err(e) => {
-                    if e.status != 400 && e.status != 409 { fail e }
-                    request.put("failure",FeedFailure.Unreadable)
-                }
-            }
-        }
-    }
-    worker_call(worker,.ReportMonitorPoll,request)?
-}
-
-priv fn collect_next_feed(worker: Worker,bindings: Doc,mut cycle: Cycle) -> bool
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials } fails { Fault } {
-    let task = worker_call(worker,.ClaimMonitorPoll,bindings)?
-    if task.num("unavailable") > cycle.unavailable_monitors { cycle.unavailable_monitors = task.num("unavailable") }
-    if task.flag("idle") { return false }
-    let report = complete_feed(worker,task) catch {
-        e => {
-            if e.status != 403 { fail e }
-            cycle.poll_failures += 1
-            return true
-        }
-    }
-    match report.require("outcome")? {
-        "COLLECTED" => cycle.collected += 1
-        "DUPLICATE" => cycle.repeat_samples += 1
-        "FAILED" => cycle.poll_failures += 1
-        _ => fail conflict("unrecognized poll result")
-    }
-    true
 }

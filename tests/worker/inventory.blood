@@ -1,0 +1,113 @@
+namespace openmsp
+
+priv fn inventory_worker(s: Server,endpoint: openmsp.transport.Endpoint,code: str = "cooler",format: str = "DECLARED",actor: str = "capture-1") -> Worker
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let input = site_input("",code)
+    input.set("idempotency_key","inventory-site-$code")
+    let site = test_owner(s,.RegisterSite,input)?.child("site").require("id")?
+    let source = inventory_profile(site,code,format)
+    source.number("poll_interval_secs",5)
+    source.set("source_actor",actor)
+    source.set("idempotency_key","inventory-$code")
+    let id = test_owner(s,.RegisterInventorySource,source)?.child("source").require("id")?
+    let peer = parse(std.json.encode(provider_peer()))?
+    peer.set("kind","inventory")
+    peer.set("path","/equipment/$code")
+    peer.set("id",id)
+    peer.put("client",endpoint)
+    peer.set("secret_ref_uri","openbao://tenants/acme/equipment-$code")
+    let p = field("tenant_id","acme")
+    p.set("actor",actor)
+    p.toggle("orders",false)
+    p.toggle("actions",false)
+    p.toggle("timers",false)
+    p.put<Vec<Doc>>("peers",[peer])
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(p.ordered())? }
+}
+
+priv fn equipment_envelope(id: str,site: str,at: u64) -> Doc {
+    let envelope = field("tenant_id","acme")
+    envelope.set("site_id",site)
+    envelope.set("source_id",id)
+    envelope.number("source_version",1)
+    envelope.number("observed_at",at)
+    envelope.set("snapshot_json",field<Vec<Doc>>("equipment",[inventory_equipment("N-101")]).ordered())
+    envelope
+}
+
+priv layer InventoryFixture(move fault: InventoryFault): WorkerChannel needs { std.sys.Clock } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if peer.kind == .Monitor {
+            if method != .Get || !headers.contains("X-OpenMSP-Monitor: ${peer.id}\r\n") ||
+                headers.contains("X-OpenMSP-Inventory-Source:") { fail denied() }
+            return synthetic_feed(peer.id,wall_seconds(),peer.path)?
+        }
+        if method != .Get || !body.is_empty() || !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") ||
+            !headers.contains("X-OpenMSP-Inventory-Source: ${peer.id}\r\n") || !headers.contains("X-OpenMSP-Revision: 1\r\n") ||
+            headers.contains("lease") || headers.contains("capture-1") { fail denied() }
+        let header = std.text.split_once(headers,"X-OpenMSP-Site: ") ?? fail denied()
+        let site = std.text.split_once(header.after,"\r\n") ?? fail denied()
+        let sample = equipment_envelope(peer.id,site.before,wall_seconds())
+        test_inventory_reply(sample,fault)?
+    }
+}
+
+test "an inventory-only worker reads the enrolled site and does no work between deadlines" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,InventoryFixture(InventoryFault.Fresh),TestWorkerKeys } {
+        let server = transport_fixture("/inventory/worker.db")?
+        let w = inventory_worker(server,worker_endpoint())?
+        let q = field("source_id",w.profile.peers[0].id)
+        let _ = run_cycle(w)?
+        let _ = run_cycle(w)?
+        let saved = test_owner(server,.ListInventoryHistory,q)?.items("snapshots")
+        assert saved.len() == 1 && saved[0].num("sequence") == 1 && saved[0].text("actor") == "capture-1"
+        let view = test_owner(server,.GetInventorySource,q)?.child("source")
+        assert view.child("poll").text("outcome") == "COLLECTED"
+        assert !view.ordered().contains(PROVIDER_TEST_KEY)
+    }
+}
+
+
+test "one collection round serves both due queues even when the inventory peer refuses" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        let server = transport_fixture("/inventory/mixed.db")?
+        let worker = feed_worker(server,worker_endpoint())?
+        let stock = inventory_worker(server,worker_endpoint(),"cold","DECLARED",worker.profile.actor)?
+        worker.profile.peers.push(stock.profile.peers[0].clone())
+        worker.profile.max_per_cycle = 1
+        let blocked = provide { InventoryFixture(.Refused) } { run_cycle(worker)? }
+        assert blocked.inventory_poll_failures == 1 && blocked.collected == 1 && blocked.poll_failures == 0
+        std.sim.ClockCtrl.set_wall_base(5_000_000_000)
+        let ok = provide { InventoryFixture(.Fresh) } { run_cycle(worker)? }
+        assert ok.inventory_collected == 1 && ok.collected == 1 && ok.inventory_poll_failures == 0
+    }
+}
+
+
+test "equipment collection preserves the full document limit and disallows oversized or untyped replies" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = enroll_inventory_poll(mut t,site)?
+    let task = inventory_claim(mut t,inventory_routes(id))?
+    let q = equipment_envelope(id,site,t.now)
+    let body = q.require("snapshot_json")?
+    let padding = std.text.repeat(" ",openmsp.discovery.MAX_SNAPSHOT_BYTES-body.len())
+    let document = "$body$padding"
+    q.set("snapshot_json",document)
+    let reply = http.Reply { status:200,headers:"",body:std.bytes.of_str(q.ordered()) }
+    let answer = decode_inventory_feed(task,reply)?
+    let report = task.only("source_id expected_version lease")
+    report.merge(answer,"observed_at snapshot_json")
+    assert inventory_complete(mut t,report)?.num("sequence") == 1
+    let observed = inventory_inspect(mut t,id)?.child("latest")
+    assert observed.text("payload_hash") == digest(document)
+    q.set("snapshot_json","$document ")
+    reply.body = std.bytes.of_str(q.ordered())
+    assert (try decode_inventory_feed(task,reply)).is_err()
+    q.set("snapshot_json",body)
+    q.set("source_version","1")
+    reply.body = std.bytes.of_str(q.ordered())
+    assert (try decode_inventory_feed(task,reply)).is_err()
+    reply.body = [255u8]
+    assert (try decode_inventory_feed(task,reply)).is_err()
+}

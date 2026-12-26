@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv struct FeedQueue {
+    priv route: PollContract
+    priv input: Doc
+    priv active: bool = true
+}
+
+priv fn feed_peer_kind(kind: PollKind) -> DestinationKind {
+    match kind { .Monitor => .Monitor, .Inventory => .Inventory }
+}
+
+/// The deployment supplies the whole eligible set. A database record
+/// never contributes a URL, path, credential source or trust policy.
+priv fn feed_queues(p: WorkerProfile,mut cycle: Cycle) -> Vec<FeedQueue> needs { WorkerCredentials } {
+    let queues: Vec<FeedQueue> = []
+    for kind in [PollKind.Monitor,PollKind.Inventory] {
+        let bindings: Vec<PollBinding> = []
+        for peer in p.peers {
+            if peer.kind != feed_peer_kind(kind) { continue }
+            if (try check_credential(peer)).is_err() {
+                cycle.missing_credentials += 1
+                continue
+            }
+            bindings.push(PollBinding { id:peer.id.clone(),version:peer.version })
+        }
+        if bindings.is_empty() { continue }
+        let route = poll_contract(kind)
+        let input = field(route.bindings,bindings)
+        queues.push(FeedQueue { route,input })
+    }
+    queues
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum PollCompletion { Collected, Duplicate, Failed }
+
+priv fn record_poll(mut cycle: Cycle,kind: PollKind,completion: PollCompletion) {
+    match kind {
+        .Monitor => match completion {
+            .Collected => cycle.collected += 1
+            .Duplicate => cycle.repeat_samples += 1
+            .Failed => cycle.poll_failures += 1
+        }
+        .Inventory => match completion {
+            .Collected => cycle.inventory_collected += 1
+            .Duplicate => cycle.inventory_duplicates += 1
+            .Failed => cycle.inventory_poll_failures += 1
+        }
+    }
+}
+
+/// An idle feed can retire for the rest of the cycle. Each remaining
+/// queue gets one turn per round, even on failure of a different peer.
+priv fn collect_feed_round(worker: Worker,mut queues: Vec<FeedQueue>,mut cycle: Cycle) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials } fails { Fault } {
+    let progress = false
+    for i in 0..queues.len() {
+        if !queues[i].active { continue }
+        let route = queues[i].route
+        let task = worker_call(worker,route.claim,queues[i].input)?
+        let unavailable = task.read<u64>("unavailable")?
+        match route.kind {
+            .Monitor => cycle.unavailable_monitors = std.num.max(cycle.unavailable_monitors,unavailable)
+            .Inventory => cycle.unavailable_inventory_sources = std.num.max(cycle.unavailable_inventory_sources,unavailable)
+        }
+        if task.read<bool>("idle")? { queues[i].active = false; continue }
+        let result = complete_feed(worker,route,task) catch {
+            e => {
+                if e.status != 403 { fail e }
+                field("outcome","FAILED")
+            }
+        }
+        record_poll(mut cycle,route.kind,result.read<PollCompletion>("outcome")?)
+        progress = true
+    }
+    progress
+}
