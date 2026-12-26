@@ -4,7 +4,7 @@
 
 Every agent must thoroughly understand Blood **before working on this repository or reviewing any change**, including automated PR reviews and security reviews. Start here even if the change looks familiar. Blood is pre-alpha. Verify language and library behavior against the pinned release, especially when reasoning from experience with other languages.
 
-1. Check [package.blood](package.blood), [package.lock](package.lock) and `blood --version`. Read the [Blood skill for v0.0.23](https://github.com/anomalyco/blood/blob/v0.0.23/skills/blood/SKILL.md) and its language, traps and errors references. The installed toolchain also ships them under `share/skill/`.
+1. Follow [toolchain selection](docs/toolchain.md) for shared machines and CI. Check [package.blood](package.blood), [package.lock](package.lock) and `blood --version`. Read the [Blood skill for v0.0.23](https://github.com/anomalyco/blood/blob/v0.0.23/skills/blood/SKILL.md) and its language, traps and errors references. The installed toolchain also ships them under `share/skill/`.
 2. Study `blood guide language`, `ownership`, `effects`, `traps` and `testing` with `blood guide <topic>`. Read the relevant package source at the locked commit. For changes involving tasks, host access or binary data, also study `concurrency`, `packages`, `ffi` or `bytes` as appropriate.
 3. Before proposing a change or finding, be able to explain which values are owned, borrowed, moved or cloned, which capabilities are provided, and what each failure path drops, rolls back or propagates. Resolve uncertainty with `blood show`, a focused test or a small isolated Blood program. If the compiler is unavailable, use the pinned sources and clearly identify unverified claims.
 

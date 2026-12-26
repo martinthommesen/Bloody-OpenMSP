@@ -1,6 +1,6 @@
 # Verify a change
 
-Use Blood 0.0.23 from the package root with the [native prerequisites](transport.md#dependencies). The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
+Use [Blood 0.0.23](toolchain.md) from the package root with the [native prerequisites](transport.md#dependencies). The compiler checks ownership and effects as well as types. Read the [pinned verification library](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) for the distinction between a proof, a bounded walk and samples. A clean checkout needs a normal `blood check` before commands that assume a frozen compiler store.
 
 ```sh
 blood pkg fetch
