@@ -85,7 +85,7 @@ Open **Billing** to [preview a period, compare a statement or request a correcti
 
 ## Check equipment at a site
 
-Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
+Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can organize equipment under [site spaces](spaces.md). They can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
 
 For a technical comparison, open **Operations → Inventory checks**. [Compare a report with the installation](inventory-workspace.md) and resolve differences after a fresh matching observation. Follow the [monitoring guide](monitoring-workspace.md) to review current health and alerts.
 

@@ -13,9 +13,10 @@ Company group (optional)
     │   └── Team
     ├── Company-wide team
     └── Site
+        └── Space (optional, can contain other spaces)
 ```
 
-Each company owns its sites. A single department can use several sites, and a site can host several departments. Keep these associations distinct from reporting lines. A move between departments must preserve the site identity, service history and access policy. Grouping companies must preserve the separation between tenants. A business with one location can start with a company and a site.
+Each company owns its sites. A single department can use several sites, and a site can host several departments. Keep these associations distinct from reporting lines. A move between departments must preserve the site identity, service history and access policy. Grouping companies must preserve the separation between tenants. A business with one location can start with a company and a site. Use [site spaces](spaces.md) for physical containment inside the site.
 
 ## Ownership and configuration
 
@@ -51,7 +52,7 @@ Run these suites from the package root. The numbers refer to the journeys above.
 | Journey | Blood command | Inspect |
 | --- | --- | --- |
 | 1 | `blood test tests/sites tests/shared --engine native` | Delegated scope, visibility of shared resources and withdrawal |
-| 2 | `blood test tests/assets tests/replacements tests/readiness --engine native` | Purchase replay, replacement identity and current sign-off |
+| 2 | `blood test tests/assets tests/spaces tests/replacements tests/readiness --engine native` | Purchase replay, replacement identity and current sign-off |
 | 3 and 4 | `blood test tests/journeys tests/state/journeys tests/assurance --engine native` | Three companies, distinct paths, scoped notices, independent clocks and evidence of recovery |
 | 5 | `blood test tests/suppliers tests/tools --engine native` | Named changes, review, dispatch and ambiguous outcomes |
 | 6 | `blood test tests/subscriptions tests/finance tests/billing_proration.blood --engine native` | Period boundaries, revisions, correction limits and exported amounts |

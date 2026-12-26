@@ -267,3 +267,27 @@ Read a page of `assignments` ordered by descending start time. Use `search` for 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 As the company administrator or provider owner, send `assignment_id`, `expected_version` and `reason` on an open proposal, scheduled shift or active assignment. New requests and receipt lookups immediately recheck the directory. A later shift needs its own approval. See [provider operator access](../administration.md#assign-a-provider-operator).
+
+## RegisterSiteSpace
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `expected_site_version`, an immutable site-unique `code`, `name`, `kind` and `reason`. To nest the space, add `parent_space_id` and the parent's `path_token` as `parent_token`. Returns `space`. The [layout rules](../spaces.md#keep-the-layout-consistent) apply to the whole subtree.
+
+## UpdateSiteSpace
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `space_id`, `expected_version`, `path_token` and `reason`. Change `name` or `kind`. Move an unoccupied subtree with `parent_space_id` and `parent_token`, or `top_level` set to true. To retire a space, use `status` set to `RETIRED` with no other changes. Returns `space`. The existing code remains reserved.
+
+## GetSiteSpace
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Send `site_id` and `space_id`. Returns `space`, the current root-to-leaf `path`, direct `active_children`, the `installed_assets` count for the subtree and a page of `changes` in reverse revision order. For an active space, use `path_token` to [review a placement](../spaces.md#install-or-relocate-equipment) or layout change. Reload it after a site or ancestor revision.
+
+## ListSiteSpaces
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Send `site_id` to page through `spaces` by code. Optionally filter by `status` (`ACTIVE` or `RETIRED`) or `q` for a case-insensitive substring in the name, code or kind. Use `parent_space_id` for direct children or `top_level` set to true for roots.

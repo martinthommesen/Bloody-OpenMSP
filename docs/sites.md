@@ -11,6 +11,8 @@ For [commercial orders](site-orders.md), grant the buyer `VIEW` and `ORDER`. A d
 3. Open the site and select **Access**. Choose an account ID and role, permissions and a UTC interval. To let the recipient grant a subset to someone else, include **Delegate site access**. The recipient expands **Delegate from this grant** under their own grant.
 4. For company-wide access use **Sites → Company access**. Type the exact company ID to confirm. Review the scope on the grant before revoking it. Revoking a company-wide grant affects every site, even when you reach the control through one site.
 
+Open **View assets → Site spaces** to [locate installed units](spaces.md) within the site. Only provider staff and company administrators can see spaces.
+
 **Overview** shows equipment health from the [site's monitors](monitoring.md). An empty site has no readings to report. Suspended sites pause collection. A failed monitor can have a working backup path.
 
 ## Register a site
