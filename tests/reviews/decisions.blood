@@ -1,0 +1,141 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DecisionPath {
+    Operator, EndShift, SignOff, SignOffReference, Withdrawal, SiteAccess, Maintenance, NoticeRoute, Billing
+}
+
+priv struct DecisionCheck {
+    priv method: Operation
+    priv input: Doc
+    priv entity: str
+    priv id: str
+    priv field: str = "reason"
+    priv stored: str = "reason"
+    priv limit: u64 = 150
+}
+
+priv fn operator_decision_check(mut t: Tx,withdraw: bool) -> DecisionCheck fails { Fault } {
+    let terms = assignment_terms(t.now)
+    let proposal = operator_proposal(mut t,terms)?
+    t.who = Principal { role:.Admin,tenant:t.tenant.clone(),actor:"principal" }
+    let vote = operator_approval(mut t,proposal)?
+    let id = proposal.require("id")?
+    if !withdraw {
+        return DecisionCheck {
+            method:.DecideOperatorAssignment,input:vote,entity:"operator_assignment",id,stored:"decision_reason"
+        }
+    }
+    let saved = scoped_call(mut t,"DecideOperatorAssignment",vote)?.read<Doc>("assignment")?
+    t.who = agreement_owner()
+    let input = field("assignment_id",id)
+    input.number("expected_version",saved.read<u64>("version")?)
+    DecisionCheck { method:.RevokeOperatorAssignment,input,entity:"operator_assignment",id,stored:"revocation_reason" }
+}
+
+priv fn handover_decision_check(mut t: Tx,path: DecisionPath) -> DecisionCheck fails { Fault } {
+    let setup = inventory_setup(mut t)?
+    let config = handover_profile(mut t)?
+    let _ = inventory_report(mut t,inventory_sample(t,setup.source,[inventory_equipment("N-101")]))?
+    let id = setup.site
+    let _ = signatory_access(mut t,id)?
+    let _ = scoped_call(mut t,"SubmitSiteReadiness",handover_form(id,config))?
+    t.who = site_principal("lee")
+    let vote = handover_consent(handover_status(mut t,id)?)?
+    if path == .Withdrawal {
+        let input = vote.only("site_id expected_version")
+        return DecisionCheck { method:.WithdrawSiteReadiness,input,entity:"site_readiness",id,stored:"withdrawal_reason" }
+    }
+    let key = if path == .SignOffReference { "evidence_reference" } else { "reason" }
+    DecisionCheck { method:.DecideSiteReadiness,input:vote,entity:"site_readiness",id,field:key.clone(),stored:key,limit:128 }
+}
+
+priv fn operational_input(mut t: Tx,path: DecisionPath) -> DecisionCheck fails { Fault } {
+    match path {
+        .Operator | .EndShift => operator_decision_check(mut t,path == .EndShift)?
+        .SignOff | .SignOffReference | .Withdrawal => handover_decision_check(mut t,path)?
+        .SiteAccess => {
+            let site = site_fixture(mut t,"","west")?
+            let id = signatory_access(mut t,site)?
+            let input = field("grant_id",id)
+            input.number("expected_version",1)
+            DecisionCheck { method:.RevokeSiteAccess,input,entity:"site_grant",id }
+        }
+        .Maintenance => {
+            let row = future_window(mut t)?
+            DecisionCheck {
+                method:.CancelMaintenanceWindow,input:window_cancellation(row),entity:"window",id:row.require("id")?,
+                stored:"cancellation_reason"
+            }
+        }
+        .NoticeRoute => {
+            let item = response_setup(mut t)?
+            let request = notice_proposal(t,item)
+            let row = offer_notices(mut t,request)?
+            t.who = trial_tx().who
+            DecisionCheck {
+                method:.DecideServiceNoticeRoute,input:route_approval(mut t,row)?,entity:"subscription",
+                id:row.require("id")?,stored:"decision_reason"
+            }
+        }
+        .Billing => {
+            t = finance_tx()
+            let site = site_fixture(mut t,"","west")?
+            let plan = configured_plan(mut t,"standard","USD",3100)?
+            let sale = sold_contract(mut t,subscription_order(site,plan,2,FEB_1,"terms"))?
+            let offer = proposed_change(mut t,adjustment_input(sale,"CREDIT"))?
+            t.who = commerce_reviewer()
+            DecisionCheck {
+                method:.DecideBillingAdjustment,input:adjustment_vote(offer,"APPROVE"),entity:"billing_adjustment",
+                id:offer.require("id")?,stored:"review_reason"
+            }
+        }
+    }
+}
+
+test "the asset purchase preview and recorded movement need a visible delivery reference" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","shop")?
+    let request = goods_order(site,"P-42")?
+    request.set("evidence_reference","\u{200b}")
+    assert commerce_rejection(mut t,"PreviewAssetPurchase",request,400)
+    let reference = "倉庫/№71—أ"
+    request.set("evidence_reference",reference)
+    let review = review_stock(mut t,mut request)?
+    assert review.child("preview").text("evidence_reference") == reference
+    let altered = request.clone()
+    altered.set("evidence_reference","\u{200b}")
+    assert commerce_rejection(mut t,"ImportAssetPurchase",altered,400)
+    let received = scoped_call(mut t,"ImportAssetPurchase",request)?
+    assert received.items("assets").len() == 2 && t.all("asset_event").len() == 2
+    for event in t.all("asset_event") {
+        assert event.text("evidence_reference") == reference
+    }
+}
+
+test "reopening a ticket needs an explanation and preserves a multilingual customer comment" {
+    let t = trial_tx()
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Room temperature"}"#)?
+    let close = parse(r#"{"work_item_id":"INC-1","expected_version":1,"target_lifecycle_state":"RESOLVED"}"#)?
+    let _ = commit_test(mut t,.TransitionWorkItem,close)?
+    let reopen = field("work_item_id","INC-1")
+    reopen.number("expected_version",2)
+    reopen.set("target_lifecycle_state","OPEN")
+    reopen.set("status_change_reason","\u{00a0}\u{200b}")
+    let message = "ملاحظة\nمی\u{200c}توان\u{2028}Degré 4º\t— ¡fuera de rango!"
+    reopen.set("comment_md",message)
+    reopen.set("comment_visibility","PUBLIC_REQUESTER")
+    assert commerce_rejection(mut t,"TransitionWorkItem",reopen,400)
+    let explanation = "Повторне спрацювання\n\t冷凍室"
+    reopen.set("status_change_reason",explanation)
+    let _ = commit_test(mut t,.TransitionWorkItem,reopen)?
+    assert work_by_ref(t,"INC-1")?.text("status_change_reason") == explanation
+    let reopened: u64 = 0
+    for entry in t.all("timeline") {
+        if entry.text("from_lifecycle_state") == "RESOLVED" && entry.text("to_lifecycle_state") == "OPEN" {
+            assert entry.text("body_tokenized_md") == message
+            reopened += 1
+        }
+    }
+    assert reopened == 1
+}
