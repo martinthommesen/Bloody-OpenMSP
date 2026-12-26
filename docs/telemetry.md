@@ -62,6 +62,8 @@ Synthetic reports for `uplink` at Unix second 30
 
 Both yield seven observations. `OPER_UP` is a boolean gauge. Up maps to 1, down and lower-layer-down to 0. Testing, unknown, dormant and not-present mean unavailable. `IN_OCTETS`, `OUT_OCTETS`, `IN_ERRORS`, `OUT_ERRORS`, `IN_DISCARDS` and `OUT_DISCARDS` are cumulative counters in octets, errors or discards. Omitted metrics become absent samples. Only use this adapter for snapshots covering the configured metrics. Deliver individual samples for a sparse update stream. A missing interface fails selection and cannot establish recovery.
 
+The optional [performance summary](performance-history.md) keeps exact statistics after raw eviction. It uses the same rate and window semantics as the series. Counter deltas belong to the interval of the final observation. The summary path has its own retention and allocation costs.
+
 ## Cost and verification
 
 Updates and reads replay retained transitions in O(history length) time with bounded storage. [Integrity checks](../domains/telemetry/integrity.blood) validate the first retained checkpoint after eviction, but cannot reconstruct discarded facts. Authenticated storage and a stable series binding remain essential. The [native performance test](../tests/telemetry/performance.blood) enforces zero heap allocations and zero buffer copies during status, append with eviction, retry and aggregation on warmed 256-point series. This budget excludes growth, JSON, adapters and persistence. It gives no wall-clock guarantee.

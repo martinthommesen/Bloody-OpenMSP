@@ -37,6 +37,8 @@ In **History**, choose **Open revision** before selecting an earlier measurement
 
 ## Read a trend
 
+To keep longer trends, fill in both **Summary history** settings on the profile. In **History**, switch between **Raw readings** and **Summary history**. Range bars show the low and high reading for each observed segment. A collection restart splits a segment, even within the same interval. Check the table for acquisition gaps, receipt delays and resets. See [retention and timing](performance-history.md).
+
 The chart and newest-first table use the same bounded history and inclusive UTC start. A point represents the value at its observation time. Larger dots mark active alerts. Missing values, resets, expired continuity or a changed site epoch interrupt the line. A baseline alone has no rate. The table preserves raw input, exact fractions, sample quality, alarm state and receipt delay. A truncation warning means older observations fell outside the retained window.
 
 The chart scales the visible range for readability. For a constant series the dots appear at the middle. Use the exact readings for decisions. The time-weighted counter mean includes the whole interval of each retained rate, even if the earlier baseline has expired.
