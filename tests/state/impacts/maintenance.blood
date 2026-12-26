@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MaintenanceHoldModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SuppressionTiming { NoneScheduled, Earlier, Spanning, Complete, Cancelled, Upcoming, Unrelated, EndInstant }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MaintenanceHoldCase {
+    priv change: SuppressionTiming = .NoneScheduled
+    priv indirect: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MaintenanceHoldStep { Indirect, Restart, Edit(SuppressionTiming) }
+
+impl verify.Named<MaintenanceHoldStep> for MaintenanceHoldModel {
+    fn action_name(_m: Self,a: MaintenanceHoldStep) -> str { std.text.show(a) }
+}
+
+
+priv fn maintenance_hold(s: MaintenanceHoldCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    if s.indirect {
+        let stage = map_resource(mut t,item.site,"supply")?
+        let route = map_edit(stage)?
+        map_links(mut route,[item.node.clone()],1)?
+        let branch = scoped_call(mut t,"UpdateServiceResource",route)?.child("resource")
+        item.service = map_branch(mut t,item.site,"store",branch)?
+    }
+    let _ = enroll_response(mut t,item,10)?
+    if s.change == .Earlier {
+        let _ = map_window(mut t,"probe-room")?
+        t.now += 5
+    }
+    response_sample(mut t,item,false)?
+    response_sample(mut t,item,true)?
+    let since = t.now
+    if !(s.change is .Earlier | .NoneScheduled) {
+        let q = field("title","Scheduled service")
+        let later = s.change is .Cancelled | .Upcoming
+        let start = if later { 11u64 } else { 2u64 }
+        let end = if s.change == .EndInstant { 10u64 } else if s.change == .Spanning || later { 13u64 } else { 5u64 }
+        q.set("starts_at",stamp(since+start))
+        q.set("ends_at",stamp(since+end))
+        q.set("window_kind","SUPPRESS_ALARMS")
+        let uri = if s.change == .Unrelated { "sid:device:outside" } else { "sid:device:probe-room" }
+        q.put<Vec<str>>("affected_sid_uris",[uri])
+        let window = scoped_call(mut t,"UpsertMaintenanceWindow",q)?.child("maintenance_window")
+        if s.change == .Cancelled {
+            let cancel = field("maintenance_window_id",window.require("id")?)
+            cancel.number("expected_version",1)
+            let _ = scoped_call(mut t,"CancelMaintenanceWindow",cancel)?
+        }
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    response_sample(mut t,item,true,10)?
+    let row = impact_row(mut t,item)?
+    let proof = row.child("proof")
+    match s.change {
+        .Spanning | .EndInstant => row.text("status") == "UNCERTAIN"
+        .Complete => row.text("status") == "VERIFYING" && row.child("watch").num("since") == t.now
+        _ => row.text("status") == "RECOVERED" && proof.items("observations").len() == 1 &&
+            proof.items("observations")[0].num("observed_at") == t.now
+    }
+}
+
+impl verify.Model<MaintenanceHoldCase,MaintenanceHoldStep> for MaintenanceHoldModel {
+    fn init(_m: Self,mut out: Vec<MaintenanceHoldCase>) { out.push(MaintenanceHoldCase {}) }
+    fn actions(_m: Self,_s: MaintenanceHoldCase,mut out: Vec<MaintenanceHoldStep>) {
+        out.push(.Indirect)
+        out.push(.Restart)
+        for change in SuppressionTiming.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: MaintenanceHoldCase,a: MaintenanceHoldStep) -> Option<MaintenanceHoldCase> {
+        let next = s
+        match a {
+            .Indirect => next.indirect = !s.indirect
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MaintenanceHoldCase,mut errors: Vec<verify.FailureId>) {
+        if !(maintenance_hold(s) ?? false) { errors.push(verify.FailureId.invariant("MaintenanceHold",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: healthy coverage is continuous only beyond relevant maintenance across direct and indirect paths" {
+    let spec = verify.spec<MaintenanceHoldModel,MaintenanceHoldCase,MaintenanceHoldStep>(MaintenanceHoldModel {})
+    let run = spec.try_explore(.{ name:"MaintenanceHold",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 320
+}
