@@ -1,0 +1,99 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct NoticeReceiptModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReceiptCheck { SameActor, OtherActor, SameName, OtherSite, LostGrant, ViewOnly, NoRights, Staff }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct NoticeReceiptCase {
+    priv change: ReceiptCheck = .SameActor
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum NoticeReceiptStep { Restart, Edit(ReceiptCheck) }
+
+impl verify.Named<NoticeReceiptStep> for NoticeReceiptModel {
+    fn action_name(_m: Self,a: NoticeReceiptStep) -> str { std.text.show(a) }
+}
+
+priv fn receipt_access(s: NoticeReceiptCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let _ = scoped_call(mut t,"SetServiceActionPolicy",action_configuration(d.item))?
+    response_sample(mut t,d.item,false)?
+    let id = t.all("service_case")[0].require("id")?
+    let site = d.item.site
+    let second = site_fixture(mut t,"","another")?
+    let request = field("site_id",site)
+    request.set("case_id",id)
+    let q = field("site_id",site)
+    q.set("notice_id",t.all("service_notice")[0].require("id")?)
+    q.set("idempotency_key","read-notice")
+    let person = site_permission(t,"sam","site_id",site,["VIEW","SUPPORT"])
+    let _ = scoped_call(mut t,"GrantSiteAccess",person)?
+    let _ = scoped_call(mut t,"GrantSiteAccess",site_permission(t,"lee","site_id",second,["VIEW","SUPPORT"]))?
+    if s.change == .ViewOnly {
+        let _ = scoped_call(mut t,"GrantSiteAccess",site_permission(t,"pat","site_id",site,["VIEW"]))?
+    }
+    t.who = site_principal("lee")
+    let original = scoped_call(mut t,"AcknowledgeServiceNotice",q)?
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    t.who = agreement_owner()
+    if s.change == .LostGrant { let _ = site_revoke(mut t,d.grant)? }
+    t.who = site_principal("lee")
+    match s.change {
+        .OtherActor => t.who = site_principal("sam")
+        .SameName => t.who.role = .Client
+        .ViewOnly => t.who = site_principal("pat")
+        .NoRights => t.who = site_principal("other")
+        .OtherSite => {
+            q.set("site_id",second)
+            request.set("site_id",second)
+        }
+        .Staff => t.who = agreement_owner()
+        _ => {}
+    }
+    let support = s.change is .SameActor | .OtherActor | .Staff
+    let permitted = support || s.change == .ViewOnly
+    if (try scoped_call(mut t,"GetServiceCase",request)).is_ok() != support { return false }
+    if permitted {
+        let visible = service_notices(mut t,d.item)?
+        if visible.len() != 1 || visible[0].has("acknowledged_at") != (s.change == .SameActor) { return false }
+    }
+    let seq = t.seq()
+    let result = try scoped_call(mut t,"AcknowledgeServiceNotice",q)
+    if result.is_ok() != permitted { return false }
+    if !permitted { return t.seq() == seq }
+    let .Ok(receipt) = result else { return false }
+    if s.change == .SameActor { return receipt.ordered() == original.ordered() && t.seq() == seq }
+    t.all("service_notice_receipt").len() == 2 && t.seq() > seq
+}
+
+impl verify.Model<NoticeReceiptCase,NoticeReceiptStep> for NoticeReceiptModel {
+    fn init(_m: Self,mut out: Vec<NoticeReceiptCase>) { out.push(NoticeReceiptCase {}) }
+    fn actions(_m: Self,_s: NoticeReceiptCase,mut out: Vec<NoticeReceiptStep>) {
+        out.push(.Restart)
+        for change in ReceiptCheck.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: NoticeReceiptCase,a: NoticeReceiptStep) -> Option<NoticeReceiptCase> {
+        let next = s
+        match a {
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: NoticeReceiptCase,mut errors: Vec<verify.FailureId>) {
+        if !(receipt_access(s) ?? false) { errors.push(verify.FailureId.invariant("NoticeReceipt",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: case scope and read receipts follow the current principal even on retry" {
+    let spec = verify.spec<NoticeReceiptModel,NoticeReceiptCase,NoticeReceiptStep>(NoticeReceiptModel {})
+    let run = spec.try_explore(.{ name:"NoticeReceipt",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 144
+}
