@@ -56,7 +56,7 @@ Supply `site_id`, `billing_period`, `currency`, `source`, `batch_ref`, `expected
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Resubmit the reviewed fields and exact CSV bytes from `PreviewMeterImport` with the operator's `review_token` and a fresh key. The same operator must still have authority. Checks the source batch, external references, current contract versions, plan rates, UTC month and existing bill before posting all charges. Returns `import` with its stable `id`, `charge_ids` in file order, the original evidence and `imported_by`. After a lost response retry the exact body and key, even after issue.
+Resubmit the reviewed fields and exact CSV bytes from `PreviewMeterImport` with the operator's `review_token` and a fresh key. The same operator must still have authority. Checks the site revision, source batch, external references, current contract versions, plan rates, UTC month and existing bill before posting all charges. Returns `import` with its stable `id`, `charge_ids` in file order, the original evidence and `imported_by`. After a lost response retry the exact body and key, even after issue.
 
 ## GetMeterImport
 
