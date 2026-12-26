@@ -4,7 +4,7 @@ namespace openmsp
 priv struct EdgeDeliveryModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum ZoneEvent { Normal, OtherZone, OtherPath, Retired, Cancelled, Expired, LostClaim, LostHeartbeat, LostReport, LostConfirmation, WrongTenant, Unknown }
+priv enum ZoneEvent { Normal, OtherZone, OtherPath, Retired, Withdrawn, Cancelled, Expired, LostClaim, LostHeartbeat, InconsistentLease, LostReport, LostConfirmation, WrongTenant, Unknown }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct EdgeDeliveryCase {
@@ -29,11 +29,7 @@ priv layer LocalGateway(s: Server, move changed: ZoneEvent): EdgeControl needs {
         if method == .PollEdgeTask && reply.flag("has_action") {
             let a = tool_status(s)?
             match changed {
-                .Cancelled => {
-                    let cancel = field("agent_execution_id",a.require("agent_execution_id")?)
-                    cancel.number("expected_version",1)
-                    let _ = test_owner(s,.CancelAgentExecution,cancel)?
-                }
+                .Cancelled => withdraw_zone_tool(s,a)?
                 .Retired => {
                     let binding = field("connector_binding_id",a.require("connector_binding_id")?)
                     binding.number("expected_version",1)
@@ -46,14 +42,20 @@ priv layer LocalGateway(s: Server, move changed: ZoneEvent): EdgeControl needs {
             }
         }
         if method == .HeartbeatEdgeTask && changed == .LostHeartbeat { fail conflict("lost heartbeat response") }
+        if method == .HeartbeatEdgeTask && changed == .InconsistentLease { reply.put("status",ActionStatus.Review) }
         if method == .CompleteEdgeTask && changed == .LostConfirmation { fail conflict("lost report response") }
         reply
     }
 }
 
-priv fn modeled_poll(gateway: Server,changed: ZoneEvent,provider: ToolTransportCase,zone: EdgeProfile) -> Cycle
-    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,WorkerCredentials } fails { Fault } {
-    provide { LocalGateway(gateway,changed),ModeledTool(provider) } { run_edge(zone)? }
+priv fn expected_edge_summary(summary: EdgeSummary,change: ZoneEvent,dispatched: u64) -> bool {
+    let stopped = change is .Cancelled | .Retired | .Expired
+    let deferred = stopped || change == .Unknown
+    let status = summary.cycle
+    status.tool_calls == dispatched && status.cancelled == (if stopped { 1 } else { 0 }) &&
+        status.reviewed_later == (if deferred { 1 } else { 0 }) &&
+        status.unavailable_tools == (if change == .OtherPath { 1 } else { 0 }) &&
+        summary.exit_code == (if deferred || change == .OtherPath { 2 } else { 0 })
 }
 
 priv fn edge_delivery_case(s: EdgeDeliveryCase) -> bool fails { Fault } {
@@ -67,23 +69,34 @@ priv fn edge_delivery_case(s: EdgeDeliveryCase) -> bool fails { Fault } {
             framing:if s.stream { .Progress } else { .Json },
             change:if s.change == .Unknown { .LostReply } else { .Healthy }
         }
-        let attempt = try modeled_poll(gateway,s.change,provider,trial)
-        let outage = s.change is .OtherZone | .WrongTenant | .LostClaim | .LostHeartbeat | .LostReport | .LostConfirmation
+        if s.change == .Withdrawn { withdraw_zone_tool(gateway,tool_status(gateway)?)? }
+        let sends = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move sends) }
+        let attempt = try edge_once(gateway,s.change,provider,trial,sends)
+        let outage = s.change is .OtherZone | .WrongTenant | .LostClaim | .LostHeartbeat |
+            .InconsistentLease | .LostReport | .LostConfirmation
         if attempt.is_err() != outage { return false }
         let unmatched = s.change is .OtherZone | .OtherPath | .WrongTenant
-        if attempt is .Ok(status) {
-            let dispatched = s.change is .Normal | .Unknown
-            if status.tool_calls != (if dispatched { 1 } else { 0 }) { return false }
-        }
+        let sent = if s.change is .Normal | .Unknown | .LostReport | .LostConfirmation { 1u64 } else { 0 }
+        if sends.load(.Relaxed) != sent { return false }
+        if attempt is .Ok(summary) && !expected_edge_summary(summary,s.change,sent) { return false }
         std.sys.Clock.sleep(std.time.nanos(61000000000))
         let status = tool_status(gateway)?
         if unmatched {
             if status.text("status") != "READY" { return false }
+        } else if s.change == .Withdrawn {
+            if status.text("status") != "CANCELLED" { return false }
         } else if s.change is .Normal | .LostConfirmation {
             if status.text("status") != "SUCCEEDED" { return false }
         } else if status.text("status") != "REVIEW" { return false }
-        let recovered = modeled_poll(gateway,.Normal,ToolTransportCase {},p)?
-        if recovered.tool_calls != (if unmatched { 1 } else { 0 }) { return false }
+        let recovered = edge_once(gateway,.Normal,ToolTransportCase {},p,sends)?
+        let additional = if unmatched { 1u64 } else { 0 }
+        if sends.load(.Relaxed) != sent+additional || recovered.cycle.tool_calls != additional ||
+            recovered.cycle.reviewed_later != 0 || recovered.cycle.cancelled != 0 { return false }
+        // A retired binding stays unavailable even when the follow-up poll sees no work.
+        let retired = s.change == .Retired
+        if recovered.cycle.unavailable_tools != (if retired { 1 } else { 0 }) ||
+            recovered.exit_code != (if retired { 2 } else { 0 }) { return false }
         if unmatched { return tool_status(gateway)?.text("status") == "SUCCEEDED" }
         status.ordered() == tool_status(gateway)?.ordered()
     }
@@ -112,5 +125,5 @@ test "model: zone isolation, interrupted polls and completion recovery avoid dup
     let spec = verify.spec<EdgeDeliveryModel,EdgeDeliveryCase,EdgeDeliveryStep>(EdgeDeliveryModel {})
     let run = spec.try_explore(.{ name:"EdgeDelivery",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 24 && run.space.generated_edges() == 312
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 420
 }
