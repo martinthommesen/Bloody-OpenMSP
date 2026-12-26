@@ -1,0 +1,34 @@
+# Choose the right store for a build
+
+The [current build](../kernel/encryption.blood) reads and writes `openmsp/v23/aes-256-gcm`. Keep a live comparison, open approval or unfinished order on its original build until review is complete.
+
+| What you need | Safe next step |
+| --- | --- |
+| A disposable store for development | Select an unused path and generate a fresh key. Follow the [Bash](../README.md#try-a-private-local-database) or [PowerShell](development.md#try-a-private-store-in-powershell) example. |
+| A copy of an existing store | Keep the matching executable and original key. [Check the copy](store-recovery.md) against the snapshot ID recorded at backup. |
+| A store that reports an unsupported format | Stop. Preserve the file, record the build that created it and keep its key separately. Open the preserved copy only with its matching build. Use a separate store for the new build. |
+
+The [greenfield policy](adr/0002-greenfield.md) permits breaking changes. OpenMSP rejects an incompatible format. Never edit the format label or replace an unreadable store at the same path.
+
+## What changed in each format
+
+This history explains why each change required a fresh store. There is no migration command.
+
+| Version | Evidence the format preserves |
+| ---: | --- |
+| 23 | [Action roles](actions.md#worker-contract) distinguish who proposed and dispatched an action, including after a lost reply. |
+| 22 | [Secondary keys](../kernel/lookups.blood) connect work, catalog and inventory lookups to the current records. The audit compares both representations. |
+| 21 | [Sparse observation blocks](shadow.md#how-evidence-is-stored) distinguish recorded comparisons from missing intervals. |
+| 20 | An [active alarm](protocols.md#report-an-alarm) follows the resolved resource through an alias change. Its receipt still binds the submitted name. |
+| 19 | [Custody changes](assets.md) track room and rack occupancy through transfers, storage and disposal. |
+| 18 | [Temporary access decisions](actions.md) bind the acting role, policy revision and operator assignment. |
+| 17 | [Operator assignments](administration.md#assign-a-provider-operator) account for suspension even after a company becomes active again. |
+| 16 | [Measurement history](telemetry.md#how-history-is-stored) uses columns inside the encrypted partition. |
+| 15 | [Reversals](subscriptions.md#reverse-an-issued-line) identify the original charge and service term so the remaining amount can be checked. |
+| 14 | [Retry pages](architecture.md#retry-receipts) hold saved replies in separate authenticated pages. |
+| 13 | [Sealed journal segments](architecture.md#journal-segments) retain their checkpoint in the active partition. |
+| 12 | Purchased plans retain the original duration and [included entitlements](entitlements.md) even when the offer changes. |
+| 11 | [Parallel monitoring](shadow.md) records which lane each monitor supplies and the reference mode used for each report. |
+| 10 | [Orders](site-orders.md) pin the field titles the buyer saw. The signed [handover](readiness.md) includes shared resource connections. |
+
+When changing a stored record, review its authentication context, [restore checks](../tests/store_audit/recovery.blood) and readers that depend on it. Check both directions with disposable stores. An incompatible reader or writer should fail without changing the original bytes.
