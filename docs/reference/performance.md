@@ -8,7 +8,7 @@ Use the [monitoring guide](../monitoring.md) to choose a profile. The [metric en
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Choose a unique `code`, `name`, `site_id`, resource identity in `resource_uri` and the exact collector `source_actor`. Provide the typed `profile` described in [Monitoring](../monitoring.md). Returns an enabled `monitor` with an ID and revision. Optional `profile.summary` takes `bucket_secs` and `bucket_limit`. The [retention policy](../performance-history.md#choose-a-retention-policy) limits the interval, segment count and total slots per revision.
+Choose a unique `code`, `name`, `site_id`, resource identity in `resource_uri` and the exact collector `source_actor`. Provide the typed `profile` described in [Monitoring](../monitoring.md). For `channel` set to `POLL`, optional `profile.poll_timing` is `FIXED_RATE` by default. Set it to `FIXED_DELAY` to [wait one interval after each successful read](../monitoring.md#choose-the-polling-schedule). Omit this field for `PUSH`. Returns an enabled `monitor` with an ID and revision. Optional `profile.summary` takes `bucket_secs` and `bucket_limit`. The [retention policy](../performance-history.md#choose-a-retention-policy) limits the interval, segment count and total slots per revision.
 
 ## UpdateMonitor
 
