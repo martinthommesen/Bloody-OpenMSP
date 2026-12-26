@@ -36,6 +36,18 @@ Start the [private workspace](../README.md#try-a-private-local-database) with th
 - [Approval](../domains/approvals.blood) requires an independent actor, `expected_version` and `expected_payload_digest`. Supply `approved` and `decision_reason`, or only `modified_input` to amend. The payload digest covers OpenMSP's ordered JSON representation, including the target revision. The stored proposal separately pins the tool, binding, impact and quorum. A production cosign requires distinct provider and client voters. A client or tenant administrator counts as the client. An operator or owner counts as the provider.
 - Default windows are 3,600 seconds for review, 300 seconds for dispatch and 60 seconds per lease. Set `review_seconds`, `dispatch_seconds` and `lease_seconds` on `autonomy_governance`. All end instants are exclusive. Changes in reviewed policy facts or binding revision require a fresh proposal. Cancel the obsolete execution if a pending vote can no longer succeed.
 
+### Service environments
+
+Set `environment` in the `attributes_json` of a customer-facing service. [Classification](../domains/service_environment.blood) ignores surrounding whitespace and ASCII letter case.
+
+| Value | Effect on a proposed change |
+| --- | --- |
+| `production`, `prod`, `live` | Include the service in production impact. Require client signoff if the company enables `require_client_production_signoff` or the service requests `require_client_prod_cosign`. |
+| `staging`, `test` | Apply nonproduction rules. Denials, freezes, trust, impact and budget checks still apply. |
+| Omitted or unclassifiable stored value | Apply production rules and require human review with reason `unclassified_environment`. |
+
+[Topology intake](reference/context.md#ingestassertions) rejects a supplied blank, unknown or nonstring environment for the whole batch. Correct the observation and resubmit. An amendment recalculates the required voters. If service impact changes after approval, dispatch cancels the action without issuing a lease. Review the original decision and submit a fresh proposal.
+
 ## Reasons and independent evidence
 
 Describe what you checked and why the decision follows. A vote needs a reason of up to 1,000 UTF-8 bytes. A temporary support request needs a justification. Written explanations can include line breaks, tabs, punctuation and text in any language. Spaces, blank cells and invisible marks alone cannot satisfy a required explanation.
