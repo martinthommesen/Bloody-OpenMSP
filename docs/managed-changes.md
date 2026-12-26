@@ -6,7 +6,7 @@ Use a synthetic controller for the first run. The supplier must compare its curr
 
 ## Define the permitted change
 
-1. Register the target's monitor and link it to a [resource](service-map.md) at the site. Check every service that depends on it, including standby paths. Obtain [customer sign-off](readiness.md) at the affected sites. Check the freshness and ownership of the observation.
+1. Register the target's monitor and link it to a [resource or service](service-map.md) at the site. A service can use a controller directly. The review includes that service and every service that relies on it. Check every service that depends on it, including standby paths. Obtain [customer sign-off](readiness.md) at the affected sites. Check the freshness and ownership of the observation.
 2. Under **Integrations**, register a `managed.service` connector with one or more exact permitted targets. Choose `service.changeProfile`. Enter one target, original profile and destination profile per line, separated by spaces. A binding can allow up to 512 distinct transitions. Each target needs at least one. Configure the [worker peer](tool-workers.md) independently and pin the same destination, binding version and secret reference.
 3. Choose an internal incident or a scheduled or in-progress change. Use `MSP_INTERNAL` and set `primary_resource_uri` to the target. A monitored service case instead needs a verified dependency on the resource. For a change, set both `planned_start_at` and `planned_end_at`. Approval, claim and lease renewal require the open window. A lease ends no later than the window's exclusive end.
 
@@ -35,7 +35,7 @@ Start a [ticket execution](actions.md). On the worker proposal set `mcp_tool_nam
 }
 ```
 
-Check the destination, version, resource, transition and affected services before voting. The proposal always requires an independent reviewer. Tenant policy can require more signers or deny it entirely. The impact summary counts monitored resources, dependent services and shared links. A signed fingerprint binds those results to the work revision, service dependencies, customer sign-offs and current health. Review a fresh proposal after a material change. Decline a wrong transition and start again.
+Check the destination, version, resource, transition and affected services before voting. The proposal always requires an independent reviewer. Tenant policy can require more signers or deny it entirely. The impact summary counts monitored inputs, affected services and shared links. A signed fingerprint binds those results to the work revision, service dependencies, customer sign-offs and current health. Review a fresh proposal after a material change. Decline a wrong transition and start again.
 
 The dispatcher checks authority when claiming and again before submitting. A closed window, revoked approval or changed dependency prevents a new send. The supplier receives the reviewed arguments and the [MCP request identity](tool-workers.md). It has no need for staff notes, unrelated customers or a worker lease.
 
