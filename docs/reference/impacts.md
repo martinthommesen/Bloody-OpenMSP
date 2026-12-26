@@ -39,3 +39,27 @@ Provide `impact_id` for an `impact` and a page of its `events` in reverse record
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
 Supply `impact_id`, `expected_version`, `decision`, `reason` and `evidence_reference`. Choose `INVESTIGATING`, `PLANNED_INTERRUPTION`, `REPORTED_TO_SUPPLIER` or `DISPUTED`. The evidence must still agree with the recorded finding. A review records an operator decision and leaves the measured status intact. Returns `impact`.
+
+## ListImpactInvestigations
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Page through `investigations` in arrival order. Filter by `state` (`OPEN`, `IN_REVIEW` or `CLOSED`), `assigned_to`, `site_id`, `service_id` or `impact_id`. A single impact can have several independent findings as evidence changes.
+
+## GetImpactInvestigation
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. Opening and assignment do not grant customer access to this evidence.
+
+## ClaimImpactInvestigation
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Claim an open `investigation_id` for the current actor and role. Supply `expected_version` and `reason`. A provider owner or company administrator can take over another responder's open assignment. Returns `investigation`.
+
+## ConcludeImpactInvestigation
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+As the assigned actor and role, supply `investigation_id`, `expected_version`, `outcome` (`CONFIRMED`, `NO_IMPACT` or `INCONCLUSIVE`), `reason` and `evidence_reference`. Returns the closed `investigation`. The finding and service health remain unchanged.
