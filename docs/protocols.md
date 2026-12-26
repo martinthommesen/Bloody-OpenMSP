@@ -70,11 +70,29 @@ POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For e
 {"specversion":"1.0","source":"urn:monitor:site-a","type":"network.unavailable","id":"event-42","subject":"sid:link-oslo","data":{"severity":"major","summary":"Link down"}}
 ```
 
+The following fields are optional strings. Sending `null`, a number, a Boolean, an array or an object returns 400 and names the field. Nothing is recorded. Correct the event and resend it with the same source and ID.
+
+| Field | When omitted |
+| --- | --- |
+| `tenantid` | Use `data.tenantId` if supplied. Otherwise use the authenticated worker’s tenant. Nonempty tenant fields must agree with each other and the worker’s scope. |
+| `data.probableCause` | Use the event type. |
+| `data.summary` | Use the event type followed by `from` and the source, for example `network.unavailable from urn:monitor:site-a`. |
+
+Supplied causes and summaries keep their exact text, including leading and trailing spaces.
+
 Omitting `data.severity` selects warning. Explicit values must be known. In descending order the accepted labels are `critical|p1|page`, `major|high|error|p2`, `minor|medium|p3`, `warning|warn|low|p4|p5`, `indeterminate` and `cleared|ok|resolved`. Unknown values return 400 without an alarm or notification.
 
 A successful ingestion returns 202 and an alarm ID. Use a nonempty string for `id`. Each character counts, including spaces at the beginning or end. The server stores that exact string as `external_alarm_id`. A retry from the same principal with the same source and event ID reuses its receipt. Changing the command under that ID returns 409.
 
-To clear the condition, send a **new** event ID, retain the source and subject and set `data.cleared` to true. A missing `data.sidUri` selects the subject. Repeating that same value in `data.sidUri` identifies the [same condition](../tests/state/condition_identity.blood). For a distinct resource, send the same `data.sidUri` again when clearing. A supplied subject or resource must be a nonempty string. Without either, the event type distinguishes conditions at a source. The [state model](../tests/state/transport.blood) also checks the public alarm view and queued notifications.
+To update or clear an [active condition](../tests/state/condition_identity.blood), send a **new** event ID and retain the source and subject. Set `data.cleared` to true to clear it. The server resolves `data.sidUri` against the reporting tenant’s current aliases. An alias and its canonical SID select the same resource. Omit `data.sidUri` to use the subject itself. Supplied subjects and resource names must be nonempty strings. If neither is present, the event type distinguishes conditions at the source.
+
+For example, an administrator [registers](reference/context.md#upsertentityaliases) `meter:floor/2` as an alias of `sid:link-oslo`. This event clears the alarm raised above.
+
+```json
+{"specversion":"1.0","source":"urn:monitor:site-a","type":"network.unavailable","id":"event-43","subject":"sid:link-oslo","data":{"sidUri":"meter:floor/2","cleared":true}}
+```
+
+Retry a delivery with its **original resource spelling**, even after an alias changes. Switching from alias to SID under a previously used event ID returns 409. Omitting `data.sidUri` and repeating the exact subject are equivalent. The [HTTP checks](../tests/state/transport.blood) cover the alarm view, queued notifications, correction and replay.
 
 Use `PreviewMaintenanceWindow` and `UpsertMaintenanceWindow` to [review the scope and schedule](maintenance.md) of a suppression or change freeze. Choose a start at or after the current server time and a later end. A window includes its start and excludes its end. For an edit, include `maintenance_window_id` and the current `expected_version` before the stored start. To end a scheduled or active window early, call `CancelMaintenanceWindow` with those fields. Expiry and cancellation close the record permanently. A retry with the original idempotency key returns the original result. Schedule a new window for later maintenance.
 
