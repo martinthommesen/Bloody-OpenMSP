@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReversalPostingInput { Activation, Monthly, Usage, OneTime, Debit, Credit }
+
+@derive(Copy)
+priv struct ReversalPostingModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReversalPostingCase {
+    priv input: ReversalPostingInput = .Activation
+    priv full: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReversalPostingStep { Input(ReversalPostingInput), Full }
+
+priv fn reversal_posting_holds(s: ReversalPostingCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    let operator = t.who.clone()
+    let site = site_fixture(mut t,"","plant")?
+    let plan = configured_plan(mut t,"cold-chain","USD",2800)?
+    let sale = sold_contract(mut t,subscription_order(site,plan,1,FEB_1,"source"))?
+    sale = revised_contract(mut t,contract_edit(sale,"CANCEL",MAR_1))?
+    let _ = commerce_grant(mut t,"account",site,["VIEW","BILLING","APPROVE"])?
+    if s.input == .Usage { let _ = posted_charge(mut t,metered_request(sale,MAR_1-1,2,"reading"))? }
+    if s.input == .OneTime { let _ = posted_charge(mut t,single_request(sale,MAR_1-1,"visit"))? }
+    if s.input is .Credit | .Debit {
+        let purpose = if s.input == .Credit { "GOODWILL" } else { "UNBILLED" }
+        let pending = proposed_change(mut t,correction_request(sale,purpose,"adjustment",50,"2026-02"))?
+        if s.input == .Debit {
+            t.who = site_principal("account")
+            pending = decided_change(mut t,adjustment_vote(pending,"ACCEPT"))?
+            t.who = operator
+        }
+        let _ = correct_as_reviewer(mut t,pending)?
+    }
+    let quote = quote_month(mut t,bill_period(site,"2026-02"))?
+    let bill = issued_month(mut t,bill_issuance(quote))?
+    let n = match s.input {
+        .Activation => 1u64
+        .Monthly => 2u64
+        _ => 3u64
+    }
+    let selected = resolved_line(mut t,bill,n)?
+    let line = selected.read<BillLine>("line")?
+    let initial = selected.read<u64>("remaining_minor")?
+    let amount = if s.full { initial } else { 1u64 }
+    let request = reversal_request(sale,bill,n,initial,"credit-13",amount)
+    let correction = proposed_change(mut t,request)?
+    let negative = s.input == .Credit
+    if negative {
+        t.who = site_principal("account")
+        correction = decided_change(mut t,adjustment_vote(correction,"ACCEPT"))?
+    }
+    t.who = commerce_reviewer()
+    let _ = decided_change(mut t,adjustment_vote(correction,"APPROVE"))?
+    let target = quote_month(mut t,bill_period(site,"2026-03"))?
+    let note = issued_month(mut t,bill_issuance(target))?
+    if s.full { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    t.who = site_principal("account")
+    let trace = resolved_line(mut t,bill,n)?
+    let rows = trace.items("corrections")
+    if trace.num("remaining_minor") != initial-amount || rows.len() != 1 || rows[0].text("issued_bill_id") != note.text("id") { return false }
+    let value = if negative { amount.to_i64() } else { -amount.to_i64() }
+    let posted = resolved_line(mut t,note,1)?.read<BillLine>("line")?
+    let .Some(link) = posted.origin else { return false }
+    if link.entry != line.entry || link.line_number != n || link.bill_id != bill.text("id") || link.digest != bill.text("digest") { return false }
+    let data = scoped_call(mut t,"ExportSiteBill",bill_export(note,"CSV"))?.require("content")?
+    let cursor = csv.Cursor.new(0,1)
+    let row = csv.OwnedRecord.new()
+    for _i in 0..2 {
+        let record = cursor.next_record(data,csv.Options.rfc4180(),mut row) ?? return false
+        if record.is_none() || row.len() != 51 { return false }
+    }
+    posted.entry.amount_minor == value && note.read<i64>("total_minor")? == value &&
+        (std.num.parse_i64_bytes(row.field(22)) ?? return false) == value &&
+        (std.num.parse_i64_bytes(row.field(29)) ?? return false) == n.to_i64() &&
+        (std.num.parse_i64_bytes(row.field(46)) ?? return false) == line.entry.amount_minor &&
+        (std.text.from_utf8_slice(row.field(30)) ?? return false) == link.digest
+}
+
+impl verify.Named<ReversalPostingStep> for ReversalPostingModel {
+    fn action_name(_m: Self,a: ReversalPostingStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ReversalPostingCase,ReversalPostingStep> for ReversalPostingModel {
+    fn init(_m: Self,mut out: Vec<ReversalPostingCase>) { out.push(ReversalPostingCase {}) }
+    fn actions(_m: Self,_s: ReversalPostingCase,mut out: Vec<ReversalPostingStep>) {
+        for value in ReversalPostingInput.values() { out.push(.Input(value)) }
+        out.push(.Full)
+    }
+    fn step(_m: Self,s: ReversalPostingCase,a: ReversalPostingStep) -> Option<ReversalPostingCase> {
+        let next = s
+        match a {
+            .Input(value) => next.input = value
+            .Full => next.full = !s.full
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReversalPostingCase,mut errors: Vec<verify.FailureId>) {
+        if !(reversal_posting_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ReversalPosting",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: signed amounts and original terms survive six kinds of reversal through issuance, customer history and export" {
+    let spec = verify.spec<ReversalPostingModel,ReversalPostingCase,ReversalPostingStep>(ReversalPostingModel {})
+    let run = spec.try_explore(.{name:"ReversalPosting",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 84
+}

@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReversalDecisionInput { Original, OtherLine, Consumed, Damaged, WrongOrigin, ExtraEvidence, Revoked }
+
+@derive(Copy)
+priv struct ReversalDecisionModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReversalDecisionCase {
+    priv input: ReversalDecisionInput = .Original
+    priv decision: ReviewChoice = .Approve
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReversalDecisionStep { Input(ReversalDecisionInput), Decision(ReviewChoice) }
+
+priv fn reversal_decision_holds(s: ReversalDecisionCase) -> bool fails { Fault } {
+    let m = ended_invoice()?
+    let grant = commerce_grant(mut m.t,"account",m.site,["VIEW","BILLING","APPROVE"])?
+    let proposal = proposed_change(mut m.t,reversal_request(m.sale,m.bill,1,100,"selected",30))?
+    let customer = s.decision is .Consent | .Dispute
+    let authorize = s.decision is .Consent | .Approve
+    let error = 0u64
+    match s.input {
+        .Original => {}
+        .OtherLine | .Consumed => {
+            let q = if s.input == .OtherLine { reversal_request(m.sale,m.bill,2,1400,"other",20) }
+                else { reversal_request(m.sale,m.bill,1,100,"other",20) }
+            let competing = proposed_change(mut m.t,q)?
+            let _ = correct_as_reviewer(mut m.t,competing)?
+            // There is still room for 30, but it was reviewed against 100.
+            if s.input == .Consumed && authorize { error = 409 }
+        }
+        .Damaged => {
+            let damaged = m.bill.clone()
+            damaged.set("digest",digest("incorrect"))
+            m.t.data.rows.insert("site_bill/${m.bill.text("id")}",damaged)
+            if authorize { error = 409 }
+        }
+        .WrongOrigin | .ExtraEvidence => {
+            let stale = proposal.clone()
+            let link = stale.child("origin")
+            if s.input == .WrongOrigin { link.number("term_index",5) }
+            else { link.set("undeclared","fabricated") }
+            stale.put("origin",link)
+            m.t.data.rows.insert("billing_adjustment/${proposal.text("id")}",stale)
+            if authorize { error = 409 }
+        }
+        .Revoked => {
+            let _ = site_revoke(mut m.t,grant)?
+            if customer { error = 403 }
+        }
+    }
+    m.t.who = if customer { site_principal("account") } else { commerce_reviewer() }
+    let choice = match s.decision {
+        .Consent => "ACCEPT"
+        .Dispute => "DISPUTE"
+        .Approve => "APPROVE"
+        .Reject => "REJECT"
+    }
+    let q = adjustment_vote(proposal,choice)
+    q.set("idempotency_key","vote")
+    if error != 0 { return commerce_rejection(mut m.t,"DecideBillingAdjustment",q,error) }
+    let decision = decided_change(mut m.t,q)?
+    let encoded = std.json.encode(m.t.data)
+    m.t.data = std.json.decode<Partition>(encoded) ?? return false
+    if decided_change(mut m.t,q)?.ordered() != decision.ordered() || std.json.encode(m.t.data) != encoded { return false }
+    let expected = review_stage(AdjustmentReviewCase { decision:s.decision })
+    if decision.text("status") != expected || decision.has("proposed_by") == customer { return false }
+    if s.input is .Damaged | .WrongOrigin | .ExtraEvidence { return !authorize }
+    let remaining = if s.input == .Consumed { 80u64 } else if s.decision == .Approve { 70u64 } else { 100u64 }
+    let checked = resolved_line(mut m.t,m.bill,1)?
+    checked.num("remaining_minor") == remaining && checked.num("reversed_minor") == 100-remaining
+}
+
+impl verify.Named<ReversalDecisionStep> for ReversalDecisionModel {
+    fn action_name(_m: Self,a: ReversalDecisionStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ReversalDecisionCase,ReversalDecisionStep> for ReversalDecisionModel {
+    fn init(_m: Self,mut out: Vec<ReversalDecisionCase>) { out.push(ReversalDecisionCase {}) }
+    fn actions(_m: Self,_s: ReversalDecisionCase,mut out: Vec<ReversalDecisionStep>) {
+        for value in ReversalDecisionInput.values() { out.push(.Input(value)) }
+        for value in ReviewChoice.values() { out.push(.Decision(value)) }
+    }
+    fn step(_m: Self,s: ReversalDecisionCase,a: ReversalDecisionStep) -> Option<ReversalDecisionCase> {
+        let next = s
+        match a {
+            .Input(value) => next.input = value
+            .Decision(value) => next.decision = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReversalDecisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(reversal_decision_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ReversalDecision",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: authorization rechecks the actual source and live balance while disputes and rejection remain available" {
+    let spec = verify.spec<ReversalDecisionModel,ReversalDecisionCase,ReversalDecisionStep>(ReversalDecisionModel {})
+    let run = spec.try_explore(.{name:"ReversalDecision",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 308
+}
