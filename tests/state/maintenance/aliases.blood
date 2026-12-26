@@ -1,0 +1,112 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct BookedAliasesModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WindowAliasInterval { Preview, Future, Open, Closed, Cancelled, Company }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WindowAliasChange { MapCanonical, Reassign, Remove, Join, Unrelated, Same, Chain }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct BookedAliasCase {
+    priv interval: WindowAliasInterval = .Future
+    priv change: WindowAliasChange = .Reassign
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BookedAliasStep { Phase(WindowAliasInterval), Redirect(WindowAliasChange) }
+
+impl verify.Named<BookedAliasStep> for BookedAliasesModel {
+    fn action_name(_m: Self,a: BookedAliasStep) -> str { std.text.show(a) }
+}
+
+priv fn redirect_mapped_monitor(mut t: Tx,change: WindowAliasChange) -> Doc fails { Fault } {
+    if change == .Remove {
+        let q = field("alias_uri","db-alias")
+        q.set("expected_revision",t.get("alias","db-alias")?.require("revision")?)
+        return commit_test(mut t,.DeleteEntityAlias,q)?
+    }
+    let alias = if change is .Reassign | .Same { "db-alias" }
+        else if change is .MapCanonical | .Chain { "sid:database" } else { "urn:asset:other" }
+    let to = if change is .Same | .Join { "sid:database" } else { "sid:other" }
+    let patch = field("alias_uri",alias)
+    patch.set("canonical_sid_uri",to)
+    if alias == "db-alias" { patch.set("revision",t.get("alias",alias)?.require("revision")?) }
+    commit_test(mut t,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[patch]))?
+}
+
+priv fn pinned_alias_interval(mut t: Tx,s: BookedAliasCase) -> Doc fails { Fault } {
+    let site = site_fixture(mut t,"","equipment")?
+    let profile = monitor_definition(site,"storage","DECLARED")?
+    profile.set("resource_uri",if s.change == .MapCanonical { "sid:database" } else { "db-alias" })
+    let id = scoped_call(mut t,"RegisterMonitor",profile)?.child("monitor").require("id")?
+    let _ = demo_monitor(mut t,site,"other")?
+    if s.change != .MapCanonical { let _ = apply_mapping(mut t,"sid:database")? }
+    let draft = planned_repair(t,id)
+    if s.interval is .Future | .Company { draft.set("window_kind","CHANGE_FREEZE") }
+    if s.interval == .Company {
+        draft.remove("monitored_resources")
+        draft.toggle("tenant_wide",true)
+    }
+    if s.interval == .Preview { return reviewed_repair(mut t,draft)? }
+    let booked = book_repair(mut t,draft)?.child("maintenance_window")
+    if s.interval != .Future { t.now += 30 }
+    if s.interval == .Closed { t.now += 30 }
+    if s.interval == .Cancelled {
+        let _ = scoped_call(mut t,"CancelMaintenanceWindow",window_revision(booked))?
+    }
+    Doc {}
+}
+
+priv fn booked_alias_behavior(s: BookedAliasCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let preview = pinned_alias_interval(mut t,s)?
+    let before = std.json.encode(t.data)
+    let moving = s.change is .MapCanonical | .Reassign | .Remove | .Join
+    let blocked = moving && (s.interval is .Future | .Open)
+    let attempt = try redirect_mapped_monitor(mut t,s.change)
+    if blocked || s.change == .Chain {
+        let error = attempt.err() ?? return false
+        let code = if blocked { 409u16 } else { 400u16 }
+        return error.status == code && before == std.json.encode(t.data)
+    }
+    if attempt.is_err() { return false }
+    if s.interval == .Preview {
+        if moving { return unchanged_map_error(mut t,"UpsertMaintenanceWindow",preview,409) }
+        let _ = scoped_call(mut t,"UpsertMaintenanceWindow",preview)?
+    }
+    let rows = scoped_call(mut t,"ListMaintenanceWindows",Doc {})?.items("windows")
+    if rows.len() != 1 { return false }
+    if s.interval == .Company { return rows[0].flag("tenant_wide") }
+    rows[0].strings("resource_uris") == ["sid:database"]
+}
+
+impl verify.Model<BookedAliasCase,BookedAliasStep> for BookedAliasesModel {
+    fn init(_m: Self,mut out: Vec<BookedAliasCase>) { out.push(BookedAliasCase {}) }
+    fn actions(_m: Self,_s: BookedAliasCase,mut out: Vec<BookedAliasStep>) {
+        for phase in WindowAliasInterval.values() { out.push(.Phase(phase)) }
+        for change in WindowAliasChange.values() { out.push(.Redirect(change)) }
+    }
+    fn step(_m: Self,s: BookedAliasCase,a: BookedAliasStep) -> Option<BookedAliasCase> {
+        let next = s
+        match a {
+            .Phase(phase) => next.interval = phase
+            .Redirect(change) => next.change = change
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: BookedAliasCase,mut out: Vec<verify.FailureId>) {
+        if !(booked_alias_behavior(s) ?? false) {
+            out.push(verify.FailureId.invariant("identity during maintenance",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: targeted windows pin monitor identities while unrelated, closed and company-wide edits stay independent" {
+    let spec = verify.spec<BookedAliasesModel,BookedAliasCase,BookedAliasStep>(BookedAliasesModel {})
+    let run = spec.try_explore(.{name:"BookedAliases",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 42 && run.space.generated_edges() == 546
+}

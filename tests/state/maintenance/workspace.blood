@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WindowOfficeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WindowGesture { Book, Company, Unconfirmed, Changed, Expired, DifferentReviewer, NoCsrf, Cancel }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WindowOfficeCase {
+    priv person: MonitorActor = .Staff
+    priv gesture: WindowGesture = .Book
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WindowOfficeStep { Person(MonitorActor), Try(WindowGesture) }
+
+impl verify.Named<WindowOfficeStep> for WindowOfficeModel {
+    fn action_name(_m: Self,a: WindowOfficeStep) -> str { std.text.show(a) }
+}
+
+priv fn office_window_request(s: WindowOfficeCase,reviewer: str,id: str,csrf: str) -> str
+    needs { http.App } fails { Fault,std.Malformed } {
+    let fields = office_form(visit("$MAINTENANCE_HOME&id=$id&goal=new",reviewer).body_text()?,"prepare_window")?
+    let input = if s.gesture is .Company | .Unconfirmed {
+        "title=Freeze&starts_at=2027-01-15T08%3A02&ends_at=2027-01-15T09%3A00&window_kind=CHANGE_FREEZE&tenant_wide=on"
+    } else { window_form_input(id) }
+    let review = office_post(reviewer,"$fields&$input",MONITOR_PATH).body_text()?
+    let common = "tenant=acme&csrf=$csrf&action_key=decision&confirm=on"
+    if s.gesture == .Cancel {
+        let res = office_post(reviewer,window_commit_fields(review,input)?,MONITOR_PATH)
+        let path = res.header("Location") ?? fail missing("window location")
+        let detail = visit(path,reviewer).body_text()?
+        let key = hidden_value(office_window_cancel_form(detail)?,"id")?
+        return "$common&action=cancel_window&id=$key&version=1&reason=Site+closed"
+    }
+    let at = hidden_value(review,"reviewed_at")?
+    let token = hidden_value(review,"review_token")?
+    let values = if s.gesture == .Changed { input.replace("Test+cooling","Changed") } else { input }
+    let broad = if s.gesture == .Company { "&confirm_tenant_wide=on" } else { "" }
+    "$common&action=book_window&$values&reviewed_at=$at&review_token=$token$broad"
+}
+
+priv fn office_window_cancel_form(page: str) -> str fails { Fault } {
+    for form in page.split("<form") {
+        if form.contains("name='action' value='cancel_window'") { return form.clone() }
+    }
+    fail missing("cancellation form")
+}
+
+priv fn expected_window_status(s: WindowOfficeCase) -> u16 {
+    if (s.person is .Staff | .Client) || s.gesture == .NoCsrf { return 403 }
+    match s.gesture {
+        .Unconfirmed => 400
+        .Changed | .Expired | .DifferentReviewer => 409
+        _ => 303
+    }
+}
+
+priv fn check_office_booking(s: WindowOfficeCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
+    let server = monitor_office()?
+    let id = maintenance_office(server)?
+    provide { Web(server.clone()) } {
+        let name = match s.person { .Owner => TEST_OWNER, .Admin => "admin", .Staff => "staff", .Client => "client" }
+        let actor = office_login(name)?
+        let other = if s.person == .Admin { TEST_OWNER } else { "admin" }
+        let reviewer = if (s.person is .Staff | .Client) || s.gesture == .DifferentReviewer { office_login(other)? } else { actor.clone() }
+        let queue = visit("/app/queue?tenant=acme",actor).body_text()?
+        let csrf = if s.gesture == .NoCsrf { "" } else { hidden_value(queue,"csrf")? }
+        let action = office_window_request(s,reviewer,id,csrf)?
+        if s.gesture == .Expired { std.sim.ClockCtrl.advance(600000000000) }
+        let expected = expected_window_status(s)
+        let reply = office_post(actor,action,MONITOR_PATH)
+        if reply.status != expected { return false }
+        let retry = office_post(actor,action,MONITOR_PATH)
+        if retry.status != expected || retry.header("Location") != reply.header("Location") { return false }
+        let rows = test_owner(server,.ListMaintenanceWindows,Doc {})?.items("windows")
+        if expected != 303 && s.gesture != .Cancel { return rows.is_empty() }
+        if rows.len() != 1 { return false }
+        let cancelled = expected == 303 && s.gesture == .Cancel
+        rows[0].has("cancelled_at") == cancelled && rows[0].flag("tenant_wide") == (s.gesture == .Company) &&
+            rows[0].num("version") == (if cancelled { 2u64 } else { 1u64 })
+    }
+}
+
+priv fn office_booking_matches(s: WindowOfficeCase) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(823)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        check_office_booking(s) ?? false
+    }
+}
+
+impl verify.Model<WindowOfficeCase,WindowOfficeStep> for WindowOfficeModel {
+    fn init(_m: Self,mut out: Vec<WindowOfficeCase>) { out.push(WindowOfficeCase {}) }
+    fn actions(_m: Self,_s: WindowOfficeCase,mut out: Vec<WindowOfficeStep>) {
+        for actor in MonitorActor.values() { out.push(.Person(actor)) }
+        for gesture in WindowGesture.values() { out.push(.Try(gesture)) }
+    }
+    fn step(_m: Self,s: WindowOfficeCase,a: WindowOfficeStep) -> Option<WindowOfficeCase> {
+        let next = s
+        match a {
+            .Person(actor) => next.person = actor
+            .Try(gesture) => next.gesture = gesture
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WindowOfficeCase,mut out: Vec<verify.FailureId>) {
+        if !office_booking_matches(s) {
+            out.push(verify.FailureId.invariant("maintenance review, role and replay",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: maintenance forms bind the signed scope to the reviewer and require explicit confirmation" {
+    let spec = verify.spec<WindowOfficeModel,WindowOfficeCase,WindowOfficeStep>(WindowOfficeModel {})
+    let run = spec.try_explore(.{name:"WindowOffice",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 384
+}
