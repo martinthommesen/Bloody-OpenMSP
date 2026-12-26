@@ -1,0 +1,120 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SharedConsentModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyVote { Current, Replay, OtherToken, WrongVersion, WrongTarget, SamePerson, Provider, Operator, Worker, UnknownParty, Expired, SuspendedSource, Withdrawn, HostChanged, SourceProfile }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SharedConsentCase {
+    priv change: SupplyVote = .Current
+    priv reject: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SharedConsentStep { Reject, Restart, Edit(SupplyVote) }
+
+impl verify.Named<SharedConsentStep> for SharedConsentModel {
+    fn action_name(_m: Self,a: SharedConsentStep) -> str { std.text.show(a) }
+}
+
+
+priv fn private_connection(s: SharedConsentCase) -> bool fails { Fault } {
+    let host = signal_host()
+    let site = site_fixture(mut host,"","supplier")?
+    let monitor = map_monitor(mut host,site,"private-source")?
+    let resource = map_resource(mut host,site,"grid",monitor)?
+    let offer = share_offer(mut host,resource,"west")?
+    let t = signal_receiver(host,"west")
+    let target = customer_inlet(mut t)?
+    let offers = open_offers(mut t)?
+    if offers.len() != 1 { return false }
+    let q = offer_review(offers[0],target,!s.reject)?
+    q.set("idempotency_key","consent-1")
+    match s.change {
+        .Current | .Replay => {}
+        .OtherToken => q.set("review_token","other")
+        .WrongVersion => q.number("expected_version",3)
+        .WrongTarget => q.set("resource_id",resource.require("id")?)
+        .SamePerson => t.who.actor = "desk-owner"
+        .Provider => t.who = supply_owner()
+        .Operator => t.who.role = .Operator
+        .Worker => t.who.role = .Worker
+        .UnknownParty => t = signal_receiver(host,"east")
+        .Expired => t.now += 3600
+        .SuspendedSource => {
+            let company = host.settings()?
+            company.set("status","SUSPENDED")
+            t.directory.rows.insert("tenant/acme",company)
+        }
+        .Withdrawn => {
+            host.who = supply_owner()
+            let _ = scoped_call(mut host,"RevokeSharedOffer",connection_revoke(offer))?
+            apply_directory(mut t,host)
+        }
+        .HostChanged => {
+            let edit = map_edit(resource)?
+            edit.set("name","Alternate feed")
+            let _ = scoped_call(mut host,"UpdateServiceResource",edit)?
+            apply_directory(mut t,host)
+        }
+        .SourceProfile => {
+            let revision = field("monitor_id",monitor)
+            revision.number("expected_version",1)
+            revision.set("name","Replacement probe")
+            revision.set("reason","Calibration")
+            let _ = scoped_call(mut host,"UpdateMonitor",revision)?
+            apply_directory(mut t,host)
+        }
+    }
+    if s.restart {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? return false
+    }
+    let saved = std.json.encode(t.data)
+    let registry = std.json.encode(t.directory)
+    let result = try scoped_call(mut t,"DecideSharedOffer",q)
+    let authorized = (s.change is .Current | .Replay) || (s.reject && s.change == .SuspendedSource)
+    if !authorized { return result.is_err() && std.json.encode(t.data) == saved && std.json.encode(t.directory) == registry }
+    let .Ok(response) = result else { return false }
+    if s.change == .Replay {
+        let seq = t.seq()
+        let journal = t.directory.journal.len()
+        let duplicate = scoped_call(mut t,"DecideSharedOffer",q)?
+        if t.seq() != seq || t.directory.journal.len() != journal || duplicate.ordered() != response.ordered() { return false }
+        q.set("idempotency_key","repeat-change")
+        if (try scoped_call(mut t,"DecideSharedOffer",q)).is_ok() { return false }
+    }
+    let expected = if s.reject { "REJECTED" } else { "ACCEPTED" }
+    response.child("offer").text("status") == expected && connected_inlet(t,target.require("id")?)? != s.reject
+}
+
+impl verify.Model<SharedConsentCase,SharedConsentStep> for SharedConsentModel {
+    fn init(_m: Self,mut out: Vec<SharedConsentCase>) { out.push(SharedConsentCase {}) }
+    fn actions(_m: Self,_s: SharedConsentCase,mut out: Vec<SharedConsentStep>) {
+        out.push(.Reject)
+        out.push(.Restart)
+        for change in SupplyVote.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SharedConsentCase,a: SharedConsentStep) -> Option<SharedConsentCase> {
+        let next = s
+        match a {
+            .Reject => next.reject = !s.reject
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SharedConsentCase,mut errors: Vec<verify.FailureId>) {
+        if !(private_connection(s) ?? false) { errors.push(verify.FailureId.invariant("SharedConsent",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: sharing requires two companies, a fresh independent vote and explicit current scope" {
+    let spec = verify.spec<SharedConsentModel,SharedConsentCase,SharedConsentStep>(SharedConsentModel {})
+    let run = spec.try_explore(.{ name:"SharedConsent",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 1020
+}
