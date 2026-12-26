@@ -30,9 +30,11 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 ## Read a collection
 
-Use the [partition methods](../kernel/state.blood) after checking the caller's scope. `t.get(kind,id)` looks up a known ID. `t.find(kind,key,value)` returns the first matching record. `t.select(kind) { row => … }` visits the collection in insertion order and copies only matches. Its predicate borrows each record and can propagate a failure. Use `t.all(kind)` when the caller needs the whole snapshot, such as a sweep that changes the collection.
+Use the [partition methods](../kernel/state.blood) after checking the caller's scope. `t.get(kind,id)` looks up a known ID. `t.find(kind,key,value)` returns the first matching record. `t.select(kind) { row => … }` visits the collection in map order and copies only matches. Its predicate borrows each record and can propagate a failure. Use `t.all(kind)` when the caller needs the whole snapshot, such as a sweep that changes the collection.
 
-A selection is independent of the stored records. Sort before paging when a command promises a specific order. Editing a selected document alone leaves the partition unchanged. Use the domain's write path to check the revision, maintain indexes and journal the change.
+Use `t.data.visit(kind) { row => … }` to compute a total or a projection without copying source records. A failed visitor stops the scan. Discard any partial results it produced.
+
+A selection is independent of the stored records. Removing a key can move the last entry into its slot. Sort before paging when a command promises a specific order. Editing a selected document alone leaves the partition unchanged. Use the domain's write path to check the revision, maintain indexes and journal the change.
 
 ## Storage protection
 
