@@ -35,7 +35,7 @@ A query may contain up to 1,024 UTF-8 bytes. Search defaults to 20 results for o
 
 Ranking scans up to 1,024 visible entries with up to 8 MiB of combined title and body text. A larger search returns a validation error. Narrow it with `entry_kind` or page through `ListKnowledgeEntries`. Opening the local store and checking row eligibility still depends on the entire collection. Combining marks, scripts without spaces and synonyms can lower recall. No Unicode normalization, generative answer or learned embedding is involved.
 
-## Review an article before sharing
+## Write and edit an article
 
 Staff can write `runbook`, `known_error`, `faq` and `postmortem` entries. The limits are 1,024 UTF-8 bytes for the title and 256 KiB for the Markdown body before and after tokenization. The workspace also limits form input. Use `knowledge_entry_id` and `expected_version` when editing or deleting. New entries default to `TENANT_INTERNAL`. An edit retains omitted visibility and article links. It checks current access to any source work item again.
 
@@ -47,11 +47,33 @@ Staff can write `runbook`, `known_error`, `faq` and `postmortem` entries. The li
 
 To detach a source ticket, include `"source_work_item_id": null` with the article ID, current `expected_version` and edited content. The editor must still be able to read the linked ticket. Omitting the field preserves the link. An empty string is invalid. Replace the link with another visible ticket ID or clear the service list separately with `"related_cfs_uris": []`. A stale edit leaves the article unchanged.
 
+## Share a reviewed copy
+
+In **Knowledge**, open a local runbook or postmortem as the owner. Choose **Review for provider sharing**. Edit the proposed title and instructions, check the audience and confirm you removed private information. Choose **Share runbook**. A new page opens for the shared copy. A stale source needs a fresh review.
+
+To perform the review through the API, follow these steps.
+
 1. As the owner, use `GetKnowledgeEntry` on a local runbook or postmortem. Inspect `provider_draft` alongside the source. It replaces some lines containing private references with `[redacted]`.
 2. Manually remove customer names, infrastructure details, identifiers and secrets. The guard recognizes some markers such as `@`, `[subject:`, `{{pii:` and bearer tokens. A passing guard cannot establish that the text is safe.
 3. Send `PromoteKnowledgeEntry` with the source `tenant_id`, `knowledge_entry_id`, `expected_source_version`, reviewed `sanitized_title` and `sanitized_body_markdown`, and a fresh `idempotency_key`. A changed source version requires a new review.
 
-The provider receives an independent `provider_shared_runbook` marked `approved_for_sharing` and visible only to the `MSP_INTERNAL` audience. The source tenant keeps the promotion record. The shared body has no automatic link to the local work item or services. Editing or deleting the source leaves this copy in place. The tenant commands cannot edit or withdraw it. Use only content approved for ongoing provider access. Existing copies without the approval marker stay hidden. Start with a fresh private store or re-review and promote the original local article.
+The provider receives an independent `provider_shared_runbook` marked `approved_for_sharing` and visible only to the `MSP_INTERNAL` audience. The source tenant keeps the promotion record. The shared body has no automatic link to the local work item or services. Editing or deleting the source leaves this copy in place. Existing copies without the approval marker stay hidden.
+
+## Withdraw a shared runbook
+
+As the owner, open the shared copy in **Knowledge** from any active organization. Choose **Withdraw shared runbook**, enter a brief reason without private details, confirm the scope and select **Confirm withdrawal**. The command still works if the original article is gone or its organization is suspended.
+
+For the CLI, use the shared copy's ID and version from the publication response or the article detail. The command addresses the provider library directly. Omit all tenant and source selectors.
+
+```sh
+./openmsp call WithdrawSharedKnowledgeEntry '{"knowledge_entry_id":"<shared-copy-id>","expected_version":1,"reason":"Superseded procedure","idempotency_key":"withdraw-review-1"}'
+```
+
+The version must be a positive integer. The reason must contain 1–512 UTF-8 bytes after trimming. Reuse the key only for the same request. A successful response includes `withdrawn: true`, the new version and an audit seal. An owner retry with the same key returns the original response. A changed payload conflicts.
+
+Withdrawal removes the shared content from article links, lists, search and new citations across organizations. Existing local articles, other publications and text already delivered to a reader are unaffected. The provider retains the publication ID, version, digest, actor, time and reason in its encrypted audit record. Tenant readers receive none of that evidence.
+
+A retry of the original promotion after withdrawal returns a conflict. To publish again, review an available source and use a fresh key. The new publication receives a different ID.
 
 ## Confirm a recommendation
 
@@ -86,14 +108,14 @@ A tie, recognized problem report, negation, removal request or absent match sugg
 
 ## Verify or change the implementation
 
-[Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence. The [command dispatcher](../domains/knowledge.blood) delegates article eligibility to [articles](../domains/knowledge/articles.blood), publication to [publication](../domains/knowledge/publication.blood), text and offsets to [features](../domains/knowledge/features.blood), scoring to [retrieval](../domains/knowledge/retrieval.blood) and selection to [intent](../domains/knowledge/intent.blood). Keep article visibility ahead of every scoring channel. Never pass a search score to order admission.
+[Reference OpenMSP search](https://github.com/martinthommesen/openmsp/blob/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba/internal/server/knowledge_search.go) can combine full-text retrieval with an embedding provider. This local implementation uses exact word and spelling evidence. The [command dispatcher](../domains/knowledge.blood) delegates article eligibility to [articles](../domains/knowledge/articles.blood), publication to [publication](../domains/knowledge/publication.blood), withdrawal to [withdrawal](../domains/knowledge/withdrawal.blood), text and offsets to [features](../domains/knowledge/features.blood), scoring to [retrieval](../domains/knowledge/retrieval.blood) and selection to [intent](../domains/knowledge/intent.blood). Keep article visibility ahead of every scoring channel. Never pass a search score to order admission.
 
 After [setting up Blood](../README.md#build), run the focused native tests and [state checks](verification.md).
 
 ```sh
 blood check --all-errors
 blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/knowledge tests/state/knowledge_*.blood tests/workspace/article.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/knowledge tests/state/knowledge_*.blood tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
 ```
 
 The models call the production commands, require exhaustive `Proved` verdicts and assert exact counts for their finite inputs.
@@ -102,6 +124,8 @@ The models call the production commands, require exhaustive `Proved` verdicts an
 | --- | --- | ---: | ---: |
 | [ArticleBoundary](../tests/state/knowledge_access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
 | [ArticlePublication](../tests/state/knowledge_publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
+| [Withdrawal](../tests/state/knowledge_withdrawal.blood) | Sixteen command and record conditions × two source states. Withdrawal requires a reviewed provider copy. Only a fresh promotion can publish another copy. | 32 | 544 |
+| [RunbookReview](../tests/state/knowledge_review.blood) | Two workspace actions × six review variants. Only complete, explicit owner confirmation at the current revision changes the provider library. | 12 | 84 |
 | [ArticleRanking](../tests/state/knowledge_ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
 | [RetrievalBoundary](../tests/state/knowledge_settings.blood) | Ten request shapes × two commands. Both validate settings without changing data. | 20 | 220 |
 | [Recommendation](../tests/state/knowledge_intent.blood) | Ten offering states × four utterances × five confirmation cases. Only a current, supported, unambiguous choice accepts valid pinned input. | 200 | 3,600 |
