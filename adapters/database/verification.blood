@@ -1,0 +1,106 @@
+namespace openmsp
+
+priv fn verification_checkpoint(args: Vec<str>) -> str fails { Fault } {
+    if args.len() == 1 { return "" }
+    if args.len() != 3 || args[1] != "--expect" || !digest_text(args[2]) {
+        fail invalid("verify-store accepts --expect followed by a trusted 64-character lowercase snapshot ID")
+    }
+    args[2].clone()
+}
+
+/// Enumerate only identifiers up front. Load one complete company and
+/// at most one of its receipt pages at a time in the same read snapshot.
+priv fn stored_partitions(mut db: bsqlite.Database) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let list = db.query("SELECT id FROM tenants ORDER BY id")?
+    let ids: Vec<str> = []
+    for i in 0..list.len() {
+        let .Some(.Text(bytes)) = list.cell(i,0) else { fail conflict("invalid partition identity") }
+        let id = std.text.from_utf8_slice(bytes) ?? fail conflict("invalid partition text")
+        if id != "_provider" && !valid_slug(id) { fail conflict("invalid partition identity") }
+        if i > 0 && ids[i-1] == id { fail conflict("duplicate partition identity") }
+        ids.push(move id)
+    }
+    if !ids.contains("_provider") { fail conflict("missing company directory") }
+    ids
+}
+
+priv fn verify_page_counts(mut db: bsqlite.Database,report: StoreInspection) needs { std.sys.Fs }
+    fails { bsqlite.Error,Fault } {
+    let segments = db.query("SELECT COUNT(*) FROM journal_segments")?
+    let pages = db.query("SELECT COUNT(*) FROM receipt_pages")?
+    let .Some(.Int(s)) = segments.cell(0,0) else { fail conflict("missing journal count") }
+    let .Some(.Int(p)) = pages.cell(0,0) else { fail conflict("missing page count") }
+    if s < 0 || s.to_u64() != report.journal_segments { fail conflict("unreferenced journal segments") }
+    if p < 0 || p.to_u64() != report.receipt_pages { fail conflict("unreferenced receipt pages") }
+}
+
+priv fn inspect_pages(mut db: bsqlite.Database,t: Tx,mut report: StoreInspection)
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    for slot in t.data.receipt_pages.keys_view() {
+        let expected = t.data.receipt_pages.get_view(slot) ?? fail conflict("receipt revision missing")
+        let pin = ReceiptPin { slot:slot.clone(),revision:expected.clone() }
+        let page = read_closed_page(mut db,t.secret,t.tenant,pin)?
+        for receipt in page.values_view() {
+            if !digest_text(receipt.fingerprint) { fail conflict("invalid receipt fingerprint") }
+        }
+        report.receipts += page.len()
+        report.receipt_pages += 1
+    }
+}
+
+priv fn inspect_snapshot(mut db: bsqlite.Database,secret: str) -> StoreInspection
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let ids = stored_partitions(mut db)?
+    let report = StoreInspection { format:FORMAT }
+    let owner = Principal { actor:"local",tenant:"*",role:.Owner }
+    let parts: Vec<str> = [FORMAT]
+    for id in ids {
+        let text = partition_text(mut db,id)? ?? fail conflict("missing stored partition")
+        // The active seal binds the archived journal head and the exact
+        // revision of every occupied receipt slot, including receipt-only writes.
+        parts.push(encode_parts([id.clone(),digest(text)]))
+        let data = open_partition(mut db,secret,id,.Complete,text)?
+        let t = Tx { tenant:id.clone(),op:.VerifyAuditChain,who:owner.clone(),secret:secret.clone(),now:0,data:move data }
+        if id == "_provider" {
+            for name in ids {
+                if name != id && !t.data.rows.contains("tenant/$name") { fail conflict("partition missing from directory") }
+            }
+        }
+        let verified = inspect_partition(t)?
+        report.partitions += 1
+        report.rows += t.data.rows.len()
+        report.profiles += verified.profiles
+        report.anchors += verified.anchors
+        report.journal_entries += t.seq()
+        report.journal_segments += t.seq()/JOURNAL_SEGMENT_SIZE
+        inspect_pages(mut db,t,mut report)?
+    }
+    verify_page_counts(mut db,report)?
+    report.snapshot_id = digest(encode_parts(parts))
+    report
+}
+
+priv fn read_store_snapshot(path: str,secret: str) -> StoreInspection
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    if !store_exists(path)? { fail missing("database") }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = bsqlite.Database.open_with_key(path,key)?
+    defer bsqlite.Database.close(move db)
+    begin_partition_access(mut db,false,true)?
+    let result = inspect_snapshot(mut db,secret)?
+    let _ = db.exec("COMMIT")?
+    result
+}
+
+priv fn inspect_store(path: str,secret: str,checkpoint: str) -> StoreInspection
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let result = read_store_snapshot(path,secret) catch {
+        bsqlite.Error.Busy => fail conflict("database busy, retry verification")
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail conflict("could not read a complete database snapshot")
+    }
+    if !checkpoint.is_empty() && !std.crypto.ct_eq(checkpoint,result.snapshot_id) {
+        fail conflict("store does not match the expected snapshot")
+    }
+    result
+}
