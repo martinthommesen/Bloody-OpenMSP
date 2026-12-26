@@ -1,0 +1,170 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum HelpStep { Ask, Choose, Review, Revise, Ticket }
+
+priv struct HelpInput {
+    priv step: HelpStep
+    priv question: str
+    priv action_key: str
+    priv selection: Option<ConfirmedSelection> = .None
+}
+
+@derive(std.Json)
+priv struct HelpCitation {
+    priv id: str
+    priv title: str
+    priv version: u64
+    priv snippet_md: str
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum HelpKind { ServiceOrder, TroubleTicket }
+
+@derive(std.Json)
+priv struct HelpReply {
+    priv recommended_work_item_kind: HelpKind
+    priv cited_knowledge: Vec<HelpCitation>
+    priv recommended_blueprint_id: str = ""
+    priv expected_spec_digest: str = ""
+    priv remaining_required_fields: Vec<str> = []
+    priv catalog_request: Option<CatalogRequest> = .None
+}
+
+priv fn help_input(form: Doc) -> HelpInput fails { Fault } {
+    let step = form.read<HelpStep>("action")?
+    let selected = step is .Choose | .Review | .Revise
+    for name in form.fields.keys_view() {
+        if among(name,"action tenant csrf action_key question") { continue }
+        if selected && among(name,"id revision") { continue }
+        if (step is .Review | .Revise) && name.starts_with("field.") { continue }
+        fail invalid("Unexpected help form field.")
+    }
+    let question = form.read<str>("question")?
+    let key = form.require("action_key")?
+    if key.len() > 200 { fail invalid("Invalid form key.") }
+    let input = HelpInput { step,question,action_key:key }
+    if selected {
+        input.selection = .Some(ConfirmedSelection {
+            blueprint_id:form.require("id")?,
+            expected_spec_digest:form.require("revision")?,
+            values:field_values(form)?
+        })
+    }
+    input
+}
+
+priv fn pinned_offering(s: Server,c: ViewContext,id: str,pin: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let spec = visible_offering(s,c,id) catch {
+        fault => {
+            if fault.status == 404 { fail conflict("The suggested service changed. Check it again.") }
+            fail fault
+        }
+    }
+    if digest(spec.ordered()) != pin { fail conflict("The service changed. Check it again.") }
+    spec
+}
+
+/// Form controls can carry a placeholder. Convert that input to the
+/// explicit values expected by RouteConversationalIntent at the pinned revision.
+priv fn help_values(s: Server,c: ViewContext,choice: ConfirmedSelection) -> ConfirmedSelection
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if choice.values.is_empty() { return choice.clone() }
+    let spec = pinned_offering(s,c,choice.blueprint_id,choice.expected_spec_digest)?
+    let props = parse(spec.require("json_schema")?)?.read<Doc>("properties")?
+    let values = Map.new<str,str>()
+    for key in choice.values.keys_view() {
+        let text = choice.values.get(key) ?? fail invalid("Missing catalog field.")
+        if text == unselected_value(props.read<Doc>(key)?)? { continue }
+        values.insert(key.clone(),text.clone())
+    }
+    ConfirmedSelection {
+        blueprint_id:choice.blueprint_id.clone(),expected_spec_digest:choice.expected_spec_digest.clone(),values
+    }
+}
+
+priv fn help_lookup(s: Server,c: ViewContext,input: HelpInput) -> HelpReply
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let query = field("user_utterance",input.question)
+    if input.selection is .Some(selection) { query.put("confirmed_selection",selection) }
+    let raw = browse(s,c,.RouteConversationalIntent,query)?
+    std.json.decode<HelpReply>(raw.ordered()) ?? fail conflict("The suggestion could not be read. Ask again.")
+}
+
+/// The suggestion and the form schema come from separate authorized reads.
+/// A new revision or an intervening override invalidates the whole selection.
+priv fn help_service(s: Server,c: ViewContext,input: HelpInput,reply: HelpReply) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let id = reply.recommended_blueprint_id
+    let pin = reply.expected_spec_digest
+    if input.selection is .Some(choice) && (choice.blueprint_id != id || choice.expected_spec_digest != pin) {
+        fail conflict("The suggested service changed. Check it again.")
+    }
+    pinned_offering(s,c,id,pin)?
+}
+
+priv fn help_result(s: Server,c: ViewContext,form: HelpInput) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if form.step == .Ticket { return workspace_document(c,new_work(s,c,form.question)?) }
+    let input = form.clone()
+    if form.selection is .Some(choice) { input.selection = .Some(help_values(s,c,choice)?) }
+    let error = ""
+    let reply = help_lookup(s,c,input) catch {
+        problem => {
+            if input.step != .Review || problem.status != 400 { fail problem }
+            // Keep the entered text for correction only after checking the
+            // same choice again without any of the rejected values.
+            error = problem.message.clone()
+            let retry = input.clone()
+            let choice = input.selection ?? fail problem
+            retry.selection = .Some(ConfirmedSelection {
+                blueprint_id:choice.blueprint_id,expected_spec_digest:choice.expected_spec_digest,values:Map.new()
+            })
+            help_lookup(s,c,retry)?
+        }
+    }
+    let links = help_sources(c,reply.cited_knowledge)
+    let body = match reply.recommended_work_item_kind {
+        .TroubleTicket => {
+            if input.selection.is_some() { fail conflict("The suggested service changed. Check it again.") }
+            help_page(c,input.question,"Get support",html"<p>We couldn’t match a single service. You can describe the issue in a ticket.</p>",links)
+        }
+        .ServiceOrder => {
+            let spec = help_service(s,c,input,reply)?
+            service_guidance(c,input,reply,spec,error,links)?
+        }
+    }
+    workspace_document(c,body,if error.is_empty() { 200 } else { 400 })
+}
+
+/// Every step here is read-only. A replay of the same review must render the
+/// same action key for the ordinary catalog or ticket submission.
+priv fn help_submit(s: Server,c: ViewContext) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let input = help_input(c.query)?
+    let next = c.clone()
+    next.action_key = input.action_key.clone()
+    next.query = Doc {}
+    if input.question.trim().is_empty() || input.question.len() > RETRIEVAL_QUERY_BYTES {
+        let hint = if input.question.trim().is_empty() { "Describe what you need help with." } else {
+            "Your question uses ${input.question.len()} bytes. Shorten it to $RETRIEVAL_QUERY_BYTES UTF-8 bytes."
+        }
+        // Allow the longest text a browser can send at this character limit
+        // without echoing a much larger form assembled by another client.
+        let text = if input.question.len() <= 4 * RETRIEVAL_QUERY_BYTES { input.question.clone() } else { "" }
+        return workspace_document(next,help_start(next,text,hint),400)
+    }
+    input.question = input.question.trim()
+    help_result(s,next,input) catch {
+        problem => {
+            if !(problem.status is 400 | 404 | 409) { fail problem }
+            let hint = if problem.status == 400 { problem.message.clone() } else {
+                "This suggestion has changed or is no longer available. Check again or draft a ticket."
+            }
+            workspace_document(next,help_start(next,input.question,hint),problem.status.to_u16())
+        }
+    }
+}

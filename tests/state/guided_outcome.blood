@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HelpOutcome { Service, Ticket, NoFields, Stale, Withdrawn, RetryAfterWithdrawal }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SampleGuide {
+    priv outcome: HelpOutcome = .Service
+    priv operator: bool = false
+    priv repeat: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SampleGesture { Role, Again, Select(HelpOutcome) }
+
+@derive(Copy)
+priv struct GuidedOutcomeModel {}
+
+impl verify.Named<SampleGesture> for GuidedOutcomeModel {
+    fn action_name(_m: Self,a: SampleGesture) -> str { std.text.show(a) }
+}
+
+priv fn disable_sample(s: Server) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let policy = parse(r#"{"blueprint_key":"analytics.access","compatible_major_version":1,"enabled":false}"#)?
+    let _ = sample_command(s,.ApplyTenantBlueprintOverride,policy)?
+}
+
+priv fn guided_completion(s: Server,check: SampleGuide) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,http.App } fails { Fault,std.Malformed } {
+    let identity = if check.operator { "operator" } else { "requester" }
+    let cookie = form_cookie(http.call_req(form_request("/login","persona=$identity")))?
+    let start = help_session(cookie)?
+    let input = if check.outcome == .NoFields { "&question=New+starter+setup" } else { "&question=I+need+access+to+analytics" }
+    let suggestion = help_transition(cookie,start,"ask",input)?
+    if check.outcome != .NoFields && !suggestion.contains("Analytics access guide") { return false }
+    let target = "/app/catalog"
+    let body = ""
+    let accepted: u16 = 303
+    if check.outcome == .Ticket {
+        let ticket = help_transition(cookie,suggestion,"ticket")?
+        target = "/app/new"
+        body = help_payload(ticket,"create")?
+        body.push("&title=Analytics+help&description_md=Please+review&priority=3")
+        if check.operator { body.push("&visibility=PUBLIC_REQUESTER") }
+    } else {
+        let chosen = help_transition(cookie,suggestion,"choose")?
+        let ready = if check.outcome == .NoFields { chosen.clone() } else {
+            if help_choice(chosen,"View reports") || help_choice(chosen,"Create reports") { return false }
+            help_transition(cookie,chosen,"review","&field.access=View+reports")?
+        }
+        body = help_payload(ready,"order")?
+        if check.outcome == .Stale {
+            let settings = parse(r#"{"blueprint_key":"analytics.access","compatible_major_version":1,"enabled":true}"#)?
+            let _ = sample_command(s,.ApplyTenantBlueprintOverride,settings)?
+            accepted = 409
+        }
+        if check.outcome == .Withdrawn { disable_sample(s)?; accepted = 404 }
+    }
+    let before = sample_command(s,.ListWorkItems,Doc {})?.items("work_items").len()
+    if before != scenarios().len() { return false }
+    let first = http.call_req(form_request(target,body,cookie))
+    if first.status != accepted { return false }
+    if check.outcome == .RetryAfterWithdrawal { disable_sample(s)? }
+    if check.repeat {
+        let repeated = http.call_req(form_request(target,body,cookie))
+        if repeated.header("Location") != first.header("Location") || repeated.status != first.status { return false }
+    }
+    let after = sample_command(s,.ListWorkItems,Doc {})?.items("work_items")
+    if accepted != 303 { return after.len() == before }
+    let location = first.header("Location") ?? return false
+    let receipt = visit(location,cookie)
+    if after.len() != before+1 || receipt.status != 200 { return false }
+    let page = receipt.body_text()?
+    match check.outcome {
+        .Ticket => page.contains("Analytics help") && page.contains("Please review")
+        .NoFields => page.contains("New starter setup")
+        .Service | .RetryAfterWithdrawal => page.contains("Access to analytics workspace")
+        .Stale | .Withdrawn => false
+    }
+}
+
+priv fn guided_sample(check: SampleGuide) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = Server { path:"/sample/help.db",secret:STORE_TEST_KEY,keys:Map.new(),workspace:WorkspaceSettings { demo:true } }
+    seed_demo(s)?
+    provide { Web(s.clone()) } { guided_completion(s,check)? }
+}
+
+impl verify.Model<SampleGuide,SampleGesture> for GuidedOutcomeModel {
+    fn init(_m: Self,mut out: Vec<SampleGuide>) { out.push(SampleGuide {}) }
+    fn actions(_m: Self,_s: SampleGuide,mut out: Vec<SampleGesture>) {
+        out.push(.Role)
+        out.push(.Again)
+        for item in HelpOutcome.values() { out.push(.Select(item)) }
+    }
+    fn step(_m: Self,s: SampleGuide,a: SampleGesture) -> Option<SampleGuide> {
+        let next = s
+        match a {
+            .Role => next.operator = !s.operator
+            .Again => next.repeat = !s.repeat
+            .Select(item) => next.outcome = item
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SampleGuide,mut failures: Vec<verify.FailureId>) {
+        let valid = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            guided_sample(s) ?? false
+        }
+        if !valid { failures.push(verify.FailureId.invariant("GuidedOutcome",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: the sample guide opens an ordinary order or ticket once and rejects a stale first submission" {
+    let spec = verify.spec<GuidedOutcomeModel,SampleGuide,SampleGesture>(GuidedOutcomeModel {})
+    let run = spec.try_explore(.{ name:"GuidedOutcome",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}

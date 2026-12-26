@@ -1,0 +1,275 @@
+namespace openmsp
+
+priv const HELP_PATH: str = "/app/help"
+priv const HELP_QUERY: str = "&question=I+need+a+Kubernetes+namespace+in+production."
+priv const HELP_VALUES: str = "&field.environment=staging&field.quantity=9007199254740993&field.logs=false"
+
+priv fn help_fragment(page: str,action: str) -> str fails { Fault } {
+    for part in page.split("<form") {
+        let form = part.split("</form>")[0].clone()
+        if form.contains("name='action' value='$action'") { return form }
+    }
+    fail missing("$action form")
+}
+
+/// Submit the hidden values rendered for this action, including escaped
+/// questions, revision pins and the exact strings reviewed for an order.
+priv fn help_payload(page: str,action: str) -> str fails { Fault } {
+    let fragment = help_fragment(page,action)?
+    let fields = fragment.split("<input type='hidden' name='")
+    let encoded = ""
+    for i in 1..fields.len() {
+        let pair = fields[i].split("' value='")
+        let name = html.decode_entities(pair[0])
+        let tail = pair.get(1) ?? fail missing("hidden value")
+        let text = html.decode_entities(tail.split("'")[0])
+        if !encoded.is_empty() { encoded.push("&") }
+        std.url.encode_component(mut encoded,name)
+        encoded.push("=")
+        std.url.encode_component(mut encoded,text)
+    }
+    encoded
+}
+
+priv fn help_transition(cookie: str,page: str,action: str,values: str = "",expected: u16 = 200) -> str
+    needs { http.App } fails { Fault,std.Malformed } {
+    let fields = help_payload(page,action)?
+    let response = http.call_req(form_request(HELP_PATH,"$fields$values",cookie))
+    if response.status != expected { fail conflict("$action returned ${response.status}") }
+    response.body_text()?
+}
+
+priv fn help_session(cookie: str) -> str needs { http.App } fails { Fault,std.Malformed } {
+    let start = visit(HELP_PATH,cookie)
+    if start.status != 200 { fail missing("Get help") }
+    start.body_text()?
+}
+
+priv fn help_choice(markup: str,key: str) -> bool {
+    for part in markup.split("<option ") {
+        let attributes = part.split(">")[0]
+        if attributes.contains("value=\"$key\"") && attributes.contains("selected") { return true }
+    }
+    false
+}
+
+test "a requester chooses a service, completes a partial form, edits a draft and submits the exact reviewed order once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-order")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("review.db")?)?
+        let spec = test_owner(s,.ApplyBlueprint,namespace_offering())?.child("blueprint")
+        let article = article_input("Namespace checklist","Kubernetes <check> the quota first.")
+        let id = test_owner(s,.UpsertKnowledgeEntry,article)?.require("knowledge_entry_id")?
+        let private_item = article_input("Private namespace notes","Kubernetes access list","TENANT_INTERNAL")
+        let _ = test_owner(s,.UpsertKnowledgeEntry,private_item)?
+        let baseline = current_orders(s)?.ordered()
+        provide { Web(s.clone()) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            let queue = visit("/app/queue",cookie).body_text()?
+            assert queue.contains("Get help") && queue.contains("New request")
+            let start = help_session(cookie)?
+            assert start.contains("Find help") && !start.contains("Publish article")
+            let suggestion = help_transition(cookie,start,"ask",HELP_QUERY)?
+            assert suggestion.contains("Use this service") && !suggestion.contains("Submit request")
+            assert suggestion.contains("id=$id&amp;cited_version=1")
+            assert suggestion.contains("&lt;check&gt;") && !suggestion.contains("Private namespace notes")
+            assert hidden_value(suggestion,"revision")? == digest(spec.ordered())
+            article.set("knowledge_entry_id",id)
+            article.number("expected_version",1)
+            article.set("body_markdown","Kubernetes help from the newest revision.")
+            assert current_orders(s)?.ordered() == baseline
+            let _ = test_owner(s,.UpsertKnowledgeEntry,article)?
+            baseline = current_orders(s)?.ordered()
+            let form = help_transition(cookie,suggestion,"choose")?
+            assert form.contains("cited_version=2") && form.contains("newest revision") && !form.contains("&lt;check&gt;")
+            assert !help_choice(form,"production") && !help_choice(form,"staging")
+            assert form.contains("field.quantity") && form.contains("Review request") && !form.contains("Submit request")
+            let partial = help_transition(cookie,form,"review","&field.environment=staging&field.logs=false")?
+            assert help_choice(partial,"staging") && help_choice(partial,"false") && partial.contains("Quantity")
+            assert !partial.contains("Submit request")
+            let invalid = help_transition(cookie,partial,"review","&field.quantity=1.5&field.environment=staging",400)?
+            assert help_choice(invalid,"staging") && invalid.contains("role='alert'") && !invalid.contains("Submit request")
+            let ready = help_transition(cookie,invalid,"review",HELP_VALUES)?
+            assert ready.contains("Review your request") && ready.contains("Namespace checklist")
+            assert ready.contains(">staging<") && ready.contains(">9007199254740993<")
+            let edit = help_transition(cookie,ready,"revise")?
+            assert help_choice(edit,"staging") && edit.contains("value='9007199254740993'")
+            let review = help_transition(cookie,edit,"review",HELP_VALUES)?
+            let repeat = help_transition(cookie,edit,"review",HELP_VALUES)?
+            let order = help_payload(review,"order")?
+            assert help_payload(repeat,"order")? == order
+            assert !order.contains("question=") && !order.contains("production")
+            assert help_fragment(review,"order")?.contains("/app/catalog")
+            assert current_orders(s)?.ordered() == baseline
+            let saved = http.call_req(form_request("/app/catalog",order,cookie))
+            assert saved.status == 303 && saved.header("Location") == .Some("/app/item?tenant=acme&id=ORD-1")
+            let disabled = parse(r#"{"blueprint_key":"k8s.namespace.provision","compatible_major_version":1,"enabled":false}"#)?
+            let _ = test_owner(s,.ApplyTenantBlueprintOverride,disabled)?
+            let replayed = http.call_req(form_request("/app/catalog",order,cookie))
+            assert replayed.status == 303 && replayed.header("Location") == saved.header("Location")
+            let items = current_orders(s)?.items("work_items")
+            assert items.len() == 1 && items[0].text("requester_pseudonym_id") == "client"
+            assert pinned_values(items[0])? == r#"{"environment":"staging","logs":false,"quantity":9007199254740993}"#
+        }
+    }
+}
+
+test "trouble guidance links a fresh public article and prepares an editable ticket only on request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-help")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("ticket.db")?)?
+        let _ = test_owner(s,.ApplyBlueprint,namespace_offering())?
+        let article = article_input("Namespace status","Kubernetes help before escalation.")
+        let id = test_owner(s,.UpsertKnowledgeEntry,article)?.require("knowledge_entry_id")?
+        let cited = "/app/knowledge?tenant=acme&id=$id&cited_version=1"
+        let question = "&question=Kubernetes+namespace+is+down+%3Cwest%3E+%26+east."
+        provide { Web(s.clone()) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            let start = help_session(cookie)?
+            let too_long = std.text.repeat("%C3%A9",512)
+            let correction = help_transition(cookie,start,"ask","&question=${too_long}x",400)?
+            assert correction.contains("ééx") && correction.contains("role='alert'") && !correction.contains("Draft a ticket")
+            let guide = help_transition(cookie,correction,"ask",question)?
+            assert guide.contains("Namespace status") && !guide.contains("Use this service")
+            assert !guide.contains("<west>") && guide.contains("&lt;west&gt;")
+            assert visit(cited,cookie).body_text()?.contains("Kubernetes help before escalation.")
+            article.set("knowledge_entry_id",id)
+            article.number("expected_version",1)
+            article.set("body_markdown","Kubernetes updated steps.")
+            let _ = test_owner(s,.UpsertKnowledgeEntry,article)?
+            let refreshed = visit(cited,cookie).body_text()?
+            assert refreshed.contains("updated steps") && refreshed.contains("changed since")
+            article.number("expected_version",2)
+            article.set("visibility","TENANT_INTERNAL")
+            let _ = test_owner(s,.UpsertKnowledgeEntry,article)?
+            assert visit(cited,cookie).status == 404
+            let fresh = help_transition(cookie,start,"ask",question)?
+            assert !fresh.contains("Namespace status") && fresh.contains("Draft a ticket")
+            let editor = help_transition(cookie,guide,"ticket")?
+            assert editor.contains("Kubernetes namespace is down &lt;west&gt; &amp; east.")
+            assert editor.contains("Submit ticket") && !editor.contains("Namespace status")
+            assert help_fragment(editor,"create")?.contains("/app/new")
+            assert current_orders(s)?.items("work_items").is_empty()
+            let body = help_payload(editor,"create")?
+            let fields = "&title=Namespace+down&description_md=Edited+before+sending&priority=3"
+            let saved = http.call_req(form_request("/app/new","$body$fields",cookie))
+            assert saved.status == 303
+            let replay = http.call_req(form_request("/app/new","$body$fields",cookie))
+            assert replay.status == 303 && replay.header("Location") == saved.header("Location")
+            let work = current_orders(s)?.items("work_items")
+            assert work.len() == 1 && work[0].text("kind") == "TROUBLE_TICKET"
+            assert work[0].text("description_tokenized_md") == "Edited before sending"
+        }
+    }
+}
+
+test "a changed recommendation cannot silently select a replacement and the requester can still ask for support" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-revision")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("selection.db")?)?
+        let spec = namespace_offering()
+        let _ = test_owner(s,.ApplyBlueprint,spec)?
+        provide { Web(s.clone()) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            let start = help_session(cookie)?
+            let first = help_transition(cookie,start,"ask",HELP_QUERY)?
+            let selected = help_transition(cookie,first,"choose")?
+            spec.number("minor_version",1)
+            let _ = test_owner(s,.ApplyBlueprint,spec)?
+            let stale = help_transition(cookie,first,"choose","",409)?
+            assert stale.contains("Draft a ticket") && stale.contains("Find help") && !stale.contains("field.quantity")
+            let expired = help_transition(cookie,selected,"review",HELP_VALUES,409)?
+            assert !expired.contains("Submit request") && expired.contains("Draft a ticket")
+            assert current_orders(s)?.items("work_items").is_empty()
+        }
+    }
+}
+
+test "a full form keeps its control namespace separate from submission keys and escapes Unicode, punctuation and explicit blank choices" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-limit")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("limits.db")?)?
+        let props = Doc {}
+        let values = ""
+        for key in ["tenant","action","csrf","action_key","question","revision","id","field.key","Fée & <café>"] {
+            props.put(key,field("type","string"))
+            values.push("&")
+            std.url.encode_component(mut values,"field.$key")
+            values.push("=")
+            std.url.encode_component(mut values,"L'été & <$key>")
+        }
+        props.put("blank",parse(r#"{"type":"string","enum":["","-","--"]}"#)?)
+        values.push("&field.blank=")
+        for i in 10..128 {
+            props.put("field_$i",field("type","boolean"))
+            values.push("&field.field_$i=false")
+        }
+        let schema = field("type","object")
+        schema.put("properties",props)
+        let _ = test_owner(s,.ApplyBlueprint,item_spec(schema.ordered()))?
+        provide { Web(s.clone()) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            let selection = help_transition(cookie,help_session(cookie)?,"ask","&question=Shared+desk")?
+            let form = help_transition(cookie,selection,"choose")?
+            let fields = help_payload(form,"review")?
+            for extra in ["&field.extra=true","&field.blank=---","&field.=x"] {
+                assert http.call_req(form_request(HELP_PATH,"$fields$values$extra",cookie)).status == 400
+            }
+            assert http.call_req(form_request(HELP_PATH,"$fields&field.blank=&field.blank=---",cookie)).status == 400
+            let omitted = help_transition(cookie,form,"review","&field.blank=---")?
+            assert omitted.contains("No additional details.") && !help_payload(omitted,"order")?.contains("field.blank")
+            let listed = help_transition(cookie,form,"review","&field.blank=--")?
+            assert help_payload(listed,"order")?.contains("field.blank=--")
+            let result = help_transition(cookie,form,"review",values)?
+            assert result.contains("Empty string") && !result.contains("<café>")
+            let body = help_payload(result,"order")?
+            assert http.call_req(form_request("/app/catalog","$body&description_md=Ready",cookie)).status == 303
+            let orders = current_orders(s)?.items("work_items")
+            assert orders.len() == 1
+            let facts = parse(pinned_values(orders[0])?)?
+            assert facts.fields.len() == 128 && facts.has("blank") && facts.text("blank") == ""
+            assert facts.text("Fée & <café>") == "L'été & <Fée & <café>>"
+            assert facts.text("csrf") == "L'été & <csrf>" && facts.text("id") == "L'été & <id>"
+        }
+    }
+}
+
+test "guided pages preserve the organization branding and personal settings without copying question text into preferences" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(940)
+        let s = office_server()?
+        let _ = test_owner(s,.ApplyBlueprint,namespace_offering())?
+        provide { Web(s.clone()) } {
+            let admin = office_login("admin")?
+            let org = visit("$PEOPLE_URI&tab=organization",admin).body_text()?
+            let form = office_form(org,"branding")?
+            let update = "display_name=Acme+Labs&brand_name=Technical+Help&accent=indigo&custom_domain=help.acme.test"
+            assert office_post(admin,"$form&$update").status == 303
+            let session = office_login(TEST_CLIENT)?
+            let token = hidden_value(help_session(session)?,"csrf")?
+            let prefs = "tenant=acme&screen=help&csrf=$token&density=compact&theme=dark"
+            let stored = office_post(session,prefs,"/preferences")
+            assert stored.status == 303 && stored.header("Location") == .Some("/app/help?tenant=acme")
+            let preference = form_cookie(stored)?
+            let cookie = "$session; $preference"
+            let start = help_session(cookie)?
+            let reply = help_transition(cookie,start,"ask",HELP_QUERY)?
+            let chosen = help_transition(cookie,reply,"choose")?
+            let invalid = help_transition(cookie,chosen,"review","&field.quantity=zero",400)?
+            let ready = help_transition(cookie,invalid,"review",HELP_VALUES)?
+            let ticket = help_transition(cookie,ready,"ticket")?
+            for page in [start,reply,chosen,invalid,ready,ticket] {
+                assert page.contains("Technical Help") && page.contains("data-accent=\"indigo\"")
+                assert page.contains("data-density=\"compact\"") && page.contains("data-theme=\"dark\"")
+                assert !page.contains(TEST_CLIENT)
+                let menu = page.split("action=\"/preferences\"")
+                assert menu.len() == 2 && !menu[1].split("</form>")[0].contains("Kubernetes")
+            }
+            assert current_orders(s)?.items("work_items").is_empty()
+        }
+    }
+}

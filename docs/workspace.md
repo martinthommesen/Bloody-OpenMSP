@@ -11,6 +11,16 @@ Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 30
 
 Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. A conflict means somebody has saved a newer revision. Reload and reapply the edit to that version. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
 
+## Ask for help before submitting
+
+You can still open **New request**, **Service catalog** or **Knowledge** directly. To look for guidance first, select **Get help**. With the demo running, sign in as Casey Liu and try both paths.
+
+1. Enter `I need access to analytics` and choose **Find help**. Open **Analytics access guide** in its new tab. Return to the suggested service and choose **Use this service**.
+2. Set **Access level** to **View reports**. Choose **Review request** and check the service revision and selected value. Use **Edit details** to change it. Only **Submit request** creates the order. Your original question stays out of the order.
+3. Open **Get help** again. Enter `I cannot reach the office gateway`. Read **Connecting from another office** or choose **Draft a ticket**. The description starts with your question. Give the ticket a title, edit the description and select **Submit ticket** to send it.
+
+The workspace uses [knowledge search and catalog recommendations](knowledge.md) within your current organization. It checks visibility and the current catalog revision again when you choose or review a service. A changed recommendation requires a fresh choice. A changed article opens at its latest visible revision with a notice. Review is read-only. Leaving the page, changing preferences or signing out can discard unsent details.
+
 ## Read the queue and update history
 
 - **Filter by state** using any [work status](../domains/lifecycle.blood). The selection stays visible when you reload or change tabs. For example, open **Closed** and choose **Aborted** to isolate abandoned changes. A closed state on **Open** can leave the filtered list empty.
@@ -46,8 +56,8 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 | --- | --- |
 | Owner | Select or create an organization. The wildcard binding is exclusive to this role. |
 | Admin | Work queue and organization management, including audit and integrations |
-| Operator and client | Work queue, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
-| Requester | Own requests, available catalog offerings and public knowledge |
+| Operator and client | Work queue, guided help, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
+| Requester | Own requests, guided help, available catalog offerings and public knowledge |
 | Auditor | Read-only audit history, batch proofs and monthly statements |
 | Worker, edge and SCIM | No interactive sign-in |
 
@@ -65,6 +75,17 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 
 To change this behavior, run `blood test tests/state/workspace.blood --engine native` and `blood test tests/workspace.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/elements.blood) keeps the option values and labels escaped.
 
+The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It asks `RouteConversationalIntent` for a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/help/views.blood) carry the cited version. [Order review](../workspace/help/review.blood) displays typed inputs and sends their original strings to the ordinary catalog form. Tickets use the existing new-work form. Keep both final writes on these authorized paths so a retry keeps its original intent.
+
+The [guided HTTP scenarios](../tests/workspace/guided.blood) exercise both roles, article updates, stale service choices and personal settings. To verify a change, run the [state models](verification.md) with the HTTP cases.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/guided.blood tests/state/guided_*.blood \
+  tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
+```
+
 ## Operating limits
+
+Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema plus seven metadata fields. Scheduling uses its own [row limits](../workspace/scheduling/values.blood). The 256 KiB encoded body limit still applies to URL-encoded forms. Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
 
 This server renders complete pages using native Blood HTML. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. An [order page](../workspace/orders/progress.blood) shows the request and pinned plan's progress. The [journal](../workspace/orders/journal.blood) and [decision form](../workspace/orders/decision.blood) use the same [commands](../workspace/orders/submit.blood) as the API. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.

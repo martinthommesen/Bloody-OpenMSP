@@ -77,6 +77,8 @@ A retry of the original promotion after withdrawal returns a conflict. To publis
 
 ## Confirm a recommendation
 
+In the workspace, follow [Get help](workspace.md#ask-for-help-before-submitting) to choose a service and review the values. The steps below exercise the same commands from the CLI.
+
 Use the same disposable `acme` store. This [local offering](catalog.md) uses the built-in workflow and needs one field.
 
 ```sh
