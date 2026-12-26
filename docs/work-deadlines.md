@@ -56,7 +56,7 @@ If another component is affected, use [AddSupplierDuties](reference/agreements.m
 
 ## Operate the timers
 
-Call `Tick` regularly to record private milestones. A running clock records the most urgent new threshold at 75 percent, 90 percent or breach. Inspect `GetWorkAgreement` for the newest events first. `Tick` keeps its usual counts for operational work. Its response omits separate agreement activity. A quiet repeat preserves duty versions. A supplier can remain active after the customer's incident closes. Missing evidence aborts the affected transaction. Restore the missing schedule or investigate the source record before retrying.
+Call `Tick` regularly to record private milestones. A running clock records the most urgent new threshold at 75 percent, 90 percent or breach. Inspect `GetWorkAgreement` for the newest events first. `Tick` keeps its usual counts for operational work. Its response omits separate agreement activity. A quiet repeat preserves duty versions. A supplier can remain active after the customer's incident closes. Reading a completed interval requires no time zone data from the current host. An active or reopened clock requires its original schedule. Missing data aborts the affected transaction. Restore the time zone database or investigate the source record before retrying.
 
 The private records are separate from work descriptions, timeline entries, synchronization data and event subscriptions. A binding does not modify the work item's version. Use the correct version for each command. Only explicit provider-controlled operations record supplier progress.
 
@@ -69,7 +69,8 @@ Use [the public route tests](../tests/duties/) and [the state checks](../tests/s
 | [Authority](../tests/state/duties/authority.blood) · 35 states and 420 edges | Seven identities across five commands. |
 | [Guard conditions](../tests/state/duties/boundary.blood) · 18 states and 180 edges | Nine faults on binding and on supplier updates. |
 | [Timing](../tests/state/duties/timing.blood) · 25 states and 250 edges | Five independent progress states across five boundary instants. |
-| [Impact](../tests/state/duties/impact.blood) · 12 states and 84 edges | Six authorization changes across manual and automatic binding. |
+| [Impact](../tests/state/duties/impact.blood) · 16 states and 144 edges | Eight authorization cases across manual and automatic binding. Untimed support can qualify. An active purchase alone cannot. |
 | [Atomicity](../tests/state/duties/settlement.blood) · 15 states and 120 edges | Five conditions for a second obligation across three settlement paths. |
+| [Retired schedules](../tests/state/duties/zones.blood) · 18 states and 126 edges | Active, partially and fully completed promises with available or missing host time zones across reads, polls and transitions. |
 
 These finite checks cannot attest supplier statements, reconstruct the topology at an earlier time or prove service recovery. Integrations must verify those facts separately.
