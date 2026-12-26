@@ -8,7 +8,7 @@ Use a binding to identify a service integration and a subscription to select eve
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `name`, `connector_type` and `execution_plane`. Choose `CONTROL_PLANE` or `EDGE_MTLS` with a matching `edge_zone`. Optional fields include `secret_ref_uri`, `inbound_hmac_ref`, `config_payload_json` and `action_scope`. For a worker URL and catalog keys, use `connection_settings` instead of the full configuration. New bindings default to enabled. Save `binding.id` and `binding.version`.
+Supply `name`, `connector_type` and `execution_plane`. Choose `CONTROL_PLANE` or `EDGE_MTLS` with a matching `edge_zone`. Optional fields include `secret_ref_uri`, `inbound_hmac_ref`, `config_payload_json` and `action_scope`. For a worker URL (at most [2,048 bytes](../integrations.md)) and catalog keys, use `connection_settings` instead of the full configuration. New bindings default to enabled. Save `binding.id` and `binding.version`.
 
 ## GetConnectorBinding
 
@@ -38,7 +38,7 @@ Pass `connector_binding_id` and `expected_version` to remove the record. Existin
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `tmf_api_code` and an HTTPS `callback_url` with an exact lowercase host and a plain path. Omit port 443, user information, query and fragment. Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.upserted&contains=VPN`. Add `hmac_secret_ref_uri` for signing. The default `delivery_policy` allows five attempts with a 60-second lease and a retry delay starting at five seconds. A request for 31 seconds records an effective 32-second lease. A required webhook over 4,194,304 serialized UTF-8 bytes rejects the originating command. [Review size and timing](../worker.md#event-contract) before retrying. Returns `subscription`.
+Pass `tmf_api_code` and an HTTPS `callback_url` of at most [2,048 bytes](../integrations.md) with an exact lowercase host and a plain path. Omit port 443, user information, query and fragment. Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.upserted&contains=VPN`. Add `hmac_secret_ref_uri` for signing. The default `delivery_policy` allows five attempts with a 60-second lease and a retry delay starting at five seconds. A request for 31 seconds records an effective 32-second lease. A required webhook over 4,194,304 serialized UTF-8 bytes rejects the originating command. [Review size and timing](../worker.md#event-contract) before retrying. Returns `subscription`.
 
 ## GetHubSubscription
 

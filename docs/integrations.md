@@ -2,6 +2,8 @@
 
 Open **Manage → Integrations** as a tenant administrator. A provider owner first selects a tenant. Every list and command stays within that tenant. The three tabs separate worker configuration, event subscriptions and delivery outcomes. Changing tabs drops the current filter and any unsaved edits.
 
+Use at most 2,048 UTF-8 bytes for a complete worker or callback URL. Count `https://`, the exact hostname, any nondefault port and the path. Each path segment may use up to 128 unreserved ASCII characters. The same limit applies to team paging and [service notices](notice-delivery.md). A rejected edit leaves the previous route in place.
+
 Only register event destinations trusted to handle internal company records. In particular, a TMF642 subscriber receives raw alarms and a work subscriber can receive internal incident details. Use [service notices](assurance.md) for affected customers.
 
 ## Register a connector
