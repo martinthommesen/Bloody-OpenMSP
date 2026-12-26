@@ -66,19 +66,19 @@ For `service.changeProfile` see [permitted inputs and approval](../managed-chang
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of visible `items`. Filter by `work_item_id` (ID or display key), `agent_execution_id`, `subject_kind` or `status`. Eligibility and expiry can change while a form is open.
+Read a page of visible `items`. Filter by `work_item_id` (ID or display key), `agent_execution_id`, `subject_kind` or `status`. Eligibility and expiry can change while a form is open. A pending action with missing or inconsistent records has `preview_blocked` set to true. Withhold decisions and request a new proposal.
 
 ## GetApprovalRequest
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Use `approval_request_id` for the current `approval`, including the version, proposed payload and digest. Review all three before deciding.
+Use `approval_request_id` for the current `approval`, including the version, proposed payload and digest. Review all three before deciding. The same `preview_blocked` rule applies as on the [list](#listapprovalrequests).
 
 ## DecideApprovalRequest
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Send `approval_request_id`, `expected_version` and `expected_payload_digest`. For a vote, add `approved` and a [visible reason](../actions.md#reasons-and-independent-evidence) in `decision_reason` of at most 1,000 UTF-8 bytes. To amend an action, send `modified_input` separately. Check the returned `approval` and `quorum_fully_satisfied`. One vote may leave review pending.
+Send `approval_request_id`, `expected_version` and `expected_payload_digest`. For a vote, add `approved` and a [visible reason](../actions.md#reasons-and-independent-evidence) in `decision_reason` of at most 1,000 UTF-8 bytes. To amend an action, send `modified_input` separately with its own retry key. Review the [effect and exact parameters](../actions.md#review-a-tools-effect) again after any edit. A stale version or digest returns 409. Reload the approval before deciding. Check the returned `approval` and `quorum_fully_satisfied`. One vote may leave review pending.
 
 ## ListAgentActions
 

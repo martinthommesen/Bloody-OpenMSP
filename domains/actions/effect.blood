@@ -1,0 +1,110 @@
+namespace openmsp
+
+/// An exhaustive description of what can be approved. Both the proposal
+/// validator and the reviewer use this interpretation of the parameters.
+priv enum ToolEffect {
+    Read
+    RollbackPull(str)
+    RevertMerge(str)
+    ProvisionNamespace(str)
+    GrantRole { grantee: str, role: str, seconds: u64 }
+    DeletePod
+    RollbackRevision(str)
+    Scale(u64)
+    Restart
+    ChangeProfile(ProfileTransition)
+    Undo(str)
+}
+
+priv fn effect_label(args: Doc,key: str) -> str fails { Fault } {
+    let value = args.read<str>(key)?
+    if !review_line(value) || value.len() > 256 { fail invalid("Use visible $key text on one line of up to 256 bytes.") }
+    value
+}
+
+priv fn single_parameter(args: Doc,key: str) -> str fails { Fault } {
+    if args.fields.len() != 1 { fail invalid("Supply only $key.") }
+    effect_label(args,key)?
+}
+
+priv fn action_effect(tool: AgentTool,input: ActionInput) -> ToolEffect fails { Fault } {
+    action_targets(input.target_uris)?
+    let revision = input.expected_revision
+    if tool.risk() != .Read && !review_line(revision) { fail invalid("A change needs a visible expected revision.") }
+    if revision != revision.trim() || revision.len() > 256 { fail invalid("invalid expected revision") }
+    let args = input.parameters
+    if args.ordered().len() > 65536 { fail invalid("tool parameters too large") }
+    if tool is .Restart | .DeletePod | .DescribeWorkload | .Discover {
+        if !args.fields.is_empty() { fail invalid("tool does not take extra parameters") }
+    }
+    if tool.risk() != .Read {
+        for target in input.target_uris {
+            if !review_line(target) { fail invalid("Each target must fit on one visible line.") }
+        }
+    }
+    match tool {
+        .Discover => {
+            if !revision.is_empty() { fail invalid("local impact lookup needs only targets") }
+            .Read
+        }
+        .QueryRange | .InspectSlo | .QueryMetrics | .VerifyEndpoint | .InspectDiff |
+        .InspectDrift | .InspectCluster | .DescribeWorkload | .GetLogs => .Read
+        .RollbackPull => .RollbackPull(single_parameter(args,"revision")?)
+        .RevertMerge => .RevertMerge(single_parameter(args,"revision")?)
+        .ProvisionNamespace => .ProvisionNamespace(single_parameter(args,"namespace")?)
+        .GrantRole => {
+            let seconds = args.read<u64>("duration_seconds")?
+            if seconds == 0 || args.fields.len() != 3 { fail invalid("Supply grantee_id, role and a positive duration_seconds.") }
+            .GrantRole { grantee:effect_label(args,"grantee_id")?,role:effect_label(args,"role")?,seconds }
+        }
+        .RollbackRevision => .RollbackRevision(single_parameter(args,"revision")?)
+        .Undo => .Undo(single_parameter(args,"revision")?)
+        .ScaleDeployment | .ScaleWorkload => {
+            let count = args.read<u64>("replicas")?
+            if args.fields.len() != 1 || count > 10000 { fail invalid("supply a replica count up to 10000") }
+            .Scale(count)
+        }
+        .Restart => .Restart
+        .DeletePod => .DeletePod
+        .ChangeProfile => .ChangeProfile(profile_transition(input)?)
+    }
+}
+
+priv struct ReviewedChange {
+    priv effect: ToolEffect
+    priv input: ActionInput
+}
+
+/// The approval pins the precise payload, including any recovery intent.
+/// A damaged copy must never produce an actionable preview.
+priv fn reviewed_change(row: Doc) -> ReviewedChange fails { Fault } {
+    if row.flag("preview_blocked") { fail conflict("The stored action no longer matches the review.") }
+    if row.text("subject_kind") != "ACTION" || row.text("agent_action_id").is_empty() ||
+        row.text("agent_execution_id").is_empty() || row.text("work_item_id").is_empty() ||
+        row.text("id").is_empty() || row.num("version") == 0 { fail invalid("incomplete action approval") }
+    action_preview(row)?
+}
+
+/// Supplier planning precedes the action ID and settlement follows execution.
+/// These views still bind the exact input and connector to the tool's effect.
+priv fn action_preview(row: Doc) -> ReviewedChange fails { Fault } {
+    let raw = row.read<str>("current_payload_json")?
+    if digest(raw) != row.require("payload_digest")? { fail conflict("proposal digest changed") }
+    let tool = row.read<AgentTool>("mcp_tool_name")?
+    let policy = row.read<PolicyDecision>("policy")?
+    if policy.outcome == .Deny || policy.risk != tool.risk() ||
+        row.text("connector_binding_id").is_empty() ||
+        row.num("connector_binding_version") == 0 || (row.has("compensation") && tool != .ChangeProfile) {
+        fail conflict("The approval is missing its reviewed scope.")
+    }
+    let input = std.json.decode<ActionInput>(raw) ?? fail invalid("invalid action payload")
+    let effect = action_effect(tool,input)?
+    if effect is .Read { fail invalid("Only changes can require a decision.") }
+    if row.has("recovery") != input.recover_incident_version.is_some() { fail conflict("recovery intent changed") }
+    if input.recover_incident_version is .Some(version) {
+        let plan = row.read<RecoveryPlan>("recovery")?
+        if !recovery_tool(tool) || input.target_uris.len() != 1 || input.target_uris[0] != plan.target_uri ||
+            version == 0 || version != plan.work_version || plan.mode == .Disabled { fail conflict("recovery scope changed") }
+    }
+    ReviewedChange { effect,input }
+}

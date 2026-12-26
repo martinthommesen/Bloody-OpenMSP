@@ -30,6 +30,25 @@ Start the [private workspace](../README.md#try-a-private-local-database) with th
 
 `ListAgentActions` returns the visible state. `GetAgentAction` takes an `agent_action_id` and lets the worker recover status after restart. A worker replaying the same proposal with its original key recovers the action ID and current status. A replay never claims the action.
 
+## Review a tool's effect
+
+Open **Approvals**. Compare the tool and targets with the work request. The expected revision is what the provider must find before making a change. For a rollback or undo, also check the destination revision. Expand **Exact tool input** to inspect the payload. Verify any incident recovery intent and the alarms that would clear. If the proposal is incomplete, reload the page or ask for a fresh proposal.
+
+The [typed effect](../domains/actions/effect.blood) determines which parameters a change accepts. Every change requires exact `target_uris` and a visible `expected_revision` of up to 256 UTF-8 bytes. Use these fields inside `parameters`. Extra parameters on a change are rejected.
+
+| Tool | Parameters and visible effect |
+| --- | --- |
+| `argocd.rollbackToRevision`, `k8s.rolloutUndo` | `revision` selects the destination |
+| `k8s.scaleDeployment`, `k8s.scaleWorkload` | `replicas` sets the count from 0 through 10,000 |
+| `k8s.rolloutRestart`, `k8s.deletePod` | Empty parameters. Check every restart or deletion target |
+| `service.changeProfile` | `from_profile` and `to_profile` select one [permitted transition](managed-changes.md) |
+| `catalog.createRollbackPullRequest` | `revision` identifies the rollback destination for the pull request |
+| `catalog.createRevertMergeRequest` | `revision` identifies the change to revert in the merge request |
+| `catalog.provisionNamespace` | `namespace` names the namespace to create |
+| `catalog.grantTimeBoxedRole` | `grantee_id`, `role` and positive integer `duration_seconds` identify the grantee, permission and duration |
+
+Use a single visible line of up to 256 UTF-8 bytes for each revision, namespace, grantee and role. Keep credentials out of every field. To change a target, expected revision, recovery intent or supplier transition, submit a fresh proposal.
+
 ## Policy and amendments
 
 - [Tool registry](../domains/actions/tools.blood) associates every accepted name with its risk and exact connector family. A binding must opt into an `action_scope` with nonempty unique tools and exact target URIs. No wildcards. The provider must derive the physical target from the authorized URI, ignore any alternative selectors and enforce the expected revision atomically. Only provision peers that honor that contract. Never put credentials in tool parameters, traces or evidence.

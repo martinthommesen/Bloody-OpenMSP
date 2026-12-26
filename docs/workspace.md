@@ -73,6 +73,8 @@ On a phone, read the owner and remaining time below each subject. Open the item 
 
 Open **Approvals**, check the requester and expiry, choose a decision, enter your reason and select **Record decision**. The receipt identifies the request and its current status. A request can stay pending while another reviewer decides.
 
+For a tool change, [check the proposed effect](actions.md#review-a-tools-effect). Compare **Expected revision** with the current provider state and check any destination revision separately. **Save amendment** clears earlier votes. Another reviewer must decide on the revised proposal. If a different form has already changed it, reload **Approvals** before continuing.
+
 In **Alerts**, choose **Acknowledge** to record who is responding. When the fault is fixed, expand **Clear alarm**. Confirm that linked pages can also be resolved before choosing **Confirm clearance**.
 
 ## Find a site
