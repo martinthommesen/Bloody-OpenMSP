@@ -56,7 +56,7 @@ Supply `agent_execution_id` and, to resume, `since_step_index`. Returns a finite
 
 Write · Access `worker` · Scope `tenant` · Retry `require_key`
 
-Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`, `deny_reasons`, `agent_action_id` and any `approval_request_id`. A retry returns the original decision. For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval).
+Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`, `deny_reasons`, `agent_action_id` and any `approval_request_id`. A retry returns the original decision. For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval-from-an-agent).
 
 ## ListApprovalRequests
 
