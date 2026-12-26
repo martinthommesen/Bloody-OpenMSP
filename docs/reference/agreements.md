@@ -99,3 +99,9 @@ Supply `work_item_id` for the current `binding`, `customer` and `supplier` dutie
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` and `work_item_id`. Both current `VIEW` access at the bound site and visibility of the work item are required. A service case uses this work route internally. External recipients must use the authorized case view. Returns projected customer `deadlines`. Supplier records, party IDs, agreement terms and internal evidence stay private.
+
+## ListAgreementDeadlines
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Page `deadlines` across incidents in one company, projected at `as_of` using each accepted calendar. Optional filters include `promise` (`CUSTOMER` or `SUPPLIER`), `metric_kind`, `site_id`, `party_id`, `work_item_id` (ID or display key) and `search` for site, party, ticket key or title. Select a `bucket` of `ACTIVE` (default), `ATTENTION`, `BREACHED`, `UPCOMING`, `PAUSED`, `COMPLETED` or `MISSED`. Set `window_seconds` from 1 through 604800 for upcoming deadlines. The default is 3600. The separate `customer` and `supplier` totals follow the filters before bucket selection and paging. See [deadline review](../agreement-workspace.md#prioritize-deadlines).
