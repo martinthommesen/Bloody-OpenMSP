@@ -36,6 +36,7 @@ Look up the impact in [ListServiceActions](reference/assurance.md#listserviceact
 | `AGREEMENT_REVIEW` or `NO_SUPPORT` | Compare the duty and coverage on every affected path. Resolve conflicts with the parties involved. |
 | `DISABLED` or `OUTSIDE_POLICY` | The owner paused action or excluded this kind of impact. |
 | `REVIEW_REQUIRED` | Inspect the case and supporting records. A failed transaction keeps the observation and discards partial effects. The next assessment retries eligible actions on a live episode. |
+| `SETTLED_BY_STAFF` | Staff resolved an outstanding hold. Confirm the incident and deadlines. No late notice is sent. |
 | `ASSESSED`, `RESTORED` or `POLICY_CHANGED` | Check the recorded effects. A changed policy holds the recovery notice. |
 
 A direct alarm can occur at the same time as a component failure. The deepest fault is useful for diagnosis. Permission checks also include the direct alarm and every limiting resource observation. An unrelated failure behind a sufficient backup cannot supply permission for a different fault.
@@ -45,6 +46,8 @@ A direct alarm can occur at the same time as a component failure. The deepest fa
 An interruption can open one internal trouble ticket and one corresponding customer case. The ticket routes to the signed support team. Staff work on that ticket, including paging and independent supplier commitments. Customers with site view and support can open [their case](reference/assurance.md#getservicecase) and check customer deadlines using a separate reference.
 
 A permitted notice appears once in the [site inbox](reference/assurance.md#listservicenotices). Acknowledging it changes only the reader’s receipt. The inbox sends no email, text messages or supplier instructions.
+
+If `closure_pending` is set, a work transition failed after recovery. Check the private incident, correct the blocking condition and use `TransitionWorkItem` to resolve that incident at its current version. Recheck the action for `SETTLED_BY_STAFF`. This preserves the actual time and identity of the staff decision.
 
 [Verified recovery](impacts.md#prove-recovery) resolves the incident and settles customer resolution clocks even if the right to send notices has expired. Supplier commitments remain independent. A recovery notice requires an earlier interruption notice, the same policy revision and current authority on the original paths. A new interruption receives its own reference.
 
