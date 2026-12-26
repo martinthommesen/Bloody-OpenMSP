@@ -8,7 +8,7 @@ Use the [impact guide](../impacts.md) for status meanings and the evidence neede
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Bind `site_id` and `service_id` at the current `service_version`. Set `expected_version` to zero for the first profile and the current response version thereafter. Supply a boolean `enabled`, integer `recovery_hold_secs` from 0 through 86400 and a single-line `reason`. Returns `response`. An open impact prevents disabling the response. Its recovery interval stays fixed.
+Bind `site_id` and `service_id` at the current `service_version`. Set `expected_version` to zero for the first profile and the current response version thereafter. Supply a boolean `enabled`, integer `recovery_hold_secs` from 0 through 86400 and a single-line `reason`. Returns `response`. An open impact prevents disabling the response. Its recovery interval stays fixed. The server sets `tracking_since` to the enrollment time in Unix seconds and preserves it across edits until tracking stops.
 
 ## ListServiceResponses
 

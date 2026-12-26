@@ -7,9 +7,15 @@ A warehouse uses two carriers. One circuit supports the trading floor on its own
 1. As a company administrator or provider owner, check the enrolled monitors, active company sites, installed equipment and required capacity. Verify the current delivery and its dependency versions. Inspect `EvaluateServiceMap` and confirm that each expected path has evidence.
 2. Call [ConfigureServiceResponse](reference/impacts.md#configureserviceresponse) with the current site and delivery IDs, `service_version`, `enabled: true`, a reason and the required recovery interval. Use `expected_version: 0` for a first enrollment. Use the response version from `ListServiceResponses` for a change.
 3. Call `AssessServiceImpacts` to assess current evidence. Use a new idempotency key for each distinct write. Reuse the original key and input to recover the response after a lost reply.
-4. Keep [worker timers](worker.md) running. The worker assesses every enrolled delivery on `Tick`, even if a missing or expired feed sends nothing. An accepted, nonduplicate local monitor snapshot immediately evaluates affected deliveries in the same transaction. This captures short failures between worker cycles. External inputs that change without a local snapshot need the next assessment.
+4. Keep [worker timers](worker.md) running. The worker assesses every enrolled delivery on `Tick`, even if a missing or expired feed sends nothing. An accepted, nonduplicate local monitor snapshot immediately evaluates affected deliveries in the same transaction. This captures short failures between worker cycles. An external supply is assessed on the next customer cycle.
 
 An enrolled delivery keeps one active impact. A service revision change moves it to review until an administrator explicitly binds the new revision. An open impact prevents disabling tracking. An interval change takes effect on the next interruption. To stop tracking, wait for proof of recovery and submit a revision with `enabled: false`.
+
+## Check for a short supplier interruption
+
+A carrier can report a failure and recovery before the next customer cycle. The current service map then shows a healthy signal. The receiving company's next assessment still records `UNCERTAIN` if the delivery otherwise looks healthy. Check `proof.interruptions` for the receiving resource, connection version, last interrupted signal, observation time and report time. Each affected delivery records its own assessment, even when several depend indirectly on the same inlet.
+
+The mark establishes a break in continuity. It cannot establish the number of incidents, their duration or actual customer impact. For example, the provider might have switched traffic to a working backup. Review the evidence and collect newer healthy observations before counting recovery time again. An already assessed supplier failure follows the usual recovery rule. The worker will not reopen it on every cycle.
 
 ## Use the review queue
 
