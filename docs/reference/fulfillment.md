@@ -56,7 +56,7 @@ Read a page of `blueprints`, optionally filtered by `kind`. Provider staff can a
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `effective_catalog_specs` with current tenant restrictions. An optional `blueprint_id` selects an exact current offering. Disabled and ineligible offerings stay out of this list.
+Returns a page of `effective_catalog_specs` with current tenant restrictions. An optional `blueprint_id` selects an exact current offering. Disabled, ineligible and site-reserved offerings stay out of this list. Use [ListSiteOfferings](site-orders.md#listsiteofferings) to inspect or order a site offer.
 
 ## ApplyTenantBlueprintOverride
 
@@ -104,7 +104,7 @@ Send `order_work_item_id` for the order revision and saved `steps`. Inspect the 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Supply `order_work_item_id`, `expected_version` and a requester-visible `reason` of up to 750 bytes. Returns `work_item`. An unstarted order can stop immediately. A started order waits for outstanding observations and reverses confirmed changes in dependency order, starting with dependents.
+Supply `order_work_item_id`, `expected_version` and a requester-visible `reason` of up to 750 bytes. Returns `work_item`. An unstarted order can stop immediately. A started order waits for outstanding observations and reverses confirmed changes in dependency order, starting with dependents. A protected site purchase requires [CancelSiteOrder](site-orders.md#cancelsiteorder).
 
 ## ReconcileOrderStep
 

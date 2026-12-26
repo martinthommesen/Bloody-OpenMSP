@@ -1,0 +1,129 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SiteEffectModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteEffect { Applied, Rejected, Partial, Unknown, Verified }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteStop { None, InFlight, Observed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteEffectCase {
+    priv effect: SiteEffect = .Applied
+    priv stop: SiteStop = .None
+    priv dependent: bool = false
+    priv suspended: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteEffectAction { Effect(SiteEffect), Stop(SiteStop), Dependency, Suspend }
+
+impl verify.Named<SiteEffectAction> for SiteEffectModel {
+    fn action_name(_m: Self,a: SiteEffectAction) -> str { std.text.show(a) }
+}
+
+priv fn checked_site_effect(mut t: Tx,sale: SiteSale,s: SiteEffectCase) -> bool fails { Fault } {
+    if s.dependent {
+        let initial = provider_site_claim(mut t,sale)?
+        if initial.text("action") != "progress" || !t.all("commercial_subscription").is_empty() { return false }
+    }
+    let grant = provider_site_claim(mut t,sale)?
+    let data = grant.child("payload")
+    if grant.text("action") != "dispatch" || data.text("site_id") != sale.shop.site ||
+        data.text("site_order_id") != sale.order.text("id") || data.num("quantity") != 2 ||
+        data.ordered().contains("monthly_unit_minor") || data.child("characteristics").text("office") != "Bergen" {
+        return false
+    }
+    if s.stop == .InFlight { let _ = provider_site_cancel(mut t,sale)? }
+    if s.suspended {
+        t.who = commerce_reviewer()
+        map_suspend(mut t,sale.shop.site,true)?
+    }
+    let effect = match s.effect {
+        .Applied => "applied"
+        .Rejected => "rejected"
+        .Partial => "partial"
+        .Unknown | .Verified => "unknown"
+    }
+    provider_site_report(mut t,grant,effect)?
+    if s.suspended {
+        let before = std.json.encode(t.data)
+        let blocked = try provider_site_claim(mut t,sale)
+        if !(blocked is .Err(e) && e.status == 403) || before != std.json.encode(t.data) { return false }
+        t.who = commerce_reviewer()
+        map_suspend(mut t,sale.shop.site,false)?
+    }
+    if s.stop == .Observed { let _ = provider_site_cancel(mut t,sale)? }
+    if !t.all("commercial_subscription").is_empty() { return false }
+    if s.effect is .Verified | .Unknown {
+        if provider_site_claim(mut t,sale)?.text("action") != "idle" { return false }
+        if s.effect == .Unknown {
+            t.who = site_principal("buyer")
+            let unresolved = storefront_view(mut t,sale.order)?
+            return unresolved.flag("needs_review") && !t.all("order_lock").is_empty() &&
+                !unresolved.has("price") && t.all("commercial_subscription").is_empty()
+        }
+        provider_site_review(mut t,sale,grant,false)?
+    }
+    let _ = provider_site_claim(mut t,sale)?
+    let sold = s.stop == .None && (s.effect is .Applied | .Verified)
+    if !sold && !t.all("commercial_subscription").is_empty() { return false }
+    if !sold && s.effect != .Rejected {
+        let undo = provider_site_claim(mut t,sale)?
+        if undo.child("payload").text("reverses") != grant.text("operation_id") { return false }
+        provider_site_report(mut t,undo,"applied")?
+        let _ = provider_site_claim(mut t,sale)?
+    }
+    if s.dependent && !sold { let _ = provider_site_claim(mut t,sale)? }
+    if provider_site_claim(mut t,sale)?.text("action") != "idle" { return false }
+    t.who = site_principal("manager")
+    let before = std.json.encode(t.data)
+    let _ = scoped_call(mut t,"DecideSiteOrder",sale.vote)?
+    let view = storefront_view(mut t,sale.order)?
+    let failed = !s.dependent && s.effect == .Rejected && s.stop == .None
+    let status = if sold { "COMPLETED" } else if failed { "FAILED" } else { "CANCELLED" }
+    let count = if sold { 1u64 } else { 0u64 }
+    view.text("status") == status && view.has("subscription_id") == sold &&
+        t.all("commercial_subscription").len() == count && before == std.json.encode(t.data) &&
+        t.all("order_lock").is_empty() && t.all("node").is_empty() && t.all("order_target").is_empty()
+}
+
+priv fn exercise_site_effect(s: SiteEffectCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let _ = subscribe_inventory(mut t,"TMF641","orders")?
+    t.who = commerce_reviewer()
+    let sale = provider_sale(mut t,s.dependent)?
+    checked_site_effect(mut t,sale,s)? && t.all("delivery").is_empty()
+}
+
+impl verify.Model<SiteEffectCase,SiteEffectAction> for SiteEffectModel {
+    fn init(_m: Self,mut out: Vec<SiteEffectCase>) { out.push(SiteEffectCase {}) }
+    fn actions(_m: Self,_s: SiteEffectCase,mut out: Vec<SiteEffectAction>) {
+        out.push(.Dependency)
+        out.push(.Suspend)
+        for effect in SiteEffect.values() { out.push(.Effect(effect)) }
+        for stop in SiteStop.values() { out.push(.Stop(stop)) }
+    }
+    fn step(_m: Self,s: SiteEffectCase,a: SiteEffectAction) -> Option<SiteEffectCase> {
+        let next = s
+        match a {
+            .Dependency => next.dependent = !s.dependent
+            .Suspend => next.suspended = !s.suspended
+            .Effect(value) => next.effect = value
+            .Stop(value) => next.stop = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SiteEffectCase,mut errors: Vec<verify.FailureId>) {
+        if !(exercise_site_effect(s) ?? false) { errors.push(verify.FailureId.invariant("SiteEffect",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only confirmed complete and uncancelled site orders issue one subscription" {
+    let spec = verify.spec<SiteEffectModel,SiteEffectCase,SiteEffectAction>(SiteEffectModel {})
+    let run = spec.try_explore(.{ name:"SiteEffect",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 600
+}

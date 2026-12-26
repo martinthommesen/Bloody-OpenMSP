@@ -1,0 +1,127 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SiteOfferChangeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteOfferChange {
+    Current, Withdraw, Rename, NewRate, DisabledRate, NewEdition, Override, WithdrawCatalog
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OfferRace {
+    priv change: SiteOfferChange = .Current
+    priv pending: bool = false
+    priv decline: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OfferAction { Change(SiteOfferChange), Pending, Decline }
+
+impl verify.Named<OfferAction> for SiteOfferChangeModel {
+    fn action_name(_m: Self,a: OfferAction) -> str { std.text.show(a) }
+}
+
+priv fn amend_offer(mut t: Tx,shop: Storefront,offer: Doc,change: SiteOfferChange) fails { Fault } {
+    match change {
+        .Current => {}
+        .Withdraw | .Rename => {
+            let edit = site_offer_edit(offer)?
+            if change == .Withdraw { edit.toggle("available",false) }
+            else { edit.set("name","New managed office") }
+            let _ = scoped_call(mut t,"ConfigureSiteOffering",edit)?
+        }
+        .NewRate | .DisabledRate => {
+            let edit = field("plan_id",shop.plan.require("id")?)
+            edit.number("expected_version",shop.plan.num("version"))
+            if change == .NewRate { edit.number("monthly_unit_minor",1600) }
+            else { edit.toggle("available",false) }
+            let _ = scoped_call(mut t,"ConfigureSubscriptionPlan",edit)?
+        }
+        .Override | .WithdrawCatalog => {
+            let edit = field("blueprint_key","access.vpn")
+            edit.number("compatible_major_version",1)
+            edit.toggle("enabled",change == .Override)
+            let _ = scoped_call(mut t,"ApplyTenantBlueprintOverride",edit)?
+        }
+        .NewEdition => {
+            let spec = effective_spec(t,shop.root)?
+            let edit = spec.only("key title json_schema fulfillment_workflow_name")
+            edit.number("minor_version",1)
+            let next = publish(mut t,edit)?.read<Doc>("blueprint")?
+            let id = next.require("id")?
+            t.directory.rows.insert("blueprint/$id",next)
+        }
+    }
+}
+
+priv fn offer_race_case(s: OfferRace) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    let request = storefront_request(offer)?
+    t.who = site_principal("buyer")
+    let prior = if s.pending { scoped_call(mut t,"PlaceSiteOrder",request)? } else { Doc {} }
+    t.who = owner
+    amend_offer(mut t,shop,offer,s.change)?
+    let sources = field("site_id",shop.site)
+    sources.set("view","CATALOG")
+    let catalog = scoped_call(mut t,"ListSiteOfferings",sources)?.items("catalog")
+    let expected = if s.change == .WithdrawCatalog { 1u64 } else { 2u64 }
+    if catalog.len() != expected { return false }
+    for entry in catalog {
+        let source = effective_spec(t,entry.text("key"))?
+        if !entry.flag("reserved_for_site") || entry.text("expected_spec_digest") != digest(source.ordered()) ||
+            entry.text("blueprint_id") != source.text("id") { return false }
+    }
+    t.who = site_principal("buyer")
+    let available = scoped_call(mut t,"ListSiteOfferings",field("site_id",shop.site))?.items("offerings")
+    let current = s.change == .Current
+    if available.is_empty() == (current || s.change == .Rename) { return false }
+    if !s.pending && !current {
+        return commerce_rejection(mut t,"PlaceSiteOrder",request,409) && t.all("site_order").is_empty()
+    }
+    let placed = scoped_call(mut t,"PlaceSiteOrder",request)?
+    if s.pending && prior.ordered() != placed.ordered() { return false }
+    let order = placed.child("order")
+    t.who = site_principal("manager")
+    let review = storefront_view(mut t,order)?
+    if review.child("price").num("monthly_unit_minor") != 1599 || review.text("name") != "Managed office" { return false }
+    let decision = storefront_decision(review,!s.decline)?
+    if !current && !s.decline {
+        return commerce_rejection(mut t,"DecideSiteOrder",decision,409) && t.all("work_item").is_empty()
+    }
+    let decided = scoped_call(mut t,"DecideSiteOrder",decision)?.child("order")
+    let expected_status = if s.decline { "REJECTED" } else { "APPROVED" }
+    decided.text("status") == expected_status && t.all("work_item").is_empty() == s.decline &&
+        t.all("commercial_subscription").is_empty()
+}
+
+impl verify.Model<OfferRace,OfferAction> for SiteOfferChangeModel {
+    fn init(_m: Self,mut out: Vec<OfferRace>) { out.push(OfferRace {}) }
+    fn actions(_m: Self,_s: OfferRace,mut out: Vec<OfferAction>) {
+        out.push(.Pending)
+        out.push(.Decline)
+        for change in SiteOfferChange.values() { out.push(.Change(change)) }
+    }
+    fn step(_m: Self,s: OfferRace,a: OfferAction) -> Option<OfferRace> {
+        let next = s
+        match a {
+            .Pending => next.pending = !s.pending
+            .Decline => next.decline = !s.decline
+            .Change(change) => next.change = change
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: OfferRace,mut errors: Vec<verify.FailureId>) {
+        if !(offer_race_case(s) ?? false) { errors.push(verify.FailureId.invariant("OfferRace",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: revised offerings, plan and catalog changes cannot silently replace pending terms" {
+    let spec = verify.spec<SiteOfferChangeModel,OfferRace,OfferAction>(SiteOfferChangeModel {})
+    let run = spec.try_explore(.{ name:"OfferRace",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 320
+}

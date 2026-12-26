@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SiteOrderDeskModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteDeskReader { Operator, Admin, Client, Buyer }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteDeskCase {
+    priv reader: SiteDeskReader = .Operator
+    priv paused: bool = false
+    priv stale: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteDeskAction { Reader(SiteDeskReader), Pause, Stale }
+
+impl verify.Named<SiteDeskAction> for SiteOrderDeskModel {
+    fn action_name(_m: Self,a: SiteDeskAction) -> str { std.text.show(a) }
+}
+
+priv fn site_order_form(s: Server,state: SiteDeskCase,order: Doc) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,http.App } fails { Fault,std.Malformed } {
+    let tech = desk_login("tech")?
+    let page = visit(ORDER_PAGE,tech).body_text()?
+    if page.contains("name='action' value='take'") || page.contains("name='action' value='edit'") ||
+        page.contains("monthly_unit_minor") || !page.contains("Cancel order") || !page.contains("View site") ||
+        !page.contains("Quantity <strong>2</strong>") { return false }
+    let base = desk_form(page,"cancel_order")?
+    let version = hidden_value(page,"purchase_version")?
+    if version != "${order.num("version")}" { return false }
+    if state.paused { pause_cold_room(s,order,true)? }
+    let cookie = match state.reader {
+        .Operator => tech
+        .Admin => desk_login("reviewer")?
+        .Client => desk_login("staff")?
+        .Buyer => desk_login(TEST_CLIENT)?
+    }
+    let response = visit(ORDER_PAGE,cookie)
+    let staff = state.reader is .Admin | .Operator
+    if response.status != (if staff { 200 } else { 404 }) { return false }
+    let current = response.body_text()?
+    if current.contains("Cancel order") != (staff && !state.paused) { return false }
+    let csrf = if staff { hidden_value(current,"csrf")? } else { hidden_value(visit("/app/queue",cookie).body_text()?,"csrf")? }
+    let submitted = base.replace(hidden_value(page,"csrf")?,csrf)
+    let purchase = if state.stale { "1" } else { version }
+    let body = "$submitted&purchase_version=$purchase&reason=No+longer+needed"
+    let before = std.json.encode(order_storage(s)?)
+    if staff {
+        if desk_post(cookie,submitted.replace("cancel_order","take")).status != 409 ||
+            desk_post(cookie,submitted.replace("cancel_order","edit")).status != 409 ||
+            desk_post(cookie,"$submitted&reason=Without+purchase").status != 409 { return false }
+        if before != std.json.encode(order_storage(s)?) { return false }
+    }
+    let result = desk_post(cookie,body)
+    let status: u16 = if !staff { 404 } else if state.paused { 403 } else if state.stale { 409 } else { 303 }
+    if result.status != status { return false }
+    if status != 303 { return before == std.json.encode(order_storage(s)?) }
+    let after = std.json.encode(order_storage(s)?)
+    if desk_post(cookie,body).status != 303 || desk_post(cookie,body.replace("needed","available")).status != 409 ||
+        after != std.json.encode(order_storage(s)?) { return false }
+    let finished = test_owner(s,.GetSiteOrder,storefront_query(order)?)?.child("order")
+    finished.text("status") == "CANCELLED" && finished.text("work_status") == "CANCELLED" &&
+        !visit(ORDER_PAGE,cookie).body_text()?.contains("Cancel order")
+}
+
+priv fn site_desk_http(state: SiteDeskCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = desk_server()?
+    let approved = approved_cold_room(server)?
+    provide { Web(server.clone()) } { site_order_form(server,state,approved)? }
+}
+
+priv fn site_desk_case(state: SiteDeskCase) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(914)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        site_desk_http(state) ?? false
+    }
+}
+
+impl verify.Model<SiteDeskCase,SiteDeskAction> for SiteOrderDeskModel {
+    fn init(_m: Self,mut out: Vec<SiteDeskCase>) { out.push(SiteDeskCase {}) }
+    fn actions(_m: Self,_s: SiteDeskCase,mut out: Vec<SiteDeskAction>) {
+        out.push(.Pause)
+        out.push(.Stale)
+        for role in SiteDeskReader.values() { out.push(.Reader(role)) }
+    }
+    fn step(_m: Self,s: SiteDeskCase,a: SiteDeskAction) -> Option<SiteDeskCase> {
+        let next = s
+        match a {
+            .Pause => next.paused = !s.paused
+            .Stale => next.stale = !s.stale
+            .Reader(role) => next.reader = role
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SiteDeskCase,mut errors: Vec<verify.FailureId>) {
+        if !site_desk_case(s) { errors.push(verify.FailureId.invariant("SiteOrderDesk",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: private site order controls and posted cancellations agree on access and versions" {
+    let spec = verify.spec<SiteOrderDeskModel,SiteDeskCase,SiteDeskAction>(SiteOrderDeskModel {})
+    let run = spec.try_explore(.{ name:"SiteOrderDesk",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}
