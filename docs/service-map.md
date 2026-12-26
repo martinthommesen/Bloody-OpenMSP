@@ -10,7 +10,7 @@ For a complete installation, [import a reviewed layout](service-map-import.md) w
 
 ## Follow a service in the workspace
 
-Open **Services**, then the site and delivery. **Requirements** shows how many members each group needs. Follow an input to its site or inspect **Services using this input** to see which deliveries depend on it. A listed dependency does not establish a service interruption. A backup might still carry the full load.
+Open **Services**, then the site and delivery. Use [Monitoring evidence](shadow-workspace.md#check-a-delivery) to find missing sign-off, untested alarms and paths that need a new parallel run. **Requirements** shows how many members each group needs. Follow an input to its site or inspect **Services using this input** to see which deliveries depend on it. A listed dependency does not establish a service interruption. A backup might still carry the full load.
 
 Open **Signals and history** for a direct monitor, or **View unit** for linked equipment. **Possible causes** identifies the inputs contributing to the current assessment. **Shared dependencies** identifies common points across paths, including dependencies used by healthy branches. A suspended site has no link. **Unknown** calls for evidence. Check the source and freshness before treating a signal as failed or recovered.
 

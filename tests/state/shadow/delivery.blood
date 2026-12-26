@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeliveryTrialModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TrialVariation { Current, Unrelated, Down, Recovered, Stale, DefaultWindow, Expired, Withdrawn, Replaced, Paused, Superseded, Suspended }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DeliveryTrialCase {
+    priv change: TrialVariation = .Current
+    priv reopen: bool = false
+    priv paged: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DeliveryTrialStep { Reopen, Paged, Edit(TrialVariation) }
+
+impl verify.Named<DeliveryTrialStep> for DeliveryTrialModel {
+    fn action_name(_m: Self,a: DeliveryTrialStep) -> str { std.text.show(a) }
+}
+
+priv fn complete_evidence(s: DeliveryTrialCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let item = exercised_delivery(mut t)?
+    let q = delivery_evidence_query(item)
+    match s.change {
+        .Current => {}
+        .Unrelated => { let _ = response_setup(mut t,"another")? }
+        .Down | .Recovered => {
+            response_sample(mut t,item,false)?
+            response_sample(mut t,item,false)?
+            if s.change == .Recovered {
+                response_sample(mut t,item,true)?
+                response_sample(mut t,item,true)?
+            }
+        }
+        .Stale => t.now += 20
+        .DefaultWindow => q.remove("criteria")
+        .Expired => {
+            t.now += 300
+            response_sample(mut t,item,true)?
+        }
+        .Withdrawn => {
+            let cancel = field("site_id",item.site)
+            cancel.number("expected_version",2)
+            cancel.set("reason","Renew the service handover")
+            let _ = scoped_call(mut t,"WithdrawSiteReadiness",cancel)?
+        }
+        .Replaced => replace_observer(mut t,item.monitor)?
+        .Paused => {
+            let edit = response_request(item)
+            edit.number("expected_version",1)
+            edit.toggle("enabled",false)
+            let _ = apply_reviewed_response(mut t,edit)?
+        }
+        .Superseded => {
+            let next = shadow_plan_input(t.now+30,item.site,item.monitor)
+            let _ = scoped_call(mut t,"StartShadowComparison",next)?
+        }
+        .Suspended => map_suspend(mut t,item.site,true)?
+    }
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    if s.paged {
+        let page = field("page_size",1u64)
+        page.number("offset",1)
+        q.put("page",page)
+    }
+    if s.change == .Suspended { return unchanged_map_error(mut t,"GetServiceMonitoringEvidence",q,403) }
+    let saved = std.json.encode(t.data)
+    let report = scoped_call(mut t,"GetServiceMonitoringEvidence",q)?
+    let counts = report.child("totals")
+    let success = s.change is .Current | .Unrelated | .Recovered
+    if report.read<bool>("evidence_complete")? != success || counts.num("nodes") != 2 ||
+        report.items("inputs").len() != (if s.paged { 1u64 } else { 2u64 }) || saved != std.json.encode(t.data) { return false }
+    match s.change {
+        .Stale => counts.num("unhealthy") > 0
+        .Down => report.has("impact_id") && report.text("impact_status") == "OUTAGE"
+        .Replaced => counts.num("unmeasured") == 1
+        .Paused => report.text("response") == "DISABLED"
+        .Withdrawn => counts.num("unsigned") == 2
+        .DefaultWindow | .Expired | .Superseded => counts.num("confirmed") == 0
+        _ => counts.num("confirmed") == 1
+    }
+}
+
+impl verify.Model<DeliveryTrialCase,DeliveryTrialStep> for DeliveryTrialModel {
+    fn init(_m: Self,mut out: Vec<DeliveryTrialCase>) { out.push(DeliveryTrialCase {}) }
+    fn actions(_m: Self,_s: DeliveryTrialCase,mut out: Vec<DeliveryTrialStep>) {
+        out.push(.Reopen)
+        out.push(.Paged)
+        for change in TrialVariation.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: DeliveryTrialCase,a: DeliveryTrialStep) -> Option<DeliveryTrialCase> {
+        let next = s
+        match a {
+            .Reopen => next.reopen = !s.reopen
+            .Paged => next.paged = !s.paged
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DeliveryTrialCase,mut errors: Vec<verify.FailureId>) {
+        if !(complete_evidence(s) ?? false) { errors.push(verify.FailureId.invariant("DeliveryTrial",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: each service input needs live evidence, current approval, response tracking and a matching comparison" {
+    let spec = verify.spec<DeliveryTrialModel,DeliveryTrialCase,DeliveryTrialStep>(DeliveryTrialModel {})
+    let run = spec.try_explore(.{ name:"DeliveryTrial",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

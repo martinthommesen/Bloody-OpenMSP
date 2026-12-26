@@ -13,6 +13,27 @@ Choose **Evidence coverage** to see which conditions need a new exercise. Start 
 
 These are [read-time criteria](reference/shadow.md#getshadowcoverage). They do not change sealed reports. For example, a warehouse with two alarms and a clinic without a monitor have three conditions to address. Confirming both warehouse alarms leaves the clinic gap visible even while viewing only confirmed rows.
 
+## Check a delivery
+
+Open **Services**, choose a site and delivery, then select **Monitoring evidence**. Owners, company administrators and operators can inspect the [delivery and all its dependencies](reference/shadow.md#getservicemonitoringevidence). A service that uses two carriers can stay online with one working circuit. Both circuits still need evidence. A supplier can share its current health without giving anyone access to its monitoring records.
+
+Use **Change evidence criteria** to select the minimum run, maximum age and reference type. The defaults match [company coverage](#check-company-coverage). The selection applies only to this view. Pages keep these criteria. Every request checks current authority, support scope, measurements and evidence again.
+
+| What to inspect | What to do |
+| --- | --- |
+| Response tracking | Enable tracking on the current [delivery revision](impacts.md#enroll-a-delivery). Follow an open impact to verify recovery. |
+| Sign-off | Follow the link for each affected site. Resolve [support blockers](readiness.md) and obtain sign-off on the actual signal. An approved scope can exclude a new input. |
+| Health and measurement | Review every input, including standby members. Refresh stale observations after equipment changes or maintenance. Rebind a changed monitor. A node whose health comes entirely from other inputs needs no separate monitor. |
+| Confirmed conditions | Inspect each availability and performance condition on the bound revision. Informational values do not count. A confirmed run that began at or before the last path change stays visible. Repeat it against the current path. |
+| Suspended sites | Ask an administrator to check the suspension. The count covers hidden inputs. The page omits their names and links. |
+| Supplier checks | Check the supplier’s own parallel run separately. A [shared signal](sharing.md) can never establish that its supplier tested the collector independently. |
+
+**Local evidence complete** requires current response tracking, no open impact, sign-off on every input and a healthy path. The path must have at least one local alarm condition. Every condition must have a current confirmation under the selected criteria from a run that began strictly after the last path change. A suspended, external or unmeasured input always prevents this result. The last change considers revisions throughout the path and evidence boundaries from equipment and maintenance.
+
+The report counts each node once, even when several routes use it. `totals.nodes` includes the delivery itself. `unsigned`, `unhealthy`, `external` and `unmeasured` count affected active nodes. A node can need more than one check. `conditions`, `confirmed` and `before_change` count alarm conditions. `before_change` is a subset of `confirmed`.
+
+A local pass cannot authorize production cutover. Verify [customer impact and recovery](service-platform.md#run-the-synthetic-scenarios), agreement permissions, notice delivery and the rollback plan separately. A new run can invalidate the result while this page is open.
+
 ## Plan one run
 
 1. A company administrator or provider owner chooses **Plan a comparison**, then an active site. Choose a monitor with a threshold. Enroll a [monitor](monitoring-workspace.md) first if the measurement is missing.

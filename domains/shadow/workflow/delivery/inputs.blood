@@ -1,0 +1,75 @@
+namespace openmsp
+
+/// Check each site once per request. A signed handover can still exclude
+/// a particular signal, including a new alternative added after sign-off.
+priv fn input_approval(t: Tx,mut survey: DeliverySurvey,node: ServiceRecord) -> InputApproval fails { Fault } {
+    if !survey.bindings.contains(node.site_id) {
+        let prepared: Option<SupportBindings> = match (try action_bindings(t,node.site_id)) {
+            .Ok(value) => .Some(value)
+            .Err(problem) => {
+                if problem.status != 404 && problem.status != 409 { fail problem }
+                .None
+            }
+        }
+        survey.bindings.insert(node.site_id.clone(),prepared)
+    }
+    let current = survey.bindings.get_view(node.site_id) ?? fail conflict("missing site review")
+    let .Some(bindings) = current else { return .NotReady }
+    if covered_local_signal(t,node,bindings)? { .Signed } else { .OutsideScope }
+}
+
+priv fn measured_conditions(t: Tx,mut survey: DeliverySurvey,node: ServiceRecord,mut row: Doc) fails { Fault } {
+    row.set("monitor_id",node.monitor_id)
+    row.number("monitor_version",node.monitor_profile_version)
+    let monitor = t.get("monitor",node.monitor_id) ?? Doc {}
+    if !monitor.flag("enabled") || monitor.text("tenant_id") != t.tenant || monitor.text("site_id") != node.site_id ||
+        monitor.num("version") != node.monitor_profile_version {
+        survey.totals.unmeasured += 1
+        return
+    }
+    row.set("monitor_name",monitor.require("name")?)
+    let signals: Vec<Doc> = []
+    for metric in monitor.read<MonitorProfile>("profile")?.measures {
+        if metric.impact == .Informational { continue }
+        let reading = monitored_condition(monitor,metric)?
+        let state = coverage_for_signal(t,mut survey.reports,mut reading,survey.criteria)?
+        reading.put("state",state)
+        let earlier = state == .Confirmed && reading.num("starts_at") <= survey.path_updated_at
+        reading.toggle("before_change",earlier)
+        survey.totals.conditions += 1
+        if state == .Confirmed { survey.totals.confirmed += 1 }
+        if earlier { survey.totals.before_change += 1 }
+        signals.push(reading.only("metric_key impact state comparison_id entity_key starts_at ends_at reference_mode before_change"))
+    }
+    if signals.is_empty() { survey.totals.unmeasured += 1 }
+    row.put("conditions",signals)
+}
+
+priv fn survey_input(t: Tx,map: ServiceAssessment,mut survey: DeliverySurvey,result: openmsp.topology.NodeResult)
+    fails { Fault } {
+    let node = map.records.get_view(result.node_id) ?? fail conflict("missing evidence input")
+    if node.tenant_id != t.tenant { fail denied() }
+    survey.totals.nodes += 1
+    if !service_site_active(t,node.site_id)? {
+        survey.totals.suspended += 1
+        return
+    }
+    let site = require_site(t,node.site_id,.View)?
+    let basis = map.evidence.get(node.id) ?? fail conflict("missing monitoring state")
+    let approval = input_approval(t,mut survey,node)?
+    let row = condition_site(site)?
+    row.set("node_id",node.id)
+    row.set("name",node.name)
+    row.put("kind",node.kind)
+    row.number("version",node.version)
+    row.put("status",result.status)
+    row.put("basis",basis)
+    row.put("sign_off",approval)
+    if approval != .Signed { survey.totals.unsigned += 1 }
+    if result.status != .Unaffected { survey.totals.unhealthy += 1 }
+    if !node.monitor_id.is_empty() {
+        measured_conditions(t,mut survey,node,mut row)?
+    } else if basis is .Shared | .SharedUnavailable { survey.totals.external += 1 }
+    else if basis != .Dependencies { survey.totals.unmeasured += 1 }
+    survey.rows.push(row)
+}
