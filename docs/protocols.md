@@ -165,4 +165,37 @@ For read-only TMF638 and TMF639 detail responses, keep the entire `ETag` as an o
 
 Use `IngestAssertions` to report a node or relationship. Send `NODE_UPSERT` or `NODE_RETIRE` for a node. Send `EDGE_UPSERT` or `EDGE_RETIRE` for a relationship and repeat the predicate and both endpoints. An unsupported kind rejects the entire batch.
 
-The [projection](../domains/assertions.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
+The [graph projection](../domains/assertions/projection.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
+
+Use the [registered layers and predicates](../domains/assertions.blood) with the exact uppercase spelling. For example, a shop can report that its checkout service depends on a payment terminal. If you already registered the service, this [command](reference/context.md#ingestassertions) adds the terminal and its relationship. The example uses a local owner and a company named `acme`.
+
+```json
+{
+  "tenant_id": "acme",
+  "idempotency_key": "checkout-terminal-7",
+  "assertions": [
+    {
+      "assertion_kind": "NODE_UPSERT",
+      "subject_layer": "RESOURCE",
+      "subject_uri": "urn:shop:terminal-7",
+      "ttl_seconds": 900
+    },
+    {
+      "assertion_kind": "EDGE_UPSERT",
+      "subject_layer": "CUSTOMER_FACING_SERVICE",
+      "subject_uri": "urn:shop:checkout",
+      "predicate": "DEPENDS_ON",
+      "object_layer": "RESOURCE",
+      "object_uri": "urn:shop:terminal-7",
+      "ttl_seconds": 900
+    }
+  ]
+}
+```
+
+Two clocks affect the result.
+
+- **Validity** begins at `valid_from`, which defaults to receipt. An optional `valid_to` must come later and excludes the end instant. A future observation waits for its start. For a given subject, relationship and source, the most recent eligible start wins. The last recorded assertion wins a tie. An expired or retired assertion cannot revive a superseded value.
+- **Freshness** starts at receipt. In the example, the terminal and relationship become stale after 900 seconds and remain in the graph. A current contribution from another source can keep a shared relationship fresh. Omitted or zero `ttl_seconds` selects one hour. For `HUMAN_ATTESTED` observations, a lifetime shorter than 30 days becomes 90 days. An explicit 30 days stays 30 days. The upper limit is 315,360,000 seconds.
+
+An invalid assertion rejects the batch, including its webhook deliveries. Check the [validity model](../tests/state/assertion_validity.blood) and [multi-source scenarios](../tests/state/observation_sources.blood) before changing how observations combine.
