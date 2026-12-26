@@ -53,3 +53,26 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 | `UpsertDepartment` | Send `create_only: true` on the first write to reject an occupied slug. Use the stable ID and current revision for [edits](commands.md#rename-a-tenant-department). |
 
 Run `blood test tests/administration tests/state/administration --engine native` for the [HTTP paths](../tests/administration) and [bounded models](../tests/state/administration). The models exercise the production decisions. They cannot prove a browser's color rendering, directory availability, real-time freshness or arbitrary concurrent edits.
+
+## Query the structure
+
+[Provider owners](reference/organization.md#listproviderstructure) can read the group and company tree. [Company administrators](reference/organization.md#listcompanystructure) can read their own departments, teams and sites. When a provider owner opens one company's structure, the company access policy still applies. Neither view includes people, addresses, logins or grant details.
+
+Choose the relationship before counting results.
+
+| Question | `view` | `anchor_id` |
+| --- | --- | --- |
+| What reports here directly? | `CHILDREN` (default) | Group or department. Omit to list roots. |
+| What falls under this unit, at any depth? | `DESCENDANTS` | Group or department. Omit to include every entry. |
+| Which departments use this site? | `DEPARTMENTS_AT_SITE` | Site |
+| Where does this department work? | `SITES_FOR_DEPARTMENT` | Department |
+
+A reporting query excludes the anchor itself. Optionally supply `kind` and `exclude_branch_id`. Excluding a parent drops its entire subtree, useful when choosing a new parent. A company-wide team and every site appear at the company root. A department's presence at a site adds no reporting line. The two presence queries show only direct associations and take neither filter.
+
+For example, find every team with “support” in its name or code under a division. Replace the sample ID with the department's `id`.
+
+```json
+{"view":"DESCENDANTS","anchor_id":"division-id","kind":"TEAM","search":"support","page":{"page_size":25}}
+```
+
+Both commands match `search` anywhere in a name or code, ignoring case. They order entries by kind, lowercased name, code and ID. `summary` counts each matching kind before [paging](commands.md). Each item in `entries` has an ID, kind, name, code and a `parent` label when applicable. `children` and `descendants` count all reporting relationships below that entry, including those outside the current filter. `presence_count` counts direct site associations. A supplied `anchor` has the same fields as an entry. Each request reads a fresh snapshot. Start over if the directory changes between pages.
