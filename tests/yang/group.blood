@@ -1,0 +1,81 @@
+namespace openmsp
+
+/// The device sees one subtree request. Only the monitor chooses a port.
+priv layer SwitchSnapshot(calls: std.sync.Latch): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        calls.count_down()
+        if method != .Get || !body.is_empty() || peer.path != IETF_PORTS || headers.contains("OpenMSP") ||
+            !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") { fail denied() }
+        let readings = r#"{"ietf-interfaces:interfaces":{"interface":[
+            {"name":"west","oper-status":"down","statistics":{"discontinuity-time":"2025-01-01T00:00:00Z","in-octets":"201"}},
+            {"name":"east","oper-status":"up","statistics":{"discontinuity-time":"2025-01-01T00:00:00Z","in-octets":"403"}}
+        ]}}"#
+        let metadata = "Content-Type: application/yang-data+json\r\nDate: Fri, 15 Jan 2027 08:00:00 GMT\r\n"
+        http.Reply { status:200,headers:metadata,body:std.bytes.of_str(readings) }
+    }
+}
+
+priv fn switch_profile(s: Server,grouped: bool) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let site_request = site_input("","supply")
+    site_request.set("idempotency_key","register-supply")
+    let site = test_owner(s,.RegisterSite,site_request)?.child("site").require("id")?
+    let peers: Vec<Doc> = []
+    for port in ["east","offline","west"] {
+        let input = monitor_definition(site,port,"IETF")?
+        let profile = input.child("profile")
+        profile.set("channel","POLL")
+        profile.set("interface_name",port)
+        input.put("profile",profile)
+        input.set("idempotency_key","add-$port")
+        let id = test_owner(s,.RegisterMonitor,input)?.child("monitor").require("id")?
+        let peer = parse(std.json.encode(provider_peer()))?
+        peer.set("kind","monitor")
+        peer.set("id",id)
+        peer.set("path",IETF_PORTS)
+        let device = field("site_id",site)
+        device.set("resource","ietf_interfaces")
+        device.set("resource_uri",input.require("resource_uri")?)
+        if grouped { device.set("snapshot_group","east-switch") }
+        peer.put("restconf",device)
+        peers.push(peer)
+    }
+    let settings = field("tenant_id","acme")
+    settings.set("actor","source-1")
+    settings.number("monitor_concurrency",3)
+    settings.toggle("timers",false)
+    settings.toggle("actions",false)
+    settings.toggle("orders",false)
+    settings.put("peers",peers)
+    settings.ordered()
+}
+
+test "an enrolled switch supplies independent port histories and a missing port fails alone" {
+    for grouped in [false,true] {
+        let calls = std.sync.Latch.new(4)
+        provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sim.SimClockStore,std.sim.SimClock,
+            std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys,SwitchSnapshot(calls) } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture("/worker/switch.db")?
+            let settings = worker_profile(switch_profile(s,grouped)?)?
+            let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile:settings }
+            let result = run_cycle(worker)?
+            assert result.collected == 2 && result.poll_failures == 1
+            assert run_cycle(worker)?.collected == 0
+            for i in 0..3 {
+                let id = worker.profile.peers[i].id
+                let q = field("monitor_id",id)
+                let data = test_owner(s,.GetMonitor,q)?.child("monitor")
+                assert data.child("poll").text("outcome") == (if i == 1 { "FAILED" } else { "COLLECTED" })
+                q.set("metric_key","received")
+                let points = test_owner(s,.GetPerformanceHistory,q)?.items("points")
+                if i == 1 { assert points.is_empty(); continue }
+                assert points.len() == 1
+                let sample = points[0].child("sample")
+                assert sample.num("observed_at") == 1800000000
+                assert sample.num("value") == (if i == 0 { 403u64 } else { 201u64 })
+            }
+            assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        }
+        assert calls.count() == (if grouped { 3u64 } else { 1u64 })
+    }
+}
