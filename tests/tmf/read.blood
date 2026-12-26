@@ -56,3 +56,102 @@ test "all collection descriptions include the controls used to read a page of se
         }
     }
 }
+
+priv const RESOURCE_LINKS: str = "/tmf-api/resourceInventory/v5/resource"
+priv const SERVICE_LINKS: str = "/tmf-api/serviceInventory/v5/service"
+
+priv fn inventory_link_node(sid: str,name: str,service: bool = false) -> Doc {
+    let layer = if service { "CUSTOMER_FACING_SERVICE" } else { "RESOURCE" }
+    let node = evidence_node(sid,layer)
+    node.set("attributes_json",field("display_name",name).ordered())
+    node
+}
+
+test "service and resource collection links round-trip exact SIDs and cache only after tenant selection" {
+    for service in [false,true] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            let server = transport_fixture("/tmf/links.db")?
+            server.keys.insert("local-admin",Principal { role:.Admin,tenant:"acme",actor:"reader" })
+            let path = if service { SERVICE_LINKS } else { RESOURCE_LINKS }
+            let kind = if service { "Service" } else { "Resource" }
+            let labels: Vec<str> = ["sid:room/a","sid:room%2Fa","sid:room%","sid:room-a","~sid:room/a","sid:末尾.",
+                "a\\b","A?B#雪+%","A\x00B","A\u{007f}B","~test"]
+            let long = ""
+            for _ in 0..9000 { long.push("z") }
+            labels.push(long)
+            let escaped = ""
+            for _ in 0..1000 { escaped.push("雪") }
+            labels.push(escaped)
+            let nodes: Vec<Doc> = []
+            for i in 0..labels.len() { nodes.push(inventory_link_node(labels[i],"Room $i",service)) }
+            let _ = test_owner(server,.IngestAssertions,field("assertions",nodes))?
+            provide { Web(move server) } {
+                let create = field("slug","other")
+                create.set("display_name","Other")
+                let _ = exchange(http.TestReq.post("/rpc/CreateTenant").json(create),200)
+                let insert = field("tenant_id","other")
+                insert.put<Vec<Doc>>("assertions",[inventory_link_node(labels[0],"Other room",service)])
+                let _ = exchange(http.TestReq.post("/rpc/IngestAssertions").json(insert),200)
+                let list = http.TestReq.get("$path?tenantId=acme&fields=name")
+                let rows = exchange(move list,200).json<Vec<Doc>>()?
+                assert rows.len() == labels.len()
+                let links = Set.new<str>()
+                let ids = Set.new<str>()
+                for row in rows {
+                    let id = row.require("id")?
+                    let href = row.require("href")?
+                    assert ids.insert(id.clone()) && links.insert(href.clone())
+                    assert labels.contains(id) && row.text("@type") == kind && !row.has("status")
+                    assert href.starts_with("$path/") && href.split("/").len() == path.split("/").len()+1
+                    assert href.len() <= path.len()+1+http.MAX_HEAD/2
+                    if id == "sid:room-a" { assert href == "$path/sid%3Aroom-a" }
+                    if id == "sid:room%2Fa" { assert href == "$path/sid%3Aroom%252Fa" }
+                    let target = "$href?tenantId=acme"
+                    let detail = exchange(http.TestReq.get(target),200)
+                    let tag = (detail.header("ETag") ?? fail missing("inventory validator")).to_owned()
+                    let full = detail.json<Doc>()?
+                    assert full.text("id") == id && full.text("@type") == kind && full.text("href") == href
+                    assert full.text("name") == row.text("name") && full.text("status") == "active"
+                    assert detail.header("Location") == .Some(href.clone())
+                    let again = exchange(http.TestReq.get(target).header("If-None-Match",tag),304)
+                    assert again.body_text()?.is_empty() && again.header("ETag") == .Some(tag.clone())
+                    let foreign = "$href?tenantId=other"
+                    let forbidden = exchange(http.TestReq.get(foreign).header("If-None-Match",tag),403,"local-admin")
+                    assert forbidden.header("ETag").is_none()
+                    let request = http.TestReq.get(foreign).header("If-None-Match",tag)
+                    if id == labels[0] {
+                        let elsewhere = exchange(move request,200)
+                        assert elsewhere.json<Doc>()?.text("name") == "Other room"
+                        assert elsewhere.header("ETag") != .Some(tag)
+                    } else { assert exchange(move request,404).header("ETag").is_none() }
+                }
+            }
+        }
+    }
+}
+
+test "a literal SID equal to another row's opaque segment has its own inventory link" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/prefix.db")?
+        let q = field<Vec<Doc>>("assertions",[inventory_link_node("zone/3","Zone")])
+        let _ = test_owner(s,.IngestAssertions,q)?
+        provide { Web(s.clone()) } {
+            let list = "$RESOURCE_LINKS?tenantId=acme"
+            let original = exchange(http.TestReq.get(list),200).json<Vec<Doc>>()?
+            assert original.len() == 1
+            let first = original[0].require("href")?
+            let literal = first.strip_prefix("$RESOURCE_LINKS/") ?? fail missing("inventory selector")
+            assert literal.starts_with("~")
+            let add = field<Vec<Doc>>("assertions",[inventory_link_node(literal,"Literal")])
+            let _ = test_owner(s,.IngestAssertions,add)?
+            let rows = exchange(http.TestReq.get(list),200).json<Vec<Doc>>()?
+            assert rows.len() == 2 && rows[0].text("href") != rows[1].text("href")
+            for row in rows {
+                let href = row.require("href")?
+                let detail = exchange(http.TestReq.get("$href?tenantId=acme"),200).json<Doc>()?
+                assert detail.ordered() == row.ordered()
+                assert detail.text("id") == (if href == first { "zone/3" } else { literal.clone() })
+            }
+        }
+    }
+}
