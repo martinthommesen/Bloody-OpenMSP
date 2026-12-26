@@ -12,7 +12,7 @@ A provider owner can bind an unbound open incident. A service case uses its exis
 
 1. Choose the affected site. If a delivery is affected, choose it and select **Load components**. Check the loaded scope. For a local incident you can select a single resource or an asset at that site.
 2. For a delivery, check each affected dependency. The choices include reachable backup paths and dependencies at another active site in the same company. Select a dependency only when you have verified its impact.
-3. Select a duty and enter a brief reason free of personal data. A label is a candidate. The combined assessment must still support every selected path.
+3. Select a duty and enter a brief reason free of personal data. The picker checks support on every path and omits duties with competing accountable parties. The review checks the combined assessment again.
 4. Review the work item, scope, equipment, responsible parties, governing revisions, calendar versions and targets. Confirm to start the obligations. If the selected references, coverage or work version changed, start a fresh review.
 5. Return to **Agreement deadlines** for a private history. Open a linked revision for its original clauses. Use **Record supplier progress** with an independently verified reference to move a supplier duty. For another affected component, use **Add supplier duties** and check the newly applicable clocks before confirming.
 
@@ -92,6 +92,6 @@ Use [the public route tests](../tests/duties/) and [the state checks](../tests/s
 | [Atomicity](../tests/state/duties/settlement.blood) · 15 states and 120 edges | Five conditions for a second obligation across three settlement paths. |
 | [Retired schedules](../tests/state/duties/zones.blood) · 18 states and 126 edges | Active, partially and fully completed promises with available or missing host time zones across reads, polls and transitions. |
 
-The [workspace scenarios](../tests/workspace/duties/) exercise the real HTTP router with separate provider and requester sessions, a dual-path interruption and a third supplier. The [workspace models](../tests/state/workspace_duties/) cover component choices (18 states and 180 edges), work and site visibility (10 and 60), review and reporting (8 and 64), and projected deadlines (30 and 270). Use `blood test tests/workspace/duties tests/state/workspace_duties tests/duties tests/state/duties --engine native` and `blood test tests/workspace/duties_generated.blood --engine vm`.
+The [workspace scenarios](../tests/workspace/duties/) exercise the real HTTP router with separate provider and requester sessions, a dual-path interruption and a third supplier. The [workspace models](../tests/state/workspace_duties/) cover component choices (18 states and 180 edges), work and site visibility (10 and 60), review and reporting (8 and 64), and projected deadlines through a full day of elapsed time (60 and 840). Use `blood test tests/workspace/duties tests/state/workspace_duties tests/duties tests/state/duties --engine native` and `blood test tests/workspace/duties_generated.blood --engine vm`.
 
 These finite checks cannot attest supplier statements, reconstruct the topology at an earlier time or prove service recovery. Integrations must verify those facts separately.
