@@ -35,7 +35,7 @@ Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` fie
 | --- | --- |
 | `read_only` | No receipt. Repeat the query to get current data. |
 | `no_receipt` | Keys are rejected. Check the state of the lease, provisioning record or action first. |
-| `require_key` | A key is mandatory. A retry returns the original result. Read the current record separately, for example with `GetAgentAction` after a tool proposal. |
+| `require_key` | Supply a key. A retry normally returns the saved result. A worker retrying [EvaluateAgentAction](reference/automation.md#evaluateagentaction) gets the current status of the same action. |
 | `replay` | A matching key and body recover the saved result, including the original version and consistency position. |
 | `omit_secret` | Same replay behavior. One-time credentials are omitted and `secret_omitted` is true when that happened. Revoke or replace a lost credential. |
 

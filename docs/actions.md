@@ -26,7 +26,7 @@ proposal=$(jq -nc --arg id "$run" --arg binding "$binding" '{tenant_id:"acme",ag
 
 Start the [private workspace](../README.md#try-a-private-local-database) with the separate `ada` administrator. Open **Approvals**. Inspect the input, connector version, review reasons and unresolved target count. The example target has no projected impact, so independently verify it before acting. Supply a reason to approve or reject. Amending the replica count clears prior votes and disqualifies the editor. Another eligible person must vote.
 
-`ListAgentActions` returns the visible state. `GetAgentAction` takes an `agent_action_id` and lets the worker recover status after restart. Replay the exact proposal with its original key to recover the original result and action ID. A replay never claims the action.
+`ListAgentActions` returns the visible state. `GetAgentAction` takes an `agent_action_id` and lets the worker recover status after restart. A worker replaying the same proposal with its original key recovers the action ID and current status. A replay never claims the action.
 
 ## Policy and amendments
 
