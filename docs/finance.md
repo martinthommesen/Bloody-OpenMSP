@@ -50,6 +50,29 @@ The archive lists the newest months first. Currencies within a month follow alph
 
 A pending file can be downloaded again at the same version. An old form cannot overwrite a newer receipt. Each external reference identifies one result per company and system. **Transfer history** keeps the attempt, operator, destination, file digest, outcome and dates. Do not enter credentials, names or private notes into these fields. As with other writes, authorized company auditors can inspect the journal operation, actor, timestamp, record ID and payload hash. The journal does not carry the receipt body.
 
+## Reconcile credits
+
+A negative issued bill represents credit owed to the customer. **Record acceptance** confirms that accounting imported it. The credit remains outstanding until a provider owner records separate evidence of an application or a refund. OpenMSP never sends money, adjusts a bank account or invokes a payment service.
+
+1. Open the issued credit under **Billing → Bills**. Check the amount and source lines, then follow **Credit history**.
+2. Match the receipt in the accounting system. If it shows a completed refund, select **Record refund**. For a completed application, select **Choose bill for application**. Match the month, amount and acceptance receipt on the positive statement.
+3. Enter the amount in integer minor units, the receipt reference and the time in UTC. Confirm only after verifying the receipt. Accounting references are private. The customer can see amounts, times and the other statement.
+4. Keep the same request key on an API retry. If a browser reply is lost, reopen **Credit history** before resubmitting. Never assign a new reference to a receipt that was already recorded. After any balance conflict, check both statements and the external ledger.
+
+A USD 25.00 credit starts with 2,500 minor units outstanding. Applying 1,200 units to an accepted USD 15.00 bill leaves 1,300 outstanding and 300 available for further credits against that bill. A subsequent refund of 1,300 consumes the remainder. Neither statement nor its export changes.
+
+| State | Meaning |
+| --- | --- |
+| `OUTSTANDING` | A credit with no recorded outcome |
+| `PARTIAL` | The recorded receipts use part of the available amount |
+| `APPLIED`, `REFUNDED` or `MIXED` | Fully accounted for through applications, refunds or both |
+| `AVAILABLE` | A positive bill with no recorded applications |
+| `ZERO` | A zero statement with no credit or capacity |
+
+The positive side measures the maximum further credit OpenMSP can associate with that statement. Obtain the actual amount due from accounting. Applications require both accepted statements in the same company, site, currency and accounting system. The time on the external receipt must follow or equal both acceptances. Credits held against an external account without a matching OpenMSP bill require separate accounting reconciliation and stay outstanding here. Never represent those as refunds.
+
+[Read the credit API](reference/finance.md#getsitebillcredit). [Native scenarios](../tests/finance/credits/) cover competing applications, receipt identity, time checks, retries and customer visibility.
+
 ## Cut over an existing account
 
 Use a disposable company to compare representative historical periods, including a mid-month change, credit and failed import. Compare counts, totals and source lines before agreeing a first live month with the accounting team. Keep prior system invoice identifiers and map them to their existing imports. Do not import historical bills a second time. OpenMSP cannot independently detect an import performed outside this workflow. Close any partial import with the receiving system before changing over.

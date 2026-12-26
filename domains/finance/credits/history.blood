@@ -1,0 +1,125 @@
+namespace openmsp
+
+/// The balance is the value reviewed immediately before this posting.
+/// Store both positions in one immutable row so a partial write cannot
+/// consume a credit without applying it to the selected statement.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CreditPosition {
+    priv bill_id: str
+    priv billing_period: str
+    priv version: u64
+    priv remaining_minor: u64
+    priv acceptance: CreditAcceptance
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CreditEvent {
+    priv id: str = ""
+    priv tenant_id: str = ""
+    priv site_id: str
+    priv version: u64 = 0
+    priv created_at: str = ""
+    priv updated_at: str = ""
+    priv ordinal: u64
+    priv recorded_by: str
+    priv currency: str
+    priv kind: CreditKind
+    priv system_code: str
+    priv external_reference: str
+    priv occurred_at: str
+    priv amount_minor: u64
+    priv source: CreditPosition
+    @std.Json(omit_empty:true) priv target: Option<CreditPosition> = .None
+}
+
+priv struct CreditAccount {
+    priv bill_id: str
+    priv billing_period: str
+    priv balance: CreditBalance
+    priv acceptance: Option<CreditAcceptance> = .None
+}
+
+priv struct CreditBook {
+    priv site: str
+    priv currency: str
+    priv events: Vec<CreditEvent> = []
+    priv accounts: Map<str,CreditAccount> = Map.new()
+}
+
+/// Verify each affected file once per read or transaction, even when
+/// many credit notes reference the same accepted bill.
+priv fn credit_account(t: Tx,book: CreditBook,id: str) -> CreditAccount fails { Fault } {
+    if (try book.accounts.get(id)) is .Ok(account) { return account }
+    let bill = commercial_record(t,"site_bill",book.site,id)?
+    if bill.require("id")? != id { fail denied() }
+    if billing_currency(bill)? != book.currency { fail conflict("Choose a bill in the credit currency.") }
+    let account = CreditAccount {
+        bill_id:id.clone(),billing_period:bill.require("billing_period")?,
+        balance:initial_credit_balance(bill.read<i64>("total_minor")?)
+    }
+    if bill_transfer_state(t,book.site,id)? == .Accepted {
+        account.acceptance = .Some(credit_acceptance(t,bill)?)
+    } else if !assess_bill(t,bill)?.reconciled { fail conflict("Reconcile this statement before reviewing credit.") }
+    account
+}
+
+priv fn credit_position(account: CreditAccount,source: bool) -> CreditPosition fails { Fault } {
+    if (source && account.balance.total_minor >= 0) || (!source && account.balance.total_minor <= 0) {
+        fail conflict("Apply a negative credit to a positive bill.")
+    }
+    CreditPosition {
+        bill_id:account.bill_id.clone(),billing_period:account.billing_period.clone(),
+        version:account.balance.version,remaining_minor:account.balance.remaining_minor,
+        acceptance:account.acceptance.clone() ?? fail conflict("Confirm accounting acceptance first.")
+    }
+}
+
+priv fn advance_account(t: Tx,mut book: CreditBook,event: CreditEvent,side: CreditPosition,source: bool) fails { Fault } {
+    let account = credit_account(t,book,side.bill_id)?
+    if side != credit_position(account,source)? || event.system_code != side.acceptance.system_code {
+        fail conflict("The file, accounting system or balance changed. Review the statement.")
+    }
+    if exact_second(event.occurred_at)? < exact_second(side.acceptance.received_at)? {
+        fail invalid("The receipt precedes accounting acceptance.")
+    }
+    account.balance = advance_credit(account.balance,event.kind,event.amount_minor,side.version,side.remaining_minor)?
+    book.accounts.insert(side.bill_id.clone(),account)
+}
+
+priv fn post_credit(t: Tx,mut book: CreditBook,event: CreditEvent) fails { Fault } {
+    if (event.kind == .Applied) != event.target.is_some() { fail conflict("An application needs one target bill.") }
+    advance_account(t,mut book,event,event.source,true)?
+    if event.target is .Some(target) { advance_account(t,mut book,event,target,false)? }
+}
+
+/// Multiple receipts can arrive within one second, or out of external
+/// time order. Replay the journal order, never map iteration order.
+priv fn credit_book(t: Tx,site: str,currency: str) -> CreditBook fails { Fault } {
+    let book = CreditBook { site:site.clone(),currency:currency.clone() }
+    let events: Vec<CreditEvent> = []
+    let seen = Set.new<str>()
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("bill_credit_event/") { continue }
+        let row = t.data.rows.get_view(key) ?? continue
+        if row.text("site_id") != site || row.text("currency") != currency { continue }
+        let event = std.json.decode<CreditEvent>(std.json.encode(row)) ?? fail conflict("Invalid credit history.")
+        let reference = encode_parts([event.system_code.clone(),std.text.lower(event.external_reference)])
+        if event.tenant_id != t.tenant || key != "bill_credit_event/${event.id}" || event.version != 1 ||
+            event.created_at != event.updated_at || exact_second(event.occurred_at)? > exact_second(event.created_at)? ||
+            event.recorded_by.is_empty() || event.external_reference.is_empty() || !seen.insert(reference) {
+            fail conflict("Inconsistent accounting evidence.")
+        }
+        events.push(event)
+    }
+    events.sort_by { a,b => a.ordinal.cmp(b.ordinal) }
+    let ordinal = 0u64
+    for event in events {
+        if event.ordinal <= ordinal || event.ordinal > t.seq() { fail conflict("Inconsistent credit sequence.") }
+        ordinal = event.ordinal
+        post_credit(t,mut book,event)?
+    }
+    book.events = events
+    book
+}
