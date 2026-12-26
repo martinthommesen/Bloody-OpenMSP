@@ -4,6 +4,16 @@ The warehouse switch reports a cable from its first port to a port on the branch
 
 The [Blood library](../domains/links/compare.blood) accepts evidence for one company at a time. The caller must select approved observers, authenticate each source, check its registration revision and supply the original document and the actual observation time. Neither decoder connects to a device or follows a reported address.
 
+## Inspect a connection in the workspace
+
+In **Services**, choose a site. Open **Connections** for the whole site or open a resource first to focus on one endpoint. An operator can see the matching endpoint at another active site in the same company. Customer site access alone never exposes this view.
+
+1. As an administrator, open a resource and choose **Observer settings**. Enter the worker account, report format and exact device identifier. For [polled evidence](#poll-a-known-source), enter an interval shorter than the freshness limit. Leave the interval at zero for direct submissions.
+2. OpenConfig can advertise a different port ID from the local interface name. Enter one CSV row per difference, without a header. For example, `"Gi,1",INTERFACE_NAME,uplink` maps the local name `Gi,1` to `uplink`. Omit aliases for declared reports. Choose **Review observer** and check the site, resource revision, worker, timing and identity. Confirm to register.
+3. Open **Observers** to check the saved ID, revision and last submission. Configure the worker with that identity. Use **View evidence** to compare report times, readings and original document hashes. An administrator can revise or disable collection in **Observer settings**. Give a reason, check the proposed settings and confirm. An edit leaves history intact and requires a fresh report.
+4. Return to **Connections**. Filter by expectation and [evidence status](#interpret-a-comparison). Open both reports and compare them with the installation record. For corroborated ports, choose **Set as expected**. Enter the evidence reference and your reason. Confirm after checking both ends. If another report arrives first, reload and review it before deciding.
+5. To retire a pairing, choose **Withdraw expectation** on the expected connection and record the decision. Withdrawal leaves the reports available. Neither decision changes health, service dependencies or customer access.
+
 ## Review a reported connection
 
 Use the [connection commands](reference/observed-links.md) with [authenticated clients](transport.md#call-from-a-client). The example uses two resources in one company, each at an active site. Only owners, administrators and operators can inspect this technical evidence.

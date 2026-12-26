@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ObserverApprovalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ObserverField { Ready, WrongScope, DifferentActor, MissingApproval, AlteredProof, BadInterval, AmbiguousAlias, MismatchedProfile, ChangedResource, CompetingUpdate, UnknownInput, BadActor }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ObserverApprovalCase {
+    priv change: ObserverField = .Ready
+    priv editing: bool = false
+    priv polled: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ObserverApprovalStep { Editing, Polled, Edit(ObserverField) }
+
+impl verify.Named<ObserverApprovalStep> for ObserverApprovalModel {
+    fn action_name(_m: Self,a: ObserverApprovalStep) -> str { std.text.show(a) }
+}
+
+priv fn submit_observer_case(s: ObserverApprovalCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let api = monitor_office()?
+    let site = enrolled_office(api)?.require("id")?
+    let source = if s.editing { observed_room(api,site,"station")? } else { Doc {} }
+    let resource = if s.editing { source.require("resource_id")? } else {
+        let setup = map_input(site,"station")
+        setup.set("idempotency_key","setup")
+        test_owner(api,.RegisterServiceResource,setup)?.child("resource").require("id")?
+    }
+    let path = "/app/services"
+    let address = "$path?tenant=acme&site=$site&goal=observer&id=$resource"
+    provide { Web(api.clone()) } {
+        let cookie = office_login("admin")?
+        let operator = office_login("staff")?
+        if visit(address,operator).status != 403 { return false }
+        let before = test_owner(api,.ListLinkSources,field("resource_id",resource))?.items("sources")
+        if before.is_empty() == s.editing { return false }
+        let body = visit(address,cookie).body_text()?
+        let fields = finance_fields(body,"observer-form")?
+        let format = if s.change == .MismatchedProfile { "DECLARED" } else { "OPEN_CONFIG_LLDP" }
+        let interval = if s.change == .BadInterval { 300u64 } else if s.polled { 15u64 } else { 0u64 }
+        let who = if s.change == .BadActor { "agent%20" } else { "observer" }
+        fields.push("&source_actor=$who&device_kind=LOCAL&device_id=station&format=$format")
+        fields.push("&stale_after_secs=300&poll_interval_secs=$interval&ports=Gi1%2CLOCAL%2Cuplink")
+        if s.change == .AmbiguousAlias { fields.push("%0D%0AGi2%2CLOCAL%2Cuplink") }
+        if s.editing { fields.push("&reason=Rotation&enabled=on") }
+        if s.change == .UnknownInput { fields.push("&permission=admin") }
+        let response = office_post(cookie,fields,path)
+        if s.change is .BadInterval | .MismatchedProfile | .BadActor | .UnknownInput | .AmbiguousAlias {
+            return response.status == 400 && before.len() == test_owner(api,.ListLinkSources,Doc {})?.items("sources").len()
+        }
+        if response.status != 200 { return false }
+        let preview = response.body_text()?
+        if !preview.contains("Gi1") || !preview.contains("uplink") { return false }
+        let data = finance_fields(preview,"observer-confirm")?
+        if s.change != .MissingApproval { data.push("&confirm=on") }
+        let actor = cookie.clone()
+        match s.change {
+            .WrongScope => actor = operator.clone()
+            .DifferentActor => actor = office_login("admin")?
+            .AlteredProof => data = data.replace("proof=","proof=z")
+            .ChangedResource => {
+                let current = test_owner(api,.GetServiceResource,field("resource_id",resource))?.child("resource")
+                let edit = map_edit(current)?
+                edit.set("name","Relabelled")
+                edit.set("idempotency_key","new-revision")
+                let _ = test_owner(api,.UpdateServiceResource,edit)?
+            }
+            .CompetingUpdate => { let _ = office_revision(api,source,site,resource)? }
+            .Ready | .MissingApproval => {}
+            _ => return false
+        }
+        let query = field("resource_id",resource)
+        let initial = test_owner(api,.ListLinkSources,query)?.items("sources")
+        let result = office_post(actor,data,path)
+        let sources = test_owner(api,.ListLinkSources,query)?.items("sources")
+        if s.change != .Ready {
+            return result.status >= 400 && result.status < 500 && std.json.encode(initial) == std.json.encode(sources)
+        }
+        if result.status != 303 || sources.len() != 1 || office_post(actor,data,path).status != 303 { return false }
+        let row = sources[0]
+        let profile = link_profile(row)?
+        row.num("version") == (if s.editing { 2u64 } else { 1u64 }) && row.text("source_actor") == "observer" &&
+            row.has("poll") == s.polled && row.num("poll_interval_secs") == interval &&
+            profile.ports.len() == 1 && profile.ports[0].advertised.value == "uplink"
+    }
+}
+
+priv fn office_revision(api: Server,source: Doc,site: str,resource: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("idempotency_key","racing")
+    q.number("resource_version",1)
+    q.number("stale_after_secs",200)
+    if source.has("id") {
+        q.set("source_id",source.require("id")?)
+        q.number("expected_version",1)
+        q.set("reason","Inspection")
+        return test_owner(api,.UpdateLinkSource,q)?
+    }
+    q.set("site_id",site)
+    q.set("resource_id",resource)
+    q.set("source_actor","other")
+    q.put("profile",parse(r#"{"device":{"kind":"LOCAL","value":"station"},"format":"DECLARED"}"#)?)
+    test_owner(api,.RegisterLinkSource,q)?
+}
+
+priv fn observer_settings_hold(s: ObserverApprovalCase) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(762)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        submit_observer_case(s) ?? false
+    }
+}
+
+impl verify.Model<ObserverApprovalCase,ObserverApprovalStep> for ObserverApprovalModel {
+    fn init(_m: Self,mut out: Vec<ObserverApprovalCase>) { out.push(ObserverApprovalCase {}) }
+    fn actions(_m: Self,_s: ObserverApprovalCase,mut out: Vec<ObserverApprovalStep>) {
+        out.push(.Editing)
+        out.push(.Polled)
+        for change in ObserverField.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ObserverApprovalCase,a: ObserverApprovalStep) -> Option<ObserverApprovalCase> {
+        let next = s
+        match a {
+            .Editing => next.editing = !s.editing
+            .Polled => next.polled = !s.polled
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ObserverApprovalCase,mut errors: Vec<verify.FailureId>) {
+        if !observer_settings_hold(s) { errors.push(verify.FailureId.invariant("ObserverApproval",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: observer changes require a current resource, exact identifiers and confirmation by the original administrator" {
+    let spec = verify.spec<ObserverApprovalModel,ObserverApprovalCase,ObserverApprovalStep>(ObserverApprovalModel {})
+    let run = spec.try_explore(.{ name:"ObserverApproval",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

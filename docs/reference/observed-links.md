@@ -26,7 +26,7 @@ Supply `source_id`. Returns `source` with the current resource name and revision
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Optionally supply `site_id` and `page`. Returns `sources` at active sites, including disabled observers and bindings that need revision.
+Optionally supply `resource_id`, `site_id` and `page`. Both filters must agree. Returns `sources` at active sites, including disabled observers and bindings that need revision.
 
 ## RecordLinkSnapshot
 
@@ -75,3 +75,9 @@ Supply `sources` with 1–128 distinct `{id, version}` bindings. Returns `idle`,
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Supply `source_id`, `expected_version`, `lease` and either `observed_at` with `snapshot_json` or `failure` (`CREDENTIAL`, `TRANSPORT`, `REFUSED` or `UNREADABLE`). Returns `outcome`, `consecutive_failures` and `next_poll_at`. A valid failure ends only this claim. Reclaim after expiry if delivery was uncertain.
+
+## PreviewLinkSource
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply the fields for `RegisterLinkSource` or include `source_id` and the fields for `UpdateLinkSource`. Returns the proposed `source` settings with resolved `site` and `resource` revisions. The workspace signs the submitted fields for confirmation. A preview makes no reservation. Save rechecks the source and resource revisions, site access and uniqueness.
