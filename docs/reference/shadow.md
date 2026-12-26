@@ -10,6 +10,12 @@ Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 Provide `plan` with the active `site_id`, `starts_at`, `ends_at`, timing `policy` and `entities`. Select a current threshold-bearing monitor per entity and a separate reference actor and feed. The authenticated author cannot supply either stream. Returns a `comparison` with its frozen plan, ID, version, collection epoch and `close_at` deadline.
 
+## CancelShadowComparison
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Before `ends_at`, supply `comparison_id`, `expected_version` and a one-line `reason`. Neither source can cancel the run. Returns a `CANCELLED` comparison with retained evidence counts (`reference`, `candidate`, `duplicate_slots`, `conflicting_slots`) and the actor, time and reason. The monitor continues collecting independently. A cancelled run cannot be sealed or reviewed.
+
 ## RecordShadowEvidence
 
 Write · Access `worker` · Scope `tenant` · Retry `require_key`
@@ -38,4 +44,4 @@ Provide `comparison_id` to read the plan, sealed report and review when present.
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `comparisons` and the `ready_to_seal` flag. Optionally filter by `site_id` and `status` (`COLLECTING`, `SEALED` or `REVIEWED`). Use `page` for pagination.
+Returns a page of `comparisons` and the `ready_to_seal` flag. Optionally filter by `site_id` and `status` (`COLLECTING`, `CANCELLED`, `SEALED` or `REVIEWED`). Use `page` for pagination.

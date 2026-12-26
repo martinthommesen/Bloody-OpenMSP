@@ -41,7 +41,7 @@ Send [StartShadowComparison](reference/shadow.md#startshadowcomparison) as the c
 }
 ```
 
-The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects sealing and review. Evidence arrivals do not change that version. A candidate series can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run.
+The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. A candidate series can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservation and never issues a verdict.
 
 | Setting | Limit |
 | --- | --- |
@@ -101,6 +101,9 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ShadowEvidence | Twelve changes in each of five slots on both sides. Bad evidence cannot pass. | 120 | 2,160 |
 | ShadowLatency | Four eligibility states, either lane delayed, four onset and four recovery delays. Timing boundaries are inclusive. | 128 | 1,664 |
 | ShadowAdmission | Ten source conditions and four receipt times. Only a currently bound source can write. | 40 | 560 |
+| ShadowCancellation | Four actors, three observation phases and two revisions. Cancellation preserves evidence without a verdict. | 24 | 192 |
 | ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
+
+An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
 
 These synthetic cases cannot establish real collector independence, production coverage or capacity. Keep the measured report and review available for the accountable operator. Follow [security guidance](../SECURITY.md) for approved sources and evidence retention.
