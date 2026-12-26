@@ -22,7 +22,7 @@ preview=$(./openmsp call PreviewSubscriptionPlan "$plan")
 printf '%s\n' "$preview" | jq -e '.review'
 ```
 
-Check the proposed terms under `after`. On an edit, compare `before` and `after`, then check `affected_offers` and `pending_approvals`. Publishing an edited plan makes the offers tied to its earlier revision unavailable for new orders. It can also leave an unapproved order with outdated terms. Already approved orders and existing subscriptions keep their original terms.
+Check the proposed terms under `after`. On an edit, compare `before` and `after`, then check `affected_offers` and `pending_approvals`. Publishing an edited plan makes the offers tied to its earlier revision unavailable for new orders. For a pending order, the buyer can [review an updated offer or cancel](site-orders.md#when-an-offer-changes-before-approval). Already approved orders and existing subscriptions keep their original terms.
 
 When the review matches the intended change, copy its token and supply a key for this write.
 
