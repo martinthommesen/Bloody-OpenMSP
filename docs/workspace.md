@@ -38,6 +38,10 @@ Open **Support coverage** for a site or delivered service. Provider owners can a
 
 Open **Sites** to find a location by name, code or address. Select one for equipment health and your effective access. Company administrators can add sites and manage permissions. A delegate can issue a shorter grant with fewer rights. Follow the [site guide](sites.md#in-the-workspace) to set up or revoke access.
 
+## Check service health
+
+Choose **Services** and a site. Search by name, code or category. Choose a health count to narrow the list. Select a delivery for its current health and assessment time. Staff can [trace dependencies](service-map.md#follow-a-service-in-the-workspace) across company sites. A customer sees only the deliveries at a site they can view.
+
 ## Check equipment at a site
 
 Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.

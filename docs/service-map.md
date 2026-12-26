@@ -6,6 +6,12 @@ For a purchased service, [assign the delivered service to the order](service-act
 
 Use the [service commands](reference/service-map.md) through the [local or authenticated remote client](runtime.md). Owners, administrators and operators manage a single company’s service inventory. Resources and deliveries belong to one site. A dependency can cross sites in that company. Keep provider-owned equipment in the provider’s inventory. Use a [shared signal](sharing.md) to connect it to another company by consent. A link cannot grant site access.
 
+## Follow a service in the workspace
+
+Open **Services**, then the site and delivery. **Requirements** shows how many members each group needs. Follow an input to its site or inspect **Services using this input** to see which deliveries depend on it. A listed dependency does not establish a service interruption. A backup might still carry the full load.
+
+Open **Signals and history** for a direct monitor, or **View unit** for linked equipment. **Possible causes** identifies the inputs contributing to the current assessment. **Shared dependencies** identifies common points across paths, including dependencies used by healthy branches. A suspended site has no link. **Unknown** calls for evidence. Check the source and freshness before treating a signal as failed or recovered.
+
 ## Try a monitored cold room
 
 Start from [a disposable local store](../README.md#try-a-private-local-database) through `CreateTenant`. Run the example in the same shell with `jq` installed. The local owner is the synthetic collector named `local`. The commands register a room, link a storage delivery to it and record four degrees Celsius. The one-second pause puts the sample strictly after both definitions.
