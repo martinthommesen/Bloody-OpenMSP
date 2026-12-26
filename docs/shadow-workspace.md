@@ -19,6 +19,14 @@ Open **Monitoring → Parallel runs**. Use synthetic feeds in a disposable compa
 5. Choose a UTC start, complete intervals, minimum duration and timing limits. Leave time to arrange both streams. Schedule a quiet period, an impairment and a recovery long enough for both alarm policies. At least three intervals are required. The total number of pairs multiplied by intervals cannot exceed 4,096.
 6. Review the bindings, then choose **Schedule comparison**. A conflicting reservation or a changed revision requires a fresh selection. Save the run link for the person sealing the result and the independent reviewer.
 
+### Match two enrolled workers
+
+When two or more workers supply eligible measurements, **Match two workers** can fill a draft in one step. Choose the candidate, the reference and one collection interval. Optionally paste an exact resource URI to narrow the selection. Choose **Match measurements**.
+
+A proposed pair needs one measurement on each side with the same resource URI and metric key, distinct feeds and [compatible thresholds](../domains/shadow/workflow/bindings.blood). Duplicate keys for one resource on either side exclude that pair. Review the unmatched counts. A count covers only the eligible measurements at the selected cadence and scope. More than 32 pairs requires a narrower selection or a manual plan.
+
+Inspect the resource, metric rules, revisions and workers in the draft. Give each condition a recognizable name. For different key names, additional pairs or a reported reference, choose **Edit measurements**. Only **Schedule comparison** reserves the feeds. OpenMSP checks the selected revisions again at that point.
+
 ## Follow the evidence
 
 Choose a run across all sites, narrow it by status or open the runs for a particular monitor. Received counts show which scheduled observations arrived. The sealed assessment determines how many intervals were usable. A late submission, duplicate or conflict can make a populated interval unusable.
