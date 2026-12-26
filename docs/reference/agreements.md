@@ -14,6 +14,12 @@ Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Returns `parties` with identifiers and roles for publication. Use `page` to retrieve more.
 
+## PreviewAgreement
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Send a proposed `PublishAgreement` body without an idempotency key. Returns `preview` with the proposed version, checked clauses, dates and pinned calendar data. This check reserves no code, revision or calendar. Publication validates all references again at commit time.
+
 ## PublishAgreement
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
@@ -30,7 +36,7 @@ Require `agreement_id`, `expected_version` and `reason`. Immediately end all aut
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Returns `agreements` with current record versions, including withdrawn agreements. Use `page` to retrieve more. The latest publication can be scheduled. Resolve coverage for a specific duty and time before acting.
+Returns `agreements` with current record versions, including withdrawn agreements. Use `page` to retrieve more. Optional `site_id` selects the latest publications with a company clause or a scope at that site. An exclusion does not remove an entry from the directory. Expired, withdrawn and scheduled records remain available for review. Resolve coverage for a specific duty and time before acting.
 
 ## GetAgreement
 
@@ -43,6 +49,12 @@ Supply `agreement_id`. Returns `agreement`, `revisions` and the selected `public
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id`, `duty` and relevant `service_id`, `resource_id` and `asset_id`. For multiple affected resources on one service, send `service_id` and a nonempty list of distinct `resource_ids`. Omit the singular resource and asset fields. Optional `at` is an RFC 3339 whole second, defaulting to now. Returns `decision`, `customer_clocks` and `supplier_clocks` for the verified paths. For multiple paths, `decision.subject` names the delivery and `decision.paths` gives each linked resource and equipment. This provider-only assessment does not create cases, notify anyone or start clocks.
+
+## ListSupportDuties
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply a `site_id` with live `VIEW` access. Include `service_id` to select a specific delivery at that site. Returns paged `duties` sorted by `duty`, one label per effective, unambiguous support grant. Excluded obligations and supplier commitments cannot introduce labels. Use `page` to retrieve more.
 
 ## GetSupportCoverage
 

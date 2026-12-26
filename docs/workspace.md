@@ -21,6 +21,10 @@ You can still open **New request**, **Service catalog** or **Knowledge** directl
 
 The workspace uses [knowledge search and catalog recommendations](knowledge.md) within your current organization. It checks visibility and the current catalog revision again when you choose or review a service. A changed recommendation requires a fresh choice. A changed article opens at its latest visible revision with a notice. Review is read-only. Leaving the page, changing preferences or signing out can discard unsent details.
 
+## Check support for a site
+
+Open **Support coverage** for a site or delivered service. Provider owners can also register parties, check versions and publish scoped changes in **Agreements**. See [Look up support and manage agreements](agreement-workspace.md).
+
 ## Read the queue and update history
 
 - **Filter by state** using any [work status](../domains/lifecycle.blood). The selection stays visible when you reload or change tabs. For example, open **Closed** and choose **Aborted** to isolate abandoned changes. A closed state on **Open** can leave the filtered list empty.
