@@ -79,7 +79,7 @@ The report's eligibility index is private. The caller can project node results, 
 
 ## Bounds and verification
 
-IDs and names are exact, single-line strings of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
+IDs and names must fit [one exact line](../kernel/identifier.blood) of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
 
 | Scope | Limit |
 | --- | --- |
