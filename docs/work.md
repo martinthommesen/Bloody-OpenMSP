@@ -25,7 +25,7 @@ Each command below uses the version returned by the last one in a fresh tenant.
 | Change | Staff start execution with In progress before completing the change. Completion or an abort permits closing. Closing preserves the time of completion. |
 | Service order | Staff may hold or release an unstarted request. A worker can reserve a line only after release to Open or Acknowledged and after dependencies complete. Fulfillment controls active and terminal states. |
 
-The reason is visible to anyone who can read the item by default. Use `comment_visibility` to restrict a reason or comment. It is required for a nonempty `comment_md`. Restricted explanations stay on the scoped timeline. The workspace uses a public reason and offers a separate note field for internal conversation.
+Reopening requires a [visible explanation](operational-reviews.md). The reason is visible to anyone who can read the item by default. Use `comment_visibility` to restrict a reason or comment. It is required for a nonempty `comment_md`. Restricted explanations stay on the scoped timeline. The workspace uses a public reason and offers a separate note field for internal conversation.
 
 [Order processing](orders.md) validates the pinned plan before starting. A failed line can trigger reversal of earlier changes. A missing answer or failed rollback freezes dispatch for review. Finishing an order records the outcome, stops active clocks and resolves pages.
 
