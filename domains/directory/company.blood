@@ -1,0 +1,88 @@
+namespace openmsp
+
+priv fn authorized_company(t: Tx,row: Doc) -> Option<Doc> fails { Fault } {
+    let summary = tenant_summary(t.who,row)
+    if t.who.role == .ProviderOperator {
+        let .Some(period) = assigned_period(t.data,row.text("id"),t.who.actor,t.now)? else { return .None }
+        summary.set("assignment_starts_at",stamp(period.starts_at))
+        summary.set("assignment_ends_at",stamp(period.ends_at))
+    } else if t.who.tenant != "*" && t.who.tenant != row.text("id") { return .None }
+    .Some(summary)
+}
+
+priv fn authorized_companies(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let rows: Vec<Doc> = []
+    let active = q.has("active_only") && q.read<bool>("active_only")?
+    let search = if q.has("search") { std.text.lower(directory_label(q.read<str>("search")?)?) } else { "" }
+    if q.has("company_group_id") && t.who.role != .Owner { fail denied() }
+    let group = if q.has("company_group_id") { q.read<str>("company_group_id")? } else { "" }
+    for row in t.all("tenant") {
+        let .Some(summary) = authorized_company(t,row)? else { continue }
+        if active && row.text("status") != "ACTIVE" { continue }
+        if q.has("company_group_id") && row.text("company_group_id") != group { continue }
+        if !search.is_empty() && !row.text("id").contains(search) &&
+            !std.text.lower(row.text("display_name")).contains(search) { continue }
+        rows.push(summary)
+    }
+    rows.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    page("tenants", rows, q)?
+}
+
+priv fn company_slug(q: Doc,key: str) -> str fails { Fault } {
+    let id = q.require(key)?
+    if !valid_slug(id) { fail invalid("use a lowercase tenant slug") }
+    id
+}
+
+priv fn company_status(t: Tx,mut row: Doc,q: Doc) fails { Fault } {
+    if row.text("status") == "OFFBOARDING" { fail conflict("offboarding started") }
+    if q.has("status") {
+        if t.who.role != .Owner { fail denied() }
+        if !among(q.text("status"), "ACTIVE SUSPENDED") { fail invalid("invalid tenant status") }
+        if row.text("status") == "ACTIVE" && q.text("status") == "SUSPENDED" {
+            row.number("operator_epoch",row.num("operator_epoch")+1)
+        }
+        row.set("status", q.text("status"))
+    }
+}
+
+priv fn apply_company_settings(t: Tx,mut row: Doc,q: Doc,creating: bool) fails { Fault } {
+    company_membership(t,mut row,q)?
+    let prior_policy = ticket_policy(row)?
+    row.merge(q, "display_name zitadel_org_id default_autonomy_tier llm_routing_policy autonomy_governance white_label_config")
+    row.set("display_name",directory_label(row.require("display_name")?)?)
+    if q.has("white_label_config") { row.put("white_label_config",portal_brand(row)?) }
+    validate_governance(row)?
+    // Changing a limit and restoring it must not revive a previous lease.
+    if !creating && prior_policy != ticket_policy(row)? {
+        row.number("ticket_policy_revision",prior_policy.revision+1)
+    }
+}
+
+priv fn write_company(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let creating = t.op == .CreateTenant
+    let id = company_slug(q,if creating { "slug" } else { "tenant_id" })?
+    let row = if creating {
+        if t.data.rows.contains("tenant/$id") { fail conflict("duplicate tenant") }
+        let d = field("slug", id)
+        d.set("provider_id", "provider")
+        d.set("status", "ACTIVE")
+        d.set("default_autonomy_tier", "DISABLED")
+        d
+    } else { t.review("tenant", id, q)? }
+    if t.op == .InitiateTenantOffboarding {
+        if q.flag("shred_openbao_transit_kek") { fail conflict("no external key manager configured") }
+        row.set("status", "OFFBOARDING")
+        let _ = t.save("tenant", id, row)
+        return field("status", "OFFBOARDING")
+    }
+    company_status(t,mut row,q)?
+    apply_company_settings(t,mut row,q,creating)?
+    let org = row.text("zitadel_org_id")
+    if !org.is_empty() {
+        for other in t.all("tenant") {
+            if other.text("id") != id && other.text("zitadel_org_id") == org { fail conflict("organization in use") }
+        }
+    }
+    field("tenant",t.save("tenant",id,row))
+}

@@ -44,13 +44,13 @@ Pass `tmf_api_code` and an HTTPS `callback_url` of at most [2,048 bytes](../inte
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Pass `subscription_id` for the saved `subscription`, including its active flag. Team paging destinations are managed separately.
+Pass `subscription_id` for the saved `subscription`, including its active flag. Team paging and service notice routes stay with the team and service that own them. Both return 404 here.
 
 ## ListHubSubscriptions
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Read a page of active `subscriptions`, optionally filtered by `tmf_api_code`. Paging destinations are excluded.
+Read a page of active `subscriptions`, optionally filtered by `tmf_api_code`. The list excludes team paging and service notice routes.
 
 ## UnregisterHubSubscription
 
@@ -80,4 +80,4 @@ As the claimant, send `delivery_id`, the current `lease` and `http_status` befor
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Select an active `subscription_id` after correcting its delivery problem. Include its `expected_version` to reject a stale edit. Eligible dead letters return to pending with their attempts reset. Superseded page notices stay out of the queue. Service notices use [RetryServiceNoticeDelivery](assurance.md#retryservicenoticedelivery) instead. Returns `requeued_count`.
+Select an active `subscription_id` after correcting its delivery problem. Include its `expected_version` to reject a stale edit. Eligible dead letters return to pending with their attempts reset. For team paging, you can retry a failed delivery through this command even though the route stays off the hub list. A triggered page must still be current, within its deadline and assigned to an available responder. The worker [rechecks eligibility](../../domains/deliveries.blood) when claiming it. Superseded notices stay out of the queue. Service notices use [RetryServiceNoticeDelivery](assurance.md#retryservicenoticedelivery) instead. Returns `requeued_count`.
