@@ -1,0 +1,108 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TicketPolicy {
+    priv mode: ElevationPolicy
+    priv requires_ticket: bool
+    priv max_duration_seconds: u64
+    priv revision: u64
+    priv company_epoch: u64
+}
+
+priv fn ticket_policy(settings: Doc) -> TicketPolicy fails { Fault } {
+    let policy = governance(settings)?
+    TicketPolicy {
+        mode:policy.jit_approval_mode,requires_ticket:policy.require_jit_for_msp,
+        max_duration_seconds:policy.max_jit_duration_secs,
+        revision:settings.num("ticket_policy_revision"),company_epoch:settings.num("operator_epoch")
+    }
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum TicketAccessState { Standard, Required, Pending, Active }
+
+priv struct SupportAccess {
+    priv policy: TicketPolicy
+    priv state: TicketAccessState
+    priv assignment: str = ""
+    priv assignment_end: u64 = 0
+    priv expires_at: u64 = 0
+    priv request_stamp: str = ""
+    priv approval: str = ""
+}
+
+/// A caller without a lease must be able to start a request. Only expose
+/// their current terms and deadlines, never ticket or reviewer data.
+priv fn ticket_access(t: Tx) -> SupportAccess fails { Fault } {
+    if !t.who.role.support_actor() { fail denied() }
+    let settings = t.settings()?
+    let policy = ticket_policy(settings)?
+    let access = SupportAccess { policy,state:if policy.requires_ticket { .Required } else { .Standard } }
+    let actor = t.who.actor
+    if t.who.role == .ProviderOperator {
+        access.assignment = checked_assignment(t,actor)?
+        access.assignment_end = t.get("operator_assignment",access.assignment)?.time("ends_at")?
+    }
+    if (try check_elevation(t.data,settings,actor,t.now,t.who.role,access.assignment)).is_ok() {
+        access.state = .Active
+        let current = t.get("jit",actor)?
+        access.expires_at = current.read<u64>("until")?
+        access.request_stamp = current.require("request_stamp")?
+        return access
+    }
+    for entry in t.all("approval") {
+        if entry.text("subject_kind") != "JIT" || entry.text("requester_pseudonym_id") != actor ||
+            approval_status(entry,t.now)? != "PENDING" { continue }
+        let lease = parse(entry.require("current_payload_json")?)?
+        if lease.text("operator_assignment_id") != access.assignment || lease.text("issued_for") != t.who.role.label() ||
+            lease.read<TicketPolicy>("ticket_policy")? != policy { continue }
+        access.state = .Pending
+        access.approval = entry.require("id")?
+        access.request_stamp = lease.require("request_stamp")?
+        access.expires_at = entry.time("expires_at")?
+        break
+    }
+    access
+}
+
+priv fn ticket_policy_token(t: Tx,access: SupportAccess) -> str {
+    let terms = field("policy",access.policy)
+    terms.set("assignment",access.assignment)
+    site_decision_token(t,"ticket-policy",terms)
+}
+
+priv fn verify_ticket_policy(t: Tx,q: Doc,access: SupportAccess) fails { Fault } {
+    if !std.crypto.ct_eq(ticket_policy_token(t,access),q.require("policy_token")?) {
+        fail conflict("The support policy or shift changed. Check access again.")
+    }
+}
+
+/// Bind a cancellation to the exact review or lease shown in the form.
+/// Two grants made in the same second can have identical deadlines.
+priv fn withdrawal_token(t: Tx,access: SupportAccess) -> str {
+    let terms = field("policy",ticket_policy_token(t,access))
+    terms.put("state",access.state)
+    terms.set("request",access.request_stamp)
+    terms.set("approval",access.approval)
+    terms.number("expires",access.expires_at)
+    site_decision_token(t,"ticket-withdrawal",terms)
+}
+
+priv fn support_access_view(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"")?
+    let access = ticket_access(t)?
+    let result = field("state",access.state)
+    result.put("mode",access.policy.mode)
+    result.number("max_duration_seconds",access.policy.max_duration_seconds)
+    result.toggle("requires_ticket",access.policy.requires_ticket)
+    result.toggle("may_read",!access.policy.requires_ticket || access.state == .Active)
+    result.set("policy_token",ticket_policy_token(t,access))
+    if access.expires_at != 0 {
+        result.set("expires_at",stamp(access.expires_at))
+        result.set("withdrawal_token",withdrawal_token(t,access))
+    }
+    if access.assignment_end != 0 { result.set("assignment_ends_at",stamp(access.assignment_end)) }
+    result
+}

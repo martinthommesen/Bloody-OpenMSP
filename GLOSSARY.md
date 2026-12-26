@@ -12,7 +12,7 @@ Use the same names in the workspace, command line, protocols and worker logs. Th
 | **Principal** | An authenticated actor, role and tenant binding. Only the provider owner can hold a wildcard binding. |
 | **Requester** | The person asking for service. A principal with the requester role can read their own requester-visible work. |
 | **Audience** | The readers allowed to see an item or update. A wider audience on an update cannot widen access to its **work item**. |
-| **JIT elevation** | Time-limited support access granted to a particular **principal** under a **tenant** policy. It can expire or be revoked. |
+| **JIT elevation** | Temporary access to a **principal**’s ordinary company-wide permissions, justified by an active ticket. The approval depends on the current policy, role and any operator assignment. |
 
 ## Service design
 
