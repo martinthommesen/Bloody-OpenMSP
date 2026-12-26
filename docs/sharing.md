@@ -65,7 +65,7 @@ Use [GetSharedOutage](reference/sharing.md#getsharedoutage) in the supplying com
 
 [ClaimSharedOutage](reference/sharing.md#claimsharedoutage) and [UpdateSharedOutage](reference/sharing.md#updatesharedoutage) check both the measured outage revision and the latest coordinator revision. Read [the history](reference/sharing.md#listsharedoutageupdates) after a handoff. A new observation can change the outage while an operator is preparing an update.
 
-To check current service health, select one receiving company and call [GetSharedExposure](reference/sharing.md#getsharedexposure) with the connection’s offer ID. It requires independent owner access there, including temporary elevation when configured. It can show a newer service state than the latest recorded assessment. Reassess before acting. See the [workspace steps](sharing-workspace.md#record-an-accountable-response).
+To check current service health, select one receiving company and call [GetSharedExposure](reference/sharing.md#getsharedexposure) with the connection’s offer ID. It requires independent owner access there, including temporary elevation when configured. The summary covers all current services with an active path to the inlet. Suspending a site removes paths through it. A second, active path can keep a service in the result. Its live health can differ from the latest recorded assessment. Reassess before acting. See the [workspace steps](sharing-workspace.md#record-an-accountable-response).
 
 ## Stop or revise supply
 
