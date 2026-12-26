@@ -100,7 +100,7 @@ Supply worker-approved `destinations` or a `bindings` array of ID and version pa
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-As the claimant, send `agent_action_id` and `lease`. Stop work on `cancel_requested`. A heartbeat cannot extend the action's overall authorization deadline. A successful renewal returns the current action `version` and `leased_until`.
+As the claimant, send `agent_action_id` and `lease`. Stop work on `cancel_requested`. Read the returned action `status`. A stopped renewal in `REVIEW` requires independent verification. A heartbeat cannot extend the action's overall authorization deadline. A successful renewal returns the current action `version` and `leased_until`.
 
 ## ReportAgentAction
 
@@ -138,7 +138,7 @@ Claim work for the authenticated edge zone using the approved `destinations` and
 
 Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
 
-Use the claiming zone's identity, `agent_action_id` and `lease`. A true `cancel_requested` means the worker must stop. Never start a second send after losing contact. Successful renewal includes the new action `version` and `leased_until`.
+Use the claiming zone's identity, `agent_action_id` and `lease`. A true `cancel_requested` means the worker must stop. Read the returned `status` to distinguish a pending `REVIEW` from a completed cancellation. Never start a second send after losing contact. Successful renewal includes the new action `version` and `leased_until`.
 
 ## CompleteEdgeTask
 
