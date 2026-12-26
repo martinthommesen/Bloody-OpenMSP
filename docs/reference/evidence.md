@@ -34,6 +34,8 @@ Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
 Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range. For a monitoring comparison, `seal.entity_id` names the block and `seal.member_index` gives the absolute zero-based interval in that change. Other rows can omit the index.
 
+For directory writes, `seal.provisioning_role` distinguishes a SCIM credential from an owner or administrator. When the role is `scim`, `seal.actor` is the [public credential ID](../protocols.md#provision-people-and-groups). Older provisioning entries may contain only an authentication lookup value. The view substitutes `unattributed` and sets `attribution_unavailable: true` on those entries. Do not guess the credential from its description or issuer. The original hash remains available. Use `VerifyAuditChain` and inclusion proofs to check the sealed history, since the redacted view cannot reproduce that hash.
+
 ## VerifyAuditChain
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`

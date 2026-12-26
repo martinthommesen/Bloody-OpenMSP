@@ -4,7 +4,9 @@ Use the same tenant, identity, transaction, audit and retry rules as a local com
 
 ## Provision people and groups
 
-Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_seconds` and an optional description. Keep the returned token private. Send it in the Authorization header. A bearer is bound to a single tenant. Use `RevokeScimToken` with the token id to withdraw it. For an owner operating locally, supply `tenant_id` in the query.
+Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_seconds` and an optional description. Keep the returned token private. Send it in the Authorization header. A bearer is bound to a single tenant. Use `RevokeScimToken` with the token ID to withdraw it. For an owner operating locally, supply `tenant_id` in the query.
+
+Keep the public `token_id` with your rotation record. For each write, including derived membership, team and role changes, [ListAuditEntries](reference/evidence.md#listauditentries) reports that ID as `seal.actor` with `seal.provisioning_role` set to `scim`. A tenant administrator can match it to `ListScimTokens` after revocation or expiry. An auditor can compare it with the rotation record. Another credential issued by the same administrator has its own ID. A retry of a keyed issuance omits the bearer. If you lost the first reply, revoke the credential and issue another.
 
 | Path | Operations |
 | --- | --- |
