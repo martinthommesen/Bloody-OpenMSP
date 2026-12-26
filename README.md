@@ -53,6 +53,8 @@ Read the [work lifecycle guide](docs/work.md) for status changes, holds and reop
 
 ## Run background work
 
+[Manage sites](docs/sites.md#in-the-workspace) across departments, grant temporary access and review [equipment health](docs/monitoring.md).
+
 [Run a worker](docs/worker.md) for [service deadlines](docs/deadlines.md), [on-call response](docs/on-call.md), [approved tool calls](docs/tool-workers.md), order fulfillment and subscription delivery. See [agent actions](docs/actions.md) for independent votes, tool dispatch and temporary support access. [Verify incident recovery](docs/recovery.md) before resolving alarms. Start with `./openmsp worker worker.json --once`. Without approved peers it runs only local work. Run a [zone worker](docs/edge.md) to pull reviewed actions from the gateway without a local database.
 
 ## Connect remotely

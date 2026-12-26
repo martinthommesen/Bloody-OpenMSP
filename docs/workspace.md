@@ -30,6 +30,10 @@ The workspace uses [knowledge search and catalog recommendations](knowledge.md) 
 - **Post an update** to return to the newest activity. The workspace shows up to 25 visible entries per page. **Next** takes you to older entries and **Previous** to newer ones. An outdated page beyond your visible history returns to the first page. Refresh from there if someone posts while you browse. [Timeline commands](work.md#read-activity) use the same order.
 - **Edit an article** in Knowledge to change its title or content. The form preserves the original incident and related services. A stale edit conflicts. Reopen the article and apply your changes to its latest version. The source work item must still be visible to the editor.
 
+## Find a site
+
+Open **Sites** to find a location by name, code or address. Select one for equipment health and your effective access. Company administrators can add sites and manage permissions. A delegate can issue a shorter grant with fewer rights. Follow the [site guide](sites.md#in-the-workspace) to set up or revoke access.
+
 ## Manage a service order
 
 Open the order in **My requests** or the work queue. **Fulfillment** shows each requested change, its prerequisites and the latest result. Refresh for new results. Requesters can cancel their own visible orders. Staff can cancel orders they can access. Expand **Cancel order** and enter a reason visible to the requester and staff. A queued order stops immediately. For work in progress, cancellation stops unstarted items and waits for the worker to check and reverse existing changes.
@@ -55,9 +59,9 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 | Identity | Starting page and access |
 | --- | --- |
 | Owner | Select or create an organization. The wildcard binding is exclusive to this role. |
-| Admin | Work queue and organization management, including audit and integrations |
-| Operator and client | Work queue, guided help, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
-| Requester | Own requests, guided help, available catalog offerings and public knowledge |
+| Admin | Work queue, sites and organization management, including audit and integrations |
+| Operator and client | Work queue, authorized sites, guided help, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
+| Requester | Own requests, authorized sites, guided help, available catalog offerings and public knowledge |
 | Auditor | Read-only audit history, batch proofs and monthly statements |
 | Worker, edge and SCIM | No interactive sign-in |
 
