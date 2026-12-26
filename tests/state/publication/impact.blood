@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PublicationImpactModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PublicationImpactEvent { Unrelated, PendingChanged, AnotherOffer, PlanChanged, OfferChanged, CatalogChanged, Suspended, SiteRenamed, OtherSiteRenamed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PublicationImpactCase {
+    priv offer: bool = false
+    priv pending: bool = false
+    priv event: PublicationImpactEvent = .Unrelated
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PublicationImpactStep { ToggleOffer, TogglePending, SetEvent(PublicationImpactEvent) }
+
+impl verify.Named<PublicationImpactStep> for PublicationImpactModel {
+    fn action_name(_m: Self,a: PublicationImpactStep) -> str { std.text.show(a) }
+}
+
+priv fn rename_publication_site(mut t: Tx,site: str) fails { Fault } {
+    let q = field("site_id",site)
+    q.number("expected_version",1)
+    q.set("name","Cold room annex")
+    let _ = scoped_call(mut t,"UpdateSite",q)?
+}
+
+priv fn publication_impact_scenario(s: PublicationImpactCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    let draft = if s.offer { site_offer_edit(offer)? } else { field("plan_id",shop.plan.require("id")?) }
+    draft.number("expected_version",1)
+    draft.set("name","Managed points")
+    let place = storefront_request(offer)?
+    t.who = site_principal("buyer")
+    let order = if s.pending { scoped_call(mut t,"PlaceSiteOrder",place)?.child("order") } else { Doc {} }
+    t.who = owner.clone()
+    let read = if s.offer { "PreviewSiteOffering" } else { "PreviewSubscriptionPlan" }
+    let write = if s.offer { "ConfigureSiteOffering" } else { "ConfigureSubscriptionPlan" }
+    let preview = scoped_call(mut t,read,draft)?
+    if preview.child("review").read<u64>("pending_approvals")? != (if s.pending { 1 } else { 0 }) { return false }
+    draft.set("review_token",preview.require("review_token")?)
+    match s.event {
+        .Unrelated => { let _ = configured_plan(mut t,"other","EUR",1300)? }
+        .PendingChanged => {
+            t.who = site_principal("buyer")
+            if s.pending { let _ = scoped_call(mut t,"CancelSiteOrder",storefront_cancel(order)?)? }
+            place.set("idempotency_key","replacement")
+            let _ = scoped_call(mut t,"PlaceSiteOrder",place)?
+            t.who = owner
+        }
+        .AnotherOffer => {
+            let other = shop.proposal.clone()
+            other.set("site_id",shop.outside)
+            let _ = apply_reviewed_offering(mut t,other)?
+        }
+        .PlanChanged => amend_offer(mut t,shop,offer,.NewRate)?
+        .OfferChanged => amend_offer(mut t,shop,offer,.Rename)?
+        .CatalogChanged => amend_offer(mut t,shop,offer,.Override)?
+        .Suspended => {
+            change_site_status(mut t,shop.site,"SUSPENDED",1)?
+            if !s.offer {
+                let current = draft.clone()
+                current.remove("review_token")
+                let review = scoped_call(mut t,read,current)?.child("review")
+                let linked = review.items("affected_offers")
+                if linked.len() != 1 { return false }
+                let badge = publication_status(linked[0],false)
+                if !badge.as_str().contains("Site suspended") || badge.as_str().contains("Available") { return false }
+            }
+        }
+        .SiteRenamed => rename_publication_site(mut t,shop.site)?
+        .OtherSiteRenamed => rename_publication_site(mut t,shop.outside)?
+    }
+    if s.offer && s.event == .Suspended { return commerce_rejection(mut t,write,draft,403) }
+    if (s.event is .Unrelated | .OtherSiteRenamed) || (s.offer && s.event == .AnotherOffer) {
+        let result = scoped_call(mut t,write,draft)?
+        return result.child(if s.offer { "offering" } else { "plan" }).num("version") == 2
+    }
+    commerce_rejection(mut t,write,draft,409)
+}
+
+impl verify.Model<PublicationImpactCase,PublicationImpactStep> for PublicationImpactModel {
+    fn init(_m: Self,mut out: Vec<PublicationImpactCase>) { out.push(PublicationImpactCase {}) }
+    fn actions(_m: Self,_s: PublicationImpactCase,mut out: Vec<PublicationImpactStep>) {
+        out.push(.ToggleOffer)
+        out.push(.TogglePending)
+        for value in PublicationImpactEvent.values() { out.push(.SetEvent(value)) }
+    }
+    fn step(_m: Self,s: PublicationImpactCase,a: PublicationImpactStep) -> Option<PublicationImpactCase> {
+        let next = s
+        match a {
+            .ToggleOffer => next.offer = !s.offer
+            .TogglePending => next.pending = !s.pending
+            .SetEvent(value) => next.event = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PublicationImpactCase,mut broken: Vec<verify.FailureId>) {
+        let ok = publication_impact_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("PublicationImpact",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: reviewed effects survive unrelated activity and fail closed on a changed site, source or pending order" {
+    let spec = verify.spec<PublicationImpactModel,PublicationImpactCase,PublicationImpactStep>(PublicationImpactModel {})
+    let run = spec.try_explore(.{ name:"PublicationImpact",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 396
+}

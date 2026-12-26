@@ -24,11 +24,20 @@ Each customer grant also requires `VIEW`. A group, department or team associatio
 
 ## Record the sale
 
-Run these first two calls once. Save `site.id`, `plan.id` and `plan.version`.
+Use Bash and [jq](https://jqlang.org/) to create the site and publish a reviewed plan. Keep `site.id`, `plan.id` and `plan.version`.
 
 ```sh
 ./openmsp call RegisterSite '{"tenant_id":"acme","code":"north","name":"North depot","idempotency_key":"north"}'
-./openmsp call ConfigureSubscriptionPlan '{"tenant_id":"acme","code":"room-care","name":"Cold room support","unit":"room","currency":"EUR","monthly_unit_minor":2800,"activation_unit_minor":100,"meters":[{"code":"visit","unit":"inspection","unit_minor":75}],"idempotency_key":"care-plan"}'
+plan='{"tenant_id":"acme","code":"room-care","name":"Cold room support","unit":"room","currency":"EUR","monthly_unit_minor":2800,"activation_unit_minor":100,"meters":[{"code":"visit","unit":"inspection","unit_minor":75}]}'
+review=$(./openmsp call PreviewSubscriptionPlan "$plan")
+printf '%s\n' "$review" | jq -e '.review'
+```
+
+Check the proposed terms and affected purchases. When they match the [intended plan](publication.md), publish with this owner’s token.
+
+```sh
+request=$(jq -cn --argjson plan "$plan" --argjson review "$review" '$plan + {review_token:$review.review_token,idempotency_key:"care-plan"}')
+./openmsp call ConfigureSubscriptionPlan "$request"
 ```
 
 Only a provider owner can import a historical start. A company administrator should omit `starts_at` to buy now, or select a future instant. An exact retry after the start still returns the original purchase.

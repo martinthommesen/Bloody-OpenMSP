@@ -1,0 +1,147 @@
+namespace openmsp
+
+priv struct OfferSource {
+    priv id: str
+    priv digest: str
+}
+
+priv struct OfferDraftItem {
+    priv source: OfferSource
+    priv code: str = ""
+    priv needs: str = ""
+}
+
+priv struct PublicationLookup {
+    priv query: str = ""
+    priv offset: u64 = 0
+}
+
+priv struct CommercialOfferForm {
+    priv target: PublicationTarget = PublicationTarget {}
+    priv code: str = ""
+    priv name: str = ""
+    priv available: bool = true
+    priv plan: str = ""
+    priv plans: PublicationLookup = PublicationLookup {}
+    priv catalog: PublicationLookup = PublicationLookup {}
+    priv items: Vec<OfferDraftItem> = []
+}
+
+priv fn offer_source(value: str) -> OfferSource fails { Fault } {
+    let pos = std.text.find(value,".") ?? fail invalid("Choose a catalog item.")
+    let id = value[pos+1..].clone()
+    if pos != 64 || id.is_empty() || id != id.trim() { fail invalid("Choose a current source edition.") }
+    OfferSource { id,digest:value[0..pos].clone() }
+}
+
+priv fn stored_offer_form(row: Doc) -> CommercialOfferForm fails { Fault } {
+    let price = row.read<SubscriptionPrice>("price")?
+    let target = PublicationTarget { id:row.require("id")?,version:row.read<u64>("version")? }
+    let selected = "${price.plan_version}.${price.plan_id}"
+    offer_form_fields(row,move target,move selected)?
+}
+
+priv fn offer_form_fields(row: Doc,move target: PublicationTarget,move plan: str) -> CommercialOfferForm fails { Fault } {
+    let form = CommercialOfferForm {
+        target,plan,code:row.require("code")?,name:row.require("name")?,available:row.flag("available")
+    }
+    for item in row.items("items") {
+        form.items.push(OfferDraftItem {
+            source:OfferSource { id:item.require("blueprint_id")?,digest:item.require("expected_spec_digest")? },
+            code:item.require("item_code")?,needs:std.text.join(item.strings("relies_on_item_codes"),", ")
+        })
+    }
+    form
+}
+
+priv fn publication_lookup(q: Doc,key: str) -> PublicationLookup fails { Fault } {
+    let index = "${key}_offset"
+    let query = q.text("${key}_q").trim().clone()
+    let offset = if q.has(index) { canonical_count(q.read<str>(index)?)? } else { 0 }
+    PublicationLookup { query,offset }
+}
+
+priv fn read_offer_form(q: Doc) -> CommercialOfferForm fails { Fault } {
+    let count = canonical_count(q.read<str>("item_count")?)?
+    if count > 0 { check_order_size(count)? }
+    let form = CommercialOfferForm {
+        target:publication_target(q)?,code:q.read<str>("code")?,name:q.read<str>("name")?,
+        available:publication_toggle(q)?,plan:q.read<str>("plan")?,
+        plans:publication_lookup(q,"plan")?,catalog:publication_lookup(q,"source")?
+    }
+    let keys = "$COMMERCE_FIELDS version code name available plan plan_q plan_offset source source_q source_offset item_count edit"
+    for i in 0..count {
+        let prefix = "item.$i"
+        keys.push(" ${prefix}.code ${prefix}.needs ${prefix}.source")
+        form.items.push(OfferDraftItem {
+            source:offer_source(q.read<str>("${prefix}.source")?)?,
+            code:q.read<str>("${prefix}.code")?,needs:q.read<str>("${prefix}.needs")?
+        })
+    }
+    declared_members(q,keys)?
+    form
+}
+
+priv fn adjust_offer_rows(mut form: CommercialOfferForm,edit: str,source: str) fails { Fault } {
+    if edit == "add_item" {
+        check_order_size(form.items.len()+1)?
+        form.items.push(OfferDraftItem { source:offer_source(source)? })
+    } else if (try edit.strip_prefix("replace_item.")) is .Ok(i) {
+        let index = item_position(i,form.items.len())?
+        form.items[index].source = offer_source(source)?
+    } else if (try edit.strip_prefix("remove_item.")) is .Ok(i) {
+        let _ = form.items.remove(canonical_count(i)?) ?? fail invalid("Choose an existing item.")
+    } else if edit == "find_plan" { form.plans.offset = 0 }
+    else if edit == "find_source" { form.catalog.offset = 0 }
+    else if (try edit.strip_prefix("plans.")) is .Ok(value) { form.plans.offset = canonical_count(value)? }
+    else if (try edit.strip_prefix("catalog.")) is .Ok(value) { form.catalog.offset = canonical_count(value)? }
+    else { fail invalid("Choose one offer edit.") }
+}
+
+priv fn offer_dependencies(text: str) -> Vec<str> fails { Fault } {
+    let codes: Vec<str> = []
+    if text.trim().is_empty() { return codes }
+    for part in text.split(",") {
+        let code = part.trim().clone()
+        if code.is_empty() || codes.len() >= 127 { fail invalid("Separate item codes with a single comma.") }
+        codes.push(code)
+    }
+    codes
+}
+
+priv fn offer_candidate(site: str,form: CommercialOfferForm) -> Doc fails { Fault } {
+    let q = field("site_id",site)
+    if !form.target.id.is_empty() {
+        q.set("offering_id",form.target.id)
+        q.number("expected_version",form.target.version)
+    }
+    q.set("code",form.code)
+    q.set("name",form.name)
+    q.toggle("available",form.available)
+    let plan = reviewed_selection(form.plan)?
+    q.set("plan_id",plan.id)
+    q.number("expected_plan_version",plan.version)
+    let items: Vec<SiteItemInput> = []
+    for item in form.items {
+        items.push(SiteItemInput {
+            item_code:item.code.clone(),blueprint_id:item.source.id.clone(),
+            expected_spec_digest:item.source.digest.clone(),relies_on_item_codes:offer_dependencies(item.needs)?
+        })
+    }
+    q.put("items",items)
+    q
+}
+
+priv fn offer_authoring_action(s: Server,c: ViewContext,desk: OrderWorkspace) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let site = desk.site
+    let form = read_offer_form(c.query)?
+    let source = c.query.text("source")
+    if c.query.has("edit") {
+        adjust_offer_rows(mut form,c.query.require("edit")?,source)?
+        let page = publication_offer_editor(s,c,site,form)?
+        return workspace_document(c,commerce_frame(c,desk,.Offers,page))
+    }
+    if !source.is_empty() { fail invalid("Add the selected item or clear the catalog choice.") }
+    preview_release(s,c,desk,false,offer_candidate(site,form)?)?
+}

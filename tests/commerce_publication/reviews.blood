@@ -1,0 +1,189 @@
+namespace openmsp
+
+test "publishing a new plan and site offer requires the provider's own current preview" {
+    let t = finance_tx()
+    let ordinary = sale_plan("first","NOK",1599)
+    assert commerce_rejection(mut t,"ConfigureSubscriptionPlan",ordinary,400)
+    let shop = storefront(mut t)?
+    let input = shop.proposal
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",input,400)
+    let unchanged = std.json.encode(t.data)
+    let review = scoped_call(mut t,"PreviewSiteOffering",input)?
+    assert unchanged == std.json.encode(t.data) && t.all("site_catalog_key").is_empty()
+    let impact = review.child("review")
+    assert impact.text("site_id") == shop.site
+    assert impact.child("after").flag("available") && impact.child("after").items("items").len() == 2
+    assert impact.strings("new_reservations").len() == 2
+    assert !impact.ordered().contains("config_payload_json")
+    let request = input.clone()
+    request.set("review_token",review.require("review_token")?)
+    request.set("idempotency_key","publish-the-site")
+    let changed = request.clone()
+    changed.toggle("available",false)
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",changed,409)
+    t.who.actor = "other-owner"
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",request,409)
+    t.who = finance_tx().who
+    let saved = scoped_call(mut t,"ConfigureSiteOffering",request)?
+    assert saved.child("offering").flag("available")
+    assert t.all("site_catalog_key").len() == 2
+    let current = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(current)?
+    assert scoped_call(mut t,"ConfigureSiteOffering",request)?.ordered() == saved.ordered()
+    assert current == std.json.encode(t.data)
+    t.who = Principal { actor:"ada",role:.Admin,tenant:"acme" }
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",request,403)
+    assert commerce_rejection(mut t,"PreviewSiteOffering",input,403)
+}
+
+test "plan review tracks every affected site and pending approval while unrelated company writes remain independent" {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let original = storefront_publish(mut t,shop)?
+    let prices = field("plan_id",shop.plan.require("id")?)
+    prices.number("expected_version",1)
+    prices.number("monthly_unit_minor",2050)
+    let before = scoped_call(mut t,"PreviewSubscriptionPlan",prices)?
+    let initial = before.child("review")
+    assert initial.items("affected_offers").len() == 1 && initial.num("pending_approvals") == 0
+    let add = shop.proposal.clone()
+    add.set("site_id",shop.outside)
+    let _ = apply_reviewed_offering(mut t,add)?
+    prices.set("review_token",before.require("review_token")?)
+    assert commerce_rejection(mut t,"ConfigureSubscriptionPlan",prices,409)
+    prices.remove("review_token")
+    let next = scoped_call(mut t,"PreviewSubscriptionPlan",prices)?
+    assert next.child("review").items("affected_offers").len() == 2
+    t.who = site_principal("buyer")
+    let placed = scoped_call(mut t,"PlaceSiteOrder",storefront_request(original)?)?.child("order")
+    t.who = owner
+    prices.set("review_token",next.require("review_token")?)
+    assert commerce_rejection(mut t,"ConfigureSubscriptionPlan",prices,409)
+    prices.remove("review_token")
+    let revised = scoped_call(mut t,"PreviewSubscriptionPlan",prices)?
+    assert revised.child("review").num("pending_approvals") == 1
+    let _ = site_fixture(mut t,"","neutral")?
+    prices.set("review_token",revised.require("review_token")?)
+    prices.set("idempotency_key","adopt-rate")
+    let saved = scoped_call(mut t,"ConfigureSubscriptionPlan",prices)?
+    assert saved.child("plan").num("monthly_unit_minor") == 2050
+    let after = std.json.encode(t.data)
+    assert scoped_call(mut t,"ConfigureSubscriptionPlan",prices)?.ordered() == saved.ordered()
+    t.who = site_principal("manager")
+    let terms = storefront_view(mut t,placed)?
+    assert !terms.flag("can_approve") && terms.child("price").num("monthly_unit_minor") == 1599
+    assert commerce_rejection(mut t,"ConfigureSubscriptionPlan",prices,403)
+    assert commerce_rejection(mut t,"PreviewSubscriptionPlan",prices,403)
+    assert after == std.json.encode(t.data)
+}
+
+test "a stale offer can be withdrawn through review without giving back its catalog keys" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let original = storefront_publish(mut t,shop)?
+    let close = field("plan_id",shop.plan.require("id")?)
+    close.number("expected_version",1)
+    close.toggle("available",false)
+    let _ = apply_reviewed_plan(mut t,close)?
+    let stop = field("site_id",shop.site)
+    stop.set("offering_id",original.require("id")?)
+    stop.number("expected_version",1)
+    stop.toggle("available",false)
+    let preview = scoped_call(mut t,"PreviewSiteOffering",stop)?
+    let after = preview.child("review").child("after")
+    assert !after.flag("available") && preview.child("review").strings("new_reservations").is_empty()
+    stop.set("review_token",preview.require("review_token")?)
+    let result = scoped_call(mut t,"ConfigureSiteOffering",stop)?
+    assert !result.child("offering").flag("available") && t.all("site_catalog_key").len() == 2
+}
+
+test "reservation changes require a second review and a suspended site denies the saved receipt" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let first = reviewed_offering_input(mut t,shop.proposal)?
+    let competing = shop.proposal.clone()
+    competing.set("site_id",shop.outside)
+    let _ = apply_reviewed_offering(mut t,competing)?
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",first,409)
+    let review = scoped_call(mut t,"PreviewSiteOffering",shop.proposal)?
+    assert review.child("review").strings("new_reservations").is_empty()
+    first.set("review_token",review.require("review_token")?)
+    first.set("idempotency_key","office-activation")
+    let _ = scoped_call(mut t,"ConfigureSiteOffering",first)?
+    change_site_status(mut t,shop.site,"SUSPENDED",1)?
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",first,403)
+    assert t.all("site_catalog_key").len() == 2 && t.all("site_offering").len() == 2
+}
+
+test "a new request for a plan changes its impact without disclosing the requester or reopening an accepted purchase" {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let sale = benefit_sale(mut t,30)?
+    let site = sale.require("site_id")?
+    let _ = customer_terms(mut t,site)?
+    let plan = configured_plan(mut t,"extra","NOK",1300)?
+    let change = field("plan_id",plan.require("id")?)
+    change.number("expected_version",1)
+    change.number("monthly_unit_minor",2500)
+    let original = reviewed_plan_input(mut t,change)?
+    t.who = site_principal("purchaser")
+    let proposal = proposed_terms(sale,"CHANGE",t.now+1800)?
+    proposal.set("plan_id",plan.require("id")?)
+    proposal.number("expected_plan_version",1)
+    let signed = reviewed_terms(mut t,proposal)?
+    let pending = submit_terms(mut t,signed)?
+    t.who = owner
+    assert commerce_rejection(mut t,"ConfigureSubscriptionPlan",original,409)
+    let preview = scoped_call(mut t,"PreviewSubscriptionPlan",change)?
+    let impact = preview.child("review")
+    assert impact.num("pending_changes") == 1 && !impact.ordered().contains("purchaser")
+    assert !impact.ordered().contains(proposal.require("reason")?)
+    change.set("review_token",preview.require("review_token")?)
+    let _ = scoped_call(mut t,"ConfigureSubscriptionPlan",change)?
+    assert amendment_view(mut t,pending)?.text("status") == "STALE"
+    assert contract_at(mut t,sale,t.now+1800)?.num("monthly_unit_minor") == 999
+}
+
+test "only the provider can search effective source forms and select an exact plan across pages" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let _ = configured_plan(mut t,"remote","NOK",500)?
+    let search = field("q","OFFICE")
+    search.put("page",field("page_size",1u64))
+    let result = scoped_call(mut t,"ListSubscriptionPlans",search)?
+    assert result.child("page").num("total_count") == 1
+    assert result.items("plans")[0].text("id") == shop.plan.text("id")
+    let exact = field("plan_id",shop.plan.require("id")?)
+    assert scoped_call(mut t,"ListSubscriptionPlans",exact)?.items("plans").len() == 1
+    search.set("plan_id",shop.plan.require("id")?)
+    assert commerce_rejection(mut t,"ListSubscriptionPlans",search,400)
+    let sources = field("site_id",shop.site)
+    sources.set("view","CATALOG")
+    sources.set("q","ACCESS.MAIL")
+    sources.put("page",field("page_size",1u64))
+    let catalog = scoped_call(mut t,"ListSiteOfferings",sources)?
+    assert catalog.child("page").num("total_count") == 1
+    assert catalog.items("catalog")[0].text("blueprint_id") == shop.dependency
+    sources.set("blueprint_id",shop.root)
+    assert commerce_rejection(mut t,"ListSiteOfferings",sources,400)
+    sources.remove("q")
+    let single = scoped_call(mut t,"ListSiteOfferings",sources)?.items("catalog")
+    assert single.len() == 1 && single[0].text("blueprint_id") == shop.root
+    sources.put<Vec<str>>("blueprint_ids",[shop.root.clone(),shop.dependency.clone()])
+    assert commerce_rejection(mut t,"ListSiteOfferings",sources,400)
+    sources.remove("blueprint_id")
+    sources.remove("page")
+    let selected = scoped_call(mut t,"ListSiteOfferings",sources)?.items("catalog")
+    assert selected.len() == 2
+    for row in selected { assert row.has("expected_spec_digest") && !row.has("json_schema") && row.flag("ready") }
+    sources.put<Vec<str>>("blueprint_ids",[shop.root.clone(),shop.root.clone()])
+    assert commerce_rejection(mut t,"ListSiteOfferings",sources,400)
+    sources.put<Vec<str>>("blueprint_ids",[])
+    assert commerce_rejection(mut t,"ListSiteOfferings",sources,400)
+    sources.put<Vec<str>>("blueprint_ids",[shop.root.clone()])
+    exact.set("site_id",shop.site)
+    t.who = site_principal("manager")
+    assert commerce_rejection(mut t,"ListSubscriptionPlans",exact,403)
+    assert commerce_rejection(mut t,"ListSiteOfferings",sources,403)
+}

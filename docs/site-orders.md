@@ -8,18 +8,7 @@ Use [site orders](reference/site-orders.md) for work that purchases a plan. [Ord
 
 Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. The [storage format](architecture.md#storage-protection) keeps the published labels, units, duration and included entitlements with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
 
-```sh
-./openmsp call RegisterSite '{"tenant_id":"acme","code":"clinic","name":"North clinic","address":"Building 12","iana_timezone":"UTC","idempotency_key":"clinic-site"}'
-./openmsp call ConfigureSubscriptionPlan '{"tenant_id":"acme","code":"storage","name":"Cold storage monitor","currency":"NOK","unit":"room","monthly_unit_minor":2300,"activation_unit_minor":100,"idempotency_key":"storage-plan"}'
-./openmsp call ApplyBlueprint '{"key":"storage.monitor","title":"Room monitoring","json_schema":"{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"temperature\":{\"type\":\"integer\",\"title\":\"Temperature in °C\"}},\"required\":[\"room\",\"temperature\"]}","fulfillment_workflow_name":"recordInventoryWorkflow"}'
-./openmsp call ListSiteOfferings '{"tenant_id":"acme","site_id":"SITE","view":"CATALOG"}'
-```
-
-Copy `site.id`, `plan.id` and `plan.version`. From `catalog` choose the ready `storage.monitor` row. Use its `blueprint_id` and `expected_spec_digest`. An override changes the effective form, so always read the digest for the intended company.
-
-```sh
-./openmsp call ConfigureSiteOffering '{"tenant_id":"acme","site_id":"SITE","code":"cold-room","name":"Monitor a cold room","plan_id":"PLAN","expected_plan_version":1,"items":[{"item_code":"monitor","blueprint_id":"BLUEPRINT","expected_spec_digest":"DIGEST"}],"idempotency_key":"publish-storage"}'
-```
+Follow [Publish subscription plans and site offers](publication.md) to register the North clinic site, review the plan, prepare its catalog form and publish the offer. Save the site ID as `SITE`. The offer bills NOK 23 per room for each full active month plus NOK 1 at activation. Its initial term lasts 31 days.
 
 First publication reserves each catalog key for site orders across the company. This includes previous editions, future editions and withdrawn offers. The general catalog stops listing that key. Staff can continue to maintain and retire existing standalone targets, but new additions must use a site offer. Use a separate key if you also need a standalone service. Withdrawing an offer leaves approved and completed purchases unchanged.
 
