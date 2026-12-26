@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv fn shared_signal_change(t: Tx,start: u64) -> bool {
+    if !t.data.rows.contains("shared_host/host") { return false }
+    if t.op is .Tick | .RevokeSharedOffer { return true }
+    for i in start..t.seq() {
+        if among(t.data.journal[i].change.collection,"service_resource site monitor series shared_export window alias asset") { return true }
+    }
+    false
+}
+
+priv fn source_reading(t: Tx,node: ServiceRecord,windows: ServiceMaintenance,since: u64) -> SharedReading fails { Fault } {
+    let company = t.settings()?
+    let unknown = SharedReading { revision:node.version,company_revision:company.num("version"),signal:.Unknown,observed_at:0,valid_until:0 }
+    let evidence = service_measurement(t,node,windows)?
+    let .Some(point) = evidence.observation else { return unknown }
+    if point.signal == .Unknown || point.valid_until <= t.now || point.observed_at <= since ||
+        point.observed_at <= company.time("updated_at")? { return unknown }
+    let monitor = t.get("monitor",node.monitor_id)?
+    let uri = canonical(t,monitor.require("resource_uri")?)
+    // A receiver can read without a concurrent host transaction at the
+    // start of a scheduled repair. Bound the exported signal in advance.
+    let limit = std.num.min(point.valid_until,windows.scheduled.get(uri) ?? std.u64.MAX)
+    SharedReading {
+        revision:node.version,company_revision:company.num("version"),signal:point.signal,
+        observed_at:point.observed_at,valid_until:limit
+    }
+}
+
+/// A changed source or monitor must be offered again. Supersede both
+/// pending and accepted offers in the same commit as the source edit.
+priv fn active_supplies(t: Tx,mut registry: Tx) -> Map<str,u64> fails { Fault } {
+    let resources = Map.new<str,u64>()
+    for marker in t.all("shared_export") {
+        let offer = offer_for(t,marker.require("id")?)?
+        let status = share_status(offer,t.now)?
+        if !(status is .Offered | .Accepted) { continue }
+        let id = marker.require("resource_id")?
+        let node = service_record(t.get("service_resource",id)?)?
+        if node.version != offer.read<u64>("host_revision")? || !eligible_export(t,node)? ||
+            (try check_monitor_binding(t,node)).is_err() {
+            offer.put("status",ShareStatus.Superseded)
+            offer.set("superseded_at",stamp(t.now))
+            let _ = registry.save("shared_offer",offer.require("id")?,offer)
+            continue
+        }
+        if status != .Accepted { continue }
+        let customer = t.directory.get("tenant",offer.require("recipient_company")?)?
+        if customer.text("status") != "ACTIVE" { continue }
+        let first = std.num.min(resources.get(id) ?? std.u64.MAX,offer.time("decided_at")?)
+        resources.insert(id,first)
+    }
+    resources
+}
+
+/// Compute one projection per source regardless of how many offers share
+/// it. Repeated commands and unchanged readings create no new history.
+priv fn publish_shared_signals(mut t: Tx) fails { Fault } {
+    let registry = share_registry(t)
+    let windows = service_maintenance(t)?
+    let resources = active_supplies(t,mut registry)?
+    let seen = Set.new<str>()
+    for marker in t.all("shared_export") {
+        let id = marker.require("resource_id")?
+        if !seen.insert(id.clone()) { continue }
+        let key = shared_key(t.tenant,id)
+        let before = registry.get("shared_reading",key) ?? Doc {}
+        let .Some(start) = resources.get_view(id) else {
+            if before.has("latest") { registry.delete("shared_reading",key)? }
+            if t.data.rows.contains("active_shared_outage/$id") { close_shared_outage(mut t,id,.Ended)? }
+            continue
+        }
+        let node = service_record(t.get("service_resource",id)?)?
+        let current = source_reading(t,node,windows,start)?
+        if before.has("latest") && before.read<SharedReading>("latest")? == current { continue }
+        advance_shared_outage(mut t,id,current)?
+        let _ = registry.save("shared_reading",key,field("latest",current))
+    }
+    t.directory = registry.data
+}

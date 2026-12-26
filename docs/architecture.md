@@ -14,10 +14,11 @@ Use the [service platform plan](service-platform.md) to place a new rule in its 
 
 ## Which records move together?
 
-Each tenant has a separate SQLite row. The reserved `_provider` row holds the tenant directory, shared catalog and shared knowledge. The route selects the primary partition. Tenant transactions also load the directory. Two operations explain why a command can touch more than one partition.
+Each tenant has a separate SQLite row. The reserved `_provider` row holds the tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory. A command can touch more than one partition.
 
 | Operation | Transaction boundary |
 | --- | --- |
+| Connect [shared infrastructure](sharing.md) | Write consent with the local connection. Publish expiring readings alongside source changes. Receivers use their own resource and the authorized projection. |
 | Publish shared knowledge | Write the provider copy and the source tenant's promotion record together. A later edit to the source leaves the published copy unchanged. |
 | Coordinate a [major incident](work.md#coordinate-a-major-incident) | The owner can load a master ticket's participating tenants. The adapter checks each child tenant before committing membership and affected peer changes. |
 

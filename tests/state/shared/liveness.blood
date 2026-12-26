@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SharedEvidenceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyInterruption { Fresh, SourceEdit, Retire, RecipientEdit, ExportEdit, Scheduled, Cancelled, Suspension, Resume, Expired, Disconnected, Reconnected, Incompatible }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SharedEvidenceCase {
+    priv change: SupplyInterruption = .Fresh
+    priv outage: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SharedEvidenceStep { Outage, Restart, Edit(SupplyInterruption) }
+
+impl verify.Named<SharedEvidenceStep> for SharedEvidenceModel {
+    fn action_name(_m: Self,a: SharedEvidenceStep) -> str { std.text.show(a) }
+}
+
+
+priv fn visible_supply(s: SharedEvidenceCase) -> bool fails { Fault } {
+    let host = signal_host()
+    let site = site_fixture(mut host,"","supplier")?
+    let monitor = map_monitor(mut host,site,"main")?
+    let resource = map_resource(mut host,site,"primary",monitor)?
+    let _ = share_offer(mut host,resource,"west")?
+    let t = signal_receiver(host,"west")
+    let inlet = customer_inlet(mut t)?
+    let offers = open_offers(mut t)?
+    if offers.len() != 1 { return false }
+    let first = scoped_call(mut t,"DecideSharedOffer",offer_review(offers[0],inlet)?)?.child("offer")
+    apply_directory(mut host,t)
+    let start = t.now
+    host.now += 2
+    let _ = monitor_sample(mut host,monitor,"DECLARED",!s.outage)?
+    apply_directory(mut t,host)
+    match s.change {
+        .Fresh => t.now += 19
+        .Expired => t.now += 20
+        .SourceEdit => {
+            let edit = map_edit(resource)?
+            edit.set("name","Replacement line")
+            let _ = scoped_call(mut host,"UpdateServiceResource",edit)?
+            apply_directory(mut t,host)
+            let current = open_offers(mut t)?
+            if current.len() != 1 || current[0].text("status") != "SUPERSEDED" { return false }
+        }
+        .RecipientEdit => {
+            let edit = map_edit(inlet)?
+            edit.set("name","Conflict")
+            if !unchanged_map_error(mut t,"UpdateServiceResource",edit,409) { return false }
+        }
+        .Retire => {
+            let _ = scoped_call(mut t,"RevokeSharedOffer",connection_revoke(first))?
+        }
+        .ExportEdit => {
+            host.who = supply_owner()
+            let _ = scoped_call(mut host,"RevokeSharedOffer",connection_revoke(first))?
+            apply_directory(mut t,host)
+        }
+        .Scheduled | .Cancelled => {
+            let q = field("title","Planned repair")
+            q.set("starts_at",stamp(host.now+5))
+            q.set("ends_at",stamp(host.now+10))
+            q.set("window_kind","SUPPRESS_ALARMS")
+            q.put<Vec<str>>("affected_sid_uris",["sid:device:main"])
+            let window = scoped_call(mut host,"UpsertMaintenanceWindow",q)?.child("maintenance_window")
+            if s.change == .Cancelled {
+                let cancel = field("maintenance_window_id",window.require("id")?)
+                cancel.number("expected_version",1)
+                let _ = scoped_call(mut host,"CancelMaintenanceWindow",cancel)?
+            }
+            apply_directory(mut t,host)
+            t.now += 5
+        }
+        .Suspension | .Resume => {
+            map_suspend(mut host,site,true)?
+            if s.change == .Resume {
+                host.now += 1
+                map_suspend(mut host,site,false)?
+            }
+            apply_directory(mut t,host)
+        }
+        .Disconnected | .Reconnected => {
+            let _ = scoped_call(mut t,"RevokeSharedOffer",connection_revoke(first))?
+            apply_directory(mut host,t)
+            host.now += 2
+            let _ = share_offer(mut host,resource,"west")?
+            apply_directory(mut t,host)
+            let again = open_offers(mut t)?
+            let _ = scoped_call(mut t,"DecideSharedOffer",offer_review(again[0],inlet)?)?
+            apply_directory(mut host,t)
+            if s.change == .Reconnected { host.now += 1 }
+            let _ = monitor_sample(mut host,monitor,"DECLARED",!s.outage)?
+            apply_directory(mut t,host)
+        }
+        .Incompatible => {
+            let company = host.settings()?
+            company.number("version",2)
+            company.set("updated_at",stamp(host.now))
+            host.directory.rows.insert("tenant/acme",company)
+            apply_directory(mut t,host)
+        }
+    }
+    if s.restart {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? return false
+    }
+    let certain = s.change is .Fresh | .RecipientEdit | .Cancelled | .Reconnected
+    let result = map_status(mut t,inlet,start)?
+    let expected = if !certain { "UNKNOWN" } else if s.outage { "FAILED" } else { "UNAFFECTED" }
+    result.text("status") == expected && result.flag("recovery_ready") == (certain && !s.outage)
+}
+
+impl verify.Model<SharedEvidenceCase,SharedEvidenceStep> for SharedEvidenceModel {
+    fn init(_m: Self,mut out: Vec<SharedEvidenceCase>) { out.push(SharedEvidenceCase {}) }
+    fn actions(_m: Self,_s: SharedEvidenceCase,mut out: Vec<SharedEvidenceStep>) {
+        out.push(.Outage)
+        out.push(.Restart)
+        for change in SupplyInterruption.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SharedEvidenceCase,a: SharedEvidenceStep) -> Option<SharedEvidenceCase> {
+        let next = s
+        match a {
+            .Outage => next.outage = !s.outage
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SharedEvidenceCase,mut errors: Vec<verify.FailureId>) {
+        if !(visible_supply(s) ?? false) { errors.push(verify.FailureId.invariant("SharedEvidence",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: customer inference needs current consent, matching versions, site continuity and unexpired evidence" {
+    let spec = verify.spec<SharedEvidenceModel,SharedEvidenceCase,SharedEvidenceStep>(SharedEvidenceModel {})
+    let run = spec.try_explore(.{ name:"SharedEvidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 52 && run.space.generated_edges() == 780
+}
