@@ -4,12 +4,25 @@ Use a parallel comparison to check whether two collectors report the same servic
 
 **A passing report describes one bounded exercise. No comparison or review switches production traffic, suppresses alerts or changes a monitor.** See the [service plan](service-platform.md#before-any-monitoring-cutover) for the evidence needed outside this workflow.
 
+Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Reservations now pin the capture lane and every report records the reference mode. A store with earlier comparison records is incompatible. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
+
 ## Choose the measurement
 
 1. Choose one active [company site](sites.md). Enroll a [native monitor](monitoring.md) with a threshold, a stable resource URI, a collector actor, a known polling interval and a policy revision.
 2. Identify an independent reference feed reporting the same condition. Give it a distinct authenticated worker identity and a stable feed ID and revision. The software checks the actor and ID. The enrolling administrator must verify that the two producers actually use independent observations and equivalent service definitions. A differently named copy of one stream provides no independent evidence.
 3. Choose an interval equal to the candidate monitor cadence. Schedule complete intervals for every entity. Allow enough time for the monitor's consecutive firing and recovery rules. Include quiet operation, impairment and recovery. The comparison measures the evaluated alarm condition after those rules.
 4. Choose timing budgets before observing results. Keep both producers outside the opening, sealing and review roles. Use a separate reviewer who can inspect the raw intervals.
+
+## Choose a reference for each entity
+
+| `reference_mode` | Source and evidence | What an agreement can establish |
+| --- | --- | --- |
+| `REPORTED` (default) | An authenticated worker reports a separate evaluator’s alarm states, transitions and observation times. Use an external feed ID that cannot be mistaken for a monitor in this company. | The reported states and transitions match the native monitor across the observed exercise. The platform cannot establish how the separate producer collected or evaluated those readings. |
+| `ENROLLED` | A second enrolled monitor supplies the reference through its own worker. Both monitors use the Blood evaluator. Direct reference reports are forbidden. | Different collectors or adapters can agree while sharing the same runtime. Common defects can affect both. This mode cannot validate the evaluator against an independent implementation. |
+
+Each enrolled monitor must be enabled at the chosen site and match its exact revision, source actor, resource URI, metric key and cadence. Both measured conditions must use the same impact, kind, unit, explicit maximum, trigger direction, trigger and clear value. Two native adapters must identify the same interface metric. Their local keys can differ. Two declared measures must use the same key. The software rejects a declared value paired with a native interface metric. Check the physical measurement, interface mapping and collection independence separately.
+
+Consecutive fire and clear counts can differ to exercise detection and recovery delay. History length and stale-time settings can differ. Inspect the two profiles before interpreting results. If either enrolled source changes during the comparison, seal the report to preserve the evidence and start a new run.
 
 ## Start a synthetic comparison
 
@@ -34,6 +47,7 @@ Send [StartShadowComparison](reference/shadow.md#startshadowcomparison) as the c
     "entities": [{
       "key": "cooler",
       "resource_uri": "urn:asset:cooler",
+      "reference_mode": "REPORTED",
       "reference": {"source_actor":"reference-1","feed_id":"proof-01","revision":3,"metric_key":"running"},
       "candidate": {"source_actor":"source-1","feed_id":"registered-monitor-id","revision":1,"metric_key":"ready"}
     }]
@@ -41,7 +55,7 @@ Send [StartShadowComparison](reference/shadow.md#startshadowcomparison) as the c
 }
 ```
 
-The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. A candidate series can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservation and never issues a verdict.
+The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. Each enrolled series on either side can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservations and never issues a verdict.
 
 | Setting | Limit |
 | --- | --- |
@@ -56,9 +70,9 @@ No actor or feed may appear in both lanes, even on different entities. An enroll
 
 ## Collect both lanes
 
-The candidate is filled by the [accepted monitor update](../domains/monitoring/readings.blood). Its evidence and the native samples commit or roll back together. Replaying a monitor snapshot cannot duplicate the evidence. Data from before the active collection epoch or a changed binding cannot enter the comparison.
+The [accepted monitor update](../domains/monitoring/readings.blood) supplies the candidate and every `ENROLLED` reference. Each sample is routed by the series reservation and its assigned lane. Either worker may arrive first. Its evidence and the native samples commit or roll back together. Replaying a monitor snapshot cannot duplicate the evidence. Data from before the active collection epoch or a changed binding cannot enter the comparison.
 
-The reference worker sends [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) once per scheduled entity interval. Echo the precise scope from the plan and reuse the same idempotency key on a transport retry. Receipt time comes from the server.
+For `REPORTED` only, the reference worker sends [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) once per scheduled entity interval. Echo the precise scope from the plan and reuse the same idempotency key on a transport retry. Receipt time comes from the server.
 
 ```json
 {
@@ -81,7 +95,7 @@ The first observation owns its slot. A fresh submission with identical content m
 
 ## Seal and investigate
 
-At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
+At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity with its reference mode. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
 
 - `coverage_bps` counts paired, timely, ordered, known observations with no conflicting or duplicate submissions and within skew. Divide by 100 to obtain percent. Disagreement does not erase coverage. `false_negatives` count intervals with a missed impairment. `false_positives` count intervals with a spurious impairment.
 - `detection` and `recovery` count expected reference transitions and matching notices. Lag is the positive difference between server receipt times, or zero for an earlier candidate notice. Pair only within the same reference episode. A late detection leaves the missed intervals visible. `maximum_secs` is absent when nothing matched. `first_problem_at` gives the first anomalous interval start when there is one.
@@ -102,6 +116,15 @@ Run five consecutive intervals. Send independent healthy, impaired, impaired, he
 
 Use a third person to investigate the first report and confirm the second. Restart the local server with the same synthetic store. Compare the decoded reports, both review dispositions and the audit chain. The local exercise used 70 HTTP commands including access denials and retries. Its two short windows demonstrate how to reject bad evidence. Production sizing, alert routing and sustained parallel operation need separate evidence.
 
+### Compare two enrolled adapters
+
+1. Enroll two synthetic monitors for `urn:synthetic:asset:uplink` at one site. Use different worker identities. Select `IETF` on the candidate and `OPEN_CONFIG` on the reference, both for interface `uplink`, metric `OPER_UP`, key `ready` and impact `AVAILABILITY`. Use the three-second cadence and a Boolean gauge. Trigger low at zero and clear at one, after one reading each.
+2. Use one entity with `reference_mode` set to `ENROLLED`. Put the actual monitor ID in each binding’s `feed_id`, with the enrolled source actor, revision and metric key. Use a window and minimum duration of nine seconds. Choose a receipt budget long enough for local worker scheduling. A `REPORTED` plan with an enrolled monitor ID is rejected.
+3. As each worker, submit the format-specific [snapshot](reference/performance.md#recordmonitorsnapshot) for up, down, up in the three respective intervals. Check that the comparison holds three observations on each side. No worker calls `RecordShadowEvidence`.
+4. Seal after the receipt deadline. With aligned timestamps and no prior impairment, expect one detected failure, one recovery, 100% coverage and `PASSED`. Have a separate reviewer confirm. Restart and compare the same sealed report. In a new run, omit one source sample and verify the missing interval forces `INSUFFICIENT` and prevents confirmation.
+
+The [native scenarios](../tests/shadow/enrolled.blood) also exercise mixed reference modes in a single plan, overlapping reservations, monitor retries and rejection of manual evidence on an enrolled lane.
+
 ## Verify the rules
 
 Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
@@ -117,6 +140,8 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ShadowCancellation | Four actors, three observation phases and two revisions. Cancellation preserves evidence without a verdict. | 24 | 192 |
 | ParallelPoll | Four leased poll outcomes across uninterrupted and restarted trials. A failed poll leaves a gap and retries cannot fill two slots. | 8 | 40 |
 | ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
+| EnrolledScope | Twenty-four source and metric choices before and after reload. Both workers and signal definitions are pinned. Enrolled sources cannot submit manual evidence. | 48 | 1,200 |
+| EnrolledCycle | Eight trial outcomes, either worker arriving first, restart and both decisions. Missing evidence or drift cannot earn confirmation. | 64 | 704 |
 
 An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
 
