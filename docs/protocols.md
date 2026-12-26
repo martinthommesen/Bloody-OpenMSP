@@ -133,7 +133,27 @@ To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expect
 
 For a saved platform usage revision or every revision in one UTC month, follow the [TMF635 export guide](usage.md#tmf635). CSV uses a dedicated, verified response. The page and field selectors below apply to JSON.
 
-Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../kernel/tmf.blood) to discover any of the eleven v5 projections. [Request handling](../adapters/tmf/http.blood) and discovery share the [write rules](../adapters/tmf/resources.blood). These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource’s events. These projections implement part of the TM Forum contracts. They make no certification claim.
+
+| API code | Collection path after `/tmf-api/` | Writes | Hub |
+| --- | --- | --- | --- |
+| `TMF621` | `troubleTicket/v5/troubleTicket` | POST, PATCH | Yes |
+| `TMF632` | `partyManagement/v5/organization` | Read only | No |
+| `TMF633` | `serviceCatalogManagement/v5/serviceSpecification` | Read only | No |
+| `TMF635` | `usageManagement/v5/usage` | POST | Yes |
+| `TMF638` | `serviceInventory/v5/service` | Read only | Yes |
+| `TMF639` | `resourceInventory/v5/resource` | Read only | Yes |
+| `TMF641` | `serviceOrdering/v5/serviceOrder` | POST | Yes |
+| `TMF642` | `alarmManagement/v5/alarm` | Read only | Yes |
+| `TMF655` | `changeManagement/v5/changeRequest` | POST, PATCH | Yes |
+| `TMF656` | `serviceProblemManagement/v5/serviceProblem` | POST, PATCH | Yes |
+| `TMF669` | `partyRoleManagement/v5/partyRole` | Read only | No |
+
+[Request handling](../adapters/tmf/http.blood) still checks the caller’s role and company. A requester cannot read or change service problems or change requests. Hub registration has [its own requirements](#subscribe-to-events).
+
+### Read a collection or item
+
+Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response’s `href` using the same tenant.
 
 For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. A plain alias resolves to the canonical SID in the same company. The response uses the canonical link.
 
@@ -153,9 +173,11 @@ For an editable ticket, problem or change, include the current strong `ETag` in 
 
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
 
+### Subscribe to events
+
 A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. Supply an exact [HTTPS destination and optional string filter](worker.md#event-contract). Use `callback` and `query` on the TMF hub or `callback_url` and `query_filter` on `RegisterHubSubscription`. An invalid host or filter returns 400 and leaves the tenant journal unchanged.
 
-The resource registry supplies the filter for both reads and events. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the [provider read check](runtime.md#check-readiness).
+Reads and events use the same work kind or inventory layer. Company-wide hub callbacks exclude work tied to a site order or a service case. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the [provider read check](runtime.md#check-readiness).
 
 ## Track service link changes
 
