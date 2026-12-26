@@ -1,0 +1,94 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ImpactDecisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReviewAttempt { Current, Repeat, Stale, OtherSite, Operator, Requester, Client, Worker, Obsolete, InvalidDecision, MissingEvidence, Unrecognized, Recovered }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ImpactDecisionCase {
+    priv change: ReviewAttempt = .Current
+    priv outage: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ImpactDecisionStep { Outage, Restart, Edit(ReviewAttempt) }
+
+impl verify.Named<ImpactDecisionStep> for ImpactDecisionModel {
+    fn action_name(_m: Self,a: ImpactDecisionStep) -> str { std.text.show(a) }
+}
+
+
+priv fn allowed_review(s: ImpactDecisionCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let _ = enroll_response(mut t,item)?
+    if s.outage { response_sample(mut t,item,false)? }
+    let _ = assess_response(mut t)?
+    let row = impact_row(mut t,item)?
+    let q = impact_vote(row)
+    q.set("idempotency_key","impact-vote")
+    match s.change {
+        .Current | .Repeat => {}
+        .Stale => q.number("expected_version",2)
+        .OtherSite => q.set("site_id",item.site)
+        .Operator => t.who.role = .Operator
+        .Requester => t.who.role = .Requester
+        .Client => t.who.role = .Client
+        .Worker => t.who.role = .Worker
+        .Obsolete => response_sample(mut t,item,true)?
+        .InvalidDecision => q.set("decision","CONFIRM_RECOVERY")
+        .MissingEvidence => q.remove("evidence_reference")
+        .Unrecognized => q.set("impact_id","other")
+        .Recovered => {
+            response_sample(mut t,item,true)?
+            let _ = assess_response(mut t)?
+            q.number("expected_version",impact_row(mut t,item)?.num("version"))
+        }
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let before = std.json.encode(t.data)
+    let expected = s.change is .Current | .Repeat | .Operator
+    let result = try scoped_call(mut t,"ReviewServiceImpact",q)
+    if !expected { return result.is_err() && std.json.encode(t.data) == before }
+    let .Ok(out) = result else { return false }
+    if s.change == .Repeat {
+        let seq = t.seq()
+        if scoped_call(mut t,"ReviewServiceImpact",q)?.ordered() != out.ordered() || seq != t.seq() { return false }
+        q.set("decision","DISPUTED")
+        if (try scoped_call(mut t,"ReviewServiceImpact",q)).is_ok() || seq != t.seq() { return false }
+    }
+    let saved = out.child("impact")
+    saved.child("review").text("reviewed_by") == t.who.actor && saved.text("status") == row.text("status") &&
+        saved.num("version") == 2 && t.all("impact_event").len() == 2
+}
+
+impl verify.Model<ImpactDecisionCase,ImpactDecisionStep> for ImpactDecisionModel {
+    fn init(_m: Self,mut out: Vec<ImpactDecisionCase>) { out.push(ImpactDecisionCase {}) }
+    fn actions(_m: Self,_s: ImpactDecisionCase,mut out: Vec<ImpactDecisionStep>) {
+        out.push(.Outage)
+        out.push(.Restart)
+        for change in ReviewAttempt.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ImpactDecisionCase,a: ImpactDecisionStep) -> Option<ImpactDecisionCase> {
+        let next = s
+        match a {
+            .Outage => next.outage = !s.outage
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ImpactDecisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(allowed_review(s) ?? false) { errors.push(verify.FailureId.invariant("ImpactDecision",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: impact reviews require a staff role, an unchanged explanation and a current event" {
+    let spec = verify.spec<ImpactDecisionModel,ImpactDecisionCase,ImpactDecisionStep>(ImpactDecisionModel {})
+    let run = spec.try_explore(.{ name:"ImpactDecision",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 52 && run.space.generated_edges() == 780
+}
