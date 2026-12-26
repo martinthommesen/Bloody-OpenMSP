@@ -6,7 +6,7 @@ A company has installed two cold rooms. Both appear in the [equipment inventory]
 
 1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Choose a minimum of 1 to 256 available members. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
 2. Publish a company-local [runbook](knowledge.md) with `MSP_INTERNAL` visibility. Keep internal recovery steps in the runbook. Write a short customer-facing summary with contact instructions.
-3. Verify the equipment at the site. Every installed unit must be in service, mapped and freshly observed. Check every enabled source and resolve every open discrepancy. Changing the submitted list cannot exclude equipment at the site.
+3. Verify the equipment at the site. Every installed unit must be in service and mapped. Check each enabled source against fresh observations. Resolve discrepancies or obtain [explicit approval for an eligible temporary exception](exceptions.md). Changing the submitted list cannot exclude equipment at the site.
 4. Select up to 128 critical [monitors](monitoring.md) at the same site. At least one is required at a site with no installed assets. Choose monitors with an operational signal. A chart-only or stale reading cannot establish that service works.
 5. As a provider operator, owner or company administrator, run [CheckSiteReadiness](reference/readiness.md#checksitereadiness). Replace each identifier below with the one returned by its command. For a revision use the current `readiness.version` from `GetSiteReadiness`. Use 0 before the first submission.
 
@@ -31,7 +31,7 @@ Check the returned `blockers`. A preview writes nothing. Send the same input wit
 
 A different person must sign off. Use a company administrator or a client or requester with active `VIEW` and `SIGN_OFF` [rights at the site](sites.md). An owner or operator acting for the provider cannot accept on the customer's behalf. The same person cannot accept their own submission using a different role.
 
-1. Read [GetSiteReadiness](reference/readiness.md#getsitereadiness). Check the support summary, installed asset count and service signals. Inspect the site inventory through [ListAssets](reference/assets.md#listassets) and health through [GetSiteHealth](reference/performance.md#getsitehealth). The customer view omits raw source reports, staff identities and internal procedures.
+1. Read [GetSiteReadiness](reference/readiness.md#getsitereadiness). Check the support summary, installed asset count, service signals and any listed exceptions with their safeguards and deadlines. Inspect the site inventory through [ListAssets](reference/assets.md#listassets) and health through [GetSiteHealth](reference/performance.md#getsitehealth). The customer view omits raw source reports, staff identities and internal procedures.
 2. Send [DecideSiteReadiness](reference/readiness.md#decidesitereadiness) with the version and review token. Give a reason and an opaque evidence reference. The server rechecks access, the proposal and its current evidence in one transaction. Rejection preserves the evidence and requires a new submission.
 3. Confirm that the latest `GetSiteReadiness` returns `ready` as true. A retry receipt describes a prior action. It cannot establish current readiness.
 
