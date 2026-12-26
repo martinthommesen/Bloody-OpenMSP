@@ -44,7 +44,7 @@ Pass `agent_execution_id`, `expected_version` and an optional `reason` for a run
 
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
-For a running `agent_execution_id`, send 1–128 `frames` with `frame_id`, `phase` and `summary`. A supplied `step_index` must be next in sequence. A repeated frame ID must describe exactly the original observation. Keep `tokenized_detail_json` redacted. Returns `latest_step_index`.
+For a running `agent_execution_id`, send 1–128 `frames` with `frame_id`, `phase` and `summary`. OpenMSP trims the ID and phase first. Both must be nonempty, at most 160 and 80 bytes respectively. Replace any ID beginning with `openmsp.recovery/` or phase beginning with `RECOVERY_` and retry the rejected batch. For a new frame, a supplied `step_index` must be next in sequence. A repeated ID must describe the [same observation](../actions.md#observe-a-decision). Keep `tokenized_detail_json` redacted and within [monthly limits](../usage.md#read-the-counters). Returns `latest_step_index`.
 
 ## StreamAgentTrace
 
