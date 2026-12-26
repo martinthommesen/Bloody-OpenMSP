@@ -19,6 +19,13 @@ The mark establishes a break in continuity. It cannot establish the number of in
 
 ## Use the review queue
 
+Open **Operations → Service impacts**. Search by site, delivery or service code. From a service detail, **Service impacts** opens its own history. The counts reflect your filters before pagination. [ListImpactQueue](reference/impacts.md#listimpactqueue) provides the same view.
+
+1. Open an active impact. Inspect the recorded time, service revision and measurements. **Related impacts** opens findings with the same input and revision. A possible cause shared by two services can leave one unavailable and the other operating with less backup.
+2. Choose **Record operator review** to document what happened. Check **Review decisions and permissions** to see the cases and notices actually created and the terms used at the time. A **Check response** entry may need new sign-off, a subscription review or resolution of a blocked ticket.
+3. Open **Unclaimed** to claim an investigation or **My reviews** to finish one. Check the original evidence against the current impact. An administrator can take over an assigned review with a reason. Record a conclusion and its supporting reference even after recovery.
+4. For a manual check choose **Reassess company**. This evaluates every enabled service in the company, including those outside the current filter. It can open or resolve cases and publish notices.
+
 Operators and administrators can list impacts by site, service or status and use `GetServiceImpact` to page through the evidence behind each transition. Customers see current service health with their site grant. Private causes, operator decisions and evidence stay in the company.
 
 | Recorded status | Meaning and next action |

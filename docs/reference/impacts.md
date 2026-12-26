@@ -32,7 +32,7 @@ Read the most recent `impacts` first. Filter by `site_id`, `service_id` and `sta
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Provide `impact_id` for an `impact` and a page of its `events` in reverse recording order. Each event names the operation and actor, and snapshots the resulting impact. Supply `page` for earlier evidence.
+Provide `impact_id` for an `impact` and a page of its `events` in reverse recording order. Each event names the operation and actor, and snapshots the resulting impact. Supply `page` for earlier evidence. `current` supplies the delivery and site labels. `links` maps recorded inputs to current authorized labels. `action` summarizes the last customer response decision if one exists. Compare `action.impact_version` with `impact.version` before relying on it.
 
 ## ReviewServiceImpact
 
@@ -50,7 +50,7 @@ Page through `investigations` in arrival order. Filter by `state` (`OPEN`, `IN_R
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. Opening and assignment do not grant customer access to this evidence.
+Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. `current` and `links` describe the directory today. Opening and assignment do not grant customer access to this evidence.
 
 ## ClaimImpactInvestigation
 
