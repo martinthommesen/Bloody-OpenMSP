@@ -4,6 +4,8 @@ Open **Manage → Integrations** as a tenant administrator. A provider owner fir
 
 ## Register a connector
 
+For named transitions on enrolled equipment see [permitted supplier changes](managed-changes.md#define-the-permitted-change).
+
 1. Choose **Register connector** and select a type. Available families come from the order providers and approved tools, plus supported inbound feeds.
 2. Select **Control plane**, or **Edge** with a zone such as `west`. The connector's type, name, plane and zone are fixed after creation. Create a separate connector to change them.
 3. Enter an exact HTTPS worker URL and a reference to the credential. For tenant `acme`, examples are `openbao://tenants/acme/actions` on the control plane and `edge-secret://tenants/acme/west/actions` in zone `west`. An inbound feed can omit both outbound fields. An optional inbound signing reference uses the tenant's control-plane store. Recording the reference does not provision a receiver or change authentication on intake routes. Keep secret values outside the workspace.

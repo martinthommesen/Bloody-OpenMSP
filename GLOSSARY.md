@@ -73,6 +73,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | Term | Meaning |
 | --- | --- |
 | **Execution** | One agent run gathering evidence and proposing actions for a **work item**. Its trace orders observations by step. |
+| **Supplier profile** | A named setting that a supplier can apply to one enrolled resource. Each permitted change names the current and desired profiles. The supplier revision identifies the exact starting state. |
 | **Agent action** | One proposed tool call, including its exact input and destination. The policy can deny it, allow dispatch or require **approval**. |
 | **Approval** | A time-limited decision on a proposed **agent action** or **JIT elevation**. A vote on an action applies to the reviewed payload. |
 | **Lease** | A worker's temporary authority to process a task. Losing a mutation lease leaves the effect uncertain until **reconciliation**. |
