@@ -56,7 +56,11 @@ Supply `agent_execution_id` and, to resume, `since_step_index`. Returns a finite
 
 Write · Access `worker` · Scope `tenant` · Retry `require_key`
 
-Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`, `deny_reasons`, `agent_action_id` and any `approval_request_id`. A retry returns the original decision. For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval-from-an-agent). An exact return to the previous profile at the last confirmed revision requires a [separate staff change](../managed-changes.md#restore-a-previous-profile).
+Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`. Workers see `DENY`, `REQUIRE_HUMAN_APPROVAL` or `ALLOW_AUTO`. A denial has no action fields. Otherwise the result includes `agent_action_id`, effective `status`, `expires_at`, `payload_digest` and any `approval_request_id`. Remote actions include `connector_binding_id` and `connector_binding_version`. Leased actions include `leased_until`.
+
+A keyed retry rechecks access and returns the current worker view of the same proposal. The audit seal identifies the original commit. Consistency reflects the current read. Repeating the request never duplicates an action or a charge. See [worker and reviewer visibility](../actions.md#worker-contract).
+
+For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval-from-an-agent). An exact return to the previous profile at the last confirmed revision requires a [separate staff change](../managed-changes.md#restore-a-previous-profile).
 
 ## ListApprovalRequests
 
@@ -80,7 +84,17 @@ Send `approval_request_id`, `expected_version` and `expected_payload_digest`. Fo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions` and their effective status. Filter by `agent_action_id`, `agent_execution_id`, `work_item_id` (ID or display key), `status`, `execution_plane` or `mcp_tool_name`. Use `status=REVIEW` with `mcp_tool_name=service.changeProfile` for uncertain supplier changes. Check unresolved evidence before closing an incident.
+Read a page of `actions`. Supply exact nonempty strings for the filters you want. Omit the rest. A malformed filter returns 400 even on an empty collection. A valid unmatched ID gives zero matches. Visibility and all filters apply before counting and pagination.
+
+| Filter | Accepted values |
+| --- | --- |
+| `agent_action_id`, `agent_execution_id` | Exact ID without surrounding spaces |
+| `work_item_id` | Work ID or display key |
+| `mcp_tool_name` | Registered [tool name](../../domains/actions/tools.blood) |
+| `execution_plane` | `LOCAL`, `CONTROL_PLANE`, `EDGE_MTLS` |
+| `status` | `PENDING`, `READY`, `LEASED`, `SUCCEEDED`, `FAILED`, `CANCELLED`, `EXPIRED`, `REJECTED`, `REVIEW` |
+
+The effective status changes to `REVIEW` at lease expiry. Use `status=REVIEW` with `mcp_tool_name=service.changeProfile` for uncertain supplier changes. Check unresolved evidence before closing an incident.
 
 Provider staff see `restoration` on a confirmed supplier action. `AVAILABLE` means the recorded action can be used to plan a separate change. `OUTSTANDING` means another action holds the resource. `SUPERSEDED`, `CONSUMED` or `UNORDERED` indicate a later result, a spent revision or missing order evidence. `TARGET_CHANGED`, `BINDING_CHANGED` and `DIRECTION_MISSING` require a review of the monitored resource and supplier permissions. Planning a return grants no dispatch authority.
 
@@ -88,13 +102,13 @@ Provider staff see `restoration` on a confirmed supplier action. `AVAILABLE` mea
 
 Read · Access `worker` · Scope `tenant` · Retry `read_only`
 
-Use `agent_action_id` for the current `action` after a proposal, lost reply or lease timeout. A lookup never renews a lease or grants permission to send.
+Use `agent_action_id` for the current `action` after a proposal, lost reply or lease timeout. A worker must be the recorded proposer or the assigned worker in the active tenant. The [response type](../../domains/actions/worker_view.blood) exposes `id`, `agent_execution_id`, `version`, `mcp_tool_name`, `execution_plane`, `policy.outcome`, effective `status`, `expires_at`, `payload_digest` and any approval, connector and active lease fields described above. A lookup never renews a lease or grants permission to send.
 
 ## ClaimAgentAction
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for direct claims. Optionally select `agent_action_id`. Check `has_action`. A remote claim returns `action` and a private `lease`. A local discovery completes during the claim.
+Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for direct claims. Optionally select `agent_action_id`. Check `has_action`. A remote claim returns `action` and a private `lease`. The grant contains the pinned payload, digest, tool, connector identity and revision, action and tenant IDs, version, status and lease deadline. A local discovery completes during the claim. Workers receive the same limited action fields as a detail read. Reviewers can inspect the service list in [ListAgentActions](#listagentactions).
 
 ## HeartbeatAgentAction
 

@@ -1,5 +1,7 @@
 # Authorize an agent action
 
+Use a [fresh database and key](architecture.md#storage-protection) when changing to format v23. Older actions lack the role bindings needed for worker reads. Complete ongoing approvals and reconcile uncertain outcomes on the original build.
+
 For a supervised supplier transition, start with [Change a supplier profile](managed-changes.md).
 
 An execution gathers evidence for one ticket. A worker proposes a tool, a typed input and an optional confidence. OpenMSP decides whether to refuse, wait for a person or allow automatic dispatch. A vote never carries a worker credential. A single durable action moves from review to one tenant-bound worker or edge zone.
@@ -26,7 +28,7 @@ proposal=$(jq -nc --arg id "$run" --arg binding "$binding" '{tenant_id:"acme",ag
 
 Start the [private workspace](../README.md#try-a-private-local-database) with the separate `ada` administrator. Open **Approvals**. Inspect the input, connector version, review reasons and unresolved target count. The example target has no projected impact, so independently verify it before acting. Supply a reason to approve or reject. Amending the replica count clears prior votes and disqualifies the editor. Another eligible person must vote.
 
-`ListAgentActions` returns the visible state. `GetAgentAction` takes an `agent_action_id` and lets the worker recover status after restart. Replay the exact proposal with its original key to recover the original result and action ID. A replay never claims the action.
+`ListAgentActions` returns the visible state. `GetAgentAction` takes an `agent_action_id` and lets the worker recover status after restart. A worker replaying the same proposal with its original key recovers the action ID and current status. A replay never claims the action.
 
 ## Policy and amendments
 
@@ -65,6 +67,10 @@ Submit 1–128 frames for a running execution. OpenMSP trims surrounding whitesp
 Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond precision. Reusing a frame ID with a different offset for the same instant is a replay. A different instant is a conflict. Use the original frame ID, phase, summary, redacted detail and step index when retrying. A replay with a saved request key requires the original request body. See [monthly token limits](usage.md#read-the-counters) for delays and adjustments.
 
 ## Worker contract
+
+Workers receive an [outcome and execution identifiers](reference/automation.md#evaluateagentaction). Keep the returned action ID. After an uncertain response, use [GetAgentAction](reference/automation.md#getagentaction) as the original proposer or assigned worker. The current status and deadline can change between calls. Only a successful remote claim gives you a payload and lease.
+
+Authorized staff can inspect policy reasons, service impact, quorum and budget details through [ListAgentActions](reference/automation.md#listagentactions) and approval records for visible work. The server keeps the full decision to recheck before approval and dispatch.
 
 See [tool worker setup](tool-workers.md) to use the built-in worker. It matches deployed destinations, verifies the grant again and sends a stateless MCP call. The following describes the manual worker API.
 

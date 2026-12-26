@@ -72,6 +72,6 @@ The summary counts events in this cycle. If a claimed tool stops at renewal, `ca
 
 For each call, the [remote queue](../worker/edge/control.blood) claims a task, checks current authority again, invokes [one MCP tool](tool-workers.md#provider-contract) and records the result. Only this tenant, zone and deployed destination can claim it. The tool sees no gateway bearer or lease. The gateway sees no tool bearer.
 
-If contact is lost, staff can use `ListAgentActions` with the `agent_action_id` filter. A control-plane worker can inspect the action with `GetAgentAction`. A committed result survives losing the confirmation. A claimed action with no definitive receipt reaches `REVIEW` at lease expiry. A separate administrator must [reconcile the action](actions.md#worker-contract) with provider evidence. Restarting the edge process never resends it.
+If contact is lost, staff can use `ListAgentActions` with the `agent_action_id` filter. The proposing worker can inspect the edge action with [GetAgentAction](reference/automation.md#getagentaction). A committed result survives losing the confirmation. A claimed action with no definitive receipt reaches `REVIEW` at lease expiry. A separate administrator must [reconcile the action](actions.md#worker-contract) with provider evidence. Restarting the edge process never resends it.
 
 Run `blood test tests/edge tests/state/edge_zone.blood --engine native` for the network round trip and restart cases. Use synthetic keys and targets. The built-in edge process only dispatches reviewed tools. It does not collect host data.
