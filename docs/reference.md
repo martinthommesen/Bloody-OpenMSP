@@ -17,6 +17,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Resolve identifiers or explain which services a change affects | [Service context and impact](reference/context.md) |
 | Refresh a view, inspect a journal or verify monthly usage | [Discovery, synchronization and evidence](reference/evidence.md) |
 | Find, edit or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |
+| Collect measurements, inspect equipment health or acknowledge alerts | [Monitoring and performance](reference/performance.md) |
 
 ## Read an entry
 

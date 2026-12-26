@@ -1,0 +1,59 @@
+# Monitoring and performance
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Use the [monitoring guide](../monitoring.md) to choose a profile. The [metric engine](../telemetry.md) defines rate calculations, thresholds and freshness.
+
+## RegisterMonitor
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Choose a unique `code`, `name`, `site_id`, resource identity in `resource_uri` and the exact collector `source_actor`. Provide the typed `profile` described in [Monitoring](../monitoring.md). Returns an enabled `monitor` with an ID and revision.
+
+## UpdateMonitor
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply `monitor_id`, `expected_version` and `reason`. Change `name`, `enabled` or replace `profile` in full. An active alert blocks changes. A revision starts fresh series. Old series remain queryable.
+
+## ListMonitors
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Operators and administrators can read a page of `monitors` and their current signals. Filter by `site_id` or `resource_uri`. The client role cannot see the raw technical inventory.
+
+## GetMonitor
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `monitor_id` for a single `monitor` with its configured policy, live `health` and latest `signals`. Restricted to operators and administrators.
+
+## RecordMonitorSnapshot
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Only the bound source actor can submit a push. Supply `monitor_id`, `expected_version`, `observed_at` in Unix seconds and either `values` or `snapshot`. Repeating an identical retained sample does not fire another alert. The reply reports `samples`, `raised`, `cleared` and `duplicate`.
+
+## GetPerformanceHistory
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `monitor_id` and `metric_key`. Optional `profile_version` selects a historical policy and `since` sets an inclusive lower bound in Unix seconds. Read a page of `points` with the `policy` and the `window` summary across matching retained points. Restricted to operators and administrators.
+
+## ListMonitorAlerts
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Operators and administrators read a page of `alerts`. Filter by `monitor_id`, `site_id` or `status` of `FIRING` or `RECOVERED`.
+
+## AcknowledgeMonitorAlert
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Operators and administrators send `alert_id` and `expected_version` for a firing condition. The updated `alert` records who acknowledged it and when. Only measured recovery can clear the condition.
+
+## GetSiteHealth
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send `site_id` with active `VIEW` rights. Read the aggregate `health` and counts of monitored, unavailable, degraded and unknown equipment signals. This summary omits technical identities and does not establish a service outage.

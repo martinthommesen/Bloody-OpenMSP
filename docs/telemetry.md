@@ -4,11 +4,11 @@ Use [openmsp.telemetry](../domains/telemetry/) to evaluate **one series per tena
 
 ## Integration
 
-The five entry points have no host effects. They return typed values or fail with [Problem](../domains/telemetry/types.blood).
+The six entry points have no host effects. They return typed values or fail with [Problem](../domains/telemetry/types.blood).
 
-1. Validate the policy with `start(policy)`. Assign a new series on policy or source changes. Route outstanding alarms from the old revision for explicit reconciliation.
-2. Accept a typed `Sample` or select the configured metric from `read_interface(format,payload,name,observed_at)`. Check the kind and unit against the profile. Only the authenticated binding may choose the series and observation time. Enforce the [transport and storage rules](../SECURITY.md).
-3. In one authorized transaction, restore `row.read<openmsp.telemetry.Series>("series")?`, call `observe(mut series,sample,now)` and persist accepted state with `row.put("series",series)`. Record `Raised` or `Cleared` in the same transaction. A `Duplicate` emits nothing and needs no write. Never accept saved state from a client.
+1. Validate the policy with `start(policy)`. Assign a new series on policy or source changes. Use the [monitor commands](monitoring.md) for durable collection. Route outstanding alarms from the old revision for explicit reconciliation.
+2. Accept a typed `Sample` or select the configured metric from `read_interface(format,payload,name,observed_at)`. Use `compatible(metric,policy)` to check the kind and unit against the profile. Only the authenticated binding may choose the series and observation time. Enforce the [transport and storage rules](../SECURITY.md).
+3. In one authorized transaction, restore `row.read<openmsp.telemetry.Series>("state")?`, call `observe(mut series,sample,now)` and persist accepted state with `row.put("state",series)`. Record `Raised` or `Cleared` in the same transaction. A `Duplicate` emits nothing and needs no write. Never accept saved state from a client.
 4. Use `status(series,now)` for live quality and alarm state. Use `window(series,since,now)` for historical statistics. Neither read acknowledges an alarm or advances the persisted clock.
 
 Example policy for utilization measured in hundredths of a percent
@@ -31,7 +31,7 @@ A sample such as `{"observed_at":30,"value":9100}` contributes one high reading.
 
 ## Time, retries and counter arithmetic
 
-Use Unix seconds for source time `observed_at` and server receipt time `now`. Keep receipt time monotone. Calls before the last stored receipt fail. A new sample must satisfy `observed_at <= now` and `now - observed_at < stale_after_secs`. A retained timestamp with identical evidence returns `Duplicate` and current status even after expiry. Different evidence at that timestamp fails with `Conflict`. Older unretained evidence fails with `OutOfOrder`. All rejections leave the series intact.
+The service assigns `collection_epoch` from the last site resumption. A change breaks pending streaks and counter continuity while preserving the alarm. Use Unix seconds for source time `observed_at` and server receipt time `now`. Keep receipt time monotone. Calls before the last stored receipt fail. A new sample must satisfy `observed_at <= now` and `now - observed_at < stale_after_secs`. A retained timestamp with identical evidence returns `Duplicate` and current status even after expiry. Different evidence at that timestamp fails with `Conflict`. Older unretained evidence fails with `OutOfOrder`. All rejections leave the series intact.
 
 - A missing value is `Absent`. A missing report becomes `Stale` exactly at expiry. Both hide the current reading, reset the pending streak and preserve any active alarm.
 - Counter rates need two consecutive, fresh values. The first reading, first after absence, or first after a gap is a `Baseline`. At receipt of the new point the previous observation must still be fresh.
