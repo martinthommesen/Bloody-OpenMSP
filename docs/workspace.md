@@ -6,6 +6,8 @@ Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 30
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
 
+[Provider operators](administration.md#assign-a-provider-operator) start at **Assigned companies**. Search for a company by name or ID. Each approved company shows the shift end in UTC. A separate read shows the number of active sites, services and open support cases when company policy permits it. An unavailable summary means the workspace could not read those records. Use the company name in the sidebar to switch companies.
+
 Provider owners can [triage active companies](provider-operations.md) from **Organizations → Service operations**. Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
 
 ## Compare two companies
