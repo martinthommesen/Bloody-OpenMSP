@@ -44,6 +44,23 @@ Use disposable encrypted stores and synthetic, explicitly enrolled sources. Vali
 5. **An uncertain external effect.** Let an approved synthetic supplier apply a change and lose the reply. Stop automatic replay until an independent operator reconciles it. Check stale approvals, destination changes, denial and compensation.
 6. **One billing period.** Exercise an amendment, partial period, cancellation and correction. Reconcile exported line amounts against independent expectations. Check repeat issuance, currency boundaries and spreadsheet-safe text.
 
+### Run the synthetic scenarios
+
+Run these suites from the package root. The numbers refer to the journeys above. Each command uses isolated fixtures. The suites deliberately exercise different parts of the journey so a regression has a small reproduction.
+
+| Journey | Blood command | Inspect |
+| --- | --- | --- |
+| 1 | `blood test tests/sites tests/shared --engine native` | Delegated scope, visibility of shared resources and withdrawal |
+| 2 | `blood test tests/assets tests/replacements tests/readiness --engine native` | Purchase replay, replacement identity and current sign-off |
+| 3 and 4 | `blood test tests/journeys tests/state/journeys tests/assurance --engine native` | Three companies, distinct paths, scoped notices, independent clocks and evidence of recovery |
+| 5 | `blood test tests/suppliers tests/tools --engine native` | Named changes, review, dispatch and ambiguous outcomes |
+| 6 | `blood test tests/subscriptions tests/finance tests/billing_proration.blood --engine native` | Period boundaries, revisions, correction limits and exported amounts |
+| Parallel trial | `blood test tests/shadow tests/state/shadow --engine native` | Independent sources, intervals, disagreements and review |
+
+In the [shared carrier scenario](../tests/journeys/outage.blood), a carrier supplies a warehouse and a cold store. A radio path protects the warehouse. The cold store depends on a power delivery signed off at a separate depot and the carrier. Check that the warehouse loses redundancy while only the cold store receives a case and notice. Restore connectivity while the depot is still without power. Healthy carrier and temperature readings cannot close the case. Restore power and let the recovery interval pass. All three sources must supply fresh evidence. Customer recovery leaves the supplier obligation open. Check all three audit chains after withdrawing customer access.
+
+The [state check](../tests/state/journeys/shared.blood) also takes the radio offline, lets evidence expire and restores the carrier before the first assessment. It repeats each assessment to check for duplicate effects. An unknown outcome must stay open for review.
+
 ### Before any monitoring cutover
 
 Run a second, independent synthetic observation stream [in parallel](shadow.md). Compare the same entities and intervals, including quiet periods. Account for missing samples, clock skew, counter resets, disagreement, duplicate alarms, detection lag and recovery lag. Exercise stale topology, maintenance, supplier silence and partial recovery. Fail a comparison with missing evidence. Preserve discrepancies for an accountable decision.
