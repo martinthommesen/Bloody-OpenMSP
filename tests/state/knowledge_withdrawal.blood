@@ -1,0 +1,128 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WithdrawalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WithdrawalAttempt {
+    Reviewed, Staff, TenantOnly, WrongScope, LocalId, UnknownId, Stale, MissingVersion, TextVersion,
+    MissingReason, BlankReason, PrivateReason, LongReason, MissingKey, InvalidApproval, WithdrawnMarker
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WithdrawalCase {
+    priv input: WithdrawalAttempt = .Reviewed
+    priv removed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WithdrawalStep { ToggleSource, Try(WithdrawalAttempt) }
+
+impl verify.Named<WithdrawalStep> for WithdrawalModel {
+    fn action_name(_m: Self,a: WithdrawalStep) -> str { std.text.show(a) }
+}
+
+priv fn check_withdrawal(s: WithdrawalCase) -> bool fails { Fault } {
+    let source = trial_tx()
+    let publish = reviewed_copy(mut source)?
+    let local = publish.require("knowledge_entry_id")?
+    let shared = commit_test(mut source,.PromoteKnowledgeEntry,publish)?.require("knowledge_entry_id")?
+    if s.removed {
+        let delete = field("knowledge_entry_id",local)
+        delete.set("tenant_id","acme")
+        delete.number("expected_version",1)
+        let _ = commit_test(mut source,.DeleteKnowledgeEntry,delete)?
+    }
+    let before_source = std.json.encode(source.data)
+    let method = operation("WithdrawSharedKnowledgeEntry")?
+    let t = Tx {
+        who:source.who.clone(),tenant:"_provider",now:source.now+30,op:method,
+        data:source.directory.clone(),secret:source.secret.clone()
+    }
+    let publication = t.get("knowledge",shared)?
+    let q = withdraw_copy(shared)
+    let status: u64 = match s.input {
+        .Reviewed => 0
+        .Staff => { t.who = Principal { actor:"owner",role:.Admin,tenant:"acme" }; 403 }
+        .TenantOnly => { q.set("tenant_id","acme"); 400 }
+        .WrongScope => { q.set("source_tenant_id","delta"); 400 }
+        .LocalId => { q.set("knowledge_entry_id",local); 404 }
+        .UnknownId => { q.set("knowledge_entry_id","missing"); 404 }
+        .Stale => { q.number("expected_version",2); 409 }
+        .MissingVersion => { q.remove("expected_version"); 400 }
+        .TextVersion => { q.set("expected_version","1"); 400 }
+        .MissingReason => { q.remove("reason"); 400 }
+        .BlankReason => { q.set("reason","  "); 400 }
+        .PrivateReason => { q.set("reason","Call [subject:local]"); 400 }
+        .LongReason => {
+            let reason = ""
+            for _ in 0..513 { reason.push("x") }
+            q.set("reason",reason)
+            400
+        }
+        .MissingKey => { q.remove("idempotency_key"); 400 }
+        .InvalidApproval | .WithdrawnMarker => {
+            let forged = publication.clone()
+            if s.input == .InvalidApproval { forged.remove("approved_for_sharing") }
+            else { forged.set("withdrawn_at",stamp(t.now)) }
+            t.data.rows.insert("knowledge/$shared",forged)
+            let other = library_reader(t.data)
+            if !article_is_visible(mut other,shared,false)? { return false }
+            404
+        }
+    }
+    let before = std.json.encode(t.data)
+    let result = commit_test(mut t,method,q) catch {
+        err => return err.status == status && before == std.json.encode(t.data) && before_source == std.json.encode(source.data)
+    }
+    if status != 0 || !withdrawal_evidence(t,publication,result)? { return false }
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved) ?? return false
+    if commit_test(mut t,method,q)?.ordered() != result.ordered() || !withdrawal_evidence(t,publication,result)? { return false }
+    q.set("reason","Second reason")
+    let conflict = try commit_test(mut t,method,q)
+    if !(conflict is .Err(e) && e.status == 409) { return false }
+    q.set("idempotency_key","fresh")
+    if (try commit_test(mut t,method,q)).is_ok() || saved != std.json.encode(t.data) { return false }
+    let reader = library_reader(t.data)
+    if !article_is_visible(mut reader,shared,false)? { return false }
+    source.directory = t.data.clone()
+    let stale = try commit_test(mut source,.PromoteKnowledgeEntry,publish)
+    if !(stale is .Err(e) && e.status == 409) || std.json.encode(source.data) != before_source { return false }
+    publish.set("idempotency_key","fresh-review")
+    let replacement = commit_test(mut source,.PromoteKnowledgeEntry,publish) catch {
+        err => return s.removed && err.status == 404 && std.json.encode(source.data) == before_source &&
+            std.json.encode(source.directory) == saved
+    }
+    let new_id = replacement.require("knowledge_entry_id")?
+    reader = library_reader(source.directory)
+    !s.removed && new_id != shared && article_is_visible(mut reader,new_id,true)? &&
+        source.directory.get("knowledge",shared)?.ordered() == t.get("knowledge",shared)?.ordered() &&
+        source.directory.all("knowledge_withdrawal")[0].ordered() == t.all("knowledge_withdrawal")[0].ordered()
+}
+
+impl verify.Model<WithdrawalCase,WithdrawalStep> for WithdrawalModel {
+    fn init(_m: Self,mut out: Vec<WithdrawalCase>) { out.push(WithdrawalCase {}) }
+    fn actions(_m: Self,_s: WithdrawalCase,mut out: Vec<WithdrawalStep>) {
+        out.push(.ToggleSource)
+        for input in WithdrawalAttempt.values() { out.push(.Try(input)) }
+    }
+    fn step(_m: Self,s: WithdrawalCase,a: WithdrawalStep) -> Option<WithdrawalCase> {
+        let next = s
+        match a {
+            .ToggleSource => next.removed = !s.removed
+            .Try(input) => next.input = input
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WithdrawalCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_withdrawal(s) ?? false) { errors.push(verify.FailureId.invariant("Withdrawal",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: provider withdrawal preserves reviewed evidence, isolates both libraries and cannot replay a withdrawn publication" {
+    let spec = verify.spec<WithdrawalModel,WithdrawalCase,WithdrawalStep>(WithdrawalModel {})
+    let run = spec.try_explore(.{name:"Withdrawal",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 544
+}

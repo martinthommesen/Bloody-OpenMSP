@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv fn withdraw_copy(id: str) -> Doc {
+    let q = field("knowledge_entry_id",id)
+    q.number("expected_version",1)
+    q.set("reason","Superseded procedure")
+    q.set("idempotency_key","withdraw-1")
+    q
+}
+
+priv fn library_reader(data: Partition) -> Tx {
+    let t = trial_tx()
+    t.tenant = "delta"
+    t.who = Principal { tenant:"delta",actor:"desk",role:.Operator }
+    t.directory = data.clone()
+    t.directory.rows.insert("tenant/delta",field("status","ACTIVE"))
+    t
+}
+
+priv fn reviewed_copy(mut t: Tx) -> Doc fails { Fault } {
+    let source = save_article(mut t,article_input("Private title","Local notes.","TENANT_INTERNAL"))?
+    as_provider(mut t)
+    let q = promote_article(source)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","publish-1")
+    q
+}
+
+priv fn withdrawal_evidence(t: Tx,publication: Doc,reply: Doc) -> bool fails { Fault } {
+    let id = publication.require("id")?
+    let record = t.get("knowledge",id)?
+    if record.num("version") != 2 || record.flag("approved_for_sharing") || !record.has("withdrawn_at") ||
+        record.has("title") || record.has("body_tokenized_markdown") { return false }
+    if reply.text("knowledge_entry_id") != id || reply.num("version") != 2 || !reply.flag("withdrawn") ||
+        reply.child("audit_seal").text("entry_hash_sha256") != t.head() { return false }
+    let rows = t.all("knowledge_withdrawal")
+    if rows.len() != 1 || !verify_journal(t).flag("chain_intact") { return false }
+    let row = rows[0]
+    let proof = row.child("evidence")
+    let last = t.data.journal[t.seq()-1].change
+    let receipt = std.json.encode(t.data.receipts)
+    if receipt.contains("Superseded procedure") || receipt.contains("latency") || row.ordered().contains("latency") { return false }
+    last.payload_hash == digest(std.json.encode(row)) && last.entity_id == row.text("id") &&
+        last.operation == "WithdrawSharedKnowledgeEntry" && last.actor == t.who.actor &&
+        proof.text("knowledge_entry_id") == id && proof.num("published_version") == 1 &&
+        proof.text("publication_digest_sha256") == digest(publication.ordered()) &&
+        proof.text("withdrawn_by") == t.who.actor && proof.text("withdrawn_at") == record.text("withdrawn_at") &&
+        proof.text("reason") == "Superseded procedure"
+}
+
+test "shared runbook withdrawal is a keyed owner command on the provider directory" {
+    let method = operation("WithdrawSharedKnowledgeEntry")?
+    let route = method.route()
+    assert route.write && route.domain == .Knowledge && route.access == .Owner && route.scope == .Directory
+    assert method.retry_policy() == .RequireKey
+}
+
+test "a reviewed withdrawal survives source deletion and restart across two tenant libraries" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("runbook-withdrawal")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("runbooks.db")?)?
+        let owner = Principal { actor:"publisher",role:.Owner,tenant:"*" }
+        let reader = Principal { actor:"desk",tenant:"delta",role:.Operator }
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,parse(r#"{"slug":"delta","display_name":"Delta"}"#)?)?
+        let local = article_input("Private title","Local notes.","TENANT_INTERNAL")
+        let source = test_owner(s,.UpsertKnowledgeEntry,local)?.require("knowledge_entry_id")?
+        let share = promote_article(source)
+        share.set("idempotency_key","publish-1")
+        let id = test_owner(s,.PromoteKnowledgeEntry,share)?.require("knowledge_entry_id")?
+        let remove = field("knowledge_entry_id",source)
+        remove.number("expected_version",1)
+        let _ = test_owner(s,.DeleteKnowledgeEntry,remove)?
+        let lookup = field("knowledge_entry_id",id)
+        let visible = run_command(s.path,s.secret,reader,.GetKnowledgeEntry,lookup)?.child("entry")
+        assert visible.text("title") == "Review latency alerts"
+        let method = operation("WithdrawSharedKnowledgeEntry")?
+        let q = withdraw_copy(id)
+        let denied = try run_command(s.path,s.secret,reader,method,q)
+        assert denied is .Err(e) && e.status == 403
+        let result = run_command(s.path,s.secret,owner,method,q)?
+        assert result.flag("withdrawn") && result.num("version") == 2
+        assert run_command(s.path,s.secret,owner,method,q)?.ordered() == result.ordered()
+        let replay = try test_owner(s,.PromoteKnowledgeEntry,share)
+        assert replay is .Err(e) && e.status == 409
+        q.set("reason","Different reason")
+        let changed = try run_command(s.path,s.secret,owner,method,q)
+        assert changed is .Err(e) && e.status == 409
+        for tenant in ["acme","delta"] {
+            let account = Principal { actor:"desk",tenant:tenant.clone(),role:.Operator }
+            let stale = try run_command(s.path,s.secret,account,.GetKnowledgeEntry,lookup)
+            assert stale is .Err(e) && e.status == 404
+            let listing = run_command(s.path,s.secret,account,.ListKnowledgeEntries,Doc {})?
+            assert listing.items("entries").is_empty() && listing.child("page").num("total_count") == 0
+            let query = field("query_text","latency")
+            assert run_command(s.path,s.secret,account,.SearchKnowledgeEntries,query)?.items("results").is_empty()
+            let ask = field("user_utterance","latency")
+            assert run_command(s.path,s.secret,account,.RouteConversationalIntent,ask)?.items("cited_knowledge").is_empty()
+        }
+    }
+}
