@@ -20,7 +20,7 @@ Submit the [charge fields](subscriptions.md#recordsubscriptioncharge) without a 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` with `BILLING` and the issued `bill_id`. Optionally compare signed `expected_total_minor` and `expected_line_count`. The `reconciliation` includes the original `digest`, `line_count`, `total_minor`, `currency`, `billing_period` and checks for the snapshot, lines, recomputed sources and any supplied expectations. A failed comparison returns `reconciled` false. It does not modify the bill.
+Supply `site_id` with `BILLING` and the issued `bill_id`. Optionally compare signed `expected_total_minor` and `expected_line_count`. The `reconciliation` includes the original `digest`, `line_count`, `total_minor`, `currency`, `billing_period` and checks for the snapshot, lines, recomputed sources and any supplied expectations. A failed comparison returns `reconciled` false. It does not modify the bill. If the original data reconciles, the separate `credit` summary reports recorded applications and refunds without exposing provider receipts.
 
 ## GetSiteBillDelivery
 
@@ -45,6 +45,33 @@ Send `site_id`, `bill_id` and `expected_version` of the pending transfer. Return
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
 Send `site_id`, `bill_id`, `expected_version`, `system_code` and `expected_sha256` from the pending transfer. Supply external `received_at` in whole-second RFC 3339 form, a unique `external_reference` for this company and system, and `decision` of `ACCEPTED` or `REJECTED`. Include `reason` only for rejection, where it is required. The receipt must fall between preparation and the current time. Returns the updated `delivery`. An accepted bill cannot be prepared again.
+
+## GetSiteBillCredit
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id` with `BILLING` and `bill_id`. Returns the signed `total_minor`, positive magnitudes `remaining_minor`, `applied_minor` and `refunded_minor`, the posting count `version`, `status` and the newest-first page of `events`. Totals include all pages. Each event records one external outcome. On a positive bill the remaining amount measures capacity for credits, independent of any payment. See [credit states](../finance.md#reconcile-credits).
+
+Only the provider owner receives private receipt details, recording identities and the `acceptance` of a verified delivery. For a credit without a verified acceptance, complete the [accounting handoff](#preparesitebilldelivery) first.
+
+## ListSiteCreditTargets
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id` and the negative `bill_id`. Returns the page of `targets` with remaining capacity and acceptance evidence. The source must be accepted and have an outstanding balance. Targets are accepted positive bills for the same site, currency and accounting system. Results sort by newest billing month and then ascending ID.
+
+## RecordSiteBillCredit
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Record external evidence on an accepted negative bill. Supply `site_id`, `bill_id`, `currency`, `expected_version` and `expected_remaining_minor` from [GetSiteBillCredit](#getsitebillcredit). Copy `acceptance.system_code` to `system_code` and `acceptance.sha256` to `expected_sha256`. Include a positive integer `amount_minor`, a new `external_reference` and the whole-second RFC 3339 `occurred_at` on the external receipt. The time must fall between the latest involved acceptance and server time.
+
+| `kind` | Other required fields |
+| --- | --- |
+| `REFUNDED` | None. Omit all target fields. |
+| `APPLIED` | Copy `target_bill_id`, `expected_target_version`, `expected_target_remaining_minor` and `expected_target_sha256` from the [selected target](#listsitecredittargets). |
+
+Returns the original immutable `event` on both the first success and exact retries. A different request must supply a new key and a receipt unique across imports and credit outcomes for the company and accounting system. Uniqueness ignores case and surrounding spaces. Read the current balance before recording another receipt. This command never initiates an external payment.
 
 ## PreviewMeterImport
 
