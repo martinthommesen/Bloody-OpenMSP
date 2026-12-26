@@ -1,0 +1,89 @@
+namespace openmsp
+
+/// A decision first writes the directory projection and then the company
+/// record and receipt. Abort the second partition write on a disposable
+/// database so that even a real, partially staged transaction must unwind.
+priv fn reject_shift_write(path: str,enabled: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let query = if enabled {
+        "CREATE TRIGGER fail_shift BEFORE INSERT ON tenants WHEN NEW.id='acme' BEGIN SELECT RAISE(ABORT,'stopped company write'); END"
+    } else { "DROP TRIGGER fail_shift" }
+    let _ = db.exec(query)?
+}
+
+priv fn shift_vote(s: Server,reviewer: Principal) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let offer = assignment_terms(wall_seconds())
+    offer.set("idempotency_key","open-rotation")
+    let id = test_owner(s,.ProposeOperatorAssignment,offer)?.child("assignment").require("id")?
+    let q = field("assignment_id",id)
+    let review = run_command(s.path,s.secret,reviewer,.GetOperatorAssignment,q)?
+    q.set("review_token",review.require("review_token")?)
+    q.number("expected_version",1)
+    q.set("decision","APPROVE")
+    q.set("reason","Confirm this support shift")
+    q.set("idempotency_key","approve-rotation")
+    q
+}
+
+priv fn reopened_operator(s: Server,permitted: bool) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let actor = assigned_responder()
+    let companies = run_command(s.path,s.secret,actor,.ListAuthorizedTenants,Doc {})?.items("tenants")
+    let records = try run_command(s.path,s.secret,actor,.ListWorkItems,field("tenant_id","acme"))
+    if !permitted { return companies.is_empty() && records is .Err(e) && e.status == 403 }
+    companies.len() == 1 && companies[0].text("id") == "acme" && records.is_ok()
+}
+
+test "a failed second partition rolls back shift access, its decision and receipt before a retried approval" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("operator-shift")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("data")?)?
+        let reviewer = Principal { actor:"company",tenant:"acme",role:.Admin }
+        let vote = shift_vote(s,reviewer)?
+        let before = stored_text(s.path,"_provider")?
+        let local = stored_text(s.path,"acme")?
+        reject_shift_write(s.path,true)?
+        let result = try run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)
+        assert result is .Err(unwritten) && unwritten.status == 500
+        reject_shift_write(s.path,false)?
+        assert before == stored_text(s.path,"_provider")? && local == stored_text(s.path,"acme")?
+        assert reopened_operator(s,false)?
+        let accepted = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?
+        assert accepted.child("assignment").text("status") == "ACTIVE"
+        assert reopened_operator(s,true)?
+        let saved = stored_text(s.path,"_provider")?
+        assert saved != before
+        let retry = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?
+        assert retry.ordered() == accepted.ordered() && saved == stored_text(s.path,"_provider")?
+        let stop = vote.only("assignment_id")
+        stop.number("expected_version",2)
+        stop.set("reason","Shift ended")
+        stop.set("idempotency_key","end-rotation")
+        let _ = run_command(s.path,s.secret,reviewer,.RevokeOperatorAssignment,stop)?
+        assert reopened_operator(s,false)?
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "a suspended company cannot revive its directory entry after a fresh connection reactivates it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("operator-suspension")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("data")?)?
+        let reviewer = Principal { actor:"company",tenant:"acme",role:.Admin }
+        let vote = shift_vote(s,reviewer)?
+        let _ = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?
+        assert reopened_operator(s,true)?
+        let suspend = field("status","SUSPENDED")
+        suspend.number("expected_version",1)
+        let _ = test_owner(s,.UpdateTenant,suspend)?
+        assert reopened_operator(s,false)?
+        suspend.number("expected_version",2)
+        suspend.set("status","ACTIVE")
+        let _ = test_owner(s,.UpdateTenant,suspend)?
+        assert reopened_operator(s,false)?
+        let view = run_command(s.path,s.secret,reviewer,.GetOperatorAssignment,vote.only("assignment_id"))?
+        assert view.child("assignment").text("status") == "CHANGED"
+    }
+}

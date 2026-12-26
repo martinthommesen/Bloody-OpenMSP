@@ -86,29 +86,38 @@ priv fn begin_partition_access(mut db: bsqlite.Database,write: bool,exists: bool
     }
 }
 
+priv fn wall_seconds() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1000000000
+}
+
 /// Acquire the SQLite writer transaction before reading state for a mutation.
 /// Authorization, version checks, domain writes and the retry receipt share
 /// that transaction. Closing without COMMIT rolls back every partition.
-priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, now: u64) -> Doc needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Fault } {
+priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc) -> Doc needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Fault } {
     let r = op.route()
     let tenant = resolve_scope(who, q, r)?
     let exists = store_exists(path)?
     if !r.write && !exists {
-        let empty = Tx { tenant, op, now, who: who.clone(), secret: secret.clone() }
+        let empty = Tx { tenant, op, now:wall_seconds(), who: who.clone(), secret: secret.clone() }
         return execute(mut empty, q)?
     }
     let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
     let db = if r.write { bsqlite.Database.open_rw_with_key(path, key)? } else { bsqlite.Database.open_with_key(path, key)? }
     defer bsqlite.Database.close(move db)
     begin_partition_access(mut db,r.write,exists)?
-    let data = read_partition(mut db, secret, tenant,journal_read(op))?
+    // Read the clock after acquiring this transaction. A waiting writer
+    // cannot carry access from the end of a previous shift.
+    let now = wall_seconds()
     let directory = if tenant == "_provider" { Partition {} } else { read_partition(mut db, secret, "_provider",.Current)? }
+    if who.role == .ProviderOperator && r.scope == .Tenant &&
+        assigned_period(directory,tenant,who.actor,now)?.is_none() { fail denied() }
+    let data = read_partition(mut db, secret, tenant,journal_read(op))?
     let entropy = std.enc.hex_str(std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))
     let tx = Tx { entropy, tenant: tenant.clone(), op, who: who.clone(), secret: secret.clone(), now, data, directory }
     if r.domain == .Swarm { read_peers(mut db, mut tx, q)? }
     if !r.write { let _ = db.exec("COMMIT")? }
-    load_zones(mut tx, q)?
     let plan = authorize_command(tx,q)?
+    load_zones(mut tx, q)?
     if plan.retry is .Some(identity) { load_receipt_page(mut db,secret,tenant,mut tx.data,identity.key)? }
     let original = tx.seq()
     let receipts = tx.data.receipts.len()
@@ -131,8 +140,7 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
 }
 
 priv fn run_command(path: str, secret: str, who: Principal, op: Operation, q: Doc) -> Doc needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
-    let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
-    transact(path, secret, who, op, q, now) catch {
+    transact(path, secret, who, op, q) catch {
         bsqlite.Error.Busy => fail conflict("database busy, retry the same command")
         Fault { status, code, message } => fail Fault { status, code, message }
         _ => fail Fault { status: 500, code: "internal", message: "database transaction failed" }

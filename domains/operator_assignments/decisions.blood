@@ -1,0 +1,87 @@
+namespace openmsp
+
+/// Keep adjacent shifts distinct. Closing one assignment must leave the next
+/// review, evidence and approval independent, even for the same operator.
+priv fn check_operator_interval(t: Tx,actor: str,start: u64,end: u64,except: str = "") fails { Fault } {
+    if end <= t.now || end <= start { fail invalid("Choose a future end after the start of the shift.") }
+    for row in t.all("operator_assignment") {
+        if row.text("operator_actor") != actor || row.text("id") == except { continue }
+        if !(operator_state(t,row)? is .Proposed | .Active | .Scheduled) { continue }
+        if row.time("starts_at")? < end && start < row.time("ends_at")? {
+            fail conflict("Another assignment for this operator covers part of that interval.")
+        }
+    }
+}
+
+priv fn propose_operator(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"operator_actor starts_at ends_at reason")?
+    let actor = service_text(q,"operator_actor")?
+    if actor == t.who.actor || actor != q.text("operator_actor") { fail invalid("Choose a separate operator account.") }
+    let start = exact_second(q.require("starts_at")?)?
+    let end = exact_second(q.require("ends_at")?)?
+    check_operator_interval(t,actor,start,end)?
+    let row = field("operator_actor",actor)
+    row.set("starts_at",stamp(start))
+    row.set("ends_at",stamp(end))
+    row.set("proposed_by",t.who.actor)
+    row.set("proposal_reason",service_text(q,"reason")?)
+    row.put("decision",OperatorDecision.Propose)
+    row.number("operator_epoch",t.settings()?.num("operator_epoch"))
+    let result = t.add("operator_assignment",row)
+    field("assignment",operator_view(t,result)?)
+}
+
+priv fn publish_operator_period(mut t: Tx,row: Doc) fails { Fault } {
+    let epoch = t.settings()?.num("operator_epoch")
+    let id = row.require("id")?
+    let actor = row.require("operator_actor")?
+    let periods: Vec<AssignmentPeriod> = []
+    for period in operator_periods(t.directory,t.tenant,actor,epoch)? {
+        if period.ends_at > t.now && period.assignment_id != id { periods.push(period.clone()) }
+    }
+    if row.read<OperatorDecision>("decision")? == .Approve {
+        periods.push(AssignmentPeriod {
+            assignment_id:id,revision:row.read<u64>("version")?,starts_at:row.time("starts_at")?,ends_at:row.time("ends_at")?
+        })
+    }
+    let summary = field("company",t.tenant)
+    summary.number("operator_epoch",epoch)
+    summary.put("periods",periods)
+    let registry = directory_tx(t)
+    let _ = registry.save("operator_schedule",operator_index_id(t.tenant,actor),summary)
+    t.directory = registry.data
+}
+
+priv fn decide_operator(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let revoke = t.op == .RevokeOperatorAssignment
+    let common = "assignment_id expected_version reason"
+    if revoke { service_input(q,common)? } else { service_input(q,"$common review_token decision")? }
+    let row = selected_operator(t,q)?
+    service_revision(row,q)?
+    let reason = service_text(q,"reason")?
+    let state = operator_state(t,row)?
+    let decision = if revoke { OperatorDecision.Revoke } else { q.read<OperatorDecision>("decision")? }
+    if revoke {
+        if !(state is .Proposed | .Scheduled | .Active) { fail conflict("This assignment is no longer open.") }
+        row.set("revoked_by",t.who.actor)
+        row.set("revoked_at",stamp(t.now))
+        row.set("revocation_reason",reason)
+    } else {
+        if !may_decide_operator(t,row)? { fail denied() }
+        if state != .Proposed { fail conflict("The proposal is no longer open.") }
+        if !(decision is .Approve | .Reject) { fail invalid("Choose approval or rejection.") }
+        if !std.crypto.ct_eq(q.require("review_token")?,site_decision_token(t,"operator-assignment",row)) {
+            fail conflict("Review this exact operator and interval before deciding.")
+        }
+        if decision == .Approve {
+            check_operator_interval(t,row.require("operator_actor")?,row.time("starts_at")?,row.time("ends_at")?,row.require("id")?)?
+        }
+        row.set("decided_by",t.who.actor)
+        row.set("decision_reason",reason)
+        row.set("decided_at",stamp(t.now))
+    }
+    row.put("decision",decision)
+    let saved = t.save("operator_assignment",row.text("id"),row)
+    if decision == .Approve || (state is .Active | .Scheduled) { publish_operator_period(mut t,saved)? }
+    field("assignment",operator_view(t,saved)?)
+}

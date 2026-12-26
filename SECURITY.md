@@ -19,6 +19,7 @@ Trace a changed input from authentication through authorization, mutation, stora
 | Boundary | Evidence to require |
 | --- | --- |
 | Identity and tenancy | The principal comes from trusted configuration or a validated credential. Route permissions and all tenant selectors agree before a read, write or replay. Background jobs and cross-tenant operations check each affected scope. |
+| Provider operator | Check the `provider_operator` binding to `_provider`, explicit company, live directory period, approval revision, suspension history and any ticket lease before returning customer data or replaying a write. Test a second actor, a different company, adjacent shifts, suspension, revocation and restart. Only the owner holds `*`. |
 | Visibility | List, search, detail, sync, trace, knowledge, attachment and notification paths respect the same audience. Loss of access removes cached records. Tombstones do not disclose unrelated records. |
 | Privileged actions | Tier caps only narrow authority. Unknown tools and missing facts fail closed. Approval binds to the reviewed payload, targets, actors and connector revision. Modification invalidates earlier approval. An independent reviewer satisfies each required role. |
 | Transactions | A stale version, rejected input or failed secondary write cannot partially commit. Idempotency keys bind to principal, scope, operation and payload. Restore and retry tests include ambiguous provider outcomes. |

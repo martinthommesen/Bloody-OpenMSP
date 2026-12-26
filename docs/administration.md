@@ -43,6 +43,18 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 - Choose **Teal**, **Indigo**, **Plum** or **Forest**. The [stylesheet](../workspace/palette.blood) defines the palette. [Branding validation](../domains/directory/branding.blood) rejects additional properties such as styles and image URLs.
 - Set autonomy, approval, access and spending rules under **Directory → Automation policy**. Choose an [incident recovery](recovery.md) mode. Disabled blocks recovery plans, supervised requires human review and automatic applies the tenant’s approval rules and spending limits. Time values are seconds. Use the exact [tool identifiers](../domains/actions/tools.blood) and one protected resource URI per line. Read the [action policy](actions.md) before changing automatic dispatch or temporary access. Requiring just-in-time access means owners and operators need a current grant for tenant work.
 
+## Assign a provider operator
+
+Use a company-bound `operator` for a responder working for one company. For a shared service desk, give each person a trusted credential with role `provider_operator`, tenant `_provider` and a stable, unique actor ID. The credential alone grants no customer access. Reserve the wildcard for the provider owner. Never share a credential across responders.
+
+1. The owner calls [ProposeOperatorAssignment](reference/organization.md#proposeoperatorassignment) for one company. Enter the operator’s exact actor ID, start, end and reason. The interval includes the start and excludes the end.
+2. A company administrator reads the proposal, verifies the identity and duty period and uses the returned token to approve or reject those terms. The administrator must be independent of both the requester and the operator.
+3. During the shift, the operator can call `ListAuthorizedTenants` to find assigned companies. Pass one explicit `tenant_id` per company command. Each approval covers operations and support across that company’s sites. It does not grant administration, raw ingestion, billing, provider ownership or access to another group member.
+4. If policy requires temporary access, use `RequestJitElevation` against an active ticket. The lease and any pending review end no later than the shift. Even adjacent shifts need separate requests. A retry key from the previous assignment cannot replay a reply or perform the same write again.
+5. Either the owner or the company administrator can [revoke an assignment](reference/organization.md#revokeoperatorassignment). A suspension invalidates existing proposals and approvals. Reactivation requires a new proposal and company approval.
+
+The directory stores a schedule for each assigned actor and company. Only the company stores the decision and reasons. An operation needs both records to agree at the same revision. A command that already acquired a snapshot can finish against it. Subsequent commands check the latest committed state.
+
 ## Organize responders and work
 
 - **Teams** lists local teams and SCIM groups. Open a team to view a page of up to 25 responders sorted by pseudonymous ID. Local administrators can add, promote, demote and remove members. Team membership alone grants no login or role. A disabled, withdrawn or erased profile cannot be added or promoted. Remove obsolete assignments from local teams. Change managed groups through their source directory.
