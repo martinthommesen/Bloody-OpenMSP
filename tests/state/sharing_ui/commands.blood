@@ -1,0 +1,123 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupplyFormsModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyForm { Offer, Approve, Decline, Withdraw, StopSending, Disconnect }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyEdit { Current, Stale, MissingNote, NoConfirmation, NoCsrf, WrongRole, Expired }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupplyFormCase {
+    priv action: SupplyForm
+    priv input: SupplyEdit = .Current
+}
+
+impl verify.Named<SupplyEdit> for SupplyFormsModel {
+    fn action_name(_m: Self,a: SupplyEdit) -> str { std.text.show(a) }
+}
+
+priv fn expected_supply_form(action: SupplyForm,edit: SupplyEdit) -> u16 {
+    match edit {
+        .Current => 303
+        .NoCsrf | .WrongRole => 403
+        .MissingNote | .NoConfirmation => 400
+        .Stale => 409
+        .Expired => if action == .Offer { 400 } else { 409 }
+    }
+}
+
+priv fn expected_supply_status(action: SupplyForm) -> str {
+    match action {
+        .Offer => "OFFERED"
+        .Approve => "ACCEPTED"
+        .Decline => "REJECTED"
+        .Withdraw | .StopSending | .Disconnect => "REVOKED"
+    }
+}
+
+priv fn supply_post_body(s: Server,action: SupplyForm,d: OfficeConnection,owner: str,buyer: str) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,http.App } fails { Fault } {
+    if action == .Offer { return supply_request(owner,d)? }
+    let id = office_invitation(s,owner,d)?
+    let inbox = "$RECEIVER_HOME&tab=incoming&offer=$id"
+    let sent = "$SUPPLIER_HOME&tab=outgoing&offer=$id"
+    if action == .Decline { return supply_vote(visit(inbox,buyer).body_text()?,false)? }
+    if action != .Withdraw {
+        let accept = supply_vote(visit(receiving_location(id,d)?,buyer).body_text()?,true)?
+        if action == .Approve { return accept }
+        if office_post(buyer,accept,SUPPLY_ROUTE).status != 303 { fail conflict("connection was not approved") }
+    }
+    let page = if action == .Disconnect { visit(inbox,buyer) } else { visit(sent,owner) }
+    let form = supply_form(page.body_text()?,"end_supply")?
+    "$form&reason=Unneeded&confirm=on"
+}
+
+priv fn supply_fields_changed(body: str,edit: SupplyEdit) -> str {
+    match edit {
+        .Stale => body.replace("&version=","&version=9")
+        .NoConfirmation => body.replace("&confirm=on","")
+        .NoCsrf => body.replace("csrf=","csrf=other-")
+        .MissingNote => body.replace("&reason=Schedule+confidential","").replace("&reason=Unneeded","").replace("&evidence_reference=site%2Fapproval-12","")
+        .Current | .WrongRole | .Expired => body.clone()
+    }
+}
+
+priv fn check_supply_form(case: SupplyFormCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,bsqlite.Error,std.Malformed } {
+    let s = supply_office()?
+    let d = provision_supply(s)?
+    let sending = case.action is .Offer | .Withdraw | .StopSending
+    let expected = expected_supply_form(case.action,case.input)
+    provide { Web(s.clone()) } {
+        let owner = office_login(TEST_OWNER)?
+        let buyer = office_login("buyer")?
+        let who = if sending { owner.clone() } else { buyer.clone() }
+        let request = supply_post_body(s,case.action,d,owner,buyer)?
+        let body = supply_fields_changed(request,case.input)
+        if case.input == .WrongRole {
+            let url = if sending { SUPPLIER_HOME } else { RECEIVER_HOME }
+            let csrf = hidden_value(visit(url,who).body_text()?,"csrf")?
+            who = if sending { office_login("admin")? } else { owner.clone() }
+            body = body.replace(csrf,hidden_value(visit(url,who).body_text()?,"csrf")?)
+        }
+        if case.input == .Expired { std.sim.ClockCtrl.advance(120000000000) }
+        let before = test_owner(s,.ListSharedExports,Doc {})?
+        for _attempt in 0..2 {
+            if office_post(who,body,SUPPLY_ROUTE).status != expected { return false }
+        }
+        let after = test_owner(s,.ListSharedExports,Doc {})?
+        if expected != 303 { return before.ordered() == after.ordered() }
+        let rows = after.items("offers")
+        rows.len() == 1 && rows[0].text("status") == expected_supply_status(case.action)
+    }
+}
+
+impl verify.Model<SupplyFormCase,SupplyEdit> for SupplyFormsModel {
+    fn init(_m: Self,mut out: Vec<SupplyFormCase>) {
+        for action in SupplyForm.values() { out.push(SupplyFormCase { action }) }
+    }
+    fn actions(_m: Self,_s: SupplyFormCase,mut out: Vec<SupplyEdit>) {
+        for edit in SupplyEdit.values() { out.push(edit) }
+    }
+    fn step(_m: Self,s: SupplyFormCase,a: SupplyEdit) -> Option<SupplyFormCase> {
+        .Some(SupplyFormCase { action:s.action,input:a })
+    }
+    fn check(_m: Self,s: SupplyFormCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(2812)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            check_supply_form(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("shared supply forms",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: sharing, independent approval and ending a connection enforce fresh versions, authority, notes and confirmation on both attempts" {
+    let spec = verify.spec<SupplyFormsModel,SupplyFormCase,SupplyEdit>(SupplyFormsModel {})
+    let run = spec.try_explore(.{ name:"SupplyForms",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 42 && run.space.generated_edges() == 294
+}
