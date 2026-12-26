@@ -43,3 +43,33 @@ A provider owner at the source or administrator in the receiving company can end
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 As the provider owner in the supplying company, list `outages` with optional `site_id`, `resource_id`, `status` (`OPEN`, `RECOVERED` or `ENDED`) and `page`. Each row includes the current resource label, site and access state, recorded resource version, worst signal, observation and detection times. Escalation, recovery and end times appear when those events occur. These event clocks use Unix seconds. See [shared infrastructure](../sharing.md) for the difference between recovery and an ended observation.
+
+## GetSharedOutage
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+In the supplying company, send `outage_id`. Inspect the supplier `outage`, optional `coordination` and a page of `recipients`. Each record gives the first fault eligible for that accepted connection. `connected` describes current consent. Exposure alone cannot establish a delivery failure.
+
+## ListSharedOutageUpdates
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `outage_id` to page through private coordinator claims, handoffs, evidence and decisions, newest first.
+
+## GetSharedExposure
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+In one receiving company, send `offer_id` for a current connection. The owner needs independent access to this company. Read the fresh signal and a page of dependent services. Check `health` separately from the latest active `impact` and its recorded `action`. A read never issues a case or notice.
+
+## ClaimSharedOutage
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Supply `outage_id`, `expected_version` for the outage, `coordination_version` (zero before the first claim), `reason` and `evidence_reference`. The authenticated provider owner takes responsibility. A later handoff preserves the current phase.
+
+## UpdateSharedOutage
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+As the current coordinator, supply the same fields as a claim plus `phase` of `INVESTIGATING`, `ESCALATED`, `MONITORING` or `CLOSED`. Only a recovered or ended outage admits closure. An ended outage lacks confirmed restoration. The decision does not resolve customer cases.
