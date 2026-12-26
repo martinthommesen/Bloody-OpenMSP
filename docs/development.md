@@ -123,12 +123,24 @@ A successful run prints the native state results, the full suite results and the
 | To check | Run from the checkout root |
 | --- | --- |
 | Native TLS, time zones, installation and database behavior | `blood run .agents/skills/check.blood -- host` |
-| Application types, [module boundaries](architecture.md#module-boundaries), lint, state models, full suite and build | `blood run .agents/skills/check.blood -- app` |
+| Application types, [module boundaries](architecture.md#module-boundaries), lint, state models, full suite, build and CLI store check | `blood run .agents/skills/check.blood -- app` |
 | [Contributor tool](../.agents/skills/package.blood) types, lint, native tests and build | `blood run .agents/skills/check.blood -- skills` |
 
 The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
 
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
+
+## Verify the local binary
+
+The application check runs [a disposable store exercise](../.agents/skills/guide-setup/try_store.blood) after building. To repeat just this step, leave the binary in the checkout root and run this command there in Bash or PowerShell.
+
+```sh
+blood run .agents/skills/guide-setup/try_store.blood
+```
+
+Each command starts a new copy of the local executable. The exercise creates a random key, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
+
+The child processes use a fresh working directory and a database name containing spaces and Unicode characters. They receive their own environment. They never use your existing database or application credentials. The check removes the directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
 
 ## Try a private store in PowerShell
 
@@ -153,7 +165,7 @@ Use a local NTFS directory for disposable stores. The [pinned database library](
 
 ## What CI verifies
 
-macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 60 states and 556 transitions. Simulated process failures test when the sequence stops. The host jobs build and run the real programs.
+macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) checks valid, missing and incorrect output at seven stages across 21 states and 63 transitions. All three CI jobs exercise real processes after the build.
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
