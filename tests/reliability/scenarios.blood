@@ -1,0 +1,152 @@
+namespace openmsp
+
+priv fn measured_service(item: ResponseFixture) -> Doc {
+    let q = field("site_id",item.site)
+    q.set("service_id",item.service.text("id"))
+    q
+}
+
+priv fn objective_plan(item: ResponseFixture) -> Doc {
+    let q = measured_service(item)
+    q.number("expected_version",0)
+    q.number("service_version",1)
+    q.set("reason","Continuity check for room cooling")
+    q.put("policy",openmsp.reliability.Policy {
+        interval_secs:5,target_ppm:750000,minimum_coverage_ppm:750000,require_redundancy:false
+    })
+    q
+}
+
+priv fn start_measurement(mut t: Tx,item: ResponseFixture) -> Doc fails { Fault } {
+    let _ = enroll_response(mut t,item)?
+    let plan = scoped_call(mut t,"StartServiceObjective",objective_plan(item))?.read<Doc>("objective")?
+    let q = measured_service(item)
+    q.set("objective_id",plan.require("id")?)
+    q
+}
+
+priv fn service_score(mut t: Tx,q: Doc) -> openmsp.reliability.Score fails { Fault } {
+    scoped_call(mut t,"GetServiceReliability",q)?.read<Doc>("report")?.read<openmsp.reliability.Score>("total")?
+}
+
+test "a breach cannot be averaged away by repeating a good sample in the same slot" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let q = start_measurement(mut t,item)?
+    response_sample(mut t,item,true,1)?
+    response_sample(mut t,item,false,1)?
+    response_sample(mut t,item,true,1)?
+    assert service_score(mut t,q)?.verdict == .Pending
+    response_sample(mut t,item,true,2)?
+    let _ = assess_response(mut t)?
+    assert service_score(mut t,q)?.verdict == .Missed
+    response_sample(mut t,item,true,5)?
+    t.now += 10
+    let score = service_score(mut t,q)?
+    assert score.expected == 4 && score.counts.healthy == 2 && score.counts.outage == 1
+    assert score.coverage_ppm == 750000 && score.missing == 1 && score.counts.unknown == 0
+    assert score.worst_ppm == 500000 && score.best_ppm == 750000 && score.verdict == .Inconclusive
+    assert score.allowed_bad == 1 && score.bad == 1
+    let before = t.seq()
+    t.now += 5
+    let later = service_score(mut t,q)?
+    assert later.expected == 5 && later.missing == 2 && t.seq() == before
+}
+
+test "a delivery edit requires a new measurement contract even after response rebind" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let q = start_measurement(mut t,item)?
+    response_sample(mut t,item,true)?
+    t.now += 3
+    let change = map_edit(item.service)?
+    change.set("name","Revised service")
+    let updated = scoped_call(mut t,"UpdateServiceDelivery",change)?.child("delivery")
+    let response = response_request(item)
+    response.number("expected_version",1)
+    response.number("service_version",updated.read<u64>("version")?)
+    let _ = apply_reviewed_response(mut t,response)?
+    response_sample(mut t,item,true)?
+    t.now += 3
+    let score = service_score(mut t,q)?
+    assert score.counts.healthy == 1 && score.counts.unknown == 1 && score.missing == 0
+}
+
+test "closing the objective commits the last observed failure and permits a new period at the next boundary" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let cmd = objective_plan(item)
+    cmd.set("idempotency_key","first")
+    assert (try scoped_call(mut t,"StartServiceObjective",cmd)).is_err()
+    let _ = enroll_response(mut t,item)?
+    let first = scoped_call(mut t,"StartServiceObjective",cmd)?
+    let q = measured_service(item)
+    q.set("objective_id",first.child("objective").require("id")?)
+    let close = q.clone()
+    close.set("reason","Commission a replacement")
+    close.number("expected_version",1)
+    response_sample(mut t,item,false,5)?
+    let _ = scoped_call(mut t,"EndServiceObjective",close)?
+    let before = t.seq()
+    let again = scoped_call(mut t,"StartServiceObjective",cmd)?
+    assert again.ordered() == first.ordered()
+    assert (try scoped_call(mut t,"EndServiceObjective",close)).is_err()
+    cmd.set("idempotency_key","second")
+    cmd.number("expected_version",2)
+    assert (try scoped_call(mut t,"StartServiceObjective",cmd)).is_err()
+    assert t.seq() == before
+    t.now += 5
+    let second = scoped_call(mut t,"StartServiceObjective",cmd)?
+    assert second.child("objective").text("id") != q.text("objective_id")
+    let score = service_score(mut t,q)?
+    assert score.expected == 2 && score.missing == 1 && score.counts.outage == 1 && score.verdict == .Missed
+    response_sample(mut t,item,true)?
+    t.now += 9
+    assert score == service_score(mut t,q)?
+}
+
+test "reports span midnight and clip each day to the scheduled lifetime and last complete slot" {
+    let t = trial_tx()
+    t.now = (t.now/86400+1)*86400-8
+    let item = response_setup(mut t)?
+    let q = start_measurement(mut t,item)?
+    response_sample(mut t,item,false,1)?
+    response_sample(mut t,item,true,3)?
+    response_sample(mut t,item,true,4)?
+    t.now += 5
+    let report = scoped_call(mut t,"GetServiceReliability",q)?.child("report")
+    assert report.items("days").len() == 2
+    let score = service_score(mut t,q)?
+    assert score.expected == 2 && score.counts.healthy == 2 && score.verdict == .Met
+    let day = stamp(t.now)[0..10]
+    q.set("from_day",day)
+    q.set("through_day",day)
+    assert service_score(mut t,q)?.expected == 1
+    for bad in ["not-a-date","2027-02-30","1970-01-01","2032-12-20"] {
+        q.set("from_day",bad)
+        assert (try service_score(mut t,q)).is_err()
+    }
+}
+
+test "only the current site audience sees an objective and the customer sees no provider evidence" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let other = response_setup(mut t,"fallback")?
+    let ref = start_measurement(mut t,item)?
+    let grant = site_delegate(mut t,"max",item.site)?
+    let _ = site_delegate(mut t,"max",other.site)?
+    let admin = t.who.clone()
+    t.who = site_principal("max")
+    let exposed = scoped_call(mut t,"ListServiceObjectives",measured_service(item))?
+    assert exposed.num("expected_version") == 1 && exposed.items("objectives").len() == 1
+    assert !exposed.ordered().contains("cooling") && !exposed.ordered().contains("ada")
+    assert !(scoped_call(mut t,"GetServiceReliability",ref)?.ordered().contains("cooling"))
+    let wrong = measured_service(other)
+    wrong.set("objective_id",ref.text("objective_id"))
+    assert (try service_score(mut t,wrong)).is_err()
+    t.who = admin
+    let _ = site_revoke(mut t,grant)?
+    t.who = site_principal("max")
+    assert (try service_score(mut t,ref)).is_err()
+    assert (try scoped_call(mut t,"ListServiceObjectives",measured_service(item))).is_err()
+}
