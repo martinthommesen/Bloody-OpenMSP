@@ -75,6 +75,19 @@ argument or URL segment → Operation.from_wire
 
 The [WireName derive](../kernel/wire_name.blood) emits exact matches for the declared identifiers at compile time. [Operation](../kernel/operation.blood) uses Blood's `std.Variants` to enumerate them. Internal callers pass an enum value. This lets the compiler catch misspelled or removed commands across the application. Use `blood show openmsp.Operation.route`, `blood show --callers openmsp.execute` and `blood map --outline --sig domains/work.blood` to follow the boundary.
 
+## Read a request in Blood
+
+Choose a [record accessor](../kernel/document.blood) that preserves the distinction the command needs.
+
+| When the command needs | Use |
+| --- | --- |
+| A required, nonblank label | `q.require("title")?` trims surrounding ASCII whitespace and rejects missing, blank or non-string input. |
+| An exact type | `q.read<u64>("quantity")?` rejects a quoted number, fraction or negative quantity. Validate the allowed range separately. |
+| A distinction between omission and JSON `null` | Test `q.has("field")` before decoding. A missing field decodes like `null` through `read` alone. |
+| A display default | `text`, `num` and `flag` can return an empty string, zero or false. `num` also accepts a string of decimal digits. Keep these defaults out of authorization decisions. |
+
+The [record decoder](../kernel/record_json.blood) rejects duplicate names even inside a nested object. The canonical representation sorts object keys and preserves array order and exact numeric spelling. Check the [field model](../tests/state/document.blood) before changing these rules. They affect request receipts and journal evidence.
+
 ## Add one command
 
 1. Add a failing Blood test through a public adapter and a state check for allowed and rejected transitions. Use synthetic data.
