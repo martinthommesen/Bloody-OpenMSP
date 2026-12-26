@@ -120,7 +120,7 @@ The response contains `action.id`, `action.status` and `action.version`. The act
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. Pass `mcp_tool_name` to require an exact match before recording evidence. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success. Use a verification reason of at most 1,000 bytes and a separate evidence reference when the supplier reported late.
+An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. Pass `mcp_tool_name` to require an exact match before recording evidence. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success. For every tool, `reason` must have visible text and fit in 1,000 UTF-8 bytes after trimming. Internal line breaks are allowed. For either supplier outcome, use a new `evidence_reference` of at most 512 UTF-8 bytes without whitespace, control characters or `@`. The service preserves its exact spelling. Use a reference distinct from any earlier or late report, even after an unknown result. A rejected decision leaves the action in review. Correct the input and retry with the same key.
 
 ## ConfirmIncidentRecovery
 
