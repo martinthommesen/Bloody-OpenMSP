@@ -32,7 +32,7 @@ Send `browser_device_fingerprint` for base64 `aes256_gcm_key_material`, `tenant_
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range.
+Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range. For a monitoring comparison, `seal.entity_id` names the block and `seal.member_index` gives the absolute zero-based interval in that change. Other rows can omit the index.
 
 ## VerifyAuditChain
 

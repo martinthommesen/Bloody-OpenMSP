@@ -4,7 +4,7 @@ Use a parallel comparison to check whether two collectors report the same servic
 
 **A passing report describes one bounded exercise. No comparison or review switches production traffic, suppresses alerts or changes a monitor.** See the [service plan](service-platform.md#before-any-monitoring-cutover) for the evidence needed outside this workflow.
 
-Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Reservations now pin the capture lane in `ShadowWatch.lane` and every report records the reference mode. A store with earlier comparison records is incompatible. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
+Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Format v21 groups evidence by entity, lane and interval range. The store rejects earlier formats even when no comparisons have been recorded. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
 
 Use [Parallel runs](shadow-workspace.md) for the browser workflow. The examples below use typed commands and the same evidence and review rules.
 
@@ -143,9 +143,9 @@ An earlier run with individual writes missed the six-second receipt deadline und
 
 ## How evidence is stored
 
-Each comparison keeps its reference and candidate histories separate. The [storage module](../domains/shadow/storage.blood) groups up to 32 consecutive intervals for a single entity and lane. It stores only populated positions and uses absolute indexes so a missing interval stays missing. The reader checks every column length, slot order and receipt time before returning a block.
+Each comparison keeps its reference and candidate histories separate. The [storage module](../domains/shadow/storage.blood) groups up to 32 consecutive intervals for a single entity and lane. It stores only populated positions and uses absolute indexes so a missing interval stays missing. The reader checks every column length, slot order and receipt time. It also verifies each observation against the comparison schedule. The store check links each block to its plan, entity, lane and last changed interval.
 
-Each first observation or newly recorded anomaly changes one block revision and appends one journal entry. The row records the interval that changed. An exact command retry reuses its receipt. To count observations, read the interval pairs or the cancellation totals. The row count in `verify-store` includes the physical blocks.
+Each first observation or newly recorded anomaly changes one block revision and appends one journal entry. Each [audit entry](reference/evidence.md#listauditentries) keeps the absolute interval in `seal.member_index`, even after another write to the block. An exact command retry reuses its receipt. To count observations, read the interval pairs or the cancellation totals. The row count in `verify-store` includes the physical blocks.
 
 ## Seal and investigate
 
