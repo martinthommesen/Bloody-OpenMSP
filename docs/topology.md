@@ -92,7 +92,7 @@ For example, two services using one power supply contribute two pairs. Each serv
 The evaluator processes dependencies first. Two Blood bit sets per node mark everything reachable and everything reachable more than once. Reverse lookup visits the set bits in service ID order. For V nodes, E membership entries, W = ⌈V/64⌉ and P distinct upstream pairs, this part takes O((V + E) × W + P) word operations before sorting and O(V × W + P) storage. It never lists individual paths.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/topology tests/state/topology tests/topology.blood --engine native
+blood test tests/topology tests/state/topology tests/topology.blood --engine native
 ```
 
 | Model | Scope |

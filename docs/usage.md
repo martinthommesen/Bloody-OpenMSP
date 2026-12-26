@@ -83,7 +83,7 @@ A [service clock](deadlines.md) splits business seconds at UTC month boundaries 
 Start with [issue and verify](../domains/usage.blood), [seat evidence](../domains/usage/seats.blood), [work and timers](../domains/usage/work.blood), [business-time allocation](../domains/sla/monthly.blood), [execution and trace counts](../domains/usage/agents.blood) or [observation intervals](../domains/usage/resources.blood). The [exporter](../domains/usage/export.blood) takes its counter names and order from `UsageTotals`. Review the wire format whenever those fields change.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/state/monthly_frames.blood tests/workspace/usage_export.blood --engine native
+blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/state/monthly_frames.blood tests/workspace/usage_export.blood --engine native
 blood test tests/usage_csv_cells.blood --engine vm
 ```
 

@@ -199,8 +199,7 @@ The [help workflow](../workspace/help/protocol.blood) submits questions by POST.
 The [guided HTTP scenarios](../tests/workspace/guided.blood) exercise both roles, article updates, stale service choices and personal settings. To verify a change, run the [state models](verification.md) with the HTTP cases.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/guided.blood tests/state/guided_*.blood \
-  tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
+blood test tests/workspace/guided.blood tests/state/guided tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
 ```
 
 ## Operating limits
