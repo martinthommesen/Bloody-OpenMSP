@@ -6,6 +6,8 @@ Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 30
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
 
+Provider owners can [triage active companies](provider-operations.md) from **Organizations → Service operations**. Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
+
 ## Compare two companies
 
 Sign in as one person at a time. Sign out from the account menu to switch. For a side-by-side comparison, use separate browser profiles.
