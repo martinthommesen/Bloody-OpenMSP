@@ -34,9 +34,11 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 22. Use the same version for every reader and writer.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 23. Use the same version for every reader and writer.
 
-Version 22 stores [secondary keys](../kernel/lookups.blood) for work references, catalog editions, tenant overrides and inventory subjects inside the authenticated partition. [TM Forum detail requests](protocols.md#integrate-a-service-client) use those keys after authorization. The store audit rebuilds the keys from the live rows and checks that both agree. An older writer would leave the keys stale.
+Version 23 records the proposer’s role and the dispatch role on each [agent action](actions.md#worker-contract). An actor name alone cannot establish that a worker may inspect the action or recover its status after losing a reply. Earlier stores lack these bindings. Finish any pending work on the original build. Keep that binary, its database and the corresponding key for historical reads. OpenMSP rejects earlier formats without resetting the store.
+
+Version 22 introduced [secondary keys](../kernel/lookups.blood) for work references, catalog editions, tenant overrides and inventory subjects inside the authenticated partition. [TM Forum detail requests](protocols.md#integrate-a-service-client) use those keys after authorization. The store audit rebuilds the keys from the live rows and checks that both agree. An older writer would leave the keys stale.
 
 Version 21 stored [paired observations](shadow.md#how-evidence-is-stored) in sparse blocks. An earlier reader would mistake populated intervals for missing evidence. Keep a comparison on one build until review is complete.
 
