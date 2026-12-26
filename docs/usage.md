@@ -14,7 +14,7 @@ Start with a fresh tenant from the [private database example](../README.md#try-a
 ./openmsp call ListTenantUsageStatements '{"tenant_id":"acme"}'
 ```
 
-Expect revisions 2 and 1, newest first. On a new tenant without January activity, both show zero work and 10,000 compliance basis points. Substitute the first revision's `id` below. Check `digest_valid`, `signature_valid` and the returned `statement`.
+In `statements`, expect `statement_revision` 2 followed by 1. A company without January activity shows `work_items_total` of 0 and `sla_compliance_basis_points` of 10,000 in both records. Substitute the first revision's `id` below. Check `digest_valid`, `signature_valid` and the returned `statement`.
 
 ```sh
 ./openmsp call VerifyUsageStatementSignature '{"tenant_id":"acme","statement_id":"<saved-id>"}'

@@ -47,7 +47,7 @@ Use disposable encrypted stores and synthetic, explicitly enrolled sources. Vali
 
 ### Run the synthetic scenarios
 
-Run these suites from the package root. The numbers refer to the journeys above. Each command uses isolated fixtures. The suites deliberately exercise different parts of the journey so a regression has a small reproduction.
+Run these suites from the package root. The numbers refer to the journeys above. Leave the engine unset for journey 6 so Blood can run the generated billing cases in the VM. Each command uses isolated fixtures. The suites deliberately exercise different parts of the journey so a regression has a small reproduction.
 
 | Journey | Blood command | Inspect |
 | --- | --- | --- |
@@ -55,7 +55,7 @@ Run these suites from the package root. The numbers refer to the journeys above.
 | 2 | `blood test tests/assets tests/spaces tests/replacements tests/readiness --engine native` | Purchase replay, replacement identity and current sign-off |
 | 3 and 4 | `blood test tests/journeys tests/state/journeys tests/assurance --engine native` | Three companies, distinct paths, scoped notices, independent clocks and evidence of recovery |
 | 5 | `blood test tests/suppliers tests/tools --engine native` | Named changes, review, dispatch and ambiguous outcomes |
-| 6 | `blood test tests/subscriptions tests/finance tests/billing_proration.blood --engine native` | Period boundaries, revisions, correction limits and exported amounts |
+| 6 | `blood test tests/subscriptions tests/finance tests/billing_proration.blood` | Period boundaries, revisions, correction limits and exported amounts |
 | Parallel trial | `blood test tests/shadow tests/state/shadow --engine native` | Independent sources, intervals, disagreements and review |
 
 In the [shared carrier scenario](../tests/journeys/outage.blood), a carrier supplies a warehouse and a cold store. A radio path protects the warehouse. The cold store depends on a power delivery signed off at a separate depot and the carrier. Check that the warehouse loses redundancy while only the cold store receives a case and notice. Restore connectivity while the depot is still without power. Healthy carrier and temperature readings cannot close the case. Restore power and let the recovery interval pass. All three sources must supply fresh evidence. Customer recovery leaves the supplier obligation open. Check all three audit chains after withdrawing customer access.
