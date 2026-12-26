@@ -57,3 +57,15 @@ Operators and administrators send `alert_id` and `expected_version` for a firing
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Send `site_id` with active `VIEW` rights. Read the aggregate `health` and counts of monitored, unavailable, degraded and unknown equipment signals. This summary omits technical identities and does not establish a service outage.
+
+## ClaimMonitorPoll
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Send a `monitors` array containing 1–128 distinct `id` and `version` bindings for explicitly enrolled feeds. The reply counts unavailable bindings and sets `idle` when none is due. Otherwise it includes the monitor, pinned version, resource identity, a one-use `lease` and its exclusive `expires_at` Unix second. See [scheduled collection](../monitoring.md#schedule-collection).
+
+## ReportMonitorPoll
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+The claiming worker submits `monitor_id`, `expected_version` and `lease` with the snapshot fields of `RecordMonitorSnapshot` or one `failure` of `TRANSPORT`, `REFUSED`, `CREDENTIAL` or `UNREADABLE`. Read `outcome`, `consecutive_failures` and `next_poll_at`. An expired lease cannot report. Omit idempotency keys for both polling commands.
