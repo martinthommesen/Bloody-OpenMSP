@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ServiceAccessModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MapReader { Admin, Operator, Requester, Client, OtherTenant, Worker }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MapGrant { Site, Company, OtherSite, Expired, Revoked }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MapAuthority {
+    priv reader: MapReader = .Requester
+    priv grant: MapGrant = .Site
+    priv suspended: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MapAuthorityStep { Reader(MapReader), Grant(MapGrant), Suspend }
+
+impl verify.Named<MapAuthorityStep> for ServiceAccessModel {
+    fn action_name(_m: Self,a: MapAuthorityStep) -> str { std.text.show(a) }
+}
+
+priv fn map_principal(reader: MapReader) -> Principal {
+    let p = site_principal("jo")
+    match reader {
+        .Admin => p.role = .Admin
+        .Operator => p.role = .Operator
+        .Requester => {}
+        .Client => p.role = .Client
+        .OtherTenant => p.tenant = "other"
+        .Worker => p.role = .Worker
+    }
+    p
+}
+
+priv fn map_authority_case(s: MapAuthority) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","pier")?
+    let other = site_fixture(mut t,"","outside")?
+    let resource = map_resource(mut t,other,"upstream")?
+    let delivery = map_branch(mut t,site,"cold-chain",resource)?
+    let p = map_principal(s.reader)
+    let grant = site_permission(t,"jo","site_id",if s.grant == .OtherSite { other } else { site },["VIEW"])
+    if s.grant == .Company { grant.remove("site_id"); grant.toggle("company_wide",true) }
+    if p.role == .Client { grant.set("subject_role","client") }
+    let id = scoped_call(mut t,"GrantSiteAccess",grant)?.child("grant").require("id")?
+    if s.grant == .Revoked { let _ = site_revoke(mut t,id)? }
+    if s.grant == .Expired { t.now += 3600 }
+    if s.suspended { map_suspend(mut t,site,true)? }
+    t.who = p
+    let staff = s.reader is .Admin | .Operator
+    let visible = !s.suspended && (staff || ((s.reader is .Requester | .Client) && (s.grant is .Site | .Company)))
+    let get = field("service_id",delivery.require("id")?)
+    get.set("site_id",site)
+    let before = std.json.encode(t.data)
+    let result = try scoped_call(mut t,"GetServiceDelivery",get)
+    let list = try scoped_call(mut t,"ListServiceDeliveries",field("site_id",site))
+    if visible {
+        let item = match result { .Ok(value) => value.clone(), .Err(_) => return false }
+        let items = match list { .Ok(value) => value.clone(), .Err(_) => return false }
+        if items.items("deliveries").len() != 1 || item.child("delivery").ordered() != items.items("deliveries")[0].ordered() { return false }
+        if item.child("delivery").has("requirements") != staff || item.child("delivery").text("status") != "UNKNOWN" { return false }
+        if !staff && (item.ordered().contains(other) || item.ordered().contains(resource.text("id"))) { return false }
+    } else {
+        if !(result is .Err(e) && e.status == 403) || !(list is .Err(f) && f.status == 403) { return false }
+    }
+    let raw = field("site_id",other)
+    raw.set("resource_id",resource.require("id")?)
+    if (try scoped_call(mut t,"GetServiceResource",raw)).is_ok() != staff { return false }
+    if (try scoped_call(mut t,"ListServiceResources",Doc {})).is_ok() != staff { return false }
+    if (try scoped_call(mut t,"EvaluateServiceMap",field("site_id",site))).is_ok() != (staff && !s.suspended) { return false }
+    if before != std.json.encode(t.data) { return false }
+    let create = map_input(site,"secondary")
+    if staff && !s.suspended { return (try scoped_call(mut t,"RegisterServiceDelivery",create)).is_ok() }
+    unchanged_map_error(mut t,"RegisterServiceDelivery",create,403)
+}
+
+impl verify.Model<MapAuthority,MapAuthorityStep> for ServiceAccessModel {
+    fn init(_m: Self,mut out: Vec<MapAuthority>) { out.push(MapAuthority {}) }
+    fn actions(_m: Self,_s: MapAuthority,mut out: Vec<MapAuthorityStep>) {
+        out.push(.Suspend)
+        for reader in MapReader.values() { out.push(.Reader(reader)) }
+        for grant in MapGrant.values() { out.push(.Grant(grant)) }
+    }
+    fn step(_m: Self,s: MapAuthority,a: MapAuthorityStep) -> Option<MapAuthority> {
+        let next = s
+        match a {
+            .Suspend => next.suspended = !s.suspended
+            .Reader(value) => next.reader = value
+            .Grant(value) => next.grant = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MapAuthority,mut errors: Vec<verify.FailureId>) {
+        if !(map_authority_case(s) ?? false) { errors.push(verify.FailureId.invariant("MapAuthority",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: active site view rights govern delivery summaries and never disclose the raw map" {
+    let spec = verify.spec<ServiceAccessModel,MapAuthority,MapAuthorityStep>(ServiceAccessModel {})
+    let run = spec.try_explore(.{ name:"MapAuthority",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 720
+}

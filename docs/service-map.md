@@ -1,0 +1,91 @@
+# Map a service to its dependencies
+
+Start with a delivery that matters to a customer. A cold store needs a room below a temperature limit. A branch needs power and one of two access routes. Register each shared dependency once as a resource. Use its ID wherever that dependency can affect a delivery.
+
+Use the [service commands](reference/service-map.md) through the [local or authenticated remote client](runtime.md). Owners, administrators and operators manage a single company’s service inventory. Resources and deliveries belong to one site. A dependency can cross sites in that company. Keep provider-owned equipment in the provider’s inventory. A link cannot grant site access.
+
+## Try a monitored cold room
+
+Start from [a disposable local store](../README.md#try-a-private-local-database) through `CreateTenant`. Run the example in the same shell with `jq` installed. The local owner is the synthetic collector named `local`. The commands register a room, link a storage delivery to it and record four degrees Celsius. The one-second pause puts the sample strictly after both definitions.
+
+```sh
+site=$(./openmsp call RegisterSite '{
+  "tenant_id":"acme","idempotency_key":"cold-site","code":"bay","name":"Loading bay"
+}' | jq -er '.site.id')
+
+monitor=$(jq -cn --arg site "$site" '{
+  tenant_id:"acme",site_id:$site,idempotency_key:"cold-monitor",
+  code:"temperature",name:"Temperature",source_actor:"local",resource_uri:"sid:probe:bay",
+  profile:{format:"DECLARED",channel:"PUSH",interval_secs:5,measures:[
+    {key:"degrees",impact:"AVAILABILITY",policy:{
+      kind:"GAUGE",unit:"celsius",stale_after_secs:120,
+      threshold:{direction:"HIGH",trigger:8,clear:5}
+    }}
+  ]}
+}' | ./openmsp call RegisterMonitor - | jq -ce '.monitor')
+
+resource=$(printf '%s\n' "$monitor" | jq -c '{
+  tenant_id,site_id,idempotency_key:"cold-room",code:"room",name:"Cold room",
+  category:"refrigeration",monitor_id:.id,monitor_profile_version:.version
+}' | ./openmsp call RegisterServiceResource - | jq -ce '.resource')
+
+delivery=$(printf '%s\n' "$resource" | jq -c '{
+  tenant_id,site_id,idempotency_key:"cold-delivery",code:"cold-chain",
+  name:"Chilled storage",category:"storage",
+  requirements:[{name:"Chilled rooms",minimum:1,members:[.id]}],
+  dependency_versions:{(.id):.version}
+}' | ./openmsp call RegisterServiceDelivery - | jq -ce '.delivery')
+
+query=$(printf '%s\n' "$delivery" | jq -c '{tenant_id,node_id:.id,recovery_after:.bound_since}')
+printf '%s\n' "$query" | ./openmsp call EvaluateServiceMap - |
+  jq -e '.nodes[0] | .status == "UNKNOWN" and (.recovery_ready | not)'
+
+sleep 1
+printf '%s\n' "$monitor" | jq -c --argjson now "$(date +%s)" '{
+  tenant_id,monitor_id:.id,expected_version:.version,observed_at:$now,
+  values:{degrees:{value:4}}
+}' | ./openmsp call RecordMonitorSnapshot - | jq -e '.samples == 1'
+
+printf '%s\n' "$query" | ./openmsp call EvaluateServiceMap - |
+  jq -e '.nodes[0] | .status == "UNAFFECTED" and .recovery_ready'
+```
+
+Expect three `true` results. The first confirms the delivery lacks evidence. The second verifies that one measurement arrived. The last confirms fresh healthy evidence. Run the final command again at least 120 seconds after collection. It prints `false` because the sample expired. Inspect `.nodes[0]` to see `UNKNOWN`.
+
+## Change a definition
+
+1. Read the resource or delivery. Its `id`, `site_id` and `code` stay fixed. Use an active site. Codes must be unique across both kinds in the company. Use lowercase letters, digits and interior hyphens for `code` and `category`, up to 64 bytes. Choose a category that describes your service. Keep delivery names, codes and categories suitable for customers.
+2. For edits, send `resource_id` or `service_id`, `site_id`, `expected_version`, a one-line `reason` and the fields to change. Each write needs a distinct `idempotency_key`. Resend an identical body and key if a reply is lost. The saved definition has no live health claim. Replay checks both the original and current sites and their direct links.
+3. Replace `requirements` as a whole. Each group names a `minimum` of distinct `members` by node ID. All groups apply. Supply `dependency_versions` with exactly one current revision per direct member across the groups. An empty array clears the dependencies. Send only the new version map to acknowledge changed direct members without replacing the groups. The server rechecks retained links and rejects cycles, missing members and stale revisions. Live assessment always follows current definitions.
+4. A resource can bind an installed [asset](assets.md) at its site by `asset_id` and `asset_version`. Either kind can bind an enabled [monitor](reference/performance.md) at the same site by `monitor_id` and `monitor_profile_version`. Each direct binding belongs to one node. Model shared use with dependencies. Refresh a changed binding explicitly. A sensor cannot certify another site.
+5. Remove a binding with `detach_asset: true` or `detach_monitor: true`. If removing monitored equipment, detach both in that edit. Return the equipment to stock or swap it, then attach the replacement and its monitor at current revisions. A new binding needs a later reading. An installed or maintained unit must enter service before it can certify health.
+
+A delivery summarizes an operating service. It does not create an entitlement, open a case, approve a replacement or contact a supplier. Clients and requesters with a live `VIEW` grant can read summaries for one explicit active site. They cannot read internal resource IDs, measurement sources, dependency paths or operator notes. Staff inventory filters follow direct and transitive paths through active sites only. The full assessment retains the declared links so staff can trace a gap through a suspended site.
+
+## Interpret the evidence
+
+Use `EvaluateServiceMap` with a node ID for one result. The evaluation includes all dependencies, even at other sites. Staff see results for active sites only. The [dependency evaluator](topology.md) explains capacity, failed requirements, shared paths, candidate causes and reverse impact. Check the returned service’s own `status` before declaring an outage. A failed link can leave the service functioning with `REDUNDANCY_LOST`.
+
+| `basis` | What to check |
+| --- | --- |
+| `DEPENDENCIES` | Follow member IDs. The node has no direct sensor. |
+| `SNAPSHOT` | Inspect the monitor ID, profile revision and timestamp in `observation.evidence_id`. Confirmed availability faults fail the node. Performance faults impair it. |
+| `UNMEASURED` | Attach a monitor to the leaf or equipment. A physical asset needs direct evidence even with dependencies. |
+| `SITE_UNAVAILABLE`, `ASSET_UNAVAILABLE`, `MONITOR_UNAVAILABLE` | Restore the active site, in-service installation or enabled monitor. |
+| `PROFILE_CHANGED` | Review and explicitly bind the new monitor revision. |
+| `NO_SAMPLE`, `STALE`, `UNCONFIRMED` | Collect a current sample and allow the configured threshold sequence to complete. |
+| `BEFORE_BINDING` | Collect a fresh reading after the binding starts. |
+| `BEFORE_ASSET_CHANGE` | Collect after the latest equipment change, including a return to service. |
+| `SUPPRESSED`, `BEFORE_MAINTENANCE_END` | Wait for the repair window to close. Collect a new reading strictly after the closing time. |
+
+The server matches targeted `SUPPRESS_ALARMS` windows to the monitor’s canonical resource URI. Use the same `sid:` target on both. A change freeze alone does not suppress readings.
+
+A `gap/` observation names the node, version and time when assessment found missing evidence. It can only report `UNKNOWN`. A `monitor/` observation identifies an actual snapshot. One current availability failure is decisive even if another metric expired. A healthy verdict requires every relevant metric to be current.
+
+To assess recovery, supply `recovery_after` as unsigned Unix seconds. Every contributing observation, including each backup, must be healthy, current and strictly newer. The flag advises the operator at `as_of`. For a decision, authorize the target and recompute [evaluate_service_map](../domains/service_map/assessment.blood) inside the committing transaction. Call `openmsp.topology.can_recover` on its typed report. Apply entitlement and sign-off checks separately.
+
+## Limits and checks
+
+The graph admits 256 nodes, 512 named groups and 2,048 member references per company. Each normalized write request can occupy at most 256 KiB. Each assessment loads the company graph and reads the current sensor histories. Filtering narrows the response. It does not reduce evaluation work.
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/service_map tests/state/service_map tests/topology tests/state/topology --engine native`. See the [proof bounds](verification.md) and [graph limits](topology.md#bounds-and-verification). These checks use synthetic inputs. They cannot establish physical independence, source accuracy or production readiness.

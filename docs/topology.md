@@ -4,6 +4,8 @@ A branch depends on a power supply and at least one of two access routes. Both r
 
 The Blood module `openmsp.topology` evaluates a single company's directed dependency graph at a supplied instant. The [existing topology reader](../domains/topology.blood) follows assertions to find related entities. Reachability alone cannot decide whether a backup meets a service's minimum. Thresholds count distinct declared members. If a contract requires physically independent routes, check that requirement separately against the accepted topology. Keep physical adjacency, cable loops and termination points in their own inventory, consistent with [RFC 8345](https://www.rfc-editor.org/rfc/rfc8345#section-3). Only include directed service requirements in the evaluation.
 
+Use the [service map](service-map.md) to store definitions and evaluate them against monitored equipment. The rest of this guide describes the underlying Blood evaluator.
+
 ## Build the graph
 
 Use the [input types](../domains/topology/input.blood). A `Graph` has a `company_id` and `nodes`. Each node has a unique `id`, matching `company_id`, a `kind` of `SERVICE` or `RESOURCE` and zero or more named `requirements`. All requirements of a node apply. Each requirement names distinct members and the `minimum` count needed to serve. List a dependency once in a group. Reuse it in other groups or services when the equipment really is shared.
