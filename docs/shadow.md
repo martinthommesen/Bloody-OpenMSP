@@ -139,6 +139,8 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
+| DeliveryTrial | Twelve service changes across one or two pages and restart. Evaluate live health, signed coverage, tracking revisions and proof age before reporting complete evidence. | 48 | 672 |
+| MonitoringCriteria | Eight criteria forms across two roles and two pages. Reject unexpected filters, preserve valid time windows and enforce staff access. | 32 | 320 |
 | ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |

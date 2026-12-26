@@ -12,6 +12,8 @@ Use the [service platform plan](service-platform.md) to place a new rule in its 
 4. **Record the changes.** Each entity write advances its partition's journal. The outbox adds deliveries for subscribed events. A keyed command can also save a receipt outside the journal. Read-only calls cannot publish changes.
 5. **Commit once.** The [database adapter](../adapters/database.blood) encrypts the changed partitions and commits them together. A failed command can leave provisional writes in memory. Discard the entire transaction, including secondary writes. [Command tests](../tests/commands.blood) follow the same rule.
 
+When another connection holds the store, the [database adapter](../adapters/database/open.blood) closes the refused connection and backs off before loading any company data. The first pause is 4 ms. Pauses double up to 128 ms within a one-second budget. Time spent trying to open the store counts toward that budget. An isolated `verify-store` run has separate [verification behavior](../adapters/database/verification.blood). The adapter never repeats command execution or commit. A busy error during either step goes back to the caller.
+
 [Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter reads the clock and the directory. It rejects a missing or expired assignment before opening company data. The kernel then matches the period to the original company approval before loading time zones or retry pages. A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
 
 ## Which records move together?
