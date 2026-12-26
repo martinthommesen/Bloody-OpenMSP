@@ -1,0 +1,119 @@
+namespace openmsp
+
+priv fn source_trial(mut t: Tx,count: u64,another: bool = false) -> Doc fails { Fault } {
+    let site = site_fixture(mut t,"","warehouse")?
+    let plan = shadow_plan_input(t.now,site,"pending").read<openmsp.shadow.Plan>("plan")?
+    let first = plan.entities[0].clone()
+    plan.entities = []
+    for i in 0..count {
+        let entity = first.clone()
+        let key = "cold-room-$i"
+        entity.key = key.clone()
+        entity.resource_uri = "urn:asset:$key"
+        entity.reference.feed_id = "reference-feed-$i"
+        if another && i+1 == count { entity.reference.source_actor = "reference-2" }
+        entity.candidate.feed_id = demo_monitor(mut t,site,key)?
+        plan.entities.push(move entity)
+    }
+    scoped_call(mut t,"StartShadowComparison",field("plan",plan))?.child("comparison")
+}
+
+priv fn reference_frame(row: Doc,slot: u64,actor: str = "reference-1") -> Doc fails { Fault } {
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    let input = reference_input(row,slot)?
+    let q = input.only("comparison_id site_id")
+    q.set("idempotency_key","interval-$actor-$slot")
+    let samples: Vec<Doc> = []
+    for entity in plan.entities {
+        if entity.reference.source_actor != actor { continue }
+        let entry = input.only("reading")
+        entry.set("entity_key",entity.key)
+        entry.set("resource_uri",entity.resource_uri)
+        entry.set("feed_id",entity.reference.feed_id)
+        entry.set("metric_key",entity.reference.metric_key)
+        entry.number("revision",entity.reference.revision)
+        samples.push(move entry)
+    }
+    q.put("samples",samples)
+    q
+}
+
+priv fn send_frame(mut t: Tx,q: Doc,actor: str = "reference-1") -> Doc fails { Fault } {
+    let operator = t.who.clone()
+    t.who = Principal { tenant:"acme",role:.Worker,actor:actor.clone() }
+    let result = try scoped_call(mut t,"RecordShadowFrame",q)
+    t.who = operator
+    result?
+}
+
+test "two independent reference feeds submit every assigned condition in one receipt per actor and interval" {
+    let t = trial_tx()
+    let row = source_trial(mut t,3,true)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    for i in 0..5 {
+        t.now = plan.starts_at+5*i
+        for entity in plan.entities {
+            let _ = monitor_sample(mut t,entity.candidate.feed_id,"DECLARED",i == 0 || i >= 3)?
+        }
+        let q = reference_frame(row,i)?
+        let samples = q.items("samples")
+        samples.reverse()
+        q.put("samples",samples)
+        let first = send_frame(mut t,q)?
+        let replies = first.items("results")
+        assert replies.len() == 2 && replies[0].text("entity_key") == "cold-room-1"
+        assert first.num("interval_index") == i && first.text("comparison_id") == row.text("id")
+        assert !replies[0].flag("duplicate") && !replies[1].flag("conflict")
+        let remaining = reference_frame(row,i,"reference-2")?
+        assert send_frame(mut t,remaining,"reference-2")?.items("results").len() == 1
+        let before = t.seq()
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("restart")
+        assert send_frame(mut t,q)?.ordered() == first.ordered() && t.seq() == before
+    }
+    t.now = plan.ends_at+plan.policy.max_receipt_delay_secs
+    let closed = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?
+    let report = closed.child("report").read<openmsp.shadow.Report>("assessment")?
+    assert report.verdict == .Passed && report.assessments.len() == 3 && t.all("shadow_cell").len() == 30
+    let before = t.seq()
+    let retry = reference_frame(row,0)?
+    assert send_frame(mut t,retry)?.items("results").len() == 2 && t.seq() == before
+    retry.set("idempotency_key","after-seal")
+    assert (try send_frame(mut t,retry)).is_err() && t.seq() == before
+}
+
+test "a full interval cannot commit its first sample when the last sample has no new evidence" {
+    let t = trial_tx()
+    let row = source_trial(mut t,2)?
+    let single = reference_input(row,0)?
+    let _ = reference_sample(mut t,single)?
+    single.set("idempotency_key","already-duplicated")
+    assert reference_sample(mut t,single)?.flag("duplicate")
+    let q = reference_frame(row,0)?
+    let samples = q.items("samples")
+    samples.reverse()
+    q.put("samples",samples)
+    let first = std.json.encode(t.data)
+    let .Err(rejected) = try send_frame(mut t,q) else { fail conflict("unexpected receipt") }
+    assert rejected.status == 409 && first == std.json.encode(t.data)
+    let changed = samples[1].child("reading")
+    changed.set("signal","IMPAIRED")
+    samples[1].put("reading",changed)
+    q.put("samples",samples)
+    let replies = send_frame(mut t,q)?.items("results")
+    assert replies.len() == 2 && !replies[0].flag("conflict") && replies[1].flag("conflict") && replies[1].flag("duplicate")
+    assert t.all("shadow_cell").len() == 2
+}
+
+test "the size limit accepts all 32 enrolled conditions and never silently truncates" {
+    let t = trial_tx()
+    let row = source_trial(mut t,32)?
+    let q = reference_frame(row,0)?
+    let extra = q.items("samples")
+    let copy = extra[0].clone()
+    extra.push(move copy)
+    let over = q.clone()
+    over.put("samples",extra)
+    let before = t.seq()
+    assert (try send_frame(mut t,over)).is_err() && t.seq() == before
+    assert send_frame(mut t,q)?.items("results").len() == 32 && t.all("shadow_cell").len() == 32
+}
