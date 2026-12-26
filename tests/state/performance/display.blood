@@ -1,0 +1,137 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HistoryDisplayModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TrendPhase { Fresh, NoData, Absent, Baseline, Stale, Gap, Suspended, Resumed, Revised, Expired }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TrendReader { Operator, Owner, Requester }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TrendScreen {
+    priv phase: TrendPhase = .Fresh
+    priv reader: TrendReader = .Operator
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TrendAction { Observe(TrendPhase), As(TrendReader) }
+
+impl verify.Named<TrendAction> for HistoryDisplayModel {
+    fn action_name(_m: Self,a: TrendAction) -> str { std.text.show(a) }
+}
+
+priv fn trend_status(server: Server,site: str,status: str,version: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    std.sim.ClockCtrl.advance(1000000000)
+    let q = field("site_id",site)
+    q.number("expected_version",version)
+    q.set("status",status)
+    q.set("reason","Maintenance")
+    q.set("idempotency_key","change-$version")
+    let _ = test_owner(server,.UpdateSite,q)?
+}
+
+priv fn setup_trend_screen(server: Server,site: str,id: str,phase: TrendPhase)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    if phase == .NoData { return }
+    if phase == .Absent {
+        let request = field("monitor_id",id)
+        request.number("expected_version",1)
+        request.number("observed_at",TREND_ORIGIN)
+        request.put("values",field("ready",Doc {}))
+        let source = Principal { tenant:"acme",actor:"source-1",role:.Worker }
+        let _ = run_command(server.path,server.secret,source,.RecordMonitorSnapshot,request)?
+        return
+    }
+    submit_value(server,id,1)?
+    match phase {
+        .Stale => std.sim.ClockCtrl.advance(20000000000)
+        .Gap => {
+            std.sim.ClockCtrl.advance(25000000000)
+            submit_value(server,id,3)?
+        }
+        .Suspended | .Resumed => {
+            trend_status(server,site,"SUSPENDED",1)?
+            if phase == .Resumed { trend_status(server,site,"ACTIVE",2)? }
+        }
+        .Revised => {
+            let q = field("monitor_id",id)
+            q.set("name","Field test")
+            q.number("expected_version",1)
+            q.set("reason","Recalibration")
+            q.set("idempotency_key","revised-trend")
+            let _ = test_owner(server,.UpdateMonitor,q)?
+        }
+        .Expired => {
+            for n in [2u64,3u64] {
+                std.sim.ClockCtrl.advance(10000000000)
+                submit_value(server,id,n)?
+            }
+        }
+        .Fresh | .Baseline | .Absent | .NoData => {}
+    }
+}
+
+priv fn trend_screen_matches(s: TrendScreen) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
+    let server = monitor_office()?
+    let site = enrolled_office(server)?.require("id")?
+    let kind = if s.phase == .Baseline { "COUNTER" } else { "GAUGE" }
+    let input = trend_request(site,"feed",kind,10,2)?
+    input.set("idempotency_key","trend-report")
+    let id = test_owner(server,.RegisterMonitor,input)?.child("monitor").require("id")?
+    setup_trend_screen(server,site,id,s.phase)?
+    provide { Web(server.clone()) } {
+        let key = match s.reader { .Owner => TEST_OWNER, .Operator => "staff", .Requester => TEST_CLIENT }
+        let cookie = office_login(key)?
+        let route = "$MONITOR_HOME&id=$id&tab=history&view=summary&rev=1&metric=ready"
+        let response = visit(route,cookie)
+        if s.reader == .Requester { return response.status == 403 }
+        if response.status != 200 { return false }
+        let body = response.body_text()?
+        let no_value = s.phase is .Absent | .Baseline
+        let numeric = !no_value && s.phase != .NoData
+        body.contains("summary-chart") == numeric &&
+            body.contains("No numeric readings") == no_value &&
+            body.contains("No summaries") == (s.phase == .NoData) &&
+            body.contains("latest reading is stale") == (s.phase == .Stale) &&
+            body.contains("Empty intervals before") == (s.phase == .Gap) &&
+            body.contains("Collection is paused") == (s.phase == .Suspended) &&
+            body.contains("No observation has arrived") == (s.phase == .Resumed) &&
+            body.contains("Archived readings") == (s.phase == .Revised) &&
+            body.contains("Older summaries") == (s.phase == .Expired)
+    }
+}
+
+priv fn trend_visible(s: TrendScreen) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(3722)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        trend_screen_matches(s) ?? false
+    }
+}
+
+impl verify.Model<TrendScreen,TrendAction> for HistoryDisplayModel {
+    fn init(_m: Self,mut out: Vec<TrendScreen>) { out.push(TrendScreen {}) }
+    fn actions(_m: Self,_s: TrendScreen,mut out: Vec<TrendAction>) {
+        for phase in TrendPhase.values() { out.push(.Observe(phase)) }
+        for reader in TrendReader.values() { out.push(.As(reader)) }
+    }
+    fn step(_m: Self,s: TrendScreen,a: TrendAction) -> Option<TrendScreen> {
+        let next = s
+        match a { .Observe(phase) => next.phase = phase, .As(reader) => next.reader = reader }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TrendScreen,mut errors: Vec<verify.FailureId>) {
+        if !trend_visible(s) { errors.push(verify.FailureId.invariant("visible summary evidence",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: summary charts respect historical, paused, expired and missing evidence through HTTP" {
+    let spec = verify.spec<HistoryDisplayModel,TrendScreen,TrendAction>(HistoryDisplayModel {})
+    let run = spec.try_explore(.{ name:"HistoryDisplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 30 && run.space.generated_edges() == 390
+}
