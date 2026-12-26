@@ -1,0 +1,157 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CollectorProgressModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CollectionMoment {
+    Direct, Suspended, Pending, Open, Expired, Reclaimed, Transport, Refused, Credential, Unreadable,
+    Accepted, Repeated, Restored, Resumed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CollectorProgressCase {
+    priv inventory: bool = false
+    priv stage: CollectionMoment = .Pending
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CollectorAction { Equipment(bool), Stage(CollectionMoment) }
+
+impl verify.Named<CollectorAction> for CollectorProgressModel {
+    fn action_name(_m: Self,a: CollectorAction) -> str { std.text.show(a) }
+}
+
+priv fn collector_model_claim(mut t: Tx,id: str,inventory: bool) -> Doc fails { Fault } {
+    if inventory { return inventory_claim(mut t,inventory_routes(id))? }
+    polling_worker(mut t,"ClaimMonitorPoll",monitor_routes(id))?
+}
+
+priv fn collector_model_reply(mut t: Tx,task: Doc,inventory: bool,problem: str = "") fails { Fault } {
+    let q = if problem.is_empty() {
+        if inventory { inventory_response(t,task)? } else { monitor_finish(t,task,true)? }
+    } else {
+        let error = task.only("monitor_id source_id expected_version lease")
+        error.set("failure",problem)
+        error
+    }
+    if inventory { let _ = inventory_complete(mut t,q)? }
+    else { let _ = polling_worker(mut t,"ReportMonitorPoll",q)? }
+}
+
+priv fn collector_model_activity(mut t: Tx,id: str,site: str,s: CollectorProgressCase) fails { Fault } {
+    if s.stage is .Direct | .Pending { return }
+    let task = collector_model_claim(mut t,id,s.inventory)?
+    match s.stage {
+        .Direct | .Pending | .Open => {}
+        .Suspended | .Resumed => {
+            change_site_state(mut t,site,"SUSPENDED")?
+            if s.stage == .Resumed {
+                t.now += 1
+                change_site_state(mut t,site,"ACTIVE")?
+            }
+        }
+        .Expired | .Reclaimed => {
+            t.now += 45
+            if s.stage == .Reclaimed { let _ = collector_model_claim(mut t,id,s.inventory)? }
+        }
+        .Transport | .Credential | .Refused | .Unreadable | .Restored => {
+            let code = match s.stage {
+                .Credential => "CREDENTIAL"
+                .Refused => "REFUSED"
+                .Unreadable => "UNREADABLE"
+                _ => "TRANSPORT"
+            }
+            collector_model_reply(mut t,task,s.inventory,code)?
+            if s.stage == .Restored {
+                t.now += 5
+                let retry = collector_model_claim(mut t,id,s.inventory)?
+                collector_model_reply(mut t,retry,s.inventory)?
+            }
+        }
+        .Accepted | .Repeated => {
+            let first = if s.inventory { inventory_response(t,task)? } else { monitor_finish(t,task,true)? }
+            collector_model_reply(mut t,task,s.inventory)?
+            if s.stage == .Repeated {
+                t.now += 5
+                let retry = collector_model_claim(mut t,id,s.inventory)?
+                first.set("lease",retry.require("lease")?)
+                if s.inventory { let _ = inventory_complete(mut t,first)? }
+                else { let _ = polling_worker(mut t,"ReportMonitorPoll",first)? }
+            }
+        }
+    }
+}
+
+priv fn collector_expectations(stage: CollectionMoment) -> Vec<str> {
+    match stage {
+        .Direct => ["Direct submission","No poll is scheduled"]
+        .Suspended => ["Site suspended","waits for both"]
+        .Pending | .Resumed => ["Pending","Due now"]
+        .Open => ["Collecting","Lease deadline"]
+        .Expired => ["Expired","Lease deadline","Due now"]
+        .Reclaimed => ["Collecting","Lease deadline","Failures in a row"]
+        .Transport => ["Failed","post-quantum trust settings"]
+        .Refused => ["Failed","Check authorization"]
+        .Credential => ["Failed","Check provisioning"]
+        .Unreadable => ["Failed","Check the document format"]
+        .Accepted | .Restored => ["Collected","Last sample","Next poll"]
+        .Repeated => ["Duplicate","freshness did not advance","Last sample"]
+    }
+}
+
+priv fn collector_progress_matches(s: CollectorProgressCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","studio")?
+    let direct = s.stage == .Direct
+    let kind = if s.inventory { PollKind.Inventory } else { PollKind.Monitor }
+    let id = if s.inventory {
+        if direct { inventory_register(mut t,site)? } else { enroll_inventory_poll(mut t,site)? }
+    } else if direct { demo_monitor(mut t,site,"signal")? } else { poll_monitor(mut t,site,"signal")? }
+    t.now += 1
+    collector_model_activity(mut t,id,site,s)?
+    let data = if s.inventory { scoped_call(mut t,"GetInventorySource",field("source_id",id))?.child("source") }
+        else { scoped_call(mut t,"GetMonitor",field("monitor_id",id))?.child("monitor") }
+    let description = collection_badge(data)?.into_str()
+    description.push(collection_details(data,kind,t.now)?.as_str())
+    for phrase in collector_expectations(s.stage) {
+        if !description.contains(phrase) { return false }
+    }
+    let failure = s.stage is .Transport | .Credential | .Refused | .Unreadable
+    let completed = failure || (s.stage is .Accepted | .Restored | .Repeated)
+    let result = s.stage is .Accepted | .Restored | .Repeated
+    if description.contains("Next poll") != (completed || (s.stage is .Pending | .Resumed)) ||
+        description.contains("Last completion") != completed || description.contains("Last sample") != result ||
+        description.contains("Failures in a row") != (failure || s.stage == .Reclaimed) { return false }
+    if s.inventory { return true }
+    let label = monitor_poll_label(data)?.into_str()
+    label.contains("Poll · Failed") == failure && label.is_empty() == (s.stage is .Direct | .Suspended)
+}
+
+impl verify.Model<CollectorProgressCase,CollectorAction> for CollectorProgressModel {
+    fn init(_m: Self,mut out: Vec<CollectorProgressCase>) { out.push(CollectorProgressCase {}) }
+    fn actions(_m: Self,_s: CollectorProgressCase,mut out: Vec<CollectorAction>) {
+        for flag in [true,false] { out.push(.Equipment(flag)) }
+        for stage in CollectionMoment.values() { out.push(.Stage(stage)) }
+    }
+    fn step(_m: Self,s: CollectorProgressCase,a: CollectorAction) -> Option<CollectorProgressCase> {
+        let next = s
+        match a {
+            .Equipment(flag) => next.inventory = flag
+            .Stage(stage) => next.stage = stage
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CollectorProgressCase,mut out: Vec<verify.FailureId>) {
+        if !(collector_progress_matches(s) ?? false) {
+            out.push(verify.FailureId.invariant("collection timing and safe next step",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: collection views distinguish evidence, retries, expiry, acquisition time and suspension for both feed kinds" {
+    let spec = verify.spec<CollectorProgressModel,CollectorProgressCase,CollectorAction>(CollectorProgressModel {})
+    let run = spec.try_explore(.{name:"CollectorProgress",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 448
+}

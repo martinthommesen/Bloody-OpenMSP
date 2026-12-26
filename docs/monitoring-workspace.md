@@ -15,6 +15,23 @@ Open **Maintenance** to [review booked windows](maintenance.md#schedule-from-the
 
 The list and detail views use current server time on load. Refresh to see new samples or ageing data. A monitor's health can become unknown without receiving another event. A suspended site stops collection, and a resumed site needs a fresh observation.
 
+## Check collector progress
+
+A poll label on the monitor list describes the enrolled worker's latest attempt. The separate health badge describes measured conditions. Open **Signals → Collection** to compare the poll interval, lease deadline, next due time, last completion and last sample. [Inventory checks](inventory-workspace.md) use the same timing and failure categories.
+
+| Collector state | What to check |
+| --- | --- |
+| Direct submission | The worker sends readings itself. There is no polling schedule. |
+| Pending | Check the enrolled ID, revision, worker identity and active site if a poll stays due. A due time marks eligibility. It cannot guarantee pickup. |
+| Collecting | The worker has a lease. Wait for completion or its deadline before investigating a missed poll. |
+| Expired | The worker missed the deadline. Another eligible worker can claim the next attempt. Check the count of previous failures as well. |
+| Failed | Inspect the safe failure category. Check approved transport, worker provisioning, supplier access or document format. The next due time includes retry delay. |
+| Duplicate | The completion time can advance without a new sample. Check upstream acquisition times before treating the data as current. |
+| Collected | Check the actual measurements, alert state and [service evidence](service-map.md#interpret-the-evidence) before confirming recovery. |
+| Paused or site suspended | Check the monitor and site records. Resuming may require an updated worker revision. Wait for new evidence. |
+
+Collection status is read-only. Refresh the page to update deadline and freshness decisions. The view never provides a worker lease, supplier endpoint or credential.
+
 ## Register a monitor
 
 To reuse settings on several resources, open an enabled monitor and [copy its policy](monitor-enrollment.md). Check the worker and site on each row before confirming.
