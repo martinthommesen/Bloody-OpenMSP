@@ -6,7 +6,7 @@ Use [published agreements](agreements.md) to select the promises. A work binding
 
 ## Review an incident in the workspace
 
-Open **Agreement deadlines** on an incident. A customer can select a site with current **View** access to see the timers for that site and that incident. Both checks apply on every request. The view shows elapsed active time, time target, calendar basis and the latest running, paused or completed state. A completed clock can still have breached. The reader sees neither a supplier report nor its agreement, parties, named calendar, private reason or evidence reference.
+Provider owners can start from [all agreement deadlines](agreement-workspace.md#prioritize-deadlines). Open **Agreement deadlines** on an incident. A customer can select a site with current **View** access to see the timers for that site and that incident. Both checks apply on every request. The view shows elapsed active time, time target, calendar basis and the latest running, paused or completed state. A completed clock can still have breached. The reader sees neither a supplier report nor its agreement, parties, named calendar, private reason or evidence reference.
 
 A provider owner can bind an unbound open incident. A service case uses its existing binding. Work on a service case through its authorized internal view.
 

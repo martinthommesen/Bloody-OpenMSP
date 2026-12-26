@@ -2,6 +2,17 @@
 
 Open **Support coverage** from the workspace. Provider owners open **Agreements** and select **Coverage**. An active company, a live session and current **View** access to the site are required. If the company requires temporary provider access, obtain it first.
 
+## Prioritize deadlines
+
+Provider owners can open **Agreements** and then **Deadlines** to see outstanding commitments across incidents in one company. Start with **Needs attention**. The queue includes overdue targets, approaching deadlines, warnings at 75% or 90% of active time and running clocks without a calculable deadline. A missing projection can mean the calendar has no more scheduled hours.
+
+- Set **Due within** to the period you want to cover, from one second to seven days. **Due soon** includes a target exactly at the end of that period. A target reached now is overdue.
+- Search by party, incident key, title or site. Filter by promise and target. Totals follow those filters and include every status and page. They count clocks. An incident can have several.
+- Open the incident link to inspect the signed terms, report supplier progress or check the history. Restoring customer service does not finish a supplier repair. Read [how the clocks advance](work-deadlines.md).
+- Choose **Completed late** to review missed commitments separately from active work. Reopen the first page after a change. Times and ranking are recalculated on each request.
+
+The [command](reference/agreements.md#listagreementdeadlines) reads the same calendars as the scheduler. Opening the queue cannot send a warning, complete work or acknowledge an alert.
+
 ## Check a duty
 
 1. Find the site by name, code or address.
