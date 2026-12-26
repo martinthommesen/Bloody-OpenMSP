@@ -86,7 +86,7 @@ Send the same `site_id`, `currency` and `billing_period` as the preview. Copy it
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` for `site_id`. Optional `billing_period` and `currency` filter issued `bills`. Each summary includes ID, digest, issuance time, line count and total. Use `GetSiteBill` to inspect the lines.
+Requires `BILLING` for `site_id`. Optional `billing_period` and `currency` filter issued `bills`. Each summary includes ID, digest, issuance time, line count and total. Provider owners can see and filter `delivery_status` by `UNPREPARED`, `PENDING`, `REJECTED` or `ACCEPTED` for the [external billing system](finance.md). Use `GetSiteBill` to inspect the lines.
 
 ## GetSiteBill
 
@@ -98,4 +98,4 @@ Requires `BILLING` at `site_id` and matching `bill_id`. Returns the stored `bill
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` at `site_id` and matching `bill_id`. Choose `format` of `CSV` for a spreadsheet-safe line report or `JSON` for the complete issued record. Returns text `content`, its `sha256`, suggested `filename`, `content_type` and `bill_id`. The caller controls where the downloaded text goes.
+Requires `BILLING` at `site_id` and matching `bill_id`. Choose `format` of `CSV` for a spreadsheet-safe line report or `JSON` for the complete issued record. Returns text `content`, its `sha256`, suggested `filename`, `content_type` and `bill_id`. The caller controls where the downloaded text goes. To transfer a bill to an accounting system with a tracked receipt, [reserve the file](finance.md#preparesitebilldelivery).
