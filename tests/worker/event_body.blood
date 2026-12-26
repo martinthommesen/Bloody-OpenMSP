@@ -1,0 +1,155 @@
+namespace openmsp
+
+priv const EVENT_BOUNDARY: u64 = 4194304
+
+priv fn sized_ticket(padding: u64) -> Doc {
+    let input = repeated_ticket("webhook-boundary")
+    input.set("title","File permissions")
+    let text = "Snowfield å☃\n\"quoted\"\\edge"
+    text.push(std.text.repeat("x",padding))
+    input.set("description_md",text)
+    input
+}
+
+/// Measure the actual envelope in a disposable transaction. The production
+/// actor, UTC timestamp, key and hash fields all have fixed lengths here.
+priv fn envelope_baseline() -> u64 fails { Fault } {
+    let t = trial_tx()
+    t.who.actor = "operator"
+    let _ = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?
+    let _ = commit_test(mut t,.CreateWorkItem,sized_ticket(0))?
+    t.all("delivery")[0].require("payload")?.len()
+}
+
+priv layer IntactEvent(expected: str): WorkerChannel {
+    fn submit(p: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if method != .Post || p.kind != .Event || !headers.contains("X-OpenMSP-Idempotency-Key: ") ||
+            expected != body || body.len() > EVENT_BOUNDARY { fail denied() }
+        http.Reply { status:202,headers:"",body:[] }
+    }
+}
+
+priv fn send_intact_event(profile: WorkerProfile,event: Doc,expected: str) -> bool needs { std.sys.Clock } fails { Fault } {
+    provide { TestWorkerKeys,IntactEvent(expected) } { dispatch_event(profile,event)? == 202 }
+}
+
+test "an oversized notification rolls back the ticket and its receipt before a same-key correction at the limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("event-bytes")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("outbox")?)?
+        let w = boundary_worker(s)?
+        let pad = EVENT_BOUNDARY-envelope_baseline()?
+        let before = inspect_store(s.path,s.secret,"")?
+        let bad = sized_ticket(pad+1)
+        assert std.json.encode(bad).len() < EVENT_BOUNDARY
+        let result = try test_owner(s,.CreateWorkItem,bad)
+        assert result is .Err(e) && e.status == 400 && e.message.contains("webhook") && !e.message.contains("Snowfield")
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        let retry = sized_ticket(pad)
+        let accepted = test_owner(s,.CreateWorkItem,retry)?
+        let original = inspect_store(s.path,s.secret,"")?
+        assert original.journal_entries == before.journal_entries+2 && original.receipts == before.receipts+1
+        assert test_owner(s,.CreateWorkItem,retry)?.ordered() == accepted.ordered()
+        assert inspect_store(s.path,s.secret,original.snapshot_id)? == original
+        let restored = reopen_segment_fixture(s.path,.Complete)?
+        let queued = restored.all("delivery")
+        assert restored.all("work_item").len() == 1 && queued.len() == 1
+        let payload = queued[0].require("payload")?
+        assert payload.len() == EVENT_BOUNDARY
+        assert parse(payload)?.child("event").require("description_tokenized_md")? == retry.require("description_md")?
+        let request = field<Vec<str>>("subscription_ids",[w.profile.peers[0].id.clone()])
+        let lease = worker_call(w,.ClaimDelivery,request)?.read<Doc>("delivery")?
+        assert send_intact_event(w.profile,lease,payload)?
+        assert worker_call(w,.CompleteDelivery,delivery_report(lease,202))?.text("status") == "delivered"
+        let done = inspect_store(s.path,s.secret,"")?
+        assert done.journal_entries == original.journal_entries+2 && done.receipts == original.receipts
+    }
+}
+
+test "one required oversized event also rolls back a staged page and the other matching routes" {
+    let t = trial_tx()
+    t.who.actor = "operator"
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.text("id"),false)?
+    let first = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?.child("subscription")
+    let second = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?.child("subscription")
+    let excluded = hub_input("TMF621")
+    excluded.set("query_filter","eventType=other")
+    let _ = commit_test(mut t,.RegisterHubSubscription,excluded)?
+    let input = sized_ticket(EVENT_BOUNDARY-envelope_baseline()?+1)
+    input.set("assigned_team_id",team.require("id")?)
+    input.number("priority",1)
+    let before = std.json.encode(t.data)
+    let rejected = try commit_test(mut t,.CreateWorkItem,input)
+    assert rejected is .Err(e) && e.status == 400 && e.message.contains("webhook")
+    assert before == std.json.encode(t.data)
+    input.set("description_md","Shortened detail")
+    let saved = commit_test(mut t,.CreateWorkItem,input)?
+    assert commit_test(mut t,.CreateWorkItem,input)?.ordered() == saved.ordered()
+    let known = Set.new<str>()
+    for row in t.all("delivery") { assert known.insert(row.require("subscription_id")?) }
+    assert t.all("work_item").len() == 1 && t.all("page").len() == 1 && t.all("notification").len() == 1
+    assert known.len() == 3 && known.contains(team.require("paging_subscription_id")?)
+    assert known.contains(first.require("id")?) && known.contains(second.require("id")?)
+}
+
+test "oversized child incident updates roll back across companies until the source record is shortened" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("swarm-webhook")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("swarm")?)?
+        let root = Principal { role:.Owner,tenant:"*",actor:"operator" }
+        event_probe_ticket(s,"Dispatch review")?
+        let tenant = field("slug","other")
+        tenant.set("display_name","Independent company")
+        let _ = run_command(s.path,s.secret,root,.CreateTenant,tenant)?
+        let child = sized_ticket(EVENT_BOUNDARY-envelope_baseline()?+1)
+        child.set("tenant_id","other")
+        let _ = run_command(s.path,s.secret,root,.CreateWorkItem,child)?
+        let reg = hub_input("TMF621")
+        reg.set("tenant_id","other")
+        let _ = run_command(s.path,s.secret,root,.RegisterHubSubscription,reg)?
+        let attach = field("master_tenant_id","acme")
+        attach.set("master_work_item_id","INC-1")
+        attach.set("child_tenant_id","other")
+        attach.set("child_work_item_id","INC-1")
+        attach.toggle("propagate_sanitized_updates",true)
+        let _ = run_command(s.path,s.secret,root,.AttachToMajorIncidentSwarm,attach)?
+        let send = attach.only("master_tenant_id master_work_item_id")
+        send.toggle("resolve_all_children",true)
+        send.set("sanitized_public_message_md","Resolved")
+        send.set("idempotency_key","resolve-once")
+        let before = inspect_store(s.path,s.secret,"")?
+        let result = try run_command(s.path,s.secret,root,.BroadcastSwarmUpdate,send)
+        assert result is .Err(e) && e.status == 400 && e.message.contains("webhook")
+        assert before == inspect_store(s.path,s.secret,before.snapshot_id)?
+        let repair = field("tenant_id","other")
+        repair.set("work_item_id","INC-1")
+        repair.number("expected_version",1)
+        repair.set("description_md","Compact details")
+        let _ = run_command(s.path,s.secret,root,.UpdateWorkItem,repair)?
+        let resolved = run_command(s.path,s.secret,root,.BroadcastSwarmUpdate,send)?
+        assert resolved.num("updated_child_ticket_count") == 1
+        assert run_command(s.path,s.secret,root,.BroadcastSwarmUpdate,send)?.ordered() == resolved.ordered()
+        assert worker_events(s)?.is_empty()
+        let list = field("tenant_id","other")
+        let rows = run_command(s.path,s.secret,root,.ListWebhookDeliveries,list)?.items("deliveries")
+        assert rows.len() == 2 && rows[0].require("id")? != rows[1].require("id")?
+    }
+}
+
+test "dispatch rejects an oversized payload before invoking even a replacement channel" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        let s = transport_fixture("/events/send.db")?
+        let w = boundary_worker(s)?
+        event_probe_ticket(s,"Inconsistent record")?
+        let request = field<Vec<str>>("subscription_ids",[w.profile.peers[0].id.clone()])
+        let event = worker_call(w,.ClaimDelivery,request)?.read<Doc>("delivery")?
+        event.set("payload",std.text.repeat("x",EVENT_BOUNDARY+1))
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let status = probe_dispatch(w.profile,event,calls)?
+        assert status == 0 && calls.load(.Relaxed) == 0
+    }
+}
