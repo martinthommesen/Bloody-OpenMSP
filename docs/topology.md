@@ -77,7 +77,17 @@ The report's eligibility index is private. The caller can project node results, 
 
 ## Bounds and verification
 
-IDs and names are exact, single-line strings of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. The limits are 256 nodes, 512 named requirements, 2,048 member references and 256 observations per graph. Names are unique within each node. The evaluator uses an iterative dependency order. Path counts saturate at two. No path expansion or recursion is needed. With V nodes and E member references, the shared-path and reverse lookups together use O(V²) counters and O(V² + V × E) steps before sorting. Reverse lookup returns at most V − 1 IDs per node.
+IDs and names are exact, single-line strings of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
+
+| Scope | Limit |
+| --- | --- |
+| Graph | 4,096 nodes and up to one observation per node |
+| Direct requirements | 512 groups and 2,048 membership entries per node, 8,192 groups and 32,768 entries overall |
+| Upstream dependencies | 255 distinct other nodes per node and 131,072 ordered pairs across the graph |
+
+For example, two services using one power supply contribute two pairs. Each service counts the power supply once even if two routes reach it. The [path calculation](../domains/topology/paths.blood) counts indirect and backup dependencies too. Admission and evaluation both check these limits. A large fan-out at one supplier can fit when a long chain or densely connected graph of the same size would exceed an explanation budget.
+
+The evaluator processes dependencies first. Two Blood bit sets per node mark everything reachable and everything reachable more than once. Reverse lookup visits the set bits in service ID order. For V nodes, E membership entries, W = ⌈V/64⌉ and P distinct upstream pairs, this part takes O((V + E) × W + P) word operations before sorting and O(V × W + P) storage. It never lists individual paths.
 
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 blood test tests/topology tests/state/topology tests/topology.blood --engine native
@@ -88,7 +98,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test tests/topology tests/state/topology tests/to
 | [Quorums](../tests/state/topology/quorum.blood) | 192 states and 2,880 edges. All three thresholds and all four signals for each of three members. Compare capacity, witnesses and recovery against every healthy or failed completion of unknown inputs. |
 | [Dependency shapes](../tests/state/topology/shapes.blood) | 256 states and 2,560 edges. All 64 directed graphs on three nodes without self-links, with no failure or a failure at any one node. Check cycle rejection, impact, reverse lookup, shared paths and candidate identity. |
 | [Shared routes](../tests/state/topology/shared.blood) | 512 states and 8,704 edges. Both route thresholds and four signal values at each of two internal routes, their common carrier and an independent power supply. Compare service impact with every completion of uncertain measurements. |
+| [Path membership](../tests/state/topology/words.blood) | 96 states and 960 edges cover direct, repeated and indirect routes across bit-set word boundaries, with both node orders and a healthy or failed supplier. |
 | [Input validation](../tests/state/topology/admission.blood) | 30 states and 900 edges. Check malformed identities, membership, ownership, evidence, limits, timing and unchanged input. |
 | [Recovery](../tests/state/topology/recovery.blood) | 64 states and 768 edges. Four positions, four signal values and four timing conditions, including exact expiry and cutoff equality. |
 
-The [boundary tests](../tests/topology/limits.blood) exercise a 256-node graph with many paths to a single observation. The proofs cover the stated finite spaces. They exclude arbitrary large graphs, changes during storage transactions, external source accuracy and customer authorization.
+The [boundary tests](../tests/topology/limits.blood) exercise a 256-node graph with many paths to a single observation. The [scale tests](../tests/topology/scale.blood) check the company limits and 2,047 branches with two common suppliers. Run `blood bench tests/topology/scale.blood` to compare pure evaluation at 127 and 2,047 branches. The benchmark excludes storage, rendering and telemetry collection. The proofs cover the stated finite spaces. They exclude arbitrary large graphs, changes during storage transactions, external source accuracy and customer authorization.
