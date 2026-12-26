@@ -1,0 +1,103 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PublicationReviewModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PublicationReviewAttempt { Fresh, NoToken, Replayed, Changed, NameClash, OtherOwner, OtherRole, Consumed, Unrelated }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PublicationReviewCase {
+    priv offer: bool = false
+    priv edit: bool = false
+    priv available: bool = false
+    priv attempt: PublicationReviewAttempt = .Fresh
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PublicationReviewStep { ToggleOffer, ToggleEdit, ToggleAvailable, SetAttempt(PublicationReviewAttempt) }
+
+impl verify.Named<PublicationReviewStep> for PublicationReviewModel {
+    fn action_name(_m: Self,a: PublicationReviewStep) -> str { std.text.show(a) }
+}
+
+priv fn publication_review_scenario(s: PublicationReviewCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let target = if s.offer { shop.proposal.clone() } else { sale_plan("cohort","NOK",1700) }
+    if s.edit {
+        let record = if s.offer { storefront_publish(mut t,shop)? } else { shop.plan.clone() }
+        target = field(if s.offer { "offering_id" } else { "plan_id" },record.require("id")?)
+        target.number("expected_version",record.read<u64>("version")?)
+        if s.offer { target.set("site_id",shop.site) }
+    }
+    target.set("name","Managed service")
+    target.toggle("available",s.available)
+    let read = if s.offer { "PreviewSiteOffering" } else { "PreviewSubscriptionPlan" }
+    let write = if s.offer { "ConfigureSiteOffering" } else { "ConfigureSubscriptionPlan" }
+    let stored = std.json.encode(t.data)
+    let reviewed = scoped_call(mut t,read,target)?
+    let after = reviewed.child("review").child("after")
+    if after.read<bool>("available")? != s.available || stored != std.json.encode(t.data) { return false }
+    if s.attempt != .NoToken { target.set("review_token",reviewed.require("review_token")?) }
+    target.set("idempotency_key","publish")
+    match s.attempt {
+        .Changed => target.toggle("available",!s.available)
+        .NameClash | .Consumed => {
+            let competing = target.clone()
+            competing.remove("review_token")
+            competing.set("name","New title")
+            competing.set("idempotency_key",if s.attempt == .Consumed { "publish" } else { "parallel" })
+            let _ = if s.offer { apply_reviewed_offering(mut t,competing)? }
+                else { apply_reviewed_plan(mut t,competing)? }
+        }
+        .OtherOwner => t.who.actor = "alternate"
+        .OtherRole => t.who = Principal { actor:"ada",tenant:"acme",role:.Admin }
+        .Unrelated => { let _ = site_fixture(mut t,"","elsewhere")? }
+        .Replayed => t.data = std.json.decode<Partition>(stored) ?? return false
+        _ => {}
+    }
+    if s.attempt == .NoToken { return commerce_rejection(mut t,write,target,400) }
+    if s.attempt == .OtherRole { return commerce_rejection(mut t,write,target,403) }
+    if !(s.attempt is .Fresh | .Replayed | .Unrelated) { return commerce_rejection(mut t,write,target,409) }
+    let result = scoped_call(mut t,write,target)?
+    let row = result.child(if s.offer { "offering" } else { "plan" })
+    if row.read<bool>("available")? != s.available || row.num("version") != (if s.edit { 2 } else { 1 }) { return false }
+    if s.offer && t.all("site_catalog_key").is_empty() == (s.available || s.edit) { return false }
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved) ?? return false
+    if scoped_call(mut t,write,target)?.ordered() != result.ordered() || saved != std.json.encode(t.data) { return false }
+    t.who = Principal { actor:"ada",tenant:"acme",role:.Admin }
+    commerce_rejection(mut t,write,target,403)
+}
+
+impl verify.Model<PublicationReviewCase,PublicationReviewStep> for PublicationReviewModel {
+    fn init(_m: Self,mut out: Vec<PublicationReviewCase>) { out.push(PublicationReviewCase {}) }
+    fn actions(_m: Self,_s: PublicationReviewCase,mut out: Vec<PublicationReviewStep>) {
+        out.push(.ToggleOffer)
+        out.push(.ToggleEdit)
+        out.push(.ToggleAvailable)
+        for value in PublicationReviewAttempt.values() { out.push(.SetAttempt(value)) }
+    }
+    fn step(_m: Self,s: PublicationReviewCase,a: PublicationReviewStep) -> Option<PublicationReviewCase> {
+        let next = s
+        match a {
+            .ToggleOffer => next.offer = !s.offer
+            .ToggleEdit => next.edit = !s.edit
+            .ToggleAvailable => next.available = !s.available
+            .SetAttempt(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PublicationReviewCase,mut broken: Vec<verify.FailureId>) {
+        let ok = publication_review_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("PublicationReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: commercial publication binds the actor, draft, revision, effects and keyed replay through restart" {
+    let spec = verify.spec<PublicationReviewModel,PublicationReviewCase,PublicationReviewStep>(PublicationReviewModel {})
+    let run = spec.try_explore(.{ name:"PublicationReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 72 && run.space.generated_edges() == 864
+}
