@@ -74,7 +74,7 @@ Use `approval_request_id` for the current `approval`, including the version, pro
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Send `approval_request_id`, `expected_version` and `expected_payload_digest`. For a vote, add `approved` and `decision_reason`. To amend an action, send `modified_input` separately. Check the returned `approval` and `quorum_fully_satisfied`. One vote may leave review pending.
+Send `approval_request_id`, `expected_version` and `expected_payload_digest`. For a vote, add `approved` and a [visible reason](../actions.md#reasons-and-independent-evidence) in `decision_reason` of at most 1,000 UTF-8 bytes. To amend an action, send `modified_input` separately. Check the returned `approval` and `quorum_fully_satisfied`. One vote may leave review pending.
 
 ## ListAgentActions
 
@@ -106,7 +106,7 @@ As the claimant, send `agent_action_id` and `lease`. Stop work on `cancel_reques
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Send `agent_action_id`, `lease` and the provider `receipt` with matching action ID, outcome and evidence reference. The returned `action` reports the recorded state. An unknown outcome requires review before any further change.
+Send `agent_action_id`, `lease` and the provider `receipt` with matching action ID, outcome and [evidence reference](../actions.md#reasons-and-independent-evidence). The returned `action` reports the recorded state. An unknown outcome requires review before any further change.
 
 ## RecordDelayedSupplierReceipt
 

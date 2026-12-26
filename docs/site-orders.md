@@ -51,6 +51,8 @@ Use [authenticated requests](transport.md#call-from-a-client) to select distinct
 
 Approval checks that the buyer can still order, the offer is available, the price and effective catalog revisions are current, and the selected provider still matches. A change before approval requires a fresh purchase and review. A price change after approval leaves the agreed rate intact.
 
+Include a [visible explanation](actions.md#reasons-and-independent-evidence) of at most 750 UTF-8 bytes when replacing a request, approving or declining it, or cancelling the order. A rejected explanation leaves the request and its terms unchanged.
+
 ## When an offer changes before approval
 
 The original quote stays on the pending order. The reviewer can reject it and the buyer can cancel it without accepting a revised price. As the buyer, read `GetSiteOrder` again and check `recovery`.
