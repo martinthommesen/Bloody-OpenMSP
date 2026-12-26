@@ -1,0 +1,157 @@
+namespace openmsp
+
+test "a leap-day allowance resets at UTC midnight while reserved capacity persists until one release" {
+    let t = finance_tx()
+    t.now = exact_second("2028-02-28T00:00:00Z")?
+    let sale = benefit_sale(mut t,31)?
+    let start = t.now
+    assert sale.text("ends_at") == "2028-03-30T00:00:00Z"
+    t.now = exact_second("2028-02-29T23:59:59Z")?
+    let original = benefits(mut t,sale)?
+    assert check_balance(original,"ports",0,8)? && check_balance(original,"visits",0,6)?
+    let token = benefit_event(original,"CONSUME","visit-1",6)?
+    let consumed = post_benefit(mut t,token)?
+    let stale = benefit_event(original,"ALLOCATE","cabinet",7)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",stale,409)
+    let first = benefits(mut t,sale)?
+    let excess = benefit_event(first,"CONSUME","visit-2",1)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",excess,409)
+    let hold = post_benefit(mut t,benefit_event(first,"ALLOCATE","cabinet",7)?)?
+    let february = benefits(mut t,sale)?
+    assert check_balance(february,"ports",7,1)? && check_balance(february,"visits",6,0)?
+    let last_month = benefit_event(february,"CONSUME","held-draft",1)?
+    let previous = t.now
+    t.now += 1
+    let march = benefits(mut t,sale)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",last_month,409)
+    last_month.remove("expected_reset_at")
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",last_month,400)
+    assert check_balance(march,"ports",7,1)? && check_balance(march,"visits",0,6)?
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before)?
+    assert post_benefit(mut t,token)?.ordered() == consumed.ordered()
+    assert before == std.json.encode(t.data)
+    let duplicate = benefit_event(march,"CONSUME","visit-1",1)?
+    duplicate.set("idempotency_key","another-attempt")
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",duplicate,409)
+    let cancel = contract_edit(sale,"CANCEL",t.now)
+    assert commerce_rejection(mut t,"ChangeSubscription",cancel,409)
+    let paused = revised_contract(mut t,contract_edit(sale,"SUSPEND",t.now))?
+    let frozen = benefits(mut t,paused)?
+    assert check_balance(frozen,"ports",7,0)? && check_balance(frozen,"visits",0,0)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",benefit_event(frozen,"CONSUME","paused",1)?,409)
+    let release = benefit_event(frozen,"RELEASE","returned",0,hold.require("id")?)?
+    let released = post_benefit(mut t,release)?
+    assert released.num("units") == 7
+    let state = std.json.encode(t.data)
+    assert post_benefit(mut t,release)?.ordered() == released.ordered()
+    assert state == std.json.encode(t.data)
+    let again = benefit_event(benefits(mut t,paused)?,"RELEASE","again",0,hold.require("id")?)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",again,409)
+    assert check_balance(benefits(mut t,sale,start)?,"ports",0,8)?
+    assert check_balance(benefits(mut t,sale,previous)?,"ports",7,1)?
+    t.now += 1
+    let resumed = revised_contract(mut t,contract_edit(paused,"RESUME",t.now))?
+    let restored = benefits(mut t,resumed)?
+    assert check_balance(restored,"ports",0,8)? && check_balance(restored,"visits",0,6)?
+    assert t.all("subscription_charge").is_empty()
+}
+
+test "plan revisions neither refill this month's allowance nor reinterpret previously recorded units" {
+    let t = finance_tx()
+    t.now = exact_second("2028-02-21T08:00:00Z")?
+    let sold = benefit_sale(mut t)?
+    let initial = benefits(mut t,sold)?
+    let _ = post_benefit(mut t,benefit_event(initial,"CONSUME","visit",4)?)?
+    let plan = field("plan_id",sold.require("plan_id")?)
+    plan.number("expected_version",sold.read<u64>("plan_version")?)
+    plan.number("monthly_unit_minor",1300)
+    plan.put<Vec<Doc>>("entitlements",[benefit_input("visits","MONTHLY_ALLOWANCE",4)])
+    let new_plan = scoped_call(mut t,"ConfigureSubscriptionPlan",plan)?.child("plan")
+    t.now += 1
+    let unchanged = contract_at(mut t,sold,t.now)?
+    assert unchanged.num("monthly_unit_minor") == 999 && unchanged.items("entitlements").len() == 2
+    let change = contract_edit(sold,"CHANGE",t.now)
+    change.set("plan_id",new_plan.require("id")?)
+    change.number("expected_plan_version",new_plan.read<u64>("version")?)
+    let revised = revised_contract(mut t,change)?
+    assert check_balance(benefits(mut t,revised)?,"visits",4,4)?
+    let shrink = contract_edit(revised,"CHANGE",t.now)
+    shrink.number("quantity",1)
+    let smaller = revised_contract(mut t,shrink)?
+    assert check_balance(benefits(mut t,smaller)?,"visits",4,0)?
+    plan.number("expected_version",new_plan.read<u64>("version")?)
+    let different = benefit_input("visits","MONTHLY_ALLOWANCE",5)
+    different.set("unit","hour")
+    plan.put<Vec<Doc>>("entitlements",[different])
+    let changed = scoped_call(mut t,"ConfigureSubscriptionPlan",plan)?.child("plan")
+    let bad = contract_edit(smaller,"CHANGE",t.now)
+    bad.set("plan_id",changed.require("id")?)
+    bad.number("expected_plan_version",changed.read<u64>("version")?)
+    assert commerce_rejection(mut t,"ChangeSubscription",bad,409)
+    let current = benefits(mut t,smaller)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",benefit_event(current,"CONSUME","extra",1)?,409)
+}
+
+test "capacity checks include scheduled changes, released assignments and one tenant-wide source reference" {
+    let t = finance_tx()
+    let sale = benefit_sale(mut t)?
+    let other = site_fixture(mut t,"","satellite")?
+    let plan = scoped_call(mut t,"ListSubscriptionPlans",Doc {})?.items("plans")[0]
+    let remote = sold_contract(mut t,subscription_order(other,plan,2,t.now,"remote"))?
+    let current = benefits(mut t,sale)?
+    let hold = post_benefit(mut t,benefit_event(current,"ALLOCATE","connected",5)?)?
+    let remote_rights = benefits(mut t,remote)?
+    let duplicate = benefit_event(remote_rights,"ALLOCATE","connected",5)?
+    duplicate.set("idempotency_key","new-deployment")
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",duplicate,409)
+    let wrong = benefit_event(remote_rights,"RELEASE","remote",0,hold.require("id")?)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",wrong,403)
+    let smaller = contract_edit(sale,"CHANGE",t.now+15)
+    smaller.number("quantity",1)
+    assert commerce_rejection(mut t,"ChangeSubscription",smaller,409)
+    let release = benefit_event(benefits(mut t,sale)?,"REVOKE","incorrect",0,hold.require("id")?)?
+    release.remove("reason")
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",release,400)
+    release.set("reason","Correct a duplicated reservation")
+    let _ = post_benefit(mut t,release)?
+    let scheduled = revised_contract(mut t,smaller)?
+    let interim = benefits(mut t,scheduled)?
+    assert check_balance(interim,"ports",0,4)?
+    let exceeds = benefit_event(interim,"ALLOCATE","too-many",5)?
+    assert commerce_rejection(mut t,"RecordEntitlementUsage",exceeds,409)
+    let _ = post_benefit(mut t,benefit_event(interim,"ALLOCATE","correct",4)?)?
+    t.now += 15
+    assert check_balance(benefits(mut t,scheduled)?,"ports",4,0)?
+    let history = contract_query(scheduled)
+    history.toggle("open_only",true)
+    let open = scoped_call(mut t,"ListEntitlementUsage",history)?.items("events")
+    assert open.len() == 1 && open[0].text("external_usage_ref") == "correct"
+    assert t.all("subscription_charge").is_empty()
+}
+
+test "a fixed initial term can be extended early from its exclusive end across leap day" {
+    let t = finance_tx()
+    t.now = exact_second("2028-02-27T05:06:07Z")?
+    let sold = benefit_sale(mut t,2)?
+    assert sold.text("ends_at") == "2028-02-29T05:06:07Z"
+    let bad = contract_edit(sold,"RENEW",t.now)
+    bad.number("extend_days",0)
+    assert commerce_rejection(mut t,"ChangeSubscription",bad,400)
+    bad.number("extend_days",18446744073709551615)
+    assert commerce_rejection(mut t,"ChangeSubscription",bad,400)
+    bad.number("extend_days",2)
+    bad.set("ends_at","2028-03-01T05:06:07Z")
+    assert commerce_rejection(mut t,"ChangeSubscription",bad,400)
+    bad.remove("ends_at")
+    let longer = revised_contract(mut t,bad)?
+    assert longer.text("ends_at") == "2028-03-02T05:06:07Z"
+    let end = longer.time("ends_at")?
+    assert contract_at(mut t,longer,end-1)?.flag("active")
+    assert !contract_at(mut t,longer,end)?.flag("active")
+    t.now = end+604800
+    let again = contract_edit(longer,"RENEW",t.now)
+    again.number("extend_days",3)
+    let fresh = revised_contract(mut t,again)?
+    assert fresh.time("ends_at")? == t.now+3*86400 && !contract_at(mut t,fresh,t.now-1)?.flag("active")
+}

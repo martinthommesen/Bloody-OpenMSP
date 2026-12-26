@@ -1,0 +1,153 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AmendmentReviewModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AmendmentReviewAction { Change, Renew, Suspend, Cancel }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AmendmentReviewOutcome { Approve, Reject, Withdraw, Expire, ReplaceGrant, Revoke, BeforeDeadline, RevisedTerms, Overwrite, LaterCommit, AfterExpiry }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AmendmentReviewCase {
+    priv action: AmendmentReviewAction = .Change
+    priv outcome: AmendmentReviewOutcome = .Approve
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AmendmentReviewStep { SetAction(AmendmentReviewAction), SetOutcome(AmendmentReviewOutcome) }
+
+impl verify.Named<AmendmentReviewStep> for AmendmentReviewModel {
+    fn action_name(_m: Self,a: AmendmentReviewStep) -> str { std.text.show(a) }
+}
+
+priv fn amendment_review_scenario(s: AmendmentReviewCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let sale = benefit_sale(mut t,1)?
+    let site = sale.require("site_id")?
+    let grant = customer_terms(mut t,site)?
+    t.who = site_principal("purchaser")
+    let action = match s.action {
+        .Change => "CHANGE"
+        .Renew => "RENEW"
+        .Suspend => "SUSPEND"
+        .Cancel => "CANCEL"
+    }
+    let at = if s.outcome == .AfterExpiry { sale.time("ends_at")?+60 } else { t.now+10 }
+    let q = proposed_terms(sale,action,at)?
+    q.set("respond_by",stamp(at-1))
+    if s.action == .Change { q.number("quantity",5) }
+    if s.action == .Renew { q.number("extend_days",3) }
+    if s.outcome == .AfterExpiry && s.action != .Renew {
+        return commerce_rejection(mut t,"PreviewSubscriptionChange",q,409)
+    }
+    let intent = reviewed_terms(mut t,q)?
+    let proposed = submit_terms(mut t,intent)?
+    if proposed.text("status") != "PENDING" || proposed.has("lapse_at") != (s.outcome == .AfterExpiry) { return false }
+    if s.outcome == .AfterExpiry && proposed.text("lapse_at") != sale.text("ends_at") { return false }
+    t.who = owner.clone()
+    let vote = amendment_decision(amendment_view(mut t,proposed)?,s.outcome != .Reject)?
+    match s.outcome {
+        .Withdraw => {
+            t.who = site_principal("purchaser")
+            let withdraw = amendment_query(proposed)?
+            withdraw.number("expected_version",1)
+            withdraw.set("reason","Hold installation")
+            let _ = scoped_call(mut t,"WithdrawSubscriptionChange",withdraw)?
+            t.who = owner.clone()
+        }
+        .Expire => t.now = at-1
+        .ReplaceGrant => {
+            let _ = site_revoke(mut t,grant)?
+            let _ = customer_terms(mut t,site)?
+        }
+        .RevisedTerms => {
+            let resize = contract_edit(sale,"CHANGE",t.now)
+            resize.number("quantity",8)
+            let _ = revised_contract(mut t,resize)?
+        }
+        .BeforeDeadline => t.now = at-2
+        _ => {}
+    }
+    if s.outcome is .Withdraw | .Expire | .ReplaceGrant | .RevisedTerms {
+        let state = if s.outcome == .Withdraw { "WITHDRAWN" } else if s.outcome == .Expire { "EXPIRED" } else { "STALE" }
+        let closed = amendment_view(mut t,proposed)?
+        return closed.text("status") == state && !closed.has("review_token") &&
+            commerce_rejection(mut t,"DecideSubscriptionChange",vote,409)
+    }
+    let decision = scoped_call(mut t,"DecideSubscriptionChange",vote)?
+    let saved = std.json.encode(t.data)
+    if scoped_call(mut t,"DecideSubscriptionChange",vote)?.ordered() != decision.ordered() ||
+        saved != std.json.encode(t.data) { return false }
+    if s.outcome == .Reject {
+        return decision.child("change").text("status") == "REJECTED" && contract_at(mut t,sale,at)?.num("version") == 1
+    }
+    let current = amendment_view(mut t,proposed)?
+    if current.text("status") != "SCHEDULED" || contract_at(mut t,sale,at-1)?.num("term_index") != 0 { return false }
+    let undo = amendment_reversal(current)?
+    if s.outcome is .Overwrite | .LaterCommit {
+        let latest = contract_at(mut t,sale,at)?
+        let when = if s.outcome == .Overwrite { at } else { at+1 }
+        let override = contract_edit(latest,"CANCEL",when)
+        if s.outcome == .Overwrite || s.action == .Cancel {
+            if !commerce_rejection(mut t,"ChangeSubscription",override,409) { return false }
+        } else {
+            let _ = revised_contract(mut t,override)?
+            if amendment_view(mut t,proposed)?.has("review_token") ||
+                !commerce_rejection(mut t,"RevokeSubscriptionChange",undo,409) { return false }
+            if contract_at(mut t,sale,at+1)?.text("status") != "CANCELLED" { return false }
+        }
+    }
+    if s.outcome == .Revoke {
+        t.now = at-1
+        let _ = scoped_call(mut t,"RevokeSubscriptionChange",undo)?
+        t.now = at
+        return amendment_view(mut t,proposed)?.text("status") == "REVOKED" && contract_at(mut t,sale,at)?.num("term_index") == 0
+    }
+    t.now = at
+    if s.outcome == .AfterExpiry {
+        t.who = site_principal("purchaser")
+        if !commerce_rejection(mut t,"RequestSubscriptionChange",intent,403) { return false }
+        t.who = owner.clone()
+        if contract_at(mut t,sale,at-1)?.text("status") != "EXPIRED" { return false }
+    }
+    if !commerce_rejection(mut t,"RevokeSubscriptionChange",undo,409) { return false }
+    if amendment_view(mut t,proposed)?.text("status") != "EFFECTIVE" { return false }
+    let actual = contract_at(mut t,sale,at)?
+    if actual.num("term_index") != 1 { return false }
+    match s.action {
+        .Change => actual.num("quantity") == 5
+        .Renew => actual.time("ends_at")? == std.num.max(at,sale.time("ends_at")?)+3*86400
+        .Suspend => actual.text("status") == "SUSPENDED"
+        .Cancel => actual.text("status") == "CANCELLED"
+    }
+}
+
+impl verify.Model<AmendmentReviewCase,AmendmentReviewStep> for AmendmentReviewModel {
+    fn init(_m: Self,mut out: Vec<AmendmentReviewCase>) { out.push(AmendmentReviewCase {}) }
+    fn actions(_m: Self,_s: AmendmentReviewCase,mut out: Vec<AmendmentReviewStep>) {
+        for value in AmendmentReviewAction.values() { out.push(.SetAction(value)) }
+        for value in AmendmentReviewOutcome.values() { out.push(.SetOutcome(value)) }
+    }
+    fn step(_m: Self,s: AmendmentReviewCase,a: AmendmentReviewStep) -> Option<AmendmentReviewCase> {
+        let next = s
+        match a {
+            .SetAction(value) => next.action = value
+            .SetOutcome(value) => next.outcome = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AmendmentReviewCase,mut broken: Vec<verify.FailureId>) {
+        let ok = amendment_review_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("AmendmentReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: reviewer authority, effective instants and revocation bound the exact contract schedule" {
+    let spec = verify.spec<AmendmentReviewModel,AmendmentReviewCase,AmendmentReviewStep>(AmendmentReviewModel {})
+    let run = spec.try_explore(.{ name:"AmendmentReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 44 && run.space.generated_edges() == 660
+}
