@@ -1,0 +1,35 @@
+# Workspace components
+
+The [HTTP adapter](../http.blood) selects a screen, checks the session and passes a scoped `ViewContext` to the workspace. Every screen uses the same [document and navigation](layout.blood). Keep page markup here, including views with a single caller. Use the matching feature under [workspace](../) for form parsing and submission. Domain handlers decide what a user may read or change.
+
+## Find the owner of a change
+
+| Change | Start here |
+| --- | --- |
+| Color, contrast, typography, spacing, dimensions and radii | [Theme tokens](styles/token.blood) |
+| Text and controls | [Base rules](styles/base.blood), [controls](styles/controls.blood) and [forms](styles/forms.blood) |
+| Company, account menu, search and page navigation | [Shell](layout.blood), [shell styles](styles/shell.blood) and [destinations](../navigation.blood) |
+| Titles, tabs, lists, empty states and pagination | [Elements](elements.blood), [pagination](pagination.blood), [layout](styles/layout.blood), [tabs](styles/navigation.blood) and [records](styles/records.blood) |
+| Buttons, decisions and required confirmations | [Action controls](controls.blood) |
+| Narrow layouts and density | [Responsive rules](styles/responsive.blood) and [appearance](styles/appearance.blood) |
+| One feature, such as work detail | [Work item](work.blood), [edit controls](work/edit.blood) and [work styles](styles/work_detail.blood) |
+
+## Compose a page
+
+Use one `page_heading` per document. Use `heading` to place the title and its actions in a wrapping row. For example, a list with a create action and an empty state can render both with the same spacing as the queue.
+
+```blood
+let title = heading(page_title(c,.Queue),create_link(c))
+let empty = empty_state("No matching work","Change a filter or try another search.")
+html"$title $empty"
+```
+
+Use `action_link` to navigate and `submit_button` inside a form. Set `.Primary` on the main action. A `decision_picker` starts without a selection. Use `confirmation_field` when the user must acknowledge a consequence. Its default form value is `on`. Pass a specific value when the handler requires it. Recheck the choice, permissions and version on submission. Keep each distinct submitter’s name and value when the choice itself determines the action or audience.
+
+Put field names, errors and recovery instructions next to the control. Render select options through `Choice` so dynamic values and labels stay escaped. Use real links, buttons and disclosures in reading order. Keep status text readable without its color. Preserve the company, identity, deadline and next action at phone widths.
+
+## Restyle and verify
+
+Change a shared token first. Pair `--surface` with `--ink` or `--muted`, use `--mist` for a tinted surface and `--control-border` for fields. `--teal` follows the selected accent and theme. A primary button pairs `--solid` with `--on-solid`. Keep feature selectors scoped to their workspace. Register new style groups in the [stylesheet](styles.blood) before the responsive and appearance rules. The server computes a new public stylesheet URL from its contents at startup.
+
+Run the [workspace scenarios](../../tests/workspace/) and [navigation and form models](../../tests/state/workspace.blood). Check [appearance](../../tests/state/administration/appearance.blood) with each accent and both densities. In the [demo](../../docs/workspace.md), try a long result, an empty list, an invalid submission and a stale edit. At narrow widths, tab through the menu and back to the page. Check that the visible action order matches keyboard order.
