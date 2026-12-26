@@ -1,37 +1,46 @@
 namespace openmsp
 
 priv fn elevation(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+    if t.op == .GetSupportAccess { return support_access_view(t,q)? }
     let actor = t.who.actor.clone()
     if t.op == .RevokeJitElevation {
-        if t.data.rows.contains("jit/$actor") { t.delete("jit", actor)? }
-        for a in t.all("approval") {
-            if a.text("subject_kind") == "JIT" && a.text("requester_pseudonym_id") == actor && a.text("status") == "PENDING" {
-                let cancelled = a.clone()
-                cancelled.set("status", "CANCELLED")
-                let _ = t.save("approval", a.text("id"), cancelled)
-            }
+        service_input(q,"withdrawal_token")?
+        let access = ticket_access(t)?
+        if !std.crypto.ct_eq(withdrawal_token(t,access),q.require("withdrawal_token")?) {
+            fail conflict("The request or lease changed. Check access again.")
         }
+        if access.state == .Active { t.delete("jit",actor)? }
+        else if access.state == .Pending {
+            let cancelled = t.get("approval",access.approval)?
+            cancelled.set("status","CANCELLED")
+            cancelled.set("resolved_at",stamp(t.now))
+            let _ = t.save("approval",access.approval,cancelled)
+        } else { fail conflict("No current review or lease.") }
         return Doc {}
     }
-    if t.who.role != .Owner && !t.who.role.operator() { fail denied() }
+    service_input(q,"verified_work_item_id policy_token duration_seconds justification")?
+    let access = ticket_access(t)?
+    verify_ticket_policy(t,q,access)?
+    if access.state is .Active | .Pending { fail conflict("End the existing request before starting another.") }
     let w = work_by_ref(t, q.require("verified_work_item_id")?)?
     if terminal(w.text("lifecycle_state")) { fail conflict("active work required") }
-    let gov = governance(t.settings()?)?
-    let maximum = gov.max_jit_duration_secs
-    let duration = q.num("duration_seconds")
+    let maximum = access.policy.max_duration_seconds
+    let duration = q.read<u64>("duration_seconds")?
     if duration == 0 || duration > maximum { fail invalid("invalid elevation duration") }
-    let mode = gov.jit_approval_mode
+    let mode = access.policy.mode
     let result = field("tenant_id", t.tenant)
     let request = field("work_item_id", w.text("id"))
     let end = t.now + duration
     let review_end = t.now + 900
     if t.who.role == .ProviderOperator {
-        let id = checked_assignment(t,actor)?
-        let limit = t.get("operator_assignment",id)?.time("ends_at")?
-        request.set("operator_assignment_id",id)
+        let limit = access.assignment_end
+        request.set("operator_assignment_id",access.assignment)
         if limit < end { end = limit }
         if limit < review_end { review_end = limit }
     }
+    request.put("ticket_policy",access.policy)
+    request.set("issued_for",t.who.role.label())
+    request.set("request_stamp",digest(q.require("idempotency_key")?))
     request.set("justification", tokenize(t, q.require("justification")?))
     request.number("duration_seconds",duration)
     request.put("mode",mode)
@@ -57,13 +66,12 @@ priv fn elevation(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     result
 }
 /// Always check the current tenant policy in addition to the original lease.
-priv fn check_elevation(data: Partition, settings: Doc, actor: str, now: u64,assignment: str = "") fails { Fault } {
+priv fn check_elevation(data: Partition, settings: Doc, actor: str, now: u64,role: Role,assignment: str = "") fails { Fault } {
     let lease = data.get("jit",actor) ?? fail denied()
-    if lease.text("operator_assignment_id") != assignment { fail denied() }
+    if lease.text("operator_assignment_id") != assignment || lease.text("issued_for") != role.label() ||
+        lease.read<TicketPolicy>("ticket_policy")? != ticket_policy(settings)? { fail denied() }
     let work = data.get("work_item",lease.text("work_item_id")) ?? fail denied()
-    let g = governance(settings)?
-    if lease.num("until") <= now || terminal(work.text("lifecycle_state")) ||
-        lease.num("duration_seconds") > g.max_jit_duration_secs || lease.read<ElevationPolicy>("mode")? != g.jit_approval_mode { fail denied() }
+    if lease.num("until") <= now || terminal(work.text("lifecycle_state")) { fail denied() }
 }
 
 /// Reopening work must never bring an expired authorization back to life.
