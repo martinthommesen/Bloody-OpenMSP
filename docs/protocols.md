@@ -64,6 +64,8 @@ BLOOD_NO_VERDICT_CACHE=1 blood test domains/scim_filter.blood tests/scim \
 
 ## Report an alarm
 
+For local comparisons with earlier builds, select a [fresh database](architecture.md#storage-protection) before starting the server.
+
 POST a structured CloudEvents 1.0 JSON object to `/ingest/v1/cloudevents`. For example, an authenticated ingestion worker for one tenant can send this event.
 
 ```json
