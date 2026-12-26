@@ -80,7 +80,7 @@ Use `EvaluateServiceMap` with a node ID for one result. The evaluation includes 
 
 The server matches targeted `SUPPRESS_ALARMS` windows to the monitor’s canonical resource URI. Use the same `sid:` target on both. A change freeze alone does not suppress readings.
 
-A `gap/` observation names the node, version and time when assessment found missing evidence. It can only report `UNKNOWN`. A `monitor/` observation identifies an actual snapshot. One current availability failure is decisive even if another metric expired. A healthy verdict requires every relevant metric to be current.
+A `gap/` observation names the node, version and time when assessment found missing evidence. It can only report `UNKNOWN`. A `monitor/` observation identifies an actual snapshot. One current availability failure is decisive even if another metric expired. A current performance fault still establishes impairment when another performance metric expires. If an availability signal has expired, the service might instead be unavailable. In that case the status stays `UNKNOWN` until more evidence arrives. A healthy verdict requires every relevant metric to be current.
 
 To assess recovery, supply `recovery_after` as unsigned Unix seconds. Every contributing observation, including each backup, must be healthy, current and strictly newer. The flag advises the operator at `as_of`. For a decision, authorize the target and recompute [evaluate_service_map](../domains/service_map/assessment.blood) inside the committing transaction. Call `openmsp.topology.can_recover` on its typed report. Apply entitlement and sign-off checks separately.
 
