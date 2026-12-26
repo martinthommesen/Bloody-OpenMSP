@@ -10,7 +10,7 @@ Use [inventory reconciliation](inventory.md) to compare the installed assets and
 - The difference is `MISSING` or `MODEL`. A reported unit must still have its expected manufacturer, serial and parent. Unknown equipment, a new identity and a changed assembly require investigation.
 - The report is fresh and matches the review's source revision, manifest and discrepancy. A paused source, an old reading or a review from a different site cannot qualify.
 - Staff assign the work to a named, available member of a responsible team. The provider records the member's identifier internally. Customers see the name of the team.
-- A future deadline no later than 30 days after the first review opened. Revoking and reapplying does not extend this deadline.
+- A future deadline no later than 30 days after the first review opened. An expired or revoked proposal permits a new request with fresh evidence. The same 30-day deadline applies. Each new request needs a separate decision. An earlier approval grants no authority over it.
 
 ## Agree on the risk
 
