@@ -71,6 +71,18 @@ In **Automation**, choose **Unconfirmed supplier changes** and then **Verify out
 
 A pending, dispatchable, leased or unresolved request holds the target across tickets. A succeeded change consumes its starting revision. To return to `standard`, confirm `reserve` at `rev-20` and obtain fresh approval for the second permitted transition. Verify customer recovery separately using [current readings](impacts.md).
 
+## Record a delayed supplier reply
+
+The lease deadline stops dispatch authority. A supplier might already have applied the change. If its answer reaches the worker after expiry, the worker submits the answer separately to the control gateway. It uses fresh authentication and the original dispatch identifiers. It never renews an expired lease, follows a new connector address or repeats the supplier write. If no definitive reply arrives by expiry, the action stays under review without an invented receipt. Only the original worker or edge role and actor may add evidence. Matching an owner's actor name does not confer that authority.
+
+1. Check **Automation → Unconfirmed supplier changes**. A delayed reply still holds the resource. Open **Verify outcome** and compare the original connector revision, action ID, transition, supplier reference and receipt time. Check for other activity at the supplier since that response.
+2. Obtain an independent log or current read-back. Use a separate evidence reference. If the current profile differs or the history is unclear, investigate and leave the request open. Reconciliation concerns the original effect. It cannot prove the current state or authorize another change.
+3. Submit a reason of at most 1,000 bytes and the independently verified result. A new report changes the action version. Reload the journal and review it again if an earlier form conflicts.
+
+For an adapter, use [RecordDelayedSupplierReceipt](reference/automation.md#recorddelayedsupplierreceipt) or [RecordDelayedEdgeReceipt](reference/automation.md#recorddelayededgereceipt). A successful reply needs the exact confirmation above. A confirmed failure carries no profile. Omit recovery evidence. Use a nonempty opaque reference of at most 512 bytes without whitespace, control characters or `@`. The same rules apply to the independent reference. Keep secrets and personal identifiers out of evidence.
+
+The service stores one `delayed_receipt` with the server reception time and the supplier's report. A prior unknown result stays visible until reconciliation and moves to `initial_receipt` after the decision. A newer revision, another worker, an altered dispatch or a completed action blocks attachment. A changed connector does not change the origin of historical evidence. A lost vendor reply or an unavailable gateway still needs investigation. The worker has no durable spool of unsent answers.
+
 ## Verify the boundary
 
 Run `blood test tests/profiles tests/state/profiles tests/suppliers tests/state/suppliers tests/state/agent_policy.blood tests/tools --engine native`. The [receiver](../tests/profiles/transport.blood) uses a loopback post-quantum TLS connection and a separate Blood MCP session. The [finite models](../tests/state/profiles/) cover scope, expiry, restart, approval, reauthorization and evidence. This scenario exercises the OpenMSP contract. Live supplier APIs, equipment behavior, atomic conditional writes and physical rollback require validation with each supplier.

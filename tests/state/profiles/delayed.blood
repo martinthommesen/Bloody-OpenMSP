@@ -1,0 +1,142 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DelayedProfileModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DispatchMoment { Running, Deadline, Elapsed, Uncertain, NewerHeartbeat, Settled }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplierObservation {
+    Applied, Refused, Uncertain, AnotherWorker, OtherPlane, Owner, OwnerDispatch, WrongAction, WrongBinding,
+    WrongRevision, WrongDigest, WrongProfile, MissingReference, ReusedLease, UnexpectedRecovery
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DelayedProfileCase {
+    priv moment: DispatchMoment = .Running
+    priv reply: SupplierObservation = .Applied
+    priv edge: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DelayedProfileStep { Plane, At(DispatchMoment), Reply(SupplierObservation) }
+
+impl verify.Named<DelayedProfileStep> for DelayedProfileModel {
+    fn action_name(_m: Self,a: DelayedProfileStep) -> str { std.text.show(a) }
+}
+
+priv fn supplier_at(mut t: Tx,d: SupplierDispatch,s: DelayedProfileCase) -> Doc fails { Fault } {
+    let request = d.request.clone()
+    let grant = d.grant.child("action")
+    let until = grant.read<u64>("leased_until")?
+    let report = if s.edge { Operation.CompleteEdgeTask } else { Operation.ReportAgentAction }
+    match s.moment {
+        .Running => t.now = until-1
+        .Deadline => t.now = until
+        .Elapsed => t.now = until+1
+        .Uncertain => {
+            let unknown = d.reply.clone()
+            unknown.put("receipt",ToolReceipt { agent_action_id:d.id.clone(),outcome:.Unknown })
+            let result = commit_test(mut t,report,unknown)?.child("action")
+            request.number("expected_version",result.read<u64>("version")?)
+        }
+        .NewerHeartbeat => {
+            let heartbeat = if s.edge { Operation.HeartbeatEdgeTask } else { Operation.HeartbeatAgentAction }
+            t.now += 1
+            let renew = commit_test(mut t,heartbeat,d.reply.only("agent_action_id lease"))?
+            t.now = renew.read<u64>("leased_until")?
+        }
+        .Settled => {
+            let _ = commit_test(mut t,report,d.reply)?
+            t.now = until+1
+        }
+    }
+    request
+}
+
+priv fn vary_supplier_report(mut t: Tx,d: SupplierDispatch,s: DelayedProfileCase,mut q: Doc) -> Operation fails { Fault } {
+    let receipt = q.read<ToolReceipt>("receipt")?
+    match s.reply {
+        .Applied => {}
+        .Refused => {
+            receipt.outcome = .Failed
+            receipt.profile = .None
+        }
+        .Uncertain => {
+            receipt.outcome = .Unknown
+            receipt.profile = .None
+        }
+        .AnotherWorker => t.who.actor = "elsewhere"
+        .OtherPlane => return if s.edge { Operation.RecordDelayedSupplierReceipt } else { Operation.RecordDelayedEdgeReceipt }
+        .Owner => t.who = Principal { role:.Owner,actor:t.who.actor.clone(),tenant:"*" }
+        .OwnerDispatch => {}
+        .WrongAction => receipt.agent_action_id = "different"
+        .WrongBinding => q.set("connector_binding_id","other")
+        .WrongRevision => q.number("connector_binding_version",2)
+        .WrongDigest => q.set("payload_digest","different")
+        .WrongProfile => receipt.profile = .None
+        .MissingReference => receipt.evidence_reference = ""
+        .ReusedLease => q.set("lease",d.grant.require("lease")?)
+        .UnexpectedRecovery => receipt.recovery = .Some(RecoveryObservation { status:.Converged,target_uri:PROFILE_TARGET,reference:"confirmation" })
+    }
+    q.put("receipt",receipt)
+    d.delayed
+}
+
+priv fn check_delayed_profile(s: DelayedProfileCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = delayed_dispatch(mut t,s.edge,s.reply == .OwnerDispatch)?
+    let q = supplier_at(mut t,d,s)?
+    let op = vary_supplier_report(mut t,d,s,mut q)?
+    if s.reply == .Owner { q.set("tenant_id",t.tenant) }
+    if s.reply == .Uncertain && (s.moment is .Deadline | .Elapsed) && !no_expired_report(d,s.moment)? { return false }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return false
+    let attempt = try commit_test(mut t,op,q)
+    let eligible = s.moment is .Deadline | .Elapsed | .Uncertain
+    if !eligible || !(s.reply is .Applied | .Refused) {
+        return attempt.is_err() && before == std.json.encode(t.data)
+    }
+    let result = attempt.ok() ?? return false
+    let poll = if s.edge { Operation.PollEdgeTask } else { Operation.ClaimAgentAction }
+    if commit_test(mut t,poll,action_claim(t))?.flag("has_action") { return false }
+    let row = t.get("action",d.id)?
+    let evidence = row.read<DelayedSupplierReceipt>("delayed_receipt")?
+    if row.has("completed_at") || row.has("lease_hash") || row.has("receipt") != (s.moment == .Uncertain) { return false }
+    if row.has("receipt") && row.child("receipt").text("outcome") != "UNKNOWN" { return false }
+    let outcome = if s.reply == .Applied { ToolOutcome.Succeeded } else { ToolOutcome.Failed }
+    result.child("action").text("status") == "REVIEW" && row.text("status") == "REVIEW" &&
+        evidence.receipt.outcome == outcome && evidence.received_at == t.now &&
+        row.num("version") == q.num("expected_version")+1
+}
+
+impl verify.Model<DelayedProfileCase,DelayedProfileStep> for DelayedProfileModel {
+    fn init(_m: Self,mut out: Vec<DelayedProfileCase>) { out.push(DelayedProfileCase {}) }
+    fn actions(_m: Self,_s: DelayedProfileCase,mut out: Vec<DelayedProfileStep>) {
+        out.push(.Plane)
+        for moment in DispatchMoment.values() { out.push(.At(moment)) }
+        for reply in SupplierObservation.values() { out.push(.Reply(reply)) }
+    }
+    fn step(_m: Self,s: DelayedProfileCase,a: DelayedProfileStep) -> Option<DelayedProfileCase> {
+        let next = s
+        match a {
+            .Plane => next.edge = !s.edge
+            .At(moment) => next.moment = moment
+            .Reply(reply) => next.reply = reply
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DelayedProfileCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_delayed_profile(s) ?? false) {
+            errors.push(verify.FailureId.invariant("DelayedProfile",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: original dispatch evidence under review cannot authorize a second send or override a newer state" {
+    let spec = verify.spec<DelayedProfileModel,DelayedProfileCase,DelayedProfileStep>(DelayedProfileModel {})
+    let run = spec.try_explore(.{name:"DelayedProfile",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 180 && run.space.generated_edges() == 3960
+}

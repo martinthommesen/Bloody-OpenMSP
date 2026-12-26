@@ -1,0 +1,86 @@
+namespace openmsp
+
+/// The worker can add one observation. It owns neither the decision to
+/// settle nor the authority to dispatch again, even after a process restart.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct DelayedProfileReport {
+    priv agent_action_id: str
+    priv expected_version: u64
+    priv connector_binding_id: str
+    priv connector_binding_version: u64
+    priv payload_digest: str
+    priv receipt: ToolReceipt
+}
+
+@derive(std.Json)
+priv struct DelayedSupplierReceipt {
+    priv received_at: u64
+    priv receipt: ToolReceipt
+}
+
+priv fn exact_supplier_reference(value: str) -> bool {
+    !value.is_empty() && value.len() <= 512 && !value.contains("@") && valid_profile_target(value)
+}
+
+priv fn supplier_verdict(action: Doc,receipt: ToolReceipt,reason: str) fails { Fault } {
+    if reason.len() > 1000 { fail invalid("Limit the verification reason to 1,000 bytes.") }
+    if !action.has("delayed_receipt") { return }
+    let earlier = action.read<DelayedSupplierReceipt>("delayed_receipt")?
+    if !exact_supplier_reference(receipt.evidence_reference) ||
+        earlier.receipt.evidence_reference == receipt.evidence_reference {
+        fail invalid("Use a separate evidence reference from your independent check.")
+    }
+}
+
+priv fn delayed_profile_input(q: Doc,edge: bool) -> DelayedProfileReport fails { Fault } {
+    let fields = "agent_action_id expected_version connector_binding_id connector_binding_version payload_digest receipt"
+    service_input(q,if edge { "$fields zone" } else { fields.clone() })?
+    if edge && q.has("zone") { let _ = service_id_field(q,"zone")? }
+    std.json.decode<DelayedProfileReport>(q.only(fields).ordered()) ?? fail invalid("Supply the original dispatch identifiers and receipt.")
+}
+
+priv fn delayed_profile_action(t: Tx,report: DelayedProfileReport,edge: bool) -> Doc fails { Fault } {
+    let a = t.get("action",report.agent_action_id)?
+    let correct_plane = if edge {
+        t.who.role == .Edge && a.text("execution_plane") == "EDGE_MTLS" && a.text("edge_zone") == t.who.actor
+    } else { t.who.role == .Worker && a.text("execution_plane") == "CONTROL_PLANE" }
+    if !correct_plane || a.text("worker") != t.who.actor || !a.has("dispatch_role") ||
+        a.read<Role>("dispatch_role")? != t.who.role || a.read<AgentTool>("mcp_tool_name")? != .ChangeProfile {
+        fail denied()
+    }
+    if action_status(a,t.now)? != .Review || report.connector_binding_id != a.require("connector_binding_id")? ||
+        report.connector_binding_version != a.read<u64>("connector_binding_version")? ||
+        report.payload_digest != a.require("payload_digest")? {
+        fail conflict("Review the original supplier dispatch.")
+    }
+    a
+}
+
+/// Compare against the exact dispatch, even if an operator has since
+/// changed the connector. Receiving a report never contacts that peer.
+priv fn record_delayed_supplier(mut t: Tx,q: Doc,edge: bool) -> Doc fails { Fault } {
+    let report = delayed_profile_input(q,edge)?
+    let a = delayed_profile_action(t,report,edge)?
+    let version = a.read<u64>("version")?
+    let fingerprint = t.sign("delayed-supplier-v1",std.json.encode(report))
+    if a.has("delayed_receipt") {
+        if version == 0 || version-1 != report.expected_version ||
+            !std.crypto.ct_eq(fingerprint,a.require("delayed_fingerprint")?) {
+            fail conflict("A different report or newer decision already exists.")
+        }
+        return field("action",a.only("id version status"))
+    }
+    if version != report.expected_version { fail conflict("Review the latest action revision.") }
+    let proof = report.receipt.clone()
+    if !proven_receipt(proof,report.agent_action_id) || !exact_supplier_reference(proof.evidence_reference) ||
+        proof.recovery.is_some() { fail invalid("Supply the supplier outcome and its exact evidence reference.") }
+    verify_profile_result(a,mut proof,true)?
+    proof.summary = tokenize(t,proof.summary)
+    a.put("delayed_receipt",DelayedSupplierReceipt { received_at:t.now,receipt:proof })
+    a.set("delayed_fingerprint",fingerprint)
+    a.remove("lease_hash")
+    a.put("status",ActionStatus.Review)
+    let saved = t.save("action",report.agent_action_id,a)
+    field("action",saved.only("id version status"))
+}

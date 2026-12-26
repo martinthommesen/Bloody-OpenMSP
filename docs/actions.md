@@ -50,7 +50,7 @@ A control worker uses `ClaimAgentAction`, `HeartbeatAgentAction` and `ReportAgen
 
 Only the authenticated holder receives a remote lease. Keep it private. Heartbeat and report require `agent_action_id` and `lease`. A report also carries a `receipt` with the matching `agent_action_id`, an `outcome` of `SUCCEEDED`, `FAILED` or `UNKNOWN`, an evidence reference and an optional safe summary. Stop work if the heartbeat requests cancellation. Already transmitted changes can still take effect.
 
-An expired lease, unknown outcome or cancellation in flight means `REVIEW`. Never resend it automatically. A different administrator verifies the provider log and calls `ReconcileAgentAction` with the action ID, expected version, reason and definitive receipt. The requester and reporting worker cannot reconcile their own operation. See [evidence handling](../domains/actions/evidence.blood).
+An expired lease, unknown outcome or cancellation in flight means `REVIEW`. Never resend it automatically. A different administrator verifies the provider log and calls `ReconcileAgentAction` with the action ID, expected version, reason and definitive receipt. The requester and reporting worker cannot reconcile their own operation. A [delayed supplier report](managed-changes.md#record-a-delayed-supplier-reply) adds evidence while preserving the hold and requiring independent verification. See [evidence handling](../domains/actions/evidence.blood).
 
 ## Temporary support access
 
