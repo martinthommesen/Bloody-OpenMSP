@@ -34,6 +34,8 @@ Use the [partition methods](../kernel/selection.blood) after checking the caller
 
 Use `t.data.visit(kind) { row => … }` to compute a total or a projection without copying source records. Use `t.data.scan { kind,id,row => … }` when order across collections matters or a record must [match its stored ID](../domains/finance/credits/history.blood). The ID can itself contain a slash. A failed visitor stops the scan. Discard any partial results it produced.
 
+Use [indexed reads](../kernel/indexed_reads.blood) for work references, published editions, overrides and inventory candidates. Keep the [index maintenance rules](../kernel/lookups.blood) together with the key format. Index hits identify candidates. Callers still check tenant scope, role and current visibility.
+
 A selection is independent of the stored records. Removing a key can move the last entry into its slot. Sort before paging when a command promises a specific order. Editing a selected document alone leaves the partition unchanged. Use the domain's write path to check the revision, maintain indexes and journal the change.
 
 ## Storage protection
