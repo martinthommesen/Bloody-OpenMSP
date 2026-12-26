@@ -2,6 +2,8 @@
 
 A depot has two controllers. The source can identify the primary controller, but a standby unit is missing from its report. The provider can staff a fallback desk while a technician visits the site. The customer needs to know what could fail, how the provider will respond and who is responsible. If the customer accepts that risk, the original discrepancy stays open.
 
+The [handover workspace](handover-workspace.md#handle-an-inventory-exception) lets staff request an exception and an independent customer review it.
+
 ## Check the discrepancy
 
 Use [inventory reconciliation](inventory.md) to compare the installed assets and the latest authenticated report. An exception requires all of the following.

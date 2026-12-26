@@ -4,6 +4,8 @@ A company has installed two cold rooms. Both appear in the [equipment inventory]
 
 Use a [fresh version 9 store](architecture.md) for shared handovers. A signature from an earlier layout cannot establish this scope. OpenMSP refuses the old store and leaves it in place.
 
+Use the [handover workspace](handover-workspace.md) to complete these steps in the browser.
+
 ## Prepare the handover
 
 1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Choose a minimum of 1 to 256 available members. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.

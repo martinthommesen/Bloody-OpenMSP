@@ -48,6 +48,10 @@ Open **Assets** or use **Sites → View assets**. Look up an exact serial number
 
 For a technical comparison, open **Operations → Inventory checks**. [Compare a report with the installation](inventory-workspace.md) and resolve differences after a fresh matching observation. Follow the [monitoring guide](monitoring-workspace.md) to review current health and alerts.
 
+## Review support at a site
+
+Open **Handover** and choose a site. Staff prepare the support proposal and investigate blockers. A separate company reviewer decides whether to accept the scope and any temporary exceptions. Follow the [handover guide](handover-workspace.md) to review the current status, withdraw a proposal or trace an earlier decision.
+
 ## Manage a service order
 
 Open the order in **My requests** or the work queue. **Fulfillment** shows each requested change, its prerequisites and the latest result. Refresh for new results. Requesters can cancel their own visible orders. Staff can cancel orders they can access. Expand **Cancel order** and enter a reason visible to the requester and staff. A queued order stops immediately. For work in progress, cancellation stops unstarted items and waits for the worker to check and reverse existing changes.
