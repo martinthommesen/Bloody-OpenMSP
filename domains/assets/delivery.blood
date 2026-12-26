@@ -1,0 +1,90 @@
+namespace openmsp
+
+priv struct IdentityIndex {
+    priv serials: Set<openmsp.assets.AssetIdentity> = Set.new()
+    priv tags: Set<str> = Set.new()
+}
+
+priv fn reserve_identity(mut index: IdentityIndex,unit: Doc) fails { Fault } {
+    let key = openmsp.assets.asset_identity(unit.text("manufacturer"),unit.text("serial")) ?? fail invalid("invalid equipment identity")
+    if !index.serials.insert(key) { fail conflict("manufacturer and serial already received") }
+    if unit.has("asset_tag") && !index.tags.insert(inventory_key(unit.text("asset_tag"))?) { fail conflict("asset tag already received") }
+}
+
+/// Include retired and disposed units. An old identifier must never
+/// silently resolve to a new asset when looking up historical evidence.
+priv fn company_identities(t: Tx) -> IdentityIndex fails { Fault } {
+    let index = IdentityIndex {}
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("asset/") { continue }
+        let unit = t.data.rows.get_view(key) ?? continue
+        reserve_identity(mut index,unit)?
+    }
+    index
+}
+
+priv fn received_unit(purchase: Doc,id: str,line: PurchaseLine,unit: IncomingAsset,at: u64) -> Doc fails { Fault } {
+    let asset = field("purchase_id",id)
+    asset.merge(purchase,"site_id currency")
+    asset.put("status",AssetStatus.InStock)
+    asset.number("line_number",line.line_number)
+    asset.set("line_ref",line.line_ref)
+    asset.set("manufacturer",line.manufacturer)
+    asset.set("model",line.model)
+    asset.set("sku",line.sku)
+    asset.number("unit_amount_minor",line.unit_amount_minor)
+    asset.set("serial",inventory_label(unit.serial)?)
+    if !unit.asset_tag.is_empty() { asset.set("asset_tag",inventory_label(unit.asset_tag)?) }
+    if !line.warranty_ends_at.is_empty() { asset.set("warranty_ends_at",line.warranty_ends_at) }
+    asset.set("received_at",stamp(at))
+    asset
+}
+
+priv fn prepare_delivery(t: Tx,id: str,purchase: Doc,mut lines: Vec<PurchaseLine>,delivery: Vec<DeliveryLine>,at: u64)
+    -> Vec<Doc> fails { Fault } {
+    let pending: Vec<Doc> = []
+    if delivery.is_empty() { return pending }
+    if at < purchase.time("purchased_at")? || at > t.now { fail invalid("receipt must fall between purchase and now") }
+    let index = company_identities(t)?
+    let seen = Set.new<u64>()
+    for shipment in delivery {
+        let n = shipment.line_number
+        if n == 0 || n > lines.len() || !seen.insert(n) { fail invalid("each delivery line must name one distinct purchase line") }
+        let line = lines[n-1].clone()
+        if line.line_number != n || line.received_quantity > line.quantity { fail conflict("purchase line is inconsistent") }
+        if shipment.units.is_empty() { fail invalid("include a serial for each delivered unit") }
+        if shipment.units.len() > line.quantity - line.received_quantity { fail conflict("receipt exceeds remaining order quantity") }
+        for unit in shipment.units {
+            let asset = received_unit(purchase,id,line,unit,at)?
+            reserve_identity(mut index,asset)?
+            pending.push(asset)
+        }
+        line.received_quantity += shipment.units.len()
+        lines[n-1] = line
+    }
+    pending
+}
+
+/// The initial import and every later receipt share one validation path.
+/// Prepare the entire delivery before saving the order or any unit.
+priv fn post_delivery(mut t: Tx,id: str,purchase: Doc,schedule: Vec<PurchaseLine>,delivery: Vec<DeliveryLine>,at: u64,reference: str)
+    -> Doc fails { Fault } {
+    let lines = schedule.clone()
+    let pending = prepare_delivery(t,id,purchase,mut lines,delivery,at)?
+    let current = purchase.clone()
+    let received = current.num("received_quantity") + pending.len()
+    let quantity = current.read<u64>("quantity")?
+    if received > quantity { fail conflict("receipt exceeds purchase quantity") }
+    let state: PurchaseStatus = if received == 0 { .Ordered } else if received == quantity { .Received } else { .PartiallyReceived }
+    current.number("received_quantity",received)
+    current.put("lines",lines)
+    current.put("status",state)
+    let result = field("purchase",t.save("asset_purchase",id,current))
+    let note = AssetEvidence { reference:reference.clone(),reason:"Received against purchase" }
+    let accepted: Vec<Doc> = []
+    for item in pending {
+        accepted.push(record_movement(mut t,Doc {},item,.Received,note))
+    }
+    result.put("assets",accepted)
+    result
+}

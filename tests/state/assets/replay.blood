@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordedAction { Import, Deliver, Transfer, Replace }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordedAccess { Enabled, OriginalSuspended, SecondSuspended, CurrentSuspended, Restored, LostRole, LostTenant }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordedAsset {
+    priv request: RecordedAction = .Import
+    priv access: RecordedAccess = .Enabled
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordedStep { Submit(RecordedAction), Access(RecordedAccess) }
+
+@derive(Copy)
+priv struct AssetReplayModel {}
+
+impl verify.Named<RecordedStep> for AssetReplayModel {
+    fn action_name(_m: Self,a: RecordedStep) -> str { std.text.show(a) }
+}
+
+priv fn change_site_status(mut t: Tx,site: str,status: str,version: u64) fails { Fault } {
+    let q = field("site_id",site)
+    q.number("expected_version",version)
+    q.set("status",status)
+    q.set("reason","Review depot access")
+    let _ = scoped_call(mut t,"UpdateSite",q)?
+}
+
+/// A replay refers to past equipment. Change each participating site's
+/// authority separately after moving one of the saved units again.
+priv fn replay_moved_asset(s: RecordedAsset) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = site_fixture(mut t,"","first")?
+    let second = site_fixture(mut t,"","second")?
+    let current = site_fixture(mut t,"","current")?
+    let method = match s.request {
+        .Import => "ImportAssetPurchase"
+        .Deliver => "ReceiveAssetPurchase"
+        .Transfer => "TransitionAsset"
+        .Replace => "SwapAssets"
+    }
+    let q = match s.request {
+        .Import => goods_order(first,"box")?
+        .Deliver => {
+            let order = goods_order(first,"box")?
+            replace_goods_units(mut order,[])?
+            let saved = scoped_call(mut t,"ImportAssetPurchase",order)?
+            delivery_input(saved.child("purchase"),"delivered")?
+        }
+        .Transfer => {
+            let pair = stock_pair(mut t,first)?
+            let move_request = movement_input(pair[0],"TRANSFER")?
+            move_request.set("target_site_id",second)
+            move_request
+        }
+        .Replace => {
+            let pair = stock_pair(mut t,first)?
+            let old = working_fixture(mut t,pair[0])?
+            let replacement = transfer_stock(mut t,pair[1],second)?
+            swap_fixture(old,replacement)?
+        }
+    }
+    q.set("idempotency_key","repeat")
+    let saved = scoped_call(mut t,method,q)?
+    let stock = match s.request {
+        .Import | .Deliver => {
+            let assets = saved.read<Vec<Doc>>("assets")?
+            if assets.is_empty() { return false }
+            assets[assets.len()-1].clone()
+        }
+        .Transfer => saved.read<Doc>("asset")?
+        .Replace => saved.read<Doc>("old_asset")?
+    }
+    let _ = transfer_stock(mut t,stock,current)?
+    match s.access {
+        .Enabled => {}
+        .OriginalSuspended => change_site_status(mut t,first,"SUSPENDED",1)?
+        .SecondSuspended => change_site_status(mut t,second,"SUSPENDED",1)?
+        .CurrentSuspended => change_site_status(mut t,current,"SUSPENDED",1)?
+        .Restored => {
+            change_site_status(mut t,current,"SUSPENDED",1)?
+            if !unchanged_asset_failure(mut t,method,q,403) { return false }
+            change_site_status(mut t,current,"ACTIVE",2)?
+        }
+        .LostRole => t.who.role = .Client
+        .LostTenant => t.who.tenant = "another"
+    }
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return false
+    let allowed = (s.access is .Enabled | .Restored) ||
+        (s.access == .SecondSuspended && (s.request is .Import | .Deliver))
+    if !allowed { return unchanged_asset_failure(mut t,method,q,403) }
+    scoped_call(mut t,method,q)?.ordered() == saved.ordered() && std.json.encode(t.data) == before
+}
+
+impl verify.Model<RecordedAsset,RecordedStep> for AssetReplayModel {
+    fn init(_m: Self,mut out: Vec<RecordedAsset>) { out.push(RecordedAsset {}) }
+    fn actions(_m: Self,_s: RecordedAsset,mut out: Vec<RecordedStep>) {
+        for request in RecordedAction.values() { out.push(.Submit(request)) }
+        for access in RecordedAccess.values() { out.push(.Access(access)) }
+    }
+    fn step(_m: Self,s: RecordedAsset,a: RecordedStep) -> Option<RecordedAsset> {
+        let next = s
+        match a { .Submit(request) => next.request = request, .Access(access) => next.access = access }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecordedAsset,mut failures: Vec<verify.FailureId>) {
+        if !(replay_moved_asset(s) ?? false) { failures.push(verify.FailureId.invariant("AssetReplay",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: historic asset receipts require authority over the original and current placements after restart" {
+    let spec = verify.spec<AssetReplayModel,RecordedAsset,RecordedStep>(AssetReplayModel {})
+    let run = spec.try_explore(.{ name:"AssetReplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 308
+}

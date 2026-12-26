@@ -1,0 +1,91 @@
+namespace openmsp
+
+priv fn action_fields(action: AssetAction) -> str {
+    match action {
+        .Transfer => "target_site_id"
+        .Assign => "custodian_ref"
+        .Install => "location"
+        .SendRma => "rma_reference"
+        .Dispose => "disposal_method certificate_reference"
+        .Activate | .Deactivate | .StartMaintenance | .CompleteMaintenance | .ReturnToStock | .ReceiveRma | .Retire => ""
+    }
+}
+
+priv fn resume_asset(row: Doc) -> AssetStatus fails { Fault } {
+    let status = row.read<AssetStatus>("resume_status")?
+    if !(status is .Installed | .InService) { fail conflict("missing prior installation") }
+    status
+}
+
+priv fn clear_site_assignment(mut row: Doc) {
+    for key in ["custodian_ref","location","resume_status"] { row.remove(key) }
+}
+
+/// A deployed unit must leave service and installation before retirement.
+/// Maintenance keeps the previous state so a repair cannot activate new work.
+priv fn asset_change(status: AssetStatus,action: AssetAction,row: Doc) -> AssetStatus fails { Fault } {
+    match action {
+        .Transfer => if status == .InStock { return .InStock }
+        .Assign => if status == .InStock { return .Assigned }
+        .Install => if status is .InStock | .Assigned { return .Installed }
+        .Activate => if status == .Installed { return .InService }
+        .Deactivate => if status == .InService { return .Installed }
+        .StartMaintenance => if status is .Installed | .InService { return .Maintenance }
+        .CompleteMaintenance => if status == .Maintenance { return resume_asset(row)? }
+        .ReturnToStock => if status is .Assigned | .Installed { return .InStock }
+        .SendRma => if status == .InStock { return .Rma }
+        .ReceiveRma => if status == .Rma { return .InStock }
+        .Retire => if status is .InStock | .Rma { return .Retired }
+        .Dispose => if status == .Retired { return .Disposed }
+    }
+    fail conflict("asset cannot perform this action in its current state")
+}
+
+priv fn transition_asset(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let action = q.read<AssetAction>("action")?
+    let fields = "asset_id site_id expected_version action reason evidence_reference"
+    let extra = action_fields(action)
+    if !extra.is_empty() { fields.push(" $extra") }
+    service_input(q,fields)?
+    let site = q.require("site_id")?
+    let row = current_asset(t,q.require("asset_id")?,site,q)?
+    let note = asset_note(q)?
+    let prior = row.read<AssetStatus>("status")?
+    let target = asset_change(prior,action,row)?
+    let next = row.clone()
+    next.put("status",target)
+    match action {
+        .Transfer => {
+            let to = q.require("target_site_id")?
+            if to == site { fail conflict("asset is already at that site") }
+            let _ = require_site(t,to,.View)?
+            next.set("site_id",to)
+        }
+        .Assign => next.set("custodian_ref",inventory_label(q.read<str>("custodian_ref")?)?)
+        .Install => next.set("location",inventory_label(q.read<str>("location")?)?)
+        .Activate | .Deactivate => {}
+        .StartMaintenance => next.put("resume_status",prior)
+        .CompleteMaintenance => next.remove("resume_status")
+        .ReturnToStock => clear_site_assignment(mut next)
+        .SendRma => {
+            note.rma_reference = inventory_label(q.read<str>("rma_reference")?)?
+            next.set("rma_reference",note.rma_reference)
+        }
+        .ReceiveRma | .Retire => {
+            note.rma_reference = row.text("rma_reference")
+            next.remove("rma_reference")
+            if action == .Retire {
+                next.set("retirement_reason",note.reason)
+                next.set("retired_by",t.who.actor)
+                next.set("retired_at",stamp(t.now))
+            }
+        }
+        .Dispose => {
+            next.put("disposal_method",q.read<DisposalMethod>("disposal_method")?)
+            next.set("certificate_reference",inventory_label(q.read<str>("certificate_reference")?)?)
+            next.set("disposed_by",t.who.actor)
+            next.set("disposed_at",stamp(t.now))
+        }
+    }
+    field("asset",record_movement(mut t,row,next,.Change(action),note))
+}

@@ -1,0 +1,119 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GuardedChange { Transfer, Receipt, Swap }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GuardedInput { Valid, MissingKey, NoEvidence, Stale, Untyped, WrongSite, Suspended, Client, Extra, Target, ReusedKey }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssetGuardCase {
+    priv operation: GuardedChange = .Transfer
+    priv input: GuardedInput = .Valid
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssetGuardStep { Operation(GuardedChange), Edit(GuardedInput) }
+
+@derive(Copy)
+priv struct AssetGuardModel {}
+
+impl verify.Named<AssetGuardStep> for AssetGuardModel {
+    fn action_name(_m: Self,a: AssetGuardStep) -> str { std.text.show(a) }
+}
+
+priv fn asset_guards(s: AssetGuardCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let a = site_fixture(mut t,"","factory")?
+    let b = site_fixture(mut t,"","depot")?
+    let purchase = goods_order(a,"OP-2")?
+    if s.operation == .Receipt { replace_goods_units(mut purchase,[])? }
+    let saved = scoped_call(mut t,"ImportAssetPurchase",purchase)?
+    let pair = saved.items("assets")
+    if s.operation != .Receipt && pair.len() != 2 { return false }
+    let name = match s.operation {
+        .Transfer => "TransitionAsset"
+        .Receipt => "ReceiveAssetPurchase"
+        .Swap => "SwapAssets"
+    }
+    let q = match s.operation {
+        .Transfer => {
+            let move_request = movement_input(pair[0],"TRANSFER")?
+            move_request.set("target_site_id",b)
+            move_request
+        }
+        .Receipt => delivery_input(saved.child("purchase"),"N-1")?
+        .Swap => {
+            let installed = working_fixture(mut t,pair[0])?
+            swap_fixture(installed,pair[1])?
+        }
+    }
+    let op = operation(name)?
+    q.set("idempotency_key","change")
+    let status: u64 = 400
+    match s.input {
+        .Valid | .ReusedKey => {
+            let original = commit_test(mut t,op,q)?
+            let before = std.json.encode(t.data)
+            t.data = std.json.decode<Partition>(before) ?? return false
+            if s.input == .Valid {
+                return commit_test(mut t,op,q)?.ordered() == original.ordered() && before == std.json.encode(t.data)
+            }
+            q.set("evidence_reference","changed")
+            status = 409
+        }
+        .MissingKey => q.remove("idempotency_key")
+        .NoEvidence => q.remove("evidence_reference")
+        .Stale => { q.number("expected_version",54); status = 409 }
+        .Untyped => q.set("expected_version","1")
+        .WrongSite => { q.set("site_id",b); status = 409 }
+        .Suspended => {
+            let update = field("site_id",a)
+            update.number("expected_version",1)
+            update.set("status","SUSPENDED")
+            update.set("reason","closed")
+            let _ = scoped_call(mut t,"UpdateSite",update)?
+            status = 403
+        }
+        .Client => { t.who.role = .Client; status = 403 }
+        .Extra => q.set("tenant","other")
+        .Target => {
+            match s.operation {
+                .Transfer => { q.set("target_site_id","unknown"); status = 403 }
+                .Receipt => {
+                    let line = field("line_number",1u64)
+                    line.put<Vec<Doc>>("units",[field("serial","A"),field("serial","B"),field("serial","C")])
+                    q.put<Vec<Doc>>("lines",[line])
+                    status = 409
+                }
+                .Swap => { q.number("expected_new_version",2); status = 409 }
+            }
+        }
+    }
+    let before = std.json.encode(t.data)
+    let denied = try commit_test(mut t,op,q)
+    denied is .Err(f) && f.status == status && std.json.encode(t.data) == before
+}
+
+impl verify.Model<AssetGuardCase,AssetGuardStep> for AssetGuardModel {
+    fn init(_m: Self,mut out: Vec<AssetGuardCase>) { out.push(AssetGuardCase {}) }
+    fn actions(_m: Self,_s: AssetGuardCase,mut out: Vec<AssetGuardStep>) {
+        for op in GuardedChange.values() { out.push(.Operation(op)) }
+        for input in GuardedInput.values() { out.push(.Edit(input)) }
+    }
+    fn step(_m: Self,s: AssetGuardCase,a: AssetGuardStep) -> Option<AssetGuardCase> {
+        let next = s
+        match a { .Operation(op) => next.operation = op, .Edit(v) => next.input = v }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AssetGuardCase,mut failures: Vec<verify.FailureId>) {
+        if !(asset_guards(s) ?? false) { failures.push(verify.FailureId.invariant("AssetGuards",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: receipt, transfer and substitution require current site authority, evidence and both revisions" {
+    let spec = verify.spec<AssetGuardModel,AssetGuardCase,AssetGuardStep>(AssetGuardModel {})
+    let run = spec.try_explore(.{ name:"AssetGuards",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 33 && run.space.generated_edges() == 462
+}

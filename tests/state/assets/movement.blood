@@ -1,0 +1,147 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show)
+priv enum UnitPlace { Stock, Assigned, Installed, Active, RepairInstalled, RepairActive, Vendor, Retired, Disposed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum UnitStep {
+    Transfer, Assign, Install, Activate, Deactivate, StartMaintenance, CompleteMaintenance,
+    ReturnToStock, SendRma, ReceiveRma, Retire, Dispose, Swap
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct UnitCheck {
+    priv place: UnitPlace = .Stock
+    priv broken: bool = false
+}
+
+@derive(Copy)
+priv struct UnitModel {}
+
+impl verify.Named<UnitStep> for UnitModel {
+    fn action_name(_m: Self,a: UnitStep) -> str { std.text.show(a) }
+}
+
+priv fn expected_place(p: UnitPlace) -> str {
+    match p {
+        .Stock => "IN_STOCK"
+        .Assigned => "ASSIGNED"
+        .Installed => "INSTALLED"
+        .Active => "IN_SERVICE"
+        .RepairInstalled | .RepairActive => "MAINTENANCE"
+        .Vendor => "RMA"
+        .Retired => "RETIRED"
+        .Disposed => "DISPOSED"
+    }
+}
+
+priv fn place_steps(p: UnitPlace) -> Vec<str> {
+    match p {
+        .Stock => []
+        .Assigned => ["ASSIGN"]
+        .Installed => ["INSTALL"]
+        .Active => ["INSTALL","ACTIVATE"]
+        .RepairInstalled => ["INSTALL","START_MAINTENANCE"]
+        .RepairActive => ["INSTALL","ACTIVATE","START_MAINTENANCE"]
+        .Vendor => ["SEND_RMA"]
+        .Retired => ["RETIRE"]
+        .Disposed => ["RETIRE","DISPOSE"]
+    }
+}
+
+/// Specify the graph by the starting phase. The command dispatches by action.
+priv fn next_place(p: UnitPlace,a: UnitStep) -> Option<UnitPlace> {
+    match p {
+        .Stock => match a {
+            .Transfer => .Some(.Stock)
+            .Assign => .Some(.Assigned)
+            .Install => .Some(.Installed)
+            .SendRma => .Some(.Vendor)
+            .Retire => .Some(.Retired)
+            _ => .None
+        }
+        .Assigned => match a {
+            .Install => .Some(.Installed)
+            .ReturnToStock => .Some(.Stock)
+            _ => .None
+        }
+        .Installed => match a {
+            .Activate => .Some(.Active)
+            .StartMaintenance => .Some(.RepairInstalled)
+            .ReturnToStock | .Swap => .Some(.Stock)
+            _ => .None
+        }
+        .Active => match a {
+            .Deactivate => .Some(.Installed)
+            .StartMaintenance => .Some(.RepairActive)
+            .Swap => .Some(.Stock)
+            _ => .None
+        }
+        .RepairInstalled | .RepairActive => match a {
+            .CompleteMaintenance => .Some(if p == .RepairActive { .Active } else { .Installed })
+            .Swap => .Some(.Stock)
+            _ => .None
+        }
+        .Vendor => match a { .ReceiveRma => .Some(.Stock), .Retire => .Some(.Retired), _ => .None }
+        .Retired => if a == .Dispose { .Some(.Disposed) } else { .None }
+        .Disposed => .None
+    }
+}
+
+priv fn move_checked(p: UnitPlace,a: UnitStep,next: Option<UnitPlace>) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let other = site_fixture(mut t,"","south")?
+    let pair = stock_pair(mut t,site)?
+    let item = pair[0].clone()
+    for name in place_steps(p) { item = asset_action(mut t,item,name)? }
+    if item.text("status") != expected_place(p) { return false }
+    let cmd = if a == .Swap { "SwapAssets" } else { "TransitionAsset" }
+    let q = if a == .Swap { swap_fixture(item,pair[1])? } else { movement_input(item,field("action",a).require("action")?)? }
+    if a == .Transfer { q.set("target_site_id",other) }
+    q.set("idempotency_key","move")
+    let .Some(target) = next else { return unchanged_asset_failure(mut t,cmd,q,409) }
+    let result = scoped_call(mut t,cmd,q)?
+    let after = result.child(if a == .Swap { "old_asset" } else { "asset" })
+    if after.text("status") != expected_place(target) || after.num("version") != item.num("version")+1 ||
+        after.text("id") != item.text("id") || after.text("site_id") != (if a == .Transfer { other } else { site }) { return false }
+    if a == .Swap {
+        let replacement = result.child("new_asset")
+        let counterpart = unit_history(mut t,replacement)?
+        if counterpart.len() != 2 || counterpart[1].text("swap_id") != result.require("swap_id")? { return false }
+        let state = if p is .Active | .RepairActive { "IN_SERVICE" } else { "INSTALLED" }
+        if replacement.text("status") != state || replacement.text("location") != "Rack 3" ||
+           replacement.text("id") != pair[1].text("id") { return false }
+    }
+    let events = unit_history(mut t,after)?
+    if events.len() != after.num("version") || events.is_empty() { return false }
+    if events[events.len()-1].text("swap_id") != result.text("swap_id") { return false }
+    let evidence = if a == .Swap { "changes/34" } else { "changes/123" }
+    if events[events.len()-1].text("evidence_reference") != evidence { return false }
+    let before = std.json.encode(t.data)
+    let replay = scoped_call(mut t,cmd,q)?
+    replay.ordered() == result.ordered() && std.json.encode(t.data) == before
+}
+
+impl verify.Model<UnitCheck,UnitStep> for UnitModel {
+    fn init(_m: Self,mut out: Vec<UnitCheck>) { out.push(UnitCheck {}) }
+    fn actions(_m: Self,_s: UnitCheck,mut out: Vec<UnitStep>) {
+        for a in UnitStep.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: UnitCheck,a: UnitStep) -> Option<UnitCheck> {
+        let next = next_place(s.place,a)
+        let ok = move_checked(s.place,a,next) ?? false
+        .Some(UnitCheck { place:next ?? s.place,broken:!ok })
+    }
+    fn check(_m: Self,s: UnitCheck,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("AssetLifecycle",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: every lifecycle command either preserves the inventory or commits its expected movement exactly once" {
+    let spec = verify.spec<UnitModel,UnitCheck,UnitStep>(UnitModel {})
+    let run = spec.try_explore(.{ name:"AssetLifecycle",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 9 && run.space.generated_edges() == 117
+}
