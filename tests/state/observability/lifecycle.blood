@@ -1,0 +1,103 @@
+namespace openmsp
+
+priv struct ListenerLifetimeModel {
+    priv passed: Set<ListenerLifetimeCase>
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FirstListener { Api, Metrics }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ListenerLifetimeCase {
+    priv change: FirstListener = .Api
+    priv api_error: bool = false
+    priv metrics_error: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ListenerLifetimeStep { ApiError, MetricsError, Restart, Edit(FirstListener) }
+
+impl verify.Named<ListenerLifetimeStep> for ListenerLifetimeModel {
+    fn action_name(_m: Self,a: ListenerLifetimeStep) -> str { std.text.show(a) }
+}
+
+/// Force either listener to exit first on the real task pool. Its sibling
+/// can count a clean exit only after the supervisor requests cancellation.
+priv layer PairedFixture(calls: std.sync.Atomic<u64>,first: ListenerSide,api_error: bool,metrics_error: bool): RuntimeSockets needs { std.tasks.Tasks } {
+    fn listen(side: ListenerSide,stop: std.tasks.CancelToken) fails { Fault } {
+        if side == first {
+            if stop.is_cancelled() { fail invalid("cancellation leaked across scopes") }
+        } else if !stop.wait_timeout(5000000000) { fail invalid("sibling was not stopped") }
+        let _ = calls.fetch_add(1,.Relaxed)
+        if side == .Application && api_error { fail conflict("API bind") }
+        if side == .Metrics && metrics_error { fail network_failure(.Socket) }
+    }
+}
+priv fn run_listener_case(calls: std.sync.Atomic<u64>,first: ListenerSide,api_error: bool,metrics_error: bool)
+    needs { std.tasks.Tasks } fails { Fault } {
+    provide { PairedFixture(calls,first,api_error,metrics_error) } { supervise_listeners()? }
+}
+
+priv fn checked_pair(s: ListenerLifetimeCase) -> bool needs { std.tasks.Tasks } {
+    let attempts = if s.restart { 2u64 } else { 1u64 }
+    for i in 0..attempts {
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let metrics_first = s.change == .Metrics
+        let api_error = i == 0 && s.api_error
+        let metrics_error = i == 0 && s.metrics_error
+        let first: ListenerSide = if metrics_first { .Metrics } else { .Application }
+        let result = try run_listener_case(calls,first,api_error,metrics_error)
+        if calls.load(.Relaxed) != 2 { return false }
+        if metrics_error {
+            if !(result is .Err(f) && f.status == 502) { return false }
+        } else if api_error {
+            if !(result is .Err(f) && f.status == 409) { return false }
+        } else if result.is_err() { return false }
+    }
+    true
+}
+
+impl verify.Model<ListenerLifetimeCase,ListenerLifetimeStep> for ListenerLifetimeModel {
+    fn init(_m: Self,mut out: Vec<ListenerLifetimeCase>) { out.push(ListenerLifetimeCase {}) }
+    fn actions(_m: Self,_s: ListenerLifetimeCase,mut out: Vec<ListenerLifetimeStep>) {
+        out.push(.ApiError)
+        out.push(.MetricsError)
+        out.push(.Restart)
+        for change in FirstListener.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ListenerLifetimeCase,a: ListenerLifetimeStep) -> Option<ListenerLifetimeCase> {
+        let next = s
+        match a {
+            .ApiError => next.api_error = !s.api_error
+            .MetricsError => next.metrics_error = !s.metrics_error
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: ListenerLifetimeCase,mut errors: Vec<verify.FailureId>) {
+        if !m.passed.contains(s) { errors.push(verify.FailureId.invariant("ListenerLifetime",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: either listener cancels the sibling and both return before the next scope" {
+    let passed = Set.new<ListenerLifetimeCase>()
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        for change in FirstListener.values() {
+            for api_error in [false,true] {
+                for metrics_error in [false,true] {
+                    for restart in [false,true] {
+                        let s = ListenerLifetimeCase { change,api_error,metrics_error,restart }
+                        if checked_pair(s) { let _ = passed.insert(s) }
+                    }
+                }
+            }
+        }
+    }
+    let spec = verify.spec<ListenerLifetimeModel,ListenerLifetimeCase,ListenerLifetimeStep>(ListenerLifetimeModel { passed })
+    let run = spec.try_explore(.{ name:"ListenerLifetime",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 80
+}
