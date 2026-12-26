@@ -77,3 +77,11 @@ Send `site_id` and optionally the current `node_id` when editing. Returns other 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Send `kind` (`RESOURCE` or `SERVICE`) and `definition` with exactly the fields of one register or update command. Keep request metadata on the outer request. Returns the projected status, affected deliveries, monitoring state, `reviewed_at` and `review_token`. To commit, send the original definition fields to the matching write with both review fields and a fresh idempotency key. Refresh the preview after a conflict or after 15 minutes.
+
+## ForecastServiceImpact
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Choose exactly one selector, either `node_ids` (resource or delivery IDs) or `resource_uris` (exact stored monitor resource identifiers). Send 1 to 32 distinct strings. An unknown or suspended node ID fails the request. A URI with no accessible mapped monitor appears in `unmapped`.
+
+Returns `as_of` in UTC epoch seconds, matched `targets`, `unmapped` and potentially affected `deliveries` for one company. Each node includes its site, code, name, kind, version and current and hypothetical capacity bounds in `before` and `after`. Count a delivery once even if it uses several selected targets. A selected delivery also appears in `deliveries`. Read the [forecast limits](../service-map.md#forecast-a-loss) before relying on a result.
