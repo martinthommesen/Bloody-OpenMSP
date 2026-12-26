@@ -42,6 +42,7 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
 | `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |
+| `OPENMSP_SESSIONS_PER_PRINCIPAL` | `serve`, `gateway` | Live sessions for one tenant, actor and role across devices. Defaults to half the global ceiling rounded down, at least 1 and at most 8. Set 1 through the ceiling minus 1. A one-slot process accepts only 1. See [workspace sign-in](workspace.md#use-a-private-local-store). |
 | `OPENMSP_METRICS_TOKEN` | `metrics-gateway` | Separate collector bearer from `generate-key`. Use a dedicated peer, port and credential for each company. |
 | `OPENMSP_TOKEN` | `request` | Required bearer credential provisioned on the gateway. |
 | `OPENMSP_WORKER_KEY_*` | `worker`, `edge` | Per-peer secrets selected by the deployment profile. Use a separate gateway credential for an edge process. See [destination approval](worker.md#approve-a-destination). |

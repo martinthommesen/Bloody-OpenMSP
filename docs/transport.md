@@ -14,7 +14,7 @@ Web → principal → command → tenant transaction
 
 ## Dependencies
 
-Use 64-bit Linux, Blood 0.0.23, Clang 16 or newer and a threaded build of OpenSSL 3.5 or newer in the 3.x series with the default provider, CLI and development libraries. Build and run with the same supported library. The Blood package links `libssl` and `libcrypto`. Treat the native libraries, provider configuration, system clock and host account as trusted. The CLI is also required for fresh certificates in tests. Confirm your installation with `openssl version -a` and `blood test tests/transport --engine native`.
+Choose a [native development host](development.md). Use Blood 0.0.23, Clang 16 or newer and a threaded build of OpenSSL 3.5 or newer in the 3.x series with the default provider, CLI and development libraries. Build and run with the same supported library. The Blood package links `libssl` and `libcrypto`. Treat the native libraries, provider configuration, system clock and host account as trusted. The CLI is also required for fresh certificates in tests. Confirm your installation with `openssl version -a` and `blood test tests/transport --engine native`.
 
 The pinned Blood TLS library lacks the required algorithms. [The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. Blood owns configuration, checks, socket I/O and the HTTP codec. OpenSSL handles TLS and certificate verification. Every worker has its own context and each connection has a single owner. Follow [OpenSSL's threading rules](https://docs.openssl.org/3.5/man7/openssl-threads/) when changing the binding.
 

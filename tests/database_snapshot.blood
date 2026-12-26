@@ -16,10 +16,57 @@ priv fn read_generation(mut db: bsqlite.Database,id: str) -> u64
     read_partition(mut db,STORE_TEST_KEY,id)?.get("record","example")?.read<u64>("version")?
 }
 
+/// Hosts with an exclusive writer lease serialize reads and commits. A
+/// blocked writer retries only after the reader has released its handle.
+priv fn serial_write(path: str,key: std.crypto.SipKey,generation: u64,rollback: bool)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let db = bsqlite.Database.open_rw_with_key(path,key)?
+    defer bsqlite.Database.close(move db)
+    if generation == 1 { let _ = db.exec("CREATE TABLE tenants (id TEXT PRIMARY KEY, state TEXT NOT NULL)")? }
+    save_generation(mut db,generation,rollback)?
+}
+
+priv fn expecting_contention(path: str,key: std.crypto.SipKey,rollback: bool)
+    -> bool needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    serial_write(path,key,2,rollback) catch {
+        bsqlite.Error.Busy => return true
+        _ => fail conflict("unexpected serial writer failure")
+    }
+    false
+}
+
+priv fn serial_snapshot(path: str,order: Vec<str>,when: u64,rollback: bool)
+    -> bool needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    serial_write(path,key,1,false)?
+    if when == 0 { serial_write(path,key,2,rollback)? }
+    {
+        let reader = bsqlite.Database.open_with_key(path,key)?
+        defer bsqlite.Database.close(move reader)
+        begin_partition_access(mut reader,false,true)?
+        let expected: u64 = if when == 0 && !rollback { 2 } else { 1 }
+        for i in 0..(order.len()+1) {
+            if when == i+1 {
+                if !expecting_contention(path,key,rollback)? { return false }
+            }
+            if i < order.len() && read_generation(mut reader,order[i])? != expected { return false }
+        }
+        let _ = reader.exec("COMMIT")?
+    }
+    if when > 0 { serial_write(path,key,2,rollback)? }
+    let next = bsqlite.Database.open_with_key(path,key)?
+    defer bsqlite.Database.close(move next)
+    for id in order {
+        if read_generation(mut next,id)? != (if rollback { 1u64 } else { 2 }) { return false }
+    }
+    true
+}
+
 /// A real second connection atomically publishes three encrypted rows.
 /// Check both the reader in flight and what a fresh command will see.
 priv fn command_snapshot(path: str,order: Vec<str>,when: u64,rollback: bool)
     -> bool needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    if std.os.windows() { return serial_snapshot(path,order,when,rollback)? }
     let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
     let writer = bsqlite.Database.open_rw_with_key(path,key)?
     defer bsqlite.Database.close(move writer)
@@ -47,5 +94,6 @@ test "a directory change cannot split a command between tenant and peer generati
         let dir = std.r#test.TempDir.with_prefix("msp-read")?
         defer dir.close_quiet()
         assert command_snapshot(dir.join("shared.db")?,["acme","_provider","west"],2,false)?
+        assert serial_snapshot(dir.join("serial.db")?,["west","_provider","acme"],3,true)?
     }
 }

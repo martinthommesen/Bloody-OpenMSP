@@ -1,0 +1,111 @@
+namespace workflows
+
+priv fn project_root(root: str) -> bool {
+    let path = std.path.OsPath.from_str(root)
+    path.is_absolute() && !path.has_nul()
+}
+
+priv fn windows_root() -> str needs { std.sys.Env } fails { SetupError } {
+    let root = std.os.env("SystemRoot") ?? std.os.env("SYSTEMROOT") ?? fail SetupError.Project
+    if !project_root(root) { fail .Project }
+    root
+}
+
+// Resolve Git before changing directory. The child receives only host
+// essentials and cannot inherit GIT_DIR, GIT_WORK_TREE or custom config.
+priv fn git(root: str,arguments: Vec<str>) -> str needs { std.sys.Process,std.sys.Env,std.sys.Fs } fails { SetupError } {
+    let cmd = std.sys.command("git")
+    cmd.env = .Some(["PATH=/usr/bin:/bin","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=/dev/null"])
+    if std.os.windows() {
+        let win = windows_root()?
+        cmd.program = std.sys.which("git.exe",.BinaryOnly) ?? fail SetupError.Project
+        if !project_root(cmd.program) { fail .Project }
+        cmd.env = .Some(["SystemRoot=$win","PATH=$win\\System32;$win","HOME=$root","GIT_CONFIG_NOSYSTEM=1","GIT_CONFIG_GLOBAL=NUL"])
+    }
+    for arg in arguments { std.sys.arg(mut cmd,arg) }
+    std.sys.in_dir(mut cmd,root)
+    cmd.timeout_ns = 5000000000
+    (std.sys.Process.run(cmd) ?? fail SetupError.Project).stdout.trim()
+}
+
+priv fn windows_acl(path: str,args: Vec<str>) needs { std.sys.Env,std.sys.Process } fails { SetupError } {
+    let win = windows_root()?
+    let command = std.sys.command("$win\\System32\\icacls.exe")
+    std.sys.arg(mut command,path.replace("/","\\"))
+    for arg in args { std.sys.arg(mut command,arg) }
+    command.timeout_ns = 5000000000
+    let _ = std.sys.Process.run(command) ?? fail SetupError.Unsafe
+}
+
+priv layer Worktree: Checkout needs { std.sys.Process,std.sys.Env,std.sys.Fs } {
+    fn metadata(root: str) -> str fails { SetupError } {
+        let top = git(root,["rev-parse","--show-toplevel"])?
+        // Git and the host may differ in drive casing, separators or the
+        // spelling of a short temp path. Require the same directory object.
+        if !project_root(top) { fail .Project }
+        let wanted = std.sys.Fs.stat(root) ?? fail SetupError.Project
+        let found = std.sys.Fs.stat(top) ?? fail SetupError.Project
+        if wanted.kind != .Dir || found.kind != .Dir || wanted.file_id().is_none() ||
+            wanted.file_id() != found.file_id() { fail .Project }
+        let metadata = git(root,["rev-parse","--absolute-git-dir"])?
+        if !project_root(metadata) { fail .Project }
+        std.sys.Fs.resolve(metadata) ?? fail SetupError.Project
+    }
+    fn require_ignored(root: str) fails { SetupError } {
+        let _ = git(root,["check-ignore","-q","--",".env"])?
+    }
+    fn protect(lock: str) fails { SetupError } {
+        if std.os.windows() {
+            // Explicit entries can survive disabling inheritance. Reset
+            // the empty file first and check the final DACL before writing.
+            windows_acl(lock,["/reset","/Q"])?
+            windows_acl(lock,["/grant:r","*S-1-3-4:F","/Q"])?
+            windows_acl(lock,["/inheritance:r","/Q"])?
+            if !owner_only(saved_rule(lock)?) { fail .Unsafe }
+        }
+    }
+}
+
+// icacls /save emits a UTF-16LE name followed by an ASCII SDDL rule.
+// Ignore the local spelling of the path, then reject extra or malformed rules.
+priv fn acl_rule(bytes: [u8]) -> str fails { SetupError } {
+    if bytes.len % 2 != 0 { fail .Unsafe }
+    let past_name = false
+    let rule = std.bytes.Bytes.new()
+    for i in 0..(bytes.len/2) {
+        let lo = bytes[2*i]
+        let hi = bytes[2*i+1]
+        if !past_name {
+            if hi == 0 && lo == 10 { past_name = true }
+            continue
+        }
+        if hi != 0 || lo == 0 || lo > 127 { fail .Unsafe }
+        rule.push_byte(lo)
+    }
+    if !past_name { fail .Unsafe }
+    (rule.to_str() ?? fail SetupError.Unsafe).trim()
+}
+
+priv fn owner_only(rule: str) -> bool {
+    let s = rule.replace(";;;S-1-3-4)",";;;OW)")
+    s == "D:P(A;;FA;;;OW)" || s == "D:PAI(A;;FA;;;OW)"
+}
+
+priv fn saved_rule(path: str) -> str needs { std.sys.Fs,std.sys.Env,std.sys.Process } fails { SetupError } {
+    let dir = std.r#test.TempDir.with_prefix("workflows-acl") ?? fail SetupError.Storage
+    defer dir.close_quiet()
+    let saved = dir.join("rule.txt") ?? fail SetupError.Storage
+    windows_acl(path,["/save",saved.replace("/","\\"),"/Q"])?
+    let bytes = std.sys.Fs.read(saved) ?? fail SetupError.Storage
+    acl_rule(bytes.view_of())?
+}
+
+priv fn check_assignment(path: str) needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.test.Asserts } fails { SetupError } {
+    if std.os.windows() {
+        let rule = saved_rule(path)?
+        if !owner_only(rule) { std.r#test.assert_eq_str("owner-only DACL",rule,"D:P(A;;FA;;;OW)") }
+    } else {
+        let info = std.sys.Fs.stat(path) ?? fail SetupError.Storage
+        assert (info.mode & 63u16) == 0
+    }
+}
