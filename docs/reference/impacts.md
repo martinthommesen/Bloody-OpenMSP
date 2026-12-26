@@ -8,7 +8,7 @@ Use the [impact guide](../impacts.md) for status meanings and the evidence neede
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Bind `site_id` and `service_id` at the current `service_version`. Set `expected_version` to zero for the first profile and the current response version thereafter. Supply a boolean `enabled`, integer `recovery_hold_secs` from 0 through 86400 and a single-line `reason`. Returns `response`. An open impact prevents disabling the response. Its recovery interval stays fixed. The server sets `tracking_since` to the enrollment time in Unix seconds and preserves it across edits until tracking stops.
+Send the `review_token` from [PreviewServiceResponse](#previewserviceresponse) with the unchanged proposal. Bind `site_id` and `service_id` at the current `service_version`. Set `expected_version` to zero for the first profile and the current response version thereafter. Supply a boolean `enabled`, integer `recovery_hold_secs` from 0 through 86400 and a single-line `reason`. Returns `response`. An open impact prevents disabling the response. Its recovery interval stays fixed. The server sets `tracking_since` to the enrollment time in Unix seconds and preserves it across edits until tracking stops.
 
 ## ListServiceResponses
 
@@ -69,3 +69,9 @@ As the assigned actor and role, supply `investigation_id`, `expected_version`, `
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Select `bucket` from `ACTIVE`, `ATTENTION`, `UNASSIGNED`, `ASSIGNED`, `MINE`, `CONCLUDED` and `RECOVERED`. Narrow by `site_id`, `service_id`, `impact_id`, `search` or the exact pair `cause_id` and `cause_version`. Use `page` to continue. Returns `items` and pre-pagination `counts` for every bucket. A held action also belongs to its active or recovered group. The assigned queue includes your work. Cause filters match any recorded revision of an impact. The optional `matched_revision` gives the latest matching impact version. Compare it with `version` to distinguish an earlier match. Investigation filters use the original finding. Names and links describe the current directory.
+
+## PreviewServiceResponse
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Send the proposed [monitoring settings](#configureserviceresponse) without a review token. Check `review.response`, `health` and any projected `status`. An active impact retains its `current_hold_secs`. A true `policy_needs_review` warns that an owner must review the policy before automatic responses can resume. Use the returned `review_token` with the same principal and input. No settings or customer actions change.

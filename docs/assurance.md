@@ -6,7 +6,7 @@ A failed carrier takes a payment terminal offline. Another site still has a work
 
 1. Review the [service map](service-map.md), complete [site sign-off](readiness.md) and [enroll the delivery](impacts.md#enroll-a-delivery). Check that every local signal belongs to the signed handover. A dependency at another company site needs a current handover there too.
 2. Identify the duty in the [agreements](agreements.md). Confirm which party owns it, whether automatic cases or notifications are permitted and which customer and supplier clocks apply. Include a service-level clause for a direct alarm where applicable.
-3. As a provider owner call [SetServiceActionPolicy](reference/assurance.md#setserviceactionpolicy). Use the current response and handover versions. For the first configuration set `expected_version` to zero. The example below is the `policy` field for a service where only outages trigger actions.
+3. As a provider owner call [PreviewServiceActionPolicy](reference/assurance.md#previewserviceactionpolicy). Use the current response and handover versions. For the first configuration set `expected_version` to zero. The example below is the `policy` field for a service where only outages trigger actions.
 
 ```json
 {
@@ -21,6 +21,10 @@ A failed carrier takes a payment terminal offline. Another site still has a work
 ```
 
 Choose priorities from 1 to 5. At least one action must be enabled. Both optional flags default to false. Enable `include_impairment` to act on confirmed performance faults too. Enable `require_subscription` for purchased services. Once a delivery has an approved purchase link, losing its last active assignment holds automation even when the policy permits direct support. A new assignment must still match the signed handover.
+
+Check the proposed actions against the delivery, accepted dependencies and current permissions. Call [SetServiceActionPolicy](reference/assurance.md#setserviceactionpolicy) with the same proposal, the returned `review_token` and a fresh idempotency key. Use this sequence for disabling too. Review again on a conflict.
+
+In the workspace, open **Services → Response settings** on a delivery as owner. Choose the duty, actions, priorities and subscription rule. Select **Review policy**. The preview shows direct permissions separately from actions predicted for an actual interruption. A missing permission can prevent one action while allowing the other. Confirm the settings before saving.
 
 Call `AssessServiceImpacts` after changing the policy to evaluate the latest evidence. The worker repeats this check on each tick. To pause new actions, disable the policy. Existing cases, clocks and notices remain in place.
 

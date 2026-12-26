@@ -8,7 +8,7 @@ See [Report a service problem](../support.md) for private support requests and [
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Choose `site_id`, `service_id`, `expected_version` (zero at first), `enabled` and `reason`. When enabling, include the current `response_version`, `handover_version` and the complete [policy](../assurance.md#choose-what-can-happen). Disable with the current settings version and omit those three fields. The next assessment applies the change, including to an ongoing interruption. Returns `settings`.
+Send the `review_token` from [PreviewServiceActionPolicy](#previewserviceactionpolicy) with unchanged fields. Choose `site_id`, `service_id`, `expected_version` (zero at first), `enabled` and `reason`. When enabling, include the current `response_version`, `handover_version` and the complete [policy](../assurance.md#choose-what-can-happen). Disable with the current settings version and omit those three fields. The next assessment applies the change, including to an ongoing interruption. Returns `settings`.
 
 ## GetServiceActionPolicy
 
@@ -69,3 +69,9 @@ An authorized reporter or provider team member supplies `site_id`, `case_id`, `e
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
 Owners, administrators and operators send `site_id`, `case_id`, `expected_version`, `expected_work_version` and the resolution `message` for the customer. Record internal `reason` and `evidence_reference` separately. Both versions must still match. Closes the conversation and resolves the provider incident in one transaction. The supplier commitment continues independently.
+
+## PreviewServiceActionPolicy
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Send the [proposed settings](#setserviceactionpolicy) without a review token. Inspect `review.settings`, including the team, site acceptances and input revisions. When enabling, compare `subscription_ok`, direct service permissions and any projected decision under the current evidence. `would_open` and `would_notify` predict new effects after checking the affected paths and prior actions. The next assessment checks authority again. Returns `review_token` for the same actor, company and proposal. This command creates no policy, case or notice.
