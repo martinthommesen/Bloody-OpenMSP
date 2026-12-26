@@ -179,6 +179,27 @@ Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow/gateways tests/state/shado
 
 An OpenConfig response with the wrong profile revision records a failed poll before the run. Both workers then acquire five aligned intervals from synthetic IETF and OpenConfig sources. The test checks every slot, the two retained histories, independent review, the report after reopening the encrypted database and the audit chain. Both streams still share the Blood evaluator. The [lease model](../tests/state/shadow/enrolled_poll.blood) separately checks disagreement and missing evidence without sending network traffic.
 
+### Compare four monitored ports
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow/gateways/rehearsal.blood tests/state/shadow/grouped.blood --engine native`. The [collector rehearsal](../tests/shadow/gateways/rehearsal.blood) uses one authenticated loopback listener with distinct IETF and OpenConfig paths and credentials. Each device serves ports named east and west. Four leases share two [RESTCONF reads](restconf.md#share-one-device-reading) per round. There are six rounds, five simulated seconds apart.
+
+The devices lose the two ports in opposite orders. The independent reference worker uses a fixed timetable. It submits all four expected conditions together before collection in even rounds and afterwards in odd rounds, then repeats each submission. With two consecutive observations required to change state, the IETF east and OpenConfig west alarms start at 10 seconds and clear at 20 seconds. The other two start at 15 seconds and clear at 25 seconds.
+
+Check all 24 interval pairs against the retained histories. A separate reviewer can confirm the 30-second exercise. The default hour of evidence is still missing. The timetable checks the collector against known outcomes. It does not measure a second vendor’s evaluator or real device latency.
+
+### Repeat at higher port counts
+
+We also ran the collector in separate worker processes against two synthetic loopback peers. Each peer required mutual TLS and a separate bearer. Each returned a YANG JSON snapshot with the same port names as its counterpart. One scheduled switch fault per manufacturer and a shared outage gave each port two distinct impairments. An independent actor reported the expected schedule in one command per round.
+
+| Ports across both peers | Rounds | Interval | Snapshot requests | Timely pairs | History points |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 16 | 7 | 9 seconds | 14 | 112 | 224 |
+| 32 | 7 | 12 seconds | 28 | 224 | 448 |
+
+Each port supplied a state and a traffic counter. Only state triggered an alarm. The two runs matched all 32 and 64 expected impairment and recovery cycles respectively. After restarting the service, we paged through every history, checked the stored verdict and verified the encrypted stores. Neither short run meets the default hour of coverage.
+
+For a separate duration check, we collected one port per peer every 30 seconds for an hour. The reference process ran roughly six seconds after each scheduled poll. The report matched all 240 intervals, eight impairments and eight recoveries with at most seven seconds of observation skew. Earlier candidate receipts count as zero lag. This staggered run tests cadence and coverage. Measure simultaneous receipt timing separately.
+
 ## Verify the rules
 
 Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
@@ -189,6 +210,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | MonitoringCriteria | Eight criteria forms across two roles and two pages. Reject unexpected filters, preserve valid time windows and enforce staff access. | 32 | 320 |
 | ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
+| GroupedOutcomes | All combinations of four port outcomes. A missing reading on either side makes the run insufficient while a missed alarm stays visible on the affected port. | 256 | 4,096 |
 | ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
 | ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
