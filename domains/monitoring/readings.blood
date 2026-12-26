@@ -57,7 +57,20 @@ priv struct MonitorUpdate {
     priv duplicate: bool
 }
 
-priv fn write_measurements(mut t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> MonitorUpdate fails { Fault } {
+priv struct PendingPoint {
+    priv index: u64
+    priv series: Doc
+    priv update: openmsp.telemetry.Update
+}
+
+priv struct PendingSnapshot {
+    priv at: u64
+    priv points: Vec<PendingPoint> = []
+}
+
+/// Stage all metrics for one source without touching the transaction. A
+/// malformed last metric cannot leak earlier readings into a poll sweep.
+priv fn stage_measurements(t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> PendingSnapshot fails { Fault } {
     let id = monitor.require("id")?
     let site = t.get("site",monitor.require("site_id")?)?
     let resumed = site.time("resumed_at")?
@@ -66,9 +79,7 @@ priv fn write_measurements(mut t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> M
         fail conflict("observation predates the active collection window")
     }
     let samples = measured_values(q,p)?
-    let raised: u64 = 0
-    let cleared: u64 = 0
-    let duplicates: u64 = 0
+    let pending = PendingSnapshot { at }
     for i in 0..samples.len() {
         let measure = p.measures[i]
         let sid = stream_id(id,monitor.num("version"),measure.key)
@@ -77,10 +88,23 @@ priv fn write_measurements(mut t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> M
         let sample = samples[i]
         sample.collection_epoch = resumed
         let update = openmsp.telemetry.observe(mut state,sample,t.now) catch { e => fail sample_error(e) }
-        if update.transition == .Duplicate { duplicates += 1; continue }
-        capture_shadow_metric(mut t,monitor,measure.key,shadow_reading(at,update))?
+        if update.transition == .Duplicate { continue }
         row.put("state",state)
-        let _ = t.save("series",sid,row)
+        pending.points.push(PendingPoint { index:i,series:row,update })
+    }
+    if !pending.points.is_empty() && pending.points.len() != samples.len() { fail conflict("incomplete snapshot replay") }
+    pending
+}
+
+priv fn apply_measurements(mut t: Tx,monitor: Doc,p: MonitorProfile,pending: PendingSnapshot) -> MonitorUpdate fails { Fault } {
+    let id = monitor.require("id")?
+    let raised = 0u64
+    let cleared = 0u64
+    for point in pending.points {
+        let measure = p.measures[point.index]
+        let update = point.update
+        capture_shadow_metric(mut t,monitor,measure.key,shadow_reading(pending.at,update))?
+        let _ = t.save("series",point.series.require("id")?,point.series)
         match update.transition {
             .Raised => {
                 open_metric_alert(mut t,monitor,measure,update.status)?
@@ -93,8 +117,12 @@ priv fn write_measurements(mut t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> M
             .Unchanged | .Duplicate => {}
         }
     }
-    if duplicates > 0 && duplicates != samples.len() { fail conflict("incomplete snapshot replay") }
-    MonitorUpdate { monitor_id:id,raised,cleared,samples:samples.len()-duplicates,duplicate:duplicates > 0 }
+    MonitorUpdate { monitor_id:id,raised,cleared,samples:pending.points.len(),duplicate:pending.points.is_empty() }
+}
+
+priv fn write_measurements(mut t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> MonitorUpdate fails { Fault } {
+    let pending = stage_measurements(t,monitor,p,q)?
+    apply_measurements(mut t,monitor,p,pending)?
 }
 
 /// A complete outage may fit between two duty cycles. Capture evidence

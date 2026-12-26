@@ -24,28 +24,47 @@ priv fn current_poll_binding(t: Tx,route: PollContract,selector: PollBinding) ->
     .Some(PollTarget { source:move row,interval_secs:interval })
 }
 
-/// Compare deadlines across the full approved set. A repeatedly failing
-/// early entry in the deployment file must not starve later feeds.
-priv fn claim_poll(mut t: Tx,route: PollContract,q: Doc) -> Doc fails { Fault } {
-    service_input(q,route.bindings)?
+priv struct DueSource {
+    priv row: Doc
+    priv due: u64
+    priv order: u64
+}
+
+priv struct PollSelection {
+    priv unavailable: u64 = 0
+    priv eligible: Vec<DueSource> = []
+}
+
+/// Rank by due time first. Ties keep the deployment's declared order.
+/// A failing early entry cannot starve later feeds.
+priv fn due_sources(t: Tx,route: PollContract,q: Doc) -> PollSelection fails { Fault } {
     let bindings = q.read<Vec<PollBinding>>(route.bindings)?
     if bindings.is_empty() || bindings.len() > 128 { fail invalid("supply one to 128 ${route.bindings}") }
-    let selected = Doc {}
-    let unavailable: u64 = 0
-    let earliest = t.now
+    let result = PollSelection {}
     let seen = Set.new<str>()
-    for entry in bindings {
+    for i in 0..bindings.len() {
+        let entry = bindings[i]
         if !safe_segment(entry.id) || entry.version == 0 || !seen.insert(entry.id.clone()) { fail invalid("invalid feed binding") }
-        let .Some(target) = current_poll_binding(t,route,entry)? else { unavailable += 1; continue }
+        let .Some(target) = current_poll_binding(t,route,entry)? else { result.unavailable += 1; continue }
         let state = poll_state(t,route,target.source)?
         let due = if state.expires_at > 0 { state.expires_at } else { state.next_poll_at }
-        if due > earliest || (due == earliest && selected.has("id")) { continue }
-        earliest = due
-        selected = target.source.clone()
+        if due <= t.now { result.eligible.push(DueSource { row:target.source,due,order:i }) }
     }
-    let result = field("unavailable",unavailable)
-    result.toggle("idle",!selected.has("id"))
-    if !selected.has("id") { return result }
+    result.eligible.sort_by { a,b => if a.due != b.due { a.due.cmp(b.due) } else { a.order.cmp(b.order) } }
+    result
+}
+
+priv fn claim_poll(mut t: Tx,route: PollContract,q: Doc) -> Doc fails { Fault } {
+    service_input(q,route.bindings)?
+    let choice = due_sources(t,route,q)?
+    let reply = if choice.eligible.is_empty() { Doc {} } else { lease_poll(mut t,route,choice.eligible[0].row)? }
+    reply.toggle("idle",choice.eligible.is_empty())
+    reply.number("unavailable",choice.unavailable)
+    reply
+}
+
+priv fn lease_poll(mut t: Tx,route: PollContract,selected: Doc) -> Doc fails { Fault } {
+    let result = Doc {}
     let id = selected.require("id")?
     let state = poll_state(t,route,selected)?
     if state.expires_at != 0 { state.consecutive_failures += 1 }
