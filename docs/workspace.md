@@ -130,7 +130,8 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 | --- | --- |
 | Owner | Select or create an organization. The wildcard binding is exclusive to this role. |
 | Admin | Work queue, sites and organization management, including audit and integrations |
-| Operator and client | Work queue, authorized sites, guided help, service catalog, knowledge, approvals and operations. Provider-only notes remain private to provider staff. |
+| Operator | Work queue, service operations, raw alerts, monitoring, inventory, impact response and support |
+| Client | Company overview, shared work, authorized sites, guided help, catalog, knowledge, approvals and paging for visible work. Raw equipment alarms and provider notes stay private. |
 | Requester | Own requests, authorized sites, guided help, available catalog offerings and public knowledge |
 | Auditor | Read-only audit history, batch proofs and monthly statements |
 | Worker, edge and SCIM | No interactive sign-in |
