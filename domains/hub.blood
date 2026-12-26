@@ -1,137 +1,48 @@
 namespace openmsp
 
-priv fn event_api(kind: str, row: Doc) -> str {
-    // Company-wide callbacks have no site grants.
-    if kind == "work_item" && (row.has("site_order_id") || row.has("service_case_id")) { return "" }
-    match kind {
-        "work_item" => event_topic(.Work,row.text("kind"))
-        "alarm" => event_topic(.Alarms)
-        "statement" => event_topic(.Usage)
-        "node" => event_topic(.Nodes,row.text("sid_layer"))
-        "assertion" => event_topic(.Nodes,row.text("subject_layer"))
-        _ => ""
+priv fn list_webhook_deliveries(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let rows: Vec<Doc> = []
+    for item in t.all("delivery") {
+        if item.has("notice_id") || !matches(item,q,"subscription_id status") { continue }
+        rows.push(item.only("id subscription_id page_id jetstream_seq attempt_count status last_http_status next_attempt_at"))
     }
+    page("deliveries",rows,q)?
 }
 
-priv fn query_params(raw: str) -> Doc fails { Fault } {
-    let out = Doc {}
-    if raw.is_empty() { return out }
-    let pairs = http.parse_query_pairs(raw) ?? fail invalid("invalid query string")
-    for pair in pairs {
-        let (k, v) = pair
-        if out.has(k) { fail invalid("duplicate parameter $k") }
-        out.set(k, v)
-    }
-    out
-}
-
-/// Fan out only domain changes observed before the outbox pass. Delivery
-/// bookkeeping cannot recursively enqueue itself.
-priv fn outbox(mut t: Tx, from: u64) fails { Fault } {
-    let subscriptions = t.all("subscription")
-    if subscriptions.is_empty() { return }
-    let end = t.data.journal.len()
-    for i in from..end {
-        let entry = t.data.journal[i].clone()
-        if entry.change.deleted { continue }
-        let row = t.get(entry.change.collection,entry.change.entity_id) ?? continue
-        enqueue_event(mut t,subscriptions,entry,row)?
-    }
-}
-
-/// Deletion removes the row before the outbox pass. Capture only the
-/// external identifier, never the private provider reference or lease.
-priv fn remove_service_link(mut t: Tx, target: str) fails { Fault } {
-    let removed = t.get("node",target)?.only("tenant_id sid_layer sid_uri")
-    removed.toggle("deleted",true)
-    t.delete("node",target)?
-    let entry = t.data.journal[t.data.journal.len() - 1].clone()
-    let subscriptions = t.all("subscription")
-    enqueue_event(mut t,subscriptions,entry,removed)?
-}
-
-priv fn enqueue_event(mut t: Tx,subscriptions: Vec<Doc>,entry: Entry,row: Doc) fails { Fault } {
-    let c = entry.change
-    let code = event_api(c.collection, row)
-    if code.is_empty() { return }
-    let event = event_code(event_for(c,row))
-    let body = field("eventType", event)
-    body.set("eventId", entry.hash)
-    body.set("eventTime", stamp(t.now))
-    body.put("event", row)
-    let payload = std.json.encode(body)
-    for s in subscriptions {
-        if !s.flag("active") || s.text("tmf_api_code") != code { continue }
-        let filter = s.child("filter")
-        if filter.has("eventType") && filter.text("eventType") != event { continue }
-        if filter.has("contains") && !std.text.lower(payload).contains(std.text.lower(filter.text("contains"))) { continue }
-        let _ = enqueue_delivery(mut t,s.require("id")?,c.tenant_seq,payload)?
-    }
-}
-
-priv fn hub(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let id = q.text("subscription_id")
-    if t.op == .ClaimDelivery {
-        let (ids,unavailable) = allowed_routes(t,q,.Event)?
-        let result = claim_delivery(mut t,ids,q.has("destinations"))?
-        result.number("unavailable",unavailable)
-        return result
-    }
-    if t.op == .CompleteDelivery { return complete_delivery(mut t,q)? }
-    if t.op == .RegisterHubSubscription {
-        let url = q.require("callback_url")?
-        let _ = destination_url(url)?
-        let code = q.require("tmf_api_code")?
-        if !supports_hub(code) { fail invalid("unknown event API") }
-        if q.has("query") { fail invalid("Use query_filter on RegisterHubSubscription.") }
-        let raw = if q.has("query_filter") { q.read<str>("query_filter")? } else { "" }
-        let filter = query_params(raw)?
-        if !raw.is_empty() && filter.fields.is_empty() { fail invalid("Supply eventType or contains.") }
-        for k in filter.fields.keys_view() { if !among(k, "eventType contains") || filter.text(k).is_empty() { fail invalid("invalid event filter") } }
-        check_reference(q,"hmac_secret_ref_uri",t.tenant)?
-        let row = q.only("query_filter hmac_secret_ref_uri")
-        row.set("tmf_api_code",code)
-        row.set("callback_url",url)
-        row.put("filter", filter)
-        row.put("delivery_policy",delivery_policy(q)?)
-        row.toggle("active", true)
-        return field("subscription", t.add("subscription", row))
-    }
-    if t.op == .ListHubSubscriptions {
-        let code = if q.has("tmf_api_code") { q.require("tmf_api_code")? } else { "" }
-        let rows = t.all("subscription").filter { s =>
-            !s.has("paging_team_id") && !s.has("notice_scope") && s.flag("active") && (code.is_empty() || s.text("tmf_api_code") == code)
-        }
-        return page("subscriptions",rows,q)?
-    }
-    if t.op == .ListWebhookDeliveries {
-        let rows: Vec<Doc> = []
-        for d in t.all("delivery") {
-            if !d.has("notice_id") && matches(d, q, "subscription_id status") {
-                rows.push(d.only("id subscription_id page_id jetstream_seq attempt_count status last_http_status next_attempt_at"))
-            }
-        }
-        return page("deliveries", rows, q)?
-    }
-    let s = t.get("subscription", id)?
-    if s.has("notice_scope") || (s.has("paging_team_id") && t.op != .ReplayDeadLetterDeliveries) { fail missing("subscription") }
-    if t.op == .GetHubSubscription { return field("subscription", s) }
-    if q.has("expected_version") { s.check_version(q)? }
-    if t.op == .UnregisterHubSubscription {
-        s.toggle("active", false)
-        let _ = t.save("subscription", id, s)
-        retire_undeliverable(mut t,id)?
-        return Doc {}
-    }
-    if !s.flag("active") { fail conflict("inactive subscription") }
-    let n: u64 = 0
-    for d in t.all("delivery") {
-        if d.read<DeliveryStatus>("status")? != .DeadLetter || d.text("subscription_id") != id { continue }
-        if d.has("page_id") && !current_notice(t,d) { cancel_delivery(mut t,d)?; continue }
-        let row = d.clone()
+priv fn replay_deliveries(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let route = hub_route(t,q)?
+    if !route.flag("active") { fail conflict("inactive subscription") }
+    let id = route.require("id")?
+    let count: u64 = 0
+    for item in t.all("delivery") {
+        if item.text("subscription_id") != id || item.read<DeliveryStatus>("status")? != .DeadLetter { continue }
+        if discard_old_page(mut t,item)? { continue }
+        let row = item.clone()
         requeue_delivery(mut row,t.now)
-        let _ = t.save("delivery", row.text("id"), row)
-        n += 1
+        let _ = t.save("delivery",row.text("id"),row)
+        count += 1
     }
-    field("requeued_count", n)
+    field("requeued_count",count)
+}
+
+priv fn hub(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        .RegisterHubSubscription => register_hub(mut t,q)?
+        .GetHubSubscription => field("subscription",hub_route(t,q)?)
+        .ListHubSubscriptions => {
+            let code = if q.has("tmf_api_code") { q.require("tmf_api_code")? } else { "" }
+            page("subscriptions",hub_subscriptions(t,code),q)?
+        }
+        .UnregisterHubSubscription => retire_hub(mut t,q)?
+        .ListWebhookDeliveries => list_webhook_deliveries(t,q)?
+        .ReplayDeadLetterDeliveries => replay_deliveries(mut t,q)?
+        .ClaimDelivery => {
+            let (ids,unavailable) = allowed_routes(t,q,.Event)?
+            let result = claim_delivery(mut t,ids,q.has("destinations"))?
+            result.number("unavailable",unavailable)
+            result
+        }
+        .CompleteDelivery => complete_delivery(mut t,q)?
+        _ => fail invalid("unsupported event hub operation")
+    }
 }

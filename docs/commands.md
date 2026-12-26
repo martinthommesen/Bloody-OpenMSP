@@ -63,17 +63,34 @@ With no ID, the slug selects the row. An unknown slug creates a department only 
 
 ## Trace a request
 
+Suppose a customer retries [CreateWorkItem](reference/workspace.md#createworkitem) after losing the first response. Should the second call reach the code that inserts a ticket? Start with the [ticket in the quick start](../README.md#try-a-private-local-database). Use the same company, identity, body and idempotency key on both calls.
+
 ```text
-argument or URL segment → Operation.from_wire
-                              ↓
-                     Operation.route
-                              ↓
-              resolve_scope → transact
-                              ↓
-                      execute → handle → domain
+transact
+  Operation.route → resolve_scope → open writer transaction
+  authorize_command → load zones and the requested receipt page
+  execute_authorized
+    matching receipt → replay_result → check current visibility
+    first submission → handle → operations → create_work → outbox
+  commit
 ```
 
-The [WireName derive](../kernel/wire_name.blood) emits exact matches for the declared identifiers at compile time. [Operation](../kernel/operation.blood) uses Blood's `std.Variants` to enumerate them. Internal callers pass an enum value. This lets the compiler catch misspelled or removed commands across the application. Use `blood show openmsp.Operation.route`, `blood show --callers openmsp.execute` and `blood map --outline --sig domains/work.blood` to follow the boundary.
+1. Locate `CreateWorkItem` in the [route table](../kernel/routes.blood). The [wire name](../kernel/wire_name.blood) comes from the [typed operation](../kernel/operation.blood). The route selects the company's partition, the operations domain and the replay policy. A valid name alone grants no access.
+2. Follow [transact](../adapters/database.blood) into [authorize_command](../application/authorization.blood). It checks the caller against the loaded records and returns an `AuthorizedCommand`. [execute_authorized](../application/command.blood) consumes this plan once. Use the caller list below to find both the database path and the in-memory `execute` entry point.
+3. On the first call, [handle](../application/dispatch.blood) dispatches to [operations](../domains/work.blood). Ticket creation, any queued notifications and the saved reply must all commit together. On the retry, a different fingerprint returns a conflict. A matching receipt goes through [check_work_retry](../application/receipts.blood) before it can return the saved reply. Neither retry inserts another ticket.
+
+Run these commands from the checkout root in Bash or PowerShell after [setup](development.md#build-and-test). Use the signature to check ownership and effects, then follow the callers and the domain outline.
+
+```sh
+blood show --sig openmsp.execute_authorized
+blood show --callers openmsp.execute_authorized
+blood map --outline --sig domains/work.blood
+blood test tests/work.blood --list
+blood test tests/work.blood
+blood test tests/state/workspace.blood --engine native
+```
+
+The list shows a generated priority test that needs the VM. The first test run chooses an engine for each case. The native [workspace model](../tests/state/workspace.blood) then exercises form retries, stale edits and role changes with a real temporary store. Use the [verification guide](verification.md) to reproduce failures.
 
 ## Add one command
 

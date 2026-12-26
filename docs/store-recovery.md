@@ -8,18 +8,36 @@ Use the [private local database](../README.md#try-a-private-local-database) for 
 
 1. Stop writers, including scheduled workers. Take a consistent SQLite backup using your backup tool. A file copy is safe only after all connections close and all journal files have been accounted for.
 2. While writers remain stopped, run `./openmsp verify-store` against the original. Require exit status zero. Retain the `snapshot_id` from the JSON result with a trusted off-host record of the backup, time and executable version. Protect that record against modification and deletion independently of the database.
-3. Check the restored copy in a separate private directory. Pass the trusted ID as 64 lowercase hexadecimal characters. This example reads the ID from an environment variable and requires an explicit copy path.
+3. Check the restored copy in a separate private directory. Set `RESTORED_DB` to its path and `TRUSTED_ID` to the separately recorded snapshot ID. Use all 64 lowercase hexadecimal characters. Keep the original `OPENMSP_SECRET` in this shell. The examples below select the restored copy for this check only.
+
+In Bash, use a temporary environment assignment.
 
 ```sh
 OPENMSP_DB="${RESTORED_DB:?set the restored path}" \
   ./openmsp verify-store --expect "${TRUSTED_ID:?set the original snapshot ID}"
 ```
 
+In PowerShell 7.4 or newer, restore the original selection even when verification fails.
+
+```powershell
+if ([string]::IsNullOrWhiteSpace($env:RESTORED_DB) -or $env:TRUSTED_ID -cnotmatch '^[0-9a-f]{64}$') {
+  throw 'Set RESTORED_DB and the trusted snapshot ID first'
+}
+$original = $env:OPENMSP_DB
+try {
+  $env:OPENMSP_DB = $env:RESTORED_DB
+  .\openmsp.exe verify-store --expect $env:TRUSTED_ID
+  if ($LASTEXITCODE -ne 0) { throw 'Store verification failed' }
+} finally {
+  $env:OPENMSP_DB = $original
+}
+```
+
 A later write can change the ID. Running the first inspection against the restored copy cannot establish which backup it came from. An older complete database and a store missing a whole company partition can be internally consistent. An independently saved ID detects both changes.
 
 ## Interpret the result
 
-A successful check returns only aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
+A successful check returns the [format](store-formats.md), aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
 
 [Verification](../adapters/database/verification.blood) checks all of the following in one read transaction.
 

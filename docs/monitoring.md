@@ -151,6 +151,8 @@ For a `POLL` monitor, `profile.poll_timing` controls the interval between succes
 
 For a 30-second interval, suppose the worker first claims at 12:00:00 and completes at 12:00:04. Fixed rate makes the next read due at 12:00:30. Fixed delay makes it due at 12:00:34. If the next fixed-rate report only completes at 12:01:02, the next claim waits until 12:01:30. There is no backfill. Late completion can leave less than a full interval before a scheduled tick.
 
+The clock belongs to the monitor. Suppose two groups start at 12:00:00 and 12:00:02 with a 15-second fixed rate. If a worker starts at 12:00:15 and finishes its first group before 12:00:17, it sees no more due work. A [continuous worker](worker.md#poll-several-monitors-at-once) collects the second group on a later cycle. Compare each monitor's `poll.next_poll_at` with the actual claim time before treating a difference in cycle counts as a missing reading.
+
 An explicit failure starts backoff at completion in either mode. The retry deadline starts the new fixed-rate schedule after recovery. Reopening the store keeps the saved deadline. Changing the monitor or site revision starts a fresh schedule. Hardware discovery and observed links always wait a full interval after completion.
 
 The schedule is best effort. Worker sleep, queue length, storage contention and peer response time add latency. Size the freshness window accordingly. Separate independent queues when a slow peer might delay another site's checks. Run `blood test tests/worker/feed_network.blood tests/state/collector.blood --engine native` for the loopback supplier and lease scenarios. The native test creates disposable server and client identities without using a live supplier.

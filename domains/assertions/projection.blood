@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv struct Graph {
+    priv nodes: Map<str, Doc> = Map.new()
+    priv edges: Vec<Doc> = []
+}
+
+@derive(Eq,Hash)
+priv struct FactKey {
+    priv subject: str
+    priv predicate: str
+    priv target: str
+}
+
+@derive(Eq,Hash)
+priv struct SourceFact {
+    priv fact: FactKey
+    priv binding: str
+}
+
+@derive(Copy)
+priv struct SelectedAssertion {
+    priv slot: u64
+    priv from: u64
+}
+
+// Select before checking retirement or expiry. An ended observation
+// must not revive an older assertion by the same source. At equal
+// effective times the last recorded assertion wins.
+priv fn select_assertions(rows: Vec<Doc>,now: u64) -> Map<SourceFact,SelectedAssertion> fails { Fault } {
+    let selected = Map.new<SourceFact,SelectedAssertion>()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let from = row.time("valid_from")?
+        if from > now { continue }
+        let fact = FactKey { subject:row.text("subject_uri"),predicate:row.text("predicate"),target:row.text("object_uri") }
+        let key = SourceFact { fact,binding:row.text("source_binding_id") }
+        if selected.get_view(key) is .Some(previous) && previous.from > from { continue }
+        selected.insert(key,SelectedAssertion { slot:i,from })
+    }
+    selected
+}
+
+priv fn project_edge(mut g: Graph,mut edges: Map<FactKey,u64>,key: FactKey,expired: bool) {
+    // A single current contribution keeps the shared edge fresh.
+    if (try edges.get(key)).ok() is .Some(position) {
+        if !expired { g.edges[position].toggle("is_stale",false) }
+        return
+    }
+    let edge = field("source_uri",key.subject)
+    edge.set("target_uri",key.target)
+    edge.set("predicate",key.predicate)
+    edges.insert(key.clone(),g.edges.len())
+    edge.toggle("is_stale",expired)
+    g.edges.push(edge)
+}
+
+priv fn project_node(mut g: Graph,tenant: str,now: u64,uri: str,a: Doc) {
+    let node = g.nodes.get(uri) ?? Doc {}
+    let priority = a.num("source_priority")
+    let old_props = node.child("properties")
+    let attrs = parse(a.text("attributes_json")) ?? Doc {}
+    for k in attrs.fields.keys_view() {
+        if !old_props.has(k) || priority >= node.num("source_priority") { old_props.fields.insert(k.clone(), attrs.value(k)) }
+    }
+    if priority >= node.num("source_priority") {
+        node.set("sid_layer", a.text("subject_layer"))
+        node.set("subtype", a.text("subject_subtype"))
+        node.number("source_priority", priority)
+    }
+    let deadline = std.num.max(a.num("stale_after"), node.num("stale_after"))
+    node.number("stale_after", deadline)
+    node.toggle("is_stale", deadline <= now)
+    node.set("sid_uri", uri)
+    node.set("tenant_id", tenant)
+    node.set("display_name", if old_props.has("display_name") { old_props.text("display_name") } else { uri.clone() })
+    node.put("properties", old_props)
+    node.set("properties_json", std.json.encode(old_props))
+    g.nodes.insert(uri.clone(),node)
+}
+
+priv fn project(t: Tx) -> Graph fails { Fault } {
+    project_rows(t.tenant,t.now,t.all("assertion"),t.all("node"))?
+}
+
+priv fn project_rows(tenant: str,now: u64,assertions: Vec<Doc>,nodes: Vec<Doc>) -> Graph fails { Fault } {
+    let selected = select_assertions(assertions,now)?
+    let g = Graph {}
+    for node in nodes { g.nodes.insert(node.text("sid_uri"),node.clone()) }
+    let edges = Map.new<FactKey,u64>()
+    for key in selected.keys_view() {
+        let current = selected.get(key) ?? fail conflict("assertion projection failed")
+        let row = assertions[current.slot]
+        let until = row.time("valid_to")?
+        let kind = assertion_kind(row)?
+        if retires_fact(kind) || (until != 0 && until <= now) { continue }
+        if is_edge_assertion(kind) { project_edge(mut g,mut edges,key.fact,row.num("stale_after") <= now) }
+        else { project_node(mut g,tenant,now,key.fact.subject,row) }
+    }
+    g
+}

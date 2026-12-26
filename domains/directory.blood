@@ -1,137 +1,41 @@
 namespace openmsp
 
-priv fn authorized_company(t: Tx,row: Doc) -> Option<Doc> fails { Fault } {
-    let summary = tenant_summary(t.who,row)
-    if t.who.role == .ProviderOperator {
-        let .Some(period) = assigned_period(t.data,row.text("id"),t.who.actor,t.now)? else { return .None }
-        summary.set("assignment_starts_at",stamp(period.starts_at))
-        summary.set("assignment_ends_at",stamp(period.ends_at))
-    } else if t.who.tenant != "*" && t.who.tenant != row.text("id") { return .None }
-    .Some(summary)
+priv fn provider_record(t: Tx) -> Doc fails { Fault } {
+    t.get("provider","provider") ?? parse(r#"{"id":"provider","display_name":"OpenMSP","version":0}"#)?
 }
 
-priv fn directory(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    let provider = t.get("provider", "provider") ?? parse(r#"{"id":"provider","display_name":"OpenMSP","version":0}"#)?
-    if t.op == .GetProvider { return field("provider", provider) }
-    if t.op == .UpdateProvider {
-        if provider.num("version") != q.read<u64>("expected_version")? { fail conflict("stale provider version") }
-        provider.set("display_name",directory_label(q.require("display_name")?)?)
-        return field("provider", t.save("provider", "provider", provider))
-    }
-    if t.op == .ListAuthorizedTenants {
-        let rows: Vec<Doc> = []
-        let active = q.has("active_only") && q.read<bool>("active_only")?
-        let search = if q.has("search") { std.text.lower(directory_label(q.read<str>("search")?)?) } else { "" }
-        if q.has("company_group_id") && t.who.role != .Owner { fail denied() }
-        let group = if q.has("company_group_id") { q.read<str>("company_group_id")? } else { "" }
-        for row in t.all("tenant") {
-            let .Some(summary) = authorized_company(t,row)? else { continue }
-            if active && row.text("status") != "ACTIVE" { continue }
-            if q.has("company_group_id") && row.text("company_group_id") != group { continue }
-            if !search.is_empty() && !row.text("id").contains(search) &&
-                !std.text.lower(row.text("display_name")).contains(search) { continue }
-            rows.push(summary)
+priv fn directory(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        .GetProvider => field("provider",provider_record(t)?)
+        .UpdateProvider => {
+            let provider = provider_record(t)?
+            if provider.num("version") != q.read<u64>("expected_version")? { fail conflict("stale provider version") }
+            provider.set("display_name",directory_label(q.require("display_name")?)?)
+            field("provider",t.save("provider","provider",provider))
         }
-        rows.sort_by { a,b => a.text("id").cmp(b.text("id")) }
-        return page("tenants", rows, q)?
-    }
-    let creating = t.op == .CreateTenant
-    let id = if creating { q.require("slug")? } else { q.require("tenant_id")? }
-    if !valid_slug(id) { fail invalid("use a lowercase tenant slug") }
-    if t.op == .GetTenant {
-        let out = field("tenant",tenant_summary(t.who,t.get("tenant",id)?))
-        out.set("provider_name",provider.text("display_name"))
-        return out
-    }
-    let row = if creating {
-        if t.data.rows.contains("tenant/$id") { fail conflict("duplicate tenant") }
-        let d = field("slug", id)
-        d.set("provider_id", "provider")
-        d.set("status", "ACTIVE")
-        d.set("default_autonomy_tier", "DISABLED")
-        d
-    } else { t.review("tenant", id, q)? }
-    if t.op == .InitiateTenantOffboarding {
-        if q.flag("shred_openbao_transit_kek") { fail conflict("no external key manager configured") }
-        row.set("status", "OFFBOARDING")
-        let _ = t.save("tenant", id, row)
-        return field("status", "OFFBOARDING")
-    }
-    if row.text("status") == "OFFBOARDING" { fail conflict("offboarding started") }
-    if q.has("status") {
-        if t.who.role != .Owner { fail denied() }
-        if !among(q.text("status"), "ACTIVE SUSPENDED") { fail invalid("invalid tenant status") }
-        if row.text("status") == "ACTIVE" && q.text("status") == "SUSPENDED" {
-            row.number("operator_epoch",row.num("operator_epoch")+1)
+        .ListAuthorizedTenants => authorized_companies(t,q)?
+        .GetTenant => {
+            let id = company_slug(q,"tenant_id")?
+            let out = field("tenant",tenant_summary(t.who,t.get("tenant",id)?))
+            out.set("provider_name",provider_record(t)?.text("display_name"))
+            out
         }
-        row.set("status", q.text("status"))
+        .CreateTenant | .UpdateTenant | .InitiateTenantOffboarding => write_company(mut t,q)?
+        _ => fail missing("directory operation")
     }
-    company_membership(t,mut row,q)?
-    let prior_policy = ticket_policy(row)?
-    row.merge(q, "display_name zitadel_org_id default_autonomy_tier llm_routing_policy autonomy_governance white_label_config")
-    row.set("display_name",directory_label(row.require("display_name")?)?)
-    if q.has("white_label_config") { row.put("white_label_config",portal_brand(row)?) }
-    validate_governance(row)?
-    // Changing a limit and restoring it must not revive a previous lease.
-    if !creating && prior_policy != ticket_policy(row)? {
-        row.number("ticket_policy_revision",prior_policy.revision+1)
-    }
-    for other in t.all("tenant") {
-        if other.text("id") != id && !row.text("zitadel_org_id").is_empty() &&
-            other.text("zitadel_org_id") == row.text("zitadel_org_id") { fail conflict("organization in use") }
-    }
-    field("tenant", t.save("tenant", id, row))
 }
 
-priv fn teams(mut t: Tx, q: Doc) -> Doc fails { Fault } {
-    if t.op == .ListCompanyStructure { return structure(t.data,.Department,q)? }
-    if t.op == .AssignTeamDepartment { return assign_team_department(mut t,q)? }
-    let team = t.op is .DeleteTeam | .ListTeams | .SetTeamMember | .UpsertTeam
-    let kind = if team { "team" } else { "department" }
-    if t.op is .ListDepartments | .ListTeams { return directory_rows(t,kind,q)? }
-    let id_key = "${kind}_id"
-    let id = if q.has(id_key) { q.require(id_key)? } else { "" }
-    if t.op == .UpsertTeam && id.is_empty() && q.has("expected_version") {
-        fail invalid("a team revision requires team_id")
+priv fn teams(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    match t.op {
+        .ListCompanyStructure => structure(t.data,.Department,q)?
+        .AssignTeamDepartment => assign_team_department(mut t,q)?
+        .ListDepartments => directory_rows(t,.Department,q)?
+        .ListTeams => directory_rows(t,.Team,q)?
+        .SetTeamMember => change_team_member(mut t,q)?
+        .UpsertDepartment => save_directory_unit(mut t,.Department,q)?
+        .UpsertTeam => save_directory_unit(mut t,.Team,q)?
+        .DeleteDepartment => remove_directory_unit(mut t,.Department,q)?
+        .DeleteTeam => remove_directory_unit(mut t,.Team,q)?
+        _ => fail missing("organization operation")
     }
-    if team && !id.is_empty() && t.get("team", id)?.flag("scim_managed") { fail conflict("update managed team through SCIM") }
-    if t.op == .SetTeamMember { return change_team_member(mut t,id,q)? }
-    if t.op is .DeleteDepartment | .DeleteTeam {
-        let old = t.get(kind, id)?
-        if team || q.has("expected_version") { old.check_version(q)? }
-        if q.has("confirmation") && q.require("confirmation")? != old.text("slug") {
-            fail invalid("Type the current slug to confirm removal.")
-        }
-        for w in t.all("work_item") {
-            if w.text(if team { "assigned_team_id" } else { "department_id" }) == id { fail conflict("referenced by work") }
-        }
-        if !team { available_department(t,id)? }
-        if team && team_in_use(t, id) {
-            fail conflict("team is on call")
-        }
-        if team { retire_paging_route(mut t,old)? }
-        t.delete(kind, id)?
-        return Doc {}
-    }
-    let create = q.has("create_only") && q.read<bool>("create_only")?
-    if create && !id.is_empty() { fail invalid("Do not specify an existing record when creating.") }
-    let slug = q.require("slug")?
-    if !valid_slug(slug) { fail invalid("invalid slug") }
-    if (try t.find(kind, "slug", slug)).ok() is .Some(existing) {
-        if id.is_empty() && !team && !create { id = existing.text("id") }
-        else if id != existing.text("id") { fail conflict("duplicate slug") }
-    }
-    let row = if id.is_empty() { Doc {} } else { t.get(kind, id)? }
-    if !team && id.is_empty() && q.has("expected_version") { fail conflict("department no longer exists") }
-    if !id.is_empty() && (team || q.has("expected_version")) { row.check_version(q)? }
-    if id.is_empty() { id = t.id(kind) }
-    let label = if team { "display_name" } else { "name" }
-    row.set(label,directory_label(q.require(label)?)?)
-    if !team && q.has("unit_kind") { row.set("unit_kind",directory_label(q.require("unit_kind")?)?) }
-    row.set("slug",slug)
-    if team {
-        if q.has("department_id") { reporting_department(t,mut row,q)? }
-        configure_paging_route(mut t,mut row,id,q)?
-    } else { set_reporting_parent(t,.Department,id,mut row,q)? }
-    field(kind, t.save(kind, id, row))
 }

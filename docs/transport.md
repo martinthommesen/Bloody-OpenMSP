@@ -1,6 +1,6 @@
 # Connect two OpenMSP installations
 
-Use `gateway` and `request` for a private evaluation with synthetic data. They use the same HTTP application and commands as the local workspace. The gateway checks the client certificate first. Each API request also needs its own bearer credential to select a principal, role and tenant. A certificate by itself conveys no application permissions.
+Use `gateway` and `request` for a private evaluation with synthetic data. They use the same HTTP application and commands as the local workspace. The gateway checks the client certificate first. The RPC, event, object, SCIM and TM Forum APIs also require a bearer credential. Browser requests use a session. Health probes and schema documents need no application credential. A certificate by itself conveys no application permissions.
 
 ```text
 client profile + OPENMSP_TOKEN
@@ -112,7 +112,7 @@ The [listener plan](../transport/policy/endpoint.blood) pairs a validated addres
 
 The first four limits together cannot exceed 128. Choose a smaller total to reduce memory, descriptor and TLS context use. At one worker the defaults allow one setup, one socket waiting for setup and two ready requests, at most one waiting per client. A stalled handshake can delay other handshakes until its deadline. It cannot take the worker from a complete request.
 
-Setup ends after peer verification, a complete single HTTP request and identification. The [identity adapter](../adapters/capacity.blood) uses the configured principal's home tenant, actor and role across keys and live browser sessions. Provisioning uses the issued credential ID after a current read. No lease is held while waiting. Sign-in and unidentified requests share an allowance. The metrics token uses a separate identity. No submitted tenant selects a budget. The application authenticates again and checks current command permissions at dispatch.
+Setup ends after peer verification, a complete single HTTP request and identification. The [gateway](../gateway/capacity.blood) uses the configured principal's home tenant, actor and role across keys and live browser sessions. [Provisioning](../adapters/capacity.blood) uses the issued credential ID after a current read. No lease is held while waiting. Sign-in and unidentified requests share an allowance. The metrics token uses a separate identity. No submitted tenant selects a budget. The application authenticates again and checks current command permissions at dispatch.
 
 The [scheduler](../transport/admission/schedule.blood) grants a free worker immediately when a client has room. On release it takes the earliest eligible client, preferring a different client from the last grant. It keeps each client's order and moves the winner's other requests behind waiting competitors. An independent client can use spare workers while a busy client waits. With one worker, a ready second client gets the next turn ahead of another request from the running client. An eligible client's first request waits at most `ready + 1` grants while eligible. Elapsed time depends on the running handlers. A command already running may finish after the connection deadline.
 
@@ -122,3 +122,11 @@ The [scheduler](../transport/admission/schedule.blood) grants a free worker imme
 - A full client queue returns 429. A full peer queue or an unavailable identity store returns 503. An admission refusal carries `Retry-After: 1` and confirms the command did not start. Wait at least that long, then submit the same input with the original key.
 - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
 - One [absolute deadline](../transport/policy/deadline.blood) runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.
+
+## Add an HTTP endpoint
+
+For a new RPC, [add a command](commands.md). The router already accepts its name. When a protocol needs a distinct method or path, add a variant to [WebEndpoint](../adapters/endpoints.blood). Set its verb, path and handler in `web_route`. The [router](../gateway/http.blood) assigns a process-local ID and compiles the method and path together. Keep that number out of storage, client requests and metric labels.
+
+Choose `Bearer` for an authenticated API and check permissions again at the command boundary. A workspace POST must check origin and, after sign-in, the session's CSRF token. Review the [body policy](../gateway/http.blood), [capacity source](../gateway/capacity.blood) and [metric label](../gateway/metrics.blood). The file upload is the only route with a custom HTTP body limit.
+
+Run `blood test tests/state/http_endpoints.blood tests/http.blood tests/gateway_identity.blood tests/observability/http.blood --engine native`. Add a client test that sends a real request and checks the response and stored outcome.
