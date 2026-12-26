@@ -156,6 +156,20 @@ In a disposable Linux loopback run with Blood 0.0.23 and the v10 store, one work
 
 The same development binary handled both paths. Times include the server process for each three-round run. At 100 monitors both stores reopened with 1,319 verified journal entries, matching alert counts, healthy final site status and the expected history lengths on the first and last monitors. This is a single synthetic comparison. It gives no capacity guarantee for WAN polling, active case creation, large existing stores or sustained operation.
 
+### Recheck when history fills
+
+To compare the old row layout and the [checked columns](../domains/telemetry/columnar.blood), use a fresh encrypted database for each version. With development builds on Linux and memory-backed storage, the following loopback run used one direct service per monitor, no action policy and the same IETF/OpenConfig split. Each push frame contained one availability value and one incoming octet counter per monitor. Keep 64 readings per measurement. Fail every fifth interface on frame 2 and every 16 frames thereafter. Recover on the next frame. Use a new observation second on every frame.
+
+Restart the server after frames 3, 16, 32, 48 and 64. Divide the final server process’s user plus system CPU seconds by the number of additional interface observations. Measure file size after it exits. Leave provisioning and post-run checks outside that process.
+
+| Format | Interfaces | Total frames | Frames timed | CPU ms per interface observation | Final file bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| v15 | 64 | 72 | 65–72 | 9.42 | 9,203,712 |
+| v16 | 64 | 72 | 65–72 | 3.02 | 7,327,744 |
+| v16 | 128 | 128 | 65–128 | 3.40 | 23,703,552 |
+
+Both 64-interface runs raised and cleared 65 alerts. The 128-interface run raised and cleared 208. Each store reopened healthy, retained 64 readings on both measures of the first and last interfaces and recognized a full-frame replay as a duplicate without another journal entry. The [restore check](store-recovery.md) verified 9,605 journal entries across both partitions at 64 interfaces and 33,699 at 128. These single runs measure one workload. Journal storage continues to grow as readings rotate.
+
 ## Settle a poll sweep
 
 Use [ClaimMonitorSweep](reference/performance.md#claimmonitorsweep) to reserve several due sources in one transaction. Only the enrolled worker may claim them. Use a private list of approved endpoints. Send each request to the corresponding peer without forwarding the lease.

@@ -79,3 +79,11 @@ Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/telemetry tests/state/telemetry -
 | TelemetryIntegrity | Seventeen state variants, two kinds and two retention cases. Reject invalid persisted state before mutation. | 68 | 1,292 |
 
 For a shadow comparison, replay paired synthetic reports offline with identical policies, source times and receipt times. Disable notifications and external writes. Compare quality, streak, latched alarm, transition and exact window fractions after every event, including retries, missing data, reset, restart and staleness. Investigate mismatches at the first divergent point before enabling effects. These finite checks do not cover device behavior, transport, authorization or crash recovery. See [verification](verification.md) for the wider gates.
+
+## How history is stored
+
+The live [series](../domains/telemetry/types.blood) contains typed samples and the decisions the alert rules made when each reading arrived. A query still returns a list of points with units, observation and receipt times, quality and the exact reading. A missing measurement, a measured zero and a counter with no baseline are different observations.
+
+The [storage representation](../domains/telemetry/columnar.blood) writes each field name once and stores one column per property. The series occupies one string in its encrypted record. This avoids building thousands of nested objects when a request needs another record from the same company. OpenMSP checks column lengths before indexing, preserves every recorded decision and replays the policy before trusting a saved history. The first point in a truncated series may depend on a discarded predecessor. The [integrity checks](../domains/telemetry/integrity.blood) validate that checkpoint using the evidence still available.
+
+Use a [fresh database and key](architecture.md#storage-protection) for this format. [Verify a restored store](store-recovery.md) before using it. The verifier also checks series for older monitor revisions. Summary records, counter precision and the public history response retain their independent contracts.

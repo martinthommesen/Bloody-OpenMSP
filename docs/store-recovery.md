@@ -26,6 +26,7 @@ A successful check returns only aggregate counts and the snapshot ID. The partit
 - A provider directory, valid company identities and an entry for each stored company
 - The encrypted current records, every historical segment, the audit chain and its anchors
 - Agreement between the final change for each record and the [current projection](../kernel/store_audit.blood), including deletions and readable profiles
+- Every retained [monitoring history](telemetry.md#how-history-is-stored) against its own measurement policy, including earlier revisions
 - Each occupied retry page against its recorded revision, the stored request fingerprints and the total numbers of historical segments and pages
 
 The verifier reads one complete company history and up to one receipt page at a time. Budget memory for the largest company. Isolate large checks from live traffic. A busy database can require a retry. A missing file, incompatible format, wrong key, inconsistent record or failed comparison exits with a fault on standard error. Keep the original copy, stop there and investigate. Do not generate a fresh database at that path.
