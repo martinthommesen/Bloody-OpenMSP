@@ -1,6 +1,6 @@
 # Run the operations worker
 
-The worker advances clocks, processes approved [order steps](orders.md) and [agent actions](tool-workers.md), delivers subscription events and collects [enrolled measurements](monitoring.md#schedule-collection) and [inventory](inventory-worker.md). Give it a tenant, a distinct worker actor and the same private database path and key as the service. Local file access grants administrative power. Keep that account on the database host. Each transaction still uses the tenant-scoped worker role.
+The worker advances clocks, processes approved [order steps](orders.md) and [agent actions](tool-workers.md), delivers subscription events and collects [enrolled measurements](monitoring.md#schedule-collection), [inventory](inventory-worker.md) and [connections](observed-links.md#poll-a-known-source). Give it a tenant, a distinct worker actor and the same private database path and key as the service. Local file access grants administrative power. Keep that account on the database host. Each transaction still uses the tenant-scoped worker role.
 
 ## Try a single cycle
 
@@ -18,7 +18,7 @@ Start with a private `acme` tenant from the [setup guide](../README.md#try-a-pri
 
 The first cycle reports one `order_changes`. The second reports zero. The order is complete. Without peers the worker makes no network requests. Remove `--once` to repeat. Stop the process and restart to reload configuration or keys.
 
-The defaults enable `timers`, `orders` and `actions`. Set individual flags to false to dedicate a worker. Each cycle ticks once, then polls eligible order steps, event deliveries, agent actions, due monitors and due inventory sources, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
+The defaults enable `timers`, `orders` and `actions`. Set individual flags to false to dedicate a worker. Each cycle ticks once, then polls eligible order steps, event deliveries, agent actions, due monitors, inventory and connection sources, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
 
 Use [direct RESTCONF collection](restconf.md) for enrolled IETF or OpenConfig resources. Other sources follow the feed envelope in their collection guide.
 
@@ -26,7 +26,7 @@ Use [direct RESTCONF collection](restconf.md) for enrolled IETF or OpenConfig re
 
 Start with the [single-source profile](monitoring.md#schedule-collection). Add the approved peers, set `monitor_concurrency` to 4 and `max_per_cycle` to 10. If ten monitors are due, the worker reserves up to four in the first round, four in the next and two in the last. Idle slots stay unused. A refusal still consumes a claim. The limit applies separately to each queue.
 
-Choose 1–16 simultaneous monitor reads. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves equipment inventory, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity.
+Choose 1–16 simultaneous monitor reads. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity.
 
 The [worker](../worker/feeds/parallel.blood) resolves credentials locally, closes the transaction before starting any requests and waits for the group before reporting. Each task receives just its own peer, request and source binding. Check that the slowest reply and the write fit within the 45-second leases. A worker refuses to start a request whose configured timeout reaches the deadline. A delayed report may still miss it. Reduce concurrency or separate slow sources if failures rise.
 
@@ -102,6 +102,7 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 
 ## Read cycle counters
 
+- `links_collected` counts new neighbour snapshots. `link_duplicates` counts exact repeats. `unavailable_link_sources` counts stale or ineligible bindings. `link_poll_failures` counts failed claims or reads. A reported connection cannot change a dependency.
 - `inventory_collected` counts newly retained equipment snapshots. `inventory_duplicates` counts exact repeats that leave freshness unchanged. `unavailable_inventory_sources` covers outdated pins, disabled or direct sources and mismatched accounts. `inventory_poll_failures` includes a refused connection, rejected evidence or loss of a lease. [Check the source](inventory-worker.md#interpret-a-collection) for an actionable status.
 - `collected` counts new monitoring snapshots. `repeat_samples` counts duplicate observations. `unavailable_monitors` counts mismatched or paused monitor registrations. `poll_failures` includes failed reads, rejected evidence and a lease that became unusable before completion. No failed GET can establish recovery.
 - `local_lookups` counts actions completed entirely inside the database transaction. `tool_calls` counts calls attempted on pinned [tool peers](tool-workers.md). `tool_failures` counts definitive failures, including a dispatch window too short to send. `unavailable_tools` counts mismatched pins. Uncertain results contribute to `reviewed_later`.

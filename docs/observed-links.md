@@ -58,6 +58,17 @@ For a business feed, choose `DECLARED` and use the [typed document](../tests/lin
 
 Both formats use `openmsp.links.read(profile, payload)`. Keep the source text intact through decoding so duplicate keys can be detected. IDs are case-sensitive except for hexadecimal digits in a colon-separated six-byte MAC address. An explicit empty list contains no positive evidence. A malformed document cannot clear an earlier observation.
 
+## Poll a known source
+
+Set `poll_interval_secs` on the observer to a positive number shorter than `stale_after_secs`. A value of 30 with freshness of 120 allows several attempts. A positive interval disables direct submissions. Set zero to return to direct mode. After any update, pin the new observer version on the worker.
+
+Add a [worker peer](worker.md) with kind `link`, observer ID and revision, credentials and a verified endpoint. Choose one of these two formats.
+
+- For an `OPEN_CONFIG_LLDP` observer, you can read [RESTCONF](restconf.md) directly. Set `restconf.resource` to `open_config_lldp`, `restconf.site_id` to the enrolled site and use a path such as `/restconf/data/openconfig-lldp:lldp`. Omit `resource_uri`. Verify that the device supplies a complete current table and TTL values before relying on its reports.
+- For either format, a gateway can return a JSON envelope. Omit `restconf`. The worker sends `X-OpenMSP-Link-Source`, `X-OpenMSP-Site` and `X-OpenMSP-Revision`. Return exactly `tenant_id`, `site_id`, `source_id`, numeric `source_version`, Unix seconds in `observed_at` and the complete original text in `snapshot_json`. Never place a lease in a gateway request.
+
+A failed read preserves the last observation until it expires. Inspect `GetLinkSource` for the latest `poll` outcome, `consecutive_failures` and `next_poll_at`. A changed resource suspends collection until the administrator reviews the new revision. The worker never connects to a reported neighbour.
+
 ## Interpret a comparison
 
 Build one [observer](../domains/links/assessment.blood) per authorized resource with its current readings. Supply the observed and comparison times as Unix seconds. Call `openmsp.links.compare(observers, plans, now)`. Plans are previously agreed pairs. The `expected` flag survives a missing report. Unknown peers are never enrolled implicitly.
