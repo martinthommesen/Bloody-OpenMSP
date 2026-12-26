@@ -1,0 +1,159 @@
+namespace preflight
+
+// Check the tools in this shell before fetching dependencies. The native
+// host tests still have to link and exercise the libraries.
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Tool { Blood, Clang, OpenSSL, Linker }
+
+priv enum Probe { Missing, Failed, Output(str) }
+
+@derive(Copy,Eq,Show)
+priv enum ResultKind { Ready, Missing, Failed, Mismatch }
+
+priv fn pin(manifest: str) -> Option<str> {
+    let release: Option<str> = .None
+    for line in manifest.split("\n") {
+        let rest = line.trim().strip_prefix("toolchain:") ?? continue
+        if release.is_some() { return .None }
+        let version = std.json.decode<str>(rest.trim()) ?? return .None
+        if version.is_empty() { return .None }
+        release = .Some(version)
+    }
+    release
+}
+
+priv fn compiler_release(app: str,tools: str) -> Option<str> {
+    let selected = pin(app) ?? return .None
+    if selected != (pin(tools) ?? return .None) { return .None }
+    .Some(selected)
+}
+
+priv fn binary(tool: Tool,os: std.os.Os) -> str {
+    let name = match tool {
+        .Blood => "blood"
+        .Clang => "clang"
+        .OpenSSL => "openssl"
+        .Linker => "lld-link"
+    }
+    if os == .Windows { "$name.exe" } else { name }
+}
+
+priv fn needed(tool: Tool,os: std.os.Os) -> bool {
+    os != .Wasm && (tool != .Linker || os == .Windows)
+}
+
+priv fn compatible(tool: Tool,output: str,release: str) -> bool {
+    let line = output.split("\n").get(0) ?? return false
+    let words = line.split_whitespace()
+    if words.len() < 2 { return false }
+    let version = match tool {
+        .Blood => return words[0] == "blood" && words[1] == release
+        .OpenSSL => {
+            if words[0] != "OpenSSL" { return false }
+            words[1].clone()
+        }
+        .Linker => {
+            if words[0] != "LLD" { return false }
+            words[1].clone()
+        }
+        .Clang => {
+            // Apple and distribution builds often prepend a vendor name.
+            let at = words.index_of("clang") ?? return false
+            if at+2 >= words.len() || words[at+1] != "version" { return false }
+            words[at+2].clone()
+        }
+    }
+    let parts = version.split(".")
+    if parts.len() < 2 { return false }
+    let major = std.num.parse_u64(parts[0]) ?? return false
+    let minor = std.num.parse_u64(parts[1]) ?? return false
+    if tool == .OpenSSL { major == 3 && minor >= 5 } else { major >= 16 }
+}
+
+priv fn inspect(tool: Tool,probe: Probe,release: str) -> ResultKind {
+    match probe {
+        .Missing => .Missing
+        .Failed => .Failed
+        .Output(raw) => if compatible(tool,raw,release) { .Ready } else { .Mismatch }
+    }
+}
+
+priv fn probe(tool: Tool,program: str) -> Probe needs { std.sys.Fs,std.sys.Env,std.sys.Process } {
+    let found = std.sys.which(program,.BinaryOnly) ?? return .Missing
+    let cmd = std.sys.command(found)
+    cmd.timeout_ns = 10000000000
+    std.sys.arg(mut cmd,if tool == .OpenSSL { "version" } else { "--version" })
+    let run = std.sys.Process.run(cmd) ?? return .Failed
+    .Output(run.stdout)
+}
+
+priv fn library_present(paths: str,name: str) -> bool needs { std.sys.Fs } {
+    for entry in paths.split(";") {
+        let folder = entry.trim()
+        if folder.len() >= 2 && folder.starts_with("\"") && folder.ends_with("\"") {
+            folder = folder[1..folder.len()-1].clone()
+        }
+        if folder.is_empty() { continue }
+        let info = std.sys.Fs.stat("$folder/$name") ?? continue
+        if info.kind == .File { return true }
+    }
+    false
+}
+
+priv fn requirement(tool: Tool,os: std.os.Os,release: str) -> str {
+    match tool {
+        .Blood => "select Blood $release on PATH"
+        .Clang => if os == .MacOs { "update Xcode Command Line Tools to get Clang 16+" } else { "select Clang 16+" }
+        .OpenSSL => match os {
+            .MacOs => "put the Homebrew openssl@3 bin directory before /usr/bin"
+            .Windows => "select the x64 OpenSSL 3.5+ development kit from the 3.x series"
+            .Linux | .Wasm => "select OpenSSL 3.5+ from the 3.x series and install its development headers"
+        }
+        .Linker => "add the x64 LLVM bin directory with lld-link 16+ to PATH"
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let app = std.sys.Fs.read_text("package.blood") ?? ""
+    let tools = std.sys.Fs.read_text(".agents/skills/package.blood") ?? ""
+    let release = compiler_release(app,tools) ?? {
+        std.sys.Stdio.eprintln("Start in the OpenMSP checkout. Check the two package.blood toolchain pins.")
+        return 2
+    }
+    let os = std.os.target()
+    if !std.os.args().is_empty() || os == .Wasm {
+        std.sys.Stdio.eprintln("Run this check without arguments on Linux, macOS or Windows.")
+        return 2
+    }
+    let ok = true
+    for tool in Tool.values() {
+        if !needed(tool,os) { continue }
+        let program = binary(tool,os)
+        let result = inspect(tool,probe(tool,program),release)
+        let status = match result {
+            .Ready => {
+                std.sys.Stdio.eprintln("OK $program")
+                continue
+            }
+            .Missing => "Cannot find $program on PATH"
+            .Failed => "Cannot read the version of $program"
+            .Mismatch => "Unexpected version of $program"
+        }
+        ok = false
+        std.sys.Stdio.eprintln("$status. Please ${requirement(tool,os,release)}.")
+    }
+    if os == .Windows {
+        let paths = std.os.env("LIB") ?? ""
+        for name in ["kernel32.lib","ucrt.lib","msvcrt.lib","libssl_static.lib","libcrypto_static.lib"] {
+            if library_present(paths,name) { continue }
+            ok = false
+            std.sys.Stdio.eprintln("Missing $name on LIB. Use the x64 developer shell and add the OpenSSL MD library directory.")
+        }
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("See docs/development.md and rerun in the same shell after fixing setup.")
+        return 1
+    }
+    std.sys.Stdio.eprintln("Tool versions passed. Run the native checks with 'blood run .agents/skills/check.blood -- host'.")
+    0
+}

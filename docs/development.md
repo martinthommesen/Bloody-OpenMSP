@@ -112,6 +112,25 @@ blood --version
 openssl version
 ```
 
+## Check the selected tools
+
+Once Blood and Clang can compile a script, check your shell from the checkout root. This command works in Bash, Zsh and PowerShell.
+
+```sh
+blood run .agents/skills/guide-setup/doctor.blood
+```
+
+The [diagnostic](../.agents/skills/guide-setup/doctor.blood) reads the compiler version required by both packages. It checks the version commands for Blood, Clang and OpenSSL on `PATH`. On Windows it also checks `lld-link` and looks for the x64 SDK, runtime and OpenSSL library filenames on `LIB`. The check never installs tools or edits shell settings.
+
+| Symptom | What to do |
+| --- | --- |
+| The script cannot start | Check `blood --version` and `clang --version`. Run the setup for this shell first. |
+| macOS reports the wrong OpenSSL | Put Homebrew’s `openssl@3` bin directory first on `PATH`. Keep its library directory on `LIBRARY_PATH`. |
+| Windows reports missing libraries | Use the x64 developer shell. Add the OpenSSL directory containing the two static MD libraries to `LIB`. |
+| A tool failed to print its version | Run its version command directly in the same shell. Use `openssl version` for OpenSSL and `--version` for the others. |
+
+Then run `blood run .agents/skills/check.blood -- host`. Only the native checks establish that the toolchain links and the selected libraries work. A successful version check alone cannot verify the ABI, architecture or runtime library search path.
+
 ## Build and test
 
 After selecting Blood, run the same [check command](../.agents/skills/check.blood) from the checkout root in Bash or PowerShell. The first fetch needs network access. Stop any running development binary before replacing it on Windows.
