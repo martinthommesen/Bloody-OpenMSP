@@ -8,7 +8,7 @@ Select one active company and one active site. Every write requires an `idempote
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id`, a lowercase `code` unique at the site, `name`, `plan_id`, `expected_plan_version` and 1–128 `items`. Each item needs a unique `item_code`, `blueprint_id` and `expected_spec_digest` from the catalog view below. Optional `relies_on_item_codes` lists distinct prerequisites. Optional `available` defaults to true. First publication reserves all item keys for new site orders throughout the company, including older and future editions. Staff can still maintain or retire existing standalone services. Returns `offering` with `id`, `site_id`, `version` and `available`.
+Supply `site_id`, a lowercase `code` unique at the site, `name`, `plan_id`, `expected_plan_version` and 1–128 `items`. Each item needs a unique `item_code`, `blueprint_id` and `expected_spec_digest` from the catalog view below. Optional `relies_on_item_codes` lists distinct prerequisites. Optional `available` defaults to true. Making an offer available reserves all its item keys for new site orders throughout the company, including older and future editions. Saving an unavailable offer leaves new keys unreserved. Staff can still maintain or retire existing standalone services. Returns `offering` with `id`, `site_id`, `version` and `available`.
 
 For edits, supply `site_id`, `offering_id`, `expected_version` and changed fields. Site and code stay fixed. To adopt a plan revision, send both plan selectors. To update any item, resubmit the complete item list. Setting `available` to false withdraws the offer and preserves its key reservations.
 
@@ -24,7 +24,7 @@ For `view` set to `CATALOG`, only the provider owner can read `catalog`. Each en
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Requires `VIEW` and `ORDER` at `site_id`. Supply `offering_id`, its `expected_version`, a positive integer `quantity` and `values`. Give each item code exactly one map of form field names to strings, including an empty object for a line without inputs. Optional `value_mode` selects `explicit` or `browser_form` conversion. Returns `order` with `id`, `site_id`, `status`, `version` and timestamps. A new order starts at `PENDING_APPROVAL`.
+Requires `VIEW` and `ORDER` at `site_id`. Supply `offering_id`, its `expected_version`, a positive integer `quantity` and `values`. Give each item code exactly one map of form field names to strings, including an empty object for a line without inputs. Optional `value_mode` selects `explicit` (the default) or `browser_form` conversion. The monthly and activation totals must each fit in a signed 64-bit integer. Returns `order` with `id`, `site_id`, `status`, `version` and timestamps. A new order starts at `PENDING_APPROVAL`.
 
 ## GetSiteOrder
 
@@ -42,7 +42,7 @@ Send `site_id` and optional `status`. Returns `orders` visible under the same ru
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-A different actor with `VIEW`, `APPROVE` and `SUBSCRIPTIONS` at the site must review the terms. Send `site_id`, `site_order_id`, `expected_version`, `expected_terms_digest`, `decision` of `APPROVE` or `REJECT` and a `reason` up to 750 bytes. Approval rechecks the buyer’s rights and current terms, then releases one protected fulfillment order. Rejection can close a stale proposal. Returns the `order` acknowledgement.
+A different actor with `VIEW`, `APPROVE` and `SUBSCRIPTIONS` at the site must review the terms. Send `site_id`, `site_order_id`, `expected_version`, `expected_terms_digest`, `decision` of `APPROVE` or `REJECT` and a `reason` up to 750 bytes. Approval rechecks the buyer’s rights and current terms, then releases one protected fulfillment order. Rejection can close a stale proposal. Buyers see the reason, so keep prices out of it. Returns the `order` acknowledgement.
 
 ## CancelSiteOrder
 

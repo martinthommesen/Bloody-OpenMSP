@@ -1,6 +1,6 @@
 # Order a service for a site
 
-A clinic needs monitoring for two cold rooms. A requester can select the rooms without seeing prices. A second person reviews the monthly rates and confirms the purchase. When the last installation succeeds, billing starts once for the two rooms.
+A clinic needs monitoring for two cold rooms. A requester can set the quantity without seeing prices. A second person reviews the monthly rates and confirms the purchase. When installation succeeds, one subscription covers both rooms.
 
 Use [site orders](reference/site-orders.md) for work that purchases a plan. [Ordinary orders](orders.md) handle independent catalog actions. [Direct subscription entry](subscriptions.md) records an existing contract and cannot release installation work or set a site order link.
 
@@ -66,7 +66,7 @@ An approval creates one internal `SERVICE_ORDER`. Site staff can read its `work_
 
 Remote orders carry `site_id`, `site_order_id` and `quantity` separately from the submitted characteristics. While a site is suspended, an existing provider lease can report an outcome. Dispatch and publication wait for reactivation. Keep unresolved observations under [independent review](orders.md#cancel-and-reconcile). Never repeat a send after an uncertain outcome.
 
-The buyer or site staff can use `CancelSiteOrder` before completion. Read the current order version and any work version first. Pending purchases and unstarted work cancel immediately. Active work enters `CANCELLING` while the worker reconciles outstanding effects and reverses applied changes. A retained effect ends in `COMPENSATION_FAILED` and requires operator follow-up. No cancelled, inconclusive or incomplete order starts billing. Once billing starts, manage future changes through [ChangeSubscription](reference/subscriptions.md#changesubscription). The order remains a record of what was originally purchased.
+The buyer or site staff can use `CancelSiteOrder` while an order is pending or approved. Staff can also open the protected work item in the workspace and choose **Cancel order**. Suspending a site hides that control and blocks submission. Staff cannot change the approved inputs or make this work item public. Read the current order version and any work version first. Pending purchases and unstarted work cancel immediately. Active work enters `CANCELLING` while the worker reconciles outstanding effects and reverses applied changes. A change that the provider cannot reverse ends in `COMPENSATION_FAILED` and requires operator follow-up. No cancelled, inconclusive or incomplete order starts billing. Once billing starts, manage future changes through [ChangeSubscription](reference/subscriptions.md#changesubscription). The order remains a record of what was originally purchased.
 
 Site grants govern the order and subscription views. Administrators and provider owners inspect the internal fulfillment journal. Company-wide order callbacks and the general service portal do not publish site order results. Finishing an order does not assert a deployed service, physical asset or support entitlement.
 
