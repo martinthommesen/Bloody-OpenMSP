@@ -36,6 +36,14 @@ Start the [private workspace](../README.md#try-a-private-local-database) with th
 - [Approval](../domains/approvals.blood) requires an independent actor, `expected_version` and `expected_payload_digest`. Supply `approved` and `decision_reason`, or only `modified_input` to amend. The payload digest covers OpenMSP's ordered JSON representation, including the target revision. The stored proposal separately pins the tool, binding, impact and quorum. A production cosign requires distinct provider and client voters. A client or tenant administrator counts as the client. An operator or owner counts as the provider.
 - Default windows are 3,600 seconds for review, 300 seconds for dispatch and 60 seconds per lease. Set `review_seconds`, `dispatch_seconds` and `lease_seconds` on `autonomy_governance`. All end instants are exclusive. Changes in reviewed policy facts or binding revision require a fresh proposal. Cancel the obsolete execution if a pending vote can no longer succeed.
 
+## Reasons and independent evidence
+
+Describe what you checked and why the decision follows. A vote needs a reason of up to 1,000 UTF-8 bytes. A temporary support request needs a justification. Written explanations can include line breaks, tabs, punctuation and text in any language. Spaces, blank cells and invisible marks alone cannot satisfy a required explanation.
+
+A definitive tool result needs a visible evidence reference on one line, up to 512 bytes with no outer whitespace. An unusable reply leaves the worker uncertain and the action in review. Do not repeat the tool call. Use the provider log and a separate observation to [reconcile it](#worker-contract).
+
+Keep identifiers free of contact details and secrets. Existing privacy filters still apply. For [late supplier replies](managed-changes.md#record-a-delayed-supplier-reply) and [order decisions](orders.md#cancel-and-reconcile), changing only spacing, combining marks of zero display width, blank cells or soft hyphens cannot establish a separate reference. The [text check](../domains/review_text.blood) preserves spelling and punctuation for accepted records. It cannot verify a claim or establish that two sources are independent.
+
 ## Observe a decision
 
 A resumed `APPROVALS` subscription receives a replacement collection even if the journal sequence is unchanged. Replace the prior view, including expired requests. A pending request becomes expired at its deadline without a database write.

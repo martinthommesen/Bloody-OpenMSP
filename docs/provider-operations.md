@@ -27,6 +27,8 @@ The page performs reads only. It does not acknowledge alerts, assess new inciden
 2. For each company, call [GetCompanyOperations](reference/organization.md#getcompanyoperations) with a single `tenant_id` and optional `window_seconds`. Keep each `operations.as_of` time with its results. Handle denied or unavailable reads separately from zero counts.
 3. Compare `operations.customer` and `operations.supplier` with [ListAgreementDeadlines](reference/agreements.md#listagreementdeadlines) using the same window. A later call can include newer observations and decisions.
 
+Use [company metrics](operations-metrics.md) to collect the totals from one company over time. Its `operations.backlog` counts reflect recorded page and delivery states. Compare `journal_sequence` and `sealed_through` when scheduling a journal seal.
+
 ## Verify
 
 Run `blood test tests/provider tests/state/provider --engine native`. The tests cover group membership, direct searches, paging, authorization, suspension, elevation, evidence ageing, deadline agreement and the browser route. They use synthetic companies and simulated or temporary storage.

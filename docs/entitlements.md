@@ -58,7 +58,7 @@ Use [GetSubscriptionEntitlements](reference/subscriptions.md#getsubscriptionenti
 }
 ```
 
-Expect four ports available. An exact retry returns the same event. To release the four ports, get a fresh balance and choose **Open allocations** or send `RELEASE` with `allocation_id` from `event.id` in place of the code and units. Use a new reference and key. `REVOKE` also requires a reason. Each closes one whole allocation, even when the contract is suspended or expired. An event with the same external reference under another key fails.
+Expect four ports available. An exact retry returns the same event. To release the four ports, get a fresh balance and choose **Open allocations** or send `RELEASE` with `allocation_id` from `event.id` in place of the code and units. Use a new reference and key. `REVOKE` also requires a [visible reason](actions.md#reasons-and-independent-evidence) of up to 750 UTF-8 bytes. The same limit applies to change requests, withdrawals, decisions and schedule revocations. Each closes one whole allocation, even when the contract is suspended or expired. An event with the same external reference under another key fails.
 
 To record two visits, choose `CONSUME`, `visits` and two units with another reference, key and a fresh balance. Copy the `visits` balance’s `reset_at` to `expected_reset_at`. If the UTC month changes before submission, review the new allowance first. Only provider owners can record use or see the source, operator and revocation reason. A provider can separately [record a billable item](reference/subscriptions.md#recordsubscriptioncharge) after checking the contract and the source. A subscription entitlement never grants a support duty under an [agreement](agreement-workspace.md).
 

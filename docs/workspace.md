@@ -12,6 +12,8 @@ When company policy requires a support ticket, select **Check ticket access**. L
 
 Provider owners can [triage active companies](provider-operations.md) from **Organizations → Service operations**. Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
 
+Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Close it with **Close menu** or Escape. Check the company and work reference above the title before making changes.
+
 ## Compare two companies
 
 Sign in as one person at a time. Sign out from the account menu to switch. For a side-by-side comparison, use separate browser profiles.
@@ -28,11 +30,13 @@ The demo takes its samples during startup. It has no live feed. The readings exp
 For a live incident, staff can [investigate the evidence](analysis.md) before proposing a change.
 
 1. Select Alex Kim. Open shows eight active items, Mine shows three and Unassigned shows two. Select the Oslo incident. Use **Assign to me**, select **In progress**, give a reason and save.
-2. Post an update visible to **Provider staff only**. Then post another visible to **Requester and staff**. Use the account menu to sign out.
+2. Choose **Write an update**, type a private note and select **Provider staff only**. Write a separate message and choose **Reply to requester**. Use **Internal note · organization staff** for updates meant for staff in the company. Use the account menu to sign out.
 3. Select Casey Liu. Choose **My requests** and open the same incident. Confirm the public reply is visible and the private note is absent. Open **Service catalog** to request the new starter setup. Check that the order appears in **My requests**.
 4. Return as Alex and open **Audit**. Choose **Seal entries**. Under **Sealed batches**, verify the last entry of the new batch. Follow [Review audit history and monthly usage](evidence.md) to check the journal, issue a statement or compare signed revisions.
 
-Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. A conflict means somebody has saved a newer revision. Reload and reapply the edit to that version. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
+Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. If the work has changed, choose **Review draft**. Compare the current owner, priority and state with the draft, then save the values you want to keep. **Open latest version** discards the draft. You need continued access to see either version.
+
+Choose a suggested assignee or confirm the exact ID if it falls outside the list. If you enter a reason, also choose a new state. Check who can read the reason before saving. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
 
 ## Ask for help before submitting
 
@@ -46,7 +50,7 @@ The workspace uses [knowledge search and catalog recommendations](knowledge.md) 
 
 ## Report a problem or read a notice
 
-Open **Cases and notices** and choose a site. You can also open this inbox from **Services** to see one delivery. Follow [Report a service problem](support.md#use-the-workspace) to ask for help privately, respond to a customer or follow up on a monitored outage.
+If you have support rights at an active site, **Get help** offers **Report a problem at a site**. Site support can read your report. Follow replies in **Cases and notices**. To browse existing reports, open **Cases and notices** and choose a site. You can also open this inbox from **Services** to see one delivery. Follow [Report a service problem](support.md#use-the-workspace) to ask for help privately, respond to a customer or follow up on a monitored outage.
 
 ## Check support for a site
 
@@ -54,12 +58,22 @@ Open **Support coverage** for a site or delivered service. Provider owners can a
 
 ## Read the queue and update history
 
+- **Check the time** next to **Updated**. Deadlines reflect that snapshot. Choose **Refresh** for a new reading. Open the item for the exact deadline in UTC.
+- **Return to the same work** with the queue link above the item. It keeps the tab, search, filters, sort and queue page. **Clear filters** removes type, priority and state while keeping your tab, search and sort.
 - **Filter by state** using any [work status](../domains/lifecycle.blood). The selection stays visible when you reload or change tabs. For example, open **Closed** and choose **Aborted** to isolate abandoned changes. A closed state on **Open** can leave the filtered list empty.
 - **Schedule coverage** under **On call**. Review current responders, preview a handoff, arrange cover and manage escalation policies, calendars and SLA targets. Follow the [scheduling exercise](scheduling.md) with the demo team.
 - **Read the SLA** on the queue and detail page. **Met** means all assigned targets finished within budget, even while work continues. With a resolution target still running, the next deadline supplies the remaining time. **Running** means the calendar cannot project a deadline within its forecast horizon. **Paused** means unfinished targets are on hold. A breached target remains visible.
 - **Attach a file** from any visible work item. Check who can see the file before uploading it. Select its name to download it and refresh the page after five minutes to renew links. The [attachment guide](attachments.md) covers formats, size limits, sharing and removal.
 - **Post an update** to return to the newest activity. The workspace shows up to 25 visible entries per page. **Next** takes you to older entries and **Previous** to newer ones. An outdated page beyond your visible history returns to the first page. Refresh from there if someone posts while you browse. [Timeline commands](work.md#read-activity) use the same order.
 - **Edit an article** in Knowledge to change its title or content. The form preserves the original incident and related services. A stale edit conflicts. Reopen the article and apply your changes to its latest version. The source work item must still be visible to the editor.
+
+On a phone, read the owner and remaining time below each subject. Open the item and use **Write an update**, **Files** or **Details** to skip a long activity history.
+
+## Review a request or clear an alarm
+
+Open **Approvals**, check the requester and expiry, choose a decision, enter your reason and select **Record decision**. The receipt identifies the request and its current status. A request can stay pending while another reviewer decides.
+
+In **Alerts**, choose **Acknowledge** to record who is responding. When the fault is fixed, expand **Clear alarm**. Confirm that linked pages can also be resolved before choosing **Confirm clearance**.
 
 ## Find a site
 
@@ -164,9 +178,9 @@ Open **Directory** to set the portal name and color, change approval rules, orga
 2. [The work form](../workspace/work.blood) chooses `UpdateWorkItem`. [The command boundary](../kernel/command.blood) checks authority before replay. [The domain](../domains/work.blood) checks record visibility and revision. [Storage](../adapters/database.blood) commits the change with its receipt and journal entry or rolls back the transaction.
 3. A 303 response sends the browser to a fresh read. [The queue](../domains/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
 
-To change this behavior, run `blood test tests/state/workspace.blood --engine native` and `blood test tests/workspace.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/elements.blood) keeps the option values and labels escaped.
+To change this behavior, run `blood test tests/state/workspace.blood --engine native` and `blood test tests/workspace.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/components/elements.blood) keeps the option values and labels escaped.
 
-The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It asks `RouteConversationalIntent` for a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/help/views.blood) carry the cited version. [Order review](../workspace/help/review.blood) displays typed inputs and sends their original strings to the ordinary catalog form. Tickets use the existing new-work form. Keep both final writes on these authorized paths so a retry keeps its original intent.
+The [help workflow](../workspace/help/protocol.blood) submits questions by POST. It asks `RouteConversationalIntent` for a suggestion, then sends the chosen ID, revision digest and explicit field values for review. [Article links](../workspace/components/help/views.blood) carry the cited version. [Order review](../workspace/components/help/review.blood) displays typed inputs and sends their original strings to the ordinary catalog form. Tickets use the existing new-work form. Keep both final writes on these authorized paths so a retry keeps its original intent.
 
 The [guided HTTP scenarios](../tests/workspace/guided.blood) exercise both roles, article updates, stale service choices and personal settings. To verify a change, run the [state models](verification.md) with the HTTP cases.
 
@@ -179,4 +193,4 @@ BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/guided.blood tests/state/gui
 
 Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema plus seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. A replacement adds the updated offer version and the reason. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/scheduling/values.blood). The 256 KiB encoded body limit still applies to URL-encoded forms. Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
 
-This server renders complete pages using native Blood HTML. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. An [order page](../workspace/orders/progress.blood) shows the request and pinned plan's progress. The [journal](../workspace/orders/journal.blood) and [decision form](../workspace/orders/decision.blood) use the same [commands](../workspace/orders/submit.blood) as the API. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.
+The server renders complete pages with [native Blood components](../workspace/components/README.md). Private pages use `no-store`. Only the public stylesheet with the current content digest can be cached for a year. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. An [order page](../workspace/components/orders/progress.blood) shows the request and pinned plan's progress. The [journal](../workspace/components/orders/journal.blood) and [decision form](../workspace/components/orders/decision.blood) use the same [commands](../workspace/orders/submit.blood) as the API. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.
