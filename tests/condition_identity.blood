@@ -115,3 +115,190 @@ test "each exact CloudEvent delivery ID has its own durable receipt for the same
         }
     }
 }
+
+priv fn condition_server() -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/conditions/desk.db")?
+    s.keys.insert("source",Principal { role:.Worker,tenant:"acme",actor:"monitor" })
+    let team = parse(r#"{"slug":"desk","display_name":"Service desk","idempotency_key":"desk"}"#)?
+    let id = test_owner(s,.UpsertTeam,team)?.child("team").require("id")?
+    let q = parse(r#"{"name":"Desk","steps":[{"target_kind":"subject","target_id":"primary"}],"auto_trigger_max_priority":2,"include_unassigned":true}"#)?
+    q.set("team_id",id)
+    let _ = test_owner(s,.UpsertEscalationPolicy,q)?
+    let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF642"))?
+    s
+}
+
+priv fn report_condition(event: Doc,actor: str = "source") -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.post("/ingest/v1/cloudevents").bearer(actor).json(event))
+}
+
+test "a malformed optional CloudEvents field leaves no alarm, page, notification or delivery receipt" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = condition_server()?
+        let before = std.json.encode(order_storage(server)?)
+        let fixed = condition_event("one","",false)
+        fixed.remove("tenantid")
+        let answer = Doc {}
+        provide { Web(server.clone()) } {
+            for key in ["tenantid","probableCause","summary"] {
+                let invalid = fixed.clone()
+                let target = if key == "tenantid" { invalid.clone() } else { invalid.child("data") }
+                target.fields.insert(key.clone(),.Null)
+                if key == "tenantid" { invalid = target } else { invalid.put("data",target) }
+                let rejected = report_condition(invalid)
+                let path = if key == "tenantid" { "tenantid" } else { "data.$key" }
+                assert rejected.status == 400 && rejected.json<Doc>()?.text("message").contains(path)
+                assert std.json.encode(order_storage(server)?) == before
+            }
+            let details = fixed.child("data")
+            details.set("probableCause","Lav spenning")
+            details.set("summary","  Strømbrudd  ")
+            fixed.put("data",details)
+            let corrected = report_condition(fixed)
+            assert corrected.status == 202
+            answer = corrected.json<Doc>()?
+        }
+        let saved = order_storage(server)?
+        let rows = saved.all("alarm")
+        assert rows.len() == 1 && rows[0].text("id") == answer.text("alarmId")
+        assert rows[0].text("probable_cause") == "Lav spenning" && rows[0].text("specific_problem") == "  Strømbrudd  "
+        assert saved.all("page").len() == 1 && saved.all("notification").len() == 1 && saved.all("delivery").len() == 1
+        provide { Web(server.clone()) } {
+            let repeated = report_condition(fixed)
+            assert repeated.status == 202 && repeated.json<Doc>()?.ordered() == answer.ordered()
+            let invalid = fixed.clone()
+            let bad_data = invalid.child("data")
+            bad_data.fields.insert("summary",.Null)
+            invalid.put("data",bad_data)
+            assert report_condition(invalid).status == 400
+            let wrong = fixed.clone()
+            wrong.set("tenantid","other")
+            assert report_condition(wrong).status == 403
+            let inconsistent = wrong.child("data")
+            inconsistent.set("tenantId","acme")
+            wrong.put("data",inconsistent)
+            assert report_condition(wrong).status == 400
+        }
+        assert std.json.encode(order_storage(server)?) == std.json.encode(saved)
+    }
+}
+
+priv fn register_alarm_alias(s: Server) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let item = field("alias_uri","meter:floor/2")
+    item.set("canonical_sid_uri","sid:link")
+    let _ = test_owner(s,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[item]))?
+    let aliases = test_owner(s,.ListEntityAliases,Doc {})?.items("aliases")
+    if aliases.len() != 1 { fail missing("alias") }
+    aliases[0].clone()
+}
+
+test "an alias and a canonical SID share one condition while other resources and their pages stay active" {
+    for alias_first in [false,true] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            let server = condition_server()?
+            let alias = register_alarm_alias(server)?.require("alias_uri")?
+            let initial = condition_event("one",if alias_first { alias.clone() } else { "sid:link" },false)
+            let update = condition_event("two",if alias_first { "sid:link" } else { alias.clone() },false)
+            let clear = condition_event("three",if alias_first { "sid:link" } else { alias.clone() },true)
+            let unrelated = condition_event("other","sid:other",false)
+            provide { Web(server.clone()) } {
+                let original = report_condition(initial)
+                assert original.status == 202
+                let result = original.json<Doc>()?
+                let id = result.require("alarmId")?
+                let ticket = result.require("correlatedWorkItemId")?
+                let incident = order_storage(server)?.get("work_item",ticket)?
+                let revised = report_condition(update).json<Doc>()?
+                assert revised.text("alarmId") == id && revised.flag("deduplicated")
+                assert condition_read(.ListAlarms)?.items("alarms").len() == 1
+                let neighbor = report_condition(unrelated).json<Doc>()?.require("alarmId")?
+                assert neighbor != id
+                let before = condition_read(.ListIncidentPages)?.items("pages")
+                assert before.len() == 2
+                let resolved = report_condition(clear).json<Doc>()?
+                assert resolved.text("alarmId") == id && resolved.flag("deduplicated")
+                assert resolved.text("correlatedWorkItemId") == ticket
+                let alarms = condition_read(.ListAlarms)?.items("alarms")
+                assert alarms.len() == 2
+                for alarm in alarms {
+                    if alarm.text("id") == id {
+                        assert alarm.text("affected_resource_uri") == "sid:link"
+                        assert alarm.text("alarm_state") == "CLEARED" && alarm.num("version") == 3
+                    } else { assert alarm.text("id") == neighbor && alarm.text("alarm_state") == "RAISED" }
+                }
+                let pages = condition_read(.ListIncidentPages)?.items("pages")
+                assert pages.len() == 2
+                for page in pages {
+                    if page.text("alarm_id") == id {
+                        assert page.text("status") == "RESOLVED" && page.num("version") == 2
+                    } else { assert page.text("alarm_id") == neighbor && page.text("status") == "TRIGGERED" }
+                }
+                let saved = order_storage(server)?
+                assert saved.get("work_item",ticket)?.ordered() == incident.ordered()
+                assert saved.all("notification").len() == 3 && saved.all("delivery").len() == 4
+                assert report_condition(initial).json<Doc>()?.ordered() == result.ordered()
+                assert report_condition(update).json<Doc>()?.ordered() == revised.ordered()
+                assert report_condition(clear).json<Doc>()?.ordered() == resolved.ordered()
+                let altered = initial.clone()
+                altered.put("data",update.child("data"))
+                assert report_condition(altered).status == 409
+                assert std.json.encode(order_storage(server)?) == std.json.encode(saved)
+            }
+        }
+    }
+}
+
+test "a registered alarm alias resolves only in the reporting company" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = condition_server()?
+        let alias = register_alarm_alias(server)?.require("alias_uri")?
+        server.keys.insert("remote",Principal { role:.Worker,tenant:"other",actor:"monitor" })
+        provide { Web(server.clone()) } {
+            let _ = exchange(http.TestReq.post("/rpc/CreateTenant").body_json(r#"{"slug":"other","display_name":"Other"}"#),200)
+            let registration = field("tenant_id","other")
+            let different = field("alias_uri",alias)
+            different.set("canonical_sid_uri","sid:other")
+            registration.put<Vec<Doc>>("aliases",[different])
+            let _ = exchange(http.TestReq.post("/rpc/UpsertEntityAliases").json(registration),200)
+            let signal = condition_event("reused",alias,false)
+            signal.remove("tenantid")
+            let own = report_condition(signal).json<Doc>()?.require("alarmId")?
+            let other = report_condition(signal,"remote").json<Doc>()?.require("alarmId")?
+            assert own != other
+            let lookup = field("tenant_id","other")
+            lookup.set("alarm_id",other)
+            let foreign = exchange(http.TestReq.post("/rpc/GetAlarm").json(lookup),200).json<Doc>()?.child("alarm")
+            assert foreign.text("affected_resource_uri") == "sid:other"
+            let clear = condition_event("clear","",true)
+            assert report_condition(clear,"remote").status == 403
+            assert report_condition(clear).json<Doc>()?.text("alarmId") == own
+            let unchanged = exchange(http.TestReq.post("/rpc/GetAlarm").json(lookup),200).json<Doc>()?.child("alarm")
+            assert unchanged.ordered() == foreign.ordered() && unchanged.text("alarm_state") == "RAISED"
+        }
+    }
+}
+
+test "event type selects a fallback target only when both the subject and the SID are absent" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = condition_server()?
+        provide { Web(move server) } {
+            let initial = condition_event("one","",false)
+            initial.remove("subject")
+            let id = report_condition(initial).json<Doc>()?.require("alarmId")?
+            let other = initial.clone()
+            other.set("type","unreachable")
+            other.set("id","two")
+            let independent = report_condition(other).json<Doc>()?.require("alarmId")?
+            assert independent != id
+            let clear = condition_event("three","",true)
+            clear.remove("subject")
+            assert report_condition(clear).json<Doc>()?.require("alarmId")? == id
+            let rows = condition_read(.ListAlarms)?.items("alarms")
+            assert rows.len() == 2
+            for row in rows {
+                let expected = if row.text("id") == id { "CLEARED" } else { "RAISED" }
+                assert row.text("alarm_state") == expected
+            }
+        }
+    }
+}
