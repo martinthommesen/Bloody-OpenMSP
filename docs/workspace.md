@@ -64,6 +64,23 @@ For a technical comparison, open **Operations → Inventory checks**. [Compare a
 
 Open **Handover** and choose a site. Staff prepare the support proposal and investigate blockers. A separate company reviewer decides whether to accept the scope and any temporary exceptions. Follow the [handover guide](handover-workspace.md) to review the current status, withdraw a proposal or trace an earlier decision.
 
+## Buy a service at a site
+
+Use **Service orders** in the workspace or open a site and follow **Service orders**. Confirm the site name and code. Switching sites clears the selection. To prepare a local example, [publish a cold-room offer](site-orders.md#prepare-the-offer-as-the-provider) and grant the buyer and reviewer separate access. Use a private store with synthetic records and separate browser sessions.
+
+1. As the buyer, choose **Offers** and open **Monitor a cold room**. Enter the quantity, room and temperature. Choose **Place order**. You need `VIEW` and `ORDER`. A separate reviewer checks the price. Buyers with `SUBSCRIPTIONS` also see the price. Follow progress in **Orders**. Cancel there while approval or fulfillment is pending.
+2. As the reviewer, open **Orders** and choose **Pending approval**. Compare the requested quantity, item values, units, prerequisites, prices, totals and any metered charges with the approved budget. Field labels come from the catalog revision the buyer used. Record a reason and choose **Approve order** or **Reject order**. Review requires `VIEW`, `APPROVE` and `SUBSCRIPTIONS`. The buyer cannot approve their own order. Keep prices out of the reason because the buyer will see it.
+3. As site staff, open the approved order to [inspect fulfillment](#manage-a-service-order). Run the [order worker](orders.md#process-one-step). Completing every item starts one subscription. Leave uncertain provider effects under review.
+4. After a [support handover](readiness.md) and fresh observations, open the completed order. Select an installed delivery for each item. Review the current contract quantity, give the customer a short summary and record the evidence reference. Choose **Propose activation**.
+5. As a different customer with `VIEW` and `SIGN_OFF`, open **Activations**. Compare the proposed services with the installation and any signed assignment. Record the reason and evidence reference. Choose **Accept activation** or **Reject activation**. [Activation](service-activation.md) records which services satisfy the purchase. It leaves the subscription and support agreement unchanged.
+6. Under **Subscriptions**, a reader with `SUBSCRIPTIONS` can inspect purchased terms. The provider owner can change quantities or plans, extend a fixed term, suspend, resume or cancel. A quantity change requires a new activation review. A pause keeps the signed assignment on file. Switching to a different plan or unit breaks the link. A new activation requires the original plan and unit.
+
+Rates use the [displayed currency scale](../workspace/money.blood). Unrecognized scales stay in exact minor units. Monthly totals show a full month before proration, usage or corrections. Activation applies once at purchase.
+
+A stale review fails without committing a change. Reopen the order or activation and compare the latest records before trying again. To recover a lost reply, repeat the original form submission without editing any field. Starting a new form creates a new request.
+
+To verify the flow locally, run `blood test tests/workspace/service_orders tests/state/service_workspace --engine native`. [State checks](verification.md) compare visible controls, direct submissions, retries and persisted records for permitted and denied requests.
+
 ## Manage a service order
 
 Open the order in **My requests** or the work queue. **Fulfillment** shows each requested change, its prerequisites and the latest result. Refresh for new results. Requesters can cancel their own visible orders. Staff can cancel orders they can access. Expand **Cancel order** and enter a reason visible to the requester and staff. A queued order stops immediately. For work in progress, cancellation stops unstarted items and waits for the worker to check and reverse existing changes.
@@ -120,6 +137,6 @@ BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/guided.blood tests/state/gui
 
 ## Operating limits
 
-Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema plus seven metadata fields. Scheduling uses its own [row limits](../workspace/scheduling/values.blood). The 256 KiB encoded body limit still applies to URL-encoded forms. Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
+Questions accept up to 1,024 UTF-8 bytes. Ordinary forms accept 128 controls. Guided and catalog forms allow the full 128-field schema plus seven metadata fields. Service orders allow up to 128 items with 128 fields each, one marker per item and eight fields for the request. For larger encoded forms use the [site order commands](reference/site-orders.md). Scheduling uses its own [row limits](../workspace/scheduling/values.blood). The 256 KiB encoded body limit still applies to URL-encoded forms. Use **Choose…** to leave a selection unset. **Empty string** is an explicit value when offered.
 
 This server renders complete pages using native Blood HTML. Refresh for new activity. Titles, comments and article bodies appear as text. Search uses the stored tokenized fields. Catalog controls cover the supported scalar schema types. An [order page](../workspace/orders/progress.blood) shows the request and pinned plan's progress. The [journal](../workspace/orders/journal.blood) and [decision form](../workspace/orders/decision.blood) use the same [commands](../workspace/orders/submit.blood) as the API. Actual fulfillment depends on the configured provider and worker. Configuration and automation commands are also accessible through the [local API](protocols.md). A synthetic page or decision never contacts a real responder or provider in demo mode.

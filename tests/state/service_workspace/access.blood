@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PurchaseSurfaceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PurchaseSeat { Buyer, Reviewer, SameActor, Prices, Signature, NoPrices, Operator, Administrator, Provider, Unassigned }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PurchaseSurface {
+    priv seat: PurchaseSeat = .Buyer
+    priv suspended: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PurchaseSession { SignIn(PurchaseSeat), ChangeStatus }
+
+impl verify.Named<PurchaseSession> for PurchaseSurfaceModel {
+    fn action_name(_m: Self,a: PurchaseSession) -> str { std.text.show(a) }
+}
+
+priv fn purchase_session(mut s: Server,site: str,seat: PurchaseSeat) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    match seat {
+        .Buyer => return TEST_CLIENT.clone()
+        .Operator => return "tech"
+        .Administrator => return "reviewer"
+        .Provider => return TEST_OWNER.clone()
+        _ => {}
+    }
+    let actor = if seat == .SameActor { "client" } else { "customer" }
+    let rights: Vec<str> = ["VIEW"]
+    match seat {
+        .Reviewer | .SameActor => { rights.push("SUBSCRIPTIONS"); rights.push("APPROVE") }
+        .Prices => rights.push("SUBSCRIPTIONS")
+        .Signature => rights.push("SIGN_OFF")
+        .NoPrices => rights.push("APPROVE")
+        _ => {}
+    }
+    if seat != .Unassigned { let _ = purchase_grant(s,site,actor,.Client,rights)? }
+    s.keys.insert("customer",Principal { actor,tenant:"acme",role:.Client })
+    "customer"
+}
+
+priv fn purchase_surface_case(state: PurchaseSurface) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = desk_server()?
+    let offer = test_owner(s,.ConfigureSiteOffering,cold_room_offer(s)?)?.child("offering")
+    let site = offer.require("site_id")?
+    let input = storefront_request(offer)?
+    input.put("values",field("storage",field("temperature","-18")))
+    let placed = order_actor(s,.Requester,"client",.PlaceSiteOrder,input)?.child("order")
+    let seat = state.seat
+    let key = purchase_session(mut s,site,seat)?
+    if state.suspended { pause_cold_room(s,placed,true)? }
+    let active = !state.suspended && seat != .Unassigned
+    let administrator = seat is .Administrator | .Provider
+    let orders = active && (administrator || (seat is .Buyer | .Operator | .Reviewer | .SameActor))
+    let prices = active && (administrator || (seat is .Prices | .Reviewer | .SameActor))
+    let sign = active && (administrator || (seat is .Buyer | .Operator | .Signature | .Prices | .Reviewer | .SameActor))
+    let purchase = active && (administrator || seat == .Buyer)
+    let decision = active && (administrator || seat == .Reviewer)
+    let cancel = active && (administrator || (seat is .Buyer | .Operator))
+    let before = std.json.encode(order_storage(s)?)
+    provide { Web(s.clone()) } {
+        let cookie = desk_login(key)?
+        let nav = visit(purchase_link(site),cookie)
+        if nav.status != (if active { 200 } else { 403 }) { return false }
+        let summary = nav.body_text()?
+        if summary.contains("tab=orders") != orders || summary.contains("tab=offers") != orders ||
+            summary.contains("tab=subscriptions") != prices || summary.contains("tab=activations") != sign { return false }
+        let activation = visit(purchase_link(site,"activations"),cookie)
+        let subs = visit(purchase_link(site,"subscriptions"),cookie)
+        if activation.status != (if sign { 200 } else { 403 }) || subs.status != (if prices { 200 } else { 403 }) { return false }
+        let detail = visit(purchase_link(site,"orders",placed.require("id")?),cookie)
+        let form = visit(purchase_link(site,"offers",offer.require("id")?),cookie)
+        let expected: u16 = if orders { 200 } else { 403 }
+        if detail.status != expected || form.status != expected { return false }
+        let directory = purchase_link(site,"orders")
+        let waiting = visit("$directory&state=PENDING_APPROVAL",cookie)
+        let complete = visit("$directory&state=COMPLETED",cookie)
+        if waiting.status != expected || complete.status != expected ||
+            waiting.body_text()?.contains(placed.require("id")?) != orders ||
+            complete.body_text()?.contains(placed.require("id")?) { return false }
+        let page = detail.body_text()?
+        if page.contains("NOK") != (orders && prices) || form.body_text()?.contains("NOK") != (orders && prices) { return false }
+        if page.contains("decide_site_order") != decision || page.contains("cancel_site_order") != cancel ||
+            form.body_text()?.contains("place_site_order") != purchase { return false }
+    }
+    before == std.json.encode(order_storage(s)?)
+}
+
+impl verify.Model<PurchaseSurface,PurchaseSession> for PurchaseSurfaceModel {
+    fn init(_m: Self,mut out: Vec<PurchaseSurface>) { out.push(PurchaseSurface {}) }
+    fn actions(_m: Self,_s: PurchaseSurface,mut out: Vec<PurchaseSession>) {
+        out.push(.ChangeStatus)
+        for seat in PurchaseSeat.values() { out.push(.SignIn(seat)) }
+    }
+    fn step(_m: Self,s: PurchaseSurface,a: PurchaseSession) -> Option<PurchaseSurface> {
+        let next = s
+        match a {
+            .SignIn(seat) => next.seat = seat
+            .ChangeStatus => next.suspended = !s.suspended
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PurchaseSurface,mut broken: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(262)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            purchase_surface_case(s) ?? false
+        }
+        if !ok { broken.push(verify.FailureId.invariant("purchase surface",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: commercial links, forms, direct reads and price visibility track live company and site authority" {
+    let spec = verify.spec<PurchaseSurfaceModel,PurchaseSurface,PurchaseSession>(PurchaseSurfaceModel {})
+    let run = spec.try_explore(.{ name:"Commercial access",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 220
+}

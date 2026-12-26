@@ -4,11 +4,13 @@ A clinic ordered monitoring for two [cold rooms](site-orders.md). The installed 
 
 Use [service activation](reference/service-activation.md) to trace each ordered item to the actual service. Keep the commercial and operational decisions separate. Completing the site order starts billing. Approving the activation records what the customer received. An [agreement](agreements.md) determines the support duties.
 
+In the [Service orders workspace](workspace.md#buy-a-service-at-a-site), open a completed order to propose the assignment. Reviewers can use **Activations** at the same site.
+
 ## Prepare the proposal
 
 Use [authenticated clients](transport.md#call-from-a-client) for distinct staff and customer identities. Start with the completed cold-room example. Set up the support team, internal runbook and a declared readiness signal at that clinic. Register the refrigeration delivery with its site, monitor ID and current profile version. Use a fresh healthy observation after both installation and purchase completion. Include each contributing monitor and [shared connection](sharing.md) at the delivery site in the support handover. Use the receiving resource ID for a shared connection. Complete that handover before submitting the activation.
 
-As site staff, use `GetSiteOrder` for the order ID, version and item codes. Require `COMPLETED`. Use `GetSiteReadiness` for the signed version and live `ready` flag. Use `GetServiceDelivery` for the current service ID and version. The server looks up the subscription through the order. Replace the capitalized selectors and example revisions below with your results.
+As site staff, use `GetSiteOrder` for the order ID, version and item codes. Require `COMPLETED` and copy `order.activation_basis` into `expected_activation_basis`. Check its current quantity against the installation. If it is absent, confirm the active subscription and plan with the provider. Use `GetSiteReadiness` for the signed version and live `ready` flag. Use `GetServiceDelivery` for the current service ID and version. The server looks up the subscription through the order. Replace the capitalized selectors and example revisions below with your results.
 
 Send this body to [ProposeServiceActivation](reference/service-activation.md#proposeserviceactivation). Use revision 0 for the first proposal.
 
@@ -18,6 +20,7 @@ Send this body to [ProposeServiceActivation](reference/service-activation.md#pro
   "site_id": "SITE",
   "site_order_id": "ORDER",
   "expected_order_version": 3,
+  "expected_activation_basis": {"quantity": 2, "subscription_version": 1, "term_index": 0},
   "expected_readiness_version": 2,
   "expected_version": 0,
   "items": [

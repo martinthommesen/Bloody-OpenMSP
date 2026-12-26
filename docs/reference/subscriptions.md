@@ -14,7 +14,7 @@ Create a `plan` with unique lowercase `code`, `name`, `unit`, three uppercase le
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns `plans`. Customers need `SUBSCRIPTIONS` at the supplied `site_id` and see available plans only. Only the provider owner may omit the site to review all plans, including unavailable ones.
+Returns `plans`. Customers need `SUBSCRIPTIONS` at the supplied `site_id` and see available plans only. Only the provider owner may omit the site to review all plans, including unavailable ones. To compare alternatives, supply `site_id` and put the subscription ID in `alternatives_for`. This also requires `VIEW`. The server counts only available plans in the same currency whose totals fit the current quantity. It excludes the current revision before pagination.
 
 ## CreateSubscription
 

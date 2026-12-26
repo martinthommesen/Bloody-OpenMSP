@@ -6,12 +6,12 @@ Use [site orders](reference/site-orders.md) for work that purchases a plan. [Ord
 
 ## Prepare the offer as the provider
 
-Use [a fresh private store](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
+Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. [Version 10](architecture.md#storage-protection) keeps the published labels and units with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
 
 ```sh
 ./openmsp call RegisterSite '{"tenant_id":"acme","code":"clinic","name":"North clinic","address":"Building 12","iana_timezone":"UTC","idempotency_key":"clinic-site"}'
 ./openmsp call ConfigureSubscriptionPlan '{"tenant_id":"acme","code":"storage","name":"Cold storage monitor","currency":"NOK","unit":"room","monthly_unit_minor":2300,"activation_unit_minor":100,"idempotency_key":"storage-plan"}'
-./openmsp call ApplyBlueprint '{"key":"storage.monitor","title":"Room monitoring","json_schema":"{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"temperature\":{\"type\":\"integer\"}},\"required\":[\"room\",\"temperature\"]}","fulfillment_workflow_name":"recordInventoryWorkflow"}'
+./openmsp call ApplyBlueprint '{"key":"storage.monitor","title":"Room monitoring","json_schema":"{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"temperature\":{\"type\":\"integer\",\"title\":\"Temperature in °C\"}},\"required\":[\"room\",\"temperature\"]}","fulfillment_workflow_name":"recordInventoryWorkflow"}'
 ./openmsp call ListSiteOfferings '{"tenant_id":"acme","site_id":"SITE","view":"CATALOG"}'
 ```
 
@@ -26,6 +26,8 @@ First publication reserves each catalog key for site orders across the company. 
 For a bundle, give each component a unique code. A monitor that needs a connection first can declare `"relies_on_item_codes":["connection"]` when the same offer includes the `connection` item. The first submitted item selects the order’s routing rules. Prerequisites run first and reverse last. Quantity is a count of subscription units for the entire bundle. Each line represents one operation with that quantity, so confirm that the chosen provider supports it.
 
 ## Place and review a purchase
+
+Use the [Service orders workspace](workspace.md#buy-a-service-at-a-site) to buy, review and follow the installation in a browser. The command sequence below uses the same checks.
 
 Use [authenticated requests](transport.md#call-from-a-client) to select distinct identities. Local `call` always uses one owner named `local`. Grant the buyer `VIEW` and `ORDER` at the [site](sites.md). Grant a different reviewer `VIEW`, `APPROVE` and `SUBSCRIPTIONS` there. Use a separate credential for the worker.
 

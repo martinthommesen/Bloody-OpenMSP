@@ -2,7 +2,7 @@
 
 A company has installed two cold rooms. Both appear in the [equipment inventory](inventory.md), and the provider has checked the alarm signals. A new responder must know where to find the recovery procedure. The company must be able to check the scope of support and decline it. Only after those steps can the site become ready for support.
 
-Use a [fresh version 9 store](architecture.md) for shared handovers. A signature from an earlier layout cannot establish this scope. OpenMSP refuses the old store and leaves it in place.
+Use a [fresh store and key](architecture.md#storage-protection). Shared handovers bind resource connections to the signature. OpenMSP rejects earlier storage formats and leaves the file in place.
 
 Use the [handover workspace](handover-workspace.md) to complete these steps in the browser.
 

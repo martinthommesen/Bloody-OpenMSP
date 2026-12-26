@@ -8,7 +8,9 @@ Select one active company and one active site. Each write requires a distinct `i
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-An owner, operator or company administrator supplies `site_id`, `site_order_id`, `expected_order_version`, `expected_readiness_version`, `expected_version`, `items`, `summary`, `reason` and `evidence_reference`. Use a non-sensitive customer-facing `summary` of up to 150 characters. Use version 0 for the first proposal on a completed purchase. Use the existing activation version for later proposals. The order identifies exactly one active subscription. A direct subscription or a free-text order reference cannot establish that link.
+An owner, operator or company administrator supplies `site_id`, `site_order_id`, `expected_order_version`, `expected_activation_basis`, `expected_readiness_version`, `expected_version`, `items`, `summary`, `reason` and `evidence_reference`. Use a non-sensitive customer-facing `summary` of up to 150 characters. Use version 0 for the first proposal on a completed purchase. Use the existing activation version for later proposals. The order identifies exactly one active subscription. A direct subscription or a free-text order reference cannot establish that link.
+
+Use [GetSiteOrder](site-orders.md#getsiteorder) and copy the entire `order.activation_basis` into `expected_activation_basis`. It pins the current `quantity`, `subscription_version` and effective `term_index`. A scheduled change can take effect without a new subscription version. Read and confirm the new quantity before resubmitting.
 
 Each item requires `item_code`, `service_id` and `expected_service_version`. Include every purchased item exactly once. Use deliveries at this site with fresh, healthy observations after purchase completion. The signed site handover must include every local monitor and shared connection on the delivery and its dependencies. An open proposal blocks another submission. Refresh stale records before retrying. A pending replacement leaves the last signed assignment in effect.
 
@@ -16,7 +18,7 @@ Each item requires `item_code`, `service_id` and `expected_service_version`. Inc
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and `activation_id`. A site staff member, a customer with `SIGN_OFF` or `SUBSCRIPTIONS`, or the buyer with `ORDER` may read the assignment. All need `VIEW`. Only a customer who can decide receives a `review_token`. It is bound to their identity, role and reviewed proposal. Only `SUBSCRIPTIONS` reveals the `subscription_id`.
+Supply `site_id` and `activation_id`. A site staff member, a customer with `SIGN_OFF` or `SUBSCRIPTIONS`, or the buyer with `ORDER` may read the assignment. All need `VIEW`. Only a customer who can decide receives a `review_token`. It is bound to their identity, role and reviewed proposal. On `GetServiceActivation`, the reviewer also receives `can_accept`. This repeats the approval checks without saving a decision. If the proposal is stale the reviewer can still reject it. Only `SUBSCRIPTIONS` reveals the `subscription_id`.
 
 The `activation` contains the `proposal` and `accepted` assignments when present. Each lists the item codes, deliveries, quantity and summary. `ACTIVE` records customer acceptance. `commercial_active` checks that assignment against the current contract. `handover_current` checks whether the original handover remains on record. `readiness_current` reports whether the site still meets its current handover requirements. An accepted delivery can keep its earlier handover while a changed dependency blocks readiness. A service outage alone preserves the accepted commercial link.
 

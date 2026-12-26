@@ -1,0 +1,108 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ContractSurfaceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ContractWindow { Live, Fixed, Paused, Cancelled, Expired, Pending, Scheduled }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ContractSurface {
+    priv term: ContractWindow = .Live
+    priv owner: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ContractVisit { ChangeRole, Term(ContractWindow) }
+
+impl verify.Named<ContractVisit> for ContractSurfaceModel {
+    fn action_name(_m: Self,a: ContractVisit) -> str { std.text.show(a) }
+}
+
+priv fn browser_contract(s: Server,term: ContractWindow) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let setup = cold_room_offer(s)?
+    let site = setup.require("site_id")?
+    let _ = purchase_grant(s,site,"staff",.Client,["VIEW","SUBSCRIPTIONS"])?
+    let plan = test_owner(s,.ListSubscriptionPlans,Doc {})?.items("plans")[0]
+    let start = if term == .Pending { 1800000060u64 } else { 1799999940u64 }
+    let q = subscription_order(site,plan,2,start,"fixture-contract")
+    if term == .Fixed { q.set("ends_at",stamp(1800000600)) }
+    if term == .Expired { q.set("ends_at",stamp(1799999990)) }
+    q.set("idempotency_key","open")
+    let issued = test_owner(s,.CreateSubscription,q)?.read<Doc>("subscription")?
+    if !(term is .Paused | .Cancelled | .Scheduled) { return issued }
+    let at = if term == .Scheduled { 1800000030u64 } else { 1800000000u64 }
+    let action = if term == .Cancelled { "CANCEL" } else { "SUSPEND" }
+    let change = contract_edit(issued,action,at)
+    change.set("idempotency_key","pause-or-close")
+    test_owner(s,.ChangeSubscription,change)?.read<Doc>("subscription")?
+}
+
+priv fn contract_surface_case(state: ContractSurface) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = desk_server()?
+    let row = browser_contract(s,state.term)?
+    let site = row.require("site_id")?
+    let id = row.require("id")?
+    let version = row.num("version")
+    provide { Web(s.clone()) } {
+        let cookie = desk_login(if state.owner { TEST_OWNER.clone() } else { "staff" })?
+        let path = purchase_link(site,"subscriptions",id)
+        let page = visit(path,cookie).body_text()?
+        if !page.contains("NOK 23.00") || !page.contains("NOK 46.00") || !page.contains("NOK 0.07") { return false }
+        if page.contains("Activation ×") || page.contains("Activation per license") { return false }
+        let live = state.owner && (state.term is .Live | .Fixed)
+        let paused = state.owner && state.term == .Paused
+        let renew = state.owner && (state.term is .Fixed | .Expired)
+        if page.contains("suspend_subscription") != live || page.contains("resume_subscription") != paused ||
+            page.contains("cancel_subscription") != (live || paused) || page.contains("change_subscription") != (live || paused) ||
+            page.contains("renew_subscription") != renew || page.contains("goal=plans") != (live || paused) { return false }
+        let csrf = hidden_value(page,"csrf")?
+        let edit = "tenant=acme&site=$site&id=$id&version=$version&action_key=browser-test&csrf=$csrf"
+        let before = std.json.encode(order_storage(s)?)
+        let input = if renew { "$edit&action=renew_subscription&ends_at=2030-01-01T00%3A00" }
+            else { "$edit&action=change_subscription&quantity=3" }
+        let response = purchase_post(cookie,input)
+        let expected: u16 = if !state.owner { 403 } else if live || paused || renew { 303 } else { 409 }
+        if response.status != expected { return false }
+        let saved = std.json.encode(order_storage(s)?)
+        if expected != 303 { return saved == before }
+        if saved == before || purchase_post(cookie,input).status != 303 || saved != std.json.encode(order_storage(s)?) { return false }
+        let current = test_owner(s,.GetSubscription,contract_query(row))?.child("subscription")
+        if current.num("version") != version+1 { return false }
+        if renew { current.text("ends_at") == "2030-01-01T00:00:00Z" }
+        else { current.num("quantity") == 3 && current.flag("active") == live }
+    }
+}
+
+impl verify.Model<ContractSurface,ContractVisit> for ContractSurfaceModel {
+    fn init(_m: Self,mut out: Vec<ContractSurface>) { out.push(ContractSurface {}) }
+    fn actions(_m: Self,_s: ContractSurface,mut out: Vec<ContractVisit>) {
+        out.push(.ChangeRole)
+        for term in ContractWindow.values() { out.push(.Term(term)) }
+    }
+    fn step(_m: Self,s: ContractSurface,a: ContractVisit) -> Option<ContractSurface> {
+        let next = s
+        match a {
+            .Term(term) => next.term = term
+            .ChangeRole => next.owner = !s.owner
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ContractSurface,mut broken: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(617)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            contract_surface_case(s) ?? false
+        }
+        if !ok { broken.push(verify.FailureId.invariant("contract controls",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: subscription controls and writes respect current terms and the provider boundary" {
+    let spec = verify.spec<ContractSurfaceModel,ContractSurface,ContractVisit>(ContractSurfaceModel {})
+    let run = spec.try_explore(.{ name:"Contract workspace",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 14 && run.space.generated_edges() == 112
+}
