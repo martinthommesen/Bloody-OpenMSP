@@ -1,0 +1,81 @@
+namespace openmsp.telemetry
+
+/// Each accepted gauge or counter delta fits u64. Their sum may exceed
+/// u64, but no bucket can hold more than one sample per second. Temporarily
+/// recover that exact numerator in at most two BigInt limbs.
+priv fn weighted_mean(prior: Option<Average>,r: Reading) -> Average fails { Problem } {
+    let mean = prior ?? Average { whole:0,remainder:0,divisor:0 }
+    let q = std.bigint.BigInt.from_u64(mean.whole)
+    let d = std.bigint.BigInt.from_u64(mean.divisor)
+    let remainder = std.bigint.BigInt.from_u64(mean.remainder)
+    let units = std.bigint.BigInt.from_u64(raw_units(r)?)
+    let sum = q.mul(d).add(remainder).add(units)
+    let weight = mean.divisor + r.period_secs
+    let (whole,part) = sum.div_rem(std.bigint.BigInt.from_u64(weight)) ?? fail Problem.InvalidState
+    Average {
+        whole:whole.to_u64_checked() ?? fail Problem.InvalidState,
+        remainder:part.to_u64_checked() ?? fail Problem.InvalidState,divisor:weight
+    }
+}
+
+priv fn include_status(mut b: HistoryBucket,rule: SummaryRule,update: Update) fails { Problem } {
+    let row = update.status
+    b.stats.samples += 1
+    if row.active { b.active_samples += 1 }
+    if row.quality != .Current && row.reading.is_some() { fail Problem.InvalidState }
+    match row.quality {
+        .Absent => b.stats.absent += 1
+        .Baseline => b.stats.baselines += 1
+        .Discontinuity => b.stats.discontinuities += 1
+        .Current => {
+            let value = row.reading ?? fail Problem.InvalidState
+            check_value(rule,value)?
+            b.stats.mean = .Some(weighted_mean(b.stats.mean,value)?)
+            include_reading(mut b.stats,value)
+        }
+        .Stale => fail Problem.InvalidState
+    }
+    match update.transition {
+        .Raised => b.raised += 1
+        .Cleared => b.cleared += 1
+        .Unchanged => {}
+        .Duplicate => fail Problem.Conflict
+    }
+}
+
+priv fn extend_or_rotate(rule: SummaryRule,prior: HistoryBucket,first: HistoryBucket) -> HistoryBucket fails { Problem } {
+    check_bucket(rule,prior,first.last_received_at)?
+    let at = first.first_observed_at
+    if at <= prior.last_observed_at || first.collection_epoch < prior.collection_epoch { fail Problem.OutOfOrder }
+    let changed = prior.collection_epoch != first.collection_epoch
+    let rotate = changed || first.starts_at != prior.starts_at
+    let next = if rotate { first.clone() } else { prior.clone() }
+    if rotate {
+        next.epoch_changed = changed
+        let span = (first.starts_at-prior.starts_at)/rule.width
+        if span > 0 { next.empty_buckets_before = span-1 }
+    }
+    let gap = at-prior.last_observed_at
+    next.last_observed_at = at
+    next.last_received_at = first.last_received_at
+    next.max_observation_gap_secs = std.num.max(next.max_observation_gap_secs,gap)
+    if gap > rule.cadence { next.over_cadence += 1 }
+    if first.last_received_at-prior.last_observed_at >= rule.stale_after { next.stale_gaps += 1 }
+    next
+}
+
+/// Accept only the transition just produced by observe. A counter rate
+/// belongs in full to the segment ending that measurement interval.
+pub fn summarize(rule: SummaryRule,previous: Option<HistoryBucket>,update: Update,received_at: u64,epoch: u64)
+    -> HistoryBucket fails { Problem } {
+    let at = update.status.observed_at ?? fail Problem.InvalidSample
+    if at > received_at || received_at-at >= rule.stale_after { fail Problem.InvalidSample }
+    let first = HistoryBucket {
+        starts_at:at-at%rule.width,collection_epoch:epoch,first_observed_at:at,last_observed_at:at,last_received_at:received_at
+    }
+    let result = if previous is .Some(prior) { extend_or_rotate(rule,prior,first)? } else { first }
+    result.max_receipt_lag_secs = std.num.max(result.max_receipt_lag_secs,received_at-at)
+    include_status(mut result,rule,update)?
+    check_bucket(rule,result,received_at)?
+    result
+}
