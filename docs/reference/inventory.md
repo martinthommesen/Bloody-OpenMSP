@@ -20,13 +20,19 @@ Send `source_id`, `expected_version`, `reason` and changes to `name`, `enabled`,
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `source_id`. Returns `source` with its current profile, plus `manifest` when one exists. Scheduled sources include `source.poll` with their current lease outcome and schedule. Only a successful observation advances `last_sample_at`.
+Supply `source_id`. Returns `source` with its current profile, site name, site status and latest evidence header if any, plus `manifest` when one exists. Scheduled sources include `source.poll` with their current lease outcome and schedule. Only a successful observation advances `last_sample_at`.
 
 ## ListInventorySources
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Optionally filter by `site_id`. Returns an authorized page of `sources`, including paused ones. Scheduled sources have the same `poll` summary as `GetInventorySource`.
+
+## PreviewExpectedInventory
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Send `source_id`, `expected_version`, `expected_manifest_version`, a draft `positions` array as in SetExpectedInventory and optional `page`. Returns a page of positions in draft order with an `asset` identity and `current` flag. This checks deployment at the source site and the asset revision. The preview accepts incomplete hierarchies and makes no reservation. Saving rechecks the entire installation.
 
 ## SetExpectedInventory
 
@@ -68,7 +74,7 @@ Specify `source_id` and `sequence` for the retained `snapshot` and its normalize
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Send `source_id` for current `status`, `differences`, `open_reviews`, versions and the latest evidence header when present. See the [status guide](../inventory.md#read-the-result).
+Send `source_id` for current `status`, `differences`, referenced `assets` by ID, `open_reviews`, versions and the latest evidence header when present. See the [status guide](../inventory.md#read-the-result).
 
 ## ListInventoryReviews
 
@@ -76,8 +82,16 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Optionally filter by `site_id`, `source_id` and `status` (`OPEN` or `RESOLVED`). Returns a page of `reviews`, newest first, with the observations behind each discrepancy.
 
+Use `view: "SUMMARY"` for the discrepancy count, source and site names in place of the full differences.
+
+## GetInventoryReview
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `review_id`. Returns the full `review` including the original differences and any recorded resolution, even after the observation rotates out of history. The accompanying `assets` map gives current unit labels by ID without purchase details.
+
 ## DecideInventoryReview
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-After fresh evidence verifies every expected position, supply the open `review_id`, `expected_version`, a one-line `reason` and `evidence_reference`. Returns the resolved `review` with the reviewer and verifying sequence. This cannot change the expected or purchased equipment.
+After fresh evidence verifies every expected position, supply the open `review_id`, `expected_version`, `expected_sequence` from the latest reconciliation, a one-line `reason` and `evidence_reference`. Returns the resolved `review` with the reviewer and verifying sequence. This cannot change the expected or purchased equipment.

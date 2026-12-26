@@ -1,5 +1,7 @@
 # Reconcile a site installation
 
+Use [Inventory checks in the workspace](inventory-workspace.md) to enroll a source, map deployed units and review discrepancies through the same commands.
+
 A carrier reports a router in a rack. Its serial belongs to a spare in the warehouse. Keep the purchased assets where the records place them. Compare the evidence with the installation plan, inspect the rack and record the outcome. A later healthy report alone cannot settle that discrepancy.
 
 ## Establish the expected equipment
@@ -73,7 +75,7 @@ Use [GetInventoryReconciliation](reference/inventory.md#getinventoryreconciliati
 | `REVIEW` | The latest equipment matches. Resolve earlier changes with a reason and evidence. |
 | `VERIFIED` | All mapped positions match fresh evidence and no reviews are open for the source. Site acceptance remains a separate decision. |
 
-The same reported discrepancy stays in one open review. Even after report rotation, [ListInventoryReviews](reference/inventory.md#listinventoryreviews) retains the initial discrepancy and a reference to the original observation. Inspect the installation. Fix the physical condition or correct recorded expectations through an authorized change. After fresh evidence matches all positions, use [DecideInventoryReview](reference/inventory.md#decideinventoryreview) with the review ID and version, a brief reason and an opaque reference to the inspection. A closure never marks a missing device as disposed.
+The same reported discrepancy stays in one open review. Even after report rotation, [ListInventoryReviews](reference/inventory.md#listinventoryreviews) retains the initial discrepancy and a reference to the original observation. Inspect the installation. Fix the physical condition or correct recorded expectations through an authorized change. After fresh evidence matches all positions, use [DecideInventoryReview](reference/inventory.md#decideinventoryreview) with the review ID, review version, `expected_sequence` matching the latest observation you inspected, a brief reason and an opaque reference to the inspection. A closure never marks a missing device as disposed.
 
 For a missing component or incorrect model with other confirmed equipment, consider [a time-limited risk exception](exceptions.md). It leaves reconciliation in `DRIFT`. Only [site handover](readiness.md) can use the independently approved exception.
 

@@ -1,0 +1,93 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct InventoryOfficeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryOfficeActor { Owner, Admin, Operator, Client }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryOfficeAction { Pause, OldSource, OpenPause, Resolve, StillDifferent, Expired, Newer, MissingProof, MissingToken }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct InventoryOfficeCase {
+    priv actor: InventoryOfficeActor = .Operator
+    priv action: InventoryOfficeAction = .Pause
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum InventoryOfficeStep { As(InventoryOfficeActor), Submit(InventoryOfficeAction) }
+
+impl verify.Named<InventoryOfficeStep> for InventoryOfficeModel {
+    fn action_name(_m: Self,a: InventoryOfficeStep) -> str { std.text.show(a) }
+}
+
+priv fn authorized_inventory_form(state: InventoryOfficeCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
+    let server = monitor_office()?
+    let site = enrolled_office(server)?.require("id")?
+    let id = office_source(server,site)?.require("id")?
+    let pause = state.action is .Pause | .OldSource | .OpenPause
+    let review = if !pause || state.action == .OpenPause { office_drift(server,site,id)? } else { "" }
+    if !pause && state.action != .StillDifferent { office_observe(server,id,"N-101")? }
+    if state.action == .Newer { office_observe(server,id,"N-101")? }
+    if state.action == .Expired { std.sim.ClockCtrl.advance(300000000000) }
+    let q = field("source_id",id)
+    let original = test_owner(server,.GetInventorySource,q)?.ordered()
+    let open = test_owner(server,.ListInventoryReviews,q)?.ordered()
+    let actor = match state.actor { .Owner => TEST_OWNER, .Admin => "admin", .Operator => "staff", .Client => "client" }
+    provide { Web(server.clone()) } {
+        let cookie = office_login(actor)?
+        let queue = visit("/app/queue?tenant=acme",cookie).body_text()?
+        let csrf = if state.action == .MissingToken { "" } else { hidden_value(queue,"csrf")? }
+        let version = if state.action == .OldSource { 2u64 } else { 1u64 }
+        let reference = if state.action == .MissingProof { "" } else { "proof-17" }
+        let action = if pause { "pause_source&id=$id" }
+            else { "decide_review&id=$review&expected_sequence=2&evidence_reference=$reference" }
+        let form = "tenant=acme&csrf=$csrf&action_key=once&version=$version&reason=Checked&action=$action"
+        let denied = state.actor == .Client || (pause && state.actor == .Operator) || state.action == .MissingToken
+        let conflict = state.action is .OldSource | .OpenPause | .StillDifferent | .Expired | .Newer
+        let expected = if denied { 403u16 } else if conflict { 409u16 } else if state.action == .MissingProof { 400u16 } else { 303u16 }
+        for _attempt in 0..2 {
+            if office_post(cookie,form,INVENTORY_PATH).status != expected { return false }
+        }
+        let after = test_owner(server,.GetInventorySource,q)?
+        let reviews = test_owner(server,.ListInventoryReviews,q)?
+        if expected != 303 { return after.ordered() == original && reviews.ordered() == open }
+        if pause {
+            let row = after.child("source")
+            return !row.flag("enabled") && row.num("version") == 2 && reviews.ordered() == open
+        }
+        let receipt = reviews.items("reviews")
+        after.ordered() == original && receipt.len() == 1 && receipt[0].text("status") == "RESOLVED" &&
+            receipt[0].num("version") == 2 && receipt[0].num("verified_sequence") == 2
+    }
+}
+
+impl verify.Model<InventoryOfficeCase,InventoryOfficeStep> for InventoryOfficeModel {
+    fn init(_m: Self,mut out: Vec<InventoryOfficeCase>) { out.push(InventoryOfficeCase {}) }
+    fn actions(_m: Self,_s: InventoryOfficeCase,mut out: Vec<InventoryOfficeStep>) {
+        for actor in InventoryOfficeActor.values() { out.push(.As(actor)) }
+        for action in InventoryOfficeAction.values() { out.push(.Submit(action)) }
+    }
+    fn step(_m: Self,s: InventoryOfficeCase,a: InventoryOfficeStep) -> Option<InventoryOfficeCase> {
+        let next = s
+        match a { .As(actor) => next.actor = actor, .Submit(action) => next.action = action }
+        .Some(next)
+    }
+    fn check(_m: Self,s: InventoryOfficeCase,mut broken: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(956)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            authorized_inventory_form(s) ?? false
+        }
+        if !ok { broken.push(verify.FailureId.invariant("inventory workspace authority",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: real inventory submissions enforce role, source revision, verified sequence, freshness, proof and exact retries" {
+    let spec = verify.spec<InventoryOfficeModel,InventoryOfficeCase,InventoryOfficeStep>(InventoryOfficeModel {})
+    let run = spec.try_explore(.{ name:"InventoryOffice",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 468
+}
