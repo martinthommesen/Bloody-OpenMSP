@@ -22,6 +22,12 @@ The defaults enable `timers`, `orders` and `actions`. Set individual flags to fa
 
 Use [direct RESTCONF collection](restconf.md) for enrolled IETF or OpenConfig resources. Other sources follow the feed envelope in their collection guide.
 
+## Wait for other writers
+
+Set `store_wait_ms` in a local worker profile to control how long each command can wait for a busy database. The default is 5000 ms. Use 0 to try once or choose up to 10000 ms. The timeout covers opening a transaction, independently for the claim and the report. It never repeats a device request or a database commit. HTTP and interactive commands keep their one-second budget.
+
+Allow time for the report as well as the request when sizing leases. Waiting consumes real lease time. An expired lease still goes through its usual refusal or review checks. If you see `store_busy` repeatedly, check writer latency, space out collection and reserve CPU time for the worker. Inspect the lease before retrying. A refused claim made no request, while a refused report may follow an actual external effect.
+
 ## Poll several monitors at once
 
 Start with the [single-source profile](monitoring.md#schedule-collection). Add the approved peers, set `monitor_concurrency` to 4 and `max_per_cycle` to 10. If ten monitors are due, the worker reserves up to four in the first round, four in the next and two in the last. Idle slots stay unused. A refusal still consumes a claim. The limit applies separately to each queue.
@@ -112,6 +118,6 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 - `delivered`, `deferred`, `cancelled` and `dead_letters` count notifications by outcome. `timer_changes` counts page actions and work revisions during the tick. `cancelled` includes pending notices suppressed before dispatch, retirements observed on a tick or claim, and cancellations received during completion. See [service deadlines](deadlines.md) for the escalation rules.
 - `missing_credentials`, `unavailable_orders` and `unavailable_subscriptions` indicate skipped destinations. Correct the environment, endpoint, record status, reference or version. Healthy peers keep running.
 - A single cycle exits 2 on a skipped destination, failed poll, failed tool or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order or action needing review. Monitor counters as well as exit status.
-- [Opening each transaction](architecture.md#from-caller-to-commit) has a one-second contention budget. A persistent worker logs `store_busy` and tries the next cycle. With `--once`, that fault returns 1. Before repeating external work, check the last recorded delivery, claim or receipt. Other fatal errors require a restart.
+- [Opening each worker transaction](architecture.md#from-caller-to-commit) has a separate wait budget. Configure it in [the local worker profile](#wait-for-other-writers). A persistent worker logs `store_busy` and tries the next cycle. With `--once`, that fault returns 1. Before repeating external work, check the last recorded delivery, claim or receipt. Other fatal errors require a restart.
 
 Trace the [loop](../worker/runner.blood), [profile](../worker/profile.blood), [route checks](../domains/destinations.blood), [channel](../worker/channel.blood) and [delivery transitions](../domains/deliveries.blood). The [network test](../tests/worker/network.blood) runs a disposable receiver over the actual mutually authenticated channel.
