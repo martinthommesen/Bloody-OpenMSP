@@ -91,6 +91,8 @@ Open **Handover** and choose a site. Staff prepare the support proposal and inve
 
 ## Buy a service at a site
 
+As the provider owner, open [Plans and Offers](publication.md#publish-in-the-workspace) to set company rates and publish reviewed offers at an active site.
+
 Use **Service orders** in the workspace or open a site and follow **Service orders**. Confirm the site name and code. Switching sites clears the selection. To prepare a local example, [publish a cold-room offer](site-orders.md#prepare-the-offer-as-the-provider) and grant the buyer and reviewer separate access. Use a private store with synthetic records and separate browser sessions.
 
 1. As the buyer, choose **Offers** and open **Monitor a cold room**. Enter the quantity, room and temperature. Choose **Place order**. You need `VIEW` and `ORDER`. A separate reviewer checks the price. Buyers with `SUBSCRIPTIONS` also see the price. Follow progress in **Orders**. Cancel there while approval or fulfillment is pending.

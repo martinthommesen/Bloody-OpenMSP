@@ -4,17 +4,27 @@
 
 Use one active company per call. Every write requires an `idempotency_key`. Reuse the exact request after a lost reply. Each list supports [standard pagination](../reference.md#common-fields). Dates use whole-second RFC 3339 instants and each `billing_period` is a UTC calendar month written as `YYYY-MM`. Creating or changing a subscription, posting a charge or approving an adjustment fails before saving if any affected [running total](../subscriptions.md#keep-a-month-billable) would exceed the signed 64-bit range.
 
+## PreviewSubscriptionPlan
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Send the plan fields below without `review_token`. The response includes `review.before` for edits, `review.after`, every affected site offer with its revision, site status and current availability, and the number of pending approvals and plan change requests. Even a withdrawn offer keeps its published terms. The preview makes no writes. Keep the returned `review_token` for the same actor, company, inputs and impact. See the [walkthrough](../publication.md#review-the-company-plan).
+
 ## ConfigureSubscriptionPlan
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
 Create a `plan` with unique lowercase `code`, `name`, `unit`, three uppercase letters in `currency` and a nonnegative `monthly_unit_minor`. Optional `activation_unit_minor` defaults to zero, `available` to true and `meters` to an empty array. Each meter needs a unique lowercase `code`, `unit` and nonnegative `unit_minor`. Optional `initial_term_days` defaults to zero for an open term. Optional `entitlements` defaults to an empty array. Each of up to 32 rules needs a unique lowercase `code`, `name`, `unit`, `kind` of `MONTHLY_ALLOWANCE` or `CAPACITY`, and positive `units_per_quantity`. For an edit supply `plan_id`, `expected_version` and the changed fields. The code and currency are fixed. Editing a plan leaves existing subscriptions on their purchased rates.
 
+Send the original fields with the `review_token` from [PreviewSubscriptionPlan](#previewsubscriptionplan) and a write key. Review is required when creating, editing or withdrawing a plan. If a linked site, offer revision or pending purchase changes the reviewed impact, review it again. A successful retry with the same key and content returns the original result after an access check.
+
 ## ListSubscriptionPlans
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Returns `plans`. Customers need `SUBSCRIPTIONS` at the supplied `site_id` and see available plans only. Only the provider owner may omit the site to review all plans, including unavailable ones. To compare alternatives, supply `site_id` and put the subscription ID in `alternatives_for`. This also requires `VIEW`. The server counts only available plans in the same currency whose totals fit the current quantity. It excludes the current revision, incompatible units for previously used entitlement codes and capacity reductions below outstanding allocations before pagination.
+
+The provider owner can search by `q` across plan names and codes or choose one exact `plan_id`. Use at most one of `q`, `plan_id` and `alternatives_for`.
 
 ## CreateSubscription
 

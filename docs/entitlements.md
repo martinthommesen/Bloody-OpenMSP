@@ -6,10 +6,19 @@ Start with a fresh [private local store and key](../README.md#try-a-private-loca
 
 ## Define the plan
 
-Create `acme` and [register the clinic](sites.md). Publish this plan as the provider owner.
+Create `acme` and [register the clinic](sites.md). Review and publish this plan as the provider owner with Bash and [jq](https://jqlang.org/).
 
 ```sh
-./openmsp call ConfigureSubscriptionPlan '{"tenant_id":"acme","code":"managed","name":"Managed ports","unit":"switch","currency":"NOK","monthly_unit_minor":999,"activation_unit_minor":140,"initial_term_days":31,"entitlements":[{"code":"ports","name":"Installed ports","unit":"port","kind":"CAPACITY","units_per_quantity":4},{"code":"visits","name":"Support visits","unit":"visit","kind":"MONTHLY_ALLOWANCE","units_per_quantity":3}],"idempotency_key":"managed-plan"}'
+plan='{"tenant_id":"acme","code":"managed","name":"Managed ports","unit":"switch","currency":"NOK","monthly_unit_minor":999,"activation_unit_minor":140,"initial_term_days":31,"entitlements":[{"code":"ports","name":"Installed ports","unit":"port","kind":"CAPACITY","units_per_quantity":4},{"code":"visits","name":"Support visits","unit":"visit","kind":"MONTHLY_ALLOWANCE","units_per_quantity":3}]}'
+review=$(./openmsp call PreviewSubscriptionPlan "$plan")
+printf '%s\n' "$review" | jq -e '.review'
+```
+
+Check the proposed terms and affected purchases. When they match the [intended plan](publication.md), publish with this owner’s token.
+
+```sh
+request=$(jq -cn --argjson plan "$plan" --argjson review "$review" '$plan + {review_token:$review.review_token,idempotency_key:"managed-plan"}')
+./openmsp call ConfigureSubscriptionPlan "$request"
 ```
 
 Publish the plan in a [site offer](site-orders.md) and buy two switches. For an existing installation, [record the sale directly](subscriptions.md#record-the-sale). Keep the resulting subscription ID.

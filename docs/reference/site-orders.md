@@ -4,6 +4,12 @@
 
 Select one active company and one active site. Every write requires an `idempotency_key`. Retrying the same request returns its original acknowledgement if the actor still has the necessary rights. Read the current record for fresh state. Lists accept [standard pagination](../reference.md#common-fields).
 
+## PreviewSiteOffering
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Send the offer fields below without `review_token`. Inspect `review` for the site and its revision, the previous offer on edits, proposed terms, item dependencies, routing, new permanent catalog reservations and pending approval count. Previewing reserves nothing. Keep `review_token` for this exact request and owner. See the [walkthrough](../publication.md#review-the-site-offer).
+
 ## ConfigureSiteOffering
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
@@ -12,6 +18,8 @@ Supply `site_id`, a lowercase `code` unique at the site, `name`, `plan_id`, `exp
 
 For edits, supply `site_id`, `offering_id`, `expected_version` and changed fields. Site and code stay fixed. To adopt a plan revision, send both plan selectors. To update any item, resubmit the complete item list. Setting `available` to false withdraws the offer and preserves its key reservations.
 
+All writes, including withdrawal, require the original fields with a `review_token` from [PreviewSiteOffering](#previewsiteoffering) and a write key. Review again if the edition, plan, pending approval set, site or reservation changes the proposal. If a response is lost, retry the identical write and key.
+
 ## ListSiteOfferings
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
@@ -19,6 +27,8 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 Send `site_id`. The default `view` is `OFFERS`. Optional `offering_id` selects one exact offer in this view. An unknown or hidden offer returns an empty list. `can_order` reflects current placement rights and catalog visibility. Buyers, commercial reviewers and site staff can read `offerings`. Every offer shows `initial_term_days`, zero for an open duration. Only `SUBSCRIPTIONS` grants access to `price`, including any [included entitlements](../entitlements.md). The provider owner also sees withdrawn or stale offers. A customer sees only current available offers that satisfy every item’s catalog visibility rules.
 
 For `view` set to `CATALOG`, only the provider owner can read `catalog`. Each entry supplies the current effective form, `key`, `blueprint_id`, `expected_spec_digest`, `reserved_for_site` and `ready`. Readiness checks the registered fulfillment workflow and provider selection. Include reserved keys when refreshing an offer.
+
+In `CATALOG`, choose at most one of `q` for a case-insensitive substring of key or title, `blueprint_id` for an exact edition, or `blueprint_ids` for 1–128 distinct editions. The last option returns compact metadata, omitting form schemas and layouts. Missing or outdated editions stay out of the result.
 
 ## PlaceSiteOrder
 
