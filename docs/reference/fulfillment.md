@@ -92,7 +92,7 @@ Optionally choose `order_work_item_id` and supply approved `destinations` or `co
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Pass the claimant's `lease` and a `receipt` containing `operation_id`, `outcome` and the required provider reference. For an applied role grant, include `requester_pseudonym_id` and `expires_at` in the receipt. The service checks the exact authorized instant across time zone offsets. A definitive outcome can be published by a later claim. An unknown result requires review. Never resend a change to recover a missing acknowledgement.
+Pass the claimant's `lease` and a `receipt` containing `operation_id`, `outcome` and the required provider reference. Give a visible provider reference of up to 512 bytes for applied and partial changes. References, resource fields and supplied grant values accept Unicode on a single line without outer whitespace or controls. For an applied role grant, include `requester_pseudonym_id` and `expires_at` in the receipt. The service checks the exact authorized instant across time zone offsets. A definitive outcome can be published by a later claim. An unknown result requires review. Never resend a change to recover a missing acknowledgement.
 
 ## GetOrderDispatchProgress
 
@@ -130,4 +130,4 @@ Returns `orders`, `page`, `counts` and `as_of` in Unix seconds. Each order inclu
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-An independent administrator supplies `order_work_item_id`, `expected_order_version`, `expected_version` of the step, `evidence_reference`, `decision_reason` and a definitive `receipt`. If a delayed report arrived, use both updated revisions and a separate evidence reference without `@`. An applied role grant requires the observed requester and exact expiry instant. Set `retain_applied` only after a confirmed refusal to undo an already published change. Check [the decision rules](../orders.md#cancel-and-reconcile).
+An independent administrator supplies `order_work_item_id`, `expected_order_version`, `expected_version` of the step, `evidence_reference`, `decision_reason` and a definitive `receipt`. Give a visible evidence reference and reason, each on a single line without outer whitespace. The limits are 512 and 750 bytes respectively. If a delayed report arrived, use both updated revisions and a separate evidence reference without `@`. Spacing, zero-width marks and soft hyphens do not establish a separate record. An applied role grant requires the observed requester and exact expiry instant. Set `retain_applied` only after a confirmed refusal to undo an already published change. Check [the decision rules](../orders.md#cancel-and-reconcile).
