@@ -46,6 +46,8 @@ Open **Sites** to find a location by name, code or address. Select one for equip
 
 Choose **Services** and a site. Search by name, code or category. Choose a health count to narrow the list. Select a delivery for its current health and assessment time. Staff can [trace dependencies](service-map.md#follow-a-service-in-the-workspace) across company sites. A customer sees only the deliveries at a site they can view. Provider staff can [preview and apply a definition](service-map.md#review-a-definition-before-applying-it) and check which services might change.
 
+For cross-company dependencies, use [Shared supply](sharing-workspace.md) under **Operations**. A provider owner offers a signal from a measured resource. An independent administrator at the receiving company chooses where to use it.
+
 ## Investigate an interruption
 
 Open **Service impacts** to check customers affected by one input, record an assessment or claim an investigation. The [impact guide](impacts.md#use-the-review-queue) explains recovery evidence and the difference between permission to act and a case or notice that was actually created.
