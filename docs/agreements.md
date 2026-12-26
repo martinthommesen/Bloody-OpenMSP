@@ -6,6 +6,8 @@ A company can operate a cold room and buy separate maintenance from an equipment
 
 A [subscription](subscriptions.md) records a purchase. Activating it grants no automatic case or notification rights. Use the [service map](service-map.md) to identify the actual delivery and dependencies, then check the current agreement for that company, site, service and duty.
 
+Use the [agreement workspace](agreement-workspace.md) to look up coverage and author terms by name. The command workflow below supports the same operations for integrations.
+
 ## Publish a promise
 
 1. As the provider owner, select a company with `tenant_id`. If the company requires temporary access, obtain valid elevation. A tenant administrator can maintain sites and calendars. Only the owner can manage parties and publish, inspect or withdraw the underlying terms.

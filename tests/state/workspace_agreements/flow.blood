@@ -1,0 +1,116 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AgreementStage { Draft, Reviewed, Published, Withdrawn, Broken }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AgreementGesture { Review, Invalid, Correct, Publish, Alter, Retry, Withdraw, Incomplete, Repeat, Revise }
+
+/// Rebuild the prefix for each edge in a fresh store. The real HTTP
+/// router, session, command ledger and postconditions determine the state.
+priv fn agreement_gesture(stage: AgreementStage,action: AgreementGesture) -> AgreementStage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = transport_fixture("/reviews/records.db")?
+    let site = market_site(s)?
+    let q = named_party("operator","PROVIDER")
+    q.set("idempotency_key","operator")
+    let party = test_owner(s,.RegisterAgreementParty,q)?.child("party").require("id")?
+    let hours = field("name","Day")
+    hours.set("iana_timezone","UTC")
+    let zone = test_owner(s,.UpsertBusinessCalendar,hours)?.child("calendar").require("id")?
+    provide { Web(s.clone()) } {
+        let owner = evidence_login(TEST_OWNER)?
+        let editor = visit("$AGREEMENTS_HOME&tab=editor",owner).body_text()?
+        let fields = agreement_terms(editor,site,party,zone)?
+        let draft = "$fields&code=day&step=review"
+        let stored = test_owner(s,.VerifyAuditChain,Doc {})?.num("verified_entry_count")
+        let next = stage
+        let writes = 0u64
+        if action == .Invalid {
+            if agreement_form(draft.replace("code=day","code=BAD"),owner).status != 400 { return .Broken }
+        } else {
+            let page = agreement_form(draft,owner)
+            if page.status != 200 { return .Broken }
+            let accept = acceptance_fields(page.body_text()?)?
+            let submit = "$accept&confirm=on"
+            match action {
+                .Review => next = .Reviewed
+                .Correct => {
+                    let revise = agreement_form("$accept&step=edit",owner)
+                    if revise.status != 200 || !revise.body_text()?.contains("c0_duty") { return .Broken }
+                    next = .Draft
+                }
+                .Alter => {
+                    if agreement_form(submit.replace("signature=","signature=x"),owner).status != 403 { return .Broken }
+                }
+                .Publish | .Retry | .Withdraw | .Incomplete | .Repeat | .Revise => {
+                    let saved = agreement_form(submit,owner)
+                    if saved.status != 303 { return .Broken }
+                    let home = saved.header("location") ?? return .Broken
+                    let live = visit(home.to_owned(),owner).body_text()?
+                    let record = test_owner(s,.ListAgreements,Doc {})?.items("agreements")
+                    if record.len() != 1 { return .Broken }
+                    let id = record[0].require("id")?
+                    let close = withdrawal_fields(live)?
+                    let end = "$close&id=$id&version=1&reason=Complete"
+                    writes = 2
+                    next = .Published
+                    if stage == .Withdrawn || action == .Withdraw {
+                        if agreement_form("$end&confirm=on",owner).status != 303 { return .Broken }
+                        writes += 1
+                        next = .Withdrawn
+                    }
+                    if action == .Retry && agreement_form(submit,owner).header("location") != .Some(home) { return .Broken }
+                    if action == .Incomplete && agreement_form(end,owner).status != 400 { return .Broken }
+                    if action == .Repeat && agreement_form("$end&confirm=on",owner).status != 303 { return .Broken }
+                    if action == .Revise && visit("$AGREEMENTS_HOME&tab=editor&id=$id",owner).status != 409 { return .Broken }
+                    let head = test_owner(s,.GetAgreement,field("agreement_id",id))?
+                    if head.items("revisions").len() != 1 || head.child("agreement").has("withdrawn_at") != (next == .Withdrawn) {
+                        return .Broken
+                    }
+                }
+                .Invalid => return .Broken
+            }
+        }
+        let chain = test_owner(s,.VerifyAuditChain,Doc {})?
+        if !chain.flag("chain_intact") || chain.num("verified_entry_count") != stored+writes { return .Broken }
+        next
+    }
+}
+
+@derive(Copy)
+priv struct AgreementFlow {}
+
+impl verify.Named<AgreementGesture> for AgreementFlow {
+    fn action_name(_m: Self,a: AgreementGesture) -> str { std.text.show(a) }
+}
+
+impl verify.Model<AgreementStage,AgreementGesture> for AgreementFlow {
+    fn init(_m: Self,mut out: Vec<AgreementStage>) { out.push(.Draft) }
+    fn actions(_m: Self,s: AgreementStage,mut out: Vec<AgreementGesture>) {
+        match s {
+            .Draft => { out.push(.Review); out.push(.Invalid) }
+            .Reviewed => { out.push(.Correct); out.push(.Publish); out.push(.Alter) }
+            .Published => { out.push(.Retry); out.push(.Withdraw); out.push(.Incomplete) }
+            .Withdrawn => { out.push(.Retry); out.push(.Repeat); out.push(.Revise) }
+            .Broken => {}
+        }
+    }
+    fn step(_m: Self,s: AgreementStage,a: AgreementGesture) -> Option<AgreementStage> {
+        let next = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            agreement_gesture(s,a) ?? AgreementStage.Broken
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AgreementStage,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("agreement forms",.Custom("HTTP flow or persisted postcondition"))) }
+    }
+}
+
+test "model: agreement review, correction, publication, alteration, withdrawal and retry preserve exact journal counts" {
+    let spec = verify.spec<AgreementFlow,AgreementStage,AgreementGesture>(AgreementFlow {})
+    let run = spec.try_explore(.{name:"AgreementFlow",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 11
+}
