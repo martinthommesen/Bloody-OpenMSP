@@ -50,7 +50,7 @@ For a direct submission source only, the bound worker sends `source_id`, `expect
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply `sources` with 1–128 unique `{id,version}` entries matching the local deployment. Omit an idempotency key. Only the bound worker actor may claim an enabled, scheduled source at an active site. Returns `unavailable` and `idle`. A due claim also returns `tenant_id`, `source_actor`, `source_id`, `site_id`, `expected_version`, a single-use `lease` and `expires_at` in Unix seconds. Keep the lease local.
+Supply `sources` with 1–128 unique `{id,version}` entries matching the local deployment. Omit an idempotency key. Only the bound worker actor may claim an enabled, scheduled source at an active site. Returns `unavailable` and `idle`. A due claim also returns `tenant_id`, `source_actor`, `source_id`, `site_id`, `format`, `expected_version`, a single-use `lease` and `expires_at` in Unix seconds. Keep the lease local.
 
 ## ReportInventoryPoll
 

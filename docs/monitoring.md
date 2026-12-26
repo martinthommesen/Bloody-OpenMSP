@@ -99,7 +99,7 @@ Keep the [local storage limits](architecture.md#trade-offs) in mind. Each measur
 
 ## Schedule collection
 
-Choose `POLL` when the provider needs to collect evidence on a schedule. Enrol a source that can return the JSON envelope below. Use an explicit feed, a dedicated authenticated account and a separate credential for each supplier. There is no peer enumeration or address discovery. A monitor can select neither a host nor a credential.
+Choose `POLL` when the provider needs to collect evidence on a schedule. Choose the JSON envelope below or an [approved RESTCONF resource](restconf.md) for IETF and OpenConfig interfaces. Use an explicit feed, a dedicated authenticated account and a separate credential for each supplier. There is no peer enumeration or address discovery. A monitor can select neither a host nor a credential.
 
 Run the [operations worker](worker.md) with a private deployment profile like this. Replace all synthetic values with the matching local test fixture. Choose the exact current monitor ID and version. Configure the private key, certificate and trust root per the [transport guide](transport.md).
 
@@ -122,7 +122,7 @@ Run the [operations worker](worker.md) with a private deployment profile like th
 }
 ```
 
-The peer uses the exact configured path. It receives an authenticated `GET` with `X-OpenMSP-Monitor`, `X-OpenMSP-Revision` and `Cache-Control: no-cache`. It must return HTTP 200 with at most 65,536 bytes of UTF-8 JSON. A redirect fails. Use the actual measurement second and repeat the resource, company and profile binding. Select `values` or `snapshot` according to the profile.
+For an envelope feed the peer uses the exact configured path. It receives an authenticated `GET` with `X-OpenMSP-Monitor`, `X-OpenMSP-Revision` and `Cache-Control: no-cache`. It must return HTTP 200 with at most 65,536 bytes of UTF-8 JSON. A redirect fails. Use the actual measurement second and repeat the resource, company and profile binding. Select `values` or `snapshot` according to the profile.
 
 ```json
 {

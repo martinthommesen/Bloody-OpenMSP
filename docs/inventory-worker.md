@@ -38,6 +38,8 @@ Use a deployment-approved feed when the supplier offers an authenticated equipme
 
 A source change starts a new revision. Recheck the profile, site and account before approving that version locally. Restart the worker to load new deployment settings. An outdated pin collects nothing. To switch back to direct submission, set `poll_interval_secs` to 0, remove the peer and retire its credentials. A scheduled source rejects direct submissions. An enabled direct source cannot be claimed.
 
+For IETF hardware and OpenConfig platform, a device can instead provide its [RESTCONF resource](restconf.md) directly. Choose that profile on the worker to skip the outer envelope.
+
 ## Feed contract
 
 Each collection is a single GET to the exact configured path. The worker requires verified [post-quantum transport](transport.md), bearer authentication, a 200 status and valid UTF-8 JSON. It sets `Cache-Control: no-cache`, `X-OpenMSP-Inventory-Source`, `X-OpenMSP-Site` and `X-OpenMSP-Revision`. Keep the lease in the worker. The data cannot direct a connection and redirects are refused.

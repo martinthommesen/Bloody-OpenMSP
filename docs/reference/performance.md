@@ -64,7 +64,7 @@ Send `site_id` with active `VIEW` rights. Read the aggregate `health` and counts
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Send a `monitors` array containing 1–128 distinct `id` and `version` bindings for explicitly enrolled feeds. The reply counts unavailable bindings and sets `idle` when none is due. Otherwise it includes the monitor, pinned version, resource identity, a one-use `lease` and its exclusive `expires_at` Unix second. See [scheduled collection](../monitoring.md#schedule-collection).
+Send a `monitors` array containing 1–128 distinct `id` and `version` bindings for explicitly enrolled feeds. The reply counts unavailable bindings and sets `idle` when none is due. Otherwise it includes the monitor, pinned version, `site_id`, `format`, resource identity, a one-use `lease` and its exclusive `expires_at` Unix second. See [scheduled collection](../monitoring.md#schedule-collection).
 
 ## ReportMonitorPoll
 

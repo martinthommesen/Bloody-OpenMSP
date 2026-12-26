@@ -1,0 +1,105 @@
+namespace openmsp
+
+priv const IETF_PORTS: str = "/restconf/data/ietf-interfaces:interfaces"
+priv const OC_PORTS: str = "/restconf/ds/ietf-datastores:operational/openconfig-interfaces:interfaces"
+priv const IETF_EQUIPMENT: str = "/restconf/data/ietf-hardware:hardware"
+priv const OC_EQUIPMENT: str = "/restconf/ds/ietf-datastores:operational/openconfig-platform:components"
+
+/// Return only the declared YANG subtree. The supplier has no knowledge
+/// of internal companies, monitor IDs, versions, leases or site names.
+priv layer DirectEquipment: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,IETF_PORTS,1)?
+        b.add(.Get,OC_PORTS,2)?
+        b.add(.Get,IETF_EQUIPMENT,3)?
+        b.add(.Get,OC_EQUIPMENT,4)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("authorization") != .Some("Bearer $PROVIDER_TEST_KEY") ||
+            req.header("accept") != .Some("application/yang-data+json") ||
+            req.header("cache-control") != .Some("no-cache") || !req.body_bytes().is_empty() {
+            return http.Response.status(403)
+        }
+        for name in ["x-openmsp-lease","x-openmsp-monitor","x-openmsp-site","x-openmsp-inventory-source","x-openmsp-revision"] {
+            if req.header(name).is_some() { return http.Response.status(400) }
+        }
+        let body = match req.route_id {
+            1 => r#"{"ietf-interfaces:interfaces":{"interface":[{"name":"uplink","oper-status":"up","statistics":{"discontinuity-time":"2025-01-01T00:00:00Z","in-octets":"300"}}]}}"#
+            2 => r#"{"openconfig-interfaces:interfaces":{"interface":[{"name":"uplink","state":{"oper-status":"UP","counters":{"in-octets":"430"}}}]}}"#
+            3 => r#"{"ietf-hardware:hardware":{"component":[{"name":"rack","class":"iana-hardware:chassis","mfg-name":"Fjord","model-name":"Edge 4","serial-num":"N-102"}]}}"#
+            4 => r#"{"openconfig-platform:components":{"component":[{"name":"rack","state":{"type":"openconfig-platform-types:CHASSIS","mfg-name":"Fjord","model-name":"Edge 4","serial-no":"N-103"}}]}}"#
+            _ => return http.Response.status(404)
+        }
+        http.Response.ok(body).with_content_type("application/yang-data+json")
+    }
+}
+
+priv fn pin_device(s: Server,mut w: Worker,path: str,resource: YangResource)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let peer = w.profile.peers[0]
+    let monitor = peer.kind == .Monitor
+    let row = if monitor {
+        test_owner(s,.GetMonitor,field("monitor_id",peer.id))?.child("monitor")
+    } else {
+        test_owner(s,.GetInventorySource,field("source_id",peer.id))?.child("source")
+    }
+    let binding = RestconfBinding { resource,site_id:row.require("site_id")?,resource_uri:row.text("resource_uri") }
+    w.profile.peers[0].path = path.clone()
+    w.profile.peers[0].restconf = .Some(binding)
+}
+
+priv fn direct_cycle(w: Worker) -> bool needs {
+    std.tasks.Tasks,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Poll,openmsp.transport.NativeTls
+} {
+    provide { TestWorkerKeys,SecureChannel } {
+        let status = run_cycle(w) ?? return false
+        status.collected == 2 && status.inventory_collected == 2 &&
+            status.poll_failures == 0 && status.inventory_poll_failures == 0
+    }
+}
+
+test "four native YANG resources arrive over authenticated post-quantum transport without a supplier wrapper" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls,DirectEquipment } {
+        let dir = std.r#test.TempDir.with_prefix("yang-transport")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let s = transport_fixture(dir.join("feeds")?)?
+        let w = feed_worker(s,endpoint,"IETF","fibre")?
+        let b = feed_worker(s,endpoint,"OPEN_CONFIG","radio")?
+        let c = inventory_worker(s,endpoint,"edge","IETF_HARDWARE","source-1")?
+        let d = inventory_worker(s,endpoint,"supply","OPEN_CONFIG","source-1")?
+        pin_device(s,mut w,IETF_PORTS,.IetfInterfaces)?
+        pin_device(s,mut b,OC_PORTS,.OpenConfigInterfaces)?
+        pin_device(s,mut c,IETF_EQUIPMENT,.IetfHardware)?
+        pin_device(s,mut d,OC_EQUIPMENT,.OpenConfigPlatform)?
+        w.profile.peers.push(b.profile.peers[0].clone())
+        w.profile.peers.push(c.profile.peers[0].clone())
+        w.profile.peers.push(d.profile.peers[0].clone())
+        w.profile.max_per_cycle = 2
+        w.profile.monitor_concurrency = 2
+        w.profile = worker_profile(std.json.encode(w.profile))?
+        let ok = scope {
+            let task = fork { direct_cycle(w) }
+            let received = (try openmsp.transport.accept_for_test(dir.path(),listener,4)).is_ok()
+            let result = std.tasks.Task.join_ok<bool>(move task)
+            result && received
+        }
+        assert ok
+        for i in 0..4 {
+            let id = w.profile.peers[i].id
+            if i < 2 {
+                let record = test_owner(s,.GetMonitor,field("monitor_id",id))?.child("monitor")
+                assert record.text("health") == "HEALTHY" && record.child("poll").text("outcome") == "COLLECTED"
+            } else {
+                let q = field("source_id",id)
+                q.number("sequence",1)
+                let snapshot = test_owner(s,.GetInventorySnapshot,q)?.child("snapshot")
+                assert snapshot.items("equipment")[0].text("serial") == "N-10$i"
+            }
+        }
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
