@@ -40,7 +40,7 @@ Here is the request for the depot. Replace the sample IDs, deadline and review v
 
 ## Recheck and resolve
 
-An `APPROVED` record states the customer's decision. Read `active` for its current effect. The handover is blocked if the deadline arrives, the named responder leaves the team, a different fault appears or supporting evidence expires. A new reading of the same discrepancy may restore freshness. It cannot extend the deadline. Restoring the original equipment requires inspection and [closing the inventory review](reference/inventory.md#decideinventoryreview). The exception then shows `RESOLVED`. Withdraw and resubmit the handover to sign off the corrected scope without the earlier exception.
+An `APPROVED` record states the customer's decision. Read `active` for its current effect. The handover is blocked if the deadline arrives, the named responder leaves the team, a different fault appears or supporting evidence expires. A new reading of the same discrepancy may restore freshness. It cannot extend the deadline. Restoring the original equipment requires inspection and [closing the inventory review](reference/inventory.md#decideinventoryreview). The exception then shows `RESOLVED`. Closing the review also prevents a pending rejection or revocation from replacing that outcome, even when someone still has an earlier form open. Withdraw and resubmit the handover to sign off the corrected scope without the earlier exception.
 
 Use [RevokeInventoryException](reference/exceptions.md#revokeinventoryexception) to stop a pending or approved exception early. As with all prior decisions, replaying the old receipt preserves its original result. Read current state again before acting on it.
 

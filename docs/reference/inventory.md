@@ -88,7 +88,7 @@ Use `view: "SUMMARY"` for the discrepancy count, source and site names in place 
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `review_id`. Returns the full `review` including the original differences and any recorded resolution, even after the observation rotates out of history. The accompanying `assets` map gives current unit labels by ID without purchase details.
+Supply `review_id`. Returns the full `review` including the original differences and any recorded resolution, even after the observation rotates out of history. The accompanying `assets` map gives current unit labels by ID without purchase details. When the open review is eligible for a risk exception, `exception_deadline` gives the latest permitted UTC deadline. The [exception command](exceptions.md#requestinventoryexception) rechecks eligibility before writing.
 
 ## DecideInventoryReview
 
