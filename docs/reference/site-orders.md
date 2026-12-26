@@ -16,7 +16,7 @@ For edits, supply `site_id`, `offering_id`, `expected_version` and changed field
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Send `site_id`. The default `view` is `OFFERS`. Buyers, commercial reviewers and site staff can read `offerings`. Only `SUBSCRIPTIONS` grants access to `price`. The provider owner also sees withdrawn or stale offers. A customer sees only current available offers that satisfy every item’s catalog visibility rules.
+Send `site_id`. The default `view` is `OFFERS`. Optional `offering_id` selects one exact offer in this view. An unknown or hidden offer returns an empty list. `can_order` reflects current placement rights and catalog visibility. Buyers, commercial reviewers and site staff can read `offerings`. Only `SUBSCRIPTIONS` grants access to `price`. The provider owner also sees withdrawn or stale offers. A customer sees only current available offers that satisfy every item’s catalog visibility rules.
 
 For `view` set to `CATALOG`, only the provider owner can read `catalog`. Each entry supplies the current effective form, `key`, `blueprint_id`, `expected_spec_digest`, `reserved_for_site` and `ready`. Readiness checks the registered fulfillment workflow and provider selection. Include reserved keys when refreshing an offer.
 
@@ -30,7 +30,7 @@ Requires `VIEW` and `ORDER` at `site_id`. Supply `offering_id`, its `expected_ve
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and `site_order_id`. The current buyer with `ORDER`, a reviewer with `APPROVE` and `SUBSCRIPTIONS`, or site staff can inspect `order`. The response includes the submitted forms, ordered items, quantity and any `work_version`, `work_status` or review flag. Only staff see `work_item_id`. Only readers with `SUBSCRIPTIONS` see `price`, `terms_digest` and any `subscription_id`.
+Supply `site_id` and `site_order_id`. The current buyer with `ORDER`, a reviewer with `APPROVE` and `SUBSCRIPTIONS`, or site staff can inspect `order`. The response includes the submitted forms, ordered items, quantity and any `work_version`, `work_status` or review flag. `can_decide` and `can_cancel` describe the caller’s actions for this order state. Only staff see `work_item_id`. On completed purchases with an eligible active subscription, staff also receive `activation_basis`. Copy this object into [ProposeServiceActivation](service-activation.md#proposeserviceactivation). Only readers with `SUBSCRIPTIONS` see `price`, `terms_digest` and any `subscription_id`.
 
 ## ListSiteOrders
 
