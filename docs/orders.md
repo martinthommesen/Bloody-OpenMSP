@@ -43,6 +43,8 @@ A binding records the first revision of its current provider identity in `provid
 
 An existing order pins an exact revision for each provider. Before a forward dispatch, the worker checks every unstarted line, including providers outside its own assignment. For example, a change to the third provider stops the second operation even when the second binding is unchanged. If that revision becomes unavailable before work starts, the worker rejects the order. If a pending line loses authorization after work has begun, the worker stops unstarted lines and starts cancellation. The worker can still publish a previously recorded result. A changed or removed connector required for reversal creates a review step with no dispatch lease, even when no worker advertises that connector.
 
+When tracing a claim, check the [active operation](../domains/orders.blood) first. The worker uses the [dispatch rules](../domains/orders/decision.blood) to pick a new line only when no operation is active. Only a forward step can start a [new reservation](../domains/orders/targets.blood). During cancellation the worker undoes changes in reverse order and skips lines marked `NO_CHANGE`.
+
 ## Process one step
 
 ```text
