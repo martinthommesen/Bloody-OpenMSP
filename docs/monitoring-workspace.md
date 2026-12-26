@@ -76,4 +76,4 @@ From the repository root, run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspa
 | Actions | Four roles and six submissions. The HTTP handlers reject unauthorized or stale changes, and retries preserve the original decision. | 24 | 240 |
 | Profile | Three formats, two impact settings and eight draft variants. Editing preserves the typed policy and prior revision or rejects the change. | 48 | 576 |
 
-The [workspace navigation model](../tests/state/workspace.blood) also checks ten roles, sixteen screens and three tenant selections across 480 states and 320 transitions. These bounds cover the supplied scenarios. They do not establish real collector independence or production capacity.
+The [workspace navigation model](../tests/state/workspace.blood) checks direct links and navigation across the registered screens, roles and three tenant selections. The model derives its bounds from the screen count. Separate exercises must establish collector independence and deployment capacity.
