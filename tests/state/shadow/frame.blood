@@ -1,0 +1,123 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReferenceFrameModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FrameEdit { Valid, Skew, Unknown, OtherActor, WrongWorker, Tenant, WrongSite, Missing, Empty, Repeated, Reference, Resource, Metric, Revision, Timestamp, Outside, MissingTime, Disagreement, Unexpected, Closed, Resumed, Revised }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReferenceFrameCase {
+    priv change: FrameEdit = .Valid
+    priv reverse: bool = false
+    priv restarted: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReferenceFrameStep { Reverse, Restarted, Edit(FrameEdit) }
+
+impl verify.Named<ReferenceFrameStep> for ReferenceFrameModel {
+    fn action_name(_m: Self,a: ReferenceFrameStep) -> str { std.text.show(a) }
+}
+
+priv fn atomic_interval_holds(s: ReferenceFrameCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let row = source_trial(mut t,3,true)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    let q = reference_frame(row,1)?
+    let entries = q.items("samples")
+    let actor = "reference-1"
+    let reading = entries[1].child("reading")
+    let index = 1u64
+    t.now = plan.starts_at+7
+    match s.change {
+        .Valid => {}
+        .Skew => reading.number("observed_at",t.now)
+        .Unknown => reading.set("signal","UNKNOWN")
+        .OtherActor => entries[1] = reference_frame(row,1,"reference-2")?.items("samples")[0].clone()
+        .WrongWorker => actor = "reference-2"
+        .Tenant => q.set("tenant_id","west")
+        .WrongSite => q.set("site_id","depot")
+        .Missing => entries = [entries[1].clone()]
+        .Empty => entries = []
+        .Repeated => entries[1] = entries[0].clone()
+        .Reference => entries[1].set("feed_id","reference-feed-0")
+        .Resource => entries[1].set("resource_uri",entries[0].text("resource_uri"))
+        .Metric => entries[1].set("metric_key","readiness")
+        .Revision => entries[1].number("revision",4)
+        .Timestamp => reading.number("observed_at",t.now+1)
+        .Outside => reading.number("observed_at",plan.starts_at-1)
+        .MissingTime => reading.remove("observed_at")
+        .Disagreement => reading.number("observed_at",plan.starts_at+4)
+        .Unexpected => entries[1].set("source_actor","reference-1")
+        .Closed => t.now = plan.ends_at+plan.policy.max_receipt_delay_secs
+        .Resumed | .Revised => {}
+    }
+    if entries.len() > index { entries[index].put("reading",reading) }
+    if s.reverse { entries.reverse() }
+    q.put("samples",entries)
+    if s.restarted { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("restart") }
+    let before = std.json.encode(t.data)
+    let seq = t.seq()
+    let submitted = try send_reference_interval(mut t,q,actor)
+    if !(s.change is .Valid | .Skew | .Unknown | .Resumed | .Revised) {
+        return submitted.is_err() && std.json.encode(t.data) == before
+    }
+    let reply = submitted?
+    if reply.num("interval_index") != 1 || t.seq() != seq+2 || t.all("shadow_cell").len() != 2 { return false }
+    let rows = reply.items("results")
+    if rows.len() != 2 || rows[0].text("entity_key") != entries[0].text("entity_key") { return false }
+    if s.change == .Resumed {
+        change_site_state(mut t,plan.site_id,"SUSPENDED")?
+        t.now += 1
+        change_site_state(mut t,plan.site_id,"ACTIVE")?
+    }
+    if s.change == .Revised {
+        let update = field("monitor_id",plan.entities[1].candidate.feed_id)
+        update.set("reason","Retire this reference assignment")
+        update.set("name","Updated binding")
+        update.number("expected_version",1)
+        let _ = scoped_call(mut t,"UpdateMonitor",update)?
+    }
+    let after = std.json.encode(t.data)
+    let repeat = try send_reference_interval(mut t,q,actor)
+    if after != std.json.encode(t.data) { return false }
+    if s.change is .Resumed | .Revised { return repeat.is_err() }
+    let receipt = repeat?
+    if receipt.ordered() != reply.ordered() { return false }
+    q.set("idempotency_key","new-key")
+    let added = send_reference_interval(mut t,q,actor)?
+    let repeated = added.items("results")
+    if repeated.len() != 2 || !repeated[0].flag("duplicate") || !repeated[1].flag("duplicate") { return false }
+    q.set("idempotency_key","third-key")
+    let final = std.json.encode(t.data)
+    (try send_reference_interval(mut t,q,actor)).is_err() && final == std.json.encode(t.data)
+}
+
+impl verify.Model<ReferenceFrameCase,ReferenceFrameStep> for ReferenceFrameModel {
+    fn init(_m: Self,mut out: Vec<ReferenceFrameCase>) { out.push(ReferenceFrameCase {}) }
+    fn actions(_m: Self,_s: ReferenceFrameCase,mut out: Vec<ReferenceFrameStep>) {
+        out.push(.Reverse)
+        out.push(.Restarted)
+        for change in FrameEdit.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ReferenceFrameCase,a: ReferenceFrameStep) -> Option<ReferenceFrameCase> {
+        let next = s
+        match a {
+            .Reverse => next.reverse = !s.reverse
+            .Restarted => next.restarted = !s.restarted
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReferenceFrameCase,mut errors: Vec<verify.FailureId>) {
+        if !(atomic_interval_holds(s) ?? false) { errors.push(verify.FailureId.invariant("ReferenceFrame",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: one incomplete, unbound or out-of-window reading rejects the entire comparison interval" {
+    let spec = verify.spec<ReferenceFrameModel,ReferenceFrameCase,ReferenceFrameStep>(ReferenceFrameModel {})
+    let run = spec.try_explore(.{ name:"ReferenceFrame",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 88 && run.space.generated_edges() == 2112
+}
