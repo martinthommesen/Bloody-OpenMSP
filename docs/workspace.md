@@ -141,7 +141,7 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 
 ## Manage an organization
 
-Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the two-role demo and command contracts.
+Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the two-role demo and command contracts.
 
 ## Trace one action
 
