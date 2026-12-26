@@ -143,6 +143,12 @@ $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
 
 Other command examples use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME = 'value'` and pipe JSON to `ConvertFrom-Json` for property access. Use a separate scratch store per branch when changing the storage format.
 
+## Windows storage and clocks
+
+Run from the checkout root. When packaging a binary separately, copy [resources/zoneinfo.zip](../resources/README.md) under `resources` in the working directory. This supplies named time zones without a separate system installation. A missing or changed archive stops operations that need those clocks. UTC needs no archive.
+
+Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
+
 ## What CI verifies
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
