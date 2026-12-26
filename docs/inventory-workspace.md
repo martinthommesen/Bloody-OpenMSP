@@ -9,13 +9,15 @@ Choose **Operations → Inventory checks** in a company workspace. Start on a [s
 3. Set the freshness limit in seconds. A poll interval of 0 selects authenticated direct submission. A positive interval must be shorter than freshness and requires an [independently approved worker feed](inventory-worker.md). Never put a credential or export address in a source field.
 4. On **Reconciliation**, match the company, source ID, site, worker account and revision to the deployment. **Collection** shows the schedule, last attempt and last sample when available. Repetition and failed collection cannot refresh an observation. Check the current [reconciliation result](inventory.md#read-the-result) separately.
 
+When an interval is invalid, correct it in place. The form retains the source identity and other settings.
+
 Every edit, pause and resume starts another revision. Recheck the deployment pin for scheduled feeds. Resume a suspended site before making changes. Resolve outstanding discrepancies before disabling a source.
 
 ## Establish an installation
 
 Open **History** and inspect an accepted report for exact source keys. History retains the latest 16 observations. It shows normalized identities, parent keys, collection time, skipped logical components, the source and installation revisions and the digest of the document. Each detail URL binds a sequence. An overwritten sequence returns a missing record.
 
-1. In **Installation**, filter units deployed at this site by state and optionally by exact serial. Choose a unit, enter the source position and, for a child, the direct parent position. Keep casing and punctuation intact. Position keys use at most 128 UTF-8 bytes.
+1. In **Installation**, filter units deployed at this site by state and optionally by exact serial. Follow an existing unit link to inspect its [asset record](assets.md#in-the-workspace). Choose a unit, enter the source position and, for a child, the direct parent position. Keep casing and punctuation intact. Position keys use at most 128 UTF-8 bytes.
 2. Choose **Add position**. Find the next unit or remove a previous position. [PreviewExpectedInventory](reference/inventory.md#previewexpectedinventory) checks source and installation revisions and shows the current unit identity and revision. Confirm changed placements by removing and reselecting the unit.
 3. Review the complete plan, give a reason and select **Save installation**. The form carries the unfinished plan. Navigating away discards the draft. Only the final [save](reference/inventory.md#setexpectedinventory) writes a new installation. If another operator changes it first, reopen the current plan and review your changes again.
 4. Collect a new report acquired in a **later second**. An earlier or same-second report stays in history without confirming this installation.
@@ -24,7 +26,7 @@ The installation must contain 1–1,024 distinct positions and deployed units. P
 
 ## Resolve discrepancies
 
-Use **Open reviews** across the company, at one site or under one source. Open a review to compare the original discrepancy with expected unit labels. Inspect the physical placement and its records. Correct errors through the authorized equipment or installation workflow. A report alone never moves or replaces an asset.
+Use **Open reviews** across the company, at one site or under one source. Open a review to compare the original discrepancy with expected unit labels. Inspect the physical placement and its records. Correct errors through the authorized equipment or installation workflow. A report can transfer equipment only when it matches a separate, [approved replacement plan](replacements.md#confirm-what-happened).
 
 After fresh evidence confirms all positions, check the latest match and enter a reason and an inspection reference. **Resolve review** checks both the review revision and the exact confirming observation. A newer observation, an expired sample or another operator's decision prevents an outdated approval. Reopen the review and inspect the current evidence. An exact repeat of a successful submission reuses its receipt.
 
