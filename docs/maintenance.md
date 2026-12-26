@@ -9,7 +9,7 @@ If automatic changes need additional scrutiny during payroll, schedule a **chang
 1. Open **Operations → Monitoring → Maintenance**. The schedule includes current and upcoming windows. Choose **History** for ended and cancelled windows. Search by title, select a site, or open **Maintenance** on one monitor for its resource. Use **All resources** to clear the scope.
 2. Select **Schedule maintenance**. A draft from a monitor starts with that resource selected. For a future private change with a resource, choose **Plan maintenance** on the work item to copy its interval and target. This does not modify or approve the change.
 3. Enter a short title, effect and both UTC times. Choose monitored resources and add other SIDs or aliases, one per line. The monitor picker keeps selections across pages. To change a stale selection, clear it, refresh the choices and select the current revision.
-4. Choose **Preview maintenance** to inspect the resolved resources, matching monitors and overlapping windows. Return to the draft to adjust the plan. Confirm both the review and any whole-company scope before scheduling.
+4. Choose **Preview maintenance** to inspect the resolved resources, matching monitors, overlapping windows and [loss forecast](#read-the-loss-forecast). Return to the draft to adjust the plan. Confirm both the review and any whole-company scope before scheduling.
 5. Open the saved window to inspect its revision and reviewer. Use **Edit window** before it starts, or **Cancel window** with a reason before it ends. Reload the schedule to see changes made by another operator.
 
 ## Choose the scope
@@ -47,6 +47,17 @@ Read `review.resource_uris`, `monitor_count`, `overlap_count` and the examples i
 Submit the reviewed input to [UpsertMaintenanceWindow](reference/incidents.md#upsertmaintenancewindow) with the returned `review_token` and `reviewed_at`. Include `confirm_tenant_wide: true` only for a company freeze. Use a fresh idempotency key and keep the complete body for an exact retry.
 
 The server recomputes the scope under the write transaction. The token binds the company, actor, role, interval, target selection, matching monitor and site revisions, and all overlapping window revisions. New samples alone do not interrupt review. A review expires after ten minutes. If the start passes sooner, choose a new start. A changed scope or stale revision requires a fresh preview. An exact retry of an already committed request returns its receipt.
+
+## Read the loss forecast
+
+For a targeted window, `review.forecast` shows what would happen **if every selected physical resource failed at once**. It uses the [service forecast](service-map.md#forecast-a-loss) and the same company snapshot as the maintenance review. A power supply known by two names can take both a primary path and a standby path out of service.
+
+- Check the calculation time and mapped inputs. Compare **Live** and **Projected** delivery health. A backup path can keep a delivery available after a loss.
+- Inspect the total numbers of mapped inputs and deliveries, including the changed, unavailable and uncertain delivery counts. The review shows at most 32 examples of each list, sorted by ID. If any examples are omitted, get the complete list from [ForecastServiceImpact](reference/service-map.md#forecastserviceimpact) using the review’s `resource_uris` before booking.
+- Investigate each unmapped resource, shared supply and uncertain result. An empty delivery list cannot establish that an outage would be harmless.
+- A company-wide freeze has no selected resources. Its preview omits the forecast.
+
+The scenario does not change health or perform a shutdown. Scheduling a window changes the specified alarm or approval policy only. The estimate uses current delivery paths and measurements. It cannot predict traffic, missing connections or service changes before the scheduled start. Refresh the preview after any material change. Run [ForecastServiceImpact](reference/service-map.md#forecastserviceimpact) with the saved `resource_uris` before starting work. Booking retains the approved scope and does not store the estimate.
 
 ## Follow the effects
 

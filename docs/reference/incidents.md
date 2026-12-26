@@ -60,6 +60,8 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Supply a title, start and end, window kind and resource selection. For a scheduled edit include `maintenance_window_id` and `expected_version`. Read `review` for the pinned resource URIs, matching monitors and overlapping windows. Inspect the full counts alongside up to 32 examples in each list. Preview writes nothing. See [maintenance](../maintenance.md).
 
+For targeted windows, `review.forecast` estimates simultaneous loss of the resolved URIs at `as_of` in the same snapshot. It includes every `unmapped` URI, the first 32 mapped `targets` and the first 32 dependent `deliveries` in ID order. `target_count` and `delivery_totals` cover all matches. Delivery totals report `count`, `changed`, `failed` and `uncertain`. A changed delivery can also be unavailable or uncertain. Use [ForecastServiceImpact](service-map.md#forecastserviceimpact) for the complete lists. This scenario is independent of the maintenance policy. A company freeze omits the estimate.
+
 ## UpsertMaintenanceWindow
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
