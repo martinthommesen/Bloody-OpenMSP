@@ -39,7 +39,7 @@ An example enrollment and the first manifest follow. Replace the sample identifi
 }
 ```
 
-A manifest specifies the whole expected installation for this source. Its hierarchy cannot contain a cycle. An enabled source has exclusive use of each mapped asset. To transfer collection duties to another source, disable the first, establish the new manifest and collect fresh evidence. A disabled source cannot resume while another enabled source holds those same assets.
+A manifest specifies the whole expected installation for this source. Its hierarchy cannot contain a cycle. An enabled source has exclusive use of each mapped asset. To transfer collection duties to another source, resolve any open reviews, disable the first, establish the new manifest and collect fresh evidence. A disabled source cannot resume while another enabled source holds those same assets.
 
 ## Record evidence
 
@@ -55,7 +55,7 @@ Use a worker account bound to this company and source. Send [RecordInventorySnap
 }
 ```
 
-Substitute a real acquisition instant from your synthetic source. The server checks the worker role and account, active site, current source revision and freshness against receipt time. Observations cannot predate configuration or come from the future. After a site resumes they must be newer than its resumption time. Only a byte-identical retry of the latest valid report at the same instant and source revision can repeat. An identical retry after a manifest change still belongs to the prior manifest.
+Substitute a real acquisition instant from your synthetic source. The server checks the worker role and account, active site, current source revision and freshness against receipt time. Observations cannot predate configuration or come from the future. After a site resumes they must be newer than its resumption time. Only a byte-identical retry of the latest valid report at the same instant and source revision can repeat. A report must be acquired strictly after the second in which the manifest changed. An earlier or same-second report can enter history but cannot verify the new manifest or open a discrepancy for it. An identical retry after a manifest change still belongs to the prior manifest.
 
 The last 16 valid reports per source retain normalized equipment and a digest of the original document. [ListInventoryHistory](reference/inventory.md#listinventoryhistory) exposes their sequence numbers. A number never selects the contents of a later report after its slot is overwritten. Invalid documents are rejected as a unit. They cannot erase prior evidence or refresh its timestamp. Watch collection errors at the sender as well as evidence age. Use only enrolled authenticated sources. This workflow never contacts an address in a document.
 

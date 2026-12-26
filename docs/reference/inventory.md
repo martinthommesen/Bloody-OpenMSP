@@ -14,7 +14,7 @@ Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stal
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Send `source_id`, `expected_version`, `reason` and changes to `name`, `enabled`, `source_actor`, `stale_after_secs` or `profile`. Returns the new `source`. Every change requires a new observation before verification.
+Send `source_id`, `expected_version`, `reason` and changes to `name`, `enabled`, `source_actor`, `stale_after_secs` or `profile`. Returns the new `source`. Every change requires a new observation before verification. Resolve open reviews before disabling a source.
 
 ## GetInventorySource
 
@@ -32,7 +32,7 @@ Optionally filter by `site_id`. Returns an authorized page of `sources`, includi
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `source_id`, the source's `expected_version`, `expected_manifest_version` (0 on first setup), `reason` and all `positions`. Each position requires a unique `source_key`, deployed `asset_id`, the asset's `expected_version` and optional `parent_key`. Returns the new `manifest`. A fresh report must confirm it.
+Supply `source_id`, the source's `expected_version`, `expected_manifest_version` (0 on first setup), `reason` and all `positions`. Each position requires a unique `source_key`, deployed `asset_id`, the asset's `expected_version` and optional `parent_key`. Returns the new `manifest`. A report acquired in a later second must confirm it.
 
 ## RecordInventorySnapshot
 
