@@ -1,0 +1,86 @@
+namespace openmsp
+
+priv fn frame_member(t: Tx,id: str,kind: str,up: bool) -> Doc fails { Fault } {
+    let row = sample_input(t,id,kind,up)?
+    row.remove("observed_at")
+    row
+}
+
+priv fn send_frame(mut t: Tx,members: Vec<Doc>,actor: str = "source-1",at: u64 = 0) -> Doc fails { Fault } {
+    let q = field("observed_at",if at == 0 { t.now } else { at })
+    q.put("readings",members)
+    let prior = t.who.clone()
+    t.who = Principal { actor:actor.clone(),tenant:"acme",role:.Worker }
+    let result = try commit_test(mut t,operation("RecordMonitorFrame")?,q)
+    t.who = prior
+    match result { .Ok(reply) => reply, .Err(fault) => fail fault }
+}
+
+test "a single acquisition across two network formats counts only new samples and compares duplicate counters" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","campus")?
+    let a = demo_monitor(mut t,site,"east","IETF")?
+    let b = demo_monitor(mut t,site,"west","OPEN_CONFIG")?
+    for i in 0..4 {
+        t.now += 5
+        let readings = [frame_member(t,a,"IETF",i >= 2)?,frame_member(t,b,"OPEN_CONFIG",i >= 2)?]
+        let result = send_frame(mut t,readings)?
+        assert result.num("samples") == 4 && result.num("monitors") == 2 && !result.flag("duplicate")
+        assert result.num("raised") == (if i == 1 { 2u64 } else { 0 })
+        assert result.num("cleared") == (if i == 3 { 2u64 } else { 0 })
+        let before = std.json.encode(t.data)
+        readings.reverse()
+        let retry = send_frame(mut t,readings)?
+        assert retry.flag("duplicate") && retry.num("samples") == 0 && retry.num("raised") == 0 && retry.num("cleared") == 0
+        readings[0] = frame_member(t,b,"OPEN_CONFIG",i < 2)?
+        assert (try send_frame(mut t,readings)).is_err()
+        assert before == std.json.encode(t.data)
+    }
+    for id in [a,b] {
+        let row = t.get("monitor",id)?
+        assert monitor_series(t,row,"received")?.history.len() == 4
+    }
+    assert t.all("monitor_alert").len() == 2 && verify_journal(t).flag("chain_intact")
+}
+
+test "reject empty and oversized frames before interpreting a member or writing the first sample" {
+    let t = trial_tx()
+    let rows: Vec<Doc> = []
+    let empty = try send_frame(mut t,rows)
+    assert empty is .Err(e) && e.status == 400
+    for _ in 0..129 { rows.push(Doc {}) }
+    let oversized = try send_frame(mut t,rows)
+    assert oversized is .Err(err) && err.status == 400 && err.message.contains("128")
+}
+
+test "an invalid member rolls back real encrypted storage even if the earlier one was valid" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp-frame")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("frames.db")?)?
+        let site = market_site(server)?
+        let ids: Vec<str> = []
+        for code in ["a","b"] {
+            let request = monitor_definition(site,code,"DECLARED")?
+            request.set("idempotency_key",code)
+            ids.push(test_owner(server,.RegisterMonitor,request)?.child("monitor").require("id")?)
+        }
+        ids.sort()
+        let worker = Principal { tenant:"acme",role:.Worker,actor:"source-1" }
+        let now = std.sys.Clock.wall().ns.to_u64()/1000000000
+        let source = trial_tx()
+        let rows = [frame_member(source,ids[0],"DECLARED",true)?,frame_member(source,ids[1],"DECLARED",true)?]
+        let op = operation("RecordMonitorFrame")?
+        let q = field("observed_at",now)
+        rows[1].number("expected_version",2)
+        q.put("readings",rows)
+        let rejected = try run_command(server.path,server.secret,worker,op,q)
+        assert rejected is .Err(e) && e.status == 409
+        rows[1].number("expected_version",1)
+        q.put("readings",rows)
+        let result = run_command(server.path,server.secret,worker,op,q)?
+        assert result.num("samples") == 2
+        let replay = run_command(server.path,server.secret,worker,op,q)?
+        assert replay.flag("duplicate") && replay.child("consistency").num("jetstream_seq") == result.child("consistency").num("jetstream_seq")
+    }
+}
