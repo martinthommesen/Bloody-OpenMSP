@@ -1,0 +1,102 @@
+namespace openmsp
+
+priv const APRIL_CLOSE: str = "/app/finance?tenant=acme&tab=close&period=2026-04&currency=USD"
+
+priv fn close_workspace(path: str) -> BillingOffice
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let o = billing_office(path)?
+    let sale = field("id",o.subscription)
+    sale.set("site_id",o.site)
+    sale.number("version",1)
+    let stop = contract_edit(sale,"CANCEL",FEB_1+14*86400)
+    stop.set("idempotency_key","cancel-support")
+    let _ = test_owner(o.api,.ChangeSubscription,stop)?
+    let _ = office_posting(o,"2026-02")?
+    let credit = correction_request(sale,"GOODWILL","credit-79",500,"2026-04")
+    credit.set("idempotency_key","reimbursement")
+    let customer = o.api.keys.get(TEST_CLIENT) ?? fail denied()
+    let proposed = run_command(o.api.path,o.api.secret,customer,.ProposeBillingAdjustment,credit)?.read<Doc>("adjustment")?
+    let vote = adjustment_vote(proposed,"APPROVE")
+    vote.set("idempotency_key","approve-credit")
+    let _ = test_owner(o.api,.DecideBillingAdjustment,vote)?
+    o
+}
+
+priv fn compare_upload_fields(page: str) -> Doc fails { Fault } {
+    let section = page.split("id=\"compare-close\"").get(1) ?? fail missing("comparison")
+    let form = field("tenant","acme")
+    for key in ["csrf","action","action_key","proof","review"] { form.set(key,hidden_value(section,key)?) }
+    form.set("pick_0","on")
+    form.set("expected_row_count","1")
+    form.set("expected_total_minor","-500")
+    form
+}
+
+priv fn accept_closed_credit(o: BillingOffice) -> str needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let bills = test_owner(o.api,.ListSiteBills,bill_period(o.site,"2026-04"))?.items("bills")
+    if bills.len() != 1 { fail conflict("Expected one April statement.") }
+    let input = transfer_input(bills[0])
+    let file = test_owner(o.api,.PrepareSiteBillDelivery,input)?.read<Doc>("delivery")?
+    let q = transfer_outcome(file,file.time("prepared_at")?,true,"private-import")
+    let _ = test_owner(o.api,.ConfirmSiteBillDelivery,q)?
+    "$TEST_TRANSFER_HEADER\nmarket,${file.text("bill_id")},2026-04,USD,-500,1,accounts,private-import,${file.text("sha256")}\n"
+}
+
+test "provider closes a reviewed cancelled interval and compares one accepted statement after a browser restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("closing-desk")?
+        defer dir.close_quiet()
+        let path = dir.join("finance.db")?
+        let o = close_workspace(path)?
+        let original = stored_text(path,"acme")?
+        let receipt = ""
+        let confirm = ""
+        provide { Web(o.api.clone()) } {
+            let actor = evidence_login(TEST_OWNER)?
+            let reader = evidence_login(TEST_CLIENT)?
+            let admin = evidence_login("company-users")?
+            let home = "/app/finance?tenant=acme"
+            assert visit(home,actor).body_text()?.contains("Monthly close")
+            assert !visit(home,reader).body_text()?.contains("Monthly close")
+            assert visit(APRIL_CLOSE,admin).status == 403 && visit(APRIL_CLOSE,reader).status == 403
+            let page = visit(APRIL_CLOSE,actor).body_text()?
+            assert page.contains("USD -5.00") && page.contains("2026-03")
+            let pick = finance_fields(page,"review-close")?
+            assert billing_post(pick,actor).status == 400
+            assert billing_post("$pick&pick_1=on",actor).status == 400
+            let reviewed = billing_post("$pick&pick_0=on",actor)
+            assert reviewed.status == 200
+            let summary = reviewed.body_text()?
+            assert summary.contains("2026-03") && summary.contains("2026-04") && summary.contains("USD -5.00")
+            let issue = finance_fields(summary,"issue-close")?
+            let controls = "$issue&expected_site_count=1&expected_total_minor=-500&confirm=on"
+            assert billing_post(controls,actor).status == 400
+            confirm = "$controls&confirm_skips=on"
+            assert billing_post(confirm.replace("-500","-499"),actor).status == 409
+            assert billing_post(confirm,admin).status == 403
+            assert stored_text(path,"acme")? == original
+            receipt = billing_redirect(billing_post(confirm,actor))?
+            assert billing_redirect(billing_post(confirm,actor))? == receipt
+            assert !receipt.contains("review") && visit(receipt,reader).status == 403
+        }
+        let csv_text = accept_closed_credit(o)?
+        let after = stored_text(path,"acme")?
+        provide { Web(o.api.clone()) } {
+            let actor = evidence_login(TEST_OWNER)?
+            assert billing_post(confirm,actor).status == 403
+            let page = visit(receipt,actor).body_text()?
+            assert page.contains("2026-03") && page.contains("USD -5.00") && page.contains("Issued by")
+            let issued = visit(APRIL_CLOSE,actor).body_text()?
+            assert issued.contains("USD 5.00 outstanding") && issued.contains("Compare accounting report")
+            let form = compare_upload_fields(issued)?
+            assert post_csv_file("/app/finance",actor,form,csv_text,true).status == 400
+            let result = post_csv_file("/app/finance",actor,form,csv_text)
+            let report = result.body_text()?
+            assert result.status == 200 && report.contains("All statements match") && report.contains(digest(csv_text))
+            let mismatch = csv_text.replace("private-import","other-source")
+            let changed = post_csv_file("/app/finance",actor,form,mismatch).body_text()?
+            assert changed.contains("Review differences") && !changed.contains("other-source")
+            assert after == stored_text(path,"acme")?
+        }
+    }
+}
