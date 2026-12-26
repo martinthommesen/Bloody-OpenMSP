@@ -4,7 +4,7 @@ Open **Organizations → Service operations** as a provider owner. Start with fa
 
 ## Find a company
 
-Search by name or ID. Select a company group to see its direct members. Select **Independent companies** for companies with no group. A group grants no access. If the group list exceeds 80 entries, copy a group ID from **Company groups**. Each group also links directly to its own report.
+Search by name or ID. Select a company group to see its direct members. Select **Independent companies** for companies with no group. A group grants no access. For a long list, enter part of the group name or code and choose **Find options** before setting the filters. An existing selection outside this search stays selected. Each group in [Structure](administration.md#explore-a-reporting-line) also links to its direct members in operations.
 
 The directory selects active companies, applies filters, orders by company ID and returns up to eight at a time. Within that page, companies with service failures come first, followed by breached commitments or unconfirmed actions. **Next** can contain another urgent case. Use search or check every page before drawing conclusions about the portfolio.
 
