@@ -26,7 +26,7 @@ Use [direct RESTCONF collection](restconf.md) for enrolled IETF or OpenConfig re
 
 Start with the [single-source profile](monitoring.md#schedule-collection). Add the approved peers, set `monitor_concurrency` to 4 and `max_per_cycle` to 10. If ten monitors are due, the worker reserves up to four in the first round, four in the next and two in the last. Idle slots stay unused. A refusal still consumes a claim. The limit applies separately to each queue.
 
-Choose 1–16 simultaneous monitor reads. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity.
+Reserve 1–16 monitors per round. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity. For several interfaces on the same device, [share one RESTCONF reading](restconf.md#share-one-device-reading) within the round.
 
 The [worker](../worker/feeds/parallel.blood) resolves credentials locally, closes the transaction before starting any requests and waits for the group before reporting. Each task receives just its own peer, request and source binding. Check that the slowest reply and the write fit within the 45-second leases. A worker refuses to start a request whose configured timeout reaches the deadline. A delayed report may still miss it. Reduce concurrency or separate slow sources if failures rise.
 
@@ -66,7 +66,7 @@ This entry matches a `RegisterHubSubscription` record with `callback_url` equal 
 
 For a provider, use `kind` equal to `order`, the enabled control-plane binding's ID and version, its exact `secret_ref_uri` and a URL matching the binding's `config_payload_json.endpoint_url`. The claim verifies these fields in the storage transaction. The sender checks the returned task again before opening a connection. A database change cannot redirect this worker. An existing reservation can finish after disabling a destination. Stop the worker and revoke the peer for an immediate shutdown.
 
-Supply credentials through a trusted launcher. The OpenBao URI identifies a secret in the tenant's namespace. An external operator maps it to an environment variable beginning with `OPENMSP_WORKER_KEY_`. The worker never resolves that URI over the network. Do not place values in the profile. Use separate random credentials per peer and purpose, independent of the database key.
+Supply credentials through a trusted launcher. The OpenBao URI identifies a secret in the tenant's namespace. An external operator maps it to an environment variable beginning with `OPENMSP_WORKER_KEY_`. The worker never resolves that URI over the network. Do not place values in the profile. Use separate random credentials per device and purpose, independent of the database key. Share a credential across interface peers only for the same device and read permission.
 
 ## Provider contract
 
