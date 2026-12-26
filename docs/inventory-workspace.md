@@ -28,6 +28,8 @@ The installation must contain 1–1,024 distinct positions and deployed units. P
 
 Use **Open reviews** across the company, at one site or under one source. Open a review to compare the original discrepancy with expected unit labels. Inspect the physical placement and its records. Correct errors through the authorized equipment or installation workflow. A report can transfer equipment only when it matches a separate, [approved replacement plan](replacements.md#confirm-what-happened).
 
+When a single discrepancy qualifies for a time-limited exception, follow **Request exception** to choose the responsible person, describe the safeguard and [request customer approval](handover-workspace.md#handle-an-inventory-exception). An exception never closes the review.
+
 After fresh evidence confirms all positions, check the latest match and enter a reason and an inspection reference. **Resolve review** checks both the review revision and the exact confirming observation. A newer observation, an expired sample or another operator's decision prevents an outdated approval. Reopen the review and inspect the current evidence. An exact repeat of a successful submission reuses its receipt.
 
 **Resolved** records the original discrepancy, reviewer, decision time, inspection reference and confirming sequence. An original discrepancy survives observation rotation. New discrepancies can open further reviews. A verified source alone cannot certify service readiness.

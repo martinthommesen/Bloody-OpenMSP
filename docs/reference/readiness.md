@@ -20,7 +20,7 @@ Send the same fields as `CheckSiteReadiness` with a fresh key. The current propo
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Provide `site_id` with active `VIEW` access. Returns current `readiness` including the status, `ready` flag and version. For a submitted proposal, check the support summary, counts and blockers. Customer signatories receive a `review_token` on a pending proposal. Internal details are limited to staff.
+Provide `site_id` with active `VIEW` access. Returns current `readiness` including the status, `ready` flag and version. A persisted proposal also carries `recorded_status` so a blocked site can still distinguish a past acceptance from an outstanding decision. For a submitted proposal, check the support summary, counts and blockers. An independent customer signatory receives a `review_token` on a pending proposal. It binds the current actor and role to the terms. The proposer never receives one, even with another role. Staff can also see the current `team_name` and internal `runbook_title` when available, plus the last applied `replacement_id` for the scope. Internal details are limited to staff.
 
 ## DecideSiteReadiness
 

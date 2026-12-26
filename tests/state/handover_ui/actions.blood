@@ -1,0 +1,157 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HandoverOfficeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OfficeDecision { Support, Exception }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OfficeReviewer { Customer, Reader, Issuer }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OfficeDecisionInput { Approve, Reject, WrongVersion, MissingReference, NoCsrf, StaleApproval, StaleRejection, End, WrongEndVersion, StaleEnd }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OfficeDecisionCase {
+    priv kind: OfficeDecision
+    priv who: OfficeReviewer = .Customer
+    priv input: OfficeDecisionInput = .Approve
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OfficeDecisionEdit { User(OfficeReviewer), Request(OfficeDecisionInput) }
+
+impl verify.Named<OfficeDecisionEdit> for HandoverOfficeModel {
+    fn action_name(_m: Self,a: OfficeDecisionEdit) -> str { std.text.show(a) }
+}
+
+priv fn expected_site_decision(s: OfficeDecisionCase) -> u16 {
+    if s.who == .Reader || (s.who == .Issuer && !site_end(s.input)) { return 403 }
+    match s.input {
+        .Approve | .Reject | .End => 303
+        .WrongVersion | .WrongEndVersion | .StaleApproval => 409
+        .MissingReference => 400
+        .NoCsrf => 403
+        .StaleRejection | .StaleEnd => if s.kind == .Exception { 409 } else { 303 }
+    }
+}
+
+priv fn decision_record(f: HandoverOffice,variance: bool) -> Doc
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = field("site_id",f.site)
+    if variance { return test_owner(f.server,.ListInventoryExceptions,q)?.items("exceptions")[0].clone() }
+    test_owner(f.server,.GetSiteReadiness,q)?.child("readiness")
+}
+
+priv fn propose_site_decision(f: HandoverOffice,variance: bool) -> str
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let owner = f.server.keys.get(TEST_OWNER) ?? fail denied()
+    if !variance {
+        let config = handover_form(f.site,f.config)
+        config.set("tenant_id","acme")
+        config.set("idempotency_key","submit-support")
+        let _ = run_command(f.server.path,f.server.secret,owner,.SubmitSiteReadiness,config)?
+        return f.site.clone()
+    }
+    let q = field("review_id",f.review)
+    q.set("site_id",f.site)
+    q.number("expected_version",1)
+    q.set("owner_team_id",f.config.text("team_id"))
+    q.set("owner_id","pager-1")
+    q.set("risk","Spare unit offline")
+    q.set("safeguard","Use local fallback")
+    q.set("due_at",stamp(wall_seconds()+240))
+    q.set("reason","Inspection in progress")
+    q.set("evidence_reference","visits/6")
+    q.set("idempotency_key","request-variance")
+    q.set("tenant_id","acme")
+    run_command(f.server.path,f.server.secret,owner,.RequestInventoryException,q)?.child("exception").require("id")?
+}
+
+priv fn site_end(input: OfficeDecisionInput) -> bool {
+    input is .End | .WrongEndVersion | .StaleEnd
+}
+
+priv fn office_decision_action(s: OfficeDecisionCase) -> str {
+    let variance = s.kind == .Exception
+    if site_end(s.input) { return if variance { "revoke_exception" } else { "withdraw_scope" } }
+    if variance { "decide_exception" } else { "decide_scope" }
+}
+
+priv fn office_decision_status(s: OfficeDecisionCase) -> str {
+    if site_end(s.input) { return if s.kind == .Exception { "REVOKED" } else { "WITHDRAWN" } }
+    if s.input is .Reject | .StaleRejection { return "REJECTED" }
+    if s.kind == .Exception { "APPROVED" } else { "READY" }
+}
+
+priv fn office_decision_fields(s: OfficeDecisionCase,page: str,site: str,id: str) -> str fails { Fault } {
+    let csrf = if s.input == .NoCsrf { "" } else { hidden_value(page,"csrf")? }
+    let version = if s.input is .WrongVersion | .WrongEndVersion { "2" } else { "1" }
+    let action = office_decision_action(s)
+    let form = "tenant=acme&csrf=$csrf&action_key=single&action=$action&id=$id&site_id=$site&version=$version&reason=Checked"
+    if site_end(s.input) { return form }
+    let choice = if s.input is .Reject | .StaleRejection { "REJECT" } else { "APPROVE" }
+    let token = hidden_value(page,"review_token") ?? "unavailable"
+    let note = if s.input == .MissingReference { "" } else { "visits%2F29" }
+    "$form&decision=$choice&review_token=$token&evidence_reference=$note"
+}
+
+priv fn check_site_decision_form(s: OfficeDecisionCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,bsqlite.Error,std.Malformed } {
+    let variance = s.kind == .Exception
+    let f = handover_office(variance)?
+    let id = propose_site_decision(f,variance)?
+    let actor = match s.who {
+        .Reader => "jo"
+        .Issuer => TEST_OWNER
+        .Customer => if variance { "kim" } else { "lee" }
+    }
+    let tab = if variance { "&tab=exceptions" } else { "" }
+    let expected = expected_site_decision(s)
+    provide { Web(f.server.clone()) } {
+        let cookie = office_login(actor)?
+        let page = visit("$HANDOVER_URI&site=${f.site}$tab",cookie).body_text()?
+        if page.contains("review_token") != (s.who == .Customer) { return false }
+        let action = office_decision_action(s)
+        let offered = if site_end(s.input) { s.who != .Reader } else { s.who == .Customer }
+        if page.contains("name='action' value='$action'") != offered { return false }
+        let form = office_decision_fields(s,page,f.site,id)?
+        if s.input is .StaleApproval | .StaleRejection | .StaleEnd { std.sim.ClockCtrl.advance(301000000000) }
+        let before = decision_record(f,variance)?
+        for _attempt in 0..2 { if handover_post(cookie,form).status != expected { return false } }
+        let after = decision_record(f,variance)?
+        if expected != 303 { return after.ordered() == before.ordered() }
+        after.text("status") == office_decision_status(s) && after.num("version") == 2
+    }
+}
+
+impl verify.Model<OfficeDecisionCase,OfficeDecisionEdit> for HandoverOfficeModel {
+    fn init(_m: Self,mut out: Vec<OfficeDecisionCase>) {
+        for kind in OfficeDecision.values() { out.push(OfficeDecisionCase { kind }) }
+    }
+    fn actions(_m: Self,_s: OfficeDecisionCase,mut out: Vec<OfficeDecisionEdit>) {
+        for user in OfficeReviewer.values() { out.push(.User(user)) }
+        for event in OfficeDecisionInput.values() { out.push(.Request(event)) }
+    }
+    fn step(_m: Self,s: OfficeDecisionCase,a: OfficeDecisionEdit) -> Option<OfficeDecisionCase> {
+        let next = s
+        match a { .User(who) => next.who = who, .Request(event) => next.input = event }
+        .Some(next)
+    }
+    fn check(_m: Self,s: OfficeDecisionCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(1471)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            check_site_decision_form(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("site decision submission",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: support and risk decisions, withdrawals and revocations enforce site grants, version, evidence, current conditions, CSRF and exact retries" {
+    let spec = verify.spec<HandoverOfficeModel,OfficeDecisionCase,OfficeDecisionEdit>(HandoverOfficeModel {})
+    let run = spec.try_explore(.{ name:"HandoverOffice",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 780
+}

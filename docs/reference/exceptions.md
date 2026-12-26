@@ -14,7 +14,7 @@ Supply `site_id`, `review_id`, `expected_version` of that open review, `owner_te
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Provide `site_id` with active `VIEW` and optional `page`. Returns `exceptions` with the customer-facing terms, status and `active` flag. A customer reviewer with `APPROVE` can read the `review_token` for a pending proposal. Staff can also see the named owner and supporting evidence.
+Provide `site_id` with active `VIEW` and optional `page`. Returns `exceptions` with the customer-facing terms, status and `active` flag. An independent customer reviewer with `APPROVE` receives a `review_token` bound to their account and role plus a `can_approve` flag on a pending proposal. The issuer and risk owner cannot vote. If the evidence or owner is unavailable the reviewer may still reject the proposal. Closing the underlying discrepancy prevents either decision or a revocation from changing its outcome. Staff can also see the named owner and supporting evidence.
 
 ## DecideInventoryException
 

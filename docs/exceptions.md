@@ -2,6 +2,8 @@
 
 A depot has two controllers. The source can identify the primary controller, but a standby unit is missing from its report. The provider can staff a fallback desk while a technician visits the site. The customer needs to know what could fail, how the provider will respond and who is responsible. If the customer accepts that risk, the original discrepancy stays open.
 
+The [handover workspace](handover-workspace.md#handle-an-inventory-exception) lets staff request an exception and an independent customer review it.
+
 ## Check the discrepancy
 
 Use [inventory reconciliation](inventory.md) to compare the installed assets and the latest authenticated report. An exception requires all of the following.
@@ -40,7 +42,7 @@ Here is the request for the depot. Replace the sample IDs, deadline and review v
 
 ## Recheck and resolve
 
-An `APPROVED` record states the customer's decision. Read `active` for its current effect. The handover is blocked if the deadline arrives, the named responder leaves the team, a different fault appears or supporting evidence expires. A new reading of the same discrepancy may restore freshness. It cannot extend the deadline. Restoring the original equipment requires inspection and [closing the inventory review](reference/inventory.md#decideinventoryreview). The exception then shows `RESOLVED`. Withdraw and resubmit the handover to sign off the corrected scope without the earlier exception.
+An `APPROVED` record states the customer's decision. Read `active` for its current effect. The handover is blocked if the deadline arrives, the named responder leaves the team, a different fault appears or supporting evidence expires. A new reading of the same discrepancy may restore freshness. It cannot extend the deadline. Restoring the original equipment requires inspection and [closing the inventory review](reference/inventory.md#decideinventoryreview). The exception then shows `RESOLVED`. Closing the review also prevents a pending rejection or revocation from replacing that outcome, even when someone still has an earlier form open. Withdraw and resubmit the handover to sign off the corrected scope without the earlier exception.
 
 Use [RevokeInventoryException](reference/exceptions.md#revokeinventoryexception) to stop a pending or approved exception early. As with all prior decisions, replaying the old receipt preserves its original result. Read current state again before acting on it.
 
