@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv fn confirm_gateway_report(server: Server,run: Doc) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let query = comparison_query(run)
+    query.set("entity_key","cooler")
+    let page = test_owner(server,.GetShadowComparison,query)?
+    let rows = page.items("intervals")
+    assert rows.len() == 5
+    for row in rows {
+        assert row.has("candidate") && row.has("reference")
+        assert row.read<openmsp.shadow.Cell>("reference")? == row.read<openmsp.shadow.Cell>("candidate")?
+    }
+    let request = shadow_revision(run)
+    request.set("idempotency_key","gateways-seal")
+    let sealed = test_owner(server,.SealShadowComparison,request)?
+    let report = sealed.child("report")
+    let result = report.read<openmsp.shadow.Report>("assessment")?
+    assert result.verdict == .Passed && result.assessments.len() == 1
+    let proof = result.assessments[0]
+    assert proof.coverage_bps == 10000 && proof.detection.matched == 1 && proof.recovery.matched == 1
+    let review = shadow_decision(sealed.child("comparison"),"CONFIRM")
+    review.set("idempotency_key","gateways-independent-review")
+    assert (try test_owner(server,.ReviewShadowReport,review)) is .Err(e) && e.status == 403
+    let other = Principal { tenant:"acme",actor:"gate-review",role:.Operator }
+    let approved = run_command(server.path,server.secret,other,.ReviewShadowReport,review)?
+    assert approved.child("review").text("disposition") == "CONFIRM"
+    let repeated = run_command(server.path,server.secret,other,.ReviewShadowReport,review)?
+    assert approved.ordered() == repeated.ordered()
+    move report
+}
+
+test "two independent post-quantum polling gateways fill both comparison lanes through a failure and a recovery" {
+    provide { std.sys.Host,openmsp.transport.NativeTls } {
+        let left = std.r#test.TempDir.with_prefix("ietf-trial")?
+        defer left.close_quiet()
+        let right = std.r#test.TempDir.with_prefix("openconfig-trial")?
+        defer right.close_quiet()
+        let first = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move first)
+        let second = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move second)
+        let a = openmsp.transport.receiver_client(left.path(),std.sys.Net.local_port(first)?)?
+        let b = openmsp.transport.receiver_client(right.path(),std.sys.Net.local_port(second)?)?
+        let begin = GATEWAY_TRIAL_START-5
+        let server = provide { GatewayTime(begin) } { transport_fixture(left.join("trial.db")?)? }
+        let pair = provide { GatewayTime(begin) } { gateway_pair(server,a,b)? }
+        assert gateway_read(right.path(),second,pair.reference,begin,true,true)?
+        provide { GatewayTime(begin) } {
+            let lookup = field("monitor_id",pair.reference.profile.peers[0].id)
+            let state = test_owner(server,.GetMonitor,lookup)?.child("monitor").child("poll")
+            assert state.text("failure") == "UNREADABLE" && !state.has("last_sample_at")
+        }
+        for i in 0..5 {
+            let at = GATEWAY_TRIAL_START+5*i
+            let up = i == 0 || i >= 3
+            assert gateway_read(left.path(),first,pair.candidate,at,up)?
+            assert gateway_read(right.path(),second,pair.reference,at,up)?
+        }
+        let report = provide { GatewayTime(GATEWAY_TRIAL_START+27) } {
+            confirm_gateway_report(server,pair.comparison)?
+        }
+        provide { GatewayTime(GATEWAY_TRIAL_START+28) } {
+            let saved = test_owner(server,.GetShadowComparison,comparison_query(pair.comparison))?
+            assert saved.child("report").ordered() == report.ordered()
+            assert saved.child("comparison").text("status") == "REVIEWED"
+            for id in [pair.candidate.profile.peers[0].id.clone(),pair.reference.profile.peers[0].id.clone()] {
+                let q = field("monitor_id",id)
+                let current = test_owner(server,.GetMonitor,q)?.child("monitor")
+                assert current.text("health") == "HEALTHY" && current.child("poll").text("outcome") == "COLLECTED"
+                q.set("metric_key","ready")
+                assert test_owner(server,.GetPerformanceHistory,q)?.items("points").len() == 5
+            }
+            let stored = stored_text(server.path,"acme")?
+            assert !stored.contains(TEST_GATEWAY_LEFT) && !stored.contains(TEST_GATEWAY_RIGHT)
+            assert test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        }
+    }
+}

@@ -4,7 +4,7 @@ Use a parallel comparison to check whether two collectors report the same servic
 
 **A passing report describes one bounded exercise. No comparison or review switches production traffic, suppresses alerts or changes a monitor.** See the [service plan](service-platform.md#before-any-monitoring-cutover) for the evidence needed outside this workflow.
 
-Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Reservations now pin the capture lane and every report records the reference mode. A store with earlier comparison records is incompatible. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
+Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Reservations now pin the capture lane in `ShadowWatch.lane` and every report records the reference mode. A store with earlier comparison records is incompatible. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
 
 ## Choose the measurement
 
@@ -125,6 +125,12 @@ Use a third person to investigate the first report and confirm the second. Resta
 
 The [native scenarios](../tests/shadow/enrolled.blood) also exercise mixed reference modes in a single plan, overlapping reservations, monitor retries and rejection of manual evidence on an enrolled lane.
 
+### Exercise two enrolled poll workers
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow/gateways tests/state/shadow/enrolled_poll.blood --engine native`. The [gateway fixture](../tests/shadow/gateways/) opens two ephemeral loopback listeners. Each has its own post-quantum transport identity, bearer fixture, worker and pinned monitor. Both workers have only a monitor destination, with orders, actions and timers disabled. Wall time advances in five-second steps while network deadlines use the live monotonic clock.
+
+An OpenConfig response with the wrong profile revision records a failed poll before the run. Both workers then acquire five aligned intervals from synthetic IETF and OpenConfig sources. The test checks every slot, the two retained histories, independent review, the report after reopening the encrypted database and the audit chain. Both streams still share the Blood evaluator. The [lease model](../tests/state/shadow/enrolled_poll.blood) separately checks disagreement and missing evidence without sending network traffic.
+
 ## Verify the rules
 
 Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
@@ -142,6 +148,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
 | EnrolledScope | Twenty-four source and metric choices before and after reload. Both workers and signal definitions are pinned. Enrolled sources cannot submit manual evidence. | 48 | 1,200 |
 | EnrolledCycle | Nine trial outcomes, either worker arriving first, restart and both decisions. Extra readings continue updating alarms. Gaps, conflicts and drift cannot earn confirmation. | 72 | 864 |
+| EnrolledPoll | Seven delivery scenarios in both arrival orders, with and without reloading during a lease. A failed poll leaves its own lane empty. Replays, stale revisions and other workers cannot edit the result. | 28 | 252 |
 
 An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
 
