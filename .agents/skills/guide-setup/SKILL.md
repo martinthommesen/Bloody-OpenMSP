@@ -9,7 +9,11 @@ Use the pinned package and a disposable database for a local walkthrough. The se
 
 Identify the steps that require the user and complete the remaining authorized work yourself. Distinguish an explanation, a live walkthrough and a request for a reusable script. Inspect project docs, example configuration and CI variable names. Avoid reading or printing real secret values.
 
-For contributor setup, follow the [native host guide](../../../docs/development.md). Use its [tool diagnostic](doctor.blood) to check the current shell. Confirm the actual link and local store with the host checks before attributing a failure to application code.
+## Set up a contributor checkout
+
+Follow the [native host guide](../../../docs/development.md) or [select an existing installation](../../../docs/development.md#use-an-existing-installation). Keep the pinned compiler on PATH in the same shell. From the checkout root, run the [tool diagnostic](doctor.blood) with `blood run .agents/skills/guide-setup/doctor.blood`, then `blood run .agents/skills/check.blood -- host` to check linking and local storage.
+
+Run `blood run .agents/skills/check.blood` for both packages. The application build includes the [disposable store exercise](try_store.blood). To repeat that step after building, run `blood run .agents/skills/guide-setup/try_store.blood`. Never use a contributor's own database for setup checks.
 
 ## Plan the steps
 
@@ -22,10 +26,6 @@ Use connected tools when they can do the work within scope. Use the native quest
 Verify each completed step using status or presence checks. Distinguish a completed configuration from an unverified value. Do not repeat an irreversible step after a timeout without checking its state. Continue independent steps and summarize what remains if one is blocked.
 
 ## Requested terminal wizard
-
-For a contributor checkout, follow [native setup](../../../docs/development.md) and run `blood run .agents/skills/check.blood -- host` from the root. Use `blood run .agents/skills/check.blood` there to verify both packages. Keep the locked compiler on PATH in the same shell.
-
-For a contributor checkout, follow the [native setup guide](../../../docs/development.md). After building, run the [store exercise](try_store.blood) with `blood run .agents/skills/guide-setup/try_store.blood` from the checkout root to repeat a failed CLI check in isolation. The full application check already includes it. Never use a contributor's own database to test a setup.
 
 Use the [Blood walkthrough](setup.blood) in the pinned package at `.agents/skills`. Run `blood run -- setup` there for a local dry run. Tailor the stages, target checks and expected results to the verified environment. Keep non-sensitive answers in the terminal. Use hidden input for private values. Display verified URLs and leave opening them to the user.
 

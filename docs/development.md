@@ -12,7 +12,9 @@ Use a personal checkout, a private scratch directory and synthetic data. Keep th
 
 Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout named `OpenMSP 東京` to exercise spaces and non-ASCII characters. Linux uses the default checkout path.
 
-Use a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
+If you already set up this computer, [reuse the installation](#use-an-existing-installation) or [choose a focused test](#choose-tests-while-editing).
+
+For a new installation, start in a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
 
 ## macOS
 
@@ -112,6 +114,18 @@ blood --version
 openssl version
 ```
 
+## Use an existing installation
+
+Keep the paths from a successful setup if you plan to open another terminal. Use only your own verified installation on a private local disk. Temporary directories can disappear. If a path has disappeared, changed owners or been replaced, repeat setup in a new directory.
+
+| Host | Record after setup | In the new shell |
+| --- | --- | --- |
+| Linux | `$tools` | Set `tools` to that directory and run `export PATH="$tools:$PATH"`. |
+| macOS | `$root` | Set `root` to that directory. Run `ssl=$(brew --prefix openssl@3)`, then `export PATH="$root/tools:$ssl/bin:$PATH"` and `export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"`. |
+| Windows | `$tools`, `$ssl` and `$lib` | Open x64 Developer PowerShell 7.4+ and set the three variables to those paths. Run `$env:PATH = "$tools\bin;$ssl\bin;$env:PATH"` and `$env:LIB = "$lib;$env:LIB"`. |
+
+Clear any `BLOOD_TOOLCHAIN` and `BLOOD_STD_STORE` overrides in this shell. Set `BLOOD_TOOLCHAIN_AUTO` to `0`. Confirm the compiler path with `command -v blood` or `(Get-Command blood).Source` before running it. Then [check the selected tools](#check-the-selected-tools) from the checkout root. The same compiler works across Git worktrees. Each worktree needs its own package check.
+
 ## Check the selected tools
 
 Once Blood and Clang can compile a script, check your shell from the checkout root. This command works in Bash, Zsh and PowerShell.
@@ -150,6 +164,22 @@ A successful run prints the native state results, the full suite results and the
 The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
 
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
+
+## Choose tests while editing
+
+Work from the application root in Bash or PowerShell. After a fresh checkout, run `blood pkg fetch` and `blood check` once. To change [order dispatch](../domains/orders/decision.blood), start with [its state model](../tests/state/orders/decision.blood).
+
+```sh
+blood test tests/state/orders/decision.blood --list
+blood test tests/state/orders/decision.blood --engine native
+blood test tests/orders tests/state/orders
+```
+
+The first command lists the model without running it. Blood 0.0.23 rejects `--list` combined with `--engine`. The second command explores the model. The third runs the order scenarios and models with automatic engine selection. Check the test names and the executed and cached counts. A refusal leaves the selected tests unchecked.
+
+Run `blood test --last` in the same package to read the previous report. After a fix, `blood test --failed` reruns just those failures. Save the failing command and any [replay token](verification.md) before starting another selection.
+
+Pointing `blood test` at an implementation file can select many callers. If Blood refuses a selection over 500 tests, choose a test file or directory. To inspect the wider set first, run `blood test domains/orders/decision.blood --all-reaching --list`. Use the [verification guide](verification.md#what-the-proofs-cover) for other areas. Run [both packages](#build-and-test) before submitting.
 
 ## Verify the local binary
 
@@ -213,4 +243,3 @@ Inspect unusual heading punctuation and raw HTML in the rendered page. The check
 - If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.
 - If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the x64 static libraries and CLI from one installation. Confirm `openssl version -a` selects a threaded OpenSSL 3.5+ in the 3.x series with its default provider.
 - A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.
-- To reuse these tools, retain the private directory printed by `command -v blood` or `(Get-Command blood).Source` and reapply the matching PATH and library settings. If the OS removes its temporary files, run the installation again.
