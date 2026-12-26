@@ -73,7 +73,7 @@ A pending, dispatchable, leased or unresolved request holds the target across ti
 
 ## Record a delayed supplier reply
 
-The lease deadline stops dispatch authority. A supplier might already have applied the change. If its answer reaches the worker after expiry, the worker submits the answer separately to the control gateway. It uses fresh authentication and the original dispatch identifiers. It never renews an expired lease, follows a new connector address or repeats the supplier write.
+The lease deadline stops dispatch authority. A supplier might already have applied the change. If its answer reaches the worker after expiry, the worker submits the answer separately to the control gateway. It uses fresh authentication and the original dispatch identifiers. It never renews an expired lease, follows a new connector address or repeats the supplier write. If no definitive reply arrives by expiry, the action stays under review without an invented receipt. Only the original worker or edge role and actor may add evidence. Matching an owner's actor name does not confer that authority.
 
 1. Check **Automation → Unconfirmed supplier changes**. A delayed reply still holds the resource. Open **Verify outcome** and compare the original connector revision, action ID, transition, supplier reference and receipt time. Check for other activity at the supplier since that response.
 2. Obtain an independent log or current read-back. Use a separate evidence reference. If the current profile differs or the history is unclear, investigate and leave the request open. Reconciliation concerns the original effect. It cannot prove the current state or authorize another change.
