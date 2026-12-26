@@ -1,0 +1,90 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+pub enum ActionPlane { Local, ControlPlane, EdgeMtls }
+
+/// Worker responses carry the decision. Only the reviewed record carries
+/// the service impact, budget, quorum and reasoning behind it.
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct WorkerPolicy {
+    pub outcome: PolicyOutcome
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+pub struct WorkerActionView {
+    pub id: str
+    pub agent_execution_id: str
+    pub status: ActionStatus
+    pub version: u64
+    pub policy: WorkerPolicy
+    pub mcp_tool_name: AgentTool
+    pub execution_plane: ActionPlane
+    pub payload_digest: str
+    pub expires_at: str
+    @std.Json(omit_empty:true) pub approval_request_id: Option<str> = .None
+    @std.Json(omit_empty:true) pub connector_binding_id: Option<str> = .None
+    @std.Json(omit_empty:true) pub connector_binding_version: Option<u64> = .None
+    @std.Json(omit_empty:true) pub leased_until: Option<u64> = .None
+}
+
+/// Scope follows the recorded proposer and current dispatcher. Matching
+/// an actor name used under another role conveys no authority.
+priv fn worker_view(t: Tx,a: Doc) -> WorkerActionView fails { Fault } {
+    let proposer = a.text("proposed_by") == t.who.actor && (a.read<Role>("proposer_role") ?? .Unknown) == .Worker
+    let assigned = a.text("worker") == t.who.actor && (a.read<Role>("dispatch_role") ?? .Unknown) == .Worker
+    if !(proposer || assigned) || t.who.role != .Worker || t.who.tenant != t.tenant ||
+        a.text("tenant_id") != t.tenant { fail missing("action") }
+    let execution_id = a.require("agent_execution_id")?
+    let ex = t.get("execution",execution_id)?
+    if ex.text("tenant_id") != t.tenant || ex.require("work_item_id")? != a.require("work_item_id")? ||
+        !linked_work_visible(t,ex) { fail missing("action") }
+    let policy = WorkerPolicy { outcome:a.child("policy").read<PolicyOutcome>("outcome")? }
+    let row = WorkerActionView {
+        id:a.require("id")?,agent_execution_id:execution_id,status:action_status(a,t.now)?,
+        version:a.read<u64>("version")?,policy,
+        mcp_tool_name:a.read<AgentTool>("mcp_tool_name")?,execution_plane:a.read<ActionPlane>("execution_plane")?,
+        payload_digest:a.require("payload_digest")?,expires_at:a.require("expires_at")?
+    }
+    if a.has("approval_request_id") { row.approval_request_id = .Some(a.require("approval_request_id")?) }
+    if row.execution_plane != .Local {
+        row.connector_binding_id = .Some(a.require("connector_binding_id")?)
+        row.connector_binding_version = .Some(a.read<u64>("connector_binding_version")?)
+    }
+    if row.status == .Leased { row.leased_until = .Some(a.read<u64>("leased_until")?) }
+    row
+}
+
+priv fn worker_choice(t: Tx,a: Doc) -> Doc fails { Fault } {
+    let detail = parse(std.json.encode(worker_view(t,a)?))?
+    let result = detail.child("policy")
+    result.set("agent_action_id",detail.require("id")?)
+    result.merge(detail,"approval_request_id status payload_digest expires_at leased_until connector_binding_id connector_binding_version")
+    result
+}
+
+priv fn action_detail(t: Tx,a: Doc) -> Doc fails { Fault } {
+    if t.who.role == .Worker { return parse(std.json.encode(worker_view(t,a)?))? }
+    if !linked_work_visible(t,a) { fail missing("action") }
+    action_view(a,t.now)?
+}
+
+/// A repeated key identifies the original proposal. Re-read its status
+/// without refreshing the grant, charging a budget or issuing a lease.
+priv fn replay_evaluation(t: Tx,q: Doc,saved: Doc) -> Doc fails { Fault } {
+    let ex = read_execution(t,q)?
+    if ex.flag("staff_change") || ex.text("tenant_id") != t.tenant { fail denied() }
+    if t.who.role != .Worker { return saved.clone() }
+    let result = if saved.read<PolicyOutcome>("outcome")? == .Deny {
+        field("outcome",PolicyOutcome.Deny)
+    } else {
+        let a = t.get("action",saved.require("agent_action_id")?)?
+        if a.text("agent_execution_id") != ex.text("id") { fail missing("action") }
+        worker_choice(t,a)?
+    }
+    result.merge(saved,"audit_seal")
+    result.put("consistency",current_position(t))
+    result
+}

@@ -1,0 +1,150 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkerDisclosureModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WorkerPath { Denied, Pending, Expired, Ready, Leased, Review, Completed, ChangedRole, Reassigned, Detached }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkerDisclosureCase {
+    priv change: WorkerPath = .Denied
+    priv edge: bool = false
+    priv reopen: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkerDisclosureStep { Edge, Reopen, Edit(WorkerPath) }
+
+impl verify.Named<WorkerDisclosureStep> for WorkerDisclosureModel {
+    fn action_name(_m: Self,a: WorkerDisclosureStep) -> str { std.text.show(a) }
+}
+
+priv fn check_worker_projection(s: WorkerDisclosureCase) -> bool fails { Fault } {
+    let t = action_fixture(s.edge,false)?
+    let planner = Principal { actor:"planner",tenant:"acme",role:.Worker }
+    let reviewer = Principal { actor:"reviewer",tenant:"acme",role:.Admin }
+    let agent = if s.edge { Principal { actor:"west",tenant:"acme",role:.Edge } }
+        else { Principal { actor:"delivery",tenant:"acme",role:.Worker } }
+    t.who = planner.clone()
+    let q = proposal(t,"sid:db")
+    q.set("idempotency_key","decision")
+    if s.change == .Denied { q.set("mcp_tool_name","not.registered") }
+    let first = commit_test(mut t,.EvaluateAgentAction,q)?
+    if s.change == .Denied {
+        if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+        return first.only("outcome consistency audit_seal").ordered() == first.ordered() && first.text("outcome") == "DENY" &&
+            first.ordered() == commit_test(mut t,.EvaluateAgentAction,q)?.ordered() && t.all("denial").len() == 1 &&
+            t.all("action").is_empty() && t.all("charge").is_empty()
+    }
+    let id = first.require("agent_action_id")?
+    let get = field("agent_action_id",id)
+    let approval = t.get("approval",first.require("approval_request_id")?)?
+    let expected = "PENDING"
+    if s.change == .Expired {
+        t.now = approval.time("expires_at")?
+        expected = "EXPIRED"
+    }
+    if s.change is .Ready | .Leased | .Review | .Completed | .Reassigned {
+        t.who = reviewer.clone()
+        let _ = decide_action(mut t,approval,true)?
+        expected = "READY"
+        if s.change != .Ready {
+            t.who = agent.clone()
+            let op = if s.edge { Operation.PollEdgeTask } else { Operation.ClaimAgentAction }
+            let grant = commit_test(mut t,op,action_claim(t))?
+            let until = grant.child("action").read<u64>("leased_until")?
+            if grant.child("action").has("policy") || !grant.child("action").has("current_payload_json") { return false }
+            expected = "LEASED"
+            if s.change == .Review { t.now = until; expected = "REVIEW" }
+            if s.change == .Completed {
+                let report = get.clone()
+                report.set("lease",grant.require("lease")?)
+                report.put("receipt",ToolReceipt { agent_action_id:id.clone(),outcome:.Succeeded,evidence_reference:"deployment/1" })
+                let operation = if s.edge { Operation.CompleteEdgeTask } else { Operation.ReportAgentAction }
+                let _ = commit_test(mut t,operation,report)?
+                if !refused_command(mut t,operation,report,403) { return false }
+                expected = "SUCCEEDED"
+            }
+        }
+    }
+    t.who = planner.clone()
+    if s.change == .ChangedRole { t.who.role = .Operator }
+    if s.change == .Reassigned {
+        let row = t.get("action",id)?
+        row.set("proposed_by","replacement")
+        let _ = t.save("action",id,row)
+    }
+    if s.change == .Detached {
+        let row = t.get("action",id)?
+        row.set("work_item_id","missing")
+        let _ = t.save("action",id,row)
+    }
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    if s.change is .ChangedRole | .Reassigned | .Detached {
+        let code = if s.change == .ChangedRole { 403u64 } else { 404u64 }
+        return refused_command(mut t,.GetAgentAction,get,code) && refused_command(mut t,.EvaluateAgentAction,q,code)
+    }
+    let before = std.json.encode(t.data)
+    let detail = commit_test(mut t,.GetAgentAction,get)?.child("action")
+    let saved = t.get("action",id)?
+    let worker = saved.only("id agent_execution_id version mcp_tool_name execution_plane payload_digest expires_at approval_request_id connector_binding_id connector_binding_version")
+    worker.set("status",expected)
+    worker.put("policy",first.only("outcome"))
+    if expected == "LEASED" { worker.merge(saved,"leased_until") }
+    if !s.edge && (s.change is .Leased | .Review | .Completed) {
+        t.who = agent.clone()
+        let assigned = commit_test(mut t,.GetAgentAction,get)?.child("action")
+        if assigned.ordered() != detail.ordered() { return false }
+        t.who = planner.clone()
+    }
+    let replay = commit_test(mut t,.EvaluateAgentAction,q)?
+    let choice = first.only("outcome agent_action_id approval_request_id payload_digest expires_at connector_binding_id connector_binding_version audit_seal")
+    choice.merge(worker,"status expires_at leased_until")
+    choice.put("consistency",current_position(t))
+    if detail.ordered() != worker.ordered() || replay.ordered() != choice.ordered() { return false }
+    t.who = reviewer
+    let filters = get.clone()
+    filters.set("status",expected)
+    filters.set("agent_execution_id",q.require("agent_execution_id")?)
+    filters.set("execution_plane",if s.edge { "EDGE_MTLS" } else { "CONTROL_PLANE" })
+    let staff = commit_test(mut t,.ListAgentActions,filters)?.items("actions")
+    for key in ["status","execution_plane","agent_execution_id"] {
+        let malformed = filters.clone()
+        malformed.number(key,42)
+        if !refused_command(mut t,.ListAgentActions,malformed,400) { return false }
+    }
+    let visible = saved.clone()
+    for field in ["lease_hash","dispatch_role","proposer_role","delayed_fingerprint"] { visible.remove(field) }
+    visible.set("status",expected)
+    staff.len() == 1 && staff[0].ordered() == visible.ordered() && staff[0].child("policy").has("authorized_blast_radius") &&
+        std.json.encode(t.data) == before && t.all("action").len() == 1 && t.all("charge").is_empty()
+}
+
+impl verify.Model<WorkerDisclosureCase,WorkerDisclosureStep> for WorkerDisclosureModel {
+    fn init(_m: Self,mut out: Vec<WorkerDisclosureCase>) { out.push(WorkerDisclosureCase {}) }
+    fn actions(_m: Self,_s: WorkerDisclosureCase,mut out: Vec<WorkerDisclosureStep>) {
+        out.push(.Edge)
+        out.push(.Reopen)
+        for change in WorkerPath.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: WorkerDisclosureCase,a: WorkerDisclosureStep) -> Option<WorkerDisclosureCase> {
+        let next = s
+        match a {
+            .Edge => next.edge = !s.edge
+            .Reopen => next.reopen = !s.reopen
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkerDisclosureCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_worker_projection(s) ?? false) { errors.push(verify.FailureId.invariant("WorkerDisclosure",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: policy evidence stays with reviewers when proposals expire, move between workers or complete" {
+    let spec = verify.spec<WorkerDisclosureModel,WorkerDisclosureCase,WorkerDisclosureStep>(WorkerDisclosureModel {})
+    let run = spec.try_explore(.{ name:"WorkerDisclosure",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

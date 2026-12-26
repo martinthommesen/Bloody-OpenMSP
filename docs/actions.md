@@ -66,6 +66,10 @@ Trace timestamps submitted in RFC 3339 are stored as UTC instants at nanosecond 
 
 ## Worker contract
 
+Workers receive an [outcome and execution identifiers](reference/automation.md#evaluateagentaction). Keep the returned action ID. After an uncertain response, use [GetAgentAction](reference/automation.md#getagentaction) as the original proposer or assigned worker. The current status and deadline can change between calls. Only a successful remote claim gives you a payload and lease.
+
+Authorized staff can inspect policy reasons, service impact, quorum and budget details through [ListAgentActions](reference/automation.md#listagentactions) and approval records for visible work. The server keeps the full decision to recheck before approval and dispatch.
+
 See [tool worker setup](tool-workers.md) to use the built-in worker. It matches deployed destinations, verifies the grant again and sends a stateless MCP call. The following describes the manual worker API.
 
 A control worker uses `ClaimAgentAction`, `HeartbeatAgentAction` and `ReportAgentAction`. A zone principal uses `PollEdgeTask`, `HeartbeatEdgeTask` and `CompleteEdgeTask`. Pass a `bindings` array of objects with `id` and `version` on claim. Both planes use the [same queue](../domains/actions/dispatch.blood). `openmsp.discoverTopology` is the sole local lookup. It rejects any nonempty target revision, requires targets only, completes in the claim transaction and returns no lease.
