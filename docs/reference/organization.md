@@ -20,13 +20,13 @@ Send `display_name` and the exact `expected_version`, including zero for the fir
 
 Write · Access `owner` · Scope `directory` · Retry `replay`
 
-Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII letters, digits or hyphens and cannot start or end with a hyphen. It becomes the permanent tenant ID. A new `tenant` defaults to `ACTIVE` with autonomy disabled.
+Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII letters, digits or hyphens and cannot start or end with a hyphen. It becomes the permanent tenant ID. A new `tenant` defaults to `ACTIVE` with autonomy disabled. The owner can assign a `company_group_id` for reporting.
 
 ## ListAuthorizedTenants
 
 Read · Access `any` · Scope `directory` · Retry `read_only`
 
-Read a page of `tenants`. Owners can see all organizations. Other eligible roles see at most their assigned organization. Settings depend on the caller and tenant status.
+Read a page of `tenants`. Owners can see all organizations. Other eligible roles see at most their assigned organization. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
 
 ## GetTenant
 
@@ -38,7 +38,7 @@ Send `tenant_id` for `tenant` and `provider_name`. An owner or active tenant adm
 
 Write · Access `admin` · Scope `directory` · Retry `replay`
 
-Supply `tenant_id`, `expected_version` and the settings to change. Use `white_label_config` for branding, `default_autonomy_tier` and `autonomy_governance` for policy. If replacing governance, include `incident_recovery` to keep its mode. Omitting it from the replacement disables new [recovery plans](../recovery.md). Only owners may change `status` between `ACTIVE` and `SUSPENDED`. Returns the saved `tenant`. Suspension blocks tenant operations while existing browser sessions keep their original expiry.
+Supply `tenant_id`, `expected_version` and the settings to change. Use `white_label_config` for branding, `default_autonomy_tier` and `autonomy_governance` for policy. If replacing governance, include `incident_recovery` to keep its mode. Omitting it from the replacement disables new [recovery plans](../recovery.md). Only owners may change `status` between `ACTIVE` and `SUSPENDED`. Returns the saved `tenant`. Suspension blocks tenant operations while existing browser sessions keep their original expiry. Only the owner can change `company_group_id`. Pass an empty string to remove the company from a group.
 
 ## InitiateTenantOffboarding
 
@@ -50,13 +50,13 @@ Send `tenant_id` and `expected_version` to enter `OFFBOARDING`. This closes norm
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. Use the provisioning source for a managed group.
+Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. Use the provisioning source for a managed group. An optional `department_id` sets the reporting line.
 
 ## ListTeams
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `teams`. Pass `team_id` to select one. Administrators can include `member_page` with pagination fields to read the nested `roster` of responders and their availability.
+Read a page of `teams`. Pass `team_id` to select one. Administrators can include `member_page` with pagination fields to read the nested `roster` of responders and their availability. For a list without roster paging, filter by `department_id` or an empty string for company-wide teams.
 
 ## SetTeamMember
 
@@ -74,19 +74,19 @@ Supply a local `team_id` and `expected_version`. Optional `confirmation` must ma
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Otherwise, without `department_id` a matching slug selects the existing row. To rename safely pass `department_id` and `expected_version`. Returns `department`.
+Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Otherwise, without `department_id` a matching slug selects the existing row. To rename safely pass `department_id` and `expected_version`. Returns `department`. Use `parent_department_id` to nest a department, or an empty string to detach it. Parent changes require the current revision of an existing department.
 
 ## ListDepartments
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `departments`. Use a saved ID and version when changing or removing one.
+Returns a page of `departments`. Use a saved ID and version when changing or removing one. Filter by `parent_department_id` for direct children or an empty string for top-level departments.
 
 ## DeleteDepartment
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `department_id`. Include `expected_version` and `confirmation` with the current slug to guard the removal. A reference from work prevents it.
+Supply `department_id`. Include `expected_version` and `confirmation` with the current slug to guard the removal. A reference from work prevents it. Teams, site links and child departments must also be moved first.
 
 ## UpsertSubject
 

@@ -14,6 +14,17 @@ An owner signs in to **Organizations**. Open a queue, select **Settings** for an
 
 Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Suspension does not sign members out. A session still within its lifetime can use the portal after restoration. Offboarding is a separate administrative command and cannot be undone from this view.
 
+## Group companies and assign teams
+
+Each organization represents one company and has its own tenant. Follow the [company structure](service-platform.md#company-structure) to keep reporting, service delivery and authority separate.
+
+1. As provider owner, open **Organizations → Company groups**. Give the group a unique lowercase code and a display name. Choose a parent if this is a subgroup. A group can have several children. Moving a parent under its descendant fails.
+2. Return to **Organizations**, expand **Company group** for one company, choose the group and save. Choose **Independent company** to detach it. Each group's count covers direct members. Move those members and child groups before deleting a group.
+3. As a company administrator, open **Directory → Departments**. Add a department with an optional parent. The type describes its purpose. A department can be present at several [sites](sites.md). The company owns every site.
+4. Open **Teams**. Choose a department when creating a team or use **Reporting line** on an existing team. **Company-wide** clears the reporting link. A move preserves membership, paging routes and historical assignments. SCIM still controls a managed team's name and membership.
+
+A selector with more than 80 options asks for an exact ID. Copy the ID from the department or group editor. Joining a company group, reorganizing a department or moving a team never creates a site grant. A person who needs access to two companies must have separate authorization for each.
+
 ## Configure branding and policy
 
 The [portal settings](../workspace/administration/branding.blood) and [automation policy](../workspace/administration/policy.blood) each submit a distinct, validated part of the same tenant revision. If another administrator saves first, reload and check the current values. Repeating an identical successful submission reuses its original receipt if the caller still has permission.
@@ -25,8 +36,8 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 ## Organize responders and work
 
 - **Teams** lists local teams and SCIM groups. Open a team to view a page of up to 25 responders sorted by pseudonymous ID. Local administrators can add, promote, demote and remove members. Team membership alone grants no login or role. A disabled, withdrawn or erased profile cannot be added or promoted. Remove obsolete assignments from local teams. Change managed groups through their source directory.
-- **Departments** organize work by department, office or another named unit. Expand a unit to rename it or change its type while keeping its ID. Creating a duplicate slug never replaces the existing unit.
-- Deleting a team or department requires the current slug and revision. Work references prevent deletion. Check attached schedules and escalation policies before deleting a team.
+- **Departments** organize work under company units. Expand a department to rename it or change its type while keeping its ID. Creating a duplicate slug never replaces the existing unit.
+- Deleting a team or department requires the current slug and revision. Work references prevent deletion. A department must also have no child departments, assigned teams or site associations. Check attached schedules and escalation policies before deleting a team.
 
 ## Command contract
 
