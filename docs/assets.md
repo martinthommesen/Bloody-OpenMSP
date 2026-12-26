@@ -2,7 +2,7 @@
 
 Follow one physical unit from a purchase to a site and eventually to disposal. An order for two temperature probes can arrive in two boxes. Register one order and receive only the serials in hand. A stockroom counts as a [site](reference/organization.md#registersite) owned by the company. Moving a probe preserves its identity and purchase.
 
-Use [inventory reconciliation](inventory.md) to compare an installation with equipment reports.
+Organize equipment in optional [site spaces](spaces.md). Use [inventory reconciliation](inventory.md) to compare an installation with equipment reports.
 
 The [asset commands](reference/assets.md) use the same [local and authenticated remote interface](runtime.md). The [handler](../domains/assets.blood) allows owners, administrators and operators to manage inventory for an active company. Every write needs an idempotency key and active sites. A stale version returns a conflict. Check the latest placement and evidence before proposing a new move. To recover from a lost response, resend the original request and key. The server checks the original and current sites before releasing the saved result.
 
@@ -112,7 +112,8 @@ Supply `asset_id`, its current `site_id`, `expected_version`, `action`, a one-li
 | --- | --- | --- |
 | `TRANSFER` | `IN_STOCK` | Remains in stock at another active `target_site_id` |
 | `ASSIGN` | `IN_STOCK` | `ASSIGNED` to `custodian_ref` |
-| `INSTALL` | `IN_STOCK`, `ASSIGNED` | `INSTALLED` at `location`, retaining any custodian |
+| `INSTALL` | `IN_STOCK`, `ASSIGNED` | `INSTALLED` at `location`, retaining any custodian. Optionally choose a [space](spaces.md#install-or-relocate-equipment). |
+| `RELOCATE` | `INSTALLED`, `MAINTENANCE` | Change the location or space at the same site. Keeps the current state and any maintenance return state. |
 | `ACTIVATE` | `INSTALLED` | `IN_SERVICE` |
 | `DEACTIVATE` | `IN_SERVICE` | `INSTALLED` |
 | `START_MAINTENANCE` | `INSTALLED`, `IN_SERVICE` | `MAINTENANCE`, recording the prior status |

@@ -25,6 +25,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Department** | A company unit that can contain teams and operate at several sites. |
 | **Team** | Responders in one company. A team can report to a department or serve the whole company. |
 | **Site** | A location owned by one company. Multiple departments can use it. A site can host several services. |
+| **Space** | An optional [part of a site](docs/spaces.md) that can contain other spaces and installed equipment. A space confers no access. |
 | **Shared supply** | One company's expiring health signal connected to an unbound resource at another company's site with explicit consent. The company using the signal controls which services depend on it. |
 | **Supplier outage** | A period of impaired or failed supply. The provider coordinates the response in the supplying company. Each receiving company assesses its services separately. |
 | **Exposure** | An accepted connection was eligible for a fault reading during a supplier outage. A working alternative path can preserve service. |
