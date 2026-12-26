@@ -53,6 +53,8 @@ Every grant includes `VIEW`. The other rights designate separate activities. Cho
 - A delegate names a single site and a live `parent_grant_id` that includes `ADMINISTER` and every requested right. The new interval must fit within that grant. The delegate cannot grant administration, pass authority back to the issuer or issue a grant to themselves.
 - The recipient sees active grants through `ListSiteAccess`. A delegate sees grants they still manage. A company administrator can inspect revoked grants and reasons. `RevokeSiteAccess` takes the grant ID, expected version, reason and a fresh idempotency key. Revoking the parent immediately disables each dependent grant, including on retries.
 
+Use `SIGN_OFF` to [accept or withdraw a handover](readiness.md). Use `APPROVE` for operational approvals. Neither right confers the other.
+
 ## Check effective access
 
 Use `ListSites` to see authorized sites and `GetSite` to check one. Both return effective `rights`. Access is checked before paging. A customer cannot filter by department or see internal department links. Staff can still inspect a suspended site. Suspension hides it from customers until restoration, when any unexpired, unrevoked grants take effect again. Revoke a grant if it must stay withdrawn.
