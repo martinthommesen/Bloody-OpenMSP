@@ -1,0 +1,108 @@
+namespace openmsp
+
+priv const MONITOR_SHEET: str = "site_code,code,name,resource_uri,source_actor,interface_name\r\n"
+priv const FIRST_SENSOR: str = "cold,freezer,\"Freezer, east\",urn:chiller,source-1,\r\n"
+priv const NEXT_SENSOR: str = "dry,power,Power,urn:inlet,source-2,\r\n"
+
+priv fn enrollment_sheet(id: str) -> Doc {
+    let q = field("template_id",id)
+    q.number("expected_version",1)
+    q.set("reason","Monitor both buildings")
+    q.number("expected_count",2)
+    q.set("csv","$MONITOR_SHEET$FIRST_SENSOR$NEXT_SENSOR")
+    q
+}
+
+priv fn approve_sheet(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let out = scoped_call(mut t,"PreviewMonitorEnrollment",q)?
+    let request = q.clone()
+    request.set("review_token",out.require("review_token")?)
+    request.set("idempotency_key","site-plan")
+    request
+}
+
+test "one reviewed batch installs independent policies and collector identities for two company sites" {
+    let t = trial_tx()
+    let cold = site_fixture(mut t,"","cold")?
+    let dry = site_fixture(mut t,"","dry")?
+    let template = demo_monitor(mut t,cold,"master")?
+    let _ = monitor_sample(mut t,template,"DECLARED",true)?
+    let q = enrollment_sheet(template)
+    let before = t.seq()
+    let apply = approve_sheet(mut t,q)?
+    assert t.seq() == before
+    let first = scoped_call(mut t,"EnrollMonitors",apply)?.child("enrollment")
+    let monitors = first.items("monitors")
+    assert monitors.len() == 2 && monitors[0].text("site_id") == cold && monitors[1].text("site_id") == dry
+    let a = monitors[0].require("id")?
+    let b = monitors[1].require("id")?
+    let target = t.get("monitor",a)?
+    assert first.require("id")? == target.require("enrollment_id")?
+    assert target.text("name") == "Freezer, east" && target.text("code") == "freezer"
+    assert target.child("profile").ordered() == t.get("monitor",template)?.child("profile").ordered()
+    assert a != b && a != template && monitor_series(t,target,"ready")?.history.is_empty()
+    let _ = monitor_sample(mut t,a,"DECLARED",true)?
+    assert (try monitor_sample(mut t,b,"DECLARED",true)).is_err()
+    let sample = sample_input(t,b,"DECLARED",false)?
+    let _ = attributed_sample(mut t,sample,"source-2")?
+    let committed = t.seq()
+    let receipt = field("enrollment_id",first.require("id")?)
+    assert scoped_call(mut t,"GetMonitorEnrollment",receipt)?.child("enrollment").ordered() == first.ordered()
+    assert scoped_call(mut t,"EnrollMonitors",apply)?.child("enrollment").ordered() == first.ordered()
+    assert t.seq() == committed
+    for role in [Role.Operator,Role.Worker,Role.Client,Role.Requester] {
+        t.who.role = role
+        assert (try scoped_call(mut t,"PreviewMonitorEnrollment",q)).is_err()
+        assert (try scoped_call(mut t,"EnrollMonitors",apply)).is_err()
+        assert (try scoped_call(mut t,"GetMonitorEnrollment",receipt)).is_err()
+    }
+    assert t.seq() == committed
+}
+
+test "YANG targets select their own interfaces and never inherit the template's address" {
+    for format in ["IETF","OPEN_CONFIG"] {
+        let t = trial_tx()
+        let site = site_fixture(mut t,"","cold")?
+        let definition = monitor_definition(site,"master",format)?
+        let profile = definition.child("profile")
+        profile.set("interface_name","")
+        let q = field("profile",profile)
+        q.set("reason","Collect counters")
+        q.number("expected_count",2)
+        q.set("csv","${MONITOR_SHEET}cold,port-a,Primary,urn:box,source-1,uplink\ncold,port-b,Backup,urn:box,source-1,backup\n")
+        let apply = approve_sheet(mut t,q)?
+        let result = scoped_call(mut t,"EnrollMonitors",apply)?.child("enrollment").items("monitors")
+        assert result.len() == 2
+        let a = result[0].require("id")?
+        let b = result[1].require("id")?
+        assert t.get("monitor",b)?.child("profile").text("interface_name") == "backup"
+        let _ = monitor_sample(mut t,a,format,true)?
+        assert (try monitor_sample(mut t,b,format,true)).is_err()
+        assert monitor_series(t,t.get("monitor",b)?,"received")?.history.is_empty()
+    }
+}
+
+test "each source line is exact and the file limit never silently truncates a deployment" {
+    let t = trial_tx()
+    let cold = site_fixture(mut t,"","cold")?
+    let _ = site_fixture(mut t,"","dry")?
+    let q = enrollment_sheet(demo_monitor(mut t,cold,"master")?)
+    let before = t.seq()
+    for wrong in [
+        "cold,power,Power,urn:2,source-2,extra", "dry,power,Power,urn:2,source-2", "dry,power,Power,urn:2,source-2,,",
+        "cold,power,Power,urn:chiller,source-1,", "dry,freezer,Power,urn:2,source-2,", "dry,master,Power,urn:2,source-2,",
+        "cold,power,Power,urn:2, source-2,", "cold,power,Power,urn:2,source-2, ", "absent,power,X,urn:2,source-2,",
+        "dry,power,\"Power\nsecond\",urn:2,source-2,", "dry,power,\"unterminated,urn:2,source-2,"
+    ] {
+        q.set("csv","$MONITOR_SHEET$FIRST_SENSOR$wrong")
+        assert (try approve_sheet(mut t,q)).is_err()
+    }
+    q.set("csv","wrong,code,name,resource_uri,source_actor,interface_name\n$FIRST_SENSOR$NEXT_SENSOR")
+    assert (try approve_sheet(mut t,q)).is_err()
+    let body = MONITOR_SHEET.clone()
+    for i in 0..129 { body.push("cold,line-$i,Temperature,urn:$i,source-1,\n") }
+    q.set("csv",body)
+    q.number("expected_count",129)
+    assert (try approve_sheet(mut t,q)).is_err()
+    assert t.seq() == before && t.all("monitor").len() == 1
+}
