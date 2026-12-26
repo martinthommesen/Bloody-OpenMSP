@@ -130,9 +130,11 @@ The peer uses the exact configured path. It receives an authenticated `GET` with
 }
 ```
 
-Each round claims the earliest due eligible monitor in the supplied set, with one opportunity per queue. A 45-second lease keeps another collector from making the same claim. The worker closes the transaction before sending. Completion checks the actor, monitor, version, site revision and unexpired lease. A site edit invalidates outstanding leases. Replace the worker pin after a monitor edit.
+By default, each round claims the earliest due eligible monitor in the supplied set. To reserve up to 16 at once, configure [concurrent collection](worker.md#poll-several-monitors-at-once). A 45-second lease keeps another collector from making the same claim. The worker closes the transaction before sending. Completion checks the actor, monitor, version, site revision and unexpired lease. A site edit invalidates outstanding leases. Replace the worker pin after a monitor edit.
 
 Read `monitor.poll` in `GetMonitor`. Check the last measurement time separately from the completion time. An exact repeat may complete the poll without refreshing the measurement. Transport errors, non-200 responses and malformed evidence leave the series alone. Retry starts at the configured interval after completion. Consecutive failures double that delay, capped at the longer of five minutes and the normal interval. A crashed worker's lease becomes eligible at expiry and counts as a missed attempt on reclaim. A missing credential before the claim skips the destination. Fix the profile and restart the worker.
+
+A collector can only compare simultaneous measurements within one sweep. For more simultaneous inputs, consider a [push frame](#submit-simultaneous-readings).
 
 The schedule is best effort. Worker sleep, queue length, storage contention and peer response time add latency. Size the freshness window accordingly. Separate independent queues when a slow peer might delay another site's checks. Run `blood test tests/worker/feed_network.blood tests/state/collector.blood --engine native` for the loopback supplier and lease scenarios. The native test creates disposable server and client identities without using a live supplier.
 

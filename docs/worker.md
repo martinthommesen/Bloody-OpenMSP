@@ -20,6 +20,16 @@ The first cycle reports one `order_changes`. The second reports zero. The order 
 
 The defaults enable `timers`, `orders` and `actions`. Set individual flags to false to dedicate a worker. Each cycle ticks once, then polls eligible order steps, event deliveries, agent actions, due monitors and due inventory sources, up to `max_per_cycle` of each (1–128, default 8). The worker waits `interval_ms` after each cycle (100–60000, default 5000). Give time-sensitive work its own timers-only worker if provider latency matters. A tick advances page schedules and updates SLA milestones. An idle tick leaves form revisions unchanged. Item detail, the queue and usage statements include active time through the instant of the read. The next tick can still claim any unrecorded milestone.
 
+## Poll several monitors at once
+
+Start with the [single-source profile](monitoring.md#schedule-collection). Add the approved peers, set `monitor_concurrency` to 4 and `max_per_cycle` to 10. If ten monitors are due, the worker reserves up to four in the first round, four in the next and two in the last. Idle slots stay unused. A refusal still consumes a claim. The limit applies separately to each queue.
+
+Choose 1–16 simultaneous monitor reads. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves equipment inventory, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity.
+
+The [worker](../worker/feeds/parallel.blood) resolves credentials locally, closes the transaction before starting any requests and waits for the group before reporting. Each task receives just its own peer, request and source binding. Check that the slowest reply and the write fit within the 45-second leases. A worker refuses to start a request whose configured timeout reaches the deadline. A delayed report may still miss it. Reduce concurrency or separate slow sources if failures rise.
+
+Run `blood test tests/worker/concurrent.blood tests/worker/feed_network.blood tests/state/concurrent_feeds.blood --engine native`. The first scenario requires two simultaneous reads to pass. The second serves three synthetic feeds over the authenticated channel. The state model checks the limits before, during and after a cycle.
+
 ## Approve a destination
 
 A tenant administrator registers a subscription or connector. A deployment operator separately pins its routing, credential source and trust policy in the worker profile. Registration alone permits no outbound traffic. Replace the example ID and version with the actual record. See the [transport guide](transport.md) for secret mounts, certificate issuance and the required post-quantum profile.
