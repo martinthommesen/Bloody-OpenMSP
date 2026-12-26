@@ -1,0 +1,62 @@
+namespace openmsp
+
+priv const SUPPLIER_INTENT: str = "work_item_id expected_version connector_binding_id binding_version target_uri from_profile to_profile supplier_revision reason"
+
+priv fn supplier_input(q: Doc) -> ActionInput fails { Fault } {
+    let change = ProfileParameters {
+        from_profile:service_id_field(q,"from_profile")?,to_profile:service_id_field(q,"to_profile")?
+    }
+    ActionInput {
+        target_uris:[service_id_field(q,"target_uri")?],expected_revision:service_id_field(q,"supplier_revision")?,
+        parameters:parse(std.json.encode(change))?
+    }
+}
+
+/// Run the real proposal without granting the caller worker access.
+/// A rejected or stale preview must leave no execution, vote or receipt.
+priv fn stage_supplier_change(mut t: Tx,q: Doc,work: Doc) -> Doc fails { Fault } {
+    service_revision(work,q)?
+    let binding = service_id_field(q,"connector_binding_id")?
+    let _ = active_binding(t,binding,q.read<u64>("binding_version")?)?
+    let reason = q.require("reason")?
+    if reason.len() > 1000 { fail invalid("Limit the change reason to 1,000 bytes.") }
+    let start = field("work_item_id",work.require("id")?)
+    start.set("reason",reason)
+    let run = start_execution(mut t,start)?.child("execution")
+    let proposal = field("agent_execution_id",run.require("id")?)
+    proposal.set("connector_binding_id",binding)
+    proposal.put("mcp_tool_name",AgentTool.ChangeProfile)
+    proposal.put("tool_input",supplier_input(q)?)
+    let outcome = propose(mut t,proposal)?
+    if outcome.read<PolicyOutcome>("outcome")? != .RequireHumanApproval { fail denied() }
+    let action = t.get("action",outcome.require("agent_action_id")?)?
+    if !action.flag("staff_change") || action_status(action,t.now)? != .Pending { fail denied() }
+    action
+}
+
+priv fn review_supplier_change(mut t: Tx,q: Doc,work: Doc) -> Doc fails { Fault } {
+    let submit = t.op == .RequestSupplierChange
+    let fields = if submit { "$SUPPLIER_INTENT reviewed_at review_token" } else { SUPPLIER_INTENT.clone() }
+    service_input(q,fields)?
+    let at = if submit { q.read<u64>("reviewed_at")? } else { t.now }
+    if at > t.now || t.now-at >= 900 { fail conflict("Review the supplier change again.") }
+    let candidate = t.clone()
+    let action = stage_supplier_change(mut candidate,q,work)?
+    let plan = action.only("work_item_id change_reason connector_binding_id connector_binding_version connector_name execution_plane edge_zone mcp_tool_name current_payload_json payload_digest policy review_seconds dispatch_seconds lease_seconds")
+    plan.number("reviewed_at",at)
+    plan.number("work_version",work.read<u64>("version")?)
+    // Bind the original text even when two different personal identifiers
+    // have the same redacted presentation. Neither identifier is in the receipt.
+    let original = field("intent",q.only(SUPPLIER_INTENT))
+    original.put("plan",plan)
+    let token = site_decision_token(t,"supplier-review-v1",original)
+    if !submit {
+        plan.set("review_token",token)
+        return field("review",plan)
+    }
+    if !std.crypto.ct_eq(q.read<str>("review_token")?,token) { fail conflict("The request changed. Review it again.") }
+    let result = action.only("work_item_id agent_execution_id approval_request_id payload_digest expires_at")
+    result.set("agent_action_id",action.require("id")?)
+    t = move candidate
+    field("request",result)
+}
