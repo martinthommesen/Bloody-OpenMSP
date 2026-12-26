@@ -69,6 +69,8 @@ The new revision must differ. A timeout, missing proof or contradictory confirma
 
 In **Automation**, choose **Unconfirmed supplier changes** and then **Verify outcome**. Compare the supplier record with the approved target and both revisions. An administrator independent of the requester, proposer, worker and recorder can enter the result and evidence. If the outcome is still uncertain, leave it for investigation.
 
+Both success and confirmed failure need a new visible evidence reference, including after a lease expires without a reply. Use up to 512 UTF-8 bytes without whitespace, control characters or `@`. Use a different reference from any previous supplier observation. Keep your reason within 1,000 UTF-8 bytes after trimming. A 400 leaves the action in review. Correct the reference or reason and submit the same decision again. Never rerun the supplier command.
+
 A pending, dispatchable, leased or unresolved request holds the target across tickets. A succeeded change consumes its starting revision. To return to `standard`, confirm `reserve` at `rev-20` and obtain fresh approval for the second permitted transition. Verify customer recovery separately using [current readings](impacts.md).
 
 ## Record a delayed supplier reply
@@ -77,7 +79,7 @@ The lease deadline stops dispatch authority. A supplier might already have appli
 
 1. Check **Automation → Unconfirmed supplier changes**. A delayed reply still holds the resource. Open **Verify outcome** and compare the original connector revision, action ID, transition, supplier reference and receipt time. Check for other activity at the supplier since that response.
 2. Obtain an independent log or current read-back. Use a separate evidence reference. If the current profile differs or the history is unclear, investigate and leave the request open. Reconciliation concerns the original effect. It cannot prove the current state or authorize another change.
-3. Submit a reason of at most 1,000 bytes and the independently verified result. A new report changes the action version. Reload the journal and review it again if an earlier form conflicts.
+3. Submit a reason of at most 1,000 UTF-8 bytes after trimming and the independently verified result. A new report changes the action version. Reload the journal and review it again if an earlier form conflicts.
 
 For an adapter, use [RecordDelayedSupplierReceipt](reference/automation.md#recorddelayedsupplierreceipt) or [RecordDelayedEdgeReceipt](reference/automation.md#recorddelayededgereceipt). A successful reply needs the exact confirmation above. A confirmed failure carries no profile. Omit recovery evidence. Use a visible reference of at most 512 UTF-8 bytes without whitespace, control characters or `@`. The independent check requires a [separate reference](actions.md#reasons-and-independent-evidence). Keep secrets and personal identifiers out of evidence.
 
