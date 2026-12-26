@@ -12,6 +12,8 @@ Only confirmed support appears. A missing label could mean the terms are incompl
 
 A provider can share a link to a site's coverage within the authorized workspace. For example, use `/app/agreements?tenant=acme&site=<site-id>`. Selecting a service adds `service`, and selecting a duty adds `duty`. Every visit checks access and current terms again. Avoid sensitive text in a duty label. Its name appears in customer links.
 
+For a specific incident use [Agreement deadlines](work-deadlines.md#review-an-incident-in-the-workspace) on the work item. The target attached to a case can differ from a later agreement revision.
+
 ## Prepare a provider agreement
 
 Only a provider owner manages the portfolio. Tenant administrators, company operators, customers and suppliers cannot publish terms from those roles. The sample demo identities are an administrator and a requester. Use the [private setup](workspace.md) and synthetic provider credentials to try this workflow.

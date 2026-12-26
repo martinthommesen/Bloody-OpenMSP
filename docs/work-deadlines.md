@@ -4,9 +4,23 @@ A cold-store operator owes one company a restoration. A maintenance supplier has
 
 Use [published agreements](agreements.md) to select the promises. A work binding keeps the original clock specifications and calendars for that case. A subsequent amendment, expiry or withdrawal changes future bindings. Existing obligations continue under their accepted terms. Local service policies still have their own timers and escalation rules. The agreement clocks do not generate pages, send notifications or change charges.
 
+## Review an incident in the workspace
+
+Open **Agreement deadlines** on an incident. A customer can select a site with current **View** access to see the timers for that site and that incident. Both checks apply on every request. The view shows elapsed active time, time target, calendar basis and the latest running, paused or completed state. A completed clock can still have breached. The reader sees neither a supplier report nor its agreement, parties, named calendar, private reason or evidence reference.
+
+A provider owner can bind an unbound open incident. A service case uses its existing binding. Work on a service case through its authorized internal view.
+
+1. Choose the affected site. If a delivery is affected, choose it and select **Load components**. Check the loaded scope. For a local incident you can select a single resource or an asset at that site.
+2. For a delivery, check each affected dependency. The choices include reachable backup paths and dependencies at another active site in the same company. Select a dependency only when you have verified its impact.
+3. Select a duty and enter a brief reason free of personal data. A label is a candidate. The combined assessment must still support every selected path.
+4. Review the work item, scope, equipment, responsible parties, governing revisions, calendar versions and targets. Confirm to start the obligations. If the selected references, coverage or work version changed, start a fresh review.
+5. Return to **Agreement deadlines** for a private history. Open a linked revision for its original clauses. Use **Record supplier progress** with an independently verified reference to move a supplier duty. For another affected component, use **Add supplier duties** and check the newly applicable clocks before confirming.
+
+The provider view identifies each promise by agreement revision and clause. Progress and thresholds are separate events. The labels in the picker come from current inventory, so a removed component may have no current display name. The binding keeps its original IDs and clocks.
+
 ## Attach current terms
 
-For an existing open incident, a provider owner with any required temporary access calls [BindWorkAgreement](reference/agreements.md#bindworkagreement). Use an exact, reviewed work version and service path. If more than one dependency is affected, specify the delivery with `service_id` and list the affected `resource_ids`. The binding retains all paths and creates each deadline once per governing clause. A site-wide promise can start one customer clock alongside separate duties for both carriers. Supply a fresh idempotency key for every new write. An exact retry recovers the original outcome. To inspect current progress use a read command.
+For an existing open incident, a provider owner with any required temporary access calls [BindWorkAgreement](reference/agreements.md#bindworkagreement). Use an exact, reviewed work version and service path. If more than one dependency is affected, specify the delivery with `service_id` and list the affected `resource_ids`. The binding retains all paths and creates each deadline once per governing clause. A site-wide promise can start one customer clock alongside separate duties for both carriers. Supply a fresh idempotency key for every new write. An exact retry can recover the original outcome while authorization, live eligibility and any supplied review conditions still hold. To inspect current progress use a read command.
 
 ```json
 {
@@ -21,6 +35,10 @@ For an existing open incident, a provider owner with any required temporary acce
   "idempotency_key": "cooling-208"
 }
 ```
+
+For a manual review, first ask `ListBindingDuties` for candidates on the proposed path. Call `ResolveAgreement` for the selected duty without specifying a historical instant. Pass its `coverage_token` as `expected_coverage_token` on the write. For a supplier addition assess the new component under the original site, service and duty. The workspace always submits this check. Direct API callers can omit it to use the current assessment without a prior review.
+
+The token binds the current actor, role, company, path, agreement and clause revisions, supplier evidence, target specifications and published calendar snapshots. A later review of unchanged evidence returns the same value. A version, withdrawal, schedule boundary or other relevant change can invalidate the token, even during a retry. A retry still checks work visibility. Use `GetWorkAgreement` to inspect an earlier successful result if its token is stale.
 
 Only supply relevant IDs. Use the verified path for this incident. The current terms must authorize support without unresolved exclusions or conflicting accountability. A support grant can exist without a timed target. In that case `GetWorkDeadlines` returns an empty `deadlines` list. Binding starts at the current transaction second. It does not infer elapsed time before approval or grant permission to send a message.
 
@@ -66,11 +84,14 @@ Use [the public route tests](../tests/duties/) and [the state checks](../tests/s
 
 | Bound | Production behavior |
 | --- | --- |
-| [Authority](../tests/state/duties/authority.blood) · 35 states and 420 edges | Seven identities across five commands. |
+| [Authority](../tests/state/duties/authority.blood) · 49 states and 686 edges | Seven identities across five commands, including case-linked work. |
+| [Review tokens](../tests/state/duties/review.blood) · 32 states and 320 edges | Eight changes to a reviewed assessment on initial and additional obligations, with and without a retry. |
 | [Guard conditions](../tests/state/duties/boundary.blood) · 18 states and 180 edges | Nine faults on binding and on supplier updates. |
 | [Timing](../tests/state/duties/timing.blood) · 25 states and 250 edges | Five independent progress states across five boundary instants. |
 | [Impact](../tests/state/duties/impact.blood) · 16 states and 144 edges | Eight authorization cases across manual and automatic binding. Untimed support can qualify. An active purchase alone cannot. |
 | [Atomicity](../tests/state/duties/settlement.blood) · 15 states and 120 edges | Five conditions for a second obligation across three settlement paths. |
 | [Retired schedules](../tests/state/duties/zones.blood) · 18 states and 126 edges | Active, partially and fully completed promises with available or missing host time zones across reads, polls and transitions. |
+
+The [workspace scenarios](../tests/workspace/duties/) exercise the real HTTP router with separate provider and requester sessions, a dual-path interruption and a third supplier. The [workspace models](../tests/state/workspace_duties/) cover component choices (18 states and 180 edges), work and site visibility (10 and 60), review and reporting (8 and 64), and projected deadlines (30 and 270). Use `blood test tests/workspace/duties tests/state/workspace_duties tests/duties tests/state/duties --engine native` and `blood test tests/workspace/duties_generated.blood --engine vm`.
 
 These finite checks cannot attest supplier statements, reconstruct the topology at an earlier time or prove service recovery. Integrations must verify those facts separately.
