@@ -55,6 +55,18 @@ A dispatch response is confidential. Keep the lease in memory. Send only the `pa
 
 Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for applied or partial changes, an opaque `reference`. The outcomes are `applied`, `partial`, `rejected` (confirmed no change) and `unknown`. For a time-boxed role, include the observed `requester_pseudonym_id` and `expires_at`. The expiry must identify the same instant as the approved whole-second value. Equivalent time zone offsets and zero fractional seconds are valid. A different requester, any nonzero fraction or an invalid timestamp initiates reversal of an applied grant. The journal keeps the provider's timestamp spelling. After reporting, claim again to publish the result. The system stores references and receipts separately from requester-visible records.
 
+## Preserve a delayed reply
+
+A provider can act before its reply reaches the worker. Once the 120-second deadline passes, the lease cannot authorize a report. Keep any definitive answer for review. The [operations worker](worker.md) handles this while it still has the response in memory.
+
+1. Use the same worker identity that reserved the operation. Only a worker dispatch supports a later report. Keep the original `operation_id`, `connector_binding_id`, `connector_binding_version` and `payload_digest` from the dispatch. Keep these values private. Do not forward them to a new connector or recover an expired lease.
+2. Call [GetOrderDispatchProgress](reference/fulfillment.md#getorderdispatchprogress) with those four fields. Only the original worker can read the two revisions. A missing or changed dispatch, a previous decision or another provider result stops the flow. A changed endpoint cannot replace the original reservation.
+3. Call [RecordDelayedOrderReceipt](reference/fulfillment.md#recorddelayedorderreceipt) with the same identifiers, `expected_order_version`, `expected_version` and the provider’s typed `receipt`. Omit the lease and any idempotency key. An exact retry returns the original review acknowledgement while both revisions still match. A stale version requires a new check. Never repeat the provider operation.
+4. Open **Work queue → Order reviews**. The **Delayed reply** label leads to a protected journal with the provider’s report and arrival time. Compare the operation, original connector, target, grant terms and resource identities against an independent source. Obtain a separate evidence reference. The person who dispatched the operation cannot reconcile it. A reversal also excludes the worker who dispatched the original change.
+5. If the evidence is missing or contradictory, keep the order under review and escalate privately to the provider and service owner. When verified, follow [the decision rules](#cancel-and-reconcile). A late report cannot publish an order, start a dependent line, retain a failed reversal or release reservations.
+
+The journal accepts one late report for an elapsed dispatch or a step already frozen without a definitive result. A bare timeout has no receipt. The normal worker pass still opens review. A reversal blocked before dispatch has no provider report channel. If the worker crashes before saving an answer or the gateway is unavailable, recover the evidence independently. There is no durable worker outbox for late replies.
+
 ## Find orders that need a check
 
 As a company administrator or provider owner, open **Work queue** and select **Order reviews**. The [provider report](provider-operations.md) links directly to each company's unresolved orders. Search by order number or title. Open a row to read its protected journal. A list entry never authorizes a decision or sends another request.

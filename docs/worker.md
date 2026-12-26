@@ -77,6 +77,8 @@ Supply credentials through a trusted launcher. The OpenBao URI identifies a secr
 {"operation_id":"replace-with-operation-id","outcome":"applied","reference":"request-487"}
 ```
 
+The worker checks the order payload against its dispatch digest before sending. A definitive reply that crosses the reservation deadline goes through [delayed evidence review](orders.md#preserve-a-delayed-reply) with the original worker identity and both current revisions. A receipt can enter this path once. No provider write is retried.
+
 Missing, ambiguous or inconsistent responses freeze fulfillment for [independent reconciliation](orders.md#cancel-and-reconcile). An expired worker reservation has the same effect. Network calls happen outside database transactions. The provider must enforce its own idempotency and keep evidence for recovery.
 
 ## Event contract

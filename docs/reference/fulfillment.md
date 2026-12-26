@@ -86,7 +86,7 @@ Supply `blueprint_key`, `compatible_major_version`, `expected_override_id` and `
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Optionally choose `order_work_item_id` and supply approved `destinations` or `connector_binding_ids`. Without remote destinations only local progress is possible. Check `action`. Only `dispatch` calls for a send. A site purchase must still fit the [billing limits](../subscriptions.md#keep-a-month-billable) before a new forward step. Reporting an outstanding operation and reversing a cancelled order remain possible. Keep the 120-second lease private and report the outcome before expiry.
+Optionally choose `order_work_item_id` and supply approved `destinations` or `connector_binding_ids`. Without remote destinations only local progress is possible. Check `action`. Only `dispatch` calls for a send. A site purchase must still fit the [billing limits](../subscriptions.md#keep-a-month-billable) before a new forward step. Reporting an outstanding operation and reversing a cancelled order remain possible. Keep the 120-second lease private and report the outcome before expiry. A worker dispatch includes a `payload_digest` for checking the exact provider input and identifying any [delayed reply](../orders.md#preserve-a-delayed-reply). Keep this digest out of provider requests.
 
 ## ReportOrderStep
 
@@ -94,11 +94,23 @@ Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Pass the claimant's `lease` and a `receipt` containing `operation_id`, `outcome` and the required provider reference. For an applied role grant, include `requester_pseudonym_id` and `expires_at` in the receipt. The service checks the exact authorized instant across time zone offsets. A definitive outcome can be published by a later claim. An unknown result requires review. Never resend a change to recover a missing acknowledgement.
 
+## GetOrderDispatchProgress
+
+Read · Access `worker` · Scope `tenant` · Retry `read_only`
+
+As the original dispatch worker send `operation_id`, `connector_binding_id`, `connector_binding_version` and `payload_digest` from the claim. The response contains only `progress.expected_version` and `progress.expected_order_version`. Use it for an elapsed dispatch or a review awaiting evidence. An active lease, a superseding result or a different actor blocks this read.
+
+## RecordDelayedOrderReceipt
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Send the four original dispatch fields from [GetOrderDispatchProgress](#getorderdispatchprogress), both returned revisions at the top level, and a `receipt` as in [ReportOrderStep](#reportorderstep). The receipt must be definitive. Omit the lease and idempotency key. A successful call returns `action=review`, `order_work_item_id` and `operation_id`. An exact duplicate under the unchanged review is safe. A different answer, stale version or completed decision is rejected.
+
 ## GetOrderJournal
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Send `order_work_item_id` for the order revision and saved `steps`. Inspect the operation, phase, pinned destination, receipts and current `review_rights` before resolving uncertainty.
+Send `order_work_item_id` for the order revision and saved `steps`. Inspect the operation, phase, pinned destination, receipts and current `review_rights` before resolving uncertainty. An optional `delayed_receipt` includes the reported receipt, arrival time, waiting start and any earlier unknown result. It remains separate from the decision.
 
 ## CancelServiceOrder
 
@@ -112,10 +124,10 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Use an empty object for all unresolved orders in this company. Optional `site_id`, `search` (one line, at most 150 characters, case-insensitive title or display key), `state` and `page` narrow the result. Use exact selectors without padding. The [review queue](../orders.md#find-orders-that-need-a-check) explains `ELIGIBLE`, `NEEDS_PEER`, `EXPIRED` and the separate `RETAINED` history.
 
-Returns `orders`, `page`, `counts` and `as_of` in Unix seconds. Each order includes `order_work_item_id`, `display_key`, `title`, optional `site_id` and `site_name`, `item_code`, `direction` (`apply` or `reverse`), `state` and `since` in UTC. Counts use the site and search filters before applying the state or page. Follow [GetOrderJournal](#getorderjournal) for evidence and fresh decision rights.
+Returns `orders`, `page`, `counts` and `as_of` in Unix seconds. Each order includes `order_work_item_id`, `display_key`, `title`, optional `site_id` and `site_name`, `item_code`, `direction` (`apply` or `reverse`), `state`, `delayed` and `since` in UTC. The delayed flag reveals whether a late reply reached the journal. Receiving a reply preserves the original waiting time. Counts use the site and search filters before applying the state or page. Follow [GetOrderJournal](#getorderjournal) for evidence and fresh decision rights.
 
 ## ReconcileOrderStep
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-An independent administrator supplies `order_work_item_id`, `expected_order_version`, `expected_version` of the step, `evidence_reference`, `decision_reason` and a definitive `receipt`. An applied role grant requires the observed requester and exact expiry instant. Set `retain_applied` only after a confirmed refusal to undo an already published change. Check [the decision rules](../orders.md#cancel-and-reconcile).
+An independent administrator supplies `order_work_item_id`, `expected_order_version`, `expected_version` of the step, `evidence_reference`, `decision_reason` and a definitive `receipt`. If a delayed report arrived, use both updated revisions and a separate evidence reference without `@`. An applied role grant requires the observed requester and exact expiry instant. Set `retain_applied` only after a confirmed refusal to undo an already published change. Check [the decision rules](../orders.md#cancel-and-reconcile).
