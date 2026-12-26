@@ -1,10 +1,21 @@
 # Use the workspace
 
-Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 3000` on a trusted development machine and open [127.0.0.1:3000](http://127.0.0.1:3000/). Use this exact origin. An alias such as localhost will fail the origin check. Stop the process to discard the sample workspace. It uses Blood's simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Both demo identities share changes until the process stops.
+Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 3000` on a trusted development machine and open [127.0.0.1:3000](http://127.0.0.1:3000/). Use this exact origin. An alias such as localhost will fail the origin check. Stop the process to discard the sample workspace. It uses Blood's simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the demo shares the changes until the process stops.
 
 ## Start with your company
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
+
+## Compare two companies
+
+Sign in as one person at a time. Sign out from the account menu to switch. For a side-by-side comparison, use separate browser profiles.
+
+1. **Morgan Lee**, the provider owner, can open either company in Harbour Group. Choose Northstar and open **Sites**. Northstar owns Bergen terminal. Dispatch and Customer support both use the same site. Switch to Frostline Logistics and check its two sites.
+2. **Casey Liu** can see Bergen terminal. Open **Services** from the overview and choose **Resilient internet**. The site has lost redundancy but still has internet access.
+3. **Alex Kim**, the Northstar administrator, can trace that service to two circuits. North Coast fibre is down and the Metro Wireless radio path is working. The [monitoring guide](monitoring.md) explains how readings from different equipment feed the same service assessment.
+4. **Noor Park** can see Harbour cold store at Frostline. Open **Cases and notices**. A sensor measured 11 °C against an 8 °C threshold. A signed handover and repair terms allowed an automatic case and notice. Noor cannot see Hill depot or the Northstar sites.
+
+The demo takes its samples during startup. It has no live feed. The readings expire after an hour and the site grants last a day from their issue. Restart for a fresh exercise. See the [sample setup](../workspace/demo/companies.blood) and [access tests](../tests/demo/company.blood).
 
 ## Work an incident from both sides
 
