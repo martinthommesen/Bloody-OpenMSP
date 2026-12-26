@@ -138,7 +138,7 @@ By default, each round claims the earliest due eligible monitor in the supplied 
 
 Read `monitor.poll` in `GetMonitor`. Check the last measurement time separately from the completion time. An exact repeat may complete the poll without refreshing the measurement. Transport errors, non-200 responses and malformed evidence leave the series alone. Retry starts at the configured interval after completion. Consecutive failures double that delay, capped at the longer of five minutes and the normal interval. A crashed worker's lease becomes eligible at expiry and counts as a missed attempt on reclaim. A missing credential before the claim skips the destination. Fix the profile and restart the worker.
 
-A collector can only compare simultaneous measurements within one sweep. For more simultaneous inputs, consider a [push frame](#submit-simultaneous-readings).
+[Group interface monitors](restconf.md#share-one-device-reading) to use the same device snapshot for ports reserved together. A collector can only compare simultaneous measurements within one sweep. For more simultaneous inputs, consider a [push frame](#submit-simultaneous-readings).
 
 ### Choose the polling schedule
 
