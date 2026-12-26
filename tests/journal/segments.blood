@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv fn fill_journal(mut t: Tx,through: u64) {
+    let first = t.seq()
+    for i in first..through {
+        let _ = t.save("gauge","freezer",field("celsius",i))
+    }
+}
+
+priv fn flush_segment_fixture(path: str,data: Partition,rollback: bool = false)
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    write_partition(mut db,STORE_TEST_KEY,"acme",data)?
+    let _ = db.exec(if rollback { "ROLLBACK" } else { "COMMIT" })?
+}
+
+priv fn reopen_segment_fixture(path: str,mode: JournalRead) -> Partition needs { std.sys.Fs } fails { Fault,bsqlite.Error } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN")?
+    read_partition(mut db,STORE_TEST_KEY,"acme",mode)?
+}
+
+test "a long journal no longer grows the active envelope with every sample" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("journal-size")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("data")?)?
+        let t = trial_tx()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE*3+7)
+        let encoded = std.json.encode(t.data)
+        flush_segment_fixture(s.path,t.data)?
+        let active = stored_text(s.path,t.tenant)?
+        assert active.len()*4 < encoded.len()
+        let small = reopen_segment_fixture(s.path,.Current)?
+        assert small.journal.len() == 7 && small.archived.count == JOURNAL_SEGMENT_SIZE*3
+        assert small.sequence() == t.seq()
+        let complete = reopen_segment_fixture(s.path,.Complete)?
+        assert std.json.encode(complete) == encoded
+        let check = test_owner(s,.VerifyAuditChain,Doc {})?
+        assert check.flag("chain_intact") && check.num("verified_entry_count") == t.seq()
+        let reply = test_owner(s,.ListTeams,Doc {})?
+        assert reply.child("consistency").num("jetstream_seq") == t.seq()
+        let record = field("name","Day staff")
+        record.set("slug","day")
+        record.set("idempotency_key","day-team")
+        let first = test_owner(s,.UpsertDepartment,record)?
+        let again = test_owner(s,.UpsertDepartment,record)?
+        assert first.ordered() == again.ordered()
+        assert first.child("consistency").num("jetstream_seq") == t.seq()+1
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
+
+test "a page written at the exact boundary rolls back with its active state and can be retried" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("journal-rollback")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("data")?)?
+        let t = trial_tx()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE-1)
+        flush_segment_fixture(s.path,t.data)?
+        let before = stored_text(s.path,"acme")?
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE)
+        flush_segment_fixture(s.path,t.data,true)?
+        assert stored_text(s.path,"acme")? == before
+        assert reopen_segment_fixture(s.path,.Complete)?.sequence() == JOURNAL_SEGMENT_SIZE-1
+        flush_segment_fixture(s.path,t.data)?
+        let page = reopen_segment_fixture(s.path,.Current)?
+        assert page.journal.is_empty() && page.archived.count == JOURNAL_SEGMENT_SIZE
+        assert page.archived.head == t.head() && page.archived.first == t.data.journal[0].hash
+        t.data = page
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE*2+1)
+        flush_segment_fixture(s.path,t.data)?
+        assert reopen_segment_fixture(s.path,.Current)?.journal.len() == 1
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
