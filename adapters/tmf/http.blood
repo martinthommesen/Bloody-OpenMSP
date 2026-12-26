@@ -1,58 +1,6 @@
 namespace openmsp
 
-priv fn entity_tag(api: Api,row: Doc,representation: Doc) -> str {
-    let revision = row.num("version")
-    if api.collection is .Nodes | .Catalog || revision == 0 {
-        // Assertions and elapsed time can change a projected service even
-        // between revisions of the underlying order record.
-        return "\"$revision-${digest(std.json.encode(representation))}\""
-    }
-    "\"$revision\""
-}
-
-priv fn tmf_entity(a: Api, row: Doc, status: u16, condition: str = "") -> http.Response {
-    let d = tmf_view(a,row)
-    let tag = entity_tag(a,row,d)
-    if !condition.is_empty() && matches_entity_tag(condition,tag,.Weak) {
-        return http.Response.empty(304).with_header("ETag",tag)
-    }
-    http.Response.json(status,d).with_header("Location",d.text("href")).with_header("ETag",tag)
-}
-
-priv fn tmf_read(s: Server, who: Principal, a: Api, q: Doc, id: str, query: Doc, condition: str) -> http.Response needs { std.sys.Clock, std.sys.Fs, std.sys.Random } fails { Fault } {
-    let input = q.clone()
-    if a.collection == .Nodes { input.set("sid_layer", a.kind) }
-    if a.collection == .Work {
-        let kinds: Vec<str> = [a.kind.clone()]
-        input.put("kinds", kinds)
-    }
-    if !id.is_empty() {
-        let lookup = DetailLookup { api:a.clone(),id:id.clone() }
-        let row = run_command(s.path,s.secret,who,tmf_command(a.collection),input,StoreBudget {},.Some(lookup))?
-        return tmf_entity(a,row,200,condition)
-    }
-    let limit = if query.has("limit") { std.num.min(TMF_PAGE_MAX,query.num("limit")) } else { TMF_PAGE_MAX }
-    let window = field("offset",query.num("offset"))
-    window.number("page_size",std.num.max(limit,1))
-    input.put("page",window)
-    let result = run_command(s.path,s.secret,who,tmf_command(a.collection),input)?
-    let rows: Vec<Doc> = []
-    if limit > 0 {
-        for row in result.items(tmf_result_key(a.collection)) {
-            let item = tmf_view(a,row)
-            if query.has("fields") { rows.push(item.only("id @type href ${query.text("fields").replace(",", " ")}")) }
-            else { rows.push(item) }
-        }
-    }
-    http.Response.json(200,rows).with_header("X-Result-Count","${rows.len()}").with_header("X-Total-Count","${result.child("page").num("total_count")}")
-}
-
-priv fn tmf_http(s: Server, who: Principal, req: http.Request) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
-    let a = tmf_api(req)?
-    let raw = req.param(2) ?? ""
-    let id = ""
-    std.url.decode_segment(raw,mut id) ?? fail invalid("invalid id")
-    let query = query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("query"))?
+priv fn tmf_context(who: Principal,req: http.Request,query: Doc) -> Doc fails { Fault } {
     let q = Doc {}
     for k in ["offset", "limit"] {
         if query.has(k) { let _ = std.num.parse_u64(query.text(k)) ?? fail invalid("invalid $k") }
@@ -60,88 +8,27 @@ priv fn tmf_http(s: Server, who: Principal, req: http.Request) -> http.Response 
     if query.has("tenantId") { q.set("tenant_id", query.require("tenantId")?) }
     else if who.tenant != "*" { q.set("tenant_id", who.tenant) }
     if req.header("idempotency-key") is .Some(key) { q.set("idempotency_key", key) }
-    if (req.param(1) ?? "") == "hub" {
-        if !supports_hub(a.code) { fail missing("event API") }
-        q.set("tmf_api_code", a.code)
-        if req.method() == .Post && id.is_empty() {
-            check_document(req.body_bytes(),s.document_limits)?
-            let body = req.json<Doc>() ?? fail invalid("expected subscription")
-            q.set("callback_url", body.require("callback")?)
-            if body.has("query_filter") { fail invalid("Use query on the TMF hub.") }
-            if body.has("query") { q.set("query_filter",body.read<str>("query")?) }
-            let sub = run_command(s.path, s.secret, who, Operation.RegisterHubSubscription, q)?.child("subscription")
-            let out = field("id", sub.text("id"))
-            out.set("callback", sub.text("callback_url"))
-            return http.Response.json(201, out)
-        }
-        if req.method() == .Delete && !id.is_empty() {
-            q.set("subscription_id", id)
-            let existing = run_command(s.path, s.secret, who, Operation.GetHubSubscription, q)?.child("subscription")
-            if existing.text("tmf_api_code") != a.code { fail missing("subscription") }
-            let _ = run_command(s.path, s.secret, who, Operation.UnregisterHubSubscription, q)?
-            return http.Response.no_content()
-        }
-        fail missing("hub method")
-    }
+    q
+}
+
+priv fn tmf_http(s: Server,who: Principal,req: http.Request) -> http.Response
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let a = tmf_api(req)?
+    let raw = req.param(2) ?? ""
+    let id = ""
+    std.url.decode_segment(raw,mut id) ?? fail invalid("invalid id")
+    let query = query_params(std.text.from_utf8_slice(req.query()) ?? fail invalid("query"))?
+    let q = tmf_context(who,req,query)?
+    if (req.param(1) ?? "") == "hub" { return tmf_hub(s,who,a,req,move q,id)? }
     if opaque_inventory_selector(a.collection,id) && raw != id { fail missing(a.entity) }
     if who.role == .Requester && among(a.kind,"CHANGE PROBLEM") { fail denied() }
-    if req.method() == .Get && a.collection == .Usage { return tmf_usage_read(s,who,a,req,move q,id,query)? }
-    if req.method() == .Get { return tmf_read(s,who,a,q,id,query,req.header("if-none-match") ?? "")? }
-    if req.method() == .Post && id.is_empty() {
-        check_document(req.body_bytes(),s.document_limits)?
-        let body = req.json<Doc>() ?? fail invalid("expected resource")
-        if body.has("tenantId") {
-            if q.has("tenant_id") && q.text("tenant_id") != body.text("tenantId") { fail denied() }
-            q.set("tenant_id", body.require("tenantId")?)
-        }
-        let parties: Vec<Doc> = if body.has("relatedParty") { body.read<Vec<Doc>>("relatedParty")? } else { [] }
-        for party in parties {
-            if !party.has("role") || std.text.lower(party.read<str>("role")?) != "customer" { continue }
-            let customer = party.require("id")?
-            if q.has("tenant_id") && q.text("tenant_id") != customer { fail denied() }
-            q.set("tenant_id", customer)
-        }
-        if body.has("idempotencyKey") {
-            let key = body.require("idempotencyKey")?
-            if q.has("idempotency_key") && q.text("idempotency_key") != key { fail invalid("idempotency key mismatch") }
-            q.set("idempotency_key", key)
-        }
-        if body.has("blueprintId") { q.set("blueprint_id", body.require("blueprintId")?) }
-        if a.collection == .Usage {
-            q.set("billing_period", body.require("billingPeriod")?)
-            return tmf_entity(a, run_command(s.path,s.secret,who,Operation.GenerateTenantUsageStatement,q)?.child("statement"), 201)
-        }
-        if a.collection != .Work { fail missing("create") }
-        let input = tmf_input(a, body)?
-        input.merge(q, "tenant_id idempotency_key blueprint_id")
-        let created = run_command(s.path,s.secret,who,Operation.CreateWorkItem,input)?
-        return tmf_entity(a, created.child("work_item"), 201)
+    if req.method() == .Get {
+        if a.collection == .Usage { return tmf_usage_read(s,who,a,req,move q,id,query)? }
+        return tmf_read(s,who,a,move q,id,query,req.header("if-none-match") ?? "")?
     }
-    if req.method() == .Patch && !id.is_empty() && a.collection == .Work && a.kind != "SERVICE_ORDER" {
-        if !who.allows(Operation.UpdateWorkItem.route().access) { fail denied() }
-        q.set("id_or_display_key", id)
-        let w = run_command(s.path,s.secret,who,Operation.GetWorkItem,q)?.child("work_item")
-        if w.text("kind") != a.kind { fail missing(a.entity) }
-        let tag = req.header("if-match") ?? fail Fault { status: 428, code: "failed_precondition", message: "If-Match required" }
-        let version = w.num("version")
-        if !matches_entity_tag(tag,"\"$version\"",.Strong) {
-            fail Fault { status: 412, code: "failed_precondition", message: "stale ETag" }
-        }
-        let plan = tmf_patch(req,tmf_view(a,w),s.document_limits)?
-        let .Edit(patch) = move plan else { return tmf_entity(a,w,200) }
-        let input = tmf_input(a, patch)?
-        input.merge(q, "tenant_id idempotency_key")
-        input.number("expected_version", version)
-        input.set("work_item_id", w.text("id"))
-        if patch.has("statusChangeReason") {
-            if !patch.has("status") { fail invalid("a status change reason requires a new status") }
-            input.set("status_change_reason",patch.require("statusChangeReason")?)
-        }
-        if patch.has("status") {
-            input.set("target_lifecycle_state", tmf_transition(a, patch.require("status")?))
-        }
-        let result = run_command(s.path,s.secret,who,if patch.has("status") { Operation.TransitionWorkItem } else { Operation.UpdateWorkItem },input)?
-        return tmf_entity(a, result.child("work_item"), 200)
+    if req.method() == .Post && id.is_empty() { return tmf_create(s,who,a,req,move q)? }
+    if req.method() == .Patch && !id.is_empty() && resource_writes(a) == .ManageWork {
+        return tmf_edit(s,who,a,req,move q,id)?
     }
     fail missing("TMF operation")
 }
