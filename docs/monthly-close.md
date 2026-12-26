@@ -6,7 +6,7 @@ Before you start, post all known [meter readings](meter-import.md), check one-ti
 
 ## Read the site list
 
-The list includes sites with a subscription in the selected currency before the end of the month. Suspended sites only contribute to the suspended count. Narrow by status or change the month. Selected sites stay within the current page.
+The list includes sites with a subscription in the selected currency before the end of the month. Suspended sites only contribute to the suspended count. Narrow by status or change the month. Choose sites individually or use all the sites in one section of the current page. The full-group checkbox covers only the names shown when that page opened. Clear individual boxes first.
 
 | Status | Action |
 | --- | --- |
@@ -35,6 +35,8 @@ For example, `2026-02-28T19:00:00-05:00` means exactly 1 March at midnight UTC. 
 3. Confirm any omitted periods separately. Choose **Issue statements**. The server rechecks the sites, approvals, source revisions and totals. If a site changed, refresh the review or select the unaffected sites. A failed close issues nothing.
 4. Keep the receipt. It names the operator and records the original statements, selected sites, source revisions by digest and any omitted intervals. If the response is lost, retry with the original key or reopen an issued site's **Close receipt**.
 
+When an earlier period blocks individual issue, **Inspect lines** shows two digests. The proposed statement matches the group review. The individual preview also includes the open-period warning. Use the review token for group issue. A digest alone can never authorize a skipped month.
+
 The group total helps verify the run. Never apply a site's credit against another site's debit. [Transfer each statement](finance.md#compare-and-transfer) and [track any credit](finance.md#reconcile-credits) independently.
 
 ## Compare an accounting report
@@ -47,7 +49,7 @@ site_code,bill_id,billing_period,currency,total_minor,line_count,system_code,ext
 
 Use one row per statement in any order. Copy the site code, statement ID, signed total in minor units, line count, receiving system code and receipt reference exactly. The last column is the SHA-256 of the **delivered statement file**. It differs from the statement digest and from the digest of the uploaded report. Quote references containing commas. Supply plain integers without separators, a leading plus sign or leading zeros. The limit is 50 rows, 64 KiB per file and 1,024 bytes per field. An initial UTF-8 byte order mark is optional.
 
-Enter the row count and signed amount from an independent control report. Choose **Compare accounting report**. Every selected statement must match an accepted transfer, and the file and control totals must agree. A matching sum alone cannot hide a missing or incorrect bill.
+Enter the row count and signed amount from an independent control report. Choose **Compare accounting report**. Every selected statement must match an accepted transfer, and the file and control totals must agree. A matching sum alone cannot hide a missing or incorrect bill. The receiving system must map the delivered site ID to the site code shown in Billing.
 
 | Result | Check |
 | --- | --- |
