@@ -2,7 +2,20 @@
 
 As the provider owner, [validate and review a structured blueprint release](blueprint-releases.md) or use `ApplyBlueprint` for an unmanaged key. Source ownership covers every major version of that key for the selected owner. The catalog [example](orders.md) uses a local fulfillment step. Choose the delivery workflow and approved connector separately from the order inputs. Publish changes as a new revision. Equivalent defaults and reordered object members leave the stored blueprint revision unchanged.
 
-A key is 3–64 characters, begins with a lowercase ASCII letter and uses lowercase letters, digits, dots, underscores or hyphens. Surrounding whitespace is removed before validation, storage and revision ID construction. A key selects the latest visible published revision. An explicit revision ID selects that exact offering. Both lists and individual lookups limit clients and requesters to published editions. Orders retain their effective specification and [provider plan](orders.md#connector-changes).
+A key is 3–64 characters, begins with a lowercase ASCII letter and uses lowercase letters, digits, dots, underscores or hyphens. Surrounding whitespace is removed before validation, storage and revision ID construction. A key selects the newest published revision in scope. Orders retain their effective specification and [provider plan](orders.md#connector-changes).
+
+## Choose a catalog view
+
+All three views include shared definitions and those owned by the selected company. An assigned provider operator needs a current assignment.
+
+| Command | Requester or client | Owner, administrator or operator |
+| --- | --- | --- |
+| `ResolveEffectiveCatalog` | Current offers for this reader | Current offers for this reader |
+| `ListBlueprints` | Same effective offers, filterable by `kind` | Original definitions including drafts, deprecated editions, workflows and disabled services |
+| `GetBlueprint` | An effective offer by key or current ID. Hidden and older IDs return 404. | Original definition by exact ID or newest published definition by key |
+| `GetTenantBlueprintOverride`, `ListTenantBlueprintOverrides` | 403 | Current settings including disabled series. An absent override returns 404 on lookup. |
+
+An offer must be a published `CATALOG_SPEC`, enabled after tenant overrides and visible under its role rule. Site reservations exclude it from this list. The [catalog reader](../domains/blueprints.blood) checks eligibility before filters, counts and paging. A customer can use the displayed revision and effective digest directly in the [request form](#submit-a-catalog-form). Fulfillment can still reference an earlier published revision by exact ID under the [order rules](orders.md).
 
 Publishing a [site offer](site-orders.md) reserves every selected key for site orders throughout the company. The generic catalog hides those keys. Use the owner’s `ListSiteOfferings` catalog view to inspect current revisions and digests.
 
