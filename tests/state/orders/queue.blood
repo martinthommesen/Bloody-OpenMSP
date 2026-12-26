@@ -1,0 +1,154 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct OrderQueueModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QueueMoment {
+    Sending, AtDeadline, AfterDeadline, Stopped, Unknown, Undo, PartialUndo, Retained, Recorded, Published
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QueueReader {
+    Admin, Owner, Dispatcher, Reverser, Operator, Client, Worker, Requester, Auditor, Suspended, WithoutElevation
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct QueueScenario {
+    priv moment: QueueMoment = .Sending
+    priv reader: QueueReader = .Admin
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum QueueSelector { When(QueueMoment), Who(QueueReader) }
+
+impl verify.Named<QueueSelector> for OrderQueueModel {
+    fn action_name(_m: Self,a: QueueSelector) -> str { std.text.show(a) }
+}
+
+/// Drive the journal through the real dispatch, stop and review commands.
+/// The test never manufactures a review flag or an expired dispatch.
+priv fn stage_review_queue(mut t: Tx,moment: QueueMoment) fails { Fault } {
+    if moment is .Undo | .PartialUndo | .Retained {
+        let step = if moment == .PartialUndo { FrozenStep.PartialUndo } else { FrozenStep.Undo }
+        let order = desk_freeze(mut t,step)?
+        if moment == .Retained {
+            t.who = order_reviewer("arbiter")
+            let history = scoped_call(mut t,"GetOrderJournal",field("order_work_item_id",order.require("id")?))?
+            let reversal = history.read<Vec<JournalStep>>("steps")?[1]
+            let _ = commit_test(mut t,.ReconcileOrderStep,desk_attempt(order,reversal,.Retain)?)?
+        }
+        return
+    }
+    let id = ordered_fixture(mut t,true,1)?.require("id")?
+    t.who.actor = "dispatch"
+    let job = reserve_next(mut t,id)?
+    match moment {
+        .Sending => t.now += ORDER_DEADLINE-1
+        .AtDeadline => t.now += ORDER_DEADLINE
+        .AfterDeadline => t.now += ORDER_DEADLINE+1
+        .Stopped => {
+            t.now += ORDER_DEADLINE
+            let _ = reserve_next(mut t,id)?
+        }
+        .Unknown => { let _ = order_call(mut t,"ReportOrderStep",provider_report(job,"unknown"))? }
+        .Recorded | .Published => {
+            let _ = order_call(mut t,"ReportOrderStep",provider_report(job,"applied"))?
+            if moment == .Published { let _ = reserve_next(mut t,id)? }
+        }
+        .Undo | .PartialUndo | .Retained => fail conflict("expected reversal")
+    }
+}
+
+priv fn queue_principal(mut t: Tx,reader: QueueReader) -> Principal {
+    match reader {
+        .Admin => order_reviewer("peer")
+        .Owner => order_reviewer("owner",.Owner)
+        .Dispatcher => order_reviewer("dispatch")
+        .Reverser => order_reviewer("reverse")
+        .Operator => order_reviewer("peer",.Operator)
+        .Client => order_reviewer("customer",.Client)
+        .Worker => order_reviewer("dispatch",.Worker)
+        .Requester => order_reviewer("requester",.Requester)
+        .Auditor => order_reviewer("auditor",.Auditor)
+        .Suspended => {
+            t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+            order_reviewer("peer")
+        }
+        .WithoutElevation => {
+            let settings = field("status","ACTIVE")
+            settings.put("autonomy_governance",field("require_jit_for_msp",true))
+            t.directory.rows.insert("tenant/acme",settings)
+            order_reviewer("owner",.Owner)
+        }
+    }
+}
+
+priv fn expected_review(s: QueueScenario) -> str {
+    match s.moment {
+        .Sending | .Recorded | .Published => ""
+        .Retained => "RETAINED"
+        .AtDeadline | .AfterDeadline => "EXPIRED"
+        .Stopped | .Unknown => if s.reader == .Dispatcher { "NEEDS_PEER" } else { "ELIGIBLE" }
+        .Undo | .PartialUndo => if s.reader is .Dispatcher | .Reverser { "NEEDS_PEER" } else { "ELIGIBLE" }
+    }
+}
+
+priv fn order_queue_invariant(s: QueueScenario) -> bool fails { Fault } {
+    let t = trial_tx()
+    stage_review_queue(mut t,s.moment)?
+    let person = queue_principal(mut t,s.reader)
+    t.who = person
+    let before = std.json.encode(t.data)
+    let observed = try read_order_queue(mut t,Doc {})
+    if !(s.reader is .Admin | .Owner | .Dispatcher | .Reverser) {
+        return observed is .Err(e) && e.status == 403 && std.json.encode(t.data) == before
+    }
+    let result = observed.ok() ?? return false
+    let expected = expected_review(s)
+    let counts = result.read<OrderReviewCounts>("counts")?
+    let active = !expected.is_empty() && expected != "RETAINED"
+    if (counts.pending() == 1) != active || counts.pending() > 1 { return false }
+    if (counts.retained == 1) != (s.moment == .Retained) || counts.retained > 1 { return false }
+    if active != !result.items("orders").is_empty() { return false }
+    if !expected.is_empty() {
+        let selected = read_order_queue(mut t,field("state",expected))?
+        let rows = selected.items("orders")
+        if rows.len() != 1 || rows[0].text("state") != expected { return false }
+        if selected.child("counts").num(std.text.lower(expected)) != 1 { return false }
+        if active && rows[0].ordered() != result.items("orders")[0].ordered() { return false }
+    }
+    if s.reader == .Owner {
+        let provider = scoped_call(mut t,"GetCompanyOperations",Doc {})?
+        let snapshot = provider.child("operations")
+        if snapshot.child("fulfillment").ordered() != result.child("counts").ordered() { return false }
+        if active && company_rank(provider.read<CompanyOperations>("operations")?) > 1 { return false }
+    }
+    !result.ordered().contains("lease") && !result.ordered().contains("operation_id") && std.json.encode(t.data) == before
+}
+
+impl verify.Model<QueueScenario,QueueSelector> for OrderQueueModel {
+    fn init(_m: Self,mut out: Vec<QueueScenario>) { out.push(QueueScenario {}) }
+    fn actions(_m: Self,_s: QueueScenario,mut out: Vec<QueueSelector>) {
+        for moment in QueueMoment.values() { out.push(.When(moment)) }
+        for reader in QueueReader.values() { out.push(.Who(reader)) }
+    }
+    fn step(_m: Self,s: QueueScenario,a: QueueSelector) -> Option<QueueScenario> {
+        let next = s
+        match a {
+            .When(value) => next.moment = value
+            .Who(value) => next.reader = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: QueueScenario,mut errors: Vec<verify.FailureId>) {
+        if !(order_queue_invariant(s) ?? false) { errors.push(verify.FailureId.invariant("OrderQueue",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only current independent principals can see actionable orders and queue reads preserve every journal phase" {
+    let spec = verify.spec<OrderQueueModel,QueueScenario,QueueSelector>(OrderQueueModel {})
+    let run = spec.try_explore(.{ name:"OrderQueue",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 110 && run.space.generated_edges() == 2310
+}
