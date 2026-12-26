@@ -55,7 +55,7 @@ Until a new reading arrives **after acceptance**, the receiving resource has unk
 
 - The provider owner can check [ListSharedExports](reference/sharing.md#listsharedexports) for acceptance and [ListSharedOutages](reference/sharing.md#listsharedoutages) for the supplier incident. A confirmed impaired or failed signal opens one outage for that source. Further failures update the worst observed condition.
 - `RECOVERED` requires a healthy observation after detection. Losing contact cannot establish recovery. `ENDED` records that tracking stopped, for example on ending the last connection. Host publication runs on evidence changes and the supplier's `Tick`. A customer's disconnection takes effect immediately for its own reads. The supplier's register catches up on the next publication.
-- The receiving company sees an expiring signal through its own resource. It does not see the supplier's asset, readings, staff identities, incident identifiers, dependencies or other recipients. Site viewers see their own delivery status. Connecting a signal confers no entitlement to support or permission to send a message.
+- The receiving company sees an expiring signal through its own resource. For [impact review](impacts.md#check-for-a-short-supplier-interruption) the supplier also retains a bounded mark of the latest failure, impairment or gap in evidence. The receiving site can use that mark only with current consent and a fresh reading. A new connection ignores earlier interruptions. It does not see the supplier's asset, readings, staff identities, incident identifiers, dependencies or other recipients. Site viewers see their own delivery status. Connecting a signal confers no entitlement to support or permission to send a message.
 
 ## Stop or revise supply
 
