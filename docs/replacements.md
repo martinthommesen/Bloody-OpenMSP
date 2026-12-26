@@ -47,7 +47,7 @@ A [service resource](service-map.md) attached to the old unit is part of the pla
 
 ## Review the exact pair
 
-A different customer reviewer must hold both `APPROVE` and `SIGN_OFF` at this site. Read [ListAssetReplacements](reference/replacements.md#listassetreplacements). Check the notice, dates and both model descriptions. The opaque unit references distinguish units of the same model without sharing serials or stock records. Confirm the two references with the provider before approving.
+A different customer reviewer must hold both `APPROVE` and `SIGN_OFF` at this site. Read [ListAssetReplacements](reference/replacements.md#listassetreplacements). Check the notice, dates and both model descriptions. The opaque unit references distinguish units of the same model without sharing serials or stock records. In Assets, expand each short reference to check the complete value against the provider's order. Review both UTC times before approving.
 
 Send [DecideAssetReplacement](reference/replacements.md#decideassetreplacement) with the displayed token and version. Use `REJECT` for a plan the customer declines. To stop a pending or approved change, send [CancelAssetReplacement](reference/replacements.md#cancelassetreplacement). Cancellation leaves the equipment untouched. A completed transfer requires a separate documented movement.
 
