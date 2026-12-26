@@ -1,6 +1,6 @@
 # Monitor one company
 
-Use these [Prometheus text gauges](https://prometheus.io/docs/instrumenting/exposition_formats/#text-based-format) to check a company’s service health and unresolved work. Each read uses the same snapshot and access checks as [GetCompanyOperations](reference/organization.md#getcompanyoperations). See [provider operations](provider-operations.md) to investigate a change.
+Use these [Prometheus text gauges](https://prometheus.io/docs/instrumenting/exposition_formats/#prometheus-text-format) to check a company’s service health and unresolved work. Each read uses the same snapshot and access checks as [GetCompanyOperations](reference/organization.md#getcompanyoperations). See [provider operations](provider-operations.md) to investigate a change.
 
 ## Read locally
 
