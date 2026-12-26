@@ -26,7 +26,7 @@ Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII let
 
 Read · Access `any` · Scope `directory` · Retry `read_only`
 
-Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
+Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments and their own `assignment_starts_at` and `assignment_ends_at` in UTC. They cannot filter by company group. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
 
 ## GetTenant
 
