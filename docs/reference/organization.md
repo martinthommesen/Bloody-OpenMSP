@@ -26,7 +26,7 @@ Supply a unique `slug` and `display_name`. A slug has 1–64 lowercase ASCII let
 
 Read · Access `any` · Scope `directory` · Retry `read_only`
 
-Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Other eligible roles see at most their assigned organization. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
+Read a page of `tenants` ordered by slug. Set `active_only` to true to exclude suspended and offboarding companies. `search` matches the company name or slug without case sensitivity. Filters precede pagination. Owners can see all organizations. Provider operators see companies with active assignments. Other eligible roles see at most their own company. Settings depend on the caller and tenant status. Owners can filter direct members by `company_group_id` or pass an empty string for independent companies.
 
 ## GetTenant
 
@@ -231,3 +231,33 @@ Browse company groups and companies in the provider directory. Omit `anchor_id` 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Browse departments, teams and sites in one company. Use a department as `anchor_id` for reporting lines. Filter by `kind` of `DEPARTMENT`, `TEAM` or `SITE`. To see direct presence, choose `DEPARTMENTS_AT_SITE` with a site ID or `SITES_FOR_DEPARTMENT` with a department ID. See the [structure query](../administration.md#query-the-structure) for paging, search and exclusions.
+
+## ProposeOperatorAssignment
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+As the provider owner, specify the `tenant_id`, exact `operator_actor`, `starts_at`, `ends_at` and `reason`. Times are UTC instants at whole seconds. The end must be in the future and later than the start. Two open shifts for the same company and actor may touch but cannot overlap. Returns a proposed `assignment`. It grants no access until an independent administrator accepts it.
+
+## GetOperatorAssignment
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply `assignment_id`. Read the operator, period, reasons and recorded decisions in `assignment`. Only an eligible administrator reviewing an open proposal receives `review_token`. Owners can inspect or revoke assignments.
+
+## DecideOperatorAssignment
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+An administrator for the company supplies `assignment_id`, `expected_version`, the exact `review_token`, `decision` of `APPROVE` or `REJECT`, and `reason`. The administrator, operator and proposer must be different actors. The token binds the reviewer, role, company and terms. Approval schedules access for this interval only.
+
+## ListOperatorAssignments
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Read a page of `assignments` ordered by descending start time. Use `search` for an operator name and `status` for `PROPOSED`, `SCHEDULED`, `ACTIVE`, `EXPIRED`, `REVOKED`, `REJECTED` or `CHANGED`. The last status identifies assignments invalidated by a company suspension. An expired interval cannot be reopened.
+
+## RevokeOperatorAssignment
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+As the company administrator or provider owner, send `assignment_id`, `expected_version` and `reason` on an open proposal, scheduled shift or active assignment. New requests and receipt lookups immediately recheck the directory. A later shift needs its own approval. See [provider operator access](../administration.md#assign-a-provider-operator).

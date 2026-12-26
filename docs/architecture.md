@@ -12,6 +12,8 @@ Use the [service platform plan](service-platform.md) to place a new rule in its 
 4. **Record the changes.** Each entity write advances its partition's journal. The outbox adds deliveries for subscribed events. A keyed command can also save a receipt outside the journal. Read-only calls cannot publish changes.
 5. **Commit once.** The [database adapter](../adapters/database.blood) encrypts the changed partitions and commits them together. A failed command can leave provisional writes in memory. Discard the entire transaction, including secondary writes. [Command tests](../tests/commands.blood) follow the same rule.
 
+[Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter reads the clock and the directory. It rejects a missing or expired assignment before opening company data. The kernel then matches the period to the original company approval before loading time zones or retry pages. A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
+
 ## Which records move together?
 
 Each tenant has a separate active SQLite row and [sealed journal segments](#journal-segments). The reserved `_provider` row holds the tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory. A command can touch more than one partition.
@@ -30,7 +32,9 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 16. It stores [measurement history](telemetry.md#how-history-is-stored) in columns inside the encrypted partition. Earlier binaries cannot decode that state.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 17. It binds operator assignments to the company's suspension history. A previous binary could suspend and reactivate a company without invalidating those assignments. Use the same version for every reader and writer.
+
+Version 16 stored [measurement history](telemetry.md#how-history-is-stored) in columns inside the encrypted partition. Earlier binaries cannot decode that state.
 
 Version 15 preserved the service term on billed charges and [the original line behind each reversal](subscriptions.md#reverse-an-issued-line). Previous correction records cannot identify the exact charge or show how much remains available.
 
