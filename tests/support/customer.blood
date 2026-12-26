@@ -1,0 +1,114 @@
+namespace openmsp
+
+priv fn request_for(service: SupportedDelivery) -> Doc {
+    let q = field("site_id",service.item.site)
+    q.set("service_id",service.item.service.text("id"))
+    q.number("service_version",service.item.service.num("version"))
+    q.set("duty","repair")
+    q.set("subject","Water on the floor")
+    q.set("message","West door\nCall pat@example.org")
+    q.set("idempotency_key","help-desk")
+    q
+}
+
+priv fn conversation(site: str,id: str) -> Doc {
+    let q = field("site_id",site)
+    q.set("case_id",id)
+    q
+}
+
+priv fn case_message(site: str,id: str,version: u64,body: str) -> Doc {
+    let q = conversation(site,id)
+    q.number("expected_version",version)
+    q.set("message",body)
+    q
+}
+
+test "customer reports start their own clocks without automatic alarm permission or public correspondence" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,false,false)?
+    let rights = site_permission(t,"pat","site_id",d.item.site,["VIEW","SUPPORT"])
+    let _ = scoped_call(mut t,"GrantSiteAccess",rights)?
+    t.who = site_principal("lee")
+    let call = request_for(d)
+    let receipt = scoped_call(mut t,"RequestServiceSupport",call)?
+    let id = receipt.child("case").require("id")?
+    assert receipt.ordered() == scoped_call(mut t,"RequestServiceSupport",call)?.ordered()
+    assert t.all("service_case").len() == 1 && t.all("service_notice").is_empty()
+    assert t.all("service_case_message").len() == 1
+    let work = t.all("work_item")[0]
+    let ref = work.require("id")?
+    assert work.text("visibility") == "MSP_INTERNAL" && work.text("assigned_team_id") == d.team
+    assert !work.ordered().contains("pat@") && (try work_by_ref(t,ref)).is_err()
+    let agreement = t.get("work_agreement",ref)?
+    assert agreement.strings("customer_ids").len() == 1 && agreement.strings("supplier_ids").len() == 1 && !agreement.flag("automatic")
+    let view = conversation(d.item.site,id)
+    let first = scoped_call(mut t,"GetServiceCase",view)?
+    assert first.child("case").text("origin") == "CUSTOMER" && first.items("deadlines").len() == 2
+    assert first.items("messages")[0].flag("mine") && first.items("messages")[0].text("body").contains("West door")
+    for internal in ["pat@example.org",ref.clone(),d.supplier.clone(),d.customer.clone(),d.team.clone(),"reported_by","requester_pseudonym_id"] {
+        assert !first.ordered().contains(internal)
+    }
+    t.who = site_principal("pat")
+    assert service_cases(mut t,d.item)?.is_empty()
+    assert (try scoped_call(mut t,"GetServiceCase",view)) is .Err(e) && e.status == 404
+    let reply = case_message(d.item.site,id,1,"The valve looks fine.")
+    assert (try scoped_call(mut t,"PostServiceCaseMessage",reply)).is_err()
+    t.who = trial_tx().who
+    let internal = scoped_call(mut t,"GetServiceCase",view)?
+    assert internal.child("case").text("work_item_id") == ref && !internal.items("messages")[0].flag("mine")
+    let claimed = scoped_call(mut t,"PostServiceCaseMessage",reply)?
+    assert claimed.child("case").num("version") == 2
+    let started = t.get("work_item",ref)?
+    assert started.text("lifecycle_state") == "ACKNOWLEDGED"
+    assert (try scoped_call(mut t,"PostServiceCaseMessage",reply)) is .Err(e) && e.status == 409
+    t.who = site_principal("lee")
+    let note = case_message(d.item.site,id,2,"We isolated the leaking valve.")
+    let _ = scoped_call(mut t,"PostServiceCaseMessage",note)?
+    let updated = scoped_call(mut t,"GetServiceCase",view)?
+    assert updated.items("messages").len() == 3 && updated.items("messages")[0].flag("mine")
+    for deadline in updated.items("deadlines") {
+        if deadline.text("metric_kind") == "first_response" { assert deadline.has("completed_at") }
+    }
+    t.who = trial_tx().who
+    let close = field("work_item_id",ref)
+    close.number("expected_version",started.num("version"))
+    close.set("target_lifecycle_state","RESOLVED")
+    assert (try scoped_call(mut t,"TransitionWorkItem",close)).is_err()
+    let final = case_message(d.item.site,id,3,"Replaced the valve and checked the floor.")
+    final.number("expected_work_version",started.num("version"))
+    final.set("evidence_reference","repairs/494")
+    final.set("reason","Technician confirmed no leakage")
+    let _ = scoped_call(mut t,"ResolveReportedCase",final)?
+    t.who = site_principal("lee")
+    let last = scoped_call(mut t,"GetServiceCase",view)?
+    assert last.child("case").text("lifecycle_state") == "RESOLVED"
+    assert last.items("messages")[0].text("kind") == "RESOLUTION" && !last.ordered().contains("repairs/494")
+    assert (try scoped_call(mut t,"PostServiceCaseMessage",case_message(d.item.site,id,4,"Still leaking"))).is_err()
+    let follow = request_for(d)
+    follow.set("related_case_id",id)
+    follow.set("idempotency_key","another-leak")
+    let next = scoped_call(mut t,"RequestServiceSupport",follow)?.child("case").require("id")?
+    assert next != id && scoped_call(mut t,"GetServiceCase",conversation(d.item.site,next))?.child("case").text("related_case_id") == id
+}
+
+test "a customer reports a private concern about a monitored case without changing impact or restoration evidence" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let _ = scoped_call(mut t,"SetServiceActionPolicy",action_configuration(d.item))?
+    response_sample(mut t,d.item,false)?
+    let incident = t.all("service_case")[0].require("id")?
+    t.who = site_principal("lee")
+    let comment = case_message(d.item.site,incident,1,"The shop cannot take payments.")
+    assert (try scoped_call(mut t,"PostServiceCaseMessage",comment)).is_err()
+    let q = request_for(d)
+    q.set("related_case_id",incident)
+    let created = scoped_call(mut t,"RequestServiceSupport",q)?.child("case").require("id")?
+    response_sample(mut t,d.item,true)?
+    let automatic = scoped_call(mut t,"GetServiceCase",conversation(d.item.site,incident))?
+    assert automatic.child("case").text("origin") == "MONITORING"
+    assert automatic.child("case").text("lifecycle_state") == "RESOLVED"
+    let question = scoped_call(mut t,"GetServiceCase",conversation(d.item.site,created))?
+    assert question.child("case").text("lifecycle_state") == "OPEN"
+    assert question.child("case").text("related_case_id") == incident && automatic.items("messages").is_empty()
+}
