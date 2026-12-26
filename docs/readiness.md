@@ -54,6 +54,8 @@ A different person must sign off. Use a company administrator or a client or req
 
 A new approval creates a distinct internal acceptance ID. This lets staff follow an approved scope across inventory events. The signed-off record identifies an authenticated business decision. It does not supply a legally certified digital signature. Keep the referenced document in the approved record system.
 
+Once the handover is ready, use [service activation](service-activation.md) to review how purchased items map to actual deliveries. Each activation has its own customer decision.
+
 ## Maintain support
 
 - `UNPREPARED` means no submission exists or this is a preview. `AWAITING_SIGN_OFF` requires an independent customer decision. Only `READY` permits use as a current handover.

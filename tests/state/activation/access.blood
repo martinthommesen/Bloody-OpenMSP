@@ -1,0 +1,115 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ActivationAccessModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkReader { Buyer, Peer, Signatory, Billing, Client, Admin, Operator, Owner, Proposer, Foreign }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LinkAccess {
+    priv reader: LinkReader = .Signatory
+    priv inactive: bool = false
+    priv replay: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkRequest { ReadAs(LinkReader), Pause, Retry }
+
+impl verify.Named<LinkRequest> for ActivationAccessModel {
+    fn action_name(_m: Self,a: LinkRequest) -> str { std.text.show(a) }
+}
+
+priv fn link_reader(s: LinkReader) -> Principal {
+    match s {
+        .Buyer => site_principal("buyer")
+        .Peer => site_principal("colleague")
+        .Signatory => site_principal("lee")
+        .Billing => site_principal("manager")
+        .Client => Principal { actor:"agent",role:.Client,tenant:"acme" }
+        .Admin => Principal { actor:"reviewer",role:.Admin,tenant:"acme" }
+        .Operator => Principal { actor:"installer",role:.Operator,tenant:"acme" }
+        .Owner => Principal { actor:"ada",role:.Owner,tenant:"*" }
+        .Proposer => Principal { actor:"ada",role:.Admin,tenant:"acme" }
+        .Foreign => Principal { actor:"lee",role:.Requester,tenant:"north" }
+    }
+}
+
+priv fn link_access_case(s: LinkAccess) -> bool fails { Fault } {
+    let t = finance_tx()
+    let fixture = new_activation_fixture(mut t)?
+    let site = fixture.office.site
+    let _ = commerce_grant(mut t,"colleague",site,["VIEW","ORDER"])?
+    let client = site_permission(t,"agent","site_id",site,["VIEW","SIGN_OFF"])
+    client.set("subject_role","client")
+    let _ = scoped_call(mut t,"GrantSiteAccess",client)?
+    let input = assignment_request(fixture.order,fixture.delivery,fixture.handover)?
+    let row = scoped_call(mut t,"ProposeServiceActivation",input)?.read<Doc>("activation")?
+    t.who = site_principal("lee")
+    let consent = assignment_consent(assignment_view(mut t,row)?)?
+    let can_decide = s.reader is .Signatory | .Client | .Admin
+    if s.reader is .Client | .Admin {
+        t.who = link_reader(s.reader)
+        if !commerce_rejection(mut t,"DecideServiceActivation",consent,409) { return false }
+        consent = assignment_consent(assignment_view(mut t,row)?)?
+    }
+    let can_read = !(s.reader is .Peer | .Foreign)
+    let staff = s.reader is .Admin | .Operator | .Owner | .Proposer
+    let prices = s.reader is .Admin | .Owner | .Proposer | .Billing
+    if s.replay && can_decide {
+        t.who = link_reader(s.reader)
+        let _ = scoped_call(mut t,"DecideServiceActivation",consent)?
+    }
+    if s.inactive {
+        t.who = fixture.authority.clone()
+        map_suspend(mut t,site,true)?
+    }
+    t.who = link_reader(s.reader)
+    let query = assignment_query(row)?
+    let read = try scoped_call(mut t,"GetServiceActivation",query)
+    if !s.inactive && can_read {
+        let view = match read { .Ok(r) => r.child("activation"), .Err(_) => return false }
+        if view.has("subscription_id") != prices || view.has("review_token") != (can_decide && !s.replay) { return false }
+        if view.ordered().contains("monthly_unit_minor") || view.ordered().contains("acceptance_id") { return false }
+    } else if !(read is .Err(f) && f.status == 403) { return false }
+    let list = try scoped_call(mut t,"ListServiceActivations",field("site_id",site))
+    if list.is_ok() != (!s.inactive && s.reader != .Foreign) { return false }
+    if list is .Ok(found) && found.items("activations").is_empty() == can_read { return false }
+    let log = try scoped_call(mut t,"ListServiceActivationHistory",query)
+    if log.is_ok() != (!s.inactive && staff) { return false }
+    let before = std.json.encode(t.data)
+    let decision = try scoped_call(mut t,"DecideServiceActivation",consent)
+    if !can_decide || s.inactive {
+        return decision is .Err(e) && e.status == 403 && before == std.json.encode(t.data)
+    }
+    if decision.is_err() || (s.replay && before != std.json.encode(t.data)) { return false }
+    assignment_view(mut t,row)?.flag("commercial_active") && t.all("commercial_subscription").len() == 1
+}
+
+impl verify.Model<LinkAccess,LinkRequest> for ActivationAccessModel {
+    fn init(_m: Self,mut out: Vec<LinkAccess>) { out.push(LinkAccess {}) }
+    fn actions(_m: Self,_s: LinkAccess,mut out: Vec<LinkRequest>) {
+        out.push(.Pause)
+        out.push(.Retry)
+        for reader in LinkReader.values() { out.push(.ReadAs(reader)) }
+    }
+    fn step(_m: Self,s: LinkAccess,a: LinkRequest) -> Option<LinkAccess> {
+        let next = s
+        match a {
+            .Pause => next.inactive = !s.inactive
+            .Retry => next.replay = !s.replay
+            .ReadAs(reader) => next.reader = reader
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LinkAccess,mut errors: Vec<verify.FailureId>) {
+        if !(link_access_case(s) ?? false) { errors.push(verify.FailureId.invariant("ActivationAccess",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: service activation access and retries honor current site rights and separation of duties" {
+    let spec = verify.spec<ActivationAccessModel,LinkAccess,LinkRequest>(ActivationAccessModel {})
+    let run = spec.try_explore(.{ name:"ActivationAccess",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}

@@ -14,6 +14,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Configure a tenant, organize staff or grant temporary access | [Organizations, teams and access](reference/organization.md) |
 | Receive purchases, transfer equipment or document disposal | [Purchases and physical assets](reference/assets.md) |
 | Publish a site offer, request a purchase or approve the terms | [Site offers and customer orders](reference/site-orders.md) |
+| Assign purchased items to a delivery and obtain customer sign-off | [Service activation](reference/service-activation.md) |
 | Price a service, sell a subscription, review an adjustment or issue a bill | [Subscriptions and site billing](reference/subscriptions.md) |
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
 | Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
