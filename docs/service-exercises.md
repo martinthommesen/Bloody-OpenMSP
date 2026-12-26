@@ -9,6 +9,26 @@ Two collectors agreed that a carrier failed. Did the backup keep the warehouse o
 3. Assess the healthy baseline, the injected faults and the recovery. Leave time for any recovery hold and a fresh reading from each required path. Include a control where a surviving alternative prevents an outage. Keep [worker timers](worker.md) running and check actual collection times. Repeated assessments can reuse a still-fresh observation.
 4. End the period while inside its final interval. Wait for the exclusive end time. The comparison includes all completed intervals, including quiet ones. It never switches monitoring, edits an incident or issues a notice.
 
+## Compare in the workspace
+
+As an operator, open the service, choose **Reliability** and select the ended period from **Objective history**. Choose **Compare exercise**. If the choice is missing, check your role, the end time and the seven-day limit.
+
+1. Match the service revision, interval length and full period to the plan you prepared. Date filters affect only the reliability view.
+2. Enter the expected number of intervals in each condition. Their sum must equal the number of intervals in the period. Set the allowed delay in whole seconds.
+3. Enter the expected events, one per line. Use the names shown on the form or the command names below. Start each line with a time in seconds and a space. Leave the timeline blank for an exercise with no expected events.
+4. Choose **Compare outcomes**. Check the evidence gaps first. Compare the interval counts, then check the first different event and review everything after it. The comparison does not save the reference.
+
+For the exercise below, use two healthy intervals, one outage interval and three seconds of allowed delay. Enter this timeline.
+
+```text
+6 Outage
+6 Case opened
+6 Outage notice
+11 Recovered
+11 Restored notice
+11 Case settled
+```
+
 ## Supply the reference
 
 Call [CompareServiceExercise](reference/reliability.md#compareserviceexercise) as an authorized operator, company administrator or owner. Substitute the IDs and current measured revision. This example covers three five-second intervals with a direct outage in the second and verified recovery in the third. The policy permits a case and notices. The recovery hold is zero.
