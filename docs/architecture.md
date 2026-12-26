@@ -32,7 +32,9 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 17. It binds operator assignments to the company's suspension history. A previous binary could suspend and reactivate a company without invalidating those assignments. Use the same version for every reader and writer.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 18. It binds temporary support requests, approvals and withdrawals to the acting role, current policy revision and assignment. Use the same version for every reader and writer.
+
+Version 17 bound operator assignments to the company's suspension history. A previous binary could suspend and reactivate a company without invalidating those assignments.
 
 Version 16 stored [measurement history](telemetry.md#how-history-is-stored) in columns inside the encrypted partition. Earlier binaries cannot decode that state.
 

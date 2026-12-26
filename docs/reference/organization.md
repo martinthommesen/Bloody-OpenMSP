@@ -124,17 +124,23 @@ Write · Access `admin` · Scope `tenant` · Retry `replay`
 
 Remove a local assignment by `party_role_id`. A synchronized assignment requires a change through its group mapping.
 
+## GetSupportAccess
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Provider owners, local operators and assigned provider operators can check their own access before opening company records. Send no actor or ticket. The response contains `state` (`STANDARD`, `REQUIRED`, `PENDING` or `ACTIVE`), `may_read`, `requires_ticket`, `mode`, `max_duration_seconds` and `policy_token`. A pending or active request also has `expires_at` and a `withdrawal_token`. An assigned operator sees `assignment_ends_at`. A positive `may_read` only describes this ticket requirement. Every command still enforces its own permissions.
+
 ## RequestJitElevation
 
-Write · Access `staff` · Scope `tenant` · Retry `replay`
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-An operator or owner supplies an active `verified_work_item_id`, `justification` and positive `duration_seconds` within the policy limit. The response gives `state` and `expires_at`. For `PENDING`, follow `pending_approval_request_id` through [approval](automation.md#decideapprovalrequest).
+Use the current `policy_token` from [GetSupportAccess](#getsupportaccess), an active `verified_work_item_id`, a `justification`, a positive `duration_seconds` within the limit and a new `idempotency_key`. One role can have one current request. Read `state` and `expires_at` to distinguish a review deadline from the end of an active lease. A pending response includes `pending_approval_request_id` for an [independent decision](automation.md#decideapprovalrequest). Check the current state after a conflict.
 
 ## RevokeJitElevation
 
-Write · Access `staff` · Scope `tenant` · Retry `replay`
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Use the acting principal and tenant. Withdraws that actor's active elevation and cancels any pending elevation approvals for the actor in that tenant. It takes no target actor argument.
+Use the `withdrawal_token` from [GetSupportAccess](#getsupportaccess) and a new `idempotency_key`. Withdraw your pending request or end your active lease for this company. A form prepared while the request was pending cannot end a subsequently approved lease.
 
 ## RegisterSite
 

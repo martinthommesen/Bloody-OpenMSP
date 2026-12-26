@@ -54,6 +54,12 @@ An expired lease, unknown outcome or cancellation in flight means `REVIEW`. Neve
 
 ## Temporary support access
 
-When `require_jit_for_msp` is true, owners and operators need an active lease. `RequestJitElevation` takes a `verified_work_item_id`, `duration_seconds` and `justification`. The default `CLIENT_CUSTOMER_LOCKBOX` needs a client decision. `MSP_PEER_DUAL_CONTROL` requires an independent internal reviewer. An administrator can review a request when no other provider has access. `SELF_SERVICE_TICKET_VERIFIED` immediately grants the requested period for an active ticket. Set a shorter `max_jit_duration_secs` than the default hour where possible.
+When a company enables `require_jit_for_msp`, a provider owner or operator needs an active ticket to use company operations. Keep the ticket reference supplied by the dispatcher. The access screen cannot look up work for someone who has yet to receive access.
 
-Elevation permits the actor's usual tenant-wide role while the ticket is active. The ticket is the justification. It does not restrict access to just that row. Revoke with `RevokeJitElevation`. Closing work cancels pending requests and removes its leases, even after a reopen. Live policy and expiry are checked on reads, writes and cross-tenant swarm access.
+1. Open **Operations → Ticket access** or [check your current access](reference/organization.md#getsupportaccess). Confirm the company and any shift deadline.
+2. Enter the ticket reference, a reason and the shortest useful duration. A request covers your usual permissions throughout this company. A ticket does not limit access to its own row.
+3. Choose **Request access**. Under the default `CLIENT_CUSTOMER_LOCKBOX` policy, a customer representative must approve. Under `MSP_PEER_DUAL_CONTROL`, another internal reviewer decides. A company administrator can review when no other operator has access. Under `SELF_SERVICE_TICKET_VERIFIED`, a valid active ticket grants immediate access.
+4. Refresh a pending decision. The review expires after 15 minutes or at the end of the shift, whichever comes first. The requested access period starts at approval and cannot extend beyond the shift. The default maximum is one hour, configurable through `max_jit_duration_secs`.
+5. Choose **Withdraw request** while awaiting review, or **End access** when finished. Closing a ticket cancels outstanding reviews and removes its leases. Reopening it does not restore access.
+
+Use the same actor, role, company and shift throughout a request. A change to the approval mode, requirement or maximum duration invalidates the old terms even if an administrator later restores them. Branding changes leave the lease intact. The server checks current access on reads, writes and cross-company swarm operations. See the [request and withdrawal contracts](reference/organization.md#requestjitelevation) for retry behavior.
