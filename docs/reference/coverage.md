@@ -38,7 +38,7 @@ Use `sla_policy_id` to read the current `sla_policy` before editing or assigning
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `sla_policies`. Review validity dates and the `default_for_new_work` setting before choosing one.
+Read a page of `sla_policies`. Review validity dates and the `default_for_new_work` setting before choosing one. New work offers staff all active policies across the result pages.
 
 ## DeleteSlaPolicy
 
@@ -62,7 +62,7 @@ Read all `schedules` or filter by `team_id`. Use the selected schedule's version
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Choose `schedule_id` and `responder_pseudonym_id`. Supply `expected_schedule_version`, `starts_at` and `ends_at` with an optional `reason`. Returns `override` and the new `schedule_version`. The cover interval excludes the end time.
+Choose `schedule_id` and `responder_pseudonym_id`. Supply `expected_schedule_version`, `starts_at` and `ends_at` with an optional `reason`. Returns `override` and the new `schedule_version`. The service trims the schedule and responder IDs before storing them. The cover interval includes its start and excludes its end.
 
 ## ListOnCallOverrides
 

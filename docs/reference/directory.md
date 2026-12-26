@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md)
 
-For standard SCIM 2.0 paths, attribute names, filter operators and PATCH examples use [the integration guide](../protocols.md#provision-people-and-groups). These commands use SCIM casing for resources and list results. A persisted [subject](organization.md#upsertsubject) and a directory login have different lifetimes.
+For standard SCIM 2.0 paths, attribute names, filter operators and PATCH examples use [the integration guide](../protocols.md#provision-people-and-groups). These commands use SCIM casing for resources and list results. A persisted [subject](organization.md#upsertsubject) and a directory login have different lifetimes. For a detail or list read, send either `attributes` (include) or `excludedAttributes` (omit) as comma-separated paths. The server retains `id` and `schemas` and applies any filter before selecting fields. Omit `filter` for an unrestricted list. An empty expression is invalid.
 
 ## GetScimServiceProviderConfig
 
@@ -32,7 +32,7 @@ Supply `token_id` to remove its stored digest and mark the token revoked. Subseq
 
 Write · Access `scim` · Scope `tenant` · Retry `no_receipt`
 
-Create with a unique `userName` and, optionally, `externalId`, `displayName`, `name`, `emails` and `active`. Include `id` for edits and `replace` for a full replacement. For a patch, supply `id` and an ordered `operations` array. Returns the saved SCIM user. The external identity cannot change.
+Create with a unique `userName` and, optionally, `externalId`, `displayName`, `name`, `emails` and `active`. Include `id` for edits and `replace` for a full replacement. For a patch, supply `id` and an ordered `operations` array. Returns the saved SCIM user. Repeating a name component preserves the current display label. A real component change recomposes the name. The external identity cannot change.
 
 ## GetUser
 
@@ -56,7 +56,7 @@ Supply `id` to withdraw the login and update synchronized groups. This leaves th
 
 Write · Access `scim` · Scope `tenant` · Retry `no_receipt`
 
-Create with `displayName` and optional `members` containing user IDs in `value`. For an edit include `id`, with `replace` for full replacement or `operations` for an ordered patch. Saves the group and synchronizes the associated team and role mapping together. Returns the saved SCIM group.
+Create with `displayName` and optional `members` containing user IDs in `value`. For an edit include `id`, with `replace` for full replacement or `operations` for an ordered patch. A patch can remove `externalId` while keeping the members and label. Saves the group and synchronizes the associated team and role mapping together. Returns the saved SCIM group.
 
 ## GetGroup
 
