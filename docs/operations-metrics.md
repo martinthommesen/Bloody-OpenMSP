@@ -1,0 +1,53 @@
+# Monitor one company
+
+Use these [Prometheus text gauges](https://prometheus.io/docs/instrumenting/exposition_formats/#text-based-format) to check a company’s service health and unresolved work. Each read uses the same snapshot and access checks as [GetCompanyOperations](reference/organization.md#getcompanyoperations). See [provider operations](provider-operations.md) to investigate a change.
+
+## Read locally
+
+Use a disposable store with an active company. Set [the local database path and key](runtime.md#settings) in a private environment. The two commands below read the same report. Their timestamps can differ.
+
+```sh
+./openmsp metrics acme 900
+./openmsp call GetCompanyOperations '{"tenant_id":"acme","window_seconds":900}'
+```
+
+Select one company slug and an optional deadline horizon in seconds from 1 through 604800. The default is 3600. The horizon only affects upcoming contractual deadlines. Local output goes to standard output. A failed read exits with status 1. Keep even aggregate business data private.
+
+## Serve a private endpoint
+
+1. Use a separate [gateway profile](transport.md#start-the-gateway) with its own address, pinned collector peer and keys. Use loopback and synthetic data for evaluation. Protect access to the process and store as you would an owner account.
+2. Generate a separate token with `./openmsp generate-key`. Put it in `OPENMSP_METRICS_TOKEN` and supply it privately to the collector. Keep it separate from the database key and every application bearer. Restart the listener to rotate it.
+3. Start `./openmsp metrics-gateway acme metrics.json 900`. The listener uses the [same mutual TLS requirements](transport.md#enforced-profile-and-limits) as the gateway. Its only route is `GET /metrics`. Send the token as an HTTP bearer, without a query or body. The normal application gateway and workspace do not expose this route.
+
+The listener selects the company and window at startup. It never reads `OPENMSP_KEYS`. It runs a fixed read as the local owner identity `local-metrics`. Company suspension and required support elevation apply on every read. A collector with no compatible post-quantum TLS profile can consume local output in the protected environment. Keep the transport requirements intact.
+
+| Response | Collector action |
+| --- | --- |
+| 200 | Parse `text/plain; version=0.0.4; charset=utf-8`. Keep the scrape time and target identity privately. |
+| 400 | Remove the query and body. |
+| 401 | Check the dedicated bearer and rotation time. |
+| 503 | Treat the data as unavailable. Check the selected company, support policy and local store. Never substitute zero or combine a stale reading with a fresh one. |
+
+## Interpret the gauges
+
+All names begin with `openmsp_`. Label values come from fixed categories. The report omits company names, user identities, addresses, messages and resource IDs. Give each collector target a distinct identity in your monitoring configuration. Count a single snapshot once even if multiple collectors read it.
+
+| Gauge suffix | Meaning |
+| --- | --- |
+| `snapshot_timestamp_seconds` | Unix time of this read. An old value can indicate a stalled collection process. |
+| `services`, `sites`, `open_cases` | Current delivery assessments, handover status and open cases at active sites. A redundant service may stay healthy through a component failure. |
+| `monitors`, `monitors_missing` | Enabled monitors at active sites and the subset with missing or stale data. Multiple gaps on one monitor count once. |
+| `monitor_alerts` | Recorded firing alerts by acknowledgement. A gap in evidence cannot establish recovery. |
+| `active_impacts`, `investigations` | Recorded ongoing impacts and open investigations by assignment. |
+| `order_reviews`, `action_reviews` | Pending supplier order reviews and uncertain automation outcomes. Verify the external result before retrying. |
+| `deadline_window_seconds`, `agreement_clocks`, `agreement_clocks_upcoming` | Horizon, active customer and supplier clocks by status, and running clocks due within the horizon. Upcoming clocks are already counted as running. |
+| `oncall_pages` | Triggered, acknowledged and exhausted pages that remain unresolved. |
+| `deliveries` | Pending events are ready at their due time and delayed before it. Sending events have a live lease until expiry. Expired leases and dead letters are separate categories. Delivered and cancelled events drop out. |
+| `delivery_oldest_due_seconds` | Age of the oldest ready event or expired lease. Zero can mean nothing is due or an event just became due. Check the counts alongside the age. |
+| `journal_sequence`, `journal_sealed_through` | Current journal position and highest recorded seal boundary. Zero means there is no recorded seal for a nonempty journal. Use [store verification](runtime.md#choose-a-process) to check integrity. |
+
+A read never ticks a scheduler, reclaims a delivery, retries an action or creates a seal. A recorded queue state says nothing about downstream acceptance. The snapshot contains gauges only. Keep historical samples externally and monitor scrape failures separately.
+
+## Verify
+
+Run `blood test tests/provider tests/state/provider --engine native`. The [HTTP checks](../tests/provider/metrics.blood) exercise the isolated route and updated access policy. The [queue model](../tests/state/provider/backlog.blood) checks five delivery states before, at and after the deadline, with and without a serialized restart. It covers 40 states and 320 transitions. The [mixed queue test](../tests/provider/backlog.blood) checks page status, journal boundaries and read-only behavior.

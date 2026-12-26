@@ -16,6 +16,8 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
 | `call METHOD [JSON\|-]` | Run one command locally as the owner named `local`. Specify the tenant for a tenant-scoped command. |
 | `serve [PORT]` | Start the [private workspace](workspace.md#use-a-private-local-store) and HTTP APIs on trusted loopback. Use `/readyz` for readiness. |
+| `metrics COMPANY [SECONDS]` | Print [Prometheus gauges](operations-metrics.md) for one active company. Optional window sets the deadline horizon. |
+| `metrics-gateway COMPANY PROFILE [SECONDS]` | Serve the same gauges on a dedicated, mutually authenticated listener. |
 | `gateway PROFILE` | Start the [post-quantum gateway](transport.md). It checks client certificates and applies the same application permissions as `serve`. |
 | `request PROFILE METHOD [JSON\|-]` | Call the gateway with its client profile and `OPENMSP_TOKEN`. This process needs no database key. |
 | `worker PROFILE [--once]` | Process [one tenant](worker.md) on the database host and print a JSON summary each cycle. |
@@ -34,11 +36,12 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 | Setting | Used by | Contract |
 | --- | --- | --- |
 | Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
-| `OPENMSP_DB` | `call`, `serve`, `gateway`, `worker` | Private SQLite file. Defaults to `openmsp.db` in the current directory. Use the same absolute path for the service and its worker. |
+| `OPENMSP_DB` | `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | Private SQLite file. Defaults to `openmsp.db` in the current directory. Use the same absolute path for the service and its worker. |
 | `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
 | `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |
+| `OPENMSP_METRICS_TOKEN` | `metrics-gateway` | Separate collector bearer from `generate-key`. Use a dedicated peer, port and credential for each company. |
 | `OPENMSP_TOKEN` | `request` | Required bearer credential provisioned on the gateway. |
 | `OPENMSP_WORKER_KEY_*` | `worker`, `edge` | Per-peer secrets selected by the deployment profile. Use a separate gateway credential for an edge process. See [destination approval](worker.md#approve-a-destination). |
 
@@ -64,7 +67,7 @@ Generate separate random keys. The [binding parser](../adapters/remote.blood) ac
 
 ## Check readiness
 
-For a database-backed server, `GET /livez` returns 200 while the process can respond. `GET /readyz` also reads the provider record. Expect 503 if a file blocks a parent directory, a link is dangling, the configured filename is a directory, the store cannot open or the key cannot authenticate that record. Check `OPENMSP_DB`, the key and directory permissions. Correcting the blocked path takes effect on the next probe.
+For the application workspace and gateway, `GET /livez` returns 200 while the process can respond. `GET /readyz` also reads the provider record. Expect 503 if a file blocks a parent directory, a link is dangling, the configured filename is a directory, the store cannot open or the key cannot authenticate that record. Check `OPENMSP_DB`, the key and directory permissions. Correcting the blocked path takes effect on the next probe.
 
 The pinned SQLite pager requires the database itself to be a regular file. A parent may be a link to a directory. A missing database can serve a fresh installation. A probe returns 200 without creating the file or its parent directories. The first write creates them. Readiness does not reserve disk space, test future write access or verify every tenant.
 
