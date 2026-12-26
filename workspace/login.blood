@@ -1,0 +1,121 @@
+namespace openmsp
+
+/// Anonymous browser activity has no account identifier. Only the server
+/// can allocate a retry scope. A scope cannot authorize a workspace action.
+priv const LOGIN_SCOPE: str = "__Host-openmsp-retry"
+priv const LOGIN_SECOND: u64 = 1000000000
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct LoginPolicy {
+    priv failures: u64 = 5
+    priv wait_seconds: u64 = 30
+    priv idle_seconds: u64 = 300
+    priv capacity: u64 = 4096
+}
+
+priv fn login_policy(raw: str) -> LoginPolicy fails { Fault } {
+    let p = std.json.decode<LoginPolicy>(raw) ?? fail invalid("invalid OPENMSP_LOGIN_POLICY")
+    if p.failures < 1 || p.failures > 50 { fail invalid("login failures must be 1 through 50") }
+    if p.wait_seconds < 1 || p.wait_seconds > 3600 { fail invalid("login wait must be 1 through 3600 seconds") }
+    if p.idle_seconds < 1 || p.idle_seconds > 86400 { fail invalid("login idle time must be 1 through 86400 seconds") }
+    if p.capacity < 1 || p.capacity > 100000 { fail invalid("login capacity must be 1 through 100000") }
+    p
+}
+
+@derive(Copy,Eq)
+priv struct Attempts {
+    priv failures: u64 = 0
+    priv retry: u64 = 0
+    priv expires: u64 = 0
+}
+
+priv struct LoginBook {
+    priv scopes: Map<str,Attempts> = Map.new()
+    priv unknown: Attempts = Attempts {}
+}
+
+priv enum SignIn {
+    Accepted(Principal)
+    Refused
+    Wait(u64)
+}
+
+priv fn reserve_browser(mut book: LoginBook,p: LoginPolicy,now: u64,current: str,next: str) -> bool {
+    if book.scopes.get_view(current) is .Some(active) && now < active.expires { return false }
+    if book.scopes.len() >= p.capacity {
+        let expired: Vec<str> = []
+        for id in book.scopes.keys_view() {
+            if book.scopes.get_view(id) is .Some(slot) && now >= slot.expires { expired.push(id.clone()) }
+        }
+        for id in expired { let _ = book.scopes.remove(id) }
+    }
+    if book.scopes.len() >= p.capacity || book.scopes.contains(next) { return false }
+    book.scopes.insert(next.clone(),Attempts { expires:now.saturating_add(p.idle_seconds*LOGIN_SECOND) })
+    true
+}
+
+/// Only the first failure after an idle period starts a new count. Polling
+/// during a wait observes its remaining duration without extending it.
+priv fn attempt(mut slot: Attempts,p: LoginPolicy,now: u64,check: () -> Option<Principal>) -> SignIn {
+    if now < slot.retry { return .Wait(1+(slot.retry-now-1)/LOGIN_SECOND) }
+    if now >= slot.expires || slot.retry > 0 { slot = Attempts {} }
+    slot.expires = now.saturating_add(p.idle_seconds*LOGIN_SECOND)
+    if check() is .Some(person) {
+        slot.failures = 0
+        return .Accepted(person)
+    }
+    slot.failures += 1
+    if slot.failures < p.failures { return .Refused }
+    slot.retry = now.saturating_add(p.wait_seconds*LOGIN_SECOND)
+    slot.expires = slot.retry.saturating_add(p.idle_seconds*LOGIN_SECOND)
+    .Wait(p.wait_seconds)
+}
+
+priv fn scoped_attempt(mut book: LoginBook,p: LoginPolicy,now: u64,id: str,check: () -> Option<Principal>) -> SignIn {
+    let slot = book.scopes.get(id) ?? Attempts {}
+    if now < slot.expires {
+        let result = attempt(mut slot,p,now,check)
+        book.scopes.insert(id.clone(),slot)
+        return result
+    }
+    attempt(mut book.unknown,p,now,check)
+}
+
+priv fn browser_id(req: http.Request) -> str {
+    let raw = http.Cookie.get(req.header("cookie") ?? "",LOGIN_SCOPE) ?? return ""
+    if raw.len() != 64 { return "" }
+    digest(raw)
+}
+
+priv fn login_prompt(s: Server,logins: std.sync.Shared<std.sync.Mutex<LoginBook>>,req: http.Request,version: str)
+    -> http.Response needs { std.sys.Clock,std.sys.Random } fails { Fault } {
+    let page = login_page(s.workspace.demo,false,version)
+    if s.workspace.demo || req.method() != .Get { return page }
+    let current = browser_id(req)
+    let random = std.sys.Random.bytes(32) ?? fail conflict("browser entropy unavailable")
+    defer random.zeroize()
+    let label = std.enc.hex_str(random)
+    let id = digest(label)
+    let fresh = std.sync.Shared.with_mutex<LoginBook,bool>(logins,|mut book: LoginBook| {
+        reserve_browser(mut book,s.workspace.login,std.sys.Clock.now(),current,id)
+    })
+    if !fresh { return page }
+    let cookie = http.Cookie.format(LOGIN_SCOPE,label,.{ same_site:.Strict }) ?? fail conflict("browser cookie unavailable")
+    page.with_header("Set-Cookie",cookie)
+}
+
+/// Check the retry deadline, verify the submitted key and record its
+/// outcome under one lock. Session issuance has a separate capacity policy.
+priv fn sign_in(s: Server,logins: std.sync.Shared<std.sync.Mutex<LoginBook>>,req: http.Request,form: Doc)
+    -> SignIn needs { std.sys.Clock } {
+    if s.workspace.demo { return .Accepted(authenticate_form(s,form) ?? return .Refused) }
+    let id = browser_id(req)
+    std.sync.Shared.with_mutex<LoginBook,SignIn>(logins,|mut book: LoginBook| {
+        scoped_attempt(mut book,s.workspace.login,std.sys.Clock.now(),id,|| {
+            let who = authenticate_form(s,form) ?? return .None
+            if !who.valid() || !workspace_role(who.role) { return .None }
+            .Some(move who)
+        })
+    })
+}

@@ -1,0 +1,94 @@
+namespace openmsp
+
+test "private sign-in gives a wait and retries at the exact deadline without disturbing a working session" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(384)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/sign-in/retry.db")?
+        provide { Web(move s) } {
+            let active = office_login(TEST_OWNER)?
+            let success = "key=$TEST_CLIENT"
+            for _ in 0..4 {
+                let failure = http.call_req(form_request("/login","key=unavailable"))
+                assert failure.status == 401 && failure.header("Set-Cookie").is_none()
+            }
+            let waiting = http.call_req(form_request("/login","key=unavailable"))
+            assert waiting.status == 429 && waiting.header("Retry-After") == .Some("30")
+            assert waiting.header("Set-Cookie").is_none()
+            assert !waiting.body_text()?.contains("unavailable")
+            assert visit("/",active).status == 303
+            std.sim.ClockCtrl.advance(29999999999)
+            let early = http.call_req(form_request("/login",success))
+            assert early.status == 429 && early.header("Retry-After") == .Some("1")
+            assert early.header("Set-Cookie").is_none()
+            std.sim.ClockCtrl.advance(1)
+            assert http.call_req(form_request("/login",success)).status == 303
+            assert visit("/",active).status == 303
+        }
+    }
+}
+test "private retry handles distinguish browsers without granting a session or revealing account type" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(4384)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/sign-in/peers.db")?
+        s.keys.insert("machine",Principal { actor:"batch",role:.Worker,tenant:"acme" })
+        s.workspace.login = LoginPolicy { failures:3,capacity:2 }
+        provide { Web(move s) } {
+            let first = visit("/","")
+            let header = first.header("Set-Cookie") ?? fail missing("retry handle")
+            assert header.contains(LOGIN_SCOPE) && header.contains("Secure") && header.contains("HttpOnly") && header.contains("SameSite=Strict")
+            let a = form_cookie(first)?
+            let b = form_cookie(visit("/",""))?
+            assert a != b && visit("/","").header("Set-Cookie").is_none()
+            assert visit("/",a).status == 200 && visit("/",a).header("Set-Cookie").is_none()
+            let valid = "key=$TEST_CLIENT"
+            assert http.call_req(form_request("/login",valid,a,"https://elsewhere.test")).status == 403
+            let miss = http.call_req(form_request("/login","key=absent",a))
+            let service = http.call_req(form_request("/login","key=machine",a))
+            assert miss.status == 401 && service.status == 401 && miss.body_text()? == service.body_text()?
+            let refusal = http.call_req(form_request("/login","key=wrong",a))
+            assert refusal.status == 429 && refusal.body_text()?.contains("Wait 30 seconds")
+            assert visit("/",a).header("Set-Cookie").is_none()
+            assert http.call_req(form_request("/login",valid,a)).status == 429
+            let other = form_cookie(http.call_req(form_request("/login",valid,b)))?
+            assert visit("/",other).status == 303
+            assert http.call_req(form_request("/login",valid)).status == 303
+        }
+    }
+}
+
+test "the last two simultaneous failures cross one retry threshold atomically" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("signin-table")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("retry.db")?)?
+        s.workspace.login = LoginPolicy { failures:2 }
+        provide { Web(move s) } {
+            let result = scope {
+                let attempt = fork { http.call_req(form_request("/login","key=unknown")).status }
+                let here = http.call_req(form_request("/login","key=other")).status
+                let there = std.tasks.Task.join_ok<u16>(move attempt)
+                (here,there)
+            }
+            let (left,right) = result
+            assert (left == 401 && right == 429) || (left == 429 && right == 401)
+            assert http.call_req(form_request("/login","key=$TEST_CLIENT")).status == 429
+        }
+    }
+}
+
+test "private retry settings have positive finite bounds" {
+    let p = login_policy("{}")?
+    assert p.failures == 5 && p.wait_seconds == 30 && p.idle_seconds == 300 && p.capacity == 4096
+    let bounds = [("failures",50u64),("wait_seconds",3600),("idle_seconds",86400),("capacity",100000)]
+    for item in bounds {
+        let (key,max) = item
+        let q = Doc {}
+        for n in [0u64,1,max,max+1] {
+            q.number(key,n)
+            assert (try login_policy(q.ordered())).is_ok() == (n == 1 || n == max)
+        }
+    }
+    assert (try login_policy(r#"{"unexpected":1}"#)).is_err()
+}

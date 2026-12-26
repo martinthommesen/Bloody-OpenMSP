@@ -41,6 +41,7 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
+| `OPENMSP_LOGIN_POLICY` | `serve`, `gateway` | Optional JSON object. Set `failures` (1–50, default 5), `wait_seconds` (1–3,600, default 30), `idle_seconds` (1–86,400, default 300) and `capacity` (1–100,000 tracked browsers, default 4,096). See [retry behavior](workspace.md#retry-a-private-sign-in). |
 | `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |
 | `OPENMSP_SESSIONS_PER_PRINCIPAL` | `serve`, `gateway` | Live sessions for one tenant, actor and role across devices. Defaults to half the global ceiling rounded down, at least 1 and at most 8. Set 1 through the ceiling minus 1. A one-slot process accepts only 1. See [workspace sign-in](workspace.md#use-a-private-local-store). |
 | `OPENMSP_METRICS_TOKEN` | `metrics-gateway` | Separate collector bearer from `generate-key`. Use a dedicated peer, port and credential for each company. |

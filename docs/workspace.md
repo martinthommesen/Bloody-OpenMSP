@@ -170,6 +170,14 @@ Sign in again from the same active session to replace it without using another s
 | Auditor | Read-only audit history, batch proofs and monthly statements |
 | Worker, edge and SCIM | No interactive sign-in |
 
+### Retry a private sign-in
+
+If you see **Sign-in failed**, check your access key. Ask your administrator for help if it still fails. After five consecutive failures the default wait is 30 seconds. A 401 indicates a failed attempt. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. A correct key can work as soon as the wait ends. Your open sessions keep working.
+
+The private sign-in page gives each browser a random, secure, HTTP-only cookie for this purpose. It grants no access. The process keeps a digest, a count and deadlines. It never indexes failures by the submitted key. A successful authentication resets the count. Counts also expire after five idle minutes by default, measured from the end of any wait. A restart clears them. The demo has no retry limit.
+
+Missing, expired and unknown cookies share one additional counter. If all browser slots are in use, new browsers share that counter until a slot opens and they reload the sign-in page. A wait in one tracked browser cannot delay another. Different browsers and different processes have separate limits. Use [the policy settings](runtime.md#settings) to tune this short pause. Apply traffic controls at the network boundary as well.
+
 ## Manage an organization
 
 Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the demo walkthrough and command contracts.
