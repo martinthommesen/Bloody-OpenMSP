@@ -50,7 +50,7 @@ Send `tenant_id` and `expected_version` to enter `OFFBOARDING`. This closes norm
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. Use the provisioning source for a managed group. An optional `department_id` sets the reporting line.
+Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. Use the provisioning source for a managed group. An optional `department_id` sets the reporting line. Set `paging_webhook` to an HTTPS URL of at most 2,048 UTF-8 bytes or clear it with an empty string. Read the [queue replacement rules](../on-call.md#send-a-page-outside-the-workspace) before changing it.
 
 ## ListTeams
 
