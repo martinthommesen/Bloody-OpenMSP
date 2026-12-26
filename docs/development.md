@@ -53,7 +53,7 @@ openssl version
 
 ## Windows
 
-Install the **Desktop development with C++** workload, an x64 Windows SDK and LLVM with `clang.exe` and `lld-link.exe` on PATH. Install a full x64 [OpenSSL 3.x development build](https://wiki.openssl.org/index.php/Binaries) at version 3.5 or newer, including the CLI, DLLs and MSVC import libraries. The example recognizes `OpenSSL` and `OpenSSL-Win64` under Program Files. Set `$env:OPENSSL_ROOT_DIR` for a custom installation.
+Install the **Desktop development with C++** workload, an x64 Windows SDK and LLVM with `clang.exe` and `lld-link.exe` on PATH. Install a full x64 [OpenSSL 3.x development build](https://wiki.openssl.org/index.php/Binaries) at version 3.5 or newer, including the CLI and the static MSVC libraries `libssl_static.lib` and `libcrypto_static.lib` for the dynamic C runtime (MD). Blood isolates the environment of pure tests. Linking OpenSSL statically keeps those tests independent of the host DLL search path. The example recognizes `OpenSSL` and `OpenSSL-Win64` under Program Files. Set `$env:OPENSSL_ROOT_DIR` for a custom installation.
 
 Use PowerShell 7.4 or newer from the x64 developer environment. Check `clang --version` and `lld-link --version`. The archive includes `bdev.exe` alongside the compiler. Avoid running these steps as Administrator.
 
@@ -95,9 +95,12 @@ foreach ($part in 'bin\blood.exe','bin\bdev.exe','share\blood\std-store\sysroot.
 $ssl = $env:OPENSSL_ROOT_DIR ?? "$env:ProgramFiles\OpenSSL"
 if (!(Test-Path -LiteralPath "$ssl\bin\openssl.exe")) { $ssl = "$env:ProgramFiles\OpenSSL-Win64" }
 $lib = "$ssl\lib\VC\x64\MD"
-if (!(Test-Path -LiteralPath "$lib\libssl.lib")) { $lib = "$ssl\lib" }
-foreach ($file in "$ssl\bin\openssl.exe","$lib\libcrypto.lib","$lib\libssl.lib") {
-  if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Install the full x64 OpenSSL development kit. Missing $file" }
+if (!(Test-Path -LiteralPath "$lib\libssl_static.lib")) { $lib = "$ssl\lib" }
+foreach ($file in "$ssl\bin\openssl.exe","$lib\libcrypto_static.lib","$lib\libssl_static.lib") {
+  if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
+    Get-ChildItem -Recurse "$ssl\lib" -Filter "lib*ssl*.lib" | Select-Object FullName
+    throw "Install the full x64 OpenSSL development kit. Missing $file"
+  }
 }
 $env:LIB = "$lib;$env:LIB"
 $env:PATH = "$tools\bin;$ssl\bin;$env:PATH"
@@ -147,6 +150,6 @@ The [release model](../tests/state/native_archives.blood) runs the reviewed arch
 ## Diagnose setup
 
 - If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.
-- If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the x64 import libraries and DLLs from one installation. Confirm `openssl version -a` selects a threaded OpenSSL 3.5+ in the 3.x series with its default provider.
+- If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the x64 static libraries and CLI from one installation. Confirm `openssl version -a` selects a threaded OpenSSL 3.5+ in the 3.x series with its default provider.
 - A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.
 - To reuse these tools, retain the private directory printed by `command -v blood` or `(Get-Command blood).Source` and reapply the matching PATH and library settings. If the OS removes its temporary files, run the installation again.
