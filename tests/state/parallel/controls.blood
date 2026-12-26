@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TrialControlsModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TrialPhase { Observing, Grace, Due, Passed, Incomplete, Revised, Reviewed, Cancelled }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TrialViewer { Owner, Admin, Operator, Opener, Sealer, Producer, Witness, Customer }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TrialControlCase {
+    priv phase: TrialPhase = .Observing
+    priv viewer: TrialViewer = .Admin
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TrialStep { At(TrialPhase), As(TrialViewer) }
+
+impl verify.Named<TrialStep> for TrialControlsModel {
+    fn action_name(_m: Self,a: TrialStep) -> str { std.text.show(a) }
+}
+
+priv fn trial_viewer(viewer: TrialViewer) -> Principal {
+    let actor = match viewer {
+        .Owner => "provider"
+        .Admin => "manager"
+        .Operator => "support"
+        .Opener => "planner"
+        .Sealer => "clerk"
+        .Producer => "source-1"
+        .Witness => "reference-1"
+        .Customer => "customer"
+    }
+    let role = match viewer {
+        .Owner => Role.Owner
+        .Admin | .Opener | .Producer => Role.Admin
+        .Operator | .Sealer | .Witness => Role.Operator
+        .Customer => Role.Client
+    }
+    Principal { actor,role,tenant:if role == .Owner { "*" } else { "acme" } }
+}
+
+priv fn trial_phase(mut t: Tx,phase: TrialPhase) -> Doc fails { Fault } {
+    t.who = trial_viewer(.Opener)
+    let row = shadow_fixture(mut t)?
+    if phase == .Cancelled {
+        let cancel = shadow_revision(row)
+        cancel.set("reason","Source maintenance")
+        return scoped_call(mut t,"CancelShadowComparison",cancel)?.child("comparison")
+    }
+    if phase == .Observing { return row }
+    if phase == .Grace { t.now += 25; return row }
+    if phase == .Due { t.now += 27; return row }
+    if phase == .Incomplete { t.now += 27 } else { paired_stream(mut t,row)? }
+    t.who = trial_viewer(.Sealer)
+    let frozen = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?.child("comparison")
+    if phase == .Revised {
+        t.who = trial_viewer(.Admin)
+        let scope = row.read<openmsp.shadow.Plan>("plan")?
+        replace_observer(mut t,scope.entities[0].candidate.feed_id)?
+    }
+    if phase == .Reviewed {
+        t.who = trial_viewer(.Operator)
+        return scoped_call(mut t,"ReviewShadowReport",shadow_decision(frozen,"CONFIRM"))?.child("comparison")
+    }
+    frozen
+}
+
+priv fn trial_control_consistency(s: TrialControlCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let row = trial_phase(mut t,s.phase)?
+    t.who = trial_viewer(s.viewer)
+    let data = try scoped_call(mut t,"GetShadowComparison",comparison_query(row))
+    if s.viewer == .Customer { return data is .Err(e) && e.status == 403 }
+    let .Ok(detail) = data else { return false }
+    let controls = detail.read<Doc>("permissions")?
+    let admin = s.viewer is .Admin | .Owner | .Opener
+    let independent = s.viewer is .Admin | .Owner | .Operator
+    let can_cancel = s.phase == .Observing && admin
+    let can_seal = s.phase == .Due && !(s.viewer is .Producer | .Witness)
+    let can_review = independent && (s.phase is .Passed | .Incomplete | .Revised)
+    let can_confirm = can_review && s.phase == .Passed
+    if controls.flag("can_cancel") != can_cancel || controls.flag("can_seal") != can_seal ||
+        controls.flag("can_review") != can_review || controls.flag("can_confirm") != can_confirm { return false }
+    if s.phase is .Observing | .Grace | .Cancelled {
+        let withdraw = shadow_revision(row)
+        withdraw.set("reason","Reschedule")
+        if (try scoped_call(mut t,"CancelShadowComparison",withdraw)).is_ok() != can_cancel { return false }
+    }
+    if s.phase is .Observing | .Grace | .Cancelled | .Due {
+        return (try scoped_call(mut t,"SealShadowComparison",shadow_revision(row))).is_ok() == can_seal
+    }
+    let accepted = try scoped_call(mut t,"ReviewShadowReport",shadow_decision(row,"CONFIRM"))
+    if accepted.is_ok() != can_confirm { return false }
+    if can_confirm { return true }
+    let investigate = try scoped_call(mut t,"ReviewShadowReport",shadow_decision(row,"INVESTIGATE"))
+    investigate.is_ok() == can_review
+}
+
+impl verify.Model<TrialControlCase,TrialStep> for TrialControlsModel {
+    fn init(_m: Self,mut out: Vec<TrialControlCase>) { out.push(TrialControlCase {}) }
+    fn actions(_m: Self,_s: TrialControlCase,mut out: Vec<TrialStep>) {
+        for phase in TrialPhase.values() { out.push(.At(phase)) }
+        for viewer in TrialViewer.values() { out.push(.As(viewer)) }
+    }
+    fn step(_m: Self,s: TrialControlCase,action: TrialStep) -> Option<TrialControlCase> {
+        let next = s
+        match action { .At(phase) => next.phase = phase, .As(viewer) => next.viewer = viewer }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TrialControlCase,mut errors: Vec<verify.FailureId>) {
+        if !(trial_control_consistency(s) ?? false) {
+            errors.push(verify.FailureId.invariant("trial controls match authorized decisions",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: comparison controls match the live cancel, seal and review commands for each stage and role" {
+    let spec = verify.spec<TrialControlsModel,TrialControlCase,TrialStep>(TrialControlsModel {})
+    let run = spec.try_explore(.{ name:"TrialControls",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 1024
+}
