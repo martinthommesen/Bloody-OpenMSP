@@ -30,7 +30,7 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). Version 13 stores older journal entries in [sealed segments](#journal-segments) and authenticates their boundary in the active partition. Older stores lack the checkpoint.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 14. It keeps [retry receipts](#retry-receipts) in separate authenticated pages. Version 13 introduced [sealed journal segments](#journal-segments) with a checkpoint in the active partition.
 
 Version 12 records the initial duration and included entitlements on the purchased plan. Earlier orders and contracts lack this evidence. Looking up a current plan could change the rights the buyer purchased.
 
@@ -53,7 +53,7 @@ A company with frequent measurements can have many changes to the same equipment
 
 ## Retry receipts
 
-Version 14 moves replay results out of the current partition. Select a new store and keep the previous database and key together for recovery with the matching binary. All three SQLite tables belong to one snapshot.
+A retry can return the original result even after the record changes. Restore all three SQLite tables from one snapshot. Recover the matching key from separate secure storage.
 
 After authorizing a command, the [kernel](../kernel/command.blood) signs its replay identity. The first byte of that 32-byte identifier selects one of 256 possible [receipt pages](../adapters/database/receipts.blood). The full identifier selects the result within the page. Two commands that land on the same page retain distinct receipts. Each page grows as needed. There is no eviction.
 
