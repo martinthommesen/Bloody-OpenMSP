@@ -2,10 +2,17 @@
 
 A provider will replace the controller in a cold room. The new unit is in stock at the site. The customer wants to approve a specific unit for a specific position during an agreed window. The engineer may still encounter the wrong crate or be delayed. Leave the installation unchanged until fresh equipment evidence shows exactly the approved substitution.
 
+## Use the workspace
+
+1. Open **Assets**, choose the site and select the installed unit. Choose **Replace unit**, then select a local spare. The workspace checks stock, the installation position and the signed evidence. A site can have one open plan.
+2. Review the serial numbers and position. Enter the UTC window, a notice the customer can read, your reason and the internal evidence reference. Select **Request approval**.
+3. The signatory opens **Assets → Replacements** at the same site. Check the customer notice, window and unit references against the work order. Approve or reject with a reason and reference. Only a different person with approval and sign-off rights can decide. Opening the notice gives a link to just this record.
+4. Follow that link to check the outcome. An approved plan waits for a matching observation. Staff or a site approver can cancel an open plan with a reason. Cancellation cannot reverse an applied replacement.
+
 ## Plan the work
 
 1. Read [site readiness](readiness.md). Use an active site with a current signed handover and no outstanding risk exceptions. Check that the inventory still matches.
-2. Choose the old unit in service and the spare in stock at that site. Use [GetAsset](reference/assets.md#getasset) for the current unit versions. If the spare is elsewhere, complete a documented transfer first.
+2. Choose the old unit in service and the spare in stock at that site. [PreviewAssetReplacement](reference/replacements.md#previewassetreplacement) returns the current units and, when eligible, the proposed binding. If the spare is elsewhere, complete a documented transfer first.
 3. Read [GetInventorySource](reference/inventory.md#getinventorysource). Match the current source, manifest version and position. Record an exact start and end in RFC 3339 whole seconds. A window may last up to seven days and end up to 90 days from now.
 4. As an operator, administrator or owner, send [PlanAssetReplacement](reference/replacements.md#planassetreplacement). Identify the work in a customer-facing notice. Give a reason and a reference to the approved maintenance plan. Include `rma_reference` when the displaced unit must be returned for repair.
 

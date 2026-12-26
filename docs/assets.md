@@ -13,7 +13,7 @@ Open **Assets** and choose a company site, or follow **View assets** on a site. 
 - **Record purchase** enters an order for one product. Use whole amounts in the currency's smallest unit. The total must match quantity times unit cost. Use the [structured import](reference/assets.md#importassetpurchase) for multiple undelivered products on the same purchase.
 - **Purchases → Receive units** records all or part of one outstanding line. Enter a serial on each line. When pasting an asset tag from a spreadsheet, separate it from the serial with one tab. A bad line rejects the entire delivery.
 - **Import CSV** receives the delivered units on a new purchase. Paste the [delivery format](#purchase-format) with the exact header, one unit per line and distinct line references. Enter dates and times in UTC.
-- Open a unit to check its history or choose a permitted move. **Transfer** changes the site of a stocked unit in this company. The purchase stays with the receiving site. **Replace unit** takes a spare from local stock. A unit linked to a service needs a reviewed replacement plan.
+- Open a unit to check its history or choose a permitted move. **Transfer** changes the site of a stocked unit in this company. The purchase stays with the receiving site. **Replace unit** takes a spare from local stock. A signed installation needs a [reviewed replacement plan](replacements.md#use-the-workspace).
 - To retire deployed equipment, finish maintenance, deactivate the unit, remove any service bindings and return the unit to stock. **Dispose** requires a method and a certificate reference. The record and reserved identifiers remain.
 
 ## Try a partial delivery
@@ -91,7 +91,7 @@ Supply `asset_id`, its current `site_id`, `expected_version`, `action`, a one-li
 
 ## Replace an installed unit
 
-If a [service resource](service-map.md#change-a-definition) refers to the unit, detach it and its monitor before a stock return or public swap. The resource remains in the service map. Bind the replacement at its current revision and collect fresh evidence before relying on it.
+For a signed installation follow the [replacement guide](replacements.md). If a handover still awaits a decision, resolve it first. A direct swap is available only outside those handovers with no active plan. It cannot move a [mapped resource](service-map.md#change-a-definition) or take a spare reserved for a plan at another site.
 
 If the supplier sends a different serial, receive it as a separate unit. [SwapAssets](../domains/assets/swap.blood) checks both current versions and both sites before recording either change. The spare takes over the site, location, custodian and operating status. A unit under maintenance passes on its prior status. The original returns to local stock unless you supply a return authorization. Neither unit changes its acquisition details.
 
