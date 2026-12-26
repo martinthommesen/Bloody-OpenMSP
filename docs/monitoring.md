@@ -51,6 +51,24 @@ Use `RecordMonitorSnapshot` as the enrolled collector. Substitute the ID, versio
 
 Provide every declared key exactly once. An empty object for a measure means the producer could not obtain a value. Counters may include `discontinuity_ns`. Use a different key or revision when changing the source's units. Future or expired new samples fail, as do samples preceding the revision. Suspending a site stops collection. On resumption, take a fresh measurement **after** the resumption second. Counter rates and consecutive confirmations start over. Any already firing alert still needs measured recovery.
 
+## Submit simultaneous readings
+
+Use `RecordMonitorFrame` when a collector measures multiple resources at the same instant. For example, a primary circuit can fail just as its backup starts carrying traffic. Recording the two changes separately can temporarily make both paths appear down. A frame records all changes before assessing affected services once. Each monitor retains its own profile, thresholds, history and alerts.
+
+```json
+{
+  "observed_at": 1800000000,
+  "readings": [
+    {"monitor_id": "primary-id", "expected_version": 1, "values": {"ready": {"value": 0}}},
+    {"monitor_id": "reserve-id", "expected_version": 1, "values": {"ready": {"value": 1}}}
+  ]
+}
+```
+
+Include 1–128 distinct push monitors from one company assigned to this worker. Use the same complete `values` or `snapshot` as for an individual reading. The server processes monitors in ID order. A stale version, invalid reading, suspended site or unauthorized monitor aborts the whole frame. Omit the idempotency key. Retry the same set and timestamp after an uncertain response. A full replay of retained samples returns `duplicate: true` and zero new samples. A mix of new and already recorded readings fails.
+
+Keep redundant paths together. Separate frames, separate collectors and polled measurements make independent assessments. Never combine readings from different times to save requests.
+
 ## Read an interface feed
 
 For an uplink use a profile like this one. Change `format` to `OPEN_CONFIG` for the other [native snapshot shape](telemetry.md). Supply the matching interface object under `snapshot` in place of `values`. Keep the precise interface name, JSON types, counter width and reset marker required by the format.
@@ -117,3 +135,17 @@ Each round claims the earliest due eligible monitor in the supplied set, with on
 Read `monitor.poll` in `GetMonitor`. Check the last measurement time separately from the completion time. An exact repeat may complete the poll without refreshing the measurement. Transport errors, non-200 responses and malformed evidence leave the series alone. Retry starts at the configured interval after completion. Consecutive failures double that delay, capped at the longer of five minutes and the normal interval. A crashed worker's lease becomes eligible at expiry and counts as a missed attempt on reclaim. A missing credential before the claim skips the destination. Fix the profile and restart the worker.
 
 The schedule is best effort. Worker sleep, queue length, storage contention and peer response time add latency. Size the freshness window accordingly. Separate independent queues when a slow peer might delay another site's checks. Run `blood test tests/worker/feed_network.blood tests/state/collector.blood --engine native` for the loopback supplier and lease scenarios. The native test creates disposable server and client identities without using a live supplier.
+
+## Validate simultaneous collection locally
+
+Run `blood test tests/monitoring/frames.blood tests/state/monitoring --engine native` to check mixed adapters, complete replay, rollback and the moment a backup takes over. Then measure a workload close to yours. Keep setup and verification outside the measured interval.
+
+In a disposable Linux loopback run with Blood 0.0.23 and the v10 store, one worker captured three rounds at each size. The two runs grew separate, encrypted databases through the same sizes. Every monitor had one service, an availability signal and an octet counter. Half used IETF and half OpenConfig at even sizes. All links started up, every fifth link failed, then all links recovered. The service response policies were disabled for this ingestion measurement.
+
+| Monitors | CPU seconds for individual snapshots | CPU seconds for one frame per round |
+| ---: | ---: | ---: |
+| 10 | 0.558 | 0.076 |
+| 32 | 3.944 | 0.326 |
+| 100 | 38.593 | 0.551 |
+
+The same development binary handled both paths. Times include the server process for each three-round run. At 100 monitors both stores reopened with 1,319 verified journal entries, matching alert counts, healthy final site status and the expected history lengths on the first and last monitors. This is a single synthetic comparison. It gives no capacity guarantee for WAN polling, active case creation, large existing stores or sustained operation.
