@@ -1,0 +1,76 @@
+namespace openmsp
+
+priv const JOURNAL_SEGMENT_SIZE: u64 = 128
+
+/// Journal entries are numbered from one. An archived prefix leaves
+/// absolute sequence numbers intact while the active vector starts at zero.
+@derive(std.Json)
+pub struct JournalPrefix {
+    pub count: u64 = 0
+    pub first: str = ""
+    pub head: str = ""
+    // Responders with a deleted SCIM account must remain unavailable
+    // even after the deletion event leaves the active journal.
+    pub deleted_users: Map<str,bool> = Map.new()
+}
+
+@derive(Copy,Eq)
+priv enum JournalRead { Current, Complete }
+
+priv fn journal_read(op: Operation) -> JournalRead {
+    if op.route().domain is .Audit | .Sync | .Usage { return .Complete }
+    .Current
+}
+
+priv fn Partition.sequence(p: Partition) -> u64 {
+    p.archived.count + p.journal.len()
+}
+
+priv fn Partition.first_hash(p: Partition) -> str {
+    if p.archived.count > 0 { return p.archived.first.clone() }
+    if p.journal.is_empty() { return "" }
+    p.journal[0].hash.clone()
+}
+
+priv fn valid_journal_link(entry: Entry,tenant: str,seq: u64,previous: str) -> bool {
+    entry.change.tenant_seq == seq && entry.change.tenant_id == tenant &&
+        entry.change.previous_hash == previous && digest(std.json.encode(entry.change)) == entry.hash
+}
+
+/// Validate the whole block before advancing the checkpoint. A page may
+/// only continue the immediately preceding authenticated journal.
+priv fn advance_journal(mut prefix: JournalPrefix,tenant: str,entries: Vec<Entry>) fails { Fault } {
+    if entries.len() != JOURNAL_SEGMENT_SIZE || prefix.count > std.u64.MAX-JOURNAL_SEGMENT_SIZE {
+        fail conflict("invalid journal segment length")
+    }
+    let previous = prefix.head.clone()
+    for i in 0..entries.len() {
+        if !valid_journal_link(entries[i],tenant,prefix.count+i+1,previous) { fail conflict("inconsistent journal segment") }
+        previous = entries[i].hash.clone()
+    }
+    for entry in entries {
+        if entry.change.deleted && entry.change.collection == "user" {
+            prefix.deleted_users.insert(entry.change.entity_id.clone(),true)
+        }
+    }
+    if prefix.count == 0 { prefix.first = entries[0].hash.clone() }
+    prefix.count += JOURNAL_SEGMENT_SIZE
+    prefix.head = previous
+}
+
+priv fn validate_current_history(data: Partition,tenant: str) fails { Fault } {
+    let prefix = data.archived
+    if prefix.count % JOURNAL_SEGMENT_SIZE != 0 || data.journal.len() >= JOURNAL_SEGMENT_SIZE ||
+        prefix.count > std.u64.MAX-JOURNAL_SEGMENT_SIZE { fail conflict("invalid journal checkpoint") }
+    if prefix.count == 0 {
+        if !prefix.head.is_empty() || !prefix.first.is_empty() || !prefix.deleted_users.is_empty() {
+            fail conflict("unexpected journal prefix")
+        }
+    } else if prefix.head.len() != 64 || prefix.first.len() != 64 { fail conflict("invalid journal boundary") }
+    if !data.journal.is_empty() {
+        let first = data.journal[0].change
+        if first.tenant_seq != prefix.count+1 || first.tenant_id != tenant || first.previous_hash != prefix.head {
+            fail conflict("journal prefix does not match the current partition")
+        }
+    }
+}
