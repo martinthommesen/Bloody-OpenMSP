@@ -1,0 +1,132 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkerFeedModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EnvelopeFault { Valid, Wrong, Monitor, Profile, Resource, Blank, Mixed, Invalid, Late, Redirect, Offline, NoKey }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkerFeedCase {
+    priv change: EnvelopeFault = .Valid
+    priv retry: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkerFeedStep { Retry, Edit(EnvelopeFault) }
+
+impl verify.Named<WorkerFeedStep> for WorkerFeedModel {
+    fn action_name(_m: Self,a: WorkerFeedStep) -> str { std.text.show(a) }
+}
+
+priv fn feed_route(change: EnvelopeFault) -> str {
+    match change {
+        .Valid => "supply"
+        .NoKey => "missing"
+        .Wrong => "wrong"
+        .Monitor => "monitor"
+        .Profile => "profile"
+        .Resource => "resource"
+        .Blank => "blank"
+        .Mixed => "mixed"
+        .Invalid => "invalid"
+        .Late => "late"
+        .Redirect => "redirect"
+        .Offline => "offline"
+    }
+}
+
+priv fn worker_feed_scenario(s: WorkerFeedCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","depot")?
+    let id = poll_monitor(mut t,site,"supply")?
+    let routes = monitor_routes(id)
+    let stored = false
+    if s.change != .NoKey {
+        let task = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+        let q = task.only("monitor_id expected_version lease")
+        let reply = try synthetic_feed(id,t.now,"/feed/${feed_route(s.change)}")
+        if reply is .Ok(response) {
+            if (try decode_feed(task,response)) is .Ok(sample) {
+                let request = q.clone()
+                request.merge(sample,"snapshot values observed_at")
+                stored = (try monitor_worker(mut t,"ReportMonitorPoll",request)).is_ok()
+            }
+        }
+        if stored != (s.change == .Valid) { return false }
+        if !stored {
+            let reason = match s.change { .Offline => "TRANSPORT", .Redirect => "REFUSED", _ => "UNREADABLE" }
+            q.set("failure",reason)
+            let _ = monitor_worker(mut t,"ReportMonitorPoll",q)?
+        }
+    }
+    let view = scoped_call(mut t,"GetMonitor",field("monitor_id",id))?.child("monitor")
+    if view.child("poll").has("last_sample_at") != stored { return false }
+    if !s.retry { return true }
+    t.now += 5
+    let fresh = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    let result = monitor_worker(mut t,"ReportMonitorPoll",monitor_finish(t,fresh,true)?)?
+    result.text("outcome") == "COLLECTED"
+}
+
+priv fn worker_conforms(s: WorkerFeedCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,WorkerChannel,WorkerCredentials } fails { Fault } {
+    let server = transport_fixture("/monitor/once.db")?
+    let w = feed_worker(server,worker_endpoint())?
+    std.sim.ClockCtrl.set_wall_base(120_000_000_000)
+    let selection = field("monitor_id",w.profile.peers[0].id)
+    let kind = feed_route(s.change)
+    w.profile.peers[0].path = "/feed/$kind"
+    if s.change == .NoKey { w.profile.peers[0].credential_env = "OPENMSP_WORKER_KEY_MISSING" }
+    let cycle = run_cycle(w)?
+    if (cycle.collected == 1) != (s.change == .Valid) { return false }
+    if (cycle.missing_credentials == 1) != (s.change == .NoKey) { return false }
+    if (cycle.poll_failures == 1) != (s.change != .NoKey && s.change != .Valid) { return false }
+    let first = test_owner(server,.GetMonitor,selection)?.child("monitor")
+    if first.child("poll").has("last_sample_at") != (s.change == .Valid) { return false }
+    if s.retry {
+        std.sim.ClockCtrl.set_wall_base(125_000_000_000)
+        w.profile.peers[0].credential_env = "OPENMSP_WORKER_KEY_ORDERS"
+        w.profile.peers[0].path = "/feed/supply"
+        if run_cycle(w)?.collected != 1 { return false }
+        let next = test_owner(server,.GetMonitor,selection)?.child("monitor").child("poll")
+        if next.has("failure") || next.read<u64>("last_sample_at")? != 125 { return false }
+    }
+    test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+}
+
+test "the feed adapter conforms to every source outcome and retry, including missing credentials" {
+    for change in EnvelopeFault.values() {
+        for retry in [false,true] {
+            provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,FeedAdapter,TestWorkerKeys } {
+                assert worker_conforms(WorkerFeedCase { change,retry })?
+            }
+        }
+    }
+}
+
+impl verify.Model<WorkerFeedCase,WorkerFeedStep> for WorkerFeedModel {
+    fn init(_m: Self,mut out: Vec<WorkerFeedCase>) { out.push(WorkerFeedCase {}) }
+    fn actions(_m: Self,_s: WorkerFeedCase,mut out: Vec<WorkerFeedStep>) {
+        out.push(.Retry)
+        for change in EnvelopeFault.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: WorkerFeedCase,a: WorkerFeedStep) -> Option<WorkerFeedCase> {
+        let next = s
+        match a {
+            .Retry => next.retry = !s.retry
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkerFeedCase,mut errors: Vec<verify.FailureId>) {
+        if !(worker_feed_scenario(s) ?? false) { errors.push(verify.FailureId.invariant("WorkerFeed",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only current bound measurements reach storage and failures can recover" {
+    let spec = verify.spec<WorkerFeedModel,WorkerFeedCase,WorkerFeedStep>(WorkerFeedModel {})
+    let run = spec.try_explore(.{ name:"WorkerFeed",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 312
+}
