@@ -9,15 +9,10 @@ Start with the [product guide](PRODUCT.md) and [company overview](docs/overview.
 Start with the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux [select a private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).
 
 ```sh
-blood pkg fetch
-blood check
-blood lint
-blood test tests/state --engine native
-blood test
-blood build --dev -o openmsp
+blood run .agents/skills/check.blood
 ```
 
-In PowerShell, use `blood build --dev -o openmsp.exe` and run `.\openmsp.exe demo 3000`. The [Windows example](docs/development.md#try-a-private-store-in-powershell) also shows how to pass JSON and select a database.
+Run the command from the checkout root. It checks, tests and builds both packages. See [shorter checks and outputs](docs/development.md#build-and-test) to test the host or just one package. In PowerShell, start the demo with `.\openmsp.exe demo 3000`. The [Windows example](docs/development.md#try-a-private-store-in-powershell) also shows how to pass JSON and select a database.
 
 ## Explore the demo
 

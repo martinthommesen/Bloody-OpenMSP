@@ -112,21 +112,23 @@ openssl version
 
 ## Build and test
 
-Run from the repository root. The small transport suite exercises the linked OpenSSL and the command-line tool with temporary ML-DSA identities. The [verification guide](verification.md) describes what the finite models cover.
+After selecting Blood, run the same [check command](../.agents/skills/check.blood) from the checkout root in Bash or PowerShell. The first fetch needs network access. Stop any running development binary before replacing it on Windows.
 
 ```sh
-blood pkg fetch
-blood test tests/state/tls.blood tests/transport tests/state/toolchain.blood tests/state/native_archives.blood --engine native
-blood check
-blood lint
-blood test tests/state --engine native
-blood test
-git diff --exit-code -- package.lock
+blood run .agents/skills/check.blood
 ```
 
-On macOS or Linux, use `blood build --dev -o openmsp` then `./openmsp demo 3000`. On Windows, use `blood build --dev -o openmsp.exe` then `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Run `methods --json` in place of `demo 3000` for a command inventory.
+A successful run prints the native state results, the full suite results and the contributor tool results. Each summary should show zero failed, refused and skipped tests. The full suite includes generated tests that use the VM. A failed command stops the run. Follow the last printed package path and command to reproduce it, then run the check again. If a lockfile changed, inspect the diff first.
 
-For the separate [skill package](../.agents/skills/package.blood), change to `.agents/skills`, run `blood pkg fetch`, `blood check`, `blood lint` and `blood test --engine native`. Build with `blood build --dev -o ../../bin/workflows` or `blood build --dev -o ..\..\bin\workflows.exe` after creating the repository's `bin` directory.
+| To check | Run from the checkout root |
+| --- | --- |
+| Native TLS, time zones, installation and database behavior | `blood run .agents/skills/check.blood -- host` |
+| Application types, lint, state models, full suite and build | `blood run .agents/skills/check.blood -- app` |
+| [Contributor tool](../.agents/skills/package.blood) types, lint, native tests and build | `blood run .agents/skills/check.blood -- skills` |
+
+The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
+
+On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
 
 ## Try a private store in PowerShell
 
@@ -150,6 +152,8 @@ Run from the checkout root. When packaging a binary separately, copy [resources/
 Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
 
 ## What CI verifies
+
+macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 56 states and 476 transitions. Simulated process failures test when the sequence stops. The host jobs build and run the real programs.
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
