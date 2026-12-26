@@ -42,16 +42,16 @@ Each entry gives the operation's effect, required access, primary partition, ret
 
 | Access | Roles with this capability |
 | --- | --- |
-| `owner` | Owner only |
-| `admin` | Owner, administrator |
-| `operations` | Owner, administrator, operator, provider operator |
-| `staff` | Owner, administrator, operator, provider operator, client |
-| `any` | Owner, administrator, operator, provider operator, client, requester |
-| `audit` | Owner, administrator, auditor |
-| `ingest` | Owner, administrator, operator, worker |
-| `worker` | Owner, worker |
-| `edge` | Owner, edge |
-| `scim` | Owner, administrator, SCIM principal |
+| `owner` | `owner` |
+| `admin` | `owner`, `admin` |
+| `operations` | `owner`, `admin`, `operator`, `provider_operator` |
+| `staff` | `owner`, `admin`, `operator`, `provider_operator`, `client` |
+| `any` | `owner`, `admin`, `operator`, `provider_operator`, `client`, `requester` |
+| `audit` | `owner`, `admin`, `auditor` |
+| `ingest` | `owner`, `admin`, `operator`, `worker` |
+| `worker` | `owner`, `worker` |
+| `edge` | `owner`, `edge` |
+| `scim` | `owner`, `admin`, `scim` |
 
 [Access](../kernel/access.blood) is the first check. A handler can restrict visibility, require an independent actor, or check the current state of the selected records. A requester can see their own requester-visible work. A client can see requester-visible and organization-internal work. Provider-only content stays restricted.
 
