@@ -95,6 +95,8 @@ If the order or step has changed, reload and check the provider evidence again. 
 
 Administrators can [register connectors, authorize exact tools and targets, and manage webhook subscriptions](integrations.md). The **Deliveries** tab shows attempt counts, outcomes and retry timing. Worker connections require separate deployment approval.
 
+Under a monitor, choose **Plan a supplier change** to schedule private work. Review the exact profile change on the ticket. Use **Automation** to [verify uncertain supplier outcomes](managed-changes.md#check-the-result) before anyone sends another request.
+
 ## Use a private local store
 
 Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.

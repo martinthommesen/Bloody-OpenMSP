@@ -80,7 +80,7 @@ Send `approval_request_id`, `expected_version` and `expected_payload_digest`. Fo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions` and their effective status. Filter by `agent_execution_id`, `work_item_id` (ID or display key), `status` or `execution_plane`. Check unresolved evidence before closing an incident.
+Read a page of `actions` and their effective status. Filter by `agent_execution_id`, `work_item_id` (ID or display key), `status`, `execution_plane` or `mcp_tool_name`. Use `status=REVIEW` with `mcp_tool_name=service.changeProfile` for uncertain supplier changes. Check unresolved evidence before closing an incident.
 
 ## GetAgentAction
 
@@ -110,7 +110,7 @@ Send `agent_action_id`, `lease` and the provider `receipt` with matching action 
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success.
+An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. Pass `mcp_tool_name` to require an exact match before recording evidence. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success.
 
 ## ConfirmIncidentRecovery
 

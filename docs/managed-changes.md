@@ -23,7 +23,19 @@ For a typed connector request, supply this `action_scope` alongside the [binding
 }
 ```
 
-## Submit for approval
+## Request a change as a provider
+
+Open a monitor and choose **Plan a supplier change**. Check the resource, keep **Provider staff only** selected and enter the start and end in UTC. Submit the ticket. During the window, open **Change supplier profile**. For an incident, start from the private ticket or a service case with an affected monitored input.
+
+1. Pick the supplier and the exact transition. Check the current profile and revision with the supplier. Enter that revision and explain why you need the change.
+2. Select **Review change**. Verify the names, window, signed scope, supplier and approval rules. Go back if the current profile differs or a service is missing. Previewing has no effect on the ticket or supplier.
+3. Confirm and choose **Request approval**. The request appears under **Approvals** for a separate reviewer. Never approve on behalf of the requester. A correction requires a new review. Use the execution history to follow the dispatch.
+
+A staff request opens one execution for one profile change. A worker tick closes unclaimed requests after expiry. A lease that expires after claim requires investigation.
+
+To automate the same workflow from a staff client, call [ListSupplierOptions](reference/automation.md#listsupplieroptions), [PreviewSupplierChange](reference/automation.md#previewsupplierchange) and [RequestSupplierChange](reference/automation.md#requestsupplierchange). Keep one idempotency key across retries of the approved submission. The preview expires after 15 minutes or when relevant terms change.
+
+## Submit for approval from an agent
 
 Start a [ticket execution](actions.md). On the worker proposal set `mcp_tool_name` to `service.changeProfile`, choose the matching `connector_binding_id` and supply this `tool_input`.
 
@@ -55,8 +67,10 @@ For success, return the matching action ID, `SUCCEEDED`, a durable `evidence_ref
 
 The new revision must differ. A timeout, missing proof or contradictory confirmation leaves the action in `REVIEW`. Stop automatic retries. Check the supplier log and read back the target. An independent administrator can [reconcile the action](reference/automation.md#reconcileagentaction) with its current version, a reason and the verified receipt. Record `FAILED` only when the supplier has confirmed failure. Record a missing reply as unknown until that decision is possible.
 
+In **Automation**, choose **Unconfirmed supplier changes** and then **Verify outcome**. Compare the supplier record with the approved target and both revisions. An administrator independent of the requester, proposer, worker and recorder can enter the result and evidence. If the outcome is still uncertain, leave it for investigation.
+
 A pending, dispatchable, leased or unresolved request holds the target across tickets. A succeeded change consumes its starting revision. To return to `standard`, confirm `reserve` at `rev-20` and obtain fresh approval for the second permitted transition. Verify customer recovery separately using [current readings](impacts.md).
 
 ## Verify the boundary
 
-Run `blood test tests/profiles tests/state/profiles tests/state/agent_policy.blood tests/tools --engine native`. The [receiver](../tests/profiles/transport.blood) uses a loopback post-quantum TLS connection and a separate Blood MCP session. The [finite models](../tests/state/profiles/) cover scope, expiry, restart, approval, reauthorization and evidence. This scenario exercises the OpenMSP contract. Live supplier APIs, equipment behavior, atomic conditional writes and physical rollback require validation with each supplier.
+Run `blood test tests/profiles tests/state/profiles tests/suppliers tests/state/suppliers tests/state/agent_policy.blood tests/tools --engine native`. The [receiver](../tests/profiles/transport.blood) uses a loopback post-quantum TLS connection and a separate Blood MCP session. The [finite models](../tests/state/profiles/) cover scope, expiry, restart, approval, reauthorization and evidence. This scenario exercises the OpenMSP contract. Live supplier APIs, equipment behavior, atomic conditional writes and physical rollback require validation with each supplier.
