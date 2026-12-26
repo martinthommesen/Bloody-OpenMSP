@@ -1,0 +1,98 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupportRenewalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupportRenewalChange { Same, Renewed, Expiry, Limit, Role, Suspension }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupportRenewalCase {
+    priv change: SupportRenewalChange = .Same
+    priv peer: bool = false
+    priv reopen: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SupportRenewalStep { Peer, Reopen, Edit(SupportRenewalChange) }
+
+impl verify.Named<SupportRenewalStep> for SupportRenewalModel {
+    fn action_name(_m: Self,a: SupportRenewalStep) -> str { std.text.show(a) }
+}
+
+priv fn review_support_renewal(s: SupportRenewalCase) -> bool fails { Fault } {
+    let mode: ElevationPolicy = if s.peer { .MspPeerDualControl } else { .SelfServiceTicketVerified }
+    let t = elevation_setup(mode)?
+    let q = support_request(mut t)?
+    let issued = commit_test(mut t,.RequestJitElevation,q)?
+    let view = own_support_access(mut t)?
+    let end = view.only("withdrawal_token")
+    let initial = if s.peer { "PENDING" } else { "ACTIVE" }
+    if issued.text("state") != initial || !view.has("withdrawal_token") { return false }
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    match s.change {
+        .Same => {}
+        .Renewed => {
+            let _ = end_support_access(mut t)?
+            let replacement = q.clone()
+            replacement.set("idempotency_key","next-review")
+            let _ = commit_test(mut t,.RequestJitElevation,replacement)?
+        }
+        .Expiry => t.now += if s.peer { 900 } else { 300 }
+        .Limit => {
+            let settings = t.settings()?
+            let g = governance(settings)?
+            g.max_jit_duration_secs = 500
+            settings.put("autonomy_governance",g)
+            t.directory.rows.insert("tenant/acme",settings)
+        }
+        .Role => {
+            t.who.role = .Owner
+            t.who.tenant = "*"
+        }
+        .Suspension => {
+            let settings = t.settings()?
+            settings.number("operator_epoch",1)
+            t.directory.rows.insert("tenant/acme",settings)
+        }
+    }
+    if s.change == .Same {
+        let replay = commit_test(mut t,.RequestJitElevation,q)?
+        if replay.ordered() != issued.ordered() { return false }
+        let _ = scoped_call(mut t,"RevokeJitElevation",end)?
+        return own_support_access(mut t)?.text("state") == "REQUIRED" &&
+            unchanged_map_error(mut t,"RequestJitElevation",q,409)
+    }
+    if !unchanged_map_error(mut t,"RevokeJitElevation",end,409) ||
+        !unchanged_map_error(mut t,"RequestJitElevation",q,409) { return false }
+    let expected = if s.change == .Renewed { initial.clone() } else { "REQUIRED" }
+    own_support_access(mut t)?.text("state") == expected
+}
+
+impl verify.Model<SupportRenewalCase,SupportRenewalStep> for SupportRenewalModel {
+    fn init(_m: Self,mut out: Vec<SupportRenewalCase>) { out.push(SupportRenewalCase {}) }
+    fn actions(_m: Self,_s: SupportRenewalCase,mut out: Vec<SupportRenewalStep>) {
+        out.push(.Peer)
+        out.push(.Reopen)
+        for change in SupportRenewalChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SupportRenewalCase,a: SupportRenewalStep) -> Option<SupportRenewalCase> {
+        let next = s
+        match a {
+            .Peer => next.peer = !s.peer
+            .Reopen => next.reopen = !s.reopen
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SupportRenewalCase,mut errors: Vec<verify.FailureId>) {
+        if !(review_support_renewal(s) ?? false) { errors.push(verify.FailureId.invariant("SupportRenewal",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a review and lease stay bound to one grant across replacement, expiry, role and policy changes" {
+    let spec = verify.spec<SupportRenewalModel,SupportRenewalCase,SupportRenewalStep>(SupportRenewalModel {})
+    let run = spec.try_explore(.{ name:"SupportRenewal",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}
