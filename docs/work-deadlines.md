@@ -6,7 +6,7 @@ Use [published agreements](agreements.md) to select the promises. A work binding
 
 ## Attach current terms
 
-For an existing open incident, a provider owner with any required temporary access calls [BindWorkAgreement](reference/agreements.md#bindworkagreement). Use an exact, reviewed work version and service path. Supply a fresh idempotency key for every new write. An exact retry recovers the original outcome. To inspect current progress use a read command.
+For an existing open incident, a provider owner with any required temporary access calls [BindWorkAgreement](reference/agreements.md#bindworkagreement). Use an exact, reviewed work version and service path. If more than one dependency is affected, specify the delivery with `service_id` and list the affected `resource_ids`. The binding retains all paths and creates each deadline once per governing clause. A site-wide promise can start one customer clock alongside separate duties for both carriers. Supply a fresh idempotency key for every new write. An exact retry recovers the original outcome. To inspect current progress use a read command.
 
 ```json
 {
