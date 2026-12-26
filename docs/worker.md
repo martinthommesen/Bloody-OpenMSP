@@ -22,11 +22,17 @@ The defaults enable `timers`, `orders` and `actions`. Set individual flags to fa
 
 Use [direct RESTCONF collection](restconf.md) for enrolled IETF or OpenConfig resources. Other sources follow the feed envelope in their collection guide.
 
+## Wait for other writers
+
+Set `store_wait_ms` in a local worker profile to control how long each command can wait for a busy database. The default is 5000 ms. Use 0 to try once or choose up to 10000 ms. The timeout covers opening a transaction, independently for the claim and the report. It never repeats a device request or a database commit. HTTP and interactive commands keep their one-second budget.
+
+Allow time for the report as well as the request when sizing leases. Waiting consumes real lease time. An expired lease still goes through its usual refusal or review checks. If you see `store_busy` repeatedly, check writer latency, space out collection and reserve CPU time for the worker. Inspect the lease before retrying. A refused claim made no request, while a refused report may follow an actual external effect.
+
 ## Poll several monitors at once
 
 Start with the [single-source profile](monitoring.md#schedule-collection). Add the approved peers, set `monitor_concurrency` to 4 and `max_per_cycle` to 10. If ten monitors are due, the worker reserves up to four in the first round, four in the next and two in the last. Idle slots stay unused. A refusal still consumes a claim. The limit applies separately to each queue.
 
-Choose 1–16 simultaneous monitor reads. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity.
+Reserve 1–16 monitors per round. The default of 1 uses individual claims. A larger value enables [poll sweeps](monitoring.md#settle-a-poll-sweep). It leaves inventory and connection reads, tool calls, event delivery and order dispatch serial. Actual overlap also depends on Blood's task pool and host capacity. For several interfaces on the same device, [share one RESTCONF reading](restconf.md#share-one-device-reading) within the round.
 
 The [worker](../worker/feeds/parallel.blood) resolves credentials locally, closes the transaction before starting any requests and waits for the group before reporting. Each task receives just its own peer, request and source binding. Check that the slowest reply and the write fit within the 45-second leases. A worker refuses to start a request whose configured timeout reaches the deadline. A delayed report may still miss it. Reduce concurrency or separate slow sources if failures rise.
 
@@ -66,7 +72,7 @@ This entry matches a `RegisterHubSubscription` record with `callback_url` equal 
 
 For a provider, use `kind` equal to `order`, the enabled control-plane binding's ID and version, its exact `secret_ref_uri` and a URL matching the binding's `config_payload_json.endpoint_url`. The claim verifies these fields in the storage transaction. The sender checks the returned task again before opening a connection. A database change cannot redirect this worker. An existing reservation can finish after disabling a destination. Stop the worker and revoke the peer for an immediate shutdown.
 
-Supply credentials through a trusted launcher. The OpenBao URI identifies a secret in the tenant's namespace. An external operator maps it to an environment variable beginning with `OPENMSP_WORKER_KEY_`. The worker never resolves that URI over the network. Do not place values in the profile. Use separate random credentials per peer and purpose, independent of the database key.
+Supply credentials through a trusted launcher. The OpenBao URI identifies a secret in the tenant's namespace. An external operator maps it to an environment variable beginning with `OPENMSP_WORKER_KEY_`. The worker never resolves that URI over the network. Do not place values in the profile. Use separate random credentials per device and purpose, independent of the database key. Share a credential across interface peers only for the same device and read permission.
 
 ## Provider contract
 
@@ -76,6 +82,8 @@ Supply credentials through a trusted launcher. The OpenBao URI identifies a secr
 ```json
 {"operation_id":"replace-with-operation-id","outcome":"applied","reference":"request-487"}
 ```
+
+The worker checks the order payload against its dispatch digest before sending. A definitive reply that crosses the reservation deadline goes through [delayed evidence review](orders.md#preserve-a-delayed-reply) with the original worker identity and both current revisions. If a competing claim freezes the step between the progress read and the evidence write, the worker checks the original dispatch again. It retries the evidence write once with fresh revisions only while the operation is still unresolved. A prior report, a reviewer’s decision or a second conflict stops the retry. Inspect the journal before taking further action. No provider write is retried.
 
 Missing, ambiguous or inconsistent responses freeze fulfillment for [independent reconciliation](orders.md#cancel-and-reconcile). An expired worker reservation has the same effect. Network calls happen outside database transactions. The provider must enforce its own idempotency and keep evidence for recovery.
 
@@ -87,6 +95,8 @@ Use `query_filter` on the command or `query` on the TMF hub. Omit the filter or 
 
 Use an event destination for [team pages](on-call.md#send-a-page-outside-the-workspace) as well as service integrations.
 
+The final event must fit in 4 MiB (4,194,304 UTF-8 bytes). This includes the envelope, multibyte characters and JSON escapes. Headers are separate. Only matching destinations require an event. When a required body is larger, the original command returns 400 and rolls back the entire change, including any staged pages, deliveries and retry receipt. Shorten the source record and submit the corrected command with the same key. Replaying that successful request leaves one delivery per matching subscription for each changed event.
+
 The worker POSTs the exact queued JSON, with `X-OpenMSP-Tenant-Id`, `X-OpenMSP-Subscription-Id`, `X-OpenMSP-Idempotency-Key` (the delivery ID) and `X-OpenMSP-Delivery-Timestamp` (Unix seconds). With HMAC enabled, the credential is 32 random bytes encoded as 64 lowercase hex digits. Verify `X-OpenMSP-Signature-256` as `sha256=` plus the lowercase hex HMAC-SHA-256 of timestamp, a single dot and the exact body bytes, using the decoded key. Check timestamp freshness and deduplicate by delivery ID. Omit both credential fields for mutual TLS alone.
 
 Only 2xx acknowledges delivery. Other responses and timeouts retry on an active route. Unregistering a hub immediately cancels unsent work. An in-flight attempt can report success until its original lease expires. A failed reply on the retired route is cancelled. A timer tick or claim closes expired leases even after a worker stops advertising that destination. Registration accepts an optional `delivery_policy`.
@@ -94,21 +104,26 @@ Only 2xx acknowledges delivery. Other responses and timeouts retry on an active 
 | Field | Default | Allowed |
 | --- | ---: | --- |
 | `max_attempts` | 5 | 1–25 |
-| `lease_seconds` | 60 | 31–300 |
+| `lease_seconds` | 60 | 31–300, with 31 rounded up to 32 |
 | `retry_base_seconds` | 5 | 1 through the limit |
 | `retry_limit_seconds` | 3600 | 1–86400 |
 
-The delay is the base multiplied by the square of the attempt number, capped at the limit. Expired claims consume attempts too. Use `ListWebhookDeliveries` to inspect attempts and status. After correcting a failed subscription's environment, an administrator can run `ReplayDeadLetterDeliveries` with `subscription_id`. Replay preserves delivery IDs. With `ClaimDelivery`, a manually integrated worker selects event destinations explicitly. For [service notices](notice-delivery.md), pass pinned `destinations` and use the approved worker account. Other events also accept `subscription_ids`. Only the same actor can use the returned lease with `CompleteDelivery` before expiry.
+Claims record whole seconds. A fresh 32-second lease leaves room to cross one second boundary and still use the maximum 30,000 ms timeout. Immediately before dispatch, including after signing, the worker requires strictly more time than the timeout rounded up to whole seconds. After that check, the [endpoint deadline](transport.md) includes loading TLS credentials and encoding the HTTP request.
+
+Each claim consumes an attempt, even if the worker never starts the request. When a live lease is too short to send, the worker records status zero without contacting the receiver. On an active route this schedules a retry, or sends the delivery to the dead-letter queue immediately on the final attempt. If the lease has expired, the worker discards late replies and continues processing other routes. The next eligible claim checks authority again, marks an exhausted delivery as a dead letter or issues a new lease for the same delivery ID. Check receiver records before replaying an expired attempt that might have reached it.
+
+The delay is the base multiplied by the square of the attempt number, capped at the limit. Use `ListWebhookDeliveries` to inspect attempts and status. After correcting a failed subscription's environment, an administrator can run `ReplayDeadLetterDeliveries` with `subscription_id`. Replay preserves delivery IDs. With `ClaimDelivery`, a manually integrated worker selects event destinations explicitly. For [service notices](notice-delivery.md), pass pinned `destinations` and use the approved worker account. Other events also accept `subscription_ids`. Only the same actor can use the returned lease with `CompleteDelivery` before expiry.
 
 ## Read cycle counters
 
 - `links_collected` counts new neighbour snapshots. `link_duplicates` counts exact repeats. `unavailable_link_sources` counts stale or ineligible bindings. `link_poll_failures` counts failed claims or reads. A reported connection cannot change a dependency.
 - `inventory_collected` counts newly retained equipment snapshots. `inventory_duplicates` counts exact repeats that leave freshness unchanged. `unavailable_inventory_sources` covers outdated pins, disabled or direct sources and mismatched accounts. `inventory_poll_failures` includes a refused connection, rejected evidence or loss of a lease. [Check the source](inventory-worker.md#interpret-a-collection) for an actionable status.
 - `collected` counts new monitoring snapshots. `repeat_samples` counts duplicate observations. `unavailable_monitors` counts mismatched or paused monitor registrations. `poll_failures` includes failed reads, rejected evidence and a lease that became unusable before completion. No failed GET can establish recovery.
-- `local_lookups` counts actions completed entirely inside the database transaction. `tool_calls` counts calls attempted on pinned [tool peers](tool-workers.md). `tool_failures` counts definitive failures, including a dispatch window too short to send. `unavailable_tools` counts mismatched pins. Uncertain results contribute to `reviewed_later`.
+- `local_lookups` counts actions completed entirely inside the database transaction. `tool_calls` counts calls attempted on pinned [tool peers](tool-workers.md). `tool_failures` counts definitive failures, including a dispatch window too short to send. `unavailable_tools` counts mismatched pins. Uncertain results contribute to `reviewed_later`. A tool stopped at renewal increments `cancelled` without a send. If the gateway reports `REVIEW`, the same cycle also counts one `reviewed_later`. These counters describe the current cycle. See [edge polling](edge.md#after-an-interruption) for restart behavior.
 - `submitted` counts requests handed to the provider channel. `order_changes` counts progress including local publication. `reviewed_later` calls for independent evidence. `blocked` points to a guard or binding that prevents progress.
-- `delivered`, `deferred`, `cancelled` and `dead_letters` count notifications by outcome. `timer_changes` counts page actions and work revisions during the tick. `cancelled` includes pending notices suppressed before dispatch, retirements observed on a tick or claim, and cancellations received during completion. See [service deadlines](deadlines.md) for the escalation rules.
+- `delivered`, `deferred`, `cancelled` and `dead_letters` count notifications by outcome. `deferred` includes retries after a missed send window and attempts whose lease expired before completion. `timer_changes` counts page actions and work revisions during the tick. `cancelled` includes pending notices suppressed before dispatch, retirements observed on a tick or claim, and cancellations received during completion. See [service deadlines](deadlines.md) for the escalation rules.
 - `missing_credentials`, `unavailable_orders` and `unavailable_subscriptions` indicate skipped destinations. Correct the environment, endpoint, record status, reference or version. Healthy peers keep running.
-- A single cycle exits 2 on a skipped destination, failed poll, failed tool or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order or action needing review. Monitor counters as well as exit status. Store contention retries are bounded. A persistent worker logs exhausted contention and tries the next cycle. Other fatal errors require a restart.
+- A single cycle exits 2 on a skipped destination, failed poll, failed tool or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order or action needing review. Monitor counters as well as exit status.
+- [Opening each worker transaction](architecture.md#from-caller-to-commit) has a separate wait budget. Configure it in [the local worker profile](#wait-for-other-writers). A persistent worker logs `store_busy` and tries the next cycle. With `--once`, that fault returns 1. Before repeating external work, check the last recorded delivery, claim or receipt. Other fatal errors require a restart.
 
 Trace the [loop](../worker/runner.blood), [profile](../worker/profile.blood), [route checks](../domains/destinations.blood), [channel](../worker/channel.blood) and [delivery transitions](../domains/deliveries.blood). The [network test](../tests/worker/network.blood) runs a disposable receiver over the actual mutually authenticated channel.

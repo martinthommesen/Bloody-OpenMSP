@@ -1,0 +1,158 @@
+namespace openmsp
+
+/// Move the clock immediately after the claim transaction takes its
+/// timestamp. The independent route checks run before this layer sees a
+/// wall reading. Subsequent reads see only the elapsed time we set.
+priv layer AfterEventClaim(move seconds: u64): std.sys.Clock needs { std.sys.Clock,std.sim.ClockCtrl } {
+    fn wall() -> std.time.Timestamp {
+        let instant = std.sys.Clock.wall()
+        if std.sim.ClockCtrl.peek_ns() == 0 { std.sim.ClockCtrl.advance(seconds*1000000000) }
+        instant
+    }
+    ..
+}
+
+priv layer EventProbe(calls: std.sync.Atomic<u64>,move delay: u64): WorkerChannel needs { std.sys.Clock } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        let prior = calls.fetch_add(1,.Relaxed)
+        if peer.kind != .Event || method != .Post || !headers.contains("X-OpenMSP-Idempotency-Key: ") ||
+            !headers.contains("X-OpenMSP-Signature-256: sha256=") || parse(body)?.text("eventId").is_empty() {
+            fail denied()
+        }
+        if prior == 0 { std.sys.Clock.sleep(std.time.nanos(delay*1000000000)) }
+        http.Reply { status:204,headers:"",body:[] }
+    }
+}
+
+priv fn probe_dispatch(p: WorkerProfile,event: Doc,calls: std.sync.Atomic<u64>) -> u16
+    needs { WorkerCredentials,std.sys.Clock } fails { Fault } {
+    provide { EventProbe(calls,0) } { dispatch_event(p,event)? }
+}
+
+priv fn boundary_worker(s: Server,attempts: u64 = 3) -> Worker
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let peer = WorkerPeer {
+        kind:.Event,id:"events",path:"/events",secret_ref_uri:"openbao://tenants/acme/events",
+        credential_env:"OPENMSP_WORKER_KEY_EVENTS",client:worker_endpoint()
+    }
+    peer.client.timeout_ms = 30000
+    let registration = field("callback_url",peer.url()?)
+    registration.set("tmf_api_code","TMF621")
+    registration.set("hmac_secret_ref_uri",peer.secret_ref_uri)
+    registration.put("delivery_policy",DeliveryPolicy { max_attempts:attempts,lease_seconds:31 })
+    peer.id = test_owner(s,.RegisterHubSubscription,registration)?.child("subscription").require("id")?
+    let config = WorkerProfile {
+        tenant_id:"acme",actor:"receiver",orders:false,timers:false,actions:false,max_per_cycle:1,peers:[peer]
+    }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(config))? }
+}
+
+priv fn event_probe_ticket(s: Server,title: str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title",title)
+    let _ = test_owner(s,.CreateWorkItem,q)?
+}
+
+priv fn claim_probe(w: Worker,calls: std.sync.Atomic<u64>,after_claim: u64,reply_delay: u64) -> Cycle
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,WorkerCredentials } fails { Fault } {
+    provide { AfterEventClaim(after_claim),EventProbe(calls,reply_delay) } { run_cycle(w)? }
+}
+
+test "a shortest lease can cross a second boundary and still use the full configured timeout" {
+    for gap in [0u64,1] {
+        provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+            std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+            let s = transport_fixture("/events/tick.db")?
+            let w = boundary_worker(s)?
+            event_probe_ticket(s,"Approved")?
+            let calls = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move calls) }
+            let first = claim_probe(w,calls,gap,30)?
+            assert first.delivered == 1 && first.deferred == 0 && calls.load(.Relaxed) == 1
+            let saved = worker_events(s)?[0]
+            assert saved.text("status") == "delivered" && saved.num("attempt_count") == 1
+        }
+    }
+}
+
+test "at or inside the send deadline a second event progresses and the skipped event retries once due" {
+    for gap in [2u64,3,31] {
+        provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+            std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+            let s = transport_fixture("/events/late.db")?
+            let w = boundary_worker(s)?
+            w.profile.max_per_cycle = 2
+            event_probe_ticket(s,"Delayed")?
+            event_probe_ticket(s,"Independent")?
+            let id = worker_events(s)?[0].require("id")?
+            let calls = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move calls) }
+            let cycle = claim_probe(w,calls,gap,0)?
+            assert cycle.delivered == 1 && cycle.deferred == 1 && calls.load(.Relaxed) == 1
+            let rows = worker_events(s)?
+            assert rows[0].text("status") == "pending" && rows[0].num("attempt_count") == 1
+            assert rows[0].read<u64>("last_http_status")? == 0 && rows[0].num("next_attempt_at") == wall_seconds()+5
+            assert rows[1].text("status") == "delivered" && rows[1].num("attempt_count") == 1
+            std.sim.ClockCtrl.advance(4000000000)
+            assert claim_probe(w,calls,0,0)?.delivered == 0 && calls.load(.Relaxed) == 1
+            std.sim.ClockCtrl.advance(1000000000)
+            assert claim_probe(w,calls,0,0)?.delivered == 1 && calls.load(.Relaxed) == 2
+            let final = worker_events(s)?[0]
+            assert final.text("id") == id && final.num("attempt_count") == 2 && final.text("status") == "delivered"
+        }
+    }
+}
+
+test "expiry before a send or during the reply defers completion until a new lease can deliver the same ID" {
+    for gap in [1u64,32,33] {
+        provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+            std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+            let s = transport_fixture("/events/expired.db")?
+            let w = boundary_worker(s)?
+            event_probe_ticket(s,"Retry")?
+            let calls = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move calls) }
+            let first = claim_probe(w,calls,gap,31)?
+            let sent = if gap == 1 { 1u64 } else { 0u64 }
+            assert first.delivered == 0 && first.deferred == 1 && calls.load(.Relaxed) == sent
+            let old = worker_events(s)?[0]
+            assert old.text("status") == "sending" && old.num("attempt_count") == 1 && !old.has("last_http_status")
+            assert old.num("next_attempt_at") <= wall_seconds()
+            let again = claim_probe(w,calls,0,0)?
+            assert again.delivered == 1 && again.deferred == 0 && calls.load(.Relaxed) == sent+1
+            let entry = worker_events(s)?[0]
+            assert old.require("id")? == entry.require("id")? && entry.num("attempt_count") == 2
+            assert entry.text("status") == "delivered" && entry.num("last_http_status") == 204
+        }
+    }
+}
+
+/// Resolve the key promptly in preflight. When signing the actual request,
+/// enough time elapses to make a previously valid send unsafe.
+priv layer EventKeyLag: WorkerCredentials needs { WorkerCredentials,std.sim.ClockCtrl } {
+    fn read(name: str) -> str fails { Fault } {
+        if std.sim.ClockCtrl.peek_ns() == 1000000000 { std.sim.ClockCtrl.advance(1000000000) }
+        WorkerCredentials.read(name)?
+    }
+}
+
+test "time spent signing is charged to the same lease and a final unstarted request can be replayed" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,
+        std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        let s = transport_fixture("/events/sign.db")?
+        let w = boundary_worker(s,1)?
+        event_probe_ticket(s,"Short budget")?
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let last = provide { EventKeyLag } { claim_probe(w,calls,1,0)? }
+        assert last.dead_letters == 1 && last.deferred == 0 && calls.load(.Relaxed) == 0
+        let row = worker_events(s)?[0]
+        assert row.text("status") == "dead_letter" && row.num("attempt_count") == 1
+        let retry = field("subscription_id",w.profile.peers[0].id)
+        assert test_owner(s,.ReplayDeadLetterDeliveries,retry)?.num("requeued_count") == 1
+        let replay = claim_probe(w,calls,0,0)?
+        let entry = worker_events(s)?[0]
+        assert replay.delivered == 1 && calls.load(.Relaxed) == 1
+        assert entry.require("id")? == row.require("id")? && entry.num("attempt_count") == 1
+    }
+}

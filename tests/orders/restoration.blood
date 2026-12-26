@@ -1,0 +1,150 @@
+namespace openmsp
+
+priv fn restoration_answer(job: Doc,outcome: ProviderOutcome,reference: str) -> Doc fails { Fault } {
+    let receipt = ProviderReceipt { operation_id:job.require("operation_id")?,outcome,reference:reference.clone() }
+    let q = field("lease",job.require("lease")?)
+    q.put("receipt",receipt)
+    q
+}
+
+priv fn restoration_report(s: Server,report: Doc) -> StepPhase
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    order_actor(s,.Worker,"runner",.ReportOrderStep,report)?.read<StepPhase>("phase")?
+}
+
+/// Reopening after each call checks the service, locks, journal and audit trail together.
+priv fn replay_restoration(s: Server,job: Doc,phase: StepPhase,expired: bool) -> bool
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let before = std.json.encode(order_storage(s)?)
+    let same = restoration_answer(job,.Applied,"provider/replacement")?
+    if !expired && restoration_report(s,same)? != phase { return false }
+    let altered = if expired { same.clone() } else { restoration_answer(job,.Applied,"unexpected")? }
+    let rejected = try restoration_report(s,altered)
+    rejected is .Err(e) && e.status == 409 && std.json.encode(order_storage(s)?) == before
+}
+
+priv fn start_restoration(s: Server,binding: str,action: OrderAction,outcome: ProviderOutcome) -> Doc
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let request = request_line("access.vpn","edit")
+    request.set("target_cfs_uri","sid:cfs:a")
+    request.put("order_action",action)
+    if action == .Modify { request.set("service_characteristics_json",r#"{"office":"Bergen"}"#) }
+    let later = ordered_line("later","ADD","sid:cfs:b")
+    later.put<Vec<str>>("relies_on_item_codes",["edit"])
+    let id = submit_lines(s,[request,later])?
+    let job = claim_saved(s,id,binding)?
+    if job.child("payload").text("reference") != "provider/original" ||
+        restoration_report(s,restoration_answer(job,outcome,"provider/transient")?)? != .Recorded ||
+        claim_saved(s,id,binding)?.text("action") != "progress" { fail conflict("missing forward result") }
+    if outcome == .Applied {
+        let stop = field("order_work_item_id",id)
+        stop.number("expected_version",worker_result(s,id)?.num("version"))
+        stop.set("reason","Undo before starting the dependent order item")
+        let _ = test_owner(s,.CancelServiceOrder,stop)?
+    }
+    let undo = claim_saved(s,id,binding)?
+    let payload = undo.child("payload")
+    if payload.text("reverses") != job.require("operation_id")? || payload.text("reference") != "provider/transient" ||
+        payload.child("characteristics").text("office") != "Oslo" { fail conflict("wrong reversal target") }
+    undo
+}
+
+priv fn restored_images(owner: Doc,current: Doc,initial: ServiceImage,restored: ServiceImage,delta: u64) -> bool {
+    let stable = "id tenant_id sid_uri sid_layer display_name operation_id created_at"
+    ownership_restored(owner,current,"provider/replacement") && current.num("version") == owner.num("version")+delta &&
+        restored.node.num("version") == initial.node.num("version")+delta && restored.tag != initial.tag &&
+        restored.node.only(stable).ordered() == initial.node.only(stable).ordered() &&
+        restored.body.ordered() == initial.body.ordered()
+}
+
+priv fn inspect_restoration(s: Server,action: OrderAction,outcome: ProviderOutcome,early: bool,expired: bool) -> bool
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs,std.sim.ClockCtrl } fails { Fault } {
+    let target = "sid:cfs:a"
+    let binding = order_offer(s,true)?
+    let line = ordered_line("initial","ADD",target)
+    line.set("service_characteristics_json",r#"{"office":"Oslo"}"#)
+    let first = submit_lines(s,[line])?
+    let add = claim_saved(s,first,binding)?
+    if restoration_report(s,restoration_answer(add,.Applied,"provider/original")?)? != .Recorded ||
+        claim_saved(s,first,binding)?.text("action") != "progress" { return false }
+    let original = order_storage(s)?
+    let owner = original.get("order_target",target)?
+    let initial = published_image(s,target)?
+    std.sim.ClockCtrl.advance(1000000000)
+    let undo = start_restoration(s,binding,action,outcome)?
+    let id = undo.require("order_work_item_id")?
+    let held = order_storage(s)?
+    if !held_destinations(held,id)? { return false }
+    if outcome == .Partial {
+        if held.get("order_target",target)?.ordered() != owner.ordered() ||
+            held.get("node",target)?.ordered() != original.get("node",target)?.ordered() { return false }
+    } else if action == .Delete {
+        if !missing_service(s,initial)? || !held.all("order_target").is_empty() { return false }
+    } else if held.get("order_target",target)?.text("reference") != "provider/transient" { return false }
+    if restoration_report(s,restoration_answer(undo,.Applied,"provider/replacement")?)? != .Recorded { return false }
+    if early && !replay_restoration(s,undo,.Recorded,false)? { return false }
+    std.sim.ClockCtrl.advance(1000000000)
+    if claim_saved(s,id,binding)?.text("action") != "progress" { return false }
+    let saved = order_storage(s)?
+    let current = saved.get("order_target",target)?
+    let restored = published_image(s,target,initial.body.require("href")?,false,initial.tag)?
+    let delta = if action == .Modify && outcome == .Applied { 2u64 } else { 1 }
+    if !restored_images(owner,current,initial,restored,delta) || !saved.all("order_lock").is_empty() ||
+        worker_result(s,id)?.text("lifecycle_state") != "CANCELLED" { return false }
+    let steps = saved_steps(s,id)?
+    if steps.len() != 2 || steps[0].child("receipt").read<ProviderOutcome>("outcome")? != outcome ||
+        steps[1].text("phase") != "published" || steps[1].child("receipt").text("reference") != "provider/replacement" { return false }
+    if !replay_restoration(s,undo,.Published,false)? { return false }
+    if expired {
+        std.sim.ClockCtrl.advance((ORDER_DEADLINE-1) * 1000000000)
+        if !replay_restoration(s,undo,.Published,true)? { return false }
+    }
+    if claim_saved(s,id,binding)?.text("action") != "idle" || std.json.encode(order_storage(s)?) != std.json.encode(saved) { return false }
+    let later = submit_lines(s,[ordered_line("next","MODIFY",target)])?
+    claim_saved(s,later,binding)?.child("payload").text("reference") == "provider/replacement"
+}
+
+priv fn restored_reference(action: OrderAction,outcome: ProviderOutcome,early: bool,expired: bool) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(334)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        inspect_restoration(transport_fixture("/orders/restoration.db")?,action,outcome,early,expired)?
+    }
+}
+
+test "a partial service change restores the original service at the provider's new reference" {
+    assert restored_reference(.Modify,.Partial,true,true)?
+    assert restored_reference(.Delete,.Partial,true,true)?
+}
+
+test "fully published changes continue to reverse once after the order is cancelled" {
+    assert restored_reference(.Modify,.Applied,true,true)?
+    assert restored_reference(.Delete,.Applied,true,true)?
+}
+
+priv fn changed_reversal_target(action: OrderAction) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = ordered_fixture(mut t,true,1)?
+    let target = first.items("order_items")[0].require("target_cfs_uri")?
+    let add = reserve_next(mut t,first.require("id")?)?
+    accept_reference(mut t,add,"original")?
+    let id = service_change(mut t,target,if action == .Delete { "DELETE" } else { "MODIFY" },true)?
+    let edit = reserve_next(mut t,id)?
+    let _ = order_call(mut t,"ReportOrderStep",provider_report(edit,"partial"))?
+    let _ = reserve_next(mut t,id)?
+    let undo = reserve_next(mut t,id)?
+    let _ = order_call(mut t,"ReportOrderStep",restoration_answer(undo,.Applied,"replacement")?)?
+    // Simulate a newer local write after reservation, retaining the original operation ID.
+    let newer = t.get("node",target)?
+    newer.set("display_name","Relocated")
+    let _ = t.save("node",target,newer)
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,.ClaimOrderStep,field("order_work_item_id",id))
+    result is .Err(e) && e.status == 409 && before == std.json.encode(t.data) &&
+        t.get("order_lock",target)?.text("work_item_id") == id
+}
+
+test "a partial reversal cannot replace a changed service or release its reservation" {
+    assert changed_reversal_target(.Modify)?
+    assert changed_reversal_target(.Delete)?
+}

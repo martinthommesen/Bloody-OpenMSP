@@ -66,10 +66,12 @@ A zone worker pulls approved tool calls from the control gateway. The worker nee
 
 5. Run `openmsp edge edge.json --once`. A successful idle poll has zero calls and zero unavailable tools. Inspect missing credentials, unavailable bindings, failures and reviews on exit code 2. Configuration, control and transport errors return a fault. Omit `--once` for continuous polling. Restart after changing a profile or credential.
 
+The summary counts events in this cycle. If a claimed tool stops at renewal, `cancelled` increases and the worker sends no tool request. When the action also needs independent verification, `reviewed_later` increases once and `--once` exits 2. A cancellation before claim leaves no review. A later healthy idle poll exits 0 even when a previous cycle left an action in `REVIEW`. Check `ListAgentActions` with `status` set to `REVIEW` for the outstanding work.
+
 ## After an interruption
 
 For each call, the [remote queue](../worker/edge/control.blood) claims a task, checks current authority again, invokes [one MCP tool](tool-workers.md#provider-contract) and records the result. Only this tenant, zone and deployed destination can claim it. The tool sees no gateway bearer or lease. The gateway sees no tool bearer.
 
-If contact is lost, inspect `GetAgentAction` from the control plane. A committed result survives losing the confirmation. A claimed action with no definitive receipt reaches `REVIEW` at lease expiry. A separate administrator must [reconcile the action](actions.md#worker-contract) with provider evidence. Restarting the edge process never resends it.
+If contact is lost, staff can use `ListAgentActions` with the `agent_action_id` filter. A control-plane worker can inspect the action with `GetAgentAction`. A committed result survives losing the confirmation. A claimed action with no definitive receipt reaches `REVIEW` at lease expiry. A separate administrator must [reconcile the action](actions.md#worker-contract) with provider evidence. Restarting the edge process never resends it.
 
 Run `blood test tests/edge tests/state/edge_zone.blood --engine native` for the network round trip and restart cases. Use synthetic keys and targets. The built-in edge process only dispatches reviewed tools. It does not collect host data.

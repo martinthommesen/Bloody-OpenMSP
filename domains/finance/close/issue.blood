@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CloseStatement {
+    priv site_id: str
+    priv site_code: str
+    priv site_name: str
+    priv site_version: u64
+    priv source_digest: str
+    priv digest: str
+    priv line_count: u64
+    priv total_minor: i64
+    @std.Json(omit_empty:true) priv skipped_from: str = ""
+    @std.Json(omit_empty:true) priv skipped_before: str = ""
+    @std.Json(omit_empty:true) priv last_cancellation_at: str = ""
+    @std.Json(omit_empty:true) priv bill_id: str = ""
+}
+
+priv fn close_statement(site: CloseSite,draft: CloseDraft) -> CloseStatement fails { Fault } {
+    let item = CloseStatement {
+        site_id:site.id.clone(),site_code:site.code.clone(),site_name:site.name.clone(),site_version:site.version,
+        source_digest:draft.window.source_digest.clone(),digest:draft.bill.require("digest")?,
+        line_count:draft.bill.read<u64>("line_count")?,total_minor:draft.bill.read<i64>("total_minor")?
+    }
+    if draft.status == .GapReview {
+        item.skipped_from = stamp(draft.next)[0..7].clone()
+        item.skipped_before = draft.bill.require("billing_period")?
+        item.last_cancellation_at = stamp(draft.window.last_cancellation)
+    }
+    item
+}
+
+priv struct ClosePlan {
+    priv summary: Doc
+    priv statements: Vec<CloseStatement>
+    priv bills: Vec<Doc>
+    priv token: str
+}
+
+/// Authorize the entire selection before rating. Keep the rated payload
+/// out of the signed round trip. The server builds it again on commit.
+priv fn plan_company_close(t: Tx,q: Doc) -> ClosePlan fails { Fault } {
+    let window = company_month(t,q)?
+    let sites = selected_billing_sites(t,q)?
+    let statements: Vec<CloseStatement> = []
+    let bills: Vec<Doc> = []
+    let sum = CloseSum {}
+    let skipped = 0u64
+    for site in sites {
+        let scope = company_bill_scope(window,site.id)
+        let sales = bill_sources(t,scope,"commercial_subscription")
+        let next = next_bill_start(t,scope,sales)?
+        let draft = close_draft(t,scope,sales,next)?
+        if !(draft.status is .Ready | .GapReview) {
+            fail conflict("Review ${site.code} and resolve its billing status before issue.")
+        }
+        let entry = close_statement(site,draft)?
+        add_close_amount(mut sum,entry.total_minor)?
+        if draft.status == .GapReview { skipped += 1 }
+        statements.push(entry)
+        bills.push(draft.bill)
+    }
+    let summary = q.only("billing_period currency")
+    summary.number("site_count",sites.len())
+    summary.number("skipped_site_count",skipped)
+    summary.put("total_minor",close_total(sum)?)
+    summary.put("statements",statements)
+    let signed = encode_parts([t.who.actor.clone(),t.who.role.label(),summary.ordered()])
+    ClosePlan { summary,statements,bills,token:t.sign("billing-close-v1",signed) }
+}
+
+priv fn company_close(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let fields = "site_ids billing_period currency"
+    let issue = t.op == .IssueCompanyBills
+    service_input(q,if issue {
+        "$fields expected_site_count expected_total_minor expected_skipped_site_count review_token"
+    } else { fields.clone() })?
+    let plan = plan_company_close(t,q)?
+    if !issue {
+        plan.summary.set("review_token",plan.token)
+        return field("preview",plan.summary)
+    }
+    if !std.crypto.ct_eq(q.read<str>("review_token")?,plan.token) ||
+        q.read<u64>("expected_site_count")? != plan.statements.len() ||
+        q.read<u64>("expected_skipped_site_count")? != plan.summary.read<u64>("skipped_site_count")? ||
+        q.read<i64>("expected_total_minor")? != plan.summary.read<i64>("total_minor")? {
+        fail conflict("The month, sites, skipped intervals or total changed. Review the selection again.")
+    }
+    for i in 0..plan.statements.len() {
+        let saved = publish_site_bill(mut t,plan.bills[i],plan.statements[i].digest)?
+        plan.statements[i].bill_id = saved.require("id")?
+    }
+    plan.summary.put("statements",plan.statements)
+    plan.summary.set("issued_by",t.who.actor)
+    field("close",t.add("billing_close",plan.summary))
+}

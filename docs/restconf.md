@@ -39,7 +39,18 @@ Inventory identifies the site and source. Omit `resource_uri`. This example sele
 }
 ```
 
-The approved root may differ between deployments. It must be followed by `/data/` or `/ds/ietf-datastores:operational/` and the named top-level container. Keep query strings, list keys, fragments and extra segments out of the path. See [RFC 8040 $3.5](https://www.rfc-editor.org/rfc/rfc8040#section-3.5) and [RFC 8527 $3](https://www.rfc-editor.org/rfc/rfc8527#section-3). A path only selects a representation. Bind each peer to its approved deployment independently.
+The approved root may differ between deployments. It must be followed by `/data/` or `/ds/ietf-datastores:operational/` and the named top-level container. Keep query strings, list keys, fragments and extra segments out of the path. See [RFC 8040 section 3.5](https://www.rfc-editor.org/rfc/rfc8040#section-3.5) and [RFC 8527 section 3](https://www.rfc-editor.org/rfc/rfc8527#section-3). A path only selects a representation. Bind each peer to its approved deployment independently.
+
+## Share one device reading
+
+To read several ports from one switch, enroll each port as its own monitor. Give each monitor its own `resource_uri`, `interface_name` and worker peer. On those peers, set the same `restconf.snapshot_group`, for example `rack-7-switch-a`. Enable [concurrent collection](worker.md#poll-several-monitors-at-once). To read eight ports together, set both `monitor_concurrency` and `max_per_cycle` to at least 8.
+
+- Use one group for a single interface representation. Set a name of 1–64 lowercase letters, digits or interior hyphens. Omit it or leave it empty for independent reads. Hardware and neighbour feeds cannot join.
+- The worker rejects a shared name across sites, resources, request paths, clock allowances, client settings or credential mappings. Use the same device credential only within that device and purpose. A group cannot redirect a request or enroll a monitor.
+- Each reservation must still match its own source, version, site, URI and format. Only matching request headers and expiry times within the same sweep share a GET. A later sweep reads again. Different due times, other queued work and the limit of 16 reservations can split a device across sweeps.
+- Each monitor selects its own interface from the response. A missing port fails that monitor. A rejected device response fails all participants in that read. Every monitor keeps its own history, lease, retry delay and alert rules.
+
+Check the [group rules](../worker/yang/groups.blood) and [port history test](../tests/yang/group.blood) before changing which requests can share a reading.
 
 ## Interpret the evidence
 
@@ -54,7 +65,7 @@ A successful read contributes an observation only. [Reconcile](inventory.md) equ
 ## Verify locally
 
 ```sh
-blood test tests/yang tests/state/yang_source.blood tests/state/yang_reply.blood --engine native
+blood test tests/yang tests/state/yang_source.blood tests/state/yang_reply.blood tests/state/yang_groups.blood --engine native
 ```
 
 The loopback test uses disposable client and server identities. Check [the binding](../worker/yang/profile.blood), [response validation](../worker/yang/read.blood) and [worker dispatch](../worker/feeds/read.blood) when extending a resource type.

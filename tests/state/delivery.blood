@@ -112,3 +112,146 @@ test "model: leases reject use by another actor, stale attempts and late replies
     run.verdict.assert_proved()
     assert run.space.states_len() == 16 && run.space.generated_edges() == 112
 }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WebhookTime { Fresh, Tick, Equality, TooLate, LastSecond, Expired, Past, SlowReply, Foreign, Retired }
+
+@derive(Copy)
+priv struct WebhookBudgets {}
+
+priv fn rejected_completion(mut t: Tx,report: Doc) -> bool {
+    let before = std.json.encode(t.data)
+    let attempt = try commit_test(mut t,.CompleteDelivery,report)
+    attempt is .Err(e) && e.status == 403 && before == std.json.encode(t.data)
+}
+
+priv fn delivery_timing_holds(s: WebhookTime) -> bool fails { Fault } {
+    let t = trial_tx()
+    let p = WorkerPeer {
+        kind:.Event,id:"events",path:"/events",client:worker_endpoint(),
+        secret_ref_uri:"openbao://tenants/acme/events",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+    }
+    p.client.timeout_ms = 30000
+    let reg = hub_input("TMF621")
+    reg.set("callback_url",p.url()?)
+    reg.set("hmac_secret_ref_uri",p.secret_ref_uri)
+    reg.put("delivery_policy",DeliveryPolicy { lease_seconds:31 })
+    p.id = commit_test(mut t,.RegisterHubSubscription,reg)?.child("subscription").require("id")?
+    let _ = commit_test(mut t,.CreateWorkItem,repeated_ticket("timing"))?
+    t.who.role = .Worker
+    let item = pickup(mut t,p.id)?.read<Doc>("delivery")?
+    if item.num("next_attempt_at") != t.now+32 || item.num("attempt_count") != 1 { return false }
+    let delay = match s {
+        .Fresh => 0u64
+        .Tick | .SlowReply | .Foreign | .Retired => 1u64
+        .Equality => 2u64
+        .TooLate => 3u64
+        .LastSecond => 31u64
+        .Expired => 32u64
+        .Past => 33u64
+    }
+    t.now += delay
+    let worker = WorkerProfile { tenant_id:"acme",actor:t.who.actor.clone(),peers:[p.clone()] }
+    let can_send = delay <= 1
+    let status = provide { std.sim.SimClockStore,std.sim.SimClock,TestWorkerKeys } {
+        std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let code = probe_dispatch(worker,item,calls)?
+        if calls.load(.Relaxed) != (if can_send { 1u64 } else { 0u64 }) { return false }
+        code.to_u64()
+    }
+    if status != (if can_send { 204u64 } else { 0u64 }) { return false }
+    let report = delivery_report(item,status)
+    if s == .Retired {
+        t.who.role = .Admin
+        let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",p.id))?
+        t.who.role = .Worker
+        report.number("http_status",503)
+        return commit_test(mut t,.CompleteDelivery,report)?.text("status") == "cancelled" && pickup(mut t,p.id)?.flag("idle")
+    }
+    if s == .Foreign {
+        let owner = t.who.clone()
+        t.who.actor = "unrelated"
+        if !rejected_completion(mut t,report) { return false }
+        t.who = owner
+    }
+    if s == .SlowReply { t.now += 31 }
+    if s is .Expired | .Past | .SlowReply {
+        if !rejected_completion(mut t,report) { return false }
+    } else {
+        let state = commit_test(mut t,.CompleteDelivery,report)?.read<DeliveryStatus>("status")?
+        if can_send { return state == .Delivered && pickup(mut t,p.id)?.flag("idle") }
+        if state != .Pending || !pickup(mut t,p.id)?.flag("idle") { return false }
+        t.now += 5
+    }
+    let replacement = pickup(mut t,p.id)?.read<Doc>("delivery")?
+    if replacement.text("id") != item.text("id") || replacement.text("lease") == item.text("lease") ||
+        replacement.num("attempt_count") != 2 || !rejected_completion(mut t,report) { return false }
+    commit_test(mut t,.CompleteDelivery,delivery_report(replacement,204))?.text("status") == "delivered"
+}
+
+impl verify.Named<WebhookTime> for WebhookBudgets {
+    fn action_name(_m: Self,a: WebhookTime) -> str { std.text.show(a) }
+}
+
+impl verify.Model<WebhookTime,WebhookTime> for WebhookBudgets {
+    fn init(_m: Self,mut out: Vec<WebhookTime>) { out.push(.Fresh) }
+    fn actions(_m: Self,_s: WebhookTime,mut out: Vec<WebhookTime>) {
+        for boundary in WebhookTime.values() { out.push(boundary) }
+    }
+    fn step(_m: Self,_s: WebhookTime,a: WebhookTime) -> Option<WebhookTime> { .Some(a) }
+    fn check(_m: Self,s: WebhookTime,mut errors: Vec<verify.FailureId>) {
+        if !(delivery_timing_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("Webhook time",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: shortest event leases send on time, defer safely and reacquire without accepting stale results" {
+    let spec = verify.spec<WebhookBudgets,WebhookTime,WebhookTime>(WebhookBudgets {})
+    let run = spec.try_explore(.{name:"Webhook time",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 10 && run.space.generated_edges() == 100
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EnvelopeSize { Below, Limit, Above }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HubFanout { Unregistered, Excluded, One, Two }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EnvelopeCase {
+    priv routes: HubFanout
+    priv size: EnvelopeSize
+}
+
+@derive(Copy)
+priv struct WebhookBodies {}
+
+impl verify.Named<EnvelopeCase> for WebhookBodies {
+    fn action_name(_m: Self,a: EnvelopeCase) -> str { std.text.show(a) }
+}
+
+impl verify.Model<EnvelopeCase,EnvelopeCase> for WebhookBodies {
+    fn init(_m: Self,mut out: Vec<EnvelopeCase>) { out.push(EnvelopeCase { routes:.Unregistered,size:.Below }) }
+    fn actions(_m: Self,_s: EnvelopeCase,mut out: Vec<EnvelopeCase>) {
+        for routes in HubFanout.values() {
+            for size in EnvelopeSize.values() { out.push(EnvelopeCase { routes,size }) }
+        }
+    }
+    fn step(_m: Self,_s: EnvelopeCase,a: EnvelopeCase) -> Option<EnvelopeCase> { .Some(a) }
+    fn check(_m: Self,s: EnvelopeCase,mut errors: Vec<verify.FailureId>) {
+        if !(event_commit_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("Encoded delivery",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: encoded size gates matched routes, every correction commits once and a retry cannot duplicate a delivery" {
+    let spec = verify.spec<WebhookBodies,EnvelopeCase,EnvelopeCase>(WebhookBodies {})
+    let run = spec.try_explore(.{name:"Webhook body",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 144
+}

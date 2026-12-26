@@ -38,7 +38,7 @@ Pass `connector_binding_id` and `expected_version` to remove the record. Existin
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `tmf_api_code` and an HTTPS `callback_url` with an exact lowercase host and a plain path. Omit port 443, user information, query and fragment. Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.upserted&contains=VPN`. Add `hmac_secret_ref_uri` for signing. The default `delivery_policy` allows five attempts with a 60-second lease and a retry delay starting at five seconds. Returns `subscription`.
+Pass `tmf_api_code` and an HTTPS `callback_url` with an exact lowercase host and a plain path. Omit port 443, user information, query and fragment. Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.upserted&contains=VPN`. Add `hmac_secret_ref_uri` for signing. The default `delivery_policy` allows five attempts with a 60-second lease and a retry delay starting at five seconds. A request for 31 seconds records an effective 32-second lease. A required webhook over 4,194,304 serialized UTF-8 bytes rejects the originating command. [Review size and timing](../worker.md#event-contract) before retrying. Returns `subscription`.
 
 ## GetHubSubscription
 
@@ -68,13 +68,13 @@ Returns a page of `deliveries` with attempts, status, last HTTP code and schedul
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply approved `destinations` for the worker, or explicit `subscription_ids` for a direct claim. Service notice routes always require the exact `destinations` entry and approved worker actor. With neither selector, no delivery is selected. Returns one `delivery` with a lease, or `idle`. Check `unavailable` and `expired_deliveries`. Do not put the lease in logs.
+Supply approved `destinations` for the worker, or explicit `subscription_ids` for a direct claim. Service notice routes always require the exact `destinations` entry and approved worker actor. With neither selector, no delivery is selected. Returns one `delivery` with a lease, or `idle`. The lease expires at `next_attempt_at` in Unix seconds. Start only when the remaining seconds exceed the request timeout rounded up to whole seconds. Check `unavailable` and `expired_deliveries`. Do not put the lease in logs.
 
 ## CompleteDelivery
 
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
-As the claimant, send `delivery_id`, the current `lease` and `http_status` before expiry. Use zero for a transport failure. A 2xx response completes delivery. Other outcomes can schedule a retry, cancel delivery or move it to the dead-letter queue. Read the returned `status`.
+As the claimant, send `delivery_id`, the current `lease` and `http_status` before expiry. Use zero for a transport failure or a skipped send while the lease is still live. The claim consumes one attempt either way. Status zero on the last active attempt creates a dead letter. Once expired, claim again using the same route and discard late responses. A 2xx response completes delivery. Other outcomes can schedule a retry, cancel delivery or move it to the dead-letter queue. Read the returned `status`.
 
 ## ReplayDeadLetterDeliveries
 

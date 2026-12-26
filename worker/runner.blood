@@ -44,18 +44,7 @@ priv struct Cycle {
 priv fn worker_call(worker: Worker, method: Operation, q: Doc) -> Doc
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
     let who = Principal { actor:worker.profile.actor.clone(),tenant:worker.profile.tenant_id.clone(),role:.Worker }
-    for attempt in 0..5 {
-        let response = transact(worker.path,worker.secret,who,method,q) catch {
-            bsqlite.Error.Busy => {
-                std.sys.Clock.sleep(std.time.nanos(10000000 * (attempt + 1)))
-                continue
-            }
-            Fault { status,code,message } => fail Fault { status,code,message }
-            _ => fail conflict("worker store unavailable")
-        }
-        return response
-    }
-    fail Fault { status:503,code:"store_busy",message:"worker store busy" }
+    run_command(worker.path,worker.secret,who,method,q,worker_store_budget(worker.profile)?)?
 }
 
 priv fn poll_order(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
@@ -69,11 +58,9 @@ priv fn poll_order(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
         "progress" => { cycle.order_changes += 1 }
         "dispatch" => {
             let receipt = dispatch_order(worker.profile,task)?
-            let report = field("receipt",receipt)
-            report.set("lease",task.require("lease")?)
-            let recorded = worker_call(worker,.ReportOrderStep,report)?
+            let review = record_provider_reply(worker,task,receipt)?
             cycle.submitted += 1
-            if recorded.text("action") == "review" { cycle.reviewed_later += 1 }
+            if review { cycle.reviewed_later += 1 }
         }
         _ => fail conflict("unrecognized claim result")
     }
@@ -94,7 +81,18 @@ priv fn poll_event(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
     let report = field("delivery_id",event.require("id")?)
     report.set("lease",event.require("lease")?)
     report.number("http_status",status.to_u64())
-    match worker_call(worker,.CompleteDelivery,report)?.read<DeliveryStatus>("status")? {
+    let outcome = worker_call(worker,.CompleteDelivery,report) catch {
+        problem => {
+            // A late report cannot consume a replacement lease. The next
+            // claim handles reacquisition or exhaustion of the attempt limit.
+            if problem.status == 403 && wall_seconds() >= event.num("next_attempt_at") {
+                cycle.deferred += 1
+                return true
+            }
+            fail problem
+        }
+    }
+    match outcome.read<DeliveryStatus>("status")? {
         .Delivered => { cycle.delivered += 1 }
         .Pending => { cycle.deferred += 1 }
         .Cancelled => { cycle.cancelled += 1 }
