@@ -43,6 +43,7 @@ Each entry gives the operation's effect, required access, primary partition, ret
 | --- | --- |
 | `owner` | Owner only |
 | `admin` | Owner, administrator |
+| `operations` | Owner, administrator, operator |
 | `staff` | Owner, administrator, operator, client |
 | `any` | Owner, administrator, operator, client, requester |
 | `audit` | Owner, administrator, auditor |

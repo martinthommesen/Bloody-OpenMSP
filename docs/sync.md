@@ -4,7 +4,7 @@ Use one cache per authenticated principal and tenant. Keep rows and cursors in m
 
 ## Load and resume
 
-1. Call `BootstrapSyncSnapshot` with the selected `tenant_id` and a list in `subscribed_collections`. If the list is absent or empty, requesters get `WORK_ITEMS` and `CFS_HEALTH`. Staff also get `ALARMS` and `APPROVALS`. Repeating a collection keeps its first position. Unsupported names or malformed selections fail with 400. An unavailable collection fails with 403.
+1. Call `BootstrapSyncSnapshot` with the selected `tenant_id` and a list in `subscribed_collections`. If the list is absent or empty, requesters get `WORK_ITEMS` and `CFS_HEALTH`. Client staff also get `APPROVALS`. Operators, administrators and owners additionally get `ALARMS`. When updating a client cache that included raw alarms, discard that cache and bootstrap the currently authorized collections. Repeating a collection keeps its first position. Unsupported names or malformed selections fail with 400. An unavailable collection fails with 403.
 2. Replace the cache with the returned collection arrays and save `store_epoch_id` and `cursors` together. Each cursor covers one collection in the tenant's journal. Treat the complete cursor as opaque. Keep its exact field values and numeric precision.
 3. Call `StreamDeltas` with the same selection, `expected_store_epoch_id` set to that epoch, `resume_snapshot` set to `true` and the saved `cursors` array. This command returns a finite batch. Apply one request at a time.
 4. Apply the batch and save `updated_cursors` atomically. Use that complete array as `cursors` for the next call. Retry an interrupted batch with the last fully applied array. Bootstrap again to change the selected collections.

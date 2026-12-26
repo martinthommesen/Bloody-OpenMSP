@@ -4,6 +4,8 @@
 
 An alarm records a condition. A work item tracks the response, and a page requests a responder. Each has its own lifecycle. See [the on-call guide](../on-call.md), [recovery verification](../recovery.md) and [the incident scenarios](../acceptance.md).
 
+Only provider operators, administrators and owners can read or manage raw alarms. Equipment alarms create provider-only technical incidents unless they correlate with existing work. Correlation keeps the existing audience for that work. A raw alarm and its responder page stay private. Site access does not grant alarm access. For customer communication see [service cases and notices](../assurance.md).
+
 ## IngestAlarm
 
 Write · Access `ingest` · Scope `tenant` · Retry `replay`
@@ -12,25 +14,25 @@ Supply `perceived_severity` and either `dedup_fingerprint` or `external_alarm_id
 
 ## GetAlarm
 
-Read · Access `staff` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Pass `alarm_id` to read the current `alarm`, including its state and any linked work.
 
 ## ListAlarms
 
-Read · Access `staff` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Returns a page of `alarms`. Filter by `work_item_id`, `affected_resource_uri` or a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted.
 
 ## AcknowledgeAlarm
 
-Write · Access `staff` · Scope `tenant` · Retry `replay`
+Write · Access `operations` · Scope `tenant` · Retry `replay`
 
 Pass `alarm_id`, `expected_version` and the boolean `acknowledged`. True records the first responder and time. False releases that acknowledgement. Repeating the current state returns the same `alarm` and version. A cleared alarm cannot change.
 
 ## ClearAlarm
 
-Write · Access `staff` · Scope `tenant` · Retry `replay`
+Write · Access `operations` · Scope `tenant` · Retry `replay`
 
 Supply `alarm_id`, `expected_version` and an optional `clear_reason`. Returns the cleared `alarm` and resolves its pages. Check the linked incident separately before resolving work.
 
@@ -38,7 +40,7 @@ Supply `alarm_id`, `expected_version` and an optional `clear_reason`. Returns th
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `escalation_policy_id`, a `summary` and exactly one of `work_item_id` or `alarm_id`. Add `expected_policy_version` and `expected_team_version` to guard the target. The source must still be active. Returns `page` and sets `reused_active_page` when an existing page applies.
+A page naming an alarm requires `operations` access and remains private. Pass `escalation_policy_id`, a `summary` and exactly one of `work_item_id` or `alarm_id`. Add `expected_policy_version` and `expected_team_version` to guard the target. The source must still be active. Returns `page` and sets `reused_active_page` when an existing page applies.
 
 ## ListIncidentPages
 

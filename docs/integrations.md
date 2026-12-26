@@ -2,6 +2,8 @@
 
 Open **Manage → Integrations** as a tenant administrator. A provider owner first selects a tenant. Every list and command stays within that tenant. The three tabs separate worker configuration, event subscriptions and delivery outcomes. Changing tabs drops the current filter and any unsaved edits.
 
+Only register event destinations trusted to handle internal company records. In particular, a TMF642 subscriber receives raw alarms and a work subscriber can receive internal incident details. Use [service notices](assurance.md) for affected customers.
+
 ## Register a connector
 
 For named transitions on enrolled equipment see [permitted supplier changes](managed-changes.md#define-the-permitted-change).
