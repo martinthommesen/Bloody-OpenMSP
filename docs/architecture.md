@@ -14,7 +14,7 @@ Use the [service platform plan](service-platform.md) to place a new rule in its 
 
 ## Which records move together?
 
-Each tenant has a separate SQLite row. The reserved `_provider` row holds the tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory. A command can touch more than one partition.
+Each tenant has a separate active SQLite row and [sealed journal segments](#journal-segments). The reserved `_provider` row holds the tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory. A command can touch more than one partition.
 
 | Operation | Transaction boundary |
 | --- | --- |
@@ -26,11 +26,13 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 ## Storage protection
 
-[Encryption](../kernel/encryption.blood) seals each complete partition before SQLite receives it. This covers journals, receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
+[Encryption](../kernel/encryption.blood) seals the current state and each completed journal segment before SQLite receives them. This covers receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
 
-Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant, purpose and, for a profile, the subject. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
+Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It also binds a profile to its subject and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). Version 12 records the initial duration and included entitlements on the purchased plan. Earlier orders and contracts lack this evidence. Looking up a current plan could change the rights the buyer purchased.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). Version 13 stores older journal entries in [sealed segments](#journal-segments) and authenticates their boundary in the active partition. Older stores lack the checkpoint.
+
+Version 12 records the initial duration and included entitlements on the purchased plan. Earlier orders and contracts lack this evidence. Looking up a current plan could change the rights the buyer purchased.
 
 Version 11 records whether a monitor supplies candidate or reference observations in a [parallel comparison](shadow.md). Older reservations lack that distinction. Each report also retains the selected reference mode.
 
@@ -40,8 +42,17 @@ OpenMSP rejects earlier formats before reading or updating the protected content
 
 The store also records historical [usage evidence](usage.md), including seat status, opening priority and monthly service clock outcomes. It also retains ordered retry inputs as fingerprints, typed order plans, connector ownership history and revision-bound actions. The [greenfield policy](adr/0002-greenfield.md) allows breaking storage changes.
 
+## Journal segments
+
+A company with frequent measurements can have many changes to the same equipment. The [journal](../kernel/journal.blood) keeps the next sequence number independent of how that history is stored.
+
+- The active row holds the latest records, fewer than 128 recent changes and a checkpoint. The checkpoint records the number of archived entries, the first and last hashes of that prefix and the IDs of deleted directory users. A responder who lost their managed account stays unavailable.
+- On reaching 128 changes, the [database adapter](../adapters/database/segments.blood) validates the sequence, tenant, hashes and links before inserting a new immutable segment. One command can fill several segments. The checkpoint and new segments commit together with the affected records, outbox and retries.
+- Operational commands use the active row. A new change links to the previous entry even when the last segment ended exactly at the checkpoint. A retry, resource notification or cursor still refers to the same absolute sequence.
+- Audit, sync and usage commands read the complete history within a single snapshot. They authenticate each segment and reconstruct the checkpoint before using the history. A missing segment stops these commands. Ordinary operational reads and writes do not check archived pages. Run `VerifyAuditChain` to check a company's whole journal. Restore the entire database from a verified backup if a page is missing.
+
 ## Trade-offs
 
-- **Capacity.** The local deployment serializes writes. Time and memory grow with the size of each partition, including its history. Replaying an unchanged receipt avoids a second encryption and write. Keep the database private to one installation.
+- **Capacity.** The local deployment serializes writes. Time and memory depend on the live records and receipts. Commands requiring all history also grow with the journal. Replaying an unchanged receipt avoids a second encryption and write. Keep the database private to one installation.
 - **Confidentiality.** Database metadata still exposes tenant slugs, sizes and timing. The running process can access the root key. The Blood crypto package is pre-alpha. Follow [the security policy](../SECURITY.md) and use synthetic data.
 - **Audit.** The journal records change hashes and metadata. A local key authenticates the Merkle anchors. A valid older snapshot, deletion of an entire partition or compromise of the running process can escape local verification. Detecting rollback requires independently retained evidence.
