@@ -64,13 +64,15 @@ For a replacement send `agreement_id` and `expected_version` instead of `code`. 
 
 A user with current `VIEW` access can call `GetSupportCoverage` for a `site_id` and `duty`. For one delivered service include `service_id`. The result shows current support, targets, pause states and whether review is needed. It hides parties, supplier commitments, operational evidence, automation policy and calendar contents. A service lookup describes that service at the selected site. It never selects an individual dependency for the customer or authorizes an action.
 
-For private evidence the provider owner calls `ResolveAgreement` with the same fields and any applicable `resource_id`, `asset_id` and RFC 3339 `at`. Use one duty per verified path. A resource on another active site in the company must be a direct or transitive dependency of this delivered service. An asset on that path must match the resource's equipment. Omitting the asset uses the linked one. An asset outside a delivered service must belong to the selected site. Site ownership and dependencies come from the current inventory. Earlier terms can be evaluated on a verified path. This lookup does not reconstruct historical topology.
+For private evidence the provider owner calls `ResolveAgreement` with the same fields and any applicable `resource_id`, `asset_id` and RFC 3339 `at`. Resolve one duty at a time. A resource on another active site in the company must be a direct or transitive dependency of this delivered service. An asset on that path must match the resource's equipment. Omitting the asset uses the linked one. An asset outside a delivered service must belong to the selected site. Site ownership and dependencies come from the current inventory. Earlier terms can be evaluated on a verified path. This lookup does not reconstruct historical topology.
+
+When both primary and backup circuits fail, supply `site_id`, `service_id`, `resource_ids` and `duty`. The provider must establish the affected set from trusted observations. The command checks each ID against the current service dependencies and retrieves its linked equipment. An unrelated component, duplicate ID or mixed single and multiple selection fails the entire request. The decision preserves every verified path. [Overlapping terms](terms.md#multiple-affected-paths) can give different answers for permission to open a case and permission to contact a customer.
 
 Use [work deadlines](work-deadlines.md) to bind an open incident, follow its customer clocks and record a supplier's independent progress.
 
 ## Use a result in Blood
 
-Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements/coverage.blood) with an authorized transaction, trusted `AgreementPath` and whole Unix seconds. The facade reads the current partition without side effects. A failed binding stops processing. Do not accept paths or permission flags from reports or callers as proof of affected services. Independently verify actual impact and a complete path before any effect. Re-evaluate when responsibility, links or time change.
+Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements/coverage.blood) with an authorized transaction, trusted `AgreementPath` and whole Unix seconds. The facade reads the current partition without side effects. Pass all affected resource IDs to [`service_coverage(t,path,resources,duty,at)`](../domains/agreements/paths.blood) for a combined assessment. A failed binding stops processing. Do not accept paths or permission flags from reports or callers as proof of affected services. Independently verify actual impact and a complete path before any effect. Re-evaluate when responsibility, links or time change.
 
 - Use `decision.automatic_case_allowed` and `decision.notification_allowed` separately. A support grant, customer projection or supplier duty alone authorizes neither effect.
 - `customer_clocks` contains active accountable or responsible provider promises with explicit, unambiguous support. An exclusion, unresolved exception or disputed accountability blocks eligibility. A disagreement about one automatic action alone leaves the support clock intact.
@@ -86,6 +88,7 @@ Run `blood test tests/agreements tests/state/agreements tests/state/terms tests/
 | [Authority](../tests/state/agreements/authority.blood) | 56 | 840 | Seven principals and eight commands |
 | [Binding](../tests/state/agreements/binding.blood) | 52 | 1,404 | Twenty-six inputs for a creation or replacement |
 | [Windows](../tests/state/agreements/history.blood) | 36 | 360 | Six instants, three revision histories and both retry choices |
+| [Concurrent paths](../tests/state/agreements/parallel.blood) | 48 | 672 | Automatic binding across a reroute, withdrawals, mixed duties, substituted clock data, path order and restart |
 | [Paths](../tests/state/agreements/paths.blood) | 22 | 264 | Eleven paths across up to three sites, including suspended intermediaries and stale equipment claims |
 | [Clocks](../tests/state/agreements/clocks.blood) | 40 | 480 | Ten overlapping promises, two calendars and intact or missing supplier snapshots |
 

@@ -81,6 +81,12 @@ Separate agreements may overlap at several scopes. A more specific agreement doe
 | `responsibility` | `ACCOUNTABLE`, `RESPONSIBLE`, `CONSULTED` or `INFORMED`. Only an accountable or responsible provider on a customer promise can set customer permissions. |
 | `support`, `automatic_case`, `notification` | Choose `ALLOW` or `DENY` independently. An omitted permission defaults to `UNSPECIFIED`. A clause with only an action grant cannot borrow support from another clause. |
 
+## Multiple affected paths
+
+Use [`resolve_paths`](../domains/terms/paths.blood) on verified subjects for the same company, delivery, site, duty and second. Supply each affected resource once. A clause covering the entire site can match several resources. The resulting decision keeps that clause once, preserves its exclusion evidence and lists the individual subjects in resource order.
+
+Every path must have its own support and action permissions. If the primary line permits notifications and the standby link does not, losing both links cannot authorize contact. Check `UNCOVERED_PATH`, `PARTIAL_CASE_COVERAGE` and `PARTIAL_NOTIFICATION_COVERAGE` when the combined terms appear to permit more than an individual path does. Resolve conflicting responsibility even when each path has one clear owner on its own.
+
 ## Use the decision safely
 
 The [decision](../domains/terms/decision.blood) preserves the assessed subject. `customer` and `supplier` contain applicable evidence. `inactive` explains future, expired, withdrawn and superseded matches. At or after a terminal withdrawal, `withdrawn_at` explains why no revision applies, including any that had been scheduled. The `superseded_by` value identifies the governing version even if its new scope omits that duty. `excluded` identifies each matched or unresolved exception. Each entry includes the source agreement, version, effective interval and complete governing clause. Other companies, unrelated duties and unrelated primary scopes supply no evidence.
@@ -97,10 +103,11 @@ A clause can have one `first_response` and one `resolution` clock. Targets range
 
 ## Verify changes
 
-Run `blood test tests/terms/binding.blood tests/terms/promises.blood tests/terms/validation.blood tests/state/terms --engine native`. The [examples](../tests/terms/) cover refrigeration and voice service. Run `blood test tests/terms/generated.blood` for generated history permutations and serialization checks.
+Run `blood test tests/terms/binding.blood tests/terms/paths.blood tests/terms/promises.blood tests/terms/validation.blood tests/state/terms --engine native`. The [examples](../tests/terms/) cover refrigeration and voice service. Run `blood test tests/terms/generated.blood` for generated history permutations and serialization checks.
 
 | Native proof | Finite coverage |
 | --- | --- |
+| [Multiple paths](../tests/state/terms/paths.blood) | 68 states and 1,292 edges cover independent action grants, accountable parties, missing coverage, duplicate terms and path ordering. |
 | [Scopes](../tests/state/terms/scopes.blood) | 70 states and 910 edges cover five path dimensions, seven evidence cases and both promise directions. |
 | [Revision windows](../tests/state/terms/history.blood) | 120 states and 1,560 edges cover six instants, five changes including withdrawal and inconsistent history, both input orders and a same-second correction. |
 | [Effects](../tests/state/terms/permissions.blood) | 216 states and 3,672 edges cover all 27 permission triples across eight overlapping agreements. |

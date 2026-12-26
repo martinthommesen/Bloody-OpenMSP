@@ -42,7 +42,7 @@ Supply `agreement_id`. Returns `agreement`, `revisions` and the selected `public
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id`, `duty` and relevant `service_id`, `resource_id` and `asset_id`. Optional `at` is an RFC 3339 whole second, defaulting to now. Returns `decision`, `customer_clocks` and `supplier_clocks` for that path. This provider-only assessment does not create cases, notify anyone or start clocks.
+Supply `site_id`, `duty` and relevant `service_id`, `resource_id` and `asset_id`. For multiple affected resources on one service, send `service_id` and a nonempty list of distinct `resource_ids`. Omit the singular resource and asset fields. Optional `at` is an RFC 3339 whole second, defaulting to now. Returns `decision`, `customer_clocks` and `supplier_clocks` for the verified paths. For multiple paths, `decision.subject` names the delivery and `decision.paths` gives each linked resource and equipment. This provider-only assessment does not create cases, notify anyone or start clocks.
 
 ## GetSupportCoverage
 
@@ -54,7 +54,7 @@ Requires a live `VIEW` right on `site_id`. Supply `duty` and optionally a delive
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Bind one open incident to the current support commitments. Supply `work_item_id`, the work item's `expected_version`, `site_id`, `duty`, `reason` and any relevant `service_id`, `resource_id` and `asset_id`. Returns the private `binding`. See [work deadlines](../work-deadlines.md) for the distinction between manual binding and automatic case creation.
+Bind one open incident to the current support commitments. Supply `work_item_id`, the work item's `expected_version`, `site_id`, `duty`, `reason` and any relevant `service_id`, `resource_id` and `asset_id`. For multiple affected resources use `service_id` and `resource_ids` as in `ResolveAgreement`. Returns the private `binding`, including verified `paths` when several apply. See [work deadlines](../work-deadlines.md) for the distinction between manual binding and automatic case creation.
 
 ## AddSupplierDuties
 
