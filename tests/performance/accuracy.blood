@@ -1,0 +1,101 @@
+namespace openmsp
+
+test "summaries preserve exact large gauges after raw eviction and distinguish acquisition and receipt gaps" {
+    let t = trend_setup()
+    let site = site_fixture(mut t,"","warehouse")?
+    let id = trend_enroll(mut t,site)?
+    let max = std.u64.MAX
+    let _ = trend_sample(mut t,id,1,.Some(max-1))?
+    let _ = trend_sample(mut t,id,9,.Some(max),2)?
+    let before = t.seq()
+    assert trend_sample(mut t,id,9,.Some(max),2)?.flag("duplicate")
+    assert (try trend_sample(mut t,id,9,.Some(1),2)).is_err()
+    assert t.seq() == before
+    let _ = trend_sample(mut t,id,15,.None)?
+    let query = trend_filter(id)
+    query.set("view","RAW")
+    let raw = scoped_call(mut t,"GetPerformanceHistory",query)?
+    assert raw.items("points").len() == 1 && raw.child("window").flag("truncated")
+    let _ = trend_sample(mut t,id,62,.Some(1))?
+    let response = trend_read(mut t,id)?
+    let rows = response.items("buckets")
+    assert rows.len() == 2 && !response.flag("truncated") && !response.has("points")
+    assert rows[0].num("starts_at") == TREND_ORIGIN+60
+    assert rows[0].num("empty_buckets_before") == 2 && rows[0].num("stale_gaps") == 1
+    assert rows[0].num("max_observation_gap_secs") == 47 && rows[0].num("max_receipt_lag_secs") == 0
+    let first = rows[1]
+    assert first.num("starts_at") == TREND_ORIGIN && first.num("max_observation_gap_secs") == 8
+    assert first.num("max_receipt_lag_secs") == 2
+    let stats = first.read<openmsp.telemetry.Window>("stats")?
+    assert stats.samples == 3 && stats.readings == 2 && stats.absent == 1
+    assert stats.minimum == .Some(openmsp.telemetry.Reading { whole:max-1 })
+    assert stats.maximum == .Some(openmsp.telemetry.Reading { whole:max })
+    assert stats.mean == .Some(openmsp.telemetry.Average { whole:max-1,remainder:1,divisor:2 })
+}
+
+test "counter summaries weight full intervals ending in the bucket, including a boundary-crossing rate" {
+    let t = trend_setup()
+    let site = site_fixture(mut t,"","north")?
+    let id = trend_enroll(mut t,site,"COUNTER")?
+    let _ = trend_sample(mut t,id,17,.Some(0))?
+    let _ = trend_sample(mut t,id,21,.Some(21),3)?
+    let _ = trend_sample(mut t,id,28,.Some(32))?
+    let _ = trend_sample(mut t,id,33,.Some(39),0,.Some(1))?
+    let _ = trend_sample(mut t,id,34,.Some(1),0,.Some(1))?
+    let _ = trend_sample(mut t,id,35,.None)?
+    let _ = trend_sample(mut t,id,37,.Some(42))?
+    let page = trend_read(mut t,id)?
+    let data = page.items("buckets")
+    assert data.len() == 2
+    let first = data[1].read<openmsp.telemetry.Window>("stats")?
+    assert first.baselines == 1 && first.mean.is_none()
+    let later = data[0].read<openmsp.telemetry.Window>("stats")?
+    assert later.readings == 2 && later.discontinuities == 2 && later.absent == 1 && later.baselines == 1
+    assert later.maximum == .Some(openmsp.telemetry.Reading { whole:5,remainder:1,period_secs:4 })
+    assert later.minimum == .Some(openmsp.telemetry.Reading { whole:1,remainder:4,period_secs:7 })
+    assert later.mean == .Some(openmsp.telemetry.Average { whole:2,remainder:10,divisor:11 })
+    assert data[0].num("max_receipt_lag_secs") == 3
+}
+
+test "rates remain exact when a reset lets the weighted numerator exceed one u64" {
+    let t = trend_setup()
+    let site = site_fixture(mut t,"","mill")?
+    let id = trend_enroll(mut t,site,"COUNTER")?
+    let _ = trend_sample(mut t,id,1,.Some(0))?
+    let _ = trend_sample(mut t,id,2,.Some(std.u64.MAX))?
+    let _ = trend_sample(mut t,id,3,.Some(0))?
+    let _ = trend_sample(mut t,id,5,.Some(std.u64.MAX))?
+    let q = trend_filter(id)
+    q.number("since",TREND_ORIGIN+5)
+    let page = scoped_call(mut t,"GetPerformanceHistory",q)?
+    let row = page.items("buckets")[0]
+    let stats = row.read<openmsp.telemetry.Window>("stats")?
+    assert row.num("first_observed_at") == TREND_ORIGIN+1 && !page.flag("truncated")
+    assert stats.readings == 2 && stats.baselines == 1 && stats.discontinuities == 1
+    assert stats.mean == .Some(openmsp.telemetry.Average { whole:std.u64.MAX/3*2,remainder:0,divisor:3 })
+}
+
+test "a gap, several site resumes and overlapping UTC buckets never combine collection epochs" {
+    let t = trend_setup()
+    let site = site_fixture(mut t,"","north")?
+    let id = trend_enroll(mut t,site,"COUNTER",120)?
+    let _ = trend_sample(mut t,id,3,.Some(1))?
+    let _ = trend_sample(mut t,id,9,.Some(19))?
+    for _ in 0..2 {
+        t.now += 1
+        change_site_state(mut t,site,"SUSPENDED")?
+        t.now += 1
+        change_site_state(mut t,site,"ACTIVE")?
+    }
+    let before = trend_read(mut t,id)?
+    assert before.num("collection_epoch") == TREND_ORIGIN+13
+    let _ = trend_sample(mut t,id,54,.Some(559))?
+    let _ = trend_sample(mut t,id,59,.Some(574))?
+    let rows = trend_read(mut t,id)?.items("buckets")
+    assert rows.len() == 2 && rows[0].num("starts_at") == rows[1].num("starts_at")
+    assert rows[0].num("collection_epoch") == TREND_ORIGIN+13 && rows[1].num("collection_epoch") == 0
+    assert rows[0].flag("epoch_changed") && rows[0].num("max_observation_gap_secs") == 45
+    let now = rows[0].read<openmsp.telemetry.Window>("stats")?
+    assert now.samples == 2 && now.baselines == 1 && now.readings == 1
+    assert now.mean == .Some(openmsp.telemetry.Average { whole:3,remainder:0,divisor:5 })
+}

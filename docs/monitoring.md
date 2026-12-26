@@ -36,6 +36,8 @@ Send `RegisterMonitor` after replacing the site ID and actor. This example measu
 
 Save `monitor.id` and `monitor.version`. A profile contains 1–16 distinct lowercase metric slugs. The interval is 1–86,400 seconds. Each metric's freshness period must exceed the interval. Set `AVAILABILITY` for a failure signal and `PERFORMANCE` for a degraded condition. Both require thresholds. Use `INFORMATIONAL` without a threshold for a chart alone. `PUSH` accepts measurements from the assigned actor. A `POLL` profile rejects pushes and needs a separately configured polling worker. Registration alone contacts no peer.
 
+To retain trends beyond the raw sample limit, enable [performance summaries](performance-history.md) in the profile. Every measurement can retain a bounded set of UTC segments. Counter rates keep the full elapsed time between valid observations.
+
 ## Send a complete reading
 
 Use `RecordMonitorSnapshot` as the enrolled collector. Substitute the ID, version and the actual Unix observation second. Omit the idempotency key. Identical retained readings replay without a second write. Each accepted snapshot updates all measures atomically. If any member fails, none advance.

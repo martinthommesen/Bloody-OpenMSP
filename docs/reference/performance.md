@@ -8,7 +8,7 @@ Use the [monitoring guide](../monitoring.md) to choose a profile. The [metric en
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Choose a unique `code`, `name`, `site_id`, resource identity in `resource_uri` and the exact collector `source_actor`. Provide the typed `profile` described in [Monitoring](../monitoring.md). Returns an enabled `monitor` with an ID and revision.
+Choose a unique `code`, `name`, `site_id`, resource identity in `resource_uri` and the exact collector `source_actor`. Provide the typed `profile` described in [Monitoring](../monitoring.md). Returns an enabled `monitor` with an ID and revision. Optional `profile.summary` takes `bucket_secs` and `bucket_limit`. The [retention policy](../performance-history.md#choose-a-retention-policy) limits the interval, segment count and total slots per revision.
 
 ## UpdateMonitor
 
@@ -38,7 +38,9 @@ Only the bound source actor can submit a push. Supply `monitor_id`, `expected_ve
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `monitor_id` and `metric_key`. Optional `profile_version` selects a historical policy and `since` sets an inclusive lower bound in Unix seconds. Read a page of `points` with the `policy` and the `window` summary across matching retained points. Restricted to operators and administrators.
+Supply `monitor_id` and `metric_key`. Optional `profile_version` selects a historical policy and `since` sets an inclusive lower bound in Unix seconds. The default `view` is `RAW`. It returns a page of `points` with the `policy` and the `window` summary across matching retained points. Restricted to operators and administrators.
+
+Use `view` set to `SUMMARY` on a revision with an enabled summary policy to read newest-first `buckets`. Each bucket retains its complete segment if its last acquisition is at or after `since`. The result includes the summary policy, collection timing, site status, profile revision and truncation information. See [response semantics](../performance-history.md#read-the-api).
 
 ## ListMonitorAlerts
 
