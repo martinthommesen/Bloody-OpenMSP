@@ -16,6 +16,30 @@ When another connection holds the store, the [database adapter](../adapters/data
 
 [Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter reads the clock and the directory. It rejects a missing or expired assignment before opening company data. The [assignment check](../domains/operator_assignments/access.blood) matches that period to the original company approval before loading time zones or retry pages. The same assignment binds the [retry fingerprint](../kernel/receipts.blood). A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
 
+## Module boundaries
+
+When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and the [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate a delivery without depending on sockets.
+
+Use the same approach for other changes. Put the decision where both callers can use it and keep effects with the adapter that performs them.
+
+| Change | Where to start |
+| --- | --- |
+| Connect the executable, listeners or browser | [CLI](../main.blood) and [gateway](../gateway/). Adapters never call the workspace or executable. |
+| Call OpenMSP as a user or scheduled worker | [Workspace](../workspace/) and [worker](../worker/) call [adapters](../adapters/). Neither imports the other. |
+| Coordinate several domains or replay a command | [Application](../application/) orchestrates [domains](../domains/) on the transaction supplied by the adapter. Domains use the [kernel](../kernel/) and pure [transport policy](../transport/policy/). |
+| Accept a connection or budget a request | [Transport](../transport/) uses [admission](../transport/admission/) and policy. Admission only needs policy. |
+| Share primitives, settings or counters | Keep the kernel, transport policy and [observability](../observability/) independent of other project layers. |
+
+Run the [layer check](../.agents/skills/review-architecture/layers.blood) at the checkout root after [setup](development.md).
+
+```sh
+blood run .agents/skills/review-architecture/layers.blood
+```
+
+The check reads `blood map --deps --limit 40000 --json`. A failure such as `domains/deliveries -> transport (2)` identifies the caller directory, the dependency and the number of references. Follow the symbols with `blood show --callers`. A new top-level directory needs a layer decision. Nested directories normally inherit their parent's rules. A missing, truncated or unrecognized map fails the check.
+
+The [model](../.agents/skills/review-architecture/layers_model.blood) checks 338 states and 9,126 transitions across 13 caller and target groups, including package dependencies, with both path separators. It rejects upward and cyclic calls between groups. The map cannot tell who owns a JSON field, whether two modules within a group belong together or which implementation an effect will use. Review these separately.
+
 ## Which records move together?
 
 Each tenant has a separate active SQLite row and [sealed journal segments](#journal-segments). The reserved `_provider` row holds the tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory. A command can touch more than one partition.
