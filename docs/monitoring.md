@@ -149,3 +149,38 @@ In a disposable Linux loopback run with Blood 0.0.23 and the v10 store, one work
 | 100 | 38.593 | 0.551 |
 
 The same development binary handled both paths. Times include the server process for each three-round run. At 100 monitors both stores reopened with 1,319 verified journal entries, matching alert counts, healthy final site status and the expected history lengths on the first and last monitors. This is a single synthetic comparison. It gives no capacity guarantee for WAN polling, active case creation, large existing stores or sustained operation.
+## Settle a poll sweep
+
+Use [ClaimMonitorSweep](reference/performance.md#claimmonitorsweep) to reserve several due sources in one transaction. Only the enrolled worker may claim them. Use a private list of approved endpoints. Send each request to the corresponding peer without forwarding the lease.
+
+```json
+{
+  "monitors": [
+    {"id": "REPLACE-WITH-PRIMARY", "version": 1},
+    {"id": "REPLACE-WITH-STANDBY", "version": 1}
+  ],
+  "limit": 2
+}
+```
+
+Read `tasks` from this response. Earlier deadlines take precedence. Ties keep the order of your list. A worker can claim only a due, enabled poll source at its exact revision. New claims also respect active single-poll leases. Each reservation expires after 45 seconds.
+
+Use [ReportMonitorSweep](reference/performance.md#reportmonitorsweep) with the actual observations. Retain each source's own measurement second. Report connection errors explicitly. For example, if a declared primary feed is healthy and the standby peer fails to reply, replace all placeholders and the synthetic time below.
+
+```json
+{
+  "reports": [
+    {"monitor_id": "REPLACE-WITH-PRIMARY", "expected_version": 1, "lease": "REPLACE-WITH-FIRST-LEASE",
+     "observed_at": 1800000000, "values": {"ready": {"value": 1}}},
+    {"monitor_id": "REPLACE-WITH-STANDBY", "expected_version": 1, "lease": "REPLACE-WITH-SECOND-LEASE",
+     "failure": "TRANSPORT"}
+  ]
+}
+```
+
+- Check every `results` item in request order. `COLLECTED` advances history. `DUPLICATE` ends the reservation without refreshing the last measurement. `FAILED` schedules a retry with the poll's backoff policy. `DENIED` leaves the reservation and its evidence untouched.
+- A wrong actor, changed revision or expired lease cannot suppress other valid reports. An invalid sample under a valid lease records `UNREADABLE` without applying any of its metrics. A malformed envelope or duplicate monitor aborts the entire request. Correct it before expiry.
+- The server processes samples in time order. It evaluates service impacts once per measurement second within the same sweep. A simultaneous change of carrier can preserve connectivity. If the primary failed earlier than the standby recovered, the interruption remains visible. Separate submissions are independent and cannot undo a previously recorded outage.
+- If a reply is lost, inspect the source status and history. A second report cannot spend the same lease again. The deployment's worker profile controls all peer locations and credentials.
+
+Run `blood test tests/monitoring tests/state/monitoring tests/state/collector.blood --engine native` with a disposable test environment.
