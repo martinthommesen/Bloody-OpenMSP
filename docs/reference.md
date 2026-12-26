@@ -23,6 +23,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Collect measurements, inspect equipment health or acknowledge alerts | [Monitoring and performance](reference/performance.md) |
 | Compare installed equipment with enrolled reports | [Inventory observations and reconciliation](reference/inventory.md) |
 | Compare independent monitoring streams and review their evidence | [Parallel monitoring](reference/shadow.md) |
+| Check support coverage and sign off a site | [Site readiness](reference/readiness.md) |
 
 ## Read an entry
 

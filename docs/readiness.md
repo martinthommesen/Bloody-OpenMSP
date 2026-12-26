@@ -1,0 +1,60 @@
+# Hand a site to support
+
+A company has installed two cold rooms. Both appear in the [equipment inventory](inventory.md), and the provider has checked the alarm signals. A new responder must know where to find the recovery procedure. The company must be able to check the scope of support and decline it. Only after those steps can the site become ready for support.
+
+## Prepare the handover
+
+1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Choose a minimum of 1 to 256 available members. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
+2. Publish a company-local [runbook](knowledge.md) with `MSP_INTERNAL` visibility. Keep internal recovery steps in the runbook. Write a short customer-facing summary with contact instructions.
+3. Verify the equipment at the site. Every installed unit must be in service, mapped and freshly observed. Check every enabled source and resolve every open discrepancy. Changing the submitted list cannot exclude equipment at the site.
+4. Select up to 128 critical [monitors](monitoring.md) at the same site. At least one is required at a site with no installed assets. Choose monitors with an operational signal. A chart-only or stale reading cannot establish that service works.
+5. As a provider operator, owner or company administrator, run [CheckSiteReadiness](reference/readiness.md#checksitereadiness). Replace each identifier below with the one returned by its command. For a revision use the current `readiness.version` from `GetSiteReadiness`. Use 0 before the first submission.
+
+```json
+{
+  "tenant_id": "acme",
+  "site_id": "site-id",
+  "expected_version": 0,
+  "support_summary": "Contact the operations desk to report an alarm at the receiving dock.",
+  "config": {
+    "team_id": "dispatch-team-id",
+    "runbook_id": "local-runbook-id",
+    "minimum_responders": 2,
+    "monitor_ids": ["cooler-signal-id"]
+  }
+}
+```
+
+Check the returned `blockers`. A preview writes nothing. Send the same input with a fresh `idempotency_key` to [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness). The server checks again and records a proposal only if every requirement is met. A pending or accepted handover must be explicitly withdrawn before resubmission. This keeps an operator from cancelling customer acceptance just by submitting another plan. Previewing a revision leaves the existing decision intact.
+
+## Review as the customer
+
+A different person must sign off. Use a company administrator or a client or requester with active `VIEW` and `SIGN_OFF` [rights at the site](sites.md). An owner or operator acting for the provider cannot accept on the customer's behalf. The same person cannot accept their own submission using a different role.
+
+1. Read [GetSiteReadiness](reference/readiness.md#getsitereadiness). Check the support summary, installed asset count and service signals. Inspect the site inventory through [ListAssets](reference/assets.md#listassets) and health through [GetSiteHealth](reference/performance.md#getsitehealth). The customer view omits raw source reports, staff identities and internal procedures.
+2. Send [DecideSiteReadiness](reference/readiness.md#decidesitereadiness) with the version and review token. Give a reason and an opaque evidence reference. The server rechecks access, the proposal and its current evidence in one transaction. Rejection preserves the evidence and requires a new submission.
+3. Confirm that the latest `GetSiteReadiness` returns `ready` as true. A retry receipt describes a prior action. It cannot establish current readiness.
+
+```json
+{
+  "tenant_id": "acme",
+  "site_id": "site-id",
+  "expected_version": 1,
+  "review_token": "copy-from-the-proposal",
+  "decision": "APPROVE",
+  "reason": "Checked equipment, monitoring and contact procedures",
+  "evidence_reference": "site-acceptance/47",
+  "idempotency_key": "dock-approval-47"
+}
+```
+
+A new approval creates a distinct internal acceptance ID. This lets staff follow an approved scope across inventory events. The signed-off record identifies an authenticated business decision. It does not supply a legally certified digital signature. Keep the referenced document in the approved record system.
+
+## Maintain support
+
+- `UNPREPARED` means no submission exists or this is a preview. `AWAITING_SIGN_OFF` requires an independent customer decision. Only `READY` permits use as a current handover.
+- `BLOCKED` means that evidence or a binding changed. Restore fresh observations or minimum staffing and check again. A new site address or time zone, site reactivation, changed source or manifest, revised runbook or selected monitor revision needs a new proposal. Changing a department or rotating staff while retaining sufficient coverage leaves the decision intact.
+- `REJECTED` and `WITHDRAWN` stop the handover. Use [WithdrawSiteReadiness](reference/readiness.md#withdrawsitereadiness) to withdraw a pending or signed-off handover with its current version and a reason. This retains the original decision, history and evidence.
+- After sign-off a failure in a selected monitor calls for support. The failure does not invalidate the agreement to provide it. Evaluate health, impact and entitlements independently. A technical readiness result alone grants no new customer entitlement and sends no notification.
+
+Use [ListReadinessHistory](reference/readiness.md#listreadinesshistory) as staff to inspect the recorded actors, revisions and exact evidence references at each decision. Staff can inspect `evidence.signals` for the health, observation times, units, readings and threshold states evaluated at submission and decision. The snapshots survive rotation of monitor history. New samples change the live assessment without rewriting the signed record. Run `blood test tests/readiness tests/state/readiness --engine native` for [the verification scopes](verification.md).
