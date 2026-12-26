@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WindowEffectsModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScheduledEffect { Sid, Monitored, TargetedFreeze, CompanyFreeze }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScheduledInstant { Before, Start, Last, Cancelled, End }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScheduledSubject { Same, Alias, Other }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EffectCase {
+    priv effect: ScheduledEffect = .Sid
+    priv instant: ScheduledInstant = .Before
+    priv subject: ScheduledSubject = .Same
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EffectAxis { Set(ScheduledEffect), At(ScheduledInstant), Observe(ScheduledSubject) }
+
+impl verify.Named<EffectAxis> for WindowEffectsModel {
+    fn action_name(_m: Self,a: EffectAxis) -> str { std.text.show(a) }
+}
+
+priv fn exercise_window(mut t: Tx,s: EffectCase) fails { Fault } {
+    let site = site_fixture(mut t,"","building")?
+    let profile = monitor_definition(site,"battery","DECLARED")?
+    profile.set("resource_uri","sid:database")
+    let id = scoped_call(mut t,"RegisterMonitor",profile)?.child("monitor").require("id")?
+    let _ = apply_mapping(mut t,"sid:database")?
+    let intent = planned_repair(t,id)
+    if s.effect is .TargetedFreeze | .CompanyFreeze { intent.set("window_kind","CHANGE_FREEZE") }
+    if s.effect is .Sid | .CompanyFreeze { intent.remove("monitored_resources") }
+    if s.effect == .Sid { intent.put<Vec<str>>("affected_sid_uris",["db-alias"]) }
+    if s.effect == .CompanyFreeze { intent.toggle("tenant_wide",true) }
+    let saved = book_repair(mut t,intent)?.child("maintenance_window")
+    let offset: u64 = match s.instant {
+        .Before => 29
+        .Start => 30
+        .Last => 59
+        .Cancelled => 31
+        .End => 60
+    }
+    t.now += offset
+    if s.instant == .Cancelled { let _ = scoped_call(mut t,"CancelMaintenanceWindow",window_cancellation(saved))? }
+}
+
+priv fn same_window_effect(s: EffectCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    exercise_window(mut t,s)?
+    let target = match s.subject { .Same => "sid:database", .Alias => "db-alias", .Other => "sid:other" }
+    let now = s.instant is .Start | .Last
+    let matching = s.subject != .Other
+    let mute = now && matching && (s.effect is .Sid | .Monitored)
+    let review = now && (s.effect == .CompanyFreeze || (s.effect == .TargetedFreeze && matching))
+    let policy = PolicyDecision { effective_tier:.Autonomous,risk:.Mutation }
+    inspect_impact(t,mut policy,Governance {},[target.clone()])?
+    if policy.review_reasons.contains("change_freeze") != review { return false }
+    let index = service_maintenance(t)?
+    if index.active.contains(canonical(t,target)) != mute { return false }
+    let result = commit_test(mut t,.IngestAlarm,disk_issue(target,"power"))?
+    result.flag("suppressed_by_maintenance") == mute && result.text("correlated_work_item_id").is_empty() == mute
+}
+
+impl verify.Model<EffectCase,EffectAxis> for WindowEffectsModel {
+    fn init(_m: Self,mut out: Vec<EffectCase>) { out.push(EffectCase {}) }
+    fn actions(_m: Self,_s: EffectCase,mut out: Vec<EffectAxis>) {
+        for effect in ScheduledEffect.values() { out.push(.Set(effect)) }
+        for instant in ScheduledInstant.values() { out.push(.At(instant)) }
+        for subject in ScheduledSubject.values() { out.push(.Observe(subject)) }
+    }
+    fn step(_m: Self,s: EffectCase,a: EffectAxis) -> Option<EffectCase> {
+        let next = s
+        match a {
+            .Set(effect) => next.effect = effect
+            .At(instant) => next.instant = instant
+            .Observe(subject) => next.subject = subject
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: EffectCase,mut errors: Vec<verify.FailureId>) {
+        if !(same_window_effect(s) ?? false) {
+            errors.push(verify.FailureId.invariant("maintenance consumers agree",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: alarms, monitored service evidence and policy review observe the same boundaries and aliases" {
+    let spec = verify.spec<WindowEffectsModel,EffectCase,EffectAxis>(WindowEffectsModel {})
+    let run = spec.try_explore(.{ name:"MaintenanceEffects",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 720
+}

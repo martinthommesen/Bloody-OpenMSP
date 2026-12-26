@@ -1,0 +1,82 @@
+namespace openmsp
+
+/// Bind matching monitors rather than samples. A change to a measurement
+/// must not invalidate an otherwise identical review every poll cycle.
+priv fn matching_window_monitors(t: Tx,targets: Vec<str>,all: bool) -> Vec<Doc> fails { Fault } {
+    let rows: Vec<Doc> = []
+    for monitor in t.all("monitor") {
+        let uri = canonical(t,monitor.require("resource_uri")?)
+        if !all && !targets.contains(uri) { continue }
+        let site = t.get("site",monitor.require("site_id")?)?
+        let info = monitor.only("id version name site_id enabled")
+        info.set("resource_uri",uri)
+        info.set("site_name",site.require("name")?)
+        info.number("site_version",site.read<u64>("version")?)
+        info.set("site_status",site.require("status")?)
+        rows.push(info)
+    }
+    rows.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    rows
+}
+
+priv fn intersects_scope(row: Doc,resources: Set<str>) -> bool fails { Fault } {
+    if row.flag("tenant_wide") { return true }
+    for target in window_targets(row)? {
+        if resources.contains(target) { return true }
+    }
+    false
+}
+
+priv fn overlapping_windows(t: Tx,row: Doc,targets: Vec<str>) -> Vec<Doc> fails { Fault } {
+    let opens = row.time("starts_at")?
+    let closes = row.time("ends_at")?
+    let rows: Vec<Doc> = []
+    let scope = Set.new<str>()
+    for uri in targets { let _ = scope.insert(uri.clone()) }
+    for other in t.all("window") {
+        if other.has("cancelled_at") || other.text("id") == row.text("id") { continue }
+        if other.time("ends_at")? <= opens || other.time("starts_at")? >= closes { continue }
+        if !row.flag("tenant_wide") && !intersects_scope(other,scope)? { continue }
+        rows.push(other.only("id version title starts_at ends_at window_kind tenant_wide"))
+    }
+    rows.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    rows
+}
+
+/// Sign all identities and revisions, then bound the displayed examples.
+/// Recomputing under the write transaction prevents stale scope approval.
+priv fn window_review(t: Tx,row: Doc,at: u64) -> Doc fails { Fault } {
+    let targets = window_targets(row)?
+    let matches = matching_window_monitors(t,targets,row.flag("tenant_wide"))?
+    let overlaps = overlapping_windows(t,row,targets)?
+    let signed = row.only("id version title starts_at ends_at window_kind tenant_wide affected_sid_uris monitored_resources")
+    signed.number("reviewed_at",at)
+    signed.put("resource_uris",targets)
+    signed.put("monitors",matches)
+    signed.put("overlaps",overlaps)
+    let token = site_decision_token(t,"maintenance-scope-v1",signed)
+    let view = signed
+    view.set("review_token",token)
+    view.number("expires_at",at+WINDOW_PREVIEW_SECS)
+    view.number("monitor_count",matches.len())
+    view.number("overlap_count",overlaps.len())
+    view.put("monitors",matches.slice(0,std.num.min(matches.len(),MAX_WINDOW_TARGETS)))
+    view.put("overlaps",overlaps.slice(0,std.num.min(overlaps.len(),MAX_WINDOW_TARGETS)))
+    view
+}
+
+priv fn review_window(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let at = reviewed_window_at(t,q)?
+    let row = window_intent(t,q,at)?
+    let plan = window_review(t,row,at)?
+    if t.op == .PreviewMaintenanceWindow { return field("review",plan) }
+    let approval = q.require("review_token")?
+    if !std.crypto.ct_eq(approval,plan.require("review_token")?) {
+        fail conflict("The reviewed targets, window or overlaps changed. Preview again.")
+    }
+    let broad = if q.has("confirm_tenant_wide") { q.read<bool>("confirm_tenant_wide")? } else { false }
+    if broad != row.flag("tenant_wide") { fail invalid("Confirm company scope only for a company-wide freeze.") }
+    row.set("reviewed_by",t.who.actor)
+    row.number("reviewed_at",at)
+    save_window(mut t,row)?
+}

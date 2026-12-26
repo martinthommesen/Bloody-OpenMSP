@@ -1,0 +1,137 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WindowReviewModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BookingScope { Alarm, Monitor, Company }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BookingChange {
+    Unchanged, WrongActor, DifferentRole, ChangedTitle, NoToken, Timeout, ReversedClock,
+    NewOverlap, Adjacent, WrongWidth, NewMonitor, Reconfigured, SitePaused, StaleVersion
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct BookingState {
+    priv scope: BookingScope = .Alarm
+    priv edit: bool = false
+    priv change: BookingChange = .Unchanged
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BookingAction { Target(BookingScope), Toggle, Disturb(BookingChange) }
+
+impl verify.Named<BookingAction> for WindowReviewModel {
+    fn action_name(_m: Self,a: BookingAction) -> str { std.text.show(a) }
+}
+
+priv fn booking_draft(t: Tx,id: str,scope: BookingScope) -> Doc {
+    let draft = planned_repair(t,id)
+    draft.number("starts_at",t.now+700)
+    draft.number("ends_at",t.now+900)
+    if scope != .Monitor { draft.remove("monitored_resources") }
+    match scope {
+        .Alarm => draft.put<Vec<str>>("affected_sid_uris",["sid:lamp"])
+        .Monitor => {}
+        .Company => {
+            draft.set("window_kind","CHANGE_FREEZE")
+            draft.toggle("tenant_wide",true)
+        }
+    }
+    draft
+}
+
+priv fn disturb_booking(mut t: Tx,mut q: Doc,s: BookingState,site: str,id: str) fails { Fault } {
+    match s.change {
+        .Unchanged => {}
+        .WrongActor => t.who.actor = "unrelated"
+        .DifferentRole => t.who.role = .Operator
+        .ChangedTitle => q.set("title","Different objective")
+        .NoToken => q.remove("review_token")
+        .Timeout => t.now += 600
+        .ReversedClock => t.now -= 1
+        .NewOverlap | .Adjacent => {
+            let extra = booking_draft(t,id,.Company)
+            if s.change == .Adjacent {
+                extra.number("starts_at",t.now+900)
+                extra.number("ends_at",t.now+920)
+            }
+            let _ = book_repair(mut t,extra)?
+        }
+        .WrongWidth => q.toggle("confirm_tenant_wide",s.scope != .Company)
+        .NewMonitor => { let _ = demo_monitor(mut t,site,"unrelated")? }
+        .Reconfigured => {
+            let update = field("monitor_id",id)
+            update.number("expected_version",1)
+            update.set("name","Revised profile")
+            update.set("reason","Calibration")
+            let _ = scoped_call(mut t,"UpdateMonitor",update)?
+        }
+        .SitePaused => map_suspend(mut t,site,true)?
+        .StaleVersion => q.number("expected_version",2)
+    }
+}
+
+priv fn may_book(s: BookingState) -> bool {
+    match s.change {
+        .Unchanged | .Adjacent => true
+        .NewMonitor => s.scope != .Company
+        .Reconfigured | .SitePaused => s.scope == .Alarm
+        .WrongActor | .DifferentRole | .ChangedTitle | .NoToken | .Timeout | .ReversedClock |
+            .NewOverlap | .WrongWidth | .StaleVersion => false
+    }
+}
+
+priv fn check_booking(s: BookingState) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = demo_monitor(mut t,site,"probe")?
+    let draft = booking_draft(t,id,s.scope)
+    if s.edit {
+        let initial = book_repair(mut t,draft)?.child("maintenance_window")
+        draft.merge(window_revision(initial),"maintenance_window_id expected_version")
+        draft.set("title","Second attempt")
+    }
+    let q = reviewed_repair(mut t,draft)?
+    disturb_booking(mut t,mut q,s,site,id)?
+    let before = std.json.encode(t.data)
+    let seq = t.seq()
+    let result = try scoped_call(mut t,"UpsertMaintenanceWindow",q)
+    if !may_book(s) { return result.is_err() && before == std.json.encode(t.data) }
+    let .Ok(saved) = result else { return false }
+    let stored = saved.child("maintenance_window")
+    let version = if s.edit { 2u64 } else { 1u64 }
+    t.seq() == seq+1 && stored.num("version") == version &&
+        stored.flag("tenant_wide") == (s.scope == .Company) && stored.text("title") == q.text("title")
+}
+
+impl verify.Model<BookingState,BookingAction> for WindowReviewModel {
+    fn init(_m: Self,mut out: Vec<BookingState>) { out.push(BookingState {}) }
+    fn actions(_m: Self,_s: BookingState,mut out: Vec<BookingAction>) {
+        out.push(.Toggle)
+        for scope in BookingScope.values() { out.push(.Target(scope)) }
+        for event in BookingChange.values() { out.push(.Disturb(event)) }
+    }
+    fn step(_m: Self,s: BookingState,a: BookingAction) -> Option<BookingState> {
+        let next = s
+        match a {
+            .Target(scope) => next.scope = scope
+            .Toggle => next.edit = !s.edit
+            .Disturb(event) => next.change = event
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: BookingState,mut errors: Vec<verify.FailureId>) {
+        if !(check_booking(s) ?? false) {
+            errors.push(verify.FailureId.invariant("approved resource scope",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: maintenance creates and edits keep exact reviewer, scope, revisions, deadline and overlaps" {
+    let spec = verify.spec<WindowReviewModel,BookingState,BookingAction>(WindowReviewModel {})
+    let run = spec.try_explore(.{ name:"WindowReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 84 && run.space.generated_edges() == 1512
+}
