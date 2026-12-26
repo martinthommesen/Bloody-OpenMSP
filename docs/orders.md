@@ -101,7 +101,9 @@ Only an administrator independent of the dispatching worker can submit `Reconcil
 
 Enter a visible reference and reason, each on one line without surrounding whitespace. After a delayed reply, cite an independent record. Copying the provider's earlier reference and changing only Unicode spacing, soft hyphens or zero-width marks will fail. The service preserves the submitted spelling. It cannot establish whether a cited record is authentic. Check it before recording a decision.
 
-Leave uncertain effects under review. A confirmed result waits for the next worker pass before publication. An applied role grant requires the observed requester and expiry. A mismatch starts reversal. A restored service keeps its creation time, prior ownership and inputs. It advances the revision and uses the provider reference from the reversal receipt.
+Leave uncertain effects under review. A confirmed result waits for the next worker pass before publication. An applied role grant requires the observed requester and expiry. A mismatch starts reversal. A restored service keeps its creation time, identity, prior ownership and accepted inputs. The next provider operation uses the reference from the successful reversal receipt.
+
+For a partial modification or deletion, the service stays at its previous revision during recovery. Publishing the reversal advances that revision once, even when the public attributes look unchanged. If the reserved service has changed locally, publication stops with the order still reserved. Inspect the order journal and the current service before proceeding. Replaying the same valid receipt never publishes twice.
 
 If the original change was fully published and reversal was refused, the journal can offer `reverse_or_retain`. An administrator who confirmed the original effect remains may submit a rejected reversal receipt with `retain_applied: true`. This ends recovery immediately as `COMPENSATION_FAILED` and releases the reservations. The original effect remains visible. A partial effect cannot be retained.
 
