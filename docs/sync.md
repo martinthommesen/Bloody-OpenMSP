@@ -27,6 +27,8 @@ Access checks take precedence over cursor checks. An authorized resume needs one
 
 The same [live service timers](deadlines.md) feed work detail, snapshots and service health. A service has current SLA risk if visible, nonterminal work impacting it has a warned or breached timer without completion. A response that met its deadline retains its warning history and stops contributing risk. An outstanding second target can still keep the service at risk. Current risk and active alarms each cause a `DEGRADED` state.
 
+Use `cfs_uri` to identify the service in each health replacement. The server resolves the tenant's current aliases when reading visible tickets. For example, if `sid:portal-login` names `sid:login`, a ticket referencing either or both contributes risk to the single `sid:login` row. The ticket keeps its original `impacted_cfs_uris`. This lookup leaves `active_alarm_count` and unrelated services unchanged.
+
 ## Implementation and limits
 
 [Cursor validation](../domains/sync/cursor.blood) authenticates a cursor with the existing tenant signing primitive, the principal, the store epoch and the journal hash at its watermark. No additional state is written. The client must retain its cursor and rows together. The server cannot remotely erase a client's memory. A valid signature cannot prove that a restored store is the latest one.
