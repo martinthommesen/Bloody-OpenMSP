@@ -58,12 +58,12 @@ Read [the local execution model](docs/architecture.md) and [security guidance](S
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
 | What demonstrates the behavior? | [Scenario tests](tests/) and colocated Blood tests |
 
-Use `blood map --outline --all domains/work.blood` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
+Use `blood map --outline --sig domains/work.blood` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
 
 ## Review guidelines
 
 - Review the diff against its base, including callers and tests. Report concrete regressions introduced by the change. Name the affected actor, triggering input, failing invariant and observable result. Anchor the comment to the smallest relevant changed lines. Separate verified defects from open questions.
-- Check reachability through the public route. A passing helper test can miss a misspelled method, wrong domain, wrong access class or missing write flag.
+- Check reachability through the public route. A passing helper test can miss a misspelled method, wrong domain, wrong access class or unsafe retry policy. A `no_receipt` command still writes. Check `write` and `retry` in `methods --json`.
 - Follow every write, including secondary effects. Check stale versions, conflicting retries, partial failure, repeated delivery and restart. An error after a secondary write must leave the persisted state unchanged. Verify the tenant that owns each event, timer, receipt and outbox record.
 - Check boundary instants, expiry, calendar changes, repeated and skipped local times, empty collections, missing fields and the largest accepted values. Verify visibility on lists, detail views, snapshots, deltas and downloads.
 - Apply [SECURITY.md](SECURITY.md) to authorization, data flow, configuration, storage and dependency changes. Prioritize tenant separation, data loss, irreversible external effects and incorrect operational decisions over cosmetics.
