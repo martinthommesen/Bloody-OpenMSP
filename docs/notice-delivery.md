@@ -29,7 +29,7 @@ An active service may reserve up to 16 distinct destinations across active and p
 
 ## Receive the event
 
-The worker sends a structured CloudEvents 1.0 JSON envelope over [mutually authenticated TLS](transport.md). Validate the [worker headers](worker.md#event-contract) including the optional signature against the original body. Record the event ID with its source before returning a 2xx response. Repeat delivery after a lost reply is possible. Use the delivery ID to deduplicate retries to a single destination.
+The worker sends a structured [CloudEvents 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md) envelope with `Content-Type: application/cloudevents+json` over [mutually authenticated TLS](transport.md). Validate the [worker headers](worker.md#event-contract) including the optional signature against the original body. Record the event ID with its source before returning a 2xx response. Repeat delivery after a lost reply is possible. Use the delivery ID to deduplicate retries to a single destination.
 
 ```json
 {
