@@ -42,7 +42,25 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 | `OPENMSP_TOKEN` | `request` | Required bearer credential provisioned on the gateway. |
 | `OPENMSP_WORKER_KEY_*` | `worker`, `edge` | Per-peer secrets selected by the deployment profile. Use a separate gateway credential for an edge process. See [destination approval](worker.md#approve-a-destination). |
 
-Each [principal](../kernel/access.blood) has a nonempty `actor`, a `role` and a `tenant`. Use `*` for an owner and a lowercase tenant slug for every other static role. Generate separate random keys. The [binding parser](../adapters/remote.blood) accepts bearer strings of 24 to 1,024 bytes using ASCII letters, digits and `_-.~+/=`. The `scim.` prefix and SCIM role are reserved for [directory provisioning](protocols.md). An invalid binding prevents startup.
+## Bind an identity
+
+Each entry in `OPENMSP_KEYS` maps a separate random bearer key to a [principal](../kernel/access.blood). Choose a stable, nonempty `actor` for the person or worker, then set `role` and `tenant` together.
+
+| Role | Required `tenant` binding | Company selection |
+| --- | --- | --- |
+| `owner` | `*` | Select a company explicitly for each company command. |
+| `provider_operator` | `_provider` | Obtain an [approved shift](administration.md#assign-a-provider-operator) and specify one of its companies as `tenant_id`. |
+| `admin`, `operator`, `client`, `requester`, `auditor`, `worker`, `edge` | The company's lowercase slug | These identities can act only within the bound company. |
+
+For example, a trusted shared responder's entry has the following value. Keep the generated key outside source control.
+
+```json
+{"actor":"responder-28","role":"provider_operator","tenant":"_provider"}
+```
+
+The binding alone grants no company access. After sign-in, check [ListAuthorizedTenants](reference/organization.md#listauthorizedtenants) for active shifts, then [GetSupportAccess](reference/organization.md#getsupportaccess) for the selected company. A shared responder can handle work during the shift. Administration, raw ingestion and billing require separately authorized roles.
+
+Generate separate random keys. The [binding parser](../adapters/remote.blood) accepts bearer strings of 24 to 1,024 bytes using ASCII letters, digits and `_-.~+/=`. The `scim.` prefix and SCIM role are reserved for [directory provisioning](protocols.md). An invalid binding prevents startup.
 
 ## Check readiness
 

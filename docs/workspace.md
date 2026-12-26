@@ -141,7 +141,8 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 | --- | --- |
 | Owner | Select or create an organization. The wildcard binding is exclusive to this role. |
 | Admin | Work queue, sites and organization management, including audit and integrations |
-| Operator | Work queue, service operations, raw alerts, monitoring, inventory, impact response and support |
+| Operator | Work queue, service operations, raw alerts, monitoring, inventory, impact response and support in one company |
+| Provider operator | [Assigned companies](administration.md#assign-a-provider-operator), then the selected company's work queue or overview during an approved shift. Follow [Ticket access](actions.md#temporary-support-access) if the company requires it. |
 | Client | Company overview, shared work, authorized sites, guided help, catalog, knowledge, approvals and paging for visible work. Raw equipment alarms and provider notes stay private. |
 | Requester | Own requests, authorized sites, guided help, available catalog offerings and public knowledge |
 | Auditor | Read-only audit history, batch proofs and monthly statements |
@@ -149,7 +150,7 @@ Each login gets a fresh handle, a separate submission token and a fixed expiry. 
 
 ## Manage an organization
 
-Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the two-role demo and command contracts.
+Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the demo walkthrough and command contracts.
 
 ## Trace one action
 

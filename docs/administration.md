@@ -45,7 +45,7 @@ The [portal settings](../workspace/administration/branding.blood) and [automatio
 
 ## Assign a provider operator
 
-Use a company-bound `operator` for a responder working for one company. For a shared service desk, give each person a trusted credential with role `provider_operator`, tenant `_provider` and a stable, unique actor ID. The credential alone grants no customer access. Reserve the wildcard for the provider owner. Never share a credential across responders.
+Use a company-bound `operator` for a responder working for one company. For a shared service desk, give each person a [separate credential](runtime.md#bind-an-identity) with role `provider_operator`, tenant `_provider` and a stable, unique actor ID. The credential alone grants no customer access. Reserve the wildcard for the provider owner. Never share a credential across responders.
 
 Open **Directory → Operator assignments** as the owner or a company administrator. Search for an operator and filter by status to find a shift. Open it to compare the period, proposer, reasons and recorded decision.
 
