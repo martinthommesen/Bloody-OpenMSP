@@ -4,6 +4,21 @@ namespace openmsp
 @std.Json(rename_all:"SCREAMING_SNAKE_CASE")
 pub enum PolicyOutcome { AllowAuto, RequireHumanApproval, Deny }
 
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all:"snake_case")
+pub enum ActionDenial {
+    UnregisteredTool, MissingGovernance, TenantNotActive, ExecutionInactive, AgentTenantMismatch,
+    RecoveryDisabled, ReadCannotRecover, AutonomyDisabled, ObserveOnly, ToolExplicitlyDenied, ProtectedResourceDenied
+}
+
+@derive(Copy,Eq,Hash,Show,std.Json,std.Enum)
+@std.Json(rename_all:"snake_case")
+pub enum ReviewReason {
+    ReviewIncidentRecovery, ChangeFreeze, UnresolvedTargets, StaleImpact, UnclassifiedEnvironment,
+    UnspecifiedProductionTarget, SensitiveService, UntrustedInput, AlwaysSupervised, ClientCosign,
+    OutsideTier, ImpactLimit, Confidence, HourlyLimit
+}
+
 @derive(std.Json, Eq)
 pub struct Quorum {
     pub all_production_cfs_uris: Vec<str> = []
@@ -18,100 +33,48 @@ pub struct PolicyDecision {
     @std.Json(omit_empty:true) pub profile_impact: Option<ProfileImpact> = .None
     pub required_quorum: Quorum = Quorum {}
     pub authorized_blast_radius: Vec<Doc> = []
-    pub deny_reasons: Vec<str> = []
-    pub review_reasons: Vec<str> = []
+    pub deny_reasons: Vec<ActionDenial> = []
+    pub review_reasons: Vec<ReviewReason> = []
     pub unresolved_target_count: u64 = 0
     pub blast_units_to_charge: u64 = 0
 }
 
-priv fn budget_used(t: Tx, reserved: str) -> u64 fails { Fault } {
-    let used: u64 = 0
-    for r in t.all("charge") {
-        if r.text("agent_action_id") != reserved && r.time("created_at")? + 3600 > t.now { used += r.num("units") }
+priv fn check_tool(mut decision: PolicyDecision,gov: Governance,tool: AgentTool,recover: bool) {
+    if recover {
+        match gov.incident_recovery {
+            .Disabled => decision.deny_reasons.push(.RecoveryDisabled)
+            .Supervised => decision.review_reasons.push(.ReviewIncidentRecovery)
+            .Automatic => {}
+        }
+        if decision.risk == .Read { decision.deny_reasons.push(.ReadCannotRecover) }
     }
-    used
+    if decision.effective_tier == .Disabled { decision.deny_reasons.push(.AutonomyDisabled) }
+    if decision.effective_tier == .Observe && decision.risk != .Read { decision.deny_reasons.push(.ObserveOnly) }
+    if gov.denied_mcp_tools.contains(tool) { decision.deny_reasons.push(.ToolExplicitlyDenied) }
 }
 
-priv fn inspect_impact(t: Tx, mut decision: PolicyDecision, gov: Governance, ids: Vec<str>) fails { Fault } {
-    let frozen = false
-    for uri in ids {
-        let target = canonical(t,uri)
-        for protected in gov.protected_resource_uris {
-            if canonical(t,protected) == target { decision.deny_reasons.push("protected_resource_denied") }
-        }
-        if !active_window(t,.ChangeFreeze,target)?.is_empty() { frozen = true }
-    }
-    if frozen { decision.review_reasons.push("change_freeze") }
-    let report = blast_radius(t,ids)?
-    decision.unresolved_target_count = report.child("redacted_summary").num("unresolved_target_count")
-    if decision.unresolved_target_count > 0 { decision.review_reasons.push("unresolved_targets") }
-    if report.flag("target_is_stale") { decision.review_reasons.push("stale_impact") }
-    let services = report.items("authorized_impacted_services")
-    services.sort_by { a,b => a.text("cfs_uri").cmp(b.text("cfs_uri")) }
-    for s in services {
-        let env = service_environment(s)
-        let sla = std.text.lower(s.text("sla_tier").trim())
-        if env == .Unclassified { decision.review_reasons.push("unclassified_environment") }
-        if env is .Production | .Unclassified {
-            decision.required_quorum.all_production_cfs_uris.push(s.require("cfs_uri")?)
-            if gov.require_client_production_signoff || s.flag("require_client_prod_cosign") {
-                decision.required_quorum.require_client_prod_cosign = true
-            }
-            if sla.is_empty() || sla == "unmapped" { decision.review_reasons.push("unspecified_production_target") }
-        }
-        if s.flag("vip_subscriber") || among(sla,"platinum gold") || s.flag("has_stale_topology_hop") {
-            decision.review_reasons.push("sensitive_service")
-        }
-    }
-    decision.authorized_blast_radius = services
-}
-
-/// Automatic authorization reserves its budget once. A claim excludes its
-/// own reservation from the rolling sum and checks every live limit again.
-priv fn evaluate_policy(t: Tx, ex: Doc, tool: AgentTool, input: ActionInput, confidence: f64, reserved: str) -> PolicyDecision fails { Fault } {
+/// Report the relevant impact even on a refusal. A denial always wins.
+/// Read-only tools cannot consume a mutation budget or recover an incident.
+priv fn evaluate_policy(t: Tx,ex: Doc,tool: AgentTool,input: ActionInput,confidence: f64,reserved: str)
+    -> PolicyDecision fails { Fault } {
     let settings = t.settings()?
     let gov = governance(settings)?
     let work = t.get("work_item",ex.require("work_item_id")?)?
     let tier = effective_tier(t,work)?.limited(ex.read<AutonomyTier>("effective_tier")?)
-    let risk = tool.risk()
-    let decision = PolicyDecision { effective_tier:tier, risk }
-    if !settings.has("autonomy_governance") { decision.deny_reasons.push("missing_governance") }
-    if settings.text("status") != "ACTIVE" { decision.deny_reasons.push("tenant_not_active") }
-    if automation_stopped(work) || ex.text("status") != "RUNNING" { decision.deny_reasons.push("execution_inactive") }
-    if ex.text("tenant_id") != t.tenant { decision.deny_reasons.push("agent_tenant_mismatch") }
-    if input.recover_incident_version.is_some() {
-        match gov.incident_recovery {
-            .Disabled => decision.deny_reasons.push("recovery_disabled")
-            .Supervised => decision.review_reasons.push("review_incident_recovery")
-            .Automatic => {}
-        }
-        if risk == .Read { decision.deny_reasons.push("read_cannot_recover") }
-    }
-    if tier == .Disabled { decision.deny_reasons.push("autonomy_disabled") }
-    if tier == .Observe && risk != .Read { decision.deny_reasons.push("observe_only") }
-    if gov.denied_mcp_tools.contains(tool) { decision.deny_reasons.push("tool_explicitly_denied") }
+    let decision = PolicyDecision { effective_tier:tier,risk:tool.risk() }
+    if !settings.has("autonomy_governance") { decision.deny_reasons.push(.MissingGovernance) }
+    if settings.text("status") != "ACTIVE" { decision.deny_reasons.push(.TenantNotActive) }
+    if automation_stopped(work) || ex.text("status") != "RUNNING" { decision.deny_reasons.push(.ExecutionInactive) }
+    if ex.text("tenant_id") != t.tenant { decision.deny_reasons.push(.AgentTenantMismatch) }
+    check_tool(mut decision,gov,tool,input.recover_incident_version.is_some())
     inspect_impact(t,mut decision,gov,input.target_uris)?
     if !decision.deny_reasons.is_empty() { return decision }
-    if risk == .Read {
-        decision.outcome = .AllowAuto
-        return decision
+    match decision.risk {
+        .Read => decision.outcome = .AllowAuto
+        .Catalog | .Mutation | .Supervised => {
+            let available = available_budget(t,gov.tier3_hourly_cfs_blast_budget,reserved)?
+            decide_mutation(mut decision,gov,confidence,ex.flag("tainted_untrusted_input"),available)
+        }
     }
-    if ex.flag("tainted_untrusted_input") { decision.review_reasons.push("untrusted_input") }
-    if risk == .Supervised { decision.review_reasons.push("always_supervised") }
-    if decision.required_quorum.require_client_prod_cosign { decision.review_reasons.push("client_cosign") }
-    let autonomous = tier == .Autonomous
-    let catalog = tier == .Catalog && risk == .Catalog && decision.required_quorum.all_production_cfs_uris.is_empty()
-    if !autonomous && !catalog { decision.review_reasons.push("outside_tier") }
-    let count = decision.authorized_blast_radius.len()
-    let units = std.num.max(1,count)
-    let threshold = if autonomous { gov.min_tier3_confidence } else { gov.min_auto_confidence }
-    let limit = if autonomous { gov.tier3_max_impacted_cfs_per_call } else { gov.tier2_max_impacted_cfs }
-    if count > limit { decision.review_reasons.push("impact_limit") }
-    if threshold <= 0.0 || confidence < threshold || confidence > 1.0 { decision.review_reasons.push("confidence") }
-    if budget_used(t,reserved)? + units > gov.tier3_hourly_cfs_blast_budget { decision.review_reasons.push("hourly_limit") }
-    if decision.review_reasons.is_empty() {
-        decision.outcome = .AllowAuto
-        decision.blast_units_to_charge = units
-    } else { decision.outcome = .RequireHumanApproval }
     decision
 }

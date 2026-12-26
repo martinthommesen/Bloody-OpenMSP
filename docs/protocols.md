@@ -131,7 +131,7 @@ To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expect
 
 For a saved platform usage revision or every revision in one UTC month, follow the [TMF635 export guide](usage.md#tmf635). CSV uses a dedicated, verified response. The page and field selectors below apply to JSON.
 
-Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../kernel/tmf.blood) to discover any of the eleven v5 projections. These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
+Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../kernel/tmf.blood) to discover any of the eleven v5 projections. [Request handling](../adapters/tmf/http.blood) and discovery share the [write rules](../adapters/tmf/resources.blood). These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
 
 For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. A plain alias resolves to the canonical SID in the same company. The response uses the canonical link.
 
@@ -145,7 +145,9 @@ Creation, hub registration, merge patch and ordered JSON Patch share the [docume
 
 On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 
-Use an `Idempotency-Key` for a creation retry. For an editable ticket, problem or change, include the current strong `ETag` in `If-Match`. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
+When [creating a ticket](../tests/tmf/creation.blood), use the same company in the `tenantId` query, body and any `relatedParty` with role `customer`. A disagreement returns 403. Retry with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
+
+For an editable ticket, problem or change, include the current strong `ETag` in `If-Match`. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
 
@@ -163,4 +165,37 @@ For read-only TMF638 and TMF639 detail responses, keep the entire `ETag` as an o
 
 Use `IngestAssertions` to report a node or relationship. Send `NODE_UPSERT` or `NODE_RETIRE` for a node. Send `EDGE_UPSERT` or `EDGE_RETIRE` for a relationship and repeat the predicate and both endpoints. An unsupported kind rejects the entire batch.
 
-The [projection](../domains/assertions.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
+The [graph projection](../domains/assertions/projection.blood) and [usage reader](../domains/usage/resources.blood) interpret each kind after trimming surrounding whitespace. `ListNodeAssertions` retains the exact spelling for audit, including earlier accepted rows. A retirement withdraws only the reporting source's contribution. Use `GetNode` and `GetServiceSubgraph` to see which facts remain after combining sources.
+
+Use the [registered layers and predicates](../domains/assertions.blood) with the exact uppercase spelling. For example, a shop can report that its checkout service depends on a payment terminal. If you already registered the service, this [command](reference/context.md#ingestassertions) adds the terminal and its relationship. The example uses a local owner and a company named `acme`.
+
+```json
+{
+  "tenant_id": "acme",
+  "idempotency_key": "checkout-terminal-7",
+  "assertions": [
+    {
+      "assertion_kind": "NODE_UPSERT",
+      "subject_layer": "RESOURCE",
+      "subject_uri": "urn:shop:terminal-7",
+      "ttl_seconds": 900
+    },
+    {
+      "assertion_kind": "EDGE_UPSERT",
+      "subject_layer": "CUSTOMER_FACING_SERVICE",
+      "subject_uri": "urn:shop:checkout",
+      "predicate": "DEPENDS_ON",
+      "object_layer": "RESOURCE",
+      "object_uri": "urn:shop:terminal-7",
+      "ttl_seconds": 900
+    }
+  ]
+}
+```
+
+Two clocks affect the result.
+
+- **Validity** begins at `valid_from`, which defaults to receipt. An optional `valid_to` must come later and excludes the end instant. A future observation waits for its start. For a given subject, relationship and source, the most recent eligible start wins. The last recorded assertion wins a tie. An expired or retired assertion cannot revive a superseded value.
+- **Freshness** starts at receipt. In the example, the terminal and relationship become stale after 900 seconds and remain in the graph. A current contribution from another source can keep a shared relationship fresh. Omitted or zero `ttl_seconds` selects one hour. For `HUMAN_ATTESTED` observations, a lifetime shorter than 30 days becomes 90 days. An explicit 30 days stays 30 days. The upper limit is 315,360,000 seconds.
+
+An invalid assertion rejects the batch, including its webhook deliveries. Check the [validity model](../tests/state/assertion_validity.blood) and [multi-source scenarios](../tests/state/observation_sources.blood) before changing how observations combine.

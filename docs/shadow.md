@@ -206,6 +206,48 @@ Each port supplied a state and a traffic counter. Only state triggered an alarm.
 
 For a separate duration check, we collected one port per peer every 30 seconds for an hour. The reference process ran roughly six seconds after each scheduled poll. The report matched all 240 intervals, eight impairments and eight recoveries with at most seven seconds of observation skew. Earlier candidate receipts count as zero lag. This staggered run tests cadence and coverage. Measure simultaneous receipt timing separately.
 
+### Check staggered deadlines
+
+For a 32-port run, set `monitor_concurrency` to 16, `max_per_cycle` to 32 and the fixed rate to 15 seconds. Split the sources evenly between IETF and OpenConfig. In a synthetic run, we delayed both peers by 2.7 seconds on their first replies, then by 60 milliseconds. The first `--once` cycle collected 32 readings in two groups. The [monitor deadlines](monitoring.md#choose-the-polling-schedule) were 15 and 17 seconds from the start. The next single cycle at 15 seconds collected 16. The other 16 were still on time.
+
+We then ran a continuous worker with a 1,250 ms pause between cycles. The seven intervals yielded 224 timely pairs and 448 history points across 28 requests. Check the readings in each interval, including the second group's history, before concluding that a cycle with fewer observations lost data. The [sweep model](../tests/state/monitoring/staggered.blood) reproduces the two deadlines on a simulated clock.
+
+### Run for an hour with two collectors
+
+Use disposable stores and loopback peers. These measurements used Linux, Blood 0.0.23 and store format 23. Each row represents a separate hour.
+
+1. Split the ports evenly between synthetic IETF and OpenConfig switches. Give the candidate and reference separate workers, two devices per worker, separate credentials and [grouped reads](restconf.md#share-one-device-reading). Reverse the vendor format for each reference port. Use a 30-second fixed rate, 128 retained points per series, 95 seconds of freshness and a single reading to change the availability alarm. Also collect a traffic counter.
+2. Use 120 intervals and a minimum duration of 3,600 seconds. Set `reference_mode` to `ENROLLED`. Allow 25 seconds for receipt and 12 seconds each for skew, detection and recovery. Give each worker capacity for all its ports, up to 16 concurrent claims, and a 2.8-second cycle pause. Run both continuously. Start the second worker about 1.3 seconds after the first.
+3. Number ports and intervals from zero. For port `j`, mark these intervals down on both devices. Keep all others up. Ranges include both ends. The symbol `%` gives the remainder.
+
+   | Event | Intervals |
+   | --- | --- |
+   | First device loss | `1 + j % 2` |
+   | Shared loss | `4` |
+   | Staggered loss | `8 + j % 5` through `9 + j % 5` |
+   | Device interruption | `24 + j % 2` through `28 + j % 2` |
+   | Shared interruption | `48` through `54` |
+   | Staggered loss with joint recovery | `105 + j % 6` through `114` |
+
+4. Seal after the receipt deadline. Check the six failures and recoveries per port and the two series per monitor. Review as a separate actor. Reopen the store and compare the sealed report, [company coverage](reference/shadow.md#getshadowcoverage), every history point and the audit chain.
+
+| Port pairs | Timely intervals | Failures and recoveries matched | Largest skew | Maximum detection / recovery delay | History points |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 960 | 48 each | 3 s | 1 s / 1 s | 3,840 |
+| 16 | 1,920 | 96 each | 4 s | 1 s / 0 s | 7,680 |
+
+Both runs made 480 snapshot requests. Neither reported a false positive or negative. The reopened stores had 9,862 and 19,718 audit rows respectively. Both lanes used the same evaluator. The default `REPORTED_ONLY` policy therefore counted zero confirmed conditions. With `EITHER`, the candidate half qualified and the other half still lacked a separate reference. In both cases `totals.all_confirmed` stayed false. These runs establish collector behavior against synthetic devices. Keep the existing monitoring service in place during a real comparison.
+
+### Compare 32 ports with a reported reference
+
+Use the six events and time limits above. Keep one continuous candidate worker. Give even-numbered ports to the IETF peer and odd-numbered ports to the OpenConfig peer. In our run they delayed each reply by 1,250 ms and 825 ms respectively. We set `monitor_concurrency` to 16, `max_per_cycle` to 32 and `interval_ms` to 1,250.
+
+Set `reference_mode` to `REPORTED`. Use a second actor to submit one [frame](reference/shadow.md#recordshadowframe) for all 32 ports about 300 ms after each interval starts. Compute the reference state and transition from the schedule alone. Keep the candidate readings out of that calculation. Submit 120 frames, seal after the receipt deadline and review as a third actor.
+
+The two peers served 480 snapshots. All 3,840 pairs were timely. The report matched 192 failures and 192 recoveries with zero false positives or negatives. Maximum skew, detection delay and recovery delay were four seconds each. The default coverage check confirmed 32 of 32 conditions. We reopened the store and checked the sealed report, coverage totals, all 7,680 state and counter points, 23,558 company audit entries and 23,560 journal entries across both partitions.
+
+A schedule can establish whether the comparison counts known transitions correctly. It cannot establish independence or accuracy of a real reference feed. Before switching monitoring systems, repeat the exercise in parallel with the existing evaluator and obtain a separate decision for the actual sites and sources.
+
 ## Verify the rules
 
 Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
