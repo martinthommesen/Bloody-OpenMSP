@@ -99,7 +99,7 @@ A successful command writes JSON to stdout. Failures write a structured error to
 
 ### Share one gateway among clients
 
-The optional `admission` object controls one listener. Its settings apply to all tasks in the serving process for the configured peer. Separate metrics listeners have their own budget. The loopback development server uses Blood's local HTTP server.
+The [listener plan](../transport/policy/endpoint.blood) pairs a validated address with the [capacity limits](../transport/policy/admission.blood) from `workers` and the optional `admission` object. Its settings apply to all tasks in the serving process for the configured peer. Separate metrics listeners have their own budget. The loopback development server uses Blood's local HTTP server.
 
 | Field | Default for four workers | Rule |
 | --- | --- | --- |
@@ -121,4 +121,4 @@ The [scheduler](../transport/admission/schedule.blood) grants a free worker imme
 - A full setup queue closes the new socket before TLS. Wait before reconnecting. A client that already sent a command must still reconcile an uncertain outcome.
 - A full client queue returns 429. A full peer queue or an unavailable identity store returns 503. An admission refusal carries `Retry-After: 1` and confirms the command did not start. Wait at least that long, then submit the same input with the original key.
 - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
-- One absolute deadline runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.
+- One [absolute deadline](../transport/policy/deadline.blood) runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.
