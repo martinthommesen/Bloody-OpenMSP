@@ -1,0 +1,99 @@
+namespace openmsp
+
+priv struct IncidentContext {
+    priv target: TargetEvidence
+    priv services: Vec<Doc> = []
+    priv changes: Vec<Doc> = []
+}
+
+/// Use one projection for impact and changes. Only report the change
+/// references needed to inspect a correlation, never its arbitrary metadata.
+priv fn incident_context(t: Tx,uri: str) -> IncidentContext fails { Fault } {
+    if uri.is_empty() { return IncidentContext { target:.Missing } }
+    let g = project(t)?
+    let walk = traverse(t,g,[uri.clone()],6,.Impact)
+    if walk.matched.is_empty() { return IncidentContext { target:.Unknown } }
+    let context = IncidentContext { target:if walk.stale.is_empty() { .Current } else { .Stale } }
+    for key in walk.distance.keys_view() {
+        let node = g.nodes.get_view(key) ?? continue
+        if node.text("sid_layer") != "CUSTOMER_FACING_SERVICE" { continue }
+        let service = field("cfs_uri",key)
+        service.toggle("stale",walk.stale.contains(key))
+        context.services.push(service)
+    }
+    context.services.sort_by { a,b => a.text("cfs_uri").cmp(b.text("cfs_uri")) }
+    let query = field("origin_sid_uri",uri)
+    for change in correlated(t,g,query)?.read<Vec<Doc>>("changes")? {
+        context.changes.push(change.only("change_uri occurred_at dependency_hops_from_origin any_modified_node_stale"))
+        if change.flag("any_modified_node_stale") { context.target = .Stale }
+    }
+    context
+}
+
+priv fn incident_alarms(t: Tx,id: str) -> Vec<Doc> {
+    let pins: Vec<Doc> = []
+    for row in t.all("alarm") {
+        if row.text("work_item_id") == id && row.text("alarm_state") != "CLEARED" {
+            pins.push(row.only("id version perceived_severity"))
+        }
+    }
+    pins.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    pins
+}
+
+priv fn incident_question(work: Doc) -> str {
+    let question = work.text("title")
+    let body = work.text("description_tokenized_md")
+    if !body.is_empty() && question.len() < RETRIEVAL_QUERY_BYTES - 1 {
+        question.push(" ")
+        let end = body.floor_char_boundary(std.num.min(body.len(),RETRIEVAL_QUERY_BYTES - question.len()))
+        question.push(body[0..end])
+    }
+    if question.len() <= RETRIEVAL_QUERY_BYTES { return question }
+    question[0..question.floor_char_boundary(RETRIEVAL_QUERY_BYTES)].clone()
+}
+
+priv fn incident_analysis(t: Tx,key: str) -> Doc fails { Fault } {
+    let work = work_by_ref(t,key)?
+    if work.read<WorkKind>("kind")? != .TroubleTicket { fail invalid("Choose an incident.") }
+    if work.read<WorkStatus>("lifecycle_state")?.terminal() { fail conflict("The incident has ended.") }
+    let id = work.require("id")?
+    let target = canonical(t,work.text("primary_resource_uri"))
+    let context = incident_context(t,target)?
+    let alarms = incident_alarms(t,id)
+    let query = field("query_text",incident_question(work))
+    query.number("top_k",3)
+    let request = retrieval_request(query,.Search)?
+    let reading = bounded_library(t,query,.Retrieval)?
+    let citations = if reading is .Some(articles) { rank_articles(articles,request) } else { [] }
+    let facts = IncidentFacts {
+        symptom:reported_symptom(request.features.terms),
+        target:context.target,
+        priority:work.read<u64>("priority")?,
+        active_alarms:alarms.len(),
+        linked_services:context.services.len(),
+        recent_changes:context.changes.len(),
+        citations:citations.len()
+    }
+    let brief = field("work_item_id",id)
+    let step = if work.has("service_case_id") {
+        let delivery = incident_delivery(t,work)?
+        facts.target = if delivery.health == .Unknown { TargetEvidence.Unknown } else { .Current }
+        facts.linked_services = 1
+        brief.put("delivery",delivery)
+        delivery_check(delivery)
+    } else { suggested_check(facts) }
+    brief.number("work_version",work.read<u64>("version")?)
+    brief.set("target_uri",target)
+    brief.put("facts",facts)
+    brief.put("services",context.services)
+    brief.put("changes",context.changes)
+    brief.put("alarms",alarms)
+    brief.toggle("reading_limited",reading.is_none())
+    brief.put("citations",citations)
+    brief.put("next_step",step)
+    brief.set("guidance",diagnostic_note(step))
+    let fingerprint = digest(encode_parts(["incident-brief-v1",t.tenant.clone(),brief.ordered()]))
+    brief.set("evidence_digest",fingerprint)
+    brief
+}

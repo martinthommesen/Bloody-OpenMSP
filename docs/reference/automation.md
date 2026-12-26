@@ -4,6 +4,12 @@
 
 An execution groups observations and action proposals for one work item. A policy decision can refuse a proposal, require review or make it ready. Only a separate claim authorizes dispatch. Follow [the decision walkthrough](../actions.md), [tool worker](../tool-workers.md), [edge worker](../edge.md) and [recovery](../recovery.md) guides for complete examples.
 
+## PreviewIncidentAnalysis
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Send `work_item_id` for a visible, active incident. Get a local `brief` with the work ID and revision, a suggested next step, supporting references and an evidence digest. The command takes no caller-supplied observations or tool inputs. A service case adds its delivery and any directly linked impact. If `brief.reading_limited` is true, the library exceeded the search budget and citations are unavailable. See [investigating an incident](../analysis.md) for evidence limits, role boundaries and freshness.
+
 ## CreateAgentExecution
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`

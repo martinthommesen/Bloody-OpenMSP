@@ -4,6 +4,8 @@ Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 30
 
 ## Work an incident from both sides
 
+For a live incident, staff can [investigate the evidence](analysis.md) before proposing a change.
+
 1. Select Alex Kim. Open shows eight active items, Mine shows three and Unassigned shows two. Select the Oslo incident. Use **Assign to me**, select **In progress**, give a reason and save.
 2. Post an update visible to **Provider staff only**. Then post another visible to **Requester and staff**. Use the account menu to sign out.
 3. Select Casey Liu. Open the same incident. Confirm the public reply is visible and the private note is absent. Open **Service catalog** to request the new starter setup. Check that the order appears in **My requests**.
