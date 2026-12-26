@@ -1,0 +1,160 @@
+namespace openmsp
+
+priv const PURCHASE_PATH: str = "/app/service-orders"
+
+priv fn purchase_link(site: str,tab: str = "",id: str = "") -> str {
+    let path = "$PURCHASE_PATH?tenant=acme&site=$site"
+    if !tab.is_empty() { path.push("&tab=$tab") }
+    if !id.is_empty() { path.push("&id=$id") }
+    path
+}
+
+priv fn purchase_grant(s: Server,site: str,actor: str,role: Role,rights: Vec<str>) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let stored = test_owner(s,.GetSite,field("site_id",site))?.child("site")
+    let grant = site_permission(trial_tx(),actor,"site_id",site,rights)
+    let now = stored.time("created_at")?
+    grant.set("starts_at",stamp(now))
+    grant.set("ends_at",stamp(now+3600))
+    grant.set("subject_role",role.label())
+    grant.set("idempotency_key","grant-$actor")
+    test_owner(s,.GrantSiteAccess,grant)?.child("grant").require("id")?
+}
+
+priv fn purchase_fixture(s: Server) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let offer = cold_room_offer(s)?
+    let site = offer.require("site_id")?
+    let _ = purchase_grant(s,site,"staff",.Client,["VIEW","APPROVE","SUBSCRIPTIONS"])?
+    let _ = purchase_grant(s,site,"peer",.Requester,["VIEW","APPROVE"])?
+    let spec = field("key","storage.alert")
+    spec.set("title","Alarm response")
+    spec.set("json_schema",r#"{"type":"object","properties":{"label":{"type":"string"},"action":{"type":"string"},"site":{"type":"string"},"csrf":{"type":"string"}},"required":["label"]}"#)
+    spec.set("fulfillment_workflow_name","recordInventoryWorkflow")
+    let published = test_owner(s,.ApplyBlueprint,spec)?.child("blueprint")
+    let item = field("item_code","alarm")
+    item.set("blueprint_id",published.require("id")?)
+    item.set("expected_spec_digest",digest(published.ordered()))
+    item.put<Vec<str>>("relies_on_item_codes",["storage"])
+    let parts = offer.items("items")
+    parts.push(item)
+    offer.put("items",parts)
+    test_owner(s,.ConfigureSiteOffering,offer)?.read<Doc>("offering")?
+}
+
+priv fn purchase_form(page: str,action: str,extra: str = "") -> str fails { Fault } {
+    for form in page.split("<form") {
+        let fragment = form.split("</form>")[0].clone()
+        if !fragment.contains("name='action' value='$action'") { continue }
+        let keys = "tenant csrf action_key action site id"
+        if action != "propose_activation" { keys.push(" version") }
+        if !extra.is_empty() { keys.push(" $extra") }
+        let body: Vec<str> = []
+        for key in keys.split(" ") { body.push("$key=${hidden_value(fragment,key)?}") }
+        return std.text.join(body,"&")
+    }
+    fail missing(action)
+}
+
+priv fn purchase_post(cookie: str,body: str) -> http.TestRes needs { http.App } {
+    http.call_req(form_request(PURCHASE_PATH,body,cookie))
+}
+
+priv fn fill_purchase(page: str) -> str fails { Fault } {
+    let body = purchase_form(page,"place_site_order","item.0 item.1")?
+    "$body&quantity=2&value.0.temperature=-18&value.0.label=Kj%C3%B8l&value.0.alarm=false&value.1.label=Alert&value.1.action=notify&value.1.site=door&value.1.csrf=tag"
+}
+
+test "a single offer selector never widens to authoring, padded or missing selections" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/orders/selector.db")?
+        let offer = purchase_fixture(s)?
+        let id = offer.require("id")?
+        let q = field("site_id",offer.require("site_id")?)
+        q.set("offering_id",id)
+        let rows = order_actor(s,.Requester,"client",.ListSiteOfferings,q)?.items("offerings")
+        assert rows.len() == 1 && rows[0].text("id") == id && !rows[0].has("price")
+        q.set("offering_id","unknown")
+        assert test_owner(s,.ListSiteOfferings,q)?.items("offerings").is_empty()
+        for invalid in [" $id","","$id "] {
+            q.set("offering_id",invalid)
+            assert (try test_owner(s,.ListSiteOfferings,q)).is_err()
+        }
+        q.set("offering_id",id)
+        q.set("view","CATALOG")
+        assert (try test_owner(s,.ListSiteOfferings,q)).is_err()
+    }
+}
+
+priv fn verify_purchase_form(s: Server,offer: Doc,buyer: str) -> str
+    needs { http.App,std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let site = offer.require("site_id")?
+    let path = purchase_link(site,"offers",offer.require("id")?)
+    assert visit("/app/sites?tenant=acme&id=$site",buyer).body_text()?.contains("/app/service-orders?tenant=acme&amp;site=$site")
+    assert visit(purchase_link(site),buyer).status == 200 && visit(purchase_link(site,"offers"),buyer).status == 200
+    let page = visit(path,buyer).body_text()?
+    assert page.contains("Cold room") && !page.contains("NOK") && !page.contains("monthly_unit_minor")
+    for key in ["value.0.label","value.1.label","value.0.temperature","value.0.alarm","value.1.action","value.1.site","value.1.csrf"] {
+        assert page.contains("name='$key'")
+    }
+    let peer = desk_login("peer")?
+    assert visit(path,peer).status == 403 && visit(purchase_link(site,"subscriptions"),buyer).status == 403
+    let before = std.json.encode(order_storage(s)?)
+    let body = fill_purchase(page)?
+    let peer_token = hidden_value(visit("/app/queue",peer).body_text()?,"csrf")?
+    assert purchase_post(peer,body.replace(hidden_value(page,"csrf")?,peer_token)).status == 403
+    assert purchase_post(buyer,body.replace("version=1","version=2")).status == 409
+    assert purchase_post(buyer,body.replace("tenant=acme","tenant=other")).status == 403
+    for bad in ["$body&quantity=1","$body&values=raw","$body&value.00.label=edit","$body&value.2.label=orphan","$body&field.label=other","$body&action=other","$body&item.2=storage",body.replace("item.1=alarm","item.3=alarm"),body.replace("item.1=alarm","item.1=storage"),body.replace("temperature=-18","temperature=text")] {
+        assert purchase_post(buyer,bad).status == 400
+    }
+    assert before == std.json.encode(order_storage(s)?)
+    body
+}
+
+priv fn review_purchase(s: Server,site: str,buyer: str,body: str) needs { http.App,std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let response = purchase_post(buyer,body)
+    assert response.status == 303
+    let page = response.header("Location") ?? fail missing("order")
+    let placed = visit(page,buyer).body_text()?
+    assert placed.contains("Kjøl") && placed.contains("Alert") && !placed.contains("NOK")
+    assert placed.contains("cancel_site_order") && !placed.contains("decide_site_order")
+    let before = std.json.encode(order_storage(s)?)
+    assert purchase_post(buyer,body).status == 303 && before == std.json.encode(order_storage(s)?)
+    let staff = desk_login("staff")?
+    let review = visit(page,staff).body_text()?
+    assert review.contains("NOK") && review.contains("traffic") && review.contains("GB") && !review.contains("cancel_site_order")
+    let command = purchase_form(review,"decide_site_order","terms_digest")?
+    let vote = "$command&decision=APPROVE&reason=Budget+checked"
+    assert purchase_post(staff,vote.replace(hidden_value(review,"terms_digest")?,"changed")).status == 409
+    assert purchase_post(staff,vote).status == 303
+    let approved = std.json.encode(order_storage(s)?)
+    assert purchase_post(staff,vote).status == 303 && approved == std.json.encode(order_storage(s)?)
+    let operator = desk_login("tech")?
+    let job = visit(page,operator).body_text()?
+    assert !job.contains("NOK") && job.contains("/app/item?tenant=acme")
+    let lookup = field("site_id",site)
+    let order = test_owner(s,.ListSiteOrders,lookup)?.items("orders")[0]
+    let answers = order.child("values")
+    assert answers.child("storage").read<i64>("temperature")? == -18 && !answers.child("storage").read<bool>("alarm")?
+    assert answers.child("alarm").text("site") == "door" && answers.child("alarm").text("csrf") == "tag"
+    let cancel = purchase_form(visit(page,buyer).body_text()?,"cancel_site_order","work_version")?
+    assert purchase_post(buyer,"$cancel&reason=Rooms+changed").status == 303
+    assert test_owner(s,.ListSiteOrders,lookup)?.items("orders")[0].text("status") == "CANCELLED"
+    pause_cold_room(s,order,true)?
+    assert visit(page,staff).status == 403 && visit(page,operator).status == 403
+    assert purchase_post(buyer,body).status == 403
+}
+
+test "site purchasing forms isolate repeated fields, review the ordered price and cancel the exact work revision" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(482)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = desk_server()?
+        let offer = purchase_fixture(s)?
+        provide { Web(s.clone()) } {
+            let buyer = desk_login(TEST_CLIENT)?
+            let body = verify_purchase_form(s,offer,buyer)?
+            review_purchase(s,offer.require("site_id")?,buyer,body)?
+        }
+    }
+}

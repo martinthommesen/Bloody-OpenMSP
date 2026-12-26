@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct InstallationTermsModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BasisChange {
+    None, Missing, UnknownField, ChangedQuantity, ChangedRevision, ChangedTerm,
+    ScheduledQuantity, ScheduledRestoration, Repriced, Suspended
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct InstallationTerms {
+    priv change: BasisChange = .None
+    priv replay: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum InstallationTermsEdit { Submit, Change(BasisChange) }
+
+impl verify.Named<InstallationTermsEdit> for InstallationTermsModel {
+    fn action_name(_m: Self,a: InstallationTermsEdit) -> str { std.text.show(a) }
+}
+
+/// A scheduled amendment can change the effective term while the stored
+/// subscription revision stays constant, even if quantity returns to two.
+priv fn schedule_resize(mut t: Tx,order: Doc,restore: bool) fails { Fault } {
+    let original = t.get("commercial_subscription",order.require("subscription_id")?)?
+    let first = contract_edit(original,"CHANGE",t.now+1)
+    first.number("quantity",5)
+    let next = revised_contract(mut t,first)?
+    if restore {
+        let second = contract_edit(next,"CHANGE",t.now+2)
+        second.number("quantity",2)
+        let _ = revised_contract(mut t,second)?
+    }
+}
+
+priv fn installation_case(state: InstallationTerms) -> bool fails { Fault } {
+    let t = finance_tx()
+    let f = new_activation_fixture(mut t)?
+    let scheduled = state.change is .ScheduledQuantity | .ScheduledRestoration
+    if scheduled { schedule_resize(mut t,f.order,state.change == .ScheduledRestoration)? }
+    t.who = site_principal("buyer")
+    if storefront_view(mut t,f.order)?.has("activation_basis") { return false }
+    t.who = Principal { actor:"ops",tenant:"acme",role:.Operator }
+    let detail = storefront_view(mut t,f.order)?
+    let basis = detail.read<Doc>("activation_basis")?
+    if basis.num("quantity") != 2 || basis.read<u64>("term_index")? != 0 ||
+        detail.has("subscription_id") || detail.ordered().contains("monthly_unit_minor") { return false }
+    let request = assignment_request(detail,f.delivery,f.handover)?
+    if state.replay { let _ = scoped_call(mut t,"ProposeServiceActivation",request)? }
+    t.who = f.authority.clone()
+    match state.change {
+        .None => {}
+        .Missing => request.remove("expected_activation_basis")
+        .UnknownField => basis.toggle("ready",true)
+        .ChangedQuantity => basis.number("quantity",7)
+        .ChangedRevision => basis.number("subscription_version",999)
+        .ChangedTerm => basis.number("term_index",99)
+        .ScheduledQuantity | .ScheduledRestoration => t.now += 2
+        .Repriced => change_activation_subscription(mut t,f,.PriceChanged)?
+        .Suspended => change_activation_subscription(mut t,f,.Paused)?
+    }
+    if state.change != .Missing { request.put("expected_activation_basis",basis) }
+    t.who = Principal { actor:"ops",tenant:"acme",role:.Operator }
+    let expected: u64 = match state.change {
+        .None => 200
+        .Missing | .UnknownField => if state.replay { 409 } else { 400 }
+        .ChangedQuantity | .ChangedRevision | .ChangedTerm => 409
+        .ScheduledQuantity | .ScheduledRestoration | .Repriced | .Suspended => if state.replay { 200 } else { 409 }
+    }
+    let before = std.json.encode(t.data)
+    if expected == 200 {
+        let _ = scoped_call(mut t,"ProposeServiceActivation",request)?
+        return t.all("service_activation_event").len() == 1 && (!state.replay || before == std.json.encode(t.data))
+    }
+    if !commerce_rejection(mut t,"ProposeServiceActivation",request,expected) { return false }
+    if !scheduled { return true }
+    let fresh = storefront_view(mut t,f.order)?
+    let next = fresh.read<Doc>("activation_basis")?
+    if next.num("subscription_version") != basis.num("subscription_version") || next.num("term_index") == 0 { return false }
+    let repaired = assignment_request(fresh,f.delivery,f.handover)?
+    let _ = scoped_call(mut t,"ProposeServiceActivation",repaired)?
+    t.all("service_activation_event").len() == 1
+}
+
+impl verify.Model<InstallationTerms,InstallationTermsEdit> for InstallationTermsModel {
+    fn init(_m: Self,mut out: Vec<InstallationTerms>) { out.push(InstallationTerms {}) }
+    fn actions(_m: Self,_s: InstallationTerms,mut out: Vec<InstallationTermsEdit>) {
+        out.push(.Submit)
+        for change in BasisChange.values() { out.push(.Change(change)) }
+    }
+    fn step(_m: Self,s: InstallationTerms,a: InstallationTermsEdit) -> Option<InstallationTerms> {
+        let next = s
+        match a {
+            .Submit => next.replay = !s.replay
+            .Change(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: InstallationTerms,mut broken: Vec<verify.FailureId>) {
+        if !(installation_case(s) ?? false) {
+            broken.push(verify.FailureId.invariant("installation terms",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: activation proposals verify the current authorized term even through scheduled changes" {
+    let spec = verify.spec<InstallationTermsModel,InstallationTerms,InstallationTermsEdit>(InstallationTermsModel {})
+    let run = spec.try_explore(.{ name:"Installation terms",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 220
+}

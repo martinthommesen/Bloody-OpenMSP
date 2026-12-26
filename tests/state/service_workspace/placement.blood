@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PurchaseSubmitModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PurchaseEdit {
+    None, UnknownItem, Duplicate, Gap, InvalidOrdinal, Unbound, InvalidValue, Ambiguous, MissingRequired,
+    ZeroQuantity, ForeignCompany, ForeignSite, StaleVersion, NoToken, Suspended, PriceChanged, Withdrawn
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PurchaseAttempt {
+    priv edit: PurchaseEdit = .None
+    priv replay: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PurchaseRace { Retry, Edit(PurchaseEdit) }
+
+impl verify.Named<PurchaseRace> for PurchaseSubmitModel {
+    fn action_name(_m: Self,a: PurchaseRace) -> str { std.text.show(a) }
+}
+
+priv fn edited_purchase(s: Server,offer: Doc,body: str,token: str,edit: PurchaseEdit) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let site = offer.require("site_id")?
+    match edit {
+        .None => {}
+        .UnknownItem => return body.replace("item.1=alarm","item.1=other")
+        .Duplicate => return body.replace("item.1=alarm","item.1=storage")
+        .Gap => return body.replace("item.1=alarm","item.2=alarm")
+        .InvalidOrdinal => return body.replace("value.0.label","value.00.label")
+        .Unbound => return "$body&value.2.label=extra"
+        .InvalidValue => return body.replace("temperature=-18","temperature=unknown")
+        .Ambiguous => return "$body&values=raw"
+        .MissingRequired => return body.replace("&value.0.temperature=-18","")
+        .ZeroQuantity => return body.replace("quantity=2","quantity=0")
+        .ForeignCompany => return body.replace("tenant=acme","tenant=west")
+        .ForeignSite => return body.replace("site=$site","site=foreign")
+        .StaleVersion => return body.replace("version=1","version=2")
+        .NoToken => return body.replace("csrf=$token","csrf=")
+        .Suspended => pause_cold_room(s,offer,true)?
+        .PriceChanged => {
+            let plan = test_owner(s,.ListSubscriptionPlans,Doc {})?.items("plans")[0]
+            let change = field("plan_id",plan.require("id")?)
+            change.number("monthly_unit_minor",6200)
+            change.number("expected_version",plan.num("version"))
+            change.set("idempotency_key","new-price")
+            let _ = test_owner(s,.ConfigureSubscriptionPlan,change)?
+        }
+        .Withdrawn => {
+            let change = field("site_id",site)
+            change.set("offering_id",offer.require("id")?)
+            change.number("expected_version",offer.num("version"))
+            change.toggle("available",false)
+            change.set("idempotency_key","withdraw")
+            let _ = test_owner(s,.ConfigureSiteOffering,change)?
+        }
+    }
+    body.clone()
+}
+
+priv fn purchase_outcome(attempt: PurchaseAttempt) -> u16 {
+    match attempt.edit {
+        .None => 303
+        .PriceChanged | .Withdrawn => if attempt.replay { 303 } else { 409 }
+        .ForeignCompany | .NoToken | .Suspended => 403
+        .ForeignSite => if attempt.replay { 409 } else { 403 }
+        .StaleVersion => 409
+        .InvalidValue | .MissingRequired | .UnknownItem | .ZeroQuantity => if attempt.replay { 409 } else { 400 }
+        .Duplicate | .Gap | .InvalidOrdinal | .Unbound | .Ambiguous => 400
+    }
+}
+
+priv fn purchase_attempt_case(attempt: PurchaseAttempt) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = desk_server()?
+    let offer = purchase_fixture(s)?
+    let path = purchase_link(offer.require("site_id")?,"offers",offer.require("id")?)
+    provide { Web(s.clone()) } {
+        let cookie = desk_login(TEST_CLIENT)?
+        let page = visit(path,cookie).body_text()?
+        let body = fill_purchase(page)?
+        if attempt.replay && purchase_post(cookie,body).status != 303 { return false }
+        let input = edited_purchase(s,offer,body,hidden_value(page,"csrf")?,attempt.edit)?
+        let before = std.json.encode(order_storage(s)?)
+        let response = purchase_post(cookie,input)
+        if response.status != purchase_outcome(attempt) { return false }
+        let after = order_storage(s)?
+        if attempt.replay || response.status != 303 { return before == std.json.encode(after) }
+        after.all("site_order").len() == 1 && after.all("commercial_subscription").is_empty()
+    }
+}
+
+impl verify.Model<PurchaseAttempt,PurchaseRace> for PurchaseSubmitModel {
+    fn init(_m: Self,mut out: Vec<PurchaseAttempt>) { out.push(PurchaseAttempt {}) }
+    fn actions(_m: Self,_s: PurchaseAttempt,mut out: Vec<PurchaseRace>) {
+        out.push(.Retry)
+        for edit in PurchaseEdit.values() { out.push(.Edit(edit)) }
+    }
+    fn step(_m: Self,s: PurchaseAttempt,a: PurchaseRace) -> Option<PurchaseAttempt> {
+        let next = s
+        match a {
+            .Edit(edit) => next.edit = edit
+            .Retry => next.replay = !s.replay
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PurchaseAttempt,mut broken: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(616)
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            purchase_attempt_case(s) ?? false
+        }
+        if !ok { broken.push(verify.FailureId.invariant("purchase submission",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a browser retry recovers the original purchase after repricing or withdrawal and rejects changed intent" {
+    let spec = verify.spec<PurchaseSubmitModel,PurchaseAttempt,PurchaseRace>(PurchaseSubmitModel {})
+    let run = spec.try_explore(.{ name:"Site purchase attempts",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 34 && run.space.generated_edges() == 612
+}
