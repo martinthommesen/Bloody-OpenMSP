@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BillingProcedure { Meter, Extra, Drift, Propose, Approve, Compare, Reject, Acknowledge, ReviewHistory }
+
+/// The UI signs the reviewed form. Only a durable command may append
+/// a journal entry. Verify this across the distinct submit paths.
+priv fn run_billing_procedure(action: BillingProcedure) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let o = billing_office("/billing/commands.db")?
+    provide { Web(o.api.clone()) } {
+        let owner = evidence_login(TEST_OWNER)?
+        let customer = evidence_login(TEST_CLIENT)?
+        let before = test_owner(o.api,.VerifyAuditChain,Doc {})?.num("verified_entry_count")
+        let writes = 0u64
+        let query = field("site_id",o.site)
+        if action is .Meter | .Extra | .Drift {
+            let initial = finance_fields(visit(billing_preview(o),owner).body_text()?,"issue-bill")?
+            let input = if action == .Extra {
+                let path = "${o.home}&tab=post&subscription=${o.subscription}&occurred_at=2026-02-06T10:00"
+                let fields = finance_fields(visit(path,owner).body_text()?,"one-time-charge")?
+                "$fields&unit=repair&unit_minor=55&quantity=2&external_charge_ref=job"
+            } else { bill_charge_form(o,owner)? }
+            let preview = billing_post(input,owner)
+            let form = finance_fields(preview.body_text()?,"record-charge")?
+            let confirmed = "$form&confirm=on"
+            if billing_post(confirmed,owner).status != 303 || billing_post(confirmed,owner).status != 303 { return false }
+            if action == .Drift && billing_post("$initial&confirm=on",owner).status != 409 { return false }
+            let charges = test_owner(o.api,.ListSubscriptionCharges,query)?.items("charges")
+            let amount = if action == .Extra { 110u64 } else { 21u64 }
+            if charges.len() != 1 || charges[0].num("amount_minor") != amount { return false }
+            writes = 1
+        } else {
+            let issued = issue_office_bill(o,owner)?
+            let bill = test_owner(o.api,.ListSiteBills,query)?.items("bills")[0]
+            writes = 1
+            if action is .Propose | .Approve {
+                let path = "${o.home}&tab=propose&id=${bill.text("id")}&subscription=${o.subscription}"
+                let input = finance_fields(visit(path,customer).body_text()?,"propose-adjustment")?
+                let proposal = "$input&period=2026-03&direction=CREDIT&amount_minor=2&reason=Fix&confirm=on"
+                let queue = billing_redirect(billing_post(proposal,customer))?
+                let changes = test_owner(o.api,.ListBillingAdjustments,query)?.items("adjustments")
+                if changes.len() != 1 || changes[0].text("status") != "PROPOSED" { return false }
+                writes += 1
+                if action == .Approve {
+                    let marker = "decision-${changes[0].text("id")}"
+                    let confirm = finance_fields(visit(queue,owner).body_text()?,marker)?
+                    if billing_post("$confirm&decision=APPROVE&reason=Agreed&confirm=on",owner).status != 303 { return false }
+                    if test_owner(o.api,.ListBillingAdjustments,query)?.items("adjustments")[0].text("status") != "APPROVED" { return false }
+                    writes += 1
+                }
+            } else if action == .Compare {
+                let compare = finance_fields(visit(issued,customer).body_text()?,"compare-bill")?
+                let response = billing_post("$compare&expected_total_minor=2900&expected_line_count=2",customer)
+                if response.status != 200 || !response.body_text()?.contains("Reconciled") { return false }
+            } else {
+                let reserve = accounting_reserve(visit(issued,owner).body_text()?,"JSON")?
+                if billing_post(reserve,owner).status != 303 { return false }
+                let live = test_owner(o.api,.GetSiteBillDelivery,bill_query(bill))?.child("delivery")
+                let receipt = accounting_result(visit(issued,owner).body_text()?,live,action != .Reject)?
+                if billing_post(receipt,owner).status != 303 || billing_post(receipt,owner).status != 303 { return false }
+                let expected = if action == .Reject { "REJECTED" } else { "ACCEPTED" }
+                let history = test_owner(o.api,.GetSiteBillDelivery,bill_query(bill))?
+                if history.text("status") != expected || history.items("history").len() != 2 { return false }
+                if action == .ReviewHistory && !visit("$issued&tab=history",owner).body_text()?.contains("source-A3") { return false }
+                writes += 4
+            }
+        }
+        let audit = test_owner(o.api,.VerifyAuditChain,Doc {})?
+        audit.flag("chain_intact") && audit.num("verified_entry_count") == before+writes
+    }
+}
+
+priv fn finance_submission_case(s: FinanceSubmissionCase) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        run_billing_procedure(s.action) ?? false
+    }
+}
+
+@derive(Copy)
+priv struct FinanceSubmissionModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FinanceSubmissionCase {
+    priv action: BillingProcedure = .Meter
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FinanceSubmissionStep { Action(BillingProcedure) }
+
+impl verify.Named<FinanceSubmissionStep> for FinanceSubmissionModel {
+    fn action_name(_m: Self,a: FinanceSubmissionStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<FinanceSubmissionCase,FinanceSubmissionStep> for FinanceSubmissionModel {
+    fn init(_m: Self,mut out: Vec<FinanceSubmissionCase>) { out.push(FinanceSubmissionCase {}) }
+    fn actions(_m: Self,_s: FinanceSubmissionCase,mut out: Vec<FinanceSubmissionStep>) {
+        for value in BillingProcedure.values() { out.push(.Action(value)) }
+    }
+    fn step(_m: Self,s: FinanceSubmissionCase,a: FinanceSubmissionStep) -> Option<FinanceSubmissionCase> {
+        let next = s
+        match a {
+            .Action(value) => next.action = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: FinanceSubmissionCase,mut errors: Vec<verify.FailureId>) {
+        if !finance_submission_case(s) { errors.push(verify.FailureId.invariant("FinanceSubmission",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: posted charges, changes, issuance, reconciliation and receipts preserve exact durable counts" {
+    let spec = verify.spec<FinanceSubmissionModel,FinanceSubmissionCase,FinanceSubmissionStep>(FinanceSubmissionModel {})
+    let run = spec.try_explore(.{name:"FinanceSubmission",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 9 && run.space.generated_edges() == 81
+}
