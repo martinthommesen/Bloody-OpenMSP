@@ -96,3 +96,33 @@ Supply `site_id` and `import_id`. Returns the immutable `import` receipt and its
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id`. Optional `source`, `billing_period` and `currency` narrow the paged `imports`. Each summary includes its `id`, `created_at`, `batch_ref`, `sha256`, period, currency, source, count and total. Results sort by creation time descending and ID ascending.
+
+## ListCompanyBilling
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `billing_period` in UTC `YYYY-MM` and a three-letter uppercase `currency`. Optionally pass `page` and a [closing status](../monthly-close.md#read-the-site-list) in `status`. Returns a page of `sites` sorted by site code and ID, plus `suspended_site_count`. The list covers sites with a subscription in this currency that started before the end of the chosen month. Each issued row includes its transfer status and remaining credit information. Grouped and skipped rows link to their governing `close_id`. While any site in the group is inaccessible, they return `close_restricted: true` instead.
+
+## PreviewCompanyClose
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Send `billing_period`, `currency` and 1 to 50 distinct active `site_ids`. Only `READY` and `GAP_REVIEW` qualify. Returns a `preview` with `statements`, `site_count`, `skipped_site_count`, signed `total_minor` and a `review_token` bound to the provider and selection. Inspect each statement digest and any interval from `skipped_from` inclusive to `skipped_before` exclusive. The preview reserves nothing.
+
+## IssueCompanyBills
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Repeat the selection from [PreviewCompanyClose](#previewcompanyclose) with its `review_token`, `expected_site_count`, `expected_skipped_site_count` and signed `expected_total_minor`. The server checks all sites, amounts and any omitted periods again. Success permanently closes all selected calendars through that month and returns a `close` receipt with the issued `bill_id` of each site. A failed review closes none. Retry the exact request with its original key. Each statement still needs its own [accounting transfer](#preparesitebilldelivery).
+
+## GetCompanyClose
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `close_id` to retrieve the original `close` after verifying every site's current authority, issued statement and totals. It records the operator, time, source and statement digests, billed sites and [reviewed gaps](../monthly-close.md#handle-a-cancelled-subscription). A suspended site prevents access to the grouped receipt. Remaining active sites retain their individual statements.
+
+## ReconcileCompanyBills
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Send `billing_period`, `currency`, 1 to 50 distinct active `site_ids` with issued statements, the UTF-8 [accounting report](../monthly-close.md#compare-an-accounting-report) as `csv`, `expected_row_count` and signed `expected_total_minor`. Returns `comparison` with the file `sha256`, count and amount checks, `unexpected_count` and each selected statement's status. Only complete, unique matches against verified accepted transfers can produce `reconciled` true. This read neither saves the file nor changes a transfer or credit.

@@ -150,7 +150,7 @@ Requires `BILLING` for `site_id`. Optionally supply `subscription_id`, `billing_
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` for `site_id`. Supply `currency` and `billing_period`. Returns a calculated `bill` with `lines`, signed `total_minor`, `pending_adjustment_count` and `digest`. An `earlier_open_period` indicates which month must close first. See [pricing and rounding](../subscriptions.md#check-the-amount).
+Requires `BILLING` for `site_id`. Supply `currency` and `billing_period`. Returns a calculated `bill` with `lines`, signed `total_minor`, `pending_adjustment_count` and `digest`. An `earlier_open_period` identifies the month required for individual issue. In that case `statement_digest` identifies the proposed statement, while `digest` also covers the open-period warning. After permanent cancellation, a provider can [review the interval](finance.md#previewcompanyclose) for omission. See [pricing and rounding](../subscriptions.md#check-the-amount).
 
 ## IssueSiteBill
 

@@ -1,0 +1,77 @@
+namespace openmsp
+
+/// Once an obligation has been billed, period_end also locks all earlier
+/// months. Only definitive cancellation can remove an intervening window
+/// from the review queue. A zero quote alone says nothing about late usage.
+priv struct CloseWindow {
+    priv terminal: bool = true
+    priv last_cancellation: u64 = 0
+    priv gap_activity: bool = false
+    priv current_activity: bool = false
+    priv source_digest: str = ""
+}
+
+priv fn close_window(t: Tx,scope: BillScope,sales: Vec<str>,next: u64) -> CloseWindow fails { Fault } {
+    let facts = CloseWindow {}
+    let revisions: Vec<Doc> = []
+    for id in sales {
+        let row = commercial_record(t,"commercial_subscription",scope.site,id)?
+        let start = row.time("starts_at")?
+        if start >= scope.month.end { continue }
+        revisions.push(row.only("id version"))
+        if start >= scope.month.start {
+            facts.current_activity = true
+            continue
+        }
+        let history = contract_history(row)?
+        let last = history[history.len()-1]
+        if last.mode != .Cancelled || last.effective_at >= next {
+            facts.terminal = false
+        } else {
+            facts.last_cancellation = std.num.max(facts.last_cancellation,last.effective_at)
+        }
+    }
+    facts.source_digest = digest(std.json.encode(revisions))
+    if !facts.terminal { return facts }
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("billing_adjustment/") && !key.starts_with("subscription_charge/") { continue }
+        let row = t.data.rows.get_view(key) ?? continue
+        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { continue }
+        if row.text("tenant_id") != t.tenant { fail denied() }
+        let at = commercial_month(row)?.start
+        if at < next || at >= scope.month.end { continue }
+        if at < scope.month.start { facts.gap_activity = true }
+        else { facts.current_activity = true }
+    }
+    facts
+}
+
+@derive(Copy,Eq,std.Enum,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum ClosingStatus { Ready, GapReview, EarlierOpen, Pending, Open, Dormant, Issued, Skipped, Investigate }
+
+priv fn closing_status(scope: BillScope,next: u64,now: u64,facts: CloseWindow,pending: u64) -> ClosingStatus {
+    let gap = next < scope.month.start
+    if gap && (!facts.terminal || facts.gap_activity) { return .EarlierOpen }
+    if pending > 0 { return .Pending }
+    if now < scope.month.end { return .Open }
+    if facts.terminal && !facts.current_activity { return .Dormant }
+    if gap { .GapReview } else { .Ready }
+}
+
+priv struct CloseDraft {
+    priv status: ClosingStatus
+    priv next: u64
+    priv window: CloseWindow
+    priv bill: Doc
+}
+
+/// Issue and preview evaluate the same posted sources and cancellation
+/// evidence. Nothing in the input can grant permission to jump a month.
+priv fn close_draft(t: Tx,scope: BillScope,sales: Vec<str>,next: u64) -> CloseDraft fails { Fault } {
+    if next > scope.month.start { fail conflict("This month is already closed or precedes the first subscription.") }
+    let window = close_window(t,scope,sales,next)?
+    let bill = site_bill_quote(t,scope,scope.month.start,sales)?
+    let status = closing_status(scope,next,t.now,window,bill.read<u64>("pending_adjustment_count")?)
+    CloseDraft { status,next,window,bill }
+}

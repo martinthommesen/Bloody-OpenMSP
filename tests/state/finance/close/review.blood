@@ -1,0 +1,110 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CloseEdit {
+    Exact, Reorder, Token, Count, Total, GapControl, DifferentOwner, Admin, Operator, Revoked, Renamed,
+    Charge, PriorInvoice, NewFreeService, CurrentProposal, GapProposal, Extra, Duplicate, Empty, Unknown
+}
+
+@derive(Copy)
+priv struct ClosingReviewModel {}
+
+priv fn edit_close(mut m: CloseOffice,mut q: Doc,edit: CloseEdit) fails { Fault } {
+    match edit {
+        .Exact => {}
+        .Reorder => q.put<Vec<str>>("site_ids",[m.first.clone(),m.second.clone()])
+        .Token => q.set("review_token",digest("unreviewed"))
+        .Count => q.number("expected_site_count",1)
+        .Total => q.put("expected_total_minor",-2400i64)
+        .GapControl => q.number("expected_skipped_site_count",0)
+        .DifferentOwner => m.t.who = commerce_reviewer()
+        .Admin => m.t.who = Principal { actor:"ada",role:.Admin,tenant:"acme" }
+        .Operator => m.t.who = Principal { actor:"ada",role:.Operator,tenant:"acme" }
+        .Revoked => map_suspend(mut m.t,m.second,true)?
+        .Renamed => {
+            let revision = field("site_id",m.second)
+            revision.number("expected_version",1)
+            revision.set("name","Central Laboratory")
+            let _ = scoped_call(mut m.t,"UpdateSite",revision)?
+        }
+        .Charge => { let _ = posted_charge(mut m.t,metered_request(m.live,CLOSE_MAY-1,1,"late"))? }
+        .PriorInvoice => {
+            let quote = quote_month(mut m.t,bill_period(m.second,"2026-04"))?
+            let _ = issued_month(mut m.t,bill_issuance(quote))?
+        }
+        .NewFreeService => {
+            let terms = sale_plan("included","USD",0)
+            terms.number("activation_unit_minor",0)
+            let price = apply_reviewed_plan(mut m.t,terms)?.read<Doc>("plan")?
+            let _ = sold_contract(mut m.t,subscription_order(m.first,price,1,MAR_1,"free"))?
+        }
+        .CurrentProposal => { let _ = proposed_change(mut m.t,adjustment_input(m.live,"CREDIT","2026-04"))? }
+        .GapProposal => { let _ = proposed_change(mut m.t,adjustment_input(m.old,"CREDIT","2026-03"))? }
+        .Extra => q.toggle("skip",true)
+        .Duplicate => q.put<Vec<str>>("site_ids",[m.first.clone(),m.first.clone()])
+        .Empty => q.put<Vec<str>>("site_ids",[])
+        .Unknown => q.put<Vec<str>>("site_ids",[m.first.clone(),"elsewhere"])
+    }
+}
+
+priv fn closing_review_holds(edit: CloseEdit) -> bool fails { Fault } {
+    let m = close_office()?
+    let preview = close_preview(mut m.t,m.selection)?
+    let q = close_order(m.selection,preview)?
+    edit_close(mut m,mut q,edit)?
+    if !(edit is .Exact | .Reorder) {
+        let code = match edit {
+            .Admin | .Operator | .Revoked | .Unknown => 403u64
+            .Extra | .Duplicate | .Empty => 400u64
+            _ => 409u64
+        }
+        return commerce_rejection(mut m.t,"IssueCompanyBills",q,code)
+    }
+    let receipt = close_receipt(mut m.t,q)?
+    if receipt.num("site_count") != 2 || receipt.num("total_minor") != 2400 || m.t.all("site_bill").len() != 3 {
+        return false
+    }
+    let snapshot = std.json.encode(m.t.data)
+    m.t.data = std.json.decode<Partition>(snapshot) ?? return false
+    if close_receipt(mut m.t,q)?.ordered() != receipt.ordered() || std.json.encode(m.t.data) != snapshot { return false }
+    map_suspend(mut m.t,m.second,true)?
+    let read = field("close_id",receipt.require("id")?)
+    if !commerce_rejection(mut m.t,"IssueCompanyBills",q,403) || !commerce_rejection(mut m.t,"GetCompanyClose",read,403) {
+        return false
+    }
+    for month in ["2026-03","2026-04"] {
+        let rows = billing_overview(mut m.t,close_scope(month))?
+        if rows.len() != 1 || rows[0].text("site_id") != m.first ||
+            rows[0].has("close_id") || !rows[0].flag("close_restricted") ||
+            rows[0].text("status") != (if month == "2026-04" { "ISSUED" } else { "SKIPPED" }) { return false }
+    }
+    map_suspend(mut m.t,m.second,false)?
+    let past = billing_overview(mut m.t,close_scope("2026-03"))?
+    past.len() == 1 && past[0].text("close_id") == receipt.text("id") &&
+        !past[0].has("close_restricted") && past[0].text("status") == "SKIPPED" &&
+        close_receipt(mut m.t,q)?.ordered() == receipt.ordered()
+}
+
+impl verify.Named<CloseEdit> for ClosingReviewModel {
+    fn action_name(_m: Self,a: CloseEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CloseEdit,CloseEdit> for ClosingReviewModel {
+    fn init(_m: Self,mut out: Vec<CloseEdit>) { out.push(.Exact) }
+    fn actions(_m: Self,_s: CloseEdit,mut out: Vec<CloseEdit>) {
+        for a in CloseEdit.values() { out.push(a) }
+    }
+    fn step(_m: Self,_s: CloseEdit,a: CloseEdit) -> Option<CloseEdit> { .Some(a) }
+    fn check(_m: Self,s: CloseEdit,mut errors: Vec<verify.FailureId>) {
+        if !(closing_review_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ClosingReview",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: monthly close rechecks every selected site and never commits a stale subset" {
+    let spec = verify.spec<ClosingReviewModel,CloseEdit,CloseEdit>(ClosingReviewModel {})
+    let run = spec.try_explore(.{name:"ClosingReview",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 400
+}
