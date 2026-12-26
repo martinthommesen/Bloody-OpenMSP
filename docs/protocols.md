@@ -108,6 +108,8 @@ To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expect
 
 ## Integrate a service client
 
+For a saved platform usage revision or every revision in one UTC month, follow the [TMF635 export guide](usage.md#tmf635). CSV uses a dedicated, verified response. The page and field selectors below apply to JSON.
+
 Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../kernel/tmf.blood) to discover any of the eleven v5 projections. These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
 
 For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. If the server reports that inventory changed during a multi-page lookup, retry the detail GET.

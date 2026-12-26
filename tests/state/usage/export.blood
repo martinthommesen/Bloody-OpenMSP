@@ -1,0 +1,116 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct UsageExports {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ExportSubject { Earlier, Latest, All, WrongMonth, Unscoped }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ExportEvidence { Intact, Count, Digest, Signature, Gap, WrongKey, Customer, OtherTenant, Suspended }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct UsageExportCase {
+    priv subject: ExportSubject = .Earlier
+    priv evidence: ExportEvidence = .Intact
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum UsageExportChoice { Select(ExportSubject), Present(ExportEvidence), Restart(bool) }
+
+impl verify.Named<UsageExportChoice> for UsageExports {
+    fn action_name(_m: Self,a: UsageExportChoice) -> str { std.text.show(a) }
+}
+
+/// Alter the first record only. A self-contained second revision must
+/// remain readable when a report over the whole month is refused.
+priv fn export_scenario(s: UsageExportCase) -> bool fails { Fault } {
+    let source = billing_tx()
+    let copy = monthly_statement(mut source,"2026-01")?
+    // Capture damaged evidence in an otherwise consistent journal so
+    // validating a storage hash cannot stand in for checking both proofs.
+    if s.evidence == .Count { copy.number("work_items_total",1) }
+    if s.evidence == .Digest { copy.set("statement_sha256",digest("unrelated digest")) }
+    if s.evidence == .Signature { copy.set("signature",digest("unrelated signature")) }
+    let t = billing_tx()
+    t.op = .GenerateTenantUsageStatement
+    let earlier = t.add("statement",copy)
+    let latest = monthly_statement(mut t,"2026-01",true)?
+    let id = earlier.require("id")?
+    let current = latest.require("id")?
+    let key = "statement/$id"
+    t.who.role = .Auditor
+    match s.evidence {
+        .Intact | .Count | .Digest | .Signature => {}
+        .WrongKey => {
+            let damaged = earlier.clone()
+            damaged.set("id",current)
+            t.data.rows.insert(key,move damaged)
+        }
+        .Gap => { let _ = t.data.rows.shift_remove(key) }
+        .Customer => t.who.role = .Client
+        .OtherTenant => t.who.tenant = "bravo"
+        .Suspended => t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let q = field("tenant_id","acme")
+    match s.subject {
+        .Earlier => q.set("statement_id",id)
+        .Latest => q.set("statement_id",current)
+        .All => q.set("billing_period","2026-01")
+        .WrongMonth => {
+            q.set("statement_id",current)
+            q.set("billing_period","2026-02")
+        }
+        .Unscoped => {}
+    }
+    let before = std.json.encode(t.data)
+    let result = try commit_test(mut t,.ExportTenantUsageStatements,q)
+    if before != std.json.encode(t.data) { return false }
+    let status: u64 = if s.evidence is .Customer | .OtherTenant | .Suspended { 403 }
+        else if s.subject == .Unscoped { 400 }
+        else if s.subject == .WrongMonth { 404 }
+        else if s.subject != .Latest && s.evidence != .Intact { 409 }
+        else { 200 }
+    if status != 200 {
+        let e = result.err() ?? return false
+        return e.status == status
+    }
+    let file = result?
+    let content = file.require("content")?
+    let all = s.subject == .All
+    file.read<u64>("row_count")? == (if all { 2u64 } else { 1u64 }) &&
+        file.text("billing_period") == "2026-01" &&
+        file.text("sha256") == digest(file.read<str>("content")?) &&
+        content.contains(earlier.require("signature")?) == (s.subject == .Earlier || all) &&
+        content.contains(latest.require("signature")?) == (s.subject == .Latest || all)
+}
+
+impl verify.Model<UsageExportCase,UsageExportChoice> for UsageExports {
+    fn init(_m: Self,mut out: Vec<UsageExportCase>) { out.push(UsageExportCase {}) }
+    fn actions(_m: Self,_s: UsageExportCase,mut out: Vec<UsageExportChoice>) {
+        for v in ExportSubject.values() { out.push(.Select(v)) }
+        for v in ExportEvidence.values() { out.push(.Present(v)) }
+        for v in [true,false] { out.push(.Restart(v)) }
+    }
+    fn step(_m: Self,s: UsageExportCase,a: UsageExportChoice) -> Option<UsageExportCase> {
+        let next = s
+        match a {
+            .Select(v) => next.subject = v
+            .Present(v) => next.evidence = v
+            .Restart(v) => next.restart = v
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: UsageExportCase,mut errors: Vec<verify.FailureId>) {
+        if !(export_scenario(s) ?? false) { errors.push(verify.FailureId.invariant("UsageExports",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an authorized usage export verifies every selected revision or refuses the whole file" {
+    let spec = verify.spec<UsageExports,UsageExportCase,UsageExportChoice>(UsageExports {})
+    let run = spec.try_explore(.{name:"UsageExports",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 90 && run.space.generated_edges() == 1440
+}
