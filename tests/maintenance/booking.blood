@@ -1,0 +1,90 @@
+namespace openmsp
+
+test "one enrolled URI can affect several monitors without muting raw readings or authorizing recovery" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","clinic")?
+    let monitor = demo_monitor(mut t,site,"freezer")?
+    let sibling = monitor_definition(site,"thermostat","DECLARED")?
+    let uri = "urn:asset:freezer"
+    sibling.set("resource_uri",uri)
+    let other = scoped_call(mut t,"RegisterMonitor",sibling)?.child("monitor").require("id")?
+    let node = map_resource(mut t,site,"medicine",monitor)?
+    let cutoff = t.now
+    let intent = planned_repair(t,monitor)
+    let before = t.seq()
+    let review = scoped_call(mut t,"PreviewMaintenanceWindow",intent)?.child("review")
+    assert review.strings("resource_uris") == [uri] && review.num("monitor_count") == 2
+    assert review.num("overlap_count") == 0 && t.seq() == before
+    let input = include_booking_review(intent,review)?
+    input.set("idempotency_key","authorized-repair")
+    let created = scoped_call(mut t,"UpsertMaintenanceWindow",input)?
+    let seq = t.seq()
+    assert scoped_call(mut t,"UpsertMaintenanceWindow",input)?.ordered() == created.ordered()
+    assert t.seq() == seq
+    let window = created.child("maintenance_window")
+    let selected = scoped_call(mut t,"ListMaintenanceWindows",field("monitor_id",other))?.items("windows")
+    assert selected.len() == 1 && selected[0].text("id") == window.text("id")
+    assert selected[0].strings("resource_uris") == [uri]
+    t.now += 30
+    assert active_window(t,"SUPPRESS_ALARMS",uri)? == window.text("id")
+    assert commit_test(mut t,.IngestAlarm,disk_issue(uri,"warm"))?.flag("suppressed_by_maintenance")
+    let _ = monitor_sample(mut t,monitor,"DECLARED",true)?
+    assert map_status(mut t,node,cutoff)?.text("basis") == "SUPPRESSED"
+    let history = field("monitor_id",monitor)
+    history.set("metric_key","ready")
+    assert scoped_call(mut t,"GetPerformanceHistory",history)?.items("points").len() == 1
+    t.now += 1
+    let _ = scoped_call(mut t,"CancelMaintenanceWindow",window_revision(window))?
+    let held = map_status(mut t,node,cutoff)?
+    assert held.text("basis") == "BEFORE_MAINTENANCE_END" && !held.flag("recovery_ready")
+    t.now += 1
+    let _ = monitor_sample(mut t,monitor,"DECLARED",true)?
+    assert map_status(mut t,node,cutoff)?.flag("recovery_ready")
+    assert !commit_test(mut t,.IngestAlarm,disk_issue(uri,"after"))?.flag("suppressed_by_maintenance")
+}
+
+test "every window needs the reviewed scope, a company freeze needs explicit confirmation, and a freeze leaves alarms visible" {
+    let t = trial_tx()
+    let alarm = storage_window(t.now,"sid:db")
+    assert unchanged_map_error(mut t,"UpsertMaintenanceWindow",alarm,400)
+    let q = field("title","Audit period")
+    q.number("starts_at",t.now+700)
+    q.number("ends_at",t.now+1000)
+    q.set("window_kind","CHANGE_FREEZE")
+    q.toggle("tenant_wide",true)
+    let approved = reviewed_repair(mut t,q)?
+    let silent = approved.clone()
+    silent.remove("confirm_tenant_wide")
+    assert unchanged_map_error(mut t,"UpsertMaintenanceWindow",silent,400)
+    let before = t.now
+    t.now += 600
+    assert unchanged_map_error(mut t,"UpsertMaintenanceWindow",approved,409)
+    let saved = book_repair(mut t,q)?.child("maintenance_window")
+    t.now = before+700
+    assert active_window(t,"CHANGE_FREEZE","urn:unrelated")? == saved.text("id")
+    assert !commit_test(mut t,.IngestAlarm,disk_issue("sid:db","during"))?.flag("suppressed_by_maintenance")
+    t.now = before+1000
+    assert active_window(t,"CHANGE_FREEZE","urn:unrelated")?.is_empty()
+}
+
+test "a monitor revision invalidates a pending review but cannot retarget an existing window" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","store")?
+    let id = demo_monitor(mut t,site,"lights")?
+    let draft = planned_repair(t,id)
+    let booked = book_repair(mut t,draft)?.child("maintenance_window")
+    let review = scoped_call(mut t,"PreviewMaintenanceWindow",draft)?.child("review")
+    assert review.num("overlap_count") == 1
+    let input = include_booking_review(draft,review)?
+    let rename = field("monitor_id",id)
+    rename.number("expected_version",1)
+    rename.set("name","Emergency lights")
+    rename.set("reason","Recommissioning")
+    let _ = scoped_call(mut t,"UpdateMonitor",rename)?
+    assert unchanged_map_error(mut t,"UpsertMaintenanceWindow",input,409)
+    let query = field("monitor_id",id)
+    let old = scoped_call(mut t,"ListMaintenanceWindows",query)?.items("windows")[0]
+    assert old.ordered() == booked.ordered() && old.strings("resource_uris") == ["urn:asset:lights"]
+    t.now += 30
+    assert active_window(t,"SUPPRESS_ALARMS","urn:asset:lights")? == old.text("id")
+}
