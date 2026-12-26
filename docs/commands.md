@@ -23,7 +23,7 @@ To maintain a local view of work, alarms, service health and approvals, follow t
 
 Command names are case-sensitive. The application usually uses `snake_case` keys. Enum spellings belong to each contract. For example, `TROUBLE_TICKET` is a work kind, `admin` is a role and `runbook` is an article kind. SCIM and TM Forum adapters have their own wire conventions in [the protocol guide](protocols.md).
 
-Use an explicit `tenant_id` for a tenant command from the local owner or an [assigned provider operator](administration.md#assign-a-provider-operator). A tenant-bound identity can omit its own tenant. A directory command may use a slug to select a record inside the provider partition. The [role checks](../kernel/access.blood) and [domain rules](../domains/) can restrict a command further, for example to the requester who owns a ticket. A command descriptor lists the route's minimum capability.
+Use an explicit `tenant_id` for a tenant command from an [owner](runtime.md#bind-an-identity) or an [assigned provider operator](administration.md#assign-a-provider-operator). A tenant-bound identity can omit its own tenant. A directory command may use a slug to select a record inside the provider partition. The [role checks](../kernel/access.blood) and [domain rules](../domains/) can restrict a command further, for example to the requester who owns a ticket. A command descriptor lists the route's minimum capability.
 
 ## Retry a command
 

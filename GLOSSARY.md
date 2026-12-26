@@ -8,6 +8,7 @@ Use the same names in the workspace, command line, protocols and worker logs. Th
 | --- | --- |
 | **Provider** | The managed service provider operating the shared directory and catalog. An *external provider* is a separate system that carries out an operation or accepts a notification. |
 | **Tenant** | One organization with its own **work items**, policies, records and journal. The **provider** can serve many tenants. |
+| **Provider operator** | A [shared responder](docs/runtime.md#bind-an-identity) who selects one company at a time from their active **operator assignments**. An ordinary **operator** works in one company. |
 | **Operator assignment** | A [company-approved interval](docs/administration.md#assign-a-provider-operator) when a named provider responder can support one company. A company group or a team membership grants no operator access. |
 | **Principal** | An authenticated actor, role and tenant binding. Only the provider owner can hold a wildcard binding. |
 | **Requester** | The person asking for service. A principal with the requester role can read their own requester-visible work. |

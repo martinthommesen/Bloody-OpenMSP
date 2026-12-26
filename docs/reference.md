@@ -44,9 +44,9 @@ Each entry gives the operation's effect, required access, primary partition, ret
 | --- | --- |
 | `owner` | Owner only |
 | `admin` | Owner, administrator |
-| `operations` | Owner, administrator, operator |
-| `staff` | Owner, administrator, operator, client |
-| `any` | Owner, administrator, operator, client, requester |
+| `operations` | Owner, administrator, operator, provider operator |
+| `staff` | Owner, administrator, operator, provider operator, client |
+| `any` | Owner, administrator, operator, provider operator, client, requester |
 | `audit` | Owner, administrator, auditor |
 | `ingest` | Owner, administrator, operator, worker |
 | `worker` | Owner, worker |
@@ -55,9 +55,11 @@ Each entry gives the operation's effect, required access, primary partition, ret
 
 [Access](../kernel/access.blood) is the first check. A handler can restrict visibility, require an independent actor, or check the current state of the selected records. A requester can see their own requester-visible work. A client can see requester-visible and organization-internal work. Provider-only content stays restricted.
 
+A [provider operator](administration.md#assign-a-provider-operator) needs a current assignment for each company. Directory access is limited to `GetProvider`, `ListAuthorizedTenants` without a group filter and `GetTenant` for an assigned company. Ingestion requires a different role.
+
 ## Common fields
 
-- **Scope** — A `tenant` call uses one active organization. Supply `tenant_id` when acting as the owner. A bound principal defaults to its own tenant. A `directory` call addresses the provider partition. The operation can still require a tenant selector. Do not combine selectors that name different tenants.
+- **Scope** — A `tenant` call uses one active organization. Supply `tenant_id` as the owner or a provider operator. A bound principal defaults to its own tenant. A `directory` call addresses the provider partition. The operation can still require a tenant selector. Do not combine selectors that name different tenants.
 - **Revision** — Copy the saved record's `version` into `expected_version` when an edit requires it. Reread the result after a conflict and review the change before resubmitting. Some operations require additional revisions, such as the current team and schedule.
 - **Retry** — For `replay` and `omit_secret`, a fresh `idempotency_key` is optional. For `require_key` it is mandatory. Retry with the original key and body to recover the saved response. For `no_receipt`, inspect current state before acting again. See [receipt behavior](commands.md#retry-a-command).
 - **Pagination** — Operations using [standard pagination](../kernel/state.blood) take a `page` object. Set `page_size` to request up to 500 rows. Missing or zero means 100. Copy `page.next_page_token` to `page.page_token` for the next call. Keep the filters unchanged. These offsets can shift when rows change. For a consistent local projection follow [synchronization](sync.md).
