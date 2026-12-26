@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ServiceReviewModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SuppliedEnvironment { Production, Prod, Live, Absent, Staging, Test, MixedProd, MixedTest, Blank, Other, Number, Null }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ServiceReviewCase {
+    priv change: SuppliedEnvironment = .Production
+    priv cosign: bool = false
+    priv denied: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ServiceReviewStep { Cosign, Denied, Edit(SuppliedEnvironment) }
+
+impl verify.Named<ServiceReviewStep> for ServiceReviewModel {
+    fn action_name(_m: Self,a: ServiceReviewStep) -> str { std.text.show(a) }
+}
+
+priv fn service_review(s: ServiceReviewCase) -> bool fails { Fault } {
+    let t = action_fixture(false,s.cosign)?
+    let attrs = field("sla_tier","standard")
+    match s.change {
+        .Production => attrs.set("environment","production")
+        .Prod => attrs.set("environment","prod")
+        .Live => attrs.set("environment","live")
+        .Absent => {}
+        .Staging => attrs.set("environment","staging")
+        .Test => attrs.set("environment","test")
+        .MixedProd => attrs.set("environment","  PrOdUcTiOn  ")
+        .MixedTest => attrs.set("environment"," TeST ")
+        .Blank => attrs.set("environment","  ")
+        .Other => attrs.set("environment","preprod")
+        .Number => attrs.number("environment",2)
+        .Null => attrs.fields.insert("environment",.Null)
+    }
+    let app = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+    app.set("attributes_json",attrs.ordered())
+    let input = field<Vec<Doc>>("assertions",[evidence_node("sid:db","RESOURCE"),app])
+    let invalid = s.change is .Blank | .Other | .Number | .Null
+    if invalid {
+        if !refused_command(mut t,.IngestAssertions,input,400) { return false }
+        // A stored observation can lack a usable label even when intake is strict.
+        let row = t.all("assertion")[1].clone()
+        row.set("attributes_json",attrs.ordered())
+        let _ = t.save("assertion",row.require("id")?,row)
+    } else { let _ = commit_test(mut t,.IngestAssertions,input)? }
+    if s.denied {
+        let tenant = t.settings()?
+        let rules = governance(tenant)?
+        rules.denied_mcp_tools = [.ScaleDeployment]
+        tenant.put("autonomy_governance",rules)
+        t.directory.rows.insert("tenant/acme",tenant)
+    }
+    let decision = evaluate_policy(t,t.all("execution")[0],.ScaleDeployment,ActionInput { target_uris:["sid:db"] },0.9,"")?
+    let quorum = decision.required_quorum
+    let prod = !(s.change is .Staging | .Test | .MixedTest)
+    let unknown = invalid || s.change == .Absent
+    let dual = prod && s.cosign
+    if quorum.all_production_cfs_uris.contains("sid:cfs:app") != prod || quorum.require_client_prod_cosign != dual { return false }
+    if decision.review_reasons.contains("unclassified_environment") != unknown { return false }
+    if s.denied { return decision.outcome == .Deny && decision.deny_reasons.contains("tool_explicitly_denied") }
+    let review = unknown || dual
+    decision.review_reasons.contains("client_cosign") == dual &&
+        decision.outcome == (if review { PolicyOutcome.RequireHumanApproval } else { .AllowAuto })
+}
+
+impl verify.Model<ServiceReviewCase,ServiceReviewStep> for ServiceReviewModel {
+    fn init(_m: Self,mut out: Vec<ServiceReviewCase>) { out.push(ServiceReviewCase {}) }
+    fn actions(_m: Self,_s: ServiceReviewCase,mut out: Vec<ServiceReviewStep>) {
+        out.push(.Cosign)
+        out.push(.Denied)
+        for change in SuppliedEnvironment.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ServiceReviewCase,a: ServiceReviewStep) -> Option<ServiceReviewCase> {
+        let next = s
+        match a {
+            .Cosign => next.cosign = !s.cosign
+            .Denied => next.denied = !s.denied
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ServiceReviewCase,mut errors: Vec<verify.FailureId>) {
+        if !(service_review(s) ?? false) { errors.push(verify.FailureId.invariant("ServiceReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only known nonproduction services avoid production rules across intake and policy" {
+    let spec = verify.spec<ServiceReviewModel,ServiceReviewCase,ServiceReviewStep>(ServiceReviewModel {})
+    let run = spec.try_explore(.{ name:"ServiceReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

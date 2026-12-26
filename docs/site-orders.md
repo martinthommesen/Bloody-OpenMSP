@@ -12,7 +12,7 @@ Follow [Publish subscription plans and site offers](publication.md) to register 
 
 First publication reserves each catalog key for site orders across the company. This includes previous editions, future editions and withdrawn offers. The general catalog stops listing that key. Staff can continue to maintain and retire existing standalone targets, but new additions must use a site offer. Use a separate key if you also need a standalone service. Withdrawing an offer leaves approved and completed purchases unchanged.
 
-For a bundle, give each component a unique code. A monitor that needs a connection first can declare `"relies_on_item_codes":["connection"]` when the same offer includes the `connection` item. The first submitted item selects the order’s routing rules. Prerequisites run first and reverse last. Quantity is a count of subscription units for the entire bundle. Each line represents one operation with that quantity, so confirm that the chosen provider supports it.
+Give every component an explicit, unique `item_code`. Use the [order code rules](orders.md) for both item names and dependencies. A malformed reference rejects the offer before it reserves any catalog keys. A monitor that needs a connection first can declare `"relies_on_item_codes":["connection"]` when the same offer includes the `connection` item. The first submitted item selects the order’s routing rules. Prerequisites run first and reverse last. Quantity is a count of subscription units for the entire bundle. Each line represents one operation with that quantity, so confirm that the chosen provider supports it.
 
 ## Place and review a purchase
 

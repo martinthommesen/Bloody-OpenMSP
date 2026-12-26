@@ -1,0 +1,113 @@
+namespace openmsp
+
+priv fn group_assignment(s: Server,group: str,actor: str) -> bool
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let data = order_storage(s)?
+    let team = data.get("team",group)?.child("members")
+    let grants = 0u64
+    for role in data.all("role") {
+        if role.text("scim_group_id") != group { continue }
+        if role.text("engaged_subject_id") != actor || role.text("role_name") != "viewer" { return false }
+        grants += 1
+    }
+    grants == 1 && team.fields.len() == 1 && team.has(actor)
+}
+
+priv fn repeated_members(actor: str,n: u64) -> Vec<Doc> {
+    let items: Vec<Doc> = []
+    for _ in 0..n { items.push(field("value",actor)) }
+    items
+}
+
+priv fn group_batch(first: str,last: str,count: u64) -> Doc {
+    let add = field("op","add")
+    add.put("value",field("members",repeated_members(first,count/2)))
+    let replace = field("op","replace")
+    replace.set("path","urn:ietf:params:scim:schemas:core:2.0:Group:Members")
+    replace.put("value",repeated_members(last,count-count/2))
+    field<Vec<Doc>>("Operations",[add,replace])
+}
+
+test "a repeated membership list costs its full length across edits before any grants change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("directory-limit")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("directory")?)?
+        let token = directory_client(s)?
+        let (user,group) = provide { Web(s.clone()) } { directory_seed(token)? }
+        let target = group.require("id")?
+        let first = user.require("id")?
+        let last = test_owner(s,.ProvisionUser,field("userName","Second"))?.require("id")?
+        let map = field("group_id",target)
+        map.set("spicedb_relation","viewer")
+        let _ = test_owner(s,.UpsertScimGroupRoleMapping,map)?
+        let start = directory_count(s)?
+        let path = "/scim/v2/Groups/$target"
+        let response = provide { Web(s.clone()) } {
+            scim_result(http.TestReq.patch(path).json(group_batch(first,last,4097)),token,400)?
+        }
+        assert response.text("detail").contains("split") && response.text("scimType") == "invalidValue"
+        assert directory_count(s)? == start && group_assignment(s,target,first)?
+        provide { Web(s.clone()) } {
+            assert scim_result(http.TestReq.get(path),token)?.ordered() == group.ordered()
+            let corrected = group_batch(first,last,4096)
+            let result = scim_result(http.TestReq.patch(path).json(corrected),token)?
+            assert result.items("members").len() == 1 && result.items("members")[0].text("value") == last
+            let saved = directory_count(s)?
+            assert saved > start && group_assignment(s,target,last)?
+            assert scim_result(http.TestReq.patch(path).json(corrected),token)?.ordered() == result.ordered()
+            assert directory_count(s)? == saved
+        }
+    }
+}
+
+test "SCIM users and groups reject a deep extension before creating resources" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("scim-depth")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("scim")?)?
+        let token = directory_client(s)?
+        let before = directory_count(s)?
+        provide { Web(s.clone()) } {
+            for user in [true,false] {
+                let path = if user { "/scim/v2/Users" } else { "/scim/v2/Groups" }
+                let q = field(if user { "USERNAME" } else { "DisplayName" },"Green")
+                let value = field("leaf","text")
+                for _ in 0..15 { value = field("nested",value) }
+                q.put("urn:example:settings",value)
+                let failure = scim_result(http.TestReq.post(path).json(q),token,400)?
+                assert failure.text("scimType") == "invalidValue" && failure.text("detail").contains("nesting")
+                assert directory_count(s)? == before
+            }
+        }
+    }
+}
+test "direct ProvisionGroup rejects the last filtered reference and a corrected batch keeps independent grants" {
+    let t = trial_tx()
+    let actor = commit_test(mut t,.ProvisionUser,field("userName","Responder"))?.require("id")?
+    let manual = field("engaged_subject_id",actor)
+    manual.set("spicedb_relation","viewer")
+    let role = commit_test(mut t,.UpsertPartyRole,manual)?.require("party_role_id")?
+    let group = field("displayName","Duty")
+    group.put("members",repeated_members(actor,1))
+    let id = commit_test(mut t,.ProvisionGroup,group)?.require("id")?
+    let mapping = field("group_id",id)
+    mapping.set("spicedb_relation","viewer")
+    let _ = commit_test(mut t,.UpsertScimGroupRoleMapping,mapping)?
+    let initial = std.json.encode(t.data)
+    let action = selected_edit("add","members")
+    action.put("value",repeated_members(actor,4096))
+    let remove = selected_edit("remove","members[value eq \"$actor\"]")
+    let rejected = user_patch(id,[action.clone(),remove.clone()])
+    let attempt = try commit_test(mut t,.ProvisionGroup,rejected)
+    assert attempt is .Err(e) && e.status == 400 && e.message.contains("4096")
+    assert initial == std.json.encode(t.data)
+    action.put("value",repeated_members(actor,4095))
+    let corrected = user_patch(id,[action,remove])
+    let _ = commit_test(mut t,.ProvisionGroup,corrected)?
+    assert t.get("role",role)?.num("version") == 1 && t.all("role").len() == 1
+    assert t.get("group",id)?.items("members").is_empty() && t.get("team",id)?.child("members").fields.is_empty()
+    let saved = std.json.encode(t.data)
+    let _ = commit_test(mut t,.ProvisionGroup,corrected)?
+    assert saved == std.json.encode(t.data)
+}

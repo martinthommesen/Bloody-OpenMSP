@@ -11,38 +11,67 @@ priv struct BlueprintReadersCase {
     priv change: ReaderCase = .TenantDraft
     priv external: bool = false
     priv client: bool = false
+    priv process: bool = false
+    priv disabled: bool = false
+    priv reserved: bool = false
+    priv restricted: bool = false
 }
 
 @derive(Copy,Eq,Hash,Show)
-priv enum BlueprintReadersStep { External, Client, Edit(ReaderCase) }
+priv enum BlueprintReadersStep { External, Client, Process, Disabled, Reserved, Restricted, Edit(ReaderCase) }
 
 impl verify.Named<BlueprintReadersStep> for BlueprintReadersModel {
     fn action_name(_m: Self,a: BlueprintReadersStep) -> str { std.text.show(a) }
 }
 
-
 priv fn same_revision_audience(s: BlueprintReadersCase) -> bool fails { Fault } {
     let t = trial_tx()
     let draft = s.change is .TenantDraft | .SharedDraft
     let published = s.change is .TenantPublished | .SharedPublished
-    let edition = item_spec(r#"{"type":"object","properties":{}}"#)
-    let status = if published { "PUBLISHED" } else if draft { "DRAFT" } else { "DEPRECATED" }
-    edition.set("status",status)
+    let edition = item_spec(r#"{"type":"object","properties":{"desk":{"type":"string"}}}"#)
+    edition.set("status",if published { "PUBLISHED" } else if draft { "DRAFT" } else { "DEPRECATED" })
     if s.change is .TenantDraft | .TenantPublished | .TenantDeprecated { edition.set("owner_tenant_id","acme") }
+    if s.process { edition.set("kind","RUNBOOK_WORKFLOW") }
+    if s.restricted { edition.put("cel_rules",field("ui_visibility_expr",r#"role != "client""#)) }
     let provider = catalog_provider()
     provider.data.rows.insert("tenant/acme",field("status","ACTIVE"))
-    let record = commit_test(mut provider,.ApplyBlueprint,edition)?.child("blueprint")
-    let id = record.require("id")?
-    t.directory.rows.insert("blueprint/$id",record)
+    let raw = commit_test(mut provider,.ApplyBlueprint,edition)?.child("blueprint")
+    let id = raw.require("id")?
+    t.directory = provider.data.clone()
+    let q = field("blueprint_key","access.desk")
+    q.number("compatible_major_version",1)
+    if published {
+        let data = q.clone()
+        data.toggle("enabled",!s.disabled)
+        data.set("schema_subtype_patch_json",r#"{"required":["desk"]}"#)
+        let _ = commit_test(mut t,.ApplyTenantBlueprintOverride,data)?
+    }
+    if s.reserved { let _ = t.save("site_catalog_key","access.desk",Doc {}) }
     t.who.role = if s.external { if s.client { Role.Client } else { Role.Requester } }
         else if s.client { Role.Operator } else { Role.Admin }
-    let listed = commit_test(mut t,.ListBlueprints,Doc {})?.items("blueprints")
-    let expected = published || !s.external
-    if listed.len() != (if expected { 1u64 } else { 0u64 }) { return false }
-    let exact = commit_test(mut t,.GetBlueprint,field("blueprint_id",id)) catch {
-        e => return !expected && e.status == 404
+    let offered = published && !s.process && !s.disabled && !s.reserved && !(s.restricted && s.external && s.client)
+    let view = commit_test(mut t,.ResolveEffectiveCatalog,Doc {})?
+    let specs = view.items("effective_catalog_specs")
+    if specs.len() != (if offered { 1u64 } else { 0u64 }) { return false }
+    if offered && (!specs[0].has("pinned_override_id") || parse(specs[0].require("json_schema")?)?.strings("required").len() != 1) { return false }
+    let visible = !s.external || offered
+    let listed = commit_test(mut t,.ListBlueprints,Doc {})?
+    let rows = listed.items("blueprints")
+    if rows.len() != (if visible { 1u64 } else { 0u64 }) || listed.child("page").num("total_count") != rows.len() { return false }
+    if visible && rows[0].ordered() != (if s.external { specs[0].ordered() } else { raw.ordered() }) { return false }
+    for ref in [id.clone(),"access.desk"] {
+        let request = field("blueprint_id",ref)
+        if visible && (ref == id || published) {
+            if commit_test(mut t,.GetBlueprint,request)?.child("blueprint").ordered() != rows[0].ordered() { return false }
+        } else if !refused_command(mut t,.GetBlueprint,request,404) { return false }
     }
-    expected && exact.child("blueprint").ordered() == listed[0].ordered()
+    if s.external {
+        return refused_command(mut t,.GetTenantBlueprintOverride,q,403) && refused_command(mut t,.ListTenantBlueprintOverrides,Doc {},403)
+    }
+    let settings = commit_test(mut t,.ListTenantBlueprintOverrides,Doc {})?.items("overrides")
+    if !published { return settings.is_empty() && refused_command(mut t,.GetTenantBlueprintOverride,q,404) }
+    let saved = commit_test(mut t,.GetTenantBlueprintOverride,q)?.child("override")
+    settings.len() == 1 && settings[0].ordered() == saved.ordered() && saved.flag("enabled") != s.disabled
 }
 
 impl verify.Model<BlueprintReadersCase,BlueprintReadersStep> for BlueprintReadersModel {
@@ -50,6 +79,10 @@ impl verify.Model<BlueprintReadersCase,BlueprintReadersStep> for BlueprintReader
     fn actions(_m: Self,_s: BlueprintReadersCase,mut out: Vec<BlueprintReadersStep>) {
         out.push(.External)
         out.push(.Client)
+        out.push(.Process)
+        out.push(.Disabled)
+        out.push(.Reserved)
+        out.push(.Restricted)
         for change in ReaderCase.values() { out.push(.Edit(change)) }
     }
     fn step(_m: Self,s: BlueprintReadersCase,a: BlueprintReadersStep) -> Option<BlueprintReadersCase> {
@@ -57,6 +90,10 @@ impl verify.Model<BlueprintReadersCase,BlueprintReadersStep> for BlueprintReader
         match a {
             .External => next.external = !s.external
             .Client => next.client = !s.client
+            .Process => next.process = !s.process
+            .Disabled => next.disabled = !s.disabled
+            .Reserved => next.reserved = !s.reserved
+            .Restricted => next.restricted = !s.restricted
             .Edit(value) => next.change = value
         }
         .Some(next)
@@ -66,9 +103,9 @@ impl verify.Model<BlueprintReadersCase,BlueprintReadersStep> for BlueprintReader
     }
 }
 
-test "model: catalog readers see the same editions by exact ID and in lists" {
+test "model: catalog readers agree on list, key, revision, effective and override access" {
     let spec = verify.spec<BlueprintReadersModel,BlueprintReadersCase,BlueprintReadersStep>(BlueprintReadersModel {})
     let run = spec.try_explore(.{ name:"BlueprintReaders",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+    assert run.space.states_len() == 384 && run.space.generated_edges() == 4608
 }

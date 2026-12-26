@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TmfDocumentModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TmfWrite { Create, Merge, Sequence }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TmfDocumentCase {
+    priv write: TmfWrite = .Create
+    priv axis: DocumentAxis = .Depth
+    priv size: DocumentSize = .Below
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TmfDocumentStep { Write(TmfWrite), Axis(DocumentAxis), Size(DocumentSize) }
+
+impl verify.Named<TmfDocumentStep> for TmfDocumentModel {
+    fn action_name(_m: Self,a: TmfDocumentStep) -> str { std.text.show(a) }
+}
+
+// The application supports scalar assignments only. An in-budget array in a
+// merge patch must still fail field validation after it passes the reader.
+priv fn measured_ticket_input(s: TmfDocumentCase,path: str) -> (http.TestReq,DocumentLimits) {
+    match s.write {
+        .Create => {
+            let body = r#"{"name":"Final","extra":{"samples":[1,2,3]}}"#
+            let request = http.TestReq.post("$TICKET_API?tenantId=acme").header("Content-Type","application/json").body_text(body)
+            (request,DocumentLimits { depth:4,values:7,fields:2,items:3,key_bytes:7 })
+        }
+        .Merge => {
+            if s.axis == .Items {
+                return (edits(path,r#"{"description":[1,2]}"#,1,MERGE_JSON),DocumentLimits { items:2 })
+            }
+            (edits(path,r#"{"name":"Final","description":"Edit"}"#,1,MERGE_JSON),DocumentLimits { depth:2,values:3,fields:2,key_bytes:11 })
+        }
+        .Sequence => {
+            let body = r#"[{"op":"replace","path":"/name","value":"First"},{"op":"replace","path":"/name","value":"Final"}]"#
+            (edits(path,body),DocumentLimits { depth:3,values:9,fields:3,items:2,key_bytes:5 })
+        }
+    }
+}
+
+priv fn measured_ticket(s: TmfDocumentCase) -> bool
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = transport_fixture("/tmf/input-budget")?
+    let original = provide { Web(server.clone()) } {
+        http.call_req(http.TestReq.post("$TICKET_API?tenantId=acme").bearer(TEST_OWNER).json(field("name","Initial")))
+    }
+    if original.status != 201 { return false }
+    let path = "${original.json<Doc>()?.require("href")?}?tenantId=acme"
+    let before = std.json.encode(order_storage(server)?)
+    let (request,shape) = measured_ticket_input(s,path)
+    server.document_limits = document_boundary(shape,s.axis,s.size)
+    let result = provide { Web(server.clone()) } {
+        http.call_req(request.header("Idempotency-Key","limit").bearer(TEST_OWNER))
+    }
+    if result.error.is_some() { return false }
+    let excessive = s.size == .Above
+    let refused = excessive || (s.write == .Merge && s.axis == .Items)
+    if refused {
+        if result.status != 400 || result.body_text()?.contains("exceeds") != excessive { return false }
+        if std.json.encode(order_storage(server)?) != before { return false }
+    } else if result.status != (if s.write == .Create { 201u16 } else { 200u16 }) ||
+        result.json<Doc>()?.text("name") != "Final" || std.json.encode(order_storage(server)?) == before { return false }
+    let expected = if refused { original } else { result }
+    let url = "${expected.json<Doc>()?.require("href")?}?tenantId=acme"
+    let tag = if refused || s.write == .Create { "\"1\"" } else { "\"2\"" }
+    let reopened = provide { Web(server.clone()) } {
+        http.call_req(http.TestReq.get(url).bearer(TEST_OWNER))
+    }
+    reopened.status == 200 && reopened.header("etag") == .Some(tag) && reopened.header("etag") == expected.header("etag") &&
+        reopened.body_text()? == expected.body_text()? && directory_count(server)? > 0
+}
+
+impl verify.Model<TmfDocumentCase,TmfDocumentStep> for TmfDocumentModel {
+    fn init(_m: Self,mut out: Vec<TmfDocumentCase>) { out.push(TmfDocumentCase {}) }
+    fn actions(_m: Self,_s: TmfDocumentCase,mut out: Vec<TmfDocumentStep>) {
+        for x in TmfWrite.values() { out.push(.Write(x)) }
+        for x in DocumentAxis.values() { out.push(.Axis(x)) }
+        for x in DocumentSize.values() { out.push(.Size(x)) }
+    }
+    fn step(_m: Self,s: TmfDocumentCase,a: TmfDocumentStep) -> Option<TmfDocumentCase> {
+        let next = s
+        match a {
+            .Write(x) => next.write = x
+            .Axis(x) => next.axis = x
+            .Size(x) => next.size = x
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TmfDocumentCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            measured_ticket(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("TmfDocument",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: TMF writes share a document allowance and follow field and revision rules" {
+    let spec = verify.spec<TmfDocumentModel,TmfDocumentCase,TmfDocumentStep>(TmfDocumentModel {})
+    let run = spec.try_explore(.{ name:"TmfDocument",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 45 && run.space.generated_edges() == 495
+}

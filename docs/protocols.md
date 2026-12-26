@@ -33,6 +33,20 @@ Omit `filter` for an unfiltered list. An empty, blank or malformed expression re
 
 Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Each `emails.value` comparison, including `ne`, needs a matching element. To find people without an address use `not (emails.value pr)`.
 
+### Document limits
+
+For every user and group POST, PUT or PATCH, the [JSON reader](../adapters/document_limits.blood) measures the whole document before decoding a resource. A limit includes its endpoint.
+
+| Limit | What counts |
+| --- | --- |
+| 16 levels | The root is level one. Each array element and field value adds one level, including a scalar. |
+| 16,384 values | Every object, array, string, number, boolean and null counts once. Siblings share the same allowance. |
+| 4,096 fields | Count the keys in each object separately. Keys do not count as values. |
+| 4,096 items | Count the elements of each array separately. |
+| 256 bytes | Count the UTF-8 bytes of each decoded key, including any schema prefix. |
+
+The reader counts nested edits, metadata and ignored extension data. The adapter accepts core attribute names without regard to ASCII case and rejects duplicate names after normalization. It skips top-level `urn:` extension data and read-only fields such as `id` and `meta` on resource writes. A PATCH envelope carries `Operations` and optional `schemas`. An unsupported top-level attribute or an exceeded limit returns HTTP 400 with a SCIM error and leaves the directory unchanged.
+
 ### Provision or edit a profile
 
 The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token without opening profiles.
@@ -50,6 +64,12 @@ User names are independent of primary email addresses. Only an explicit `emails`
 [Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. A valid selector with no match returns 400 with `scimType` set to `noTarget`. A malformed or ambiguous selector rejects the patch. An add can supply a new label. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
 
 ### Maintain groups
+
+Each request can supply **4,096 member references** across all operations. A repeated member counts every time, even when a later operation replaces the whole list. An add, replace or removal list costs one per entry. A removal by filter costs one and takes no value. Clearing all members costs zero. The rule applies equally to bare, schema-qualified and pathless changes and to direct `ProvisionGroup` calls.
+
+A PATCH can contain 1–256 operations. Each step can produce up to 4,096 distinct members. Rechecking the staged group uses no additional references. Only the final membership updates the team and its mapped roles.
+
+If a batch exceeds a limit, read the current group and send smaller ordered additions and removals. Retry a failed batch after correcting it. Each successful request commits independently. Keep an atomic replacement in a single request because a later replacement discards the earlier list.
 
 A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Adding a group member again preserves member order, revision, team and `meta.lastModified` unless another operation in the same request requires a write.
 
@@ -115,6 +135,12 @@ Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a co
 For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. If the server reports that inventory changed during a multi-page lookup, retry the detail GET.
 
 Send the last detail `ETag` as `If-None-Match` on GET. Only an authorized read can return a bodyless 304. Use a strong or weak equivalent, a comma-separated list in one field, or `*` for any visible representation. When the representation changes, the response includes the current validator.
+
+### Write a resource
+
+Creation, hub registration, merge patch and ordered JSON Patch share the [document limits](#document-limits). The complete input counts, including discarded creation fields, nested service characteristics and all patch operations. A size error returns 400 before a write. A rejected creation leaves the retry key available for the corrected request.
+
+On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 
 Use an `Idempotency-Key` for a creation retry. For an editable ticket, problem or change, include the current strong `ETag` in `If-Match`. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting. Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 

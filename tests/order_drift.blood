@@ -1,8 +1,12 @@
 namespace openmsp
 
 priv fn edit_provider(mut t: Tx, change: BindingEdit) fails { Fault } {
-    t.who.role = .Admin
     let b = t.all("binding")[0].clone()
+    edit_order_binding(mut t,b,change)?
+}
+
+priv fn edit_order_binding(mut t: Tx,b: Doc,change: BindingEdit) fails { Fault } {
+    t.who.role = .Admin
     let q = field("connector_binding_id",b.text("id"))
     q.number("expected_version",b.num("version"))
     let config = parse(b.text("config_payload_json"))?
@@ -156,4 +160,76 @@ priv fn different_offering() -> bool fails { Fault } {
     let before = std.json.encode(t.data)
     let attempt = try commit_test(mut t,.CreateWorkItem,order_request([input]))
     attempt is .Err(e) && e.status == 409 && std.json.encode(t.data) == before
+}
+
+priv fn order_across_providers(mut t: Tx) -> Doc fails { Fault } {
+    prepare_order_fixture(mut t,true)?
+    let _ = offering_fixture(mut t,"access.mail","provisionWebhookWorkflow")?
+    let b = order_binding_fixture()?
+    b.set("name","Mail provider")
+    b.set("config_payload_json",r#"{"catalog_keys":["access.mail"],"endpoint_url":"https://mail.test/orders"}"#)
+    let _ = commit_test(mut t,.RegisterConnectorBinding,b)?
+    let second = request_line("access.vpn","second")
+    second.put<Vec<str>>("relies_on_item_codes",["first"])
+    let third = request_line("access.mail","third")
+    third.put<Vec<str>>("relies_on_item_codes",["second"])
+    let lines: Vec<Doc> = [request_line("access.vpn","first"),second,third]
+    commit_test(mut t,.CreateWorkItem,order_request(lines))?.child("work_item")
+}
+
+priv fn remaining_bindings(design: LaterBindingCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let order = order_across_providers(mut t)?
+    let id = order.require("id")?
+    let mail = t.get("binding",order.items("order_items")[2].child("plan").require("connector_binding_id")?)?
+    let first = reserve_next(mut t,id)?
+    if first.text("item_code") != "first" || first.text("connector_binding_id") == mail.text("id") { return false }
+    if !design.inflight { accept_reference(mut t,first,"vpn-1")? }
+    match design.change {
+        .Same => {}
+        .Revision => edit_order_binding(mut t,mail,.Metadata)?
+        .Disabled => edit_order_binding(mut t,mail,.Disabled)?
+        .Removed => edit_order_binding(mut t,mail,.Removed)?
+    }
+    t.who.role = .Worker
+    if design.inflight {
+        if reserve_next(mut t,id)?.text("action") != "idle" { return false }
+        accept_reference(mut t,first,"vpn-1")?
+    }
+    if design.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen order") }
+    let q = field("order_work_item_id",id)
+    if !design.unassigned { q.put<Vec<str>>("connector_binding_ids",[first.text("connector_binding_id")]) }
+    let attempt = commit_test(mut t,.ClaimOrderStep,q)?
+    if design.change == .Same {
+        if design.unassigned && attempt.text("action") != "idle" { return false }
+        let next = if design.unassigned { reserve_next(mut t,id)? } else { attempt.clone() }
+        if next.text("item_code") != "second" { return false }
+        accept_reference(mut t,next,"vpn-2")?
+        let last = reserve_next(mut t,id)?
+        if last.text("item_code") != "third" || last.text("connector_binding_id") != mail.text("id") { return false }
+        accept_reference(mut t,last,"mail-1")?
+        return work_by_ref(t,id)?.text("lifecycle_state") == "COMPLETED" && t.all("order_step").len() == 3
+    }
+    if attempt.text("action") != "progress" || attempt.has("lease") || t.all("order_step").len() != 1 { return false }
+    let w = work_by_ref(t,id)?
+    let lines = w.items("order_items")
+    if !cancellation_pending(w) || lines[0].text("item_state") != "COMPLETED" ||
+        lines[1].text("item_state") != "CANCELLED" || lines[2].text("item_state") != "CANCELLED" { return false }
+    if design.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen hold") }
+    let undo = reserve_next(mut t,id)?
+    if undo.text("item_code") != "first" || undo.text("operation_id") == first.text("operation_id") ||
+        reserve_next(mut t,id)?.text("action") != "idle" { return false }
+    accept_reference(mut t,undo,"restored")?
+    let seq = t.seq()
+    if reserve_next(mut t,id)?.text("action") != "idle" || t.seq() != seq { return false }
+    t.who.role = .Admin
+    let steps = commit_test(mut t,.GetOrderJournal,field("order_work_item_id",id))?.items("steps")
+    steps.len() == 2 && steps[0].child("receipt").text("reference") == "vpn-1" &&
+        steps[1].text("direction") == "reverse" && steps[1].child("receipt").text("reference") == "restored" &&
+        work_by_ref(t,id)?.text("lifecycle_state") == "CANCELLED" && t.all("order_target").is_empty()
+}
+
+test "a changed third binding stops the second dispatch and reverses only the confirmed first line" {
+    assert remaining_bindings(LaterBindingCase { change:.Same })?
+    assert remaining_bindings(LaterBindingCase { change:.Revision,restart:true })?
 }

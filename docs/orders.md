@@ -20,7 +20,8 @@ Use the display key from creation if this tenant already has work. The order sho
 
 ## Submit and route
 
-- Send 1 to 128 lines. `item_code` is unique. Supply `relies_on_item_codes` for prerequisites. Unknown dependencies, cycles and duplicate destinations reject the whole request.
+- Send 1 to 128 lines. Give each line a unique `item_code` of 1–128 ASCII letters, digits, dots, underscores or hyphens. Start with a letter or digit. Omitting the field in a direct order generates `item-1`, `item-2` and so on by submission position. An empty string fails validation.
+- List prerequisite codes in `relies_on_item_codes` using the same syntax and exact case. Each must name a different line. OpenMSP rejects malformed names before checking for unknown references or cycles. It never trims or invents references. Repeated dependencies and duplicate destinations also reject the order.
 - Supply a published `blueprint_id` or key on each line. The first submitted line selects the parent rules. A top-level `blueprint_id` may select another offering in this submission. If several lines match, the first submitted match supplies the rule inputs. Execution order can differ. Deletion and verification rules evaluate the stored characteristics of the selected target. The request carries no new fields for those actions.
 - `service_characteristics_json` is an object encoded as text, up to 64 KiB before normalization. Each line pins its offering revision, effective specification digest, override identity, provisioner and connector version. A request can include an `expected_spec_digest` from its form.
 - Requesters order an `ADD` with an assigned destination. Provider staff may specify the target or use `MODIFY`, `DELETE` or `NO_CHANGE` for a service previously established by that offering and binding. Verification checks existence. Role, namespace and GitOps requests support additions only.
@@ -36,7 +37,7 @@ After a rename, compare the label with `GetNode` and the TMF638 detail at the re
 
 A binding records the first revision of its current provider identity in `provider_since`. A new order for a managed service may use a later revision of the same provider and offering. Descriptions, labels, display names, notes, metadata and catalog selection can change without altering that identity. The current connector must still opt into the offering. An endpoint, account, credential reference or other operational change starts a new identity. The check is conservative even if someone later restores the old values.
 
-An existing order always pins an exact revision. If that revision becomes unavailable before work starts, the worker rejects the order. If a pending line loses authorization after work has begun, the worker stops unstarted lines and starts cancellation. The worker can still publish a previously recorded result. A changed or removed connector required for reversal creates a review step with no dispatch lease, even when no worker advertises that connector.
+An existing order pins an exact revision for each provider. Before a forward dispatch, the worker checks every unstarted line, including providers outside its own assignment. For example, a change to the third provider stops the second operation even when the second binding is unchanged. If that revision becomes unavailable before work starts, the worker rejects the order. If a pending line loses authorization after work has begun, the worker stops unstarted lines and starts cancellation. The worker can still publish a previously recorded result. A changed or removed connector required for reversal creates a review step with no dispatch lease, even when no worker advertises that connector.
 
 ## Process one step
 

@@ -44,13 +44,13 @@ For a directly maintained edition, send a unique `key`, `title` and encoded `jso
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `blueprint_id` as an exact revision ID or key. A key selects the newest visible published revision. An explicit ID selects one permitted revision. Returns `blueprint`.
+Supply `blueprint_id` as an exact revision ID or key. Owners, administrators and operators can inspect the original edition by ID or the newest published edition by key. Clients and requesters receive the current effective offering or 404. Returns `blueprint`. See [catalog views](../catalog.md#choose-a-catalog-view).
 
 ## ListBlueprints
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read a page of `blueprints`, optionally filtered by `kind`. Provider staff can also review drafts and deprecated editions. Use `ResolveEffectiveCatalog` to find services the tenant can currently request.
+Read a page of `blueprints`, optionally filtered by `kind`. For clients and requesters the page contains only current effective offerings. Owners, administrators and operators see the original definitions, including drafts and deprecated editions. Use `ResolveEffectiveCatalog` for a list of offers under the reader’s current role.
 
 ## ResolveEffectiveCatalog
 
@@ -66,13 +66,13 @@ Select `blueprint_key` and `compatible_major_version`. Set `enabled`, `schema_su
 
 ## GetTenantBlueprintOverride
 
-Read · Access `any` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Supply `blueprint_key` and `compatible_major_version` to read the current `override`. Capture its ID and override version before making changes.
 
 ## ListTenantBlueprintOverrides
 
-Read · Access `any` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Returns a page of `overrides` for the selected organization, including disabled series.
 
