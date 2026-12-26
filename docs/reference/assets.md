@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Receive and move equipment](../assets.md) · [Sites and access](organization.md#registersite)
 
-Owners, administrators and operators manage the company's inventory. The `staff` route also admits clients at the command boundary, so the asset handler checks the narrower role list before returning commercial data, history or a saved write receipt. Clients and requesters can read selected installation details with a live `VIEW` grant and an explicit site.
+Owners, administrators and operators manage the company's inventory. The `staff` route also admits clients at the command boundary, so the asset handler checks the narrower role list before returning commercial data, history or a saved write receipt. Clients and requesters can read selected installation details with a live `VIEW` grant and an explicit site. A keyed retry belongs to the original actor, role, company and operation. If a unit has moved since the write, the saved response also requires its current site to be active. The order and purchase receipts stay at the original site.
 
 ## PreviewAssetPurchase
 

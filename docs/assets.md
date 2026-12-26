@@ -123,6 +123,17 @@ Supply `asset_id`, its current `site_id`, `expected_version`, `action`, a one-li
 | `RETIRE` | `IN_STOCK`, `RMA` | `RETIRED` with the actor, reason and time |
 | `DISPOSE` | `RETIRED` | Terminal `DISPOSED`. Supply `certificate_reference` and a `disposal_method` of `RECYCLED`, `DESTROYED`, `RETURNED`, `RESOLD` or `DONATED` |
 
+## Put a purchased unit into service
+
+A clinic receives two probes. It wants one monitoring service and a spare. The equipment purchase records two arrivals. The [site order](site-orders.md) buys one service.
+
+1. Leave the spare in stock. Use `INSTALL` and then `ACTIVATE` on the working probe. Copy its current ID and version after the second change.
+2. In [Inventory checks](inventory-workspace.md), map the probe to its installed position. Collect a fresh observation and check that it matches the [expected inventory](inventory.md#establish-the-expected-equipment).
+3. [Register a resource](reference/service-map.md#registerserviceresource) with the probe and its [monitor](monitoring.md). Make the room’s [service](service-map.md) depend on that resource. Collect a healthy reading after the installation, bindings and service order are complete.
+4. Have the customer approve the [support handover](readiness.md). To propose [service activation](service-activation.md), use the completed site order’s current `activation_basis` from the staff view. The customer checks and signs this assignment separately.
+
+A customer with site `VIEW` can inspect the probe as soon as it is installed. Procurement staff can also trace its spare and the original purchase receipts.
+
 ## Replace an installed unit
 
 For a signed installation follow the [replacement guide](replacements.md). If a handover still awaits a decision, resolve it first. A direct swap is available only outside those handovers with no active plan. It cannot move a [mapped resource](service-map.md#change-a-definition) or take a spare reserved for a plan at another site.
@@ -153,7 +164,9 @@ Expect `true`, then `RECEIVE`, `INSTALL` and `SWAP_OUT`. Both histories include 
 
 ## Visibility and limits
 
-Clients and requesters must name one active site with a live `VIEW` grant. They can see only installed, active and maintained units there. The response contains ID, company, site, version, manufacturer, model, serial and status. A department or team gives no access. Staff can inspect equipment history at suspended sites. Purchase screens, delivery and receipt reads require the original site to be active. A transfer never crosses companies. Keep provider-owned equipment in the provider's company.
+Clients and requesters must name one active site with a live `VIEW` grant. They can see only installed, active and maintained units there. The response contains ID, company, site, version, manufacturer, model, serial and status. A department or team gives no access. Staff can inspect equipment history at suspended sites.
+
+A transfer moves equipment within one company. The order and receipts stay at the original site. To inspect them or post another delivery, staff need that site to be active. Retrying a write also requires access to each affected unit’s current site. If your role changes, confirm the order’s status with an authorized colleague before taking further action. Keep provider-owned equipment in the provider's company.
 
 These commands record physical inventory. They do not contact suppliers, verify the contents of an invoice or certificate, authorize changes to a dependent service or infer an installation from discovery. Custodian and document references are operator-supplied identifiers. The [local store](architecture.md) loads a company partition, and delivery scans existing identities. Measure capacity with representative synthetic data before using large inventories.
 
