@@ -21,6 +21,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Refresh a view, inspect a journal or verify monthly usage | [Discovery, synchronization and evidence](reference/evidence.md) |
 | Find, edit or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |
 | Collect measurements, inspect equipment health or acknowledge alerts | [Monitoring and performance](reference/performance.md) |
+| Compare installed equipment with enrolled reports | [Inventory observations and reconciliation](reference/inventory.md) |
 | Compare independent monitoring streams and review their evidence | [Parallel monitoring](reference/shadow.md) |
 
 ## Read an entry

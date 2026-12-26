@@ -29,6 +29,9 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Site bill** | A frozen record of charges and approved corrections for one site, currency and UTC calendar month. |
 | **Billing adjustment** | A proposed debit or credit. Only the provider can authorize it. A debit also needs customer acceptance. |
 | **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |
+| **Inventory source** | One worker account and profile authorized to report equipment at a specific site. A position key identifies a slot within that source. |
+| **Manifest** | The expected physical positions, parents and asset IDs for one inventory source. An observation cannot authorize its own addition. |
+| **Inventory review** | An open discrepancy between reported equipment and an expected installation. A matching report can restore evidence but cannot decide the review. |
 | **Asset** | Something tracked through acquisition, custody and disposal. A leased device can provide a service even when the customer owns no asset. |
 | **Resource** | A physical or logical dependency of a service. It can support several customers. |
 | **Baseline** | The configuration accepted for a scope and revision. Observations describe what a source reported. |

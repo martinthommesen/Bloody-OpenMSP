@@ -2,6 +2,8 @@
 
 Follow one physical unit from a purchase to a site and eventually to disposal. An order for two temperature probes can arrive in two boxes. Register one order and receive only the serials in hand. A stockroom counts as a [site](reference/organization.md#registersite) owned by the company. Moving a probe preserves its identity and purchase.
 
+Use [inventory reconciliation](inventory.md) to compare an installation with equipment reports.
+
 The [asset commands](reference/assets.md) use the same [local and authenticated remote interface](runtime.md). The [handler](../domains/assets.blood) allows owners, administrators and operators to manage inventory for an active company. Every write needs an idempotency key and active sites. A stale version returns a conflict. Check the latest placement and evidence before proposing a new move. To recover from a lost response, resend the original request and key. The server checks the original and current sites before releasing the saved result.
 
 ## Try a partial delivery

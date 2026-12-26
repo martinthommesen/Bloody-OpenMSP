@@ -1,0 +1,104 @@
+namespace openmsp
+
+/// Retain normalized evidence in numbered slots. An old sequence cannot
+/// read a newer document after its slot has wrapped.
+priv const INVENTORY_HISTORY: u64 = 16
+
+priv fn evidence_slot(source: str,sequence: u64) -> str { "$source/${sequence%INVENTORY_HISTORY}" }
+
+priv fn observed_inventory(t: Tx,id: str,sequence: u64) -> Doc fails { Fault } {
+    let row = t.get("inventory_snapshot",evidence_slot(id,sequence))?
+    if row.read<u64>("sequence")? != sequence { fail missing("inventory snapshot") }
+    row
+}
+
+priv fn inventory_snapshot_header(row: Doc) -> Doc {
+    row.only("source_id site_id source_version manifest_version sequence actor observed_at received_at payload_hash equipment_count skipped_logical")
+}
+
+priv fn read_inventory_evidence(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let id = q.require("source_id")?
+    let _ = t.get("inventory_source",id)?
+    if t.op == .GetInventorySnapshot {
+        service_input(q,"source_id sequence")?
+        let row = observed_inventory(t,id,q.read<u64>("sequence")?)?
+        let result = inventory_snapshot_header(row)
+        result.merge(row,"equipment")
+        return field("snapshot",result)
+    }
+    service_input(q,"source_id page")?
+    let recent = t.get("inventory_latest",id) ?? Doc {}
+    let at = recent.num("sequence")
+    let rows: Vec<Doc> = []
+    while at > 0 && rows.len() < INVENTORY_HISTORY {
+        rows.push(inventory_snapshot_header(observed_inventory(t,id,at)?))
+        at -= 1
+    }
+    page("snapshots",rows,q)?
+}
+
+priv fn acquisition_allowed(t: Tx,source: Doc,q: Doc,at: u64) fails { Fault } {
+    if t.who.role != .Worker || t.who.actor != source.require("source_actor")? || !inventory_active(t,source)? { fail denied() }
+    service_revision(source,q)?
+    let site = t.get("site",source.require("site_id")?)?
+    if at > t.now || at < source.time("updated_at")? || t.now-at >= source.read<u64>("stale_after_secs")? ||
+        (site.has("resumed_at") && at <= site.time("resumed_at")?) {
+        fail conflict("observation is outside the active collection window")
+    }
+}
+
+priv fn inventory_reply(row: Doc,duplicate: bool) -> Doc {
+    let answer = row.only("source_id sequence observed_at equipment_count skipped_logical")
+    answer.toggle("duplicate",duplicate)
+    answer
+}
+
+priv fn capture_equipment(mut t: Tx,source: Doc,at: u64,hash: str,snapshot: openmsp.discovery.Snapshot) -> Doc fails { Fault } {
+    let id = source.require("id")?
+    let prior = t.get("inventory_latest",id) ?? Doc {}
+    let manifest = t.get("inventory_manifest",id) ?? Doc {}
+    let sequence = prior.num("sequence")+1
+    let row = field("source_id",id)
+    row.set("site_id",source.require("site_id")?)
+    row.number("source_version",source.read<u64>("version")?)
+    let mapped = covers_manifest(manifest,at)?
+    row.number("manifest_version",if mapped { manifest.read<u64>("version")? } else { 0 })
+    row.number("sequence",sequence)
+    row.set("actor",t.who.actor)
+    row.number("observed_at",at)
+    row.number("received_at",t.now)
+    row.set("payload_hash",hash)
+    row.number("equipment_count",snapshot.equipment.len())
+    row.number("skipped_logical",snapshot.skipped_logical)
+    let _ = t.save("inventory_latest",id,row)
+    row.put("equipment",snapshot.equipment)
+    let _ = t.save("inventory_snapshot",evidence_slot(id,sequence),row)
+    if mapped {
+        let differences = compare_positions(t,manifest,snapshot.equipment)?
+        if !differences.is_empty() { flag_inventory_drift(mut t,row,differences)? }
+    }
+    inventory_reply(row,false)
+}
+
+priv fn receive_inventory(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"source_id expected_version observed_at snapshot_json")?
+    let id = q.require("source_id")?
+    let source = t.get("inventory_source",id) ?? fail denied()
+    let at = q.read<u64>("observed_at")?
+    acquisition_allowed(t,source,q,at)?
+    let body = q.read<str>("snapshot_json")?
+    if body.len() > openmsp.discovery.MAX_SNAPSHOT_BYTES { fail invalid("inventory document too large") }
+    let hash = digest(body)
+    if (try t.get("inventory_latest",id)) is .Ok(latest) {
+        let prior = latest.read<u64>("observed_at")?
+        if at == prior && latest.text("payload_hash") == hash && latest.num("source_version") == source.num("version") {
+            return inventory_reply(latest,true)
+        }
+        if at <= prior { fail conflict("inventory observation already recorded or out of order") }
+    }
+    let profile = source.read<openmsp.discovery.Profile>("profile")?
+    let snapshot = openmsp.discovery.decode(profile,body) catch {
+        problem => fail invalid("inventory report rejected (${std.text.show(problem)})")
+    }
+    capture_equipment(mut t,source,at,hash,snapshot)?
+}
