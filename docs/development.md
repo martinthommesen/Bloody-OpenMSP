@@ -123,7 +123,7 @@ A successful run prints the native state results, the full suite results and the
 | To check | Run from the checkout root |
 | --- | --- |
 | Native TLS, time zones, installation and database behavior | `blood run .agents/skills/check.blood -- host` |
-| Application types, lint, state models, full suite and build | `blood run .agents/skills/check.blood -- app` |
+| Application types, [module boundaries](architecture.md#module-boundaries), lint, state models, full suite and build | `blood run .agents/skills/check.blood -- app` |
 | [Contributor tool](../.agents/skills/package.blood) types, lint, native tests and build | `blood run .agents/skills/check.blood -- skills` |
 
 The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
@@ -153,7 +153,7 @@ Use a local NTFS directory for disposable stores. The [pinned database library](
 
 ## What CI verifies
 
-macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 56 states and 476 transitions. Simulated process failures test when the sequence stops. The host jobs build and run the real programs.
+macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 60 states and 556 transitions. Simulated process failures test when the sequence stops. The host jobs build and run the real programs.
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 

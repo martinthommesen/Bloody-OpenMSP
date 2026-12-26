@@ -58,6 +58,8 @@ Read [the local execution model](docs/architecture.md) and [security guidance](S
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
 | What demonstrates the behavior? | [Scenario tests](tests/) and colocated Blood tests |
 
+Run `blood run .agents/skills/review-architecture/layers.blood` after changing module dependencies. Follow the [layer rules](docs/architecture.md#module-boundaries) when placing new behavior. The check covers calls visible in the compiler map. Review ownership of shared types, effects and data separately.
+
 Use `blood map --outline --sig domains/work.blood` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
 
 ## Review guidelines
