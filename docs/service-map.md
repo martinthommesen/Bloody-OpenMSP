@@ -34,6 +34,12 @@ With two working links and a minimum of one, losing a single link leaves the ser
 
 The [forecast](../domains/topology/forecast.blood) produces no live evidence. It cannot send notices, open a case, confirm recovery or reserve a maintenance window. It only covers the active paths represented in the selected company. It cannot infer traffic, physical capacity or a downstream customer's impact from a shared supply agreement. Check the actual signals again when the work starts.
 
+### Check suspended paths
+
+A suspended intermediate site breaks a path. A delivery that also uses a selected input through an active detour still appears once. The [reverse lookup](../domains/service_map/queries.blood) collects distinct consumers of all selected inputs from the same evaluation. It checks active dependencies at most once per candidate when a site is unavailable. The [path model](../tests/state/service_map/forecast_paths.blood) covers explicit selections and suspended endpoints.
+
+To repeat a larger check in a disposable company, connect 60 deliveries directly to the same 32 inputs. At another site add a bridge resource using those inputs. Connect one more delivery only to the bridge, and another to the bridge and the final input. Select all 32 inputs for loss. Expect 62 deliveries. Suspend the bridge site and repeat. Expect 61. Selecting only the first input now returns 60. Compare the returned IDs and check that forecast reads leave the audit sequence unchanged.
+
 ## Review a definition before applying it
 
 1. Open **Services**, choose a site and select **New service**. For a supporting component, choose **Resources** and **New resource**. To revise an existing definition, open it and choose **Edit definition**. Change a shared inlet through the [sharing agreement](sharing.md).
