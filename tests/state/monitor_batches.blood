@@ -1,0 +1,174 @@
+namespace openmsp
+
+priv struct MonitorBatchModel {
+    priv traces: Map<MonitorBatchCase,BatchTrace>
+}
+
+priv struct BatchTrace {
+    priv first: u64
+    priv claimed: u64
+    priv collected: u64
+    priv failed: u64
+    priv pending: u64
+    priv at_once: u64
+    priv next: u64
+    priv rest: u64
+    priv recovered: u64
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BatchFault { Available, Refused, Offline, Foreign, Revision, NoKey }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MonitorBatchCase {
+    priv change: BatchFault = .Available
+    priv even: bool = false
+    priv late: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MonitorBatchStep { Even, Late, Edit(BatchFault) }
+
+impl verify.Named<MonitorBatchStep> for MonitorBatchModel {
+    fn action_name(_m: Self,a: MonitorBatchStep) -> str { std.text.show(a) }
+}
+
+/// This adapter supplies only the remote response. The real queue, lease
+/// commands, response checks and database run for every explored case.
+priv layer BatchChannel: WorkerChannel needs { std.sys.Clock } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if method != .Get || !body.is_empty() || !headers.contains("X-OpenMSP-Monitor: ${peer.id}\r\n") { fail denied() }
+        if peer.path.ends_with("/offline") { fail denied() }
+        if peer.path.ends_with("/refused") { return http.Reply { status:403,headers:"",body:[] } }
+        let response = feed_envelope(peer.id,wall_seconds())
+        let code = peer.path.split("/").get(2) ?? fail invalid("missing source")
+        response.set("resource_uri","urn:asset:$code")
+        if peer.path.ends_with("/foreign") { response.set("tenant_id","west") }
+        http.Reply { status:200,headers:"",body:std.bytes.of_str(response.ordered()) }
+    }
+}
+
+priv fn batch_results(api: Server,worker: Worker,at: u64) -> (u64,u64,u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let accepted = 0u64
+    let failed = 0u64
+    let pending = 0u64
+    for peer in worker.profile.peers {
+        let result = test_owner(api,.GetMonitor,field("monitor_id",peer.id))?.child("monitor").child("poll")
+        match result.text("outcome") {
+            "PENDING" => { pending += 1; continue }
+            "FAILED" => {
+                if result.has("last_sample_at") || result.num("consecutive_failures") != 1 { fail denied() }
+                failed += 1
+            }
+            "COLLECTED" => {
+                if result.has("failure") || result.num("last_sample_at") != at || result.num("consecutive_failures") != 0 {
+                    fail denied()
+                }
+                accepted += 1
+            }
+            _ => fail conflict("Unexpected outstanding reservation.")
+        }
+        if result.num("completed_at") != at { fail denied() }
+    }
+    (accepted,failed,pending)
+}
+
+priv fn monitor_rounds(s: MonitorBatchCase) -> BatchTrace
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sim.ClockCtrl,std.sys.Random,WorkerChannel,WorkerCredentials } fails { Fault } {
+    let api = transport_fixture("/monitor/rounds.db")?
+    let worker = feed_worker(api,worker_endpoint(),"DECLARED","line0")?
+    for code in ["line1","line2","line3","line4"] {
+        let next = feed_worker(api,worker_endpoint(),"DECLARED",code)?
+        worker.profile.peers.push(next.profile.peers[0].clone())
+    }
+    let limit = if s.even { 4u64 } else { 3u64 }
+    worker.profile.max_per_cycle = limit
+    worker.profile.monitor_concurrency = 2
+    let i = if s.late { limit-1 } else { 0u64 }
+    let original = worker.profile.peers[i].clone()
+    match s.change {
+        .Available => {}
+        .Offline => worker.profile.peers[i].path.push("/offline")
+        .Refused => worker.profile.peers[i].path.push("/refused")
+        .Foreign => worker.profile.peers[i].path.push("/foreign")
+        .Revision => worker.profile.peers[i].version = 2
+        .NoKey => worker.profile.peers[i].credential_env = "OPENMSP_WORKER_KEY_MISSING"
+    }
+    std.sim.ClockCtrl.set_wall_base(120_000_000_000)
+    let cycle = Cycle { tenant_id:"acme" }
+    let queues = feed_queues(worker.profile,mut cycle)
+    if queues.len() != 1 || !collect_feed_round(worker,mut queues,mut cycle)? { fail conflict("First batch missing.") }
+    let first = queues[0].claimed
+    if !queues[0].active || !collect_feed_round(worker,mut queues,mut cycle)? || queues[0].active ||
+        collect_feed_round(worker,mut queues,mut cycle)? { fail conflict("Unexpected number of batches.") }
+    let (collected,failed,pending) = batch_results(api,worker,120)?
+    if cycle.collected != collected || cycle.poll_failures != failed ||
+        cycle.missing_credentials != (if s.change == .NoKey { 1u64 } else { 0u64 }) ||
+        cycle.unavailable_monitors != (if s.change == .Revision { 1u64 } else { 0u64 }) {
+        fail conflict("Cycle disagrees with persisted outcomes.")
+    }
+    worker.profile.peers[i] = original
+    let unclaimed = run_cycle(worker)?
+    if unclaimed.poll_failures != 0 || run_cycle(worker)?.collected != 0 { fail conflict("Repeated collection.") }
+    std.sim.ClockCtrl.set_wall_base(125_000_000_000)
+    let next = run_cycle(worker)?.collected
+    let rest = run_cycle(worker)?.collected
+    let (recovered,errors,remaining) = batch_results(api,worker,125)?
+    if errors != 0 || remaining != 0 || !test_owner(api,.VerifyAuditChain,Doc {})?.flag("chain_intact") {
+        fail conflict("Recovery did not settle every poll.")
+    }
+    BatchTrace { first,claimed:queues[0].claimed,collected,failed,pending,at_once:unclaimed.collected,next,rest,recovered }
+}
+
+// Only unreserved sources can run immediately. Failed attempts also spend
+// capacity and remain ineligible until the collection interval ends.
+priv fn claimed_monitor_budget(s: MonitorBatchCase,b: BatchTrace) -> bool {
+    let limit = if s.even { 4u64 } else { 3u64 }
+    let expected_failures = if s.change is .Offline | .Refused | .Foreign { 1u64 } else { 0u64 }
+    b.first == 2 && b.claimed == limit && b.failed == expected_failures &&
+        b.collected == limit-expected_failures && b.pending == 5-limit && b.at_once == b.pending &&
+        b.next == limit && b.rest == 5-limit && b.recovered == 5
+}
+
+impl verify.Model<MonitorBatchCase,MonitorBatchStep> for MonitorBatchModel {
+    fn init(_m: Self,mut out: Vec<MonitorBatchCase>) { out.push(MonitorBatchCase {}) }
+    fn actions(_m: Self,_s: MonitorBatchCase,mut out: Vec<MonitorBatchStep>) {
+        out.push(.Even)
+        out.push(.Late)
+        for change in BatchFault.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: MonitorBatchCase,a: MonitorBatchStep) -> Option<MonitorBatchCase> {
+        let next = s
+        match a {
+            .Even => next.even = !s.even
+            .Late => next.late = !s.late
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: MonitorBatchCase,mut errors: Vec<verify.FailureId>) {
+        if !(m.traces.get_view(s) is .Some(trace) && claimed_monitor_budget(s,trace)) { errors.push(verify.FailureId.invariant("MonitorBatch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: successive monitor reservations count every attempted read and recover at the next interval" {
+    // Only the test owns the channel and worker credentials. Materialize
+    // every trace before the pure explorer checks each reachable case.
+    let traces = Map.new<MonitorBatchCase,BatchTrace>()
+    for change in BatchFault.values() {
+        for even in [false,true] {
+            for late in [false,true] {
+                let input = MonitorBatchCase { change,even,late }
+                let actual = provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,BatchChannel,TestWorkerKeys } {
+                    monitor_rounds(input)?
+                }
+                traces.insert(input,actual)
+            }
+        }
+    }
+    let spec = verify.spec<MonitorBatchModel,MonitorBatchCase,MonitorBatchStep>(MonitorBatchModel { traces })
+    let run = spec.try_explore(.{ name:"MonitorBatch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}
