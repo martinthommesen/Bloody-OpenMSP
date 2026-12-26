@@ -6,7 +6,7 @@ An operator submits a work item, loses the response and retries after a shift ch
 
 ## Decision
 
-The [storage adapter](../../adapters/database.blood) owns the database snapshot and commit. It calls the [application](../../application/command.blood) to coordinate the decisions on that snapshot.
+The [storage adapter](../../adapters/database/transactions.blood) owns the database snapshot and commit. It calls the [application](../../application/command.blood) to coordinate the decisions on that snapshot.
 
 1. [Authorization](../../application/authorization.blood) checks scope, active assignment, elevation and consistency. It passes the verified assignment to the [receipt code](../../kernel/receipts.blood). A handoff preserves the lookup key and changes the fingerprint. The second submission conflicts.
 2. A matching [receipt](../../application/receipts.blood) goes through current access checks. A new [command](../../application/dispatch.blood) enters a domain once. Both matches cover every domain. An added domain needs an explicit decision in each. Within an existing domain, review the records returned by each new command.

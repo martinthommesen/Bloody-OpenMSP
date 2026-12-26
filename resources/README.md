@@ -6,6 +6,6 @@ Windows uses this data for named business calendars and on-call schedules. Keep 
 
 ## Update the archive
 
-1. Select a reviewed upstream update and verify its IANA version in the same commit. Replace only the data archive. Update this notice, the checksum in [the reader](../adapters/zones/portable.blood) and the expected [member count](../tests/zones.blood) if it changed.
+1. Select a reviewed upstream update and verify its IANA version in the same commit. Replace only the data archive. Update this notice, the checksum in [the reader](../adapters/clock/portable.blood) and the expected [member count](../tests/zones.blood) if it changed.
 2. Run `blood test tests/zones.blood tests/state/portable_zones.blood tests/state/business_hours.blood tests/state/daily_handoff.blood --engine native`. Review any changes to clock transitions and check all three native jobs before merging.
 3. Package the matching archive with Windows binaries. Keep the previous archive with earlier builds for reproducible investigations.
