@@ -45,3 +45,9 @@ Review a local runbook or postmortem, remove private material, then supply `know
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Send a nonempty `user_utterance` of at most 1,024 bytes. Returns `cited_knowledge` and a recommended kind. For a suggested service, confirm `blueprint_id`, `expected_spec_digest` and `values` in `confirmed_selection`. Omit unselected optional fields. Empty strings and dashes are explicit values and must match the field schema. Check `remaining_required_fields`. A complete valid selection yields a draft `catalog_request` for a separate [work submission](workspace.md#createworkitem).
+
+## WithdrawSharedKnowledgeEntry
+
+Write · Access `owner` · Scope `directory` · Retry `require_key`
+
+Pass the shared `knowledge_entry_id`, its `expected_version`, a private-data-free `reason` of up to 512 UTF-8 bytes and an idempotency key. Omit the tenant. Returns `withdrawn`, the committed version and the ID. [Withdrawal](../knowledge.md) stops future use of the shared copy. The source and other publications retain their own state.
