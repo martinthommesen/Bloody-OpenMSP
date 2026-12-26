@@ -19,7 +19,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 
 | Term | Meaning |
 | --- | --- |
-| **Place** | A location in one **tenant**, assigned to a department. A place can host several services. |
+| **Site** | A location in one **tenant**, assigned to a department. A site can host several services. |
 | **Agreement** | Terms assigning responsibilities, entitlements and service targets to parties for a scope and interval. Multiple agreements may apply. |
 | **Product subscription** | The customer's purchase of an offering over time. A hub subscription separately routes events. |
 | **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |

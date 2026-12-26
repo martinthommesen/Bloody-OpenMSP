@@ -8,7 +8,7 @@ This is a design and verification plan. For available operations see the [comman
 
 | Decision | Owner and input | Evidence to retain |
 | --- | --- | --- |
-| Who may act here? | An organization administrator delegates explicit rights within a place or department and time window. | The acting principal, grant chain and authority at decision time. |
+| Who may act here? | An organization administrator delegates explicit rights within a site or department and time window. | The acting principal, grant chain and authority at decision time. |
 | What can a customer buy? | Catalog maintainers publish typed offerings and dependencies. Customers choose quantities and terms. | The chosen revision, approval, delivery and subscription. |
 | Who owes what? | Each agreement names a party, duty, covered scope, conditions, effective interval and service clock. | Every matching term, any disagreement, the decision and separate deadlines. |
 | What do we own or operate? | Purchasing records acquisition and custody. Operations associates physical and logical resources with services. | Source line identity, movements, assignments, replacements and disposal evidence. |
