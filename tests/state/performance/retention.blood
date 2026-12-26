@@ -1,0 +1,127 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HistoryRetentionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HistoryMove { Append, Replay, Conflict, Gap, Restart, Revise, BadSlot }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct HistoryTrace {
+    priv limit: u64 = 1
+    priv counter: bool = false
+    priv action: HistoryMove = .Append
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum HistoryAxis { Switch, Keep(u64), Visit(HistoryMove) }
+
+impl verify.Named<HistoryAxis> for HistoryRetentionModel {
+    fn action_name(_m: Self,a: HistoryAxis) -> str { std.text.show(a) }
+}
+
+priv fn reject_bad_slot(mut t: Tx,id: str) -> bool fails { Fault } {
+    let stream = stream_id(id,1,"ready")
+    let state = t.get("performance_head",stream)?
+    let head = state.read<SummaryHead>("head")?
+    let plan = t.get("monitor",id)?.child("profile").read<openmsp.telemetry.SummaryPlan>("summary")?
+    let key = "$stream/${(head.sequence-1)%plan.bucket_limit}"
+    let slot = t.get("performance_summary",key)?
+    slot.number("sequence",head.sequence-1)
+    let _ = t.save("performance_summary",key,slot)
+    let before = std.json.encode(t.data)
+    (try trend_read(mut t,id)).is_err() && (try trend_sample(mut t,id,48,.Some(27))).is_err() &&
+        before == std.json.encode(t.data)
+}
+
+priv fn history_change(mut t: Tx,s: HistoryTrace,id: str,site: str) -> bool fails { Fault } {
+    match s.action {
+        .Append => { let _ = trend_sample(mut t,id,48,.Some(27))? }
+        .Replay => {
+            let before = t.seq()
+            if !trend_sample(mut t,id,47,.Some(26))?.flag("duplicate") || before != t.seq() { return false }
+        }
+        .Conflict => {
+            let before = std.json.encode(t.data)
+            if (try trend_sample(mut t,id,47,.Some(27))).is_ok() ||
+                (try trend_sample(mut t,id,46,.Some(26),1)).is_ok() || before != std.json.encode(t.data) { return false }
+        }
+        .Gap => { let _ = trend_sample(mut t,id,121,.Some(42))? }
+        .Restart => {
+            t.now += 1
+            change_site_state(mut t,site,"SUSPENDED")?
+            t.now += 1
+            change_site_state(mut t,site,"ACTIVE")?
+            let _ = trend_sample(mut t,id,50,.Some(43))?
+        }
+        .Revise => {
+            let q = field("monitor_id",id)
+            q.number("expected_version",1)
+            q.set("name","New policy")
+            q.set("reason","Calibrated")
+            let _ = scoped_call(mut t,"UpdateMonitor",q)?
+            if !trend_read(mut t,id,2)?.items("buckets").is_empty() { return false }
+        }
+        .BadSlot => return false
+    }
+    true
+}
+
+/// Three windows force eviction under both shorter limits. The next
+/// change extends, splits or replaces a window, or is rejected.
+priv fn retention_holds(s: HistoryTrace) -> bool fails { Fault } {
+    let t = trend_setup()
+    let site = site_fixture(mut t,"","loading")?
+    let id = trend_enroll(mut t,site,if s.counter { "COUNTER" } else { "GAUGE" },20,s.limit)?
+    for i in 0..3 {
+        let _ = trend_sample(mut t,id,i*20+1,.Some(10*i))?
+        let _ = trend_sample(mut t,id,i*20+7,.Some(10*i+6))?
+    }
+    if s.action == .BadSlot { return reject_bad_slot(mut t,id)? }
+    if !history_change(mut t,s,id,site)? { return false }
+    let result = trend_read(mut t,id)?
+    let rows = result.items("buckets")
+    let rotate = s.action is .Gap | .Restart
+    if rows.len() != s.limit || t.all("performance_summary").len() != s.limit ||
+        result.flag("truncated") != (rotate || s.limit < 3) { return false }
+    let first = rows[0]
+    let samples = if rotate { 1u64 } else if s.action == .Append { 3u64 } else { 2u64 }
+    let stats = first.read<openmsp.telemetry.Window>("stats")?
+    if stats.samples != samples || stats.readings != samples-(if s.counter && rotate { 1u64 } else { 0u64 }) { return false }
+    if first.flag("epoch_changed") != (s.action == .Restart) ||
+        first.num("empty_buckets_before") != (if s.action == .Gap { 3u64 } else { 0u64 }) { return false }
+    for i in 1..rows.len() {
+        if rows[i].num("last_observed_at") >= rows[i-1].num("first_observed_at") { return false }
+    }
+    true
+}
+
+impl verify.Model<HistoryTrace,HistoryAxis> for HistoryRetentionModel {
+    fn init(_m: Self,mut out: Vec<HistoryTrace>) { out.push(HistoryTrace {}) }
+    fn actions(_m: Self,_s: HistoryTrace,mut out: Vec<HistoryAxis>) {
+        out.push(.Switch)
+        for limit in 1..4 { out.push(.Keep(limit)) }
+        for action in HistoryMove.values() { out.push(.Visit(action)) }
+    }
+    fn step(_m: Self,s: HistoryTrace,a: HistoryAxis) -> Option<HistoryTrace> {
+        let next = s
+        match a {
+            .Switch => next.counter = !s.counter
+            .Keep(limit) => next.limit = limit
+            .Visit(action) => next.action = action
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: HistoryTrace,mut errors: Vec<verify.FailureId>) {
+        if !(retention_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("summary retention and continuity",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: retention preserves source, order and slot capacity across replay, gap, restart and revision" {
+    let spec = verify.spec<HistoryRetentionModel,HistoryTrace,HistoryAxis>(HistoryRetentionModel {})
+    let run = spec.try_explore(.{ name:"HistoryRetention",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 42 && run.space.generated_edges() == 462
+}
