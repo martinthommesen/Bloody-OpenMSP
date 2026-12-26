@@ -27,3 +27,9 @@ Supply `site_id`, `service_id` and `objective_id`. Optional inclusive `from_day`
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 Supply `site_id`, `service_id`, `objective_id`, that objective's `expected_version` and a `reason`. The current interval closes at the exclusive `ends_at` time. Ending before the start cancels an upcoming period. Supply the returned list version to start another objective once the previous period has ended.
+
+## CompareServiceExercise
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id`, `service_id`, `objective_id` and a [reference timeline](../service-exercises.md) for a complete measurement period of up to seven days. Returns `report` with the observed counts, ordered effects, first differing event, evidence gaps and verdict. This read neither changes monitoring nor authorizes deployment.

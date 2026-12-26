@@ -1,0 +1,149 @@
+namespace openmsp
+
+priv fn stop_exercise(mut t: Tx,q: Doc) -> u64 fails { Fault } {
+    let end = q.only("site_id service_id objective_id")
+    end.number("expected_version",1)
+    end.set("reason","End of synthetic exercise")
+    scoped_call(mut t,"EndServiceObjective",end)?.child("objective").read<u64>("ends_at")?
+}
+
+priv fn compare_exercise(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    scoped_call(mut t,"CompareServiceExercise",q)?.read<Doc>("report")?
+}
+
+priv fn cold_room_expected() -> Doc fails { Fault } {
+    parse(r#"{
+      "interval_secs":5, "service_version":1, "max_lag_secs":1,
+      "counts":{"healthy":3,"outage":1},
+      "events":[
+        {"offset_secs":5,"kind":"OUTAGE"},
+        {"offset_secs":6,"kind":"CASE_OPENED"},
+        {"offset_secs":6,"kind":"OUTAGE_NOTICE"},
+        {"offset_secs":11,"kind":"VERIFYING"},
+        {"offset_secs":16,"kind":"RECOVERED"},
+        {"offset_secs":16,"kind":"RESTORED_NOTICE"},
+        {"offset_secs":16,"kind":"CASE_SETTLED"}
+      ]
+    }"#)?
+}
+
+test "a closed exercise compares the service, review and customer consequences without changing any record" {
+    let t = trial_tx()
+    let reference = cold_room_expected()?
+    let service = supported_delivery(mut t,true,true,3)?
+    let item = service.item
+    let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+    let period = scoped_call(mut t,"StartServiceObjective",objective_plan(item))?.child("objective")
+    let q = measured_service(item)
+    q.set("objective_id",period.require("id")?)
+    q.put("reference",reference)
+    t.now = period.read<u64>("starts_at")?
+    response_sample(mut t,item,true,1)?
+    response_sample(mut t,item,false,5)?
+    let _ = assess_response(mut t)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("restart")
+    response_sample(mut t,item,true,5)?
+    response_sample(mut t,item,true,5)?
+    let finish = stop_exercise(mut t,q)?
+    let seq = t.seq()
+    assert (try compare_exercise(mut t,q)).is_err()
+    t.now = finish
+    let report = compare_exercise(mut t,q)?
+    assert report.text("verdict") == "MATCHED" && report.flag("counts_match")
+    assert report.num("matched_events") == 7 && report.num("maximum_lag_secs") == 1
+    assert report.items("actual_events").len() == 7 && report.num("missing_intervals") == 0
+    assert !report.has("first_difference") && t.seq() == seq
+    let wrong = reference.clone()
+    wrong.number("max_lag_secs",0)
+    q.put("reference",wrong)
+    let delay = compare_exercise(mut t,q)?
+    assert delay.text("verdict") == "DIFFERENT" && delay.child("first_difference").text("reason") == "LATE"
+    let omitted = reference.items("events").filter { row => row.text("kind") != "OUTAGE_NOTICE" }
+    wrong = reference.clone()
+    wrong.put("events",omitted)
+    q.put("reference",wrong)
+    let mistaken = compare_exercise(mut t,q)?
+    assert mistaken.text("verdict") == "DIFFERENT" && mistaken.child("first_difference").num("position") == 3
+    q.put("reference",reference)
+    t.who = site_principal("lee")
+    assert (try compare_exercise(mut t,q)).is_err() && t.seq() == seq
+    t.who = agreement_owner()
+    let access = site_permission(t,"viewer","site_id",item.site,["VIEW"])
+    access.set("subject_role","client")
+    let _ = scoped_call(mut t,"GrantSiteAccess",access)?
+    t.who = Principal { actor:"viewer",role:.Client,tenant:"acme" }
+    let _ = service_score(mut t,q.only("site_id service_id objective_id"))?
+    let .Err(blocked) = try compare_exercise(mut t,q) else { fail conflict("Client read an operational exercise.") }
+    assert blocked.status == 403
+}
+
+test "a silent delivery with one unmeasured interval cannot match a quiet reference" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let q = start_measurement(mut t,item)?
+    response_sample(mut t,item,true,1)?
+    t.now += 5
+    t.now = stop_exercise(mut t,q)?
+    let seq = t.seq()
+    let plan = parse(r#"{"interval_secs":5,"service_version":1,"counts":{"healthy":2},"events":[]}"#)?
+    q.put("reference",plan)
+    let report = compare_exercise(mut t,q)?
+    assert report.text("verdict") == "INCOMPLETE" && report.num("missing_intervals") == 1
+    for invalid in [
+        plan.ordered().replace("healthy","healty"),plan.ordered().replace("healthy", "good"),
+        plan.ordered().replace(":2",":1"),plan.ordered().replace(":5",":10"),
+        plan.ordered().replace("[]",r#"[{"offset_secs":10,"kind":"IMPAIRED"}]"#)
+    ] {
+        q.put("reference",parse(invalid)?)
+        assert (try compare_exercise(mut t,q)).is_err()
+    }
+    assert t.seq() == seq
+}
+
+test "one new investigation follows uncertainty and never impersonates an outage case" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let q = start_measurement(mut t,item)?
+    t.now += 1
+    let report = assess_response(mut t)?
+    assert report.num("review") == 1
+    let inbox = impact_inbox(mut t)?
+    assert inbox.len() == 1
+    let _ = scoped_call(mut t,"ClaimImpactInvestigation",investigation_edit(inbox[0]))?
+    let _ = assess_response(mut t)?
+    response_sample(mut t,item,true,5)?
+    t.now = stop_exercise(mut t,q)?
+    let reference = parse(r#"{
+      "interval_secs":5,"service_version":1,
+      "counts":{"unknown":1,"healthy":1},
+      "events":[
+        {"offset_secs":1,"kind":"UNCERTAIN"},
+        {"offset_secs":1,"kind":"REVIEW_OPENED"},
+        {"offset_secs":6,"kind":"RECOVERED"}
+      ]
+    }"#)?
+    q.put("reference",reference)
+    let seq = t.seq()
+    let result = compare_exercise(mut t,q)?
+    assert result.text("verdict") == "MATCHED" && result.num("matched_events") == 3
+    assert t.all("service_case").is_empty() && t.all("service_notice").is_empty() && t.seq() == seq
+    assert impact_inbox(mut t)?.len() == 1
+}
+
+test "a recovery at the exclusive end cannot complete the measured exercise" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let q = start_measurement(mut t,item)?
+    response_sample(mut t,item,false,1)?
+    let end = stop_exercise(mut t,q)?
+    let interval = end-t.now
+    response_sample(mut t,item,true,interval)?
+    let reference = parse(r#"{
+      "interval_secs":5,"service_version":1,"counts":{"outage":1},
+      "events":[{"offset_secs":1,"kind":"OUTAGE"}]
+    }"#)?
+    q.put("reference",reference)
+    let result = compare_exercise(mut t,q)?
+    assert result.text("verdict") == "INCOMPLETE" && result.child("gaps").flag("open_at_end")
+    assert result.flag("counts_match") && result.num("matched_events") == 1 && !result.has("first_difference")
+}

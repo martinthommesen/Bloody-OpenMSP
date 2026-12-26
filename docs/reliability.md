@@ -37,6 +37,8 @@ An administrator can start a period on a delivery with active response tracking.
 
 4. Keep [worker timers](worker.md) running. Affected monitor updates, periodic assessments and manual `AssessServiceImpacts` calls supply evidence. A tick evaluates the latest **still fresh** evidence, so several ticks can reuse one measurement. A long freshness window hides acquisition gaps. Size it independently of the objective and [verify the sources in parallel](shadow.md).
 
+Once a synthetic measurement period has ended, [compare the customer outcomes](service-exercises.md) with your independent timeline of faults, notices, investigations and recoveries.
+
 ## Read the result
 
 Call [GetServiceReliability](reference/reliability.md#getservicereliability) with the site, service and objective IDs. Customer accounts need current view access to that site. Their report omits causes, measurement identities, staff and administrative notes.
