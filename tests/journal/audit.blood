@@ -1,0 +1,111 @@
+namespace openmsp
+
+test "audit and synchronization read the original chain across segment boundaries while normal writes append" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("journal-proof")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("private")?)?
+        let t = trial_tx()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE*2)
+        flush_segment_fixture(s.path,t.data)?
+        let earlier = test_owner(s,.ListAuditEntries,field("from_seq",JOURNAL_SEGMENT_SIZE))?
+        let entries = earlier.items("entries")
+        assert entries[0].text("hash") == t.data.journal[JOURNAL_SEGMENT_SIZE-1].hash
+        assert entries[1].child("seal").text("previous_hash") == entries[0].text("hash")
+        let _ = test_owner(s,.SealMerkleAnchor,field("idempotency_key","first-seal"))?
+        for seq in [1u64,JOURNAL_SEGMENT_SIZE,JOURNAL_SEGMENT_SIZE+1,t.seq()] {
+            let reply = test_owner(s,.GetMerkleProof,field("tenant_seq",seq))?
+            assert reply.flag("proof_verified") && reply.text("entry_hash_sha256") == t.data.journal[seq-1].hash
+        }
+        let compact = reopen_segment_fixture(s.path,.Current)?
+        assert compact.archived.count == t.seq() && compact.journal.len() == 1
+        let all = reopen_segment_fixture(s.path,.Complete)?
+        let check = test_owner(s,.VerifyAuditChain,Doc {})?
+        assert check.flag("chain_intact") && check.num("verified_entry_count") == all.journal.len()
+        let sync = test_owner(s,.BootstrapSyncSnapshot,Doc {})?
+        assert sync.child("consistency").num("jetstream_seq") == t.seq()+1
+    }
+}
+
+test "an unavailable sealed segment prevents an incomplete audit, sync or new anchor" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("missing-segment")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("private")?)?
+        let t = trial_tx()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE+7)
+        flush_segment_fixture(s.path,t.data)?
+        let original = stored_text(s.path,"acme")?
+        {
+            let db = bsqlite.Database.open_rw(s.path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DELETE FROM journal_segments")?
+        }
+        for op in [Operation.VerifyAuditChain,.ListAuditEntries,.BootstrapSyncSnapshot,.SealMerkleAnchor] {
+            let read = try test_owner(s,op,Doc {})
+            assert read is .Err(e) && e.status == 409 && e.message.contains("journal")
+        }
+        assert stored_text(s.path,"acme")? == original
+    }
+}
+
+test "deleting a managed responder survives archival without exposing names in the segment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("absent-responder")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("private")?)?
+        let t = trial_tx()
+        let id = "previous-coordinator"
+        let _ = t.save("subject",id,Doc {})
+        let _ = t.save("user",id,field("active",true))
+        assert available(t,id)
+        t.delete("user",id)?
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE+1)
+        flush_segment_fixture(s.path,t.data)?
+        t.data = reopen_segment_fixture(s.path,.Current)?
+        assert !available(t,id)
+        assert available(t,"manual")
+        let _ = t.save("user",id,field("active",true))
+        assert available(t,id)
+        let db = bsqlite.Database.open(s.path)?
+        defer bsqlite.Database.close(move db)
+        let rows = db.query("SELECT state FROM journal_segments")?
+        let .Some(.Text(bytes)) = rows.cell(0,0) else { fail missing("stored segment") }
+        let text = std.text.from_utf8_slice(bytes) ?? fail missing("segment text")
+        assert !text.contains(id) && text.contains("ciphertext")
+    }
+}
+
+test "a signed cursor resumes across an archived page and an original write stays replayable" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("journal-cursors")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("private")?)?
+        let t = trial_tx()
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE-1)
+        flush_segment_fixture(s.path,t.data)?
+        let subscription = field<Vec<str>>("subscribed_collections",["WORK_ITEMS"])
+        let snapshot = test_owner(s,.BootstrapSyncSnapshot,subscription)?
+        let create = field("kind","TROUBLE_TICKET")
+        create.set("title","Warm loading bay")
+        create.set("idempotency_key","heat")
+        let first = test_owner(s,.CreateWorkItem,create)?
+        create.set("title","Standby now carrying all traffic")
+        create.set("idempotency_key","capacity")
+        let second = test_owner(s,.CreateWorkItem,create)?
+        let query = resume_request(subscription,snapshot)
+        let current = test_owner(s,.StreamDeltas,query)?
+        let changes = current.items("deltas")
+        assert changes.len() == 2
+        assert changes[0].text("entity_id") == first.child("work_item").text("id")
+        assert changes[1].text("entity_id") == second.child("work_item").text("id")
+        assert changes[0].num("jetstream_seq") == JOURNAL_SEGMENT_SIZE
+        assert changes[1].num("jetstream_seq") > JOURNAL_SEGMENT_SIZE
+        let active = stored_text(s.path,t.tenant)?
+        create.set("title","Warm loading bay")
+        create.set("idempotency_key","heat")
+        assert test_owner(s,.CreateWorkItem,create)?.ordered() == first.ordered()
+        assert stored_text(s.path,t.tenant)? == active
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}

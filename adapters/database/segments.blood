@@ -1,0 +1,58 @@
+namespace openmsp
+
+/// Segment keys use the absolute zero-based offset. The encrypted page
+/// also authenticates that offset, the tenant and the store format.
+priv fn save_journal_segment(mut db: bsqlite.Database,secret: str,id: str,start: u64,entries: Vec<Entry>)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    let box = encrypt(secret,id,.JournalSegment(start),entries,random)?
+    let args = [bsqlite.OwnedVal.text("$id/$start"),bsqlite.OwnedVal.text(std.json.encode(box))]
+    // Replacing a sealed block would let a stale writer rewrite history.
+    let _ = db.exec_params("INSERT INTO journal_segments VALUES(?,?)",args)?
+}
+
+priv fn load_journal_segment(mut db: bsqlite.Database,secret: str,id: str,start: u64)
+    -> Vec<Entry> needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let args = [bsqlite.OwnedVal.text("$id/$start")]
+    let rows = db.query_params("SELECT state FROM journal_segments WHERE id=?",args)?
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("missing journal segment") }
+    let s = std.text.from_utf8_slice(bytes) ?? fail conflict("invalid journal segment text")
+    let sealed = std.json.decode<Envelope>(s) ?? fail conflict("invalid journal segment envelope")
+    decrypt<Vec<Entry>>(secret,id,.JournalSegment(start),sealed)?
+}
+
+priv fn restore_journal(mut db: bsqlite.Database,secret: str,id: str,mut data: Partition)
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let prefix = JournalPrefix {}
+    let history: Vec<Entry> = []
+    while prefix.count < data.archived.count {
+        let block = load_journal_segment(mut db,secret,id,prefix.count)?
+        advance_journal(mut prefix,id,block)?
+        history.append_move(move block)
+    }
+    if prefix.first != data.archived.first || prefix.head != data.archived.head ||
+        std.json.encode(prefix.deleted_users) != std.json.encode(data.archived.deleted_users) {
+        fail conflict("journal checkpoint mismatch")
+    }
+    history.append_cloned(data.journal)
+    data.archived = JournalPrefix {}
+    data.journal = move history
+}
+
+/// Sealing an audit batch can read the complete history and append to it.
+/// Only insert pages that were incomplete at the start of this command.
+priv fn split_journal(mut db: bsqlite.Database,secret: str,id: str,mut data: Partition,prior: u64)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    let from = 0u64
+    while data.journal.len()-from >= JOURNAL_SEGMENT_SIZE {
+        let page = data.journal.slice(from,from+JOURNAL_SEGMENT_SIZE)
+        let start = data.archived.count
+        advance_journal(mut data.archived,id,page)?
+        if data.archived.count > prior {
+            save_journal_segment(mut db,secret,id,start,page)?
+        }
+        from += JOURNAL_SEGMENT_SIZE
+    }
+    if from > 0 { data.journal = data.journal.slice(from,data.journal.len()) }
+    validate_current_history(data,id)?
+}
