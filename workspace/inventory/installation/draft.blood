@@ -1,0 +1,123 @@
+namespace openmsp
+
+/// 1,024 keys and optional parent keys can each use 128 bytes, doubled
+/// by JSON escaping. URL-safe base64 keeps the complete draft within
+/// one form even if every key contains quotes. It conveys no authority.
+priv const INVENTORY_FORM_LIMIT: u64 = 1048576
+
+@derive(Copy,Eq,Show,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum InstallationStep { Filter, NextAssets, PreviousAssets, NextPositions, PreviousPositions, Add, Save, Remove }
+
+priv struct InstallationDraft {
+    priv id: str
+    priv revision: u64
+    priv manifest: u64
+    priv positions: Vec<ExpectedPosition>
+    priv status: AssetStatus = .Installed
+    priv serial: str = ""
+    priv reason: str = ""
+    priv offset: u64 = 0
+    priv candidates: u64 = 0
+}
+
+priv fn encode_installation(positions: Vec<ExpectedPosition>) -> str {
+    std.enc.base64_str(std.json.encode(positions),.UrlNoPad)
+}
+
+priv fn decode_installation(input: str) -> Vec<ExpectedPosition> fails { Fault } {
+    if input.len() > INVENTORY_FORM_LIMIT { fail invalid("Draft exceeds the installation limit.") }
+    let data = std.enc.base64_decode_vec(input,.UrlNoPad) ?? fail invalid("Invalid installation draft.")
+    let positions = std.json.decode_bytes<Vec<ExpectedPosition>>(data) ?? fail invalid("Invalid positions.")
+    if positions.len() > openmsp.discovery.MAX_COMPONENTS { fail invalid("Use at most 1024 positions.") }
+    for item in positions {
+        check_source_position(item)?
+        if !safe_segment(item.asset_id) || item.asset_id.len() != 36 || item.expected_version == 0 {
+            fail invalid("Choose a unit and its current revision.")
+        }
+    }
+    positions
+}
+
+priv fn installation_request(draft: InstallationDraft) -> Doc {
+    let q = field("source_id",draft.id)
+    q.number("expected_version",draft.revision)
+    q.number("expected_manifest_version",draft.manifest)
+    q.put("positions",draft.positions)
+    q
+}
+
+priv fn installation_offset(form: Doc,name: str) -> u64 fails { Fault } {
+    if !form.has(name) { return 0 }
+    let offset = plan_number(form.require(name)?,"page offset")?
+    if offset > std.u64.MAX-INVENTORY_PAGE_SIZE { fail invalid("Invalid page offset.") }
+    offset
+}
+
+priv fn submitted_installation(q: Doc) -> InstallationDraft fails { Fault } {
+    let filter = q.read<AssetStatus>("status")?
+    if !(filter is .Installed | .InService | .Maintenance) { fail invalid("Choose a deployment state.") }
+    let draft = InstallationDraft {
+        id:q.require("id")?,revision:plan_number(q.require("version")?,"source revision")?,
+        manifest:plan_number(q.require("manifest_version")?,"installation revision")?,
+        positions:decode_installation(q.read<str>("plan")?)?,status:filter,
+        serial:q.text("serial"),reason:q.text("reason"),
+        offset:installation_offset(q,"offset")?,candidates:installation_offset(q,"candidates")?
+    }
+    if draft.offset > 0 && draft.offset >= draft.positions.len() { fail invalid("Invalid installation page.") }
+    draft
+}
+
+priv fn installation_step(form: Doc) -> InstallationStep fails { Fault } {
+    if form.has("remove") && !form.has("step") { return .Remove }
+    let step = form.read<InstallationStep>("step")?
+    if step == .Remove || form.has("remove") { fail invalid("Choose a single change.") }
+    step
+}
+
+priv fn installation_pick(q: Doc) -> ExpectedPosition fails { Fault } {
+    let unit = std.text.split_once(q.text("unit"),":") ?? fail invalid("Select a deployed unit.")
+    if unit.before.len() != 36 || !safe_segment(unit.before) { fail invalid("Select a deployed unit.") }
+    let version = plan_number(unit.after,"unit revision")?
+    let parent = q.text("parent_key")
+    let item = ExpectedPosition {
+        source_key:q.read<str>("source_key")?,asset_id:unit.before.clone(),expected_version:version,
+        parent_key:if parent.is_empty() { .None } else { .Some(parent) }
+    }
+    check_source_position(item)?
+    if version == 0 || item.source_key == q.text("parent_key") { fail invalid("Check the unit revision and parent position.") }
+    item
+}
+
+priv fn installation_back(current: u64) -> u64 {
+    if current >= INVENTORY_PAGE_SIZE { current-INVENTORY_PAGE_SIZE } else { 0 }
+}
+
+priv fn edit_positions(mut draft: InstallationDraft,q: Doc,step: InstallationStep) fails { Fault } {
+    match step {
+        .Save => fail invalid("Use the installation command to save.")
+        .Filter => draft.candidates = 0
+        .PreviousAssets => draft.candidates = installation_back(draft.candidates)
+        .NextAssets => draft.candidates += INVENTORY_PAGE_SIZE
+        .PreviousPositions => draft.offset = installation_back(draft.offset)
+        .NextPositions => {
+            if draft.offset+INVENTORY_PAGE_SIZE >= draft.positions.len() { fail invalid("No more positions.") }
+            draft.offset += INVENTORY_PAGE_SIZE
+        }
+        .Remove => {
+            let index = plan_number(q.require("remove")?,"position")?
+            let _ = draft.positions.remove(index) ?? fail invalid("Unknown position.")
+            if draft.offset >= draft.positions.len() { draft.offset = installation_back(draft.offset) }
+        }
+        .Add => {
+            if draft.positions.len() >= openmsp.discovery.MAX_COMPONENTS { fail invalid("The installation already has 1024 positions.") }
+            let item = installation_pick(q)?
+            for other in draft.positions {
+                if other.source_key == item.source_key { fail invalid("Each source key needs a unique position.") }
+                if other.asset_id == item.asset_id { fail invalid("This unit already has a position.") }
+            }
+            draft.offset = (draft.positions.len()/INVENTORY_PAGE_SIZE)*INVENTORY_PAGE_SIZE
+            draft.positions.push(item)
+        }
+    }
+}

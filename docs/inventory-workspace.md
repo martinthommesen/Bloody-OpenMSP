@@ -1,0 +1,47 @@
+# Check installed equipment in the workspace
+
+Choose **Operations → Inventory checks** in a company workspace. Start on a [site](sites.md), follow the link from [Monitoring](monitoring-workspace.md) or use the site selector above the source list. Change company to inspect another tenant. The screen and its direct links require an owner with a selected company, a company administrator or an operator. Client staff and requesters cannot access collector settings, technical observations or discrepancy reviews.
+
+## Enroll a source
+
+1. An owner or administrator chooses **Add source** and an active site. Enter a stable company-wide code, a name and the exact worker identity. The site and code stay fixed.
+2. Select [declared equipment, IETF hardware or OpenConfig](discovery-formats.md). Opt in to skipping recognized logical components without serial numbers only when the supplier uses the documented IETF or OpenConfig representation. A report must still contain identifiable physical equipment.
+3. Set the freshness limit in seconds. A poll interval of 0 selects authenticated direct submission. A positive interval must be shorter than freshness and requires an [independently approved worker feed](inventory-worker.md). Never put a credential or export address in a source field.
+4. On **Reconciliation**, match the company, source ID, site, worker account and revision to the deployment. **Collection** shows the schedule, last attempt and last sample when available. Repetition and failed collection cannot refresh an observation. Check the current [reconciliation result](inventory.md#read-the-result) separately.
+
+When an interval is invalid, correct it in place. The form retains the source identity and other settings.
+
+Every edit, pause and resume starts another revision. Recheck the deployment pin for scheduled feeds. Resume a suspended site before making changes. Resolve outstanding discrepancies before disabling a source.
+
+## Establish an installation
+
+Open **History** and inspect an accepted report for exact source keys. History retains the latest 16 observations. It shows normalized identities, parent keys, collection time, skipped logical components, the source and installation revisions and the digest of the document. Each detail URL binds a sequence. An overwritten sequence returns a missing record.
+
+1. In **Installation**, filter units deployed at this site by state and optionally by exact serial. Follow an existing unit link to inspect its [asset record](assets.md#in-the-workspace). Choose a unit, enter the source position and, for a child, the direct parent position. Keep casing and punctuation intact. Position keys use at most 128 UTF-8 bytes.
+2. Choose **Add position**. Find the next unit or remove a previous position. [PreviewExpectedInventory](reference/inventory.md#previewexpectedinventory) checks source and installation revisions and shows the current unit identity and revision. Confirm changed placements by removing and reselecting the unit.
+3. Review the complete plan, give a reason and select **Save installation**. The form carries the unfinished plan. Navigating away discards the draft. Only the final [save](reference/inventory.md#setexpectedinventory) writes a new installation. If another operator changes it first, reopen the current plan and review your changes again.
+4. Collect a new report acquired in a **later second**. An earlier or same-second report stays in history without confirming this installation.
+
+The installation must contain 1–1,024 distinct positions and deployed units. Parents must exist and form an acyclic hierarchy. Another enabled source cannot own the same unit. The server checks all these conditions and every asset revision in the save transaction. A preview never reserves equipment or changes custody.
+
+## Resolve discrepancies
+
+Use **Open reviews** across the company, at one site or under one source. Open a review to compare the original discrepancy with expected unit labels. Inspect the physical placement and its records. Correct errors through the authorized equipment or installation workflow. A report can transfer equipment only when it matches a separate, [approved replacement plan](replacements.md#confirm-what-happened).
+
+After fresh evidence confirms all positions, check the latest match and enter a reason and an inspection reference. **Resolve review** checks both the review revision and the exact confirming observation. A newer observation, an expired sample or another operator's decision prevents an outdated approval. Reopen the review and inspect the current evidence. An exact repeat of a successful submission reuses its receipt.
+
+**Resolved** records the original discrepancy, reviewer, decision time, inspection reference and confirming sequence. An original discrepancy survives observation rotation. New discrepancies can open further reviews. A verified source alone cannot certify service readiness.
+
+## Verify a change
+
+Run from the package root.
+
+```sh
+blood check --all-errors
+blood test tests/inventory tests/state/inventory tests/workspace/inventory tests/state/inventory_ui tests/state/workspace.blood tests/state/reference.blood --engine native
+blood lint
+```
+
+The [draft proof](../tests/state/inventory_ui/draft.blood) exercises three reachable plans and ten production edits per state. It also checks a 1,024-position escaped form. The [authority proof](../tests/state/inventory_ui/actions.blood) checks nine forms for each of four roles against HTTP and an encrypted simulated store. [Native scenarios](../tests/workspace/inventory/) cover registration, site selection, changes to the installation, technical-history visibility and review after new evidence.
+
+These checks use synthetic observations. They do not establish physical identity or confirm a supplier's data. The local browser journey should include a second company, a denied client, stale forms and a narrow display.

@@ -38,6 +38,8 @@ Open **Sites** to find a location by name, code or address. Select one for equip
 
 Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
 
+For a technical comparison, open **Operations → Inventory checks**. [Compare a report with the installation](inventory-workspace.md) and resolve differences after a fresh matching observation. Follow the [monitoring guide](monitoring-workspace.md) to review current health and alerts.
+
 ## Manage a service order
 
 Open the order in **My requests** or the work queue. **Fulfillment** shows each requested change, its prerequisites and the latest result. Refresh for new results. Requesters can cancel their own visible orders. Staff can cancel orders they can access. Expand **Cancel order** and enter a reason visible to the requester and staff. A queued order stops immediately. For work in progress, cancellation stops unstarted items and waits for the worker to check and reverse existing changes.
