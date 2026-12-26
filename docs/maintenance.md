@@ -4,6 +4,14 @@ A cold-room sensor reports through two collectors at the same company. During ca
 
 If automatic changes need additional scrutiny during payroll, schedule a **change freeze**. A freeze adds a human review requirement to the action policy. Alarms still arrive. This control does not prohibit manual work or grant permission for a supplier change. A [supplier change](managed-changes.md) also needs its own work item, approved target and live change window.
 
+## Schedule from the workspace
+
+1. Open **Operations → Monitoring → Maintenance**. The schedule includes current and upcoming windows. Choose **History** for ended and cancelled windows. Search by title, select a site, or open **Maintenance** on one monitor for its resource. Use **All resources** to clear the scope.
+2. Select **Schedule maintenance**. A draft from a monitor starts with that resource selected. For a future private change with a resource, choose **Plan maintenance** on the work item to copy its interval and target. This does not modify or approve the change.
+3. Enter a short title, effect and both UTC times. Choose monitored resources and add other SIDs or aliases, one per line. The monitor picker keeps selections across pages. To change a stale selection, clear it, refresh the choices and select the current revision.
+4. Choose **Preview maintenance** to inspect the resolved resources, matching monitors and overlapping windows. Return to the draft to adjust the plan. Confirm both the review and any whole-company scope before scheduling.
+5. Open the saved window to inspect its revision and reviewer. Use **Edit window** before it starts, or **Cancel window** with a reason before it ends. Reload the schedule to see changes made by another operator.
+
 ## Choose the scope
 
 Only company administrators and provider owners can preview, create, edit or cancel. Company operators can read the schedule and history. A provider owner must select a company. Customer and worker credentials cannot inspect internal maintenance records.
@@ -12,6 +20,8 @@ Only company administrators and provider owners can preview, create, edit or can
 - For alarm sources without a monitor, use a canonical `sid:` target or an existing alias resolving to one. Each entry must be a single exact identifier. Alias resolution happens when the window is reviewed.
 - All matching monitors share the effect, even across sites. A profile revision does not change a booked target. Check the resolved URIs, monitor count and overlaps before deciding. Select up to 32 distinct resources. An alias and a monitor that refer to the same resource count as a duplicate and must be corrected.
 - Only a change freeze can cover the entire company. It requires an explicit confirmation and an empty target selection. This also covers resources added later during the window.
+
+A scheduled or active targeted window protects each booked URI from becoming an alias. A monitor using an alias cannot move into or out of that scope until the window closes. To change the mapping sooner, resolve each affected window and review the new scope. Unrelated aliases and alias changes under a company-wide freeze remain independent. Alias chains are never supported.
 
 ## Review and book
 
@@ -46,4 +56,4 @@ Suppression affects matching alarm intake and [service evidence](service-map.md#
 
 ## Verification
 
-The [booking model](../tests/state/maintenance/review.blood) checks creation and editing under three scopes and fourteen disturbances, including role, date, monitor, site and overlap changes. The [effects model](../tests/state/maintenance/effects.blood) checks alarm correlation, service suppression and policy review together for four booking modes, five boundaries and three target identities. The existing [closure model](../tests/state/maintenance.blood) checks expiry, cancellation and stale revisions. These are bounded state spaces. Clock synchronization and actual maintenance outcomes require operational checks.
+The [booking model](../tests/state/maintenance/review.blood) checks creation and editing under three scopes and fourteen disturbances, including role, date, monitor, site and overlap changes. The [effects model](../tests/state/maintenance/effects.blood) checks alarm correlation, service suppression and policy review together for four booking modes, five boundaries and three target identities. The [alias model](../tests/state/maintenance/aliases.blood) exercises seven mapping changes at six stages of a booking. The [workspace model](../tests/state/maintenance/workspace.blood) sends real forms and retries each decision across four roles and eight actions. It checks the reviewer, expiry, scope, explicit confirmation and CSRF token. The existing [closure model](../tests/state/maintenance.blood) checks expiry, cancellation and stale revisions. These are bounded state spaces. Clock synchronization and actual maintenance outcomes require operational checks.
