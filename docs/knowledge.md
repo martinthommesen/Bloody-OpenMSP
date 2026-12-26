@@ -69,7 +69,7 @@ For the CLI, use the shared copy's ID and version from the publication response 
 ./openmsp call WithdrawSharedKnowledgeEntry '{"knowledge_entry_id":"<shared-copy-id>","expected_version":1,"reason":"Superseded procedure","idempotency_key":"withdraw-review-1"}'
 ```
 
-The version must be a positive integer. The reason must contain 1–512 UTF-8 bytes after trimming. Reuse the key only for the same request. A successful response includes `withdrawn: true`, the new version and an audit seal. An owner retry with the same key returns the original response. A changed payload conflicts.
+The version must be a positive integer. Enter a [visible explanation](operational-reviews.md) of 1–512 UTF-8 bytes after trimming. Reuse the key only for the same request. A successful response includes `withdrawn: true`, the new version and an audit seal. An owner retry with the same key returns the original response. A changed payload conflicts.
 
 Withdrawal removes the shared content from article links, lists, search and new citations across organizations. Existing local articles, other publications and text already delivered to a reader are unaffected. The provider retains the publication ID, version, digest, actor, time and reason in its encrypted audit record. Tenant readers receive none of that evidence.
 
@@ -126,7 +126,7 @@ The models call the production commands, require exhaustive `Proved` verdicts an
 | --- | --- | ---: | ---: |
 | [ArticleBoundary](../tests/state/knowledge_access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
 | [ArticlePublication](../tests/state/knowledge_publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
-| [Withdrawal](../tests/state/knowledge_withdrawal.blood) | Sixteen command and record conditions × two source states. Withdrawal requires a reviewed provider copy. Only a fresh promotion can publish another copy. | 32 | 544 |
+| [Withdrawal](../tests/state/knowledge_withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |
 | [RunbookReview](../tests/state/knowledge_review.blood) | Two workspace actions × six review variants. Only complete, explicit owner confirmation at the current revision changes the provider library. | 12 | 84 |
 | [ArticleRanking](../tests/state/knowledge_ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
 | [RetrievalBoundary](../tests/state/knowledge_settings.blood) | Ten request shapes × two commands. Both validate settings without changing data. | 20 | 220 |
