@@ -1,0 +1,83 @@
+namespace openmsp
+
+/// The receipt joins independently deliverable bills. Verify the entire
+/// selection on every read, including a retry from another session.
+priv fn close_record(t: Tx,id: str) -> Doc fails { Fault } {
+    require_finance(t)?
+    let row = t.get("billing_close",id) ?? fail denied()
+    if row.text("id") != id || row.text("tenant_id") != t.tenant { fail denied() }
+    let window = company_month(t,row)?
+    let statements = billing_evidence<Vec<CloseStatement>>(row,"statements")?
+    if statements.is_empty() || statements.len() > CLOSE_SITE_LIMIT || row.read<u64>("site_count")? != statements.len() ||
+        row.read<u64>("version")? != 1 || row.time("created_at")? != row.time("updated_at")? {
+        fail conflict("Inconsistent billing close.")
+    }
+    let previous = ""
+    let skipped = 0u64
+    let sum = CloseSum {}
+    for item in statements {
+        let site = billing_location(t,item.site_id)?
+        let bill = commercial_record(t,"site_bill",site.id,item.bill_id)?
+        if site.code != item.site_code || site.code <= previous || bill.text("id") != item.bill_id ||
+            bill.text("currency") != window.currency || bill.text("billing_period") != window.period ||
+            bill.text("digest") != item.digest || bill.read<i64>("total_minor")? != item.total_minor ||
+            bill.read<u64>("line_count")? != item.line_count || bill.time("issued_at")? != row.time("created_at")? ||
+            !assess_bill(t,bill)?.reconciled {
+            fail conflict("Reconcile the statements in this close.")
+        }
+        if !item.skipped_from.is_empty() {
+            let start = commercial_month(field("billing_period",item.skipped_from))?.start
+            if item.skipped_before != window.period || start >= window.month.start ||
+                exact_second(item.last_cancellation_at)? >= start { fail conflict("Check the skipped billing periods.") }
+            skipped += 1
+        } else if !item.skipped_before.is_empty() || !item.last_cancellation_at.is_empty() {
+            fail conflict("Incomplete evidence for a skipped period.")
+        }
+        previous = site.code
+        add_close_amount(mut sum,item.total_minor)?
+    }
+    if skipped != row.read<u64>("skipped_site_count")? || close_total(sum)? != row.read<i64>("total_minor")? {
+        fail conflict("Reconcile the closing totals.")
+    }
+    row
+}
+
+priv fn get_company_close(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"close_id")?
+    field("close",close_record(t,service_id_field(q,"close_id")?)?)
+}
+
+priv fn check_close_retry(t: Tx,reply: Doc) fails { Fault } {
+    let original = reply.read<Doc>("close")?
+    let row = close_record(t,original.require("id")?)?
+    if row.ordered() != original.ordered() || row.text("issued_by") != t.who.actor {
+        fail conflict("Check the original billing close.")
+    }
+}
+
+priv struct CloseLink {
+    priv id: str
+    priv bill: str
+    priv skipped: bool
+}
+
+/// The receipt carries the omitted interval. A missing bill alone never
+/// establishes that finance reviewed and skipped a period.
+priv fn close_links(t: Tx,window: CompanyMonth) -> Map<str,CloseLink> fails { Fault } {
+    let links = Map.new<str,CloseLink>()
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("billing_close/") { continue }
+        let row = t.data.rows.get_view(key) ?? continue
+        if row.text("currency") != window.currency || row.text("billing_period") < window.period { continue }
+        if row.text("tenant_id") != t.tenant { fail denied() }
+        let skipped = row.text("billing_period") != window.period
+        if skipped && row.num("skipped_site_count") == 0 { continue }
+        for item in row.read<Vec<CloseStatement>>("statements")? {
+            if skipped && (item.skipped_from.is_empty() || item.skipped_from > window.period ||
+                item.skipped_before <= window.period) { continue }
+            if links.contains(item.site_id) { fail conflict("Overlapping billing closes.") }
+            links.insert(item.site_id.clone(),CloseLink { id:row.require("id")?,bill:item.bill_id.clone(),skipped })
+        }
+    }
+    links
+}

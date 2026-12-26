@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ContractBoundary {
+    Before, Exact, After, Free, Suspended, Expired, OneSecond, Rejected, Proposed,
+    Dormant, NextContract, OtherCurrency, NextSecond, CurrentProposal, CancelMonth, CancelReviewed
+}
+
+@derive(Copy)
+priv struct BillingGapModel {}
+
+priv fn boundary_office(edge: ContractBoundary) -> (Tx,str,Doc) fails { Fault } {
+    let t = finance_tx()
+    t.now = CLOSE_MAY
+    let site = site_fixture(mut t,"","office")?
+    let q = sale_plan("records","USD",0)
+    q.number("activation_unit_minor",0)
+    let plan = apply_reviewed_plan(mut t,q)?.read<Doc>("plan")?
+    let order = subscription_order(site,plan,1,FEB_1,"office-service")
+    if edge == .Expired { order.set("ends_at",stamp(MAR_1-1)) }
+    let sale = sold_contract(mut t,order)?
+    if !(edge is .Free | .Expired) {
+        let action = if edge == .Suspended { "SUSPEND" } else { "CANCEL" }
+        let request = contract_edit(sale,action,MAR_1-1)
+        let at = match edge {
+            .Exact | .CancelReviewed => "2026-03-01T01:00:00+01:00"
+            .After => "2026-02-28T19:00:01-05:00"
+            .CancelMonth => "2026-03-31T20:00:00-04:00"
+            _ => "2026-02-28T18:59:59-05:00"
+        }
+        request.set("effective_at",at)
+        sale = revised_contract(mut t,request)?
+    }
+    let preview = quote_month(mut t,bill_period(site,"2026-02"))?
+    let _ = issued_month(mut t,bill_issuance(preview))?
+    if edge == .CancelReviewed {
+        let march = quote_month(mut t,bill_period(site,"2026-03"))?
+        let _ = issued_month(mut t,bill_issuance(march))?
+    }
+    if edge is .OneSecond | .NextContract | .OtherCurrency {
+        let price = if edge == .OtherCurrency { configured_plan(mut t,"other","EUR",120)? } else { plan }
+        let at = if edge == .NextContract { CLOSE_APR } else { CLOSE_APR-1 }
+        let extra = sold_contract(mut t,subscription_order(site,price,1,at,"second-service"))?
+        if edge == .OneSecond { let _ = revised_contract(mut t,contract_edit(extra,"CANCEL",CLOSE_APR))? }
+    }
+    if edge is .Proposed | .Rejected {
+        let change = proposed_change(mut t,adjustment_input(sale,"CREDIT","2026-03"))?
+        if edge == .Rejected { let _ = correct_as_reviewer(mut t,change,"REJECT")? }
+    }
+    if !(edge is .Dormant | .NextContract) {
+        let change = proposed_change(mut t,adjustment_input(sale,"CREDIT","2026-04"))?
+        if edge != .CurrentProposal { let _ = correct_as_reviewer(mut t,change)? }
+    }
+    if edge == .NextSecond { t.now = CLOSE_MAY-1 }
+    (t,site,sale)
+}
+
+priv fn billing_gap_holds(edge: ContractBoundary) -> bool fails { Fault } {
+    let (t,site,sale) = boundary_office(edge)?
+    let rows = billing_overview(mut t,close_scope())?
+    if rows.len() != 1 { return false }
+    let expected = match edge {
+        .Dormant => "DORMANT"
+        .NextSecond => "OPEN"
+        .CurrentProposal => "PENDING"
+        .Before | .NextContract | .OtherCurrency => "GAP_REVIEW"
+        .CancelReviewed => "READY"
+        _ => "EARLIER_OPEN"
+    }
+    if expected != rows[0].text("status") { return false }
+    let q = close_selection(close_scope(),[site.clone()])
+    if expected != "GAP_REVIEW" && expected != "READY" {
+        if !commerce_rejection(mut t,"PreviewCompanyClose",q,409) { return false }
+        if edge == .Dormant {
+            let _ = proposed_change(mut t,adjustment_input(sale,"CREDIT","2026-03"))?
+            let changed = billing_overview(mut t,close_scope())?
+            return changed[0].text("status") == "EARLIER_OPEN"
+        }
+        return true
+    }
+    let preview = close_preview(mut t,q)?
+    let receipt = close_receipt(mut t,close_order(q,preview)?)?
+    let skip = if edge == .CancelReviewed { 0u64 } else { 1u64 }
+    if receipt.num("skipped_site_count") != skip { return false }
+    let prior = correction_request(sale,"UNBILLED","late",51,"2026-03")
+    if !commerce_rejection(mut t,"ProposeBillingAdjustment",prior,409) { return false }
+    let next = correction_request(sale,"UNBILLED","late",51,"2026-05")
+    let _ = proposed_change(mut t,next)?
+    if edge == .OtherCurrency {
+        let other = quote_month(mut t,bill_period(site,"2026-03","EUR"))?
+        return other.num("total_minor") == 100
+    }
+    true
+}
+
+impl verify.Named<ContractBoundary> for BillingGapModel {
+    fn action_name(_m: Self,a: ContractBoundary) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ContractBoundary,ContractBoundary> for BillingGapModel {
+    fn init(_m: Self,mut out: Vec<ContractBoundary>) { out.push(.Before) }
+    fn actions(_m: Self,_s: ContractBoundary,mut out: Vec<ContractBoundary>) {
+        for a in ContractBoundary.values() { out.push(a) }
+    }
+    fn step(_m: Self,_s: ContractBoundary,a: ContractBoundary) -> Option<ContractBoundary> { .Some(a) }
+    fn check(_m: Self,s: ContractBoundary,mut errors: Vec<verify.FailureId>) {
+        if !(billing_gap_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("BillingGap",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a zero-valued statement cannot establish permanent cancellation or absence of late obligations" {
+    let spec = verify.spec<BillingGapModel,ContractBoundary,ContractBoundary>(BillingGapModel {})
+    let run = spec.try_explore(.{name:"BillingGap",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 256
+}

@@ -1,0 +1,88 @@
+namespace openmsp
+
+priv fn location_summary(site: CloseSite,status: ClosingStatus) -> Doc {
+    let row = field("site_id",site.id)
+    row.set("site_code",site.code)
+    row.set("site_name",site.name)
+    row.put("status",status)
+    row
+}
+
+priv fn issued_overview(t: Tx,scope: BillScope,site: CloseSite,links: Map<str,CloseLink>) -> Doc fails { Fault } {
+    let issued = bill_sources(t,scope,"site_bill")
+    let row = location_summary(site,.Issued)
+    if (try links.get(site.id)) is .Ok(link) {
+        row.set("close_id",link.id)
+        if link.skipped && issued.is_empty() {
+            row.put("status",ClosingStatus.Skipped)
+            return row
+        }
+        if link.skipped || issued.len() != 1 || link.bill != issued[0] { fail conflict("Check the closing receipt.") }
+    }
+    if issued.len() != 1 { fail conflict("Check the issued statements.") }
+    let id = issued[0]
+    let book = credit_book(t,site.id,scope.currency)?
+    let account = credit_account(t,book,id)?
+    if account.billing_period != scope.period { fail conflict("Check the billing period.") }
+    let bill = commercial_record(t,"site_bill",site.id,id)?
+    row.set("bill_id",id)
+    row.merge(bill,"digest total_minor line_count")
+    row.put("delivery_status",bill_transfer_state(t,site.id,id)?)
+    row.put("credit",credit_summary(book,account,true)?)
+    row
+}
+
+priv fn site_close_overview(t: Tx,window: CompanyMonth,site: CloseSite,links: Map<str,CloseLink>) -> Doc fails { Fault } {
+    let scope = company_bill_scope(window,site.id)
+    let sales = bill_sources(t,scope,"commercial_subscription")
+    let next = next_bill_start(t,scope,sales)?
+    if next > scope.month.start { return issued_overview(t,scope,site,links)? }
+    if links.contains(site.id) { fail conflict("Check the billed period boundary.") }
+    let draft = close_draft(t,scope,sales,next)?
+    let row = location_summary(site,draft.status)
+    row.set("earliest_open_period",stamp(next)[0..7].clone())
+    row.merge(draft.bill,"total_minor line_count pending_adjustment_count")
+    if draft.status == .GapReview {
+        row.set("skipped_from",row.text("earliest_open_period"))
+        row.set("skipped_before",scope.period)
+        row.set("last_cancellation_at",stamp(draft.window.last_cancellation))
+    }
+    row
+}
+
+priv fn list_company_billing(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"currency billing_period status page")?
+    let window = company_month(t,q)?
+    let filter: Option<ClosingStatus> = if q.has("status") { .Some(q.read<ClosingStatus>("status")?) } else { .None }
+    let seen = Set.new<str>()
+    let inactive = 0u64
+    let sites: Vec<CloseSite> = []
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("commercial_subscription/") { continue }
+        let sale = t.data.rows.get_view(key) ?? continue
+        if sale.text("tenant_id") != t.tenant || sale.text("currency") != window.currency ||
+            sale.time("starts_at")? >= window.month.end { continue }
+        let site = sale.require("site_id")?
+        if !seen.insert(site.clone()) { continue }
+        if t.get("site",site)?.read<SiteStatus>("status")? != .Active {
+            inactive += 1
+            continue
+        }
+        sites.push(billing_location(t,site)?)
+    }
+    order_locations(mut sites)
+    let links = close_links(t,window)?
+    let rows: Vec<Doc> = []
+    for site in sites {
+        let row = site_close_overview(t,window,site,links) catch { problem => {
+            if problem.status == 403 { fail problem }
+            location_summary(site,.Investigate)
+        } }
+        if filter is .Some(status) && row.read<ClosingStatus>("status")? != status { continue }
+        rows.push(row)
+    }
+    let out = page("sites",rows,q)?
+    out.number("suspended_site_count",inactive)
+    out.merge(q,"billing_period currency")
+    out
+}
