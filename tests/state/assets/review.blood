@@ -1,0 +1,130 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PurchaseControl {
+    Current, Reopen, InvalidCount, InvalidValue, Unexpected, NoApproval, SwappedFile, UpdatedEvidence,
+    ChangedSite, RestoredSite, SuspendedSite, ChangedActor, ChangedRole, NoStaff, WrongCompany, ConflictingRow,
+    LateDuplicate, ExtraBlank, WrongHeader, NoTime, CompetingLines, MissingValue
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PurchaseReviewState {
+    priv control: PurchaseControl = .Current
+    priv delivery: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ControlInput { Try(PurchaseControl), Delivery }
+
+@derive(Copy)
+priv struct PurchaseReviewModel {}
+
+impl verify.Named<ControlInput> for PurchaseReviewModel {
+    fn action_name(_m: Self,a: ControlInput) -> str { std.text.show(a) }
+}
+
+priv fn purchase_control(s: PurchaseReviewState) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","primary")?
+    let other = site_fixture(mut t,"","second")?
+    let q = invoice_box(site)?
+    if s.delivery {
+        let _ = review_stock(mut t,mut q)?
+        let result = scoped_call(mut t,"ImportAssetPurchase",q)?
+        q = finish_box(result.child("purchase"))?
+    }
+    let method = if s.delivery { "ReceiveAssetPurchase" } else { "ImportAssetPurchase" }
+    let preview = if s.delivery { "PreviewAssetDelivery" } else { "PreviewAssetPurchase" }
+    let raw = q.text("csv")
+    let status: u64 = 400
+    match s.control {
+        .InvalidCount => q.number("expected_quantity",q.num("expected_quantity")+1)
+        .InvalidValue => q.number("amount_minor",q.num("amount_minor")-1)
+        .Unexpected => q.set("recorded_by","other")
+        .ConflictingRow => {
+            if s.delivery { q.set("csv",raw.replace("Tag-5","Tag-1")); status = 409 }
+            else { q.set("csv",raw.replace("3,0002","4,0002")) }
+        }
+        .LateDuplicate => {
+            status = 409
+            q.set("csv",raw.replace("0002","0001"))
+        }
+        .ExtraBlank => {
+            let trailing = if s.delivery { "A,," } else { "B,Ice,Cold room,Therm,2,,,300," }
+            q.set("csv","$raw$trailing")
+        }
+        .WrongHeader => q.set("csv",raw.replace("line_ref","line_number"))
+        .NoTime => q.remove("received_at")
+        .CompetingLines => q.put<Vec<Doc>>("lines",[])
+        .MissingValue => {
+            if s.delivery { q.remove("amount_minor") }
+            else { q.remove("expected_received_quantity") }
+        }
+        _ => {}
+    }
+    let malformed = (s.control is .InvalidCount | .InvalidValue | .Unexpected | .ConflictingRow | .LateDuplicate |
+        .ExtraBlank | .WrongHeader | .NoTime | .CompetingLines) || (s.control == .MissingValue && !s.delivery)
+    if malformed {
+        return unchanged_asset_failure(mut t,preview,q,status) && unchanged_asset_failure(mut t,method,q,status)
+    }
+    let before = std.json.encode(t.data)
+    let reviewed = review_stock(mut t,mut q,s.delivery)?
+    if before != std.json.encode(t.data) || reviewed.child("preview").text("sha256") != digest(raw) { return false }
+    q.set("idempotency_key","post-batch")
+    status = 409
+    match s.control {
+        .Current | .MissingValue => status = 200
+        .Reopen => {
+            t.data = std.json.decode<Partition>(before) ?? return false
+            t.now += 3600
+            status = 200
+        }
+        .NoApproval => { q.remove("review_token"); status = 400 }
+        .SwappedFile => q.set("csv",if s.delivery { raw.replace("\n","\r\n") } else { raw.replace("\r\n","\n") })
+        .UpdatedEvidence => q.set("evidence_reference","different")
+        .ChangedSite => { q.set("site_id",other); if s.delivery { status = 403 } }
+        .RestoredSite => {
+            change_site_status(mut t,site,"SUSPENDED",1)?
+            change_site_status(mut t,site,"ACTIVE",2)?
+        }
+        .SuspendedSite => { change_site_status(mut t,site,"SUSPENDED",1)?; status = 403 }
+        .ChangedActor => t.who.actor = "another"
+        .ChangedRole => t.who.role = .Operator
+        .NoStaff => { t.who.role = .Client; status = 403 }
+        .WrongCompany => { t.who.tenant = "different"; status = 403 }
+        _ => return false
+    }
+    if status != 200 { return unchanged_asset_failure(mut t,method,q,status) }
+    let posted = scoped_call(mut t,method,q)?
+    let receipt = posted.child("receipt")
+    let id = receipt.require("id")?
+    let count: u64 = if s.delivery { 2 } else { 1 }
+    if receipt.text("sha256") != digest(raw) || receipt.text("created_at") != stamp(t.now) ||
+       t.all("asset_purchase_receipt").len() != count || t.get("asset_purchase_receipt",id)?.ordered() != receipt.ordered() { return false }
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved) ?? return false
+    scoped_call(mut t,method,q)?.ordered() == posted.ordered() && std.json.encode(t.data) == saved
+}
+
+impl verify.Model<PurchaseReviewState,ControlInput> for PurchaseReviewModel {
+    fn init(_m: Self,mut out: Vec<PurchaseReviewState>) { out.push(PurchaseReviewState {}) }
+    fn actions(_m: Self,_s: PurchaseReviewState,mut out: Vec<ControlInput>) {
+        for item in PurchaseControl.values() { out.push(.Try(item)) }
+        out.push(.Delivery)
+    }
+    fn step(_m: Self,s: PurchaseReviewState,a: ControlInput) -> Option<PurchaseReviewState> {
+        let next = s
+        match a { .Try(item) => next.control = item, .Delivery => next.delivery = !s.delivery }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PurchaseReviewState,mut failures: Vec<verify.FailureId>) {
+        if !(purchase_control(s) ?? false) { failures.push(verify.FailureId.invariant("PurchaseReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: each purchase and delivery binds live staff, site, source bytes, totals and evidence" {
+    let spec = verify.spec<PurchaseReviewModel,PurchaseReviewState,ControlInput>(PurchaseReviewModel {})
+    let run = spec.try_explore(.{ name:"PurchaseReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 44 && run.space.generated_edges() == 1012
+}

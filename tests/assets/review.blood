@@ -1,0 +1,118 @@
+namespace openmsp
+
+priv const INBOUND_ORDER: str = "line_ref,manufacturer,model,sku,quantity,serial,asset_tag,unit_amount_minor,warranty_ends_at"
+priv const INBOUND_UNITS: str = "line_ref,serial,asset_tag"
+
+priv fn import_box() -> str {
+    "$INBOUND_ORDER\r\nA,Fjord,Edge 4,SW-4,3,0001,Tag-1,1200,\r\nB,Ice,Cold room,Therm,2,,,300,\r\nA,Fjord,Edge 4,SW-4,3,0002,Tag-2,1200,\r\n"
+}
+
+priv fn invoice_box(site: str) -> Doc fails { Fault } {
+    let q = goods_order(site,"PO-882")?
+    q.remove("lines")
+    q.set("csv",import_box())
+    q.set("received_at","2026-01-03T10:12:00Z")
+    q.number("amount_minor",4200)
+    q.number("expected_quantity",5)
+    q.number("expected_received_quantity",2)
+    q
+}
+
+priv fn finish_box(order: Doc) -> Doc fails { Fault } {
+    let q = delivery_input(order,"final")?
+    q.remove("lines")
+    q.set("csv","$INBOUND_UNITS\nB,0001,Tag-3\nA,0003,Tag-4\nB,0002,Tag-5\n")
+    q.number("expected_quantity",3)
+    q.number("amount_minor",1800)
+    q
+}
+
+priv fn review_stock(mut t: Tx,mut q: Doc,delivery: bool = false) -> Doc fails { Fault } {
+    let op = if delivery { "PreviewAssetDelivery" } else { "PreviewAssetPurchase" }
+    let result = scoped_call(mut t,op,q)?
+    q.set("review_token",result.require("review_token")?)
+    result
+}
+
+priv fn review_stock_host(server: Server,mut q: Doc,delivery: bool = false)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let op = if delivery { "PreviewAssetDelivery" } else { "PreviewAssetPurchase" }
+    let result = test_owner(server,operation(op)?,q)?
+    q.set("review_token",result.require("review_token")?)
+}
+
+test "purchase review reconciles ordered, received and outstanding values before recording a mixed drop" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","wharf")?
+    let other = site_fixture(mut t,"","alternate")?
+    let q = invoice_box(site)?
+    let original = std.json.encode(t.data)
+    let result = review_stock(mut t,mut q)?
+    assert result.items("units").len() == 2 && result.items("units")[0].text("serial") == "0001"
+    let preview = result.child("preview")
+    assert preview.text("sha256") == digest(import_box()) && preview.num("byte_count") == import_box().len()
+    assert preview.num("batch_quantity") == 2 && preview.num("batch_amount_minor") == 2400
+    assert preview.num("remaining_quantity") == 3 && preview.num("remaining_amount_minor") == 1800
+    assert result.child("purchase").items("lines").len() == 2 && original == std.json.encode(t.data)
+    t.now += 45
+    let saved = scoped_call(mut t,"ImportAssetPurchase",q)?
+    let order = saved.child("purchase")
+    let proof = saved.child("receipt")
+    assert proof.text("sha256") == preview.text("sha256") && proof.text("created_at") == stamp(t.now)
+    assert proof.text("recorded_by") == t.who.actor && proof.num("purchase_version") == 1
+    assert proof.read<Vec<str>>("asset_ids")?.len() == 2 && order.num("received_amount_minor") == 2400
+    assert order.num("quantity") == 5 && order.num("received_quantity") == 2 && order.text("status") == "PARTIALLY_RECEIVED"
+    let second = finish_box(order)?
+    let ready = review_stock(mut t,mut second,true)?
+    let summary = ready.child("preview")
+    assert summary.num("batch_quantity") == 3 && summary.num("batch_amount_minor") == 1800
+    assert summary.num("remaining_amount_minor") == 0 && summary.num("received_amount_minor") == 4200
+    assert ready.items("units").len() == 3
+    second.set("idempotency_key","receiving")
+    let posted = scoped_call(mut t,"ReceiveAssetPurchase",second)?
+    assert posted.child("purchase").text("status") == "RECEIVED" && posted.items("assets").len() == 3
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before)?
+    assert scoped_call(mut t,"ReceiveAssetPurchase",second)?.ordered() == posted.ordered()
+    let id = field("purchase_id",order.require("id")?)
+    assert unchanged_asset_failure(mut t,"GetAssetPurchase",id,400)
+    id.set("site_id",other)
+    assert unchanged_asset_failure(mut t,"GetAssetPurchase",id,403)
+    id.set("site_id",site)
+    let records = scoped_call(mut t,"GetAssetPurchase",id)?.items("receipts")
+    assert records.len() == 2 && records[0].ordered() == posted.child("receipt").ordered() && records[1].ordered() == proof.ordered()
+    let lookup = field("source","WAREHOUSE")
+    lookup.set("purchase_ref","po-882")
+    assert unchanged_asset_failure(mut t,"ListAssetPurchases",lookup,400)
+    lookup.set("site_id",other)
+    assert scoped_call(mut t,"ListAssetPurchases",lookup)?.items("purchases").is_empty()
+    lookup.set("site_id",site)
+    assert scoped_call(mut t,"ListAssetPurchases",lookup)?.items("purchases").len() == 1
+    assert before == std.json.encode(t.data)
+}
+
+test "a changed review, repeated delivery reference or late collision leaves every line and receipt untouched" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","wharf")?
+    let q = invoice_box(site)?
+    let _ = review_stock(mut t,mut q)?
+    let order = scoped_call(mut t,"ImportAssetPurchase",q)?.child("purchase")
+    let batch = finish_box(order)?
+    let bad = batch.clone()
+    bad.set("evidence_reference","INVOICES/42")
+    assert unchanged_asset_failure(mut t,"PreviewAssetDelivery",bad,409)
+    bad = batch.clone()
+    bad.set("csv",batch.text("csv").replace("Tag-5","tag-1"))
+    assert unchanged_asset_failure(mut t,"PreviewAssetDelivery",bad,409)
+    let _ = review_stock(mut t,mut batch,true)?
+    let one = delivery_input(order,"0006")?
+    let _ = review_stock(mut t,mut one,true)?
+    let partial = scoped_call(mut t,"ReceiveAssetPurchase",one)?.child("purchase")
+    assert unchanged_asset_failure(mut t,"ReceiveAssetPurchase",batch,409)
+    let repeated = delivery_input(partial,"0007")?
+    repeated.set("csv","$INBOUND_UNITS\nB,0007,Tag-7\n")
+    repeated.remove("lines")
+    repeated.set("evidence_reference"," Deliveries/0006 ")
+    assert unchanged_asset_failure(mut t,"PreviewAssetDelivery",repeated,409)
+    assert t.all("asset").len() == 3 && t.all("asset_purchase_receipt").len() == 2
+}
