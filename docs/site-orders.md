@@ -27,6 +27,8 @@ For a bundle, give each component a unique code. A monitor that needs a connecti
 
 ## Place and review a purchase
 
+Use the [Service orders workspace](workspace.md#buy-a-service-at-a-site) to buy, review and follow the installation in a browser. The command sequence below uses the same checks.
+
 Use [authenticated requests](transport.md#call-from-a-client) to select distinct identities. Local `call` always uses one owner named `local`. Grant the buyer `VIEW` and `ORDER` at the [site](sites.md). Grant a different reviewer `VIEW`, `APPROVE` and `SUBSCRIPTIONS` there. Use a separate credential for the worker.
 
 1. As the buyer, request `ListSiteOfferings` with `{"site_id":"SITE"}`. Copy the selected `id` and `version`. Read the item’s `json_schema` and fill its [typed catalog controls](catalog.md). Buyers without `SUBSCRIPTIONS` can see the offer and forms without the price.

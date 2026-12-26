@@ -6,6 +6,8 @@ Use the [command reference](reference/subscriptions.md) for all fields. Start wi
 
 Use [site orders](site-orders.md) for customer purchases with approval and installation. Completion creates one subscription with a server-assigned `site_order_id`. Direct subscription entry cannot set that field or start fulfillment.
 
+To inspect effective rates or change a subscription in the browser, open [Service orders](workspace.md#buy-a-service-at-a-site), select the site and choose **Subscriptions**.
+
 ## Set authority
 
 | Actor | Allowed work |

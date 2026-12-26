@@ -4,6 +4,8 @@ A clinic ordered monitoring for two [cold rooms](site-orders.md). The installed 
 
 Use [service activation](reference/service-activation.md) to trace each ordered item to the actual service. Keep the commercial and operational decisions separate. Completing the site order starts billing. Approving the activation records what the customer received. An [agreement](agreements.md) determines the support duties.
 
+In the [Service orders workspace](workspace.md#buy-a-service-at-a-site), open a completed order to propose the assignment. Reviewers can use **Activations** at the same site.
+
 ## Prepare the proposal
 
 Use [authenticated clients](transport.md#call-from-a-client) for distinct staff and customer identities. Start with the completed cold-room example. Set up the support team, internal runbook and a declared readiness signal at that clinic. Register the refrigeration delivery with its site, monitor ID and current profile version. Use a fresh healthy observation after both installation and purchase completion. Include each contributing monitor and [shared connection](sharing.md) at the delivery site in the support handover. Use the receiving resource ID for a shared connection. Complete that handover before submitting the activation.
