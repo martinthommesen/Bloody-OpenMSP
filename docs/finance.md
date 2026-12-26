@@ -1,5 +1,7 @@
 # Reconcile and deliver a site bill
 
+For multiple billable readings, [import a meter file](meter-import.md) before closing the month.
+
 Open **Billing** and select the company site. Or follow **Billing periods** on the site. For an API client, see the [finance commands](reference/finance.md) and [billing commands](reference/subscriptions.md). Start with an [active subscription](subscriptions.md). Each site and currency has its own UTC calendar.
 
 | Who | What they can do |

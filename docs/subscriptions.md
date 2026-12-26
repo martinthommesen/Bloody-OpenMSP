@@ -65,7 +65,7 @@ For example, reduce coverage to one room halfway through February. Use the retur
 }
 ```
 
-Record three inspections via [RecordSubscriptionCharge](reference/subscriptions.md#recordsubscriptioncharge). Use the latest contract version even for usage that occurred earlier. The occurrence chooses the historical meter rate. Never reuse a charge reference in another request.
+For reports with several readings, see [meter imports](meter-import.md). For an individual charge, record three inspections via [RecordSubscriptionCharge](reference/subscriptions.md#recordsubscriptioncharge). Use the latest contract version even for usage that occurred earlier. The occurrence chooses the historical meter rate. Never reuse a charge reference in another request.
 
 ```json
 {
