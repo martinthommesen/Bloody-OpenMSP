@@ -1,0 +1,101 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LoginReference { Alias, Canonical, Both }
+
+priv fn impacted_login(spelling: LoginReference) -> Vec<str> {
+    match spelling {
+        .Alias => ["sid:portal-login"]
+        .Canonical => ["sid:login"]
+        .Both => ["sid:portal-login","sid:login"]
+    }
+}
+
+priv fn login_alias() -> Doc {
+    let mapping = field("canonical_sid_uri","sid:login")
+    mapping.set("alias_uri","sid:portal-login")
+    field<Vec<Doc>>("aliases",[mapping])
+}
+
+priv fn register_login_alias(mut t: Tx) fails { Fault } {
+    let _ = commit_test(mut t,.UpsertEntityAliases,login_alias())?
+}
+
+priv fn login_risk(view: Doc,risk: bool,alarms: u64) -> bool {
+    let rows = view.items("cfs_health")
+    if rows.len() != 2 { return false }
+    let seen = false
+    for row in rows {
+        let login = row.text("cfs_uri") == "sid:login"
+        if login && seen { return false }
+        if login { seen = true } else if row.text("cfs_uri") != "sid:other" { return false }
+        if row.flag("sla_at_risk") != (login && risk) { return false }
+        if row.num("active_alarm_count") != (if login { alarms } else { 0 }) { return false }
+        let degraded = login && (risk || alarms > 0)
+        if row.text("health_state") != (if degraded { "DEGRADED" } else { "HEALTHY" }) { return false }
+    }
+    seen
+}
+
+priv fn reopened_health(spelling: LoginReference,stored: bool)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let s = transport_fixture("/sync/alias.db")?
+    for uri in ["sid:login","sid:other"] {
+        let _ = test_owner(s,.IngestAssertions,field("assertions",subscription_facts(uri)))?
+    }
+    if !stored { let _ = test_owner(s,.UpsertEntityAliases,login_alias())? }
+    let references = impacted_login(spelling)
+    let policy = test_owner(s,.UpsertSlaPolicy,sync_targets(0,100))?.child("sla_policy").require("id")?
+    let item = test_owner(s,.CreateWorkItem,login_ticket(policy,references))?.child("work_item")
+    if stored { let _ = test_owner(s,.UpsertEntityAliases,login_alias())? }
+    let graph = test_owner(s,.GetBlastRadius,field("target_sid_uris",references))?
+    let hits = graph.items("authorized_impacted_services")
+    assert hits.len() == 1 && hits[0].text("cfs_uri") == "sid:login"
+    let base = field<Vec<str>>("subscribed_collections",["WORK_ITEMS","CFS_HEALTH"])
+    let snap = test_owner(s,.BootstrapSyncSnapshot,base)?
+    assert login_risk(snap,false,0)
+    std.sim.ClockCtrl.advance(101000000000)
+    let _ = test_owner(s,.Tick,Doc {})?
+    let key = field("id_or_display_key",item.require("id")?)
+    let before = test_owner(s,.GetWorkItem,key)?
+    let fresh = test_owner(s,.BootstrapSyncSnapshot,base)?
+    let resumed = test_owner(s,.StreamDeltas,resume_request(base,snap))?
+    let work = apply_synced_work(item,resumed)?
+    assert work.flag("sla_breached") && work.strings("impacted_cfs_uris") == references
+    assert fresh.items("work_items").len() == 1 && fresh.items("work_items")[0].ordered() == work.ordered()
+    assert login_risk(fresh,true,0) && login_risk(resumed,true,0)
+    assert test_owner(s,.GetWorkItem,key)?.ordered() == before.ordered()
+}
+
+test "existing alias and canonical work references yield the same health without rewriting the ticket" {
+    for spelling in LoginReference.values() {
+        for stored in [false,true] {
+            provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+                std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                reopened_health(spelling,stored)?
+            }
+        }
+    }
+}
+
+test "an alias does not expose a private timer or double count a service alarm" {
+    let t = trial_tx()
+    subscribe_service(mut t,"sid:login",0)?
+    subscribe_service(mut t,"sid:other",0)?
+    register_login_alias(mut t)?
+    let policy = service_target(mut t,"Service risk",100,"")?
+    let q = field("sla_policy_id",policy.require("id")?)
+    q.set("title","Internal issue")
+    q.set("kind","TROUBLE_TICKET")
+    q.set("visibility","MSP_INTERNAL")
+    q.put("impacted_cfs_uris",impacted_login(.Both))
+    let _ = commit_test(mut t,.CreateWorkItem,q)?
+    let _ = run_deadlines(mut t,101)?
+    let base = field<Vec<str>>("subscribed_collections",["CFS_HEALTH"])
+    assert login_risk(commit_test(mut t,.BootstrapSyncSnapshot,base)?,true,0)
+    t.who.role = .Client
+    assert login_risk(commit_test(mut t,.BootstrapSyncSnapshot,base)?,false,0)
+    t.who.role = .Admin
+    let _ = commit_test(mut t,.IngestAlarm,disk_issue("sid:portal-login","login-alert"))?
+    assert login_risk(commit_test(mut t,.BootstrapSyncSnapshot,base)?,true,1)
+}
