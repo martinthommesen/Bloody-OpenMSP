@@ -79,7 +79,7 @@ The report's eligibility index is private. The caller can project node results, 
 
 ## Bounds and verification
 
-IDs and names are exact, single-line strings of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
+IDs and names must fit [one exact line](../kernel/identifier.blood) of 1–256 UTF-8 bytes without outer whitespace. Comparisons preserve case and punctuation. Requirement names are unique within a node. The [validator](../domains/topology/validation.blood) enforces both local and company limits.
 
 | Scope | Limit |
 | --- | --- |
@@ -92,7 +92,7 @@ For example, two services using one power supply contribute two pairs. Each serv
 The evaluator processes dependencies first. Two Blood bit sets per node mark everything reachable and everything reachable more than once. Reverse lookup visits the set bits in service ID order. For V nodes, E membership entries, W = ⌈V/64⌉ and P distinct upstream pairs, this part takes O((V + E) × W + P) word operations before sorting and O(V × W + P) storage. It never lists individual paths.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/topology tests/state/topology tests/topology.blood --engine native
+blood test tests/topology tests/state/topology tests/topology.blood --engine native
 ```
 
 | Model | Scope |

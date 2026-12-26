@@ -182,14 +182,14 @@ Missing, expired and unknown cookies share one additional counter. If all browse
 
 ## Manage an organization
 
-Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu offers theme and density preferences for this browser. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the demo walkthrough and command contracts.
+Open **Directory** to set the portal name and color, change approval rules, organize work by department or manage responders. Choose [Structure](administration.md#explore-a-reporting-line) to follow a reporting line, move a team or see the departments using a site. The account menu saves theme and density in this browser. When you save, the workspace returns to the current screen with its [selected fields](../workspace/navigation/context.blood). Unsent form details are discarded. In a target picker, changing the search resets the picker page and keeps the parent list in place. Owners use **Organizations** to select a tenant or restore access. Follow the [administration guide](administration.md) for the demo walkthrough and command contracts.
 
 ## Trace one action
 
 **Assign to me** puts the signed-in actor on the current work item. The browser supplies the work reference and the version the operator saw. The application gets the actor from the session.
 
 1. [The HTTP adapter](../workspace/http.blood) verifies the session, origin, form and selected organization. [Navigation](../workspace/navigation.blood) maps each page to a role capability.
-2. [The work form](../workspace/work.blood) chooses `UpdateWorkItem`. [The command boundary](../kernel/command.blood) checks authority before replay. [The domain](../domains/work.blood) checks record visibility and revision. [Storage](../adapters/database.blood) commits the change with its receipt and journal entry or rolls back the transaction.
+2. [The work form](../workspace/work.blood) chooses `UpdateWorkItem`. [The command boundary](../application/command.blood) checks authority before replay. [The domain](../domains/work.blood) checks record visibility and revision. [Storage](../adapters/database.blood) commits the change with its receipt and journal entry or rolls back the transaction.
 3. A 303 response sends the browser to a fresh read. [The queue](../domains/queue.blood) computes counts **after** visibility and search filters, **before** slicing the current page. Select **Mine** to see the newly assigned work.
 
 To change this behavior, run `blood test tests/state/workspace.blood --engine native` and `blood test tests/workspace.blood` from the repository root. The [finite models](verification.md) include typed role checks and the real HTTP router. Add a new transition case before changing a rule. Use [Blood's restricted HTML element builder](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/html) for options inside a select. The [Choice renderer](../workspace/components/elements.blood) keeps the option values and labels escaped.
@@ -199,8 +199,7 @@ The [help workflow](../workspace/help/protocol.blood) submits questions by POST.
 The [guided HTTP scenarios](../tests/workspace/guided.blood) exercise both roles, article updates, stale service choices and personal settings. To verify a change, run the [state models](verification.md) with the HTTP cases.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/guided.blood tests/state/guided_*.blood \
-  tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
+blood test tests/workspace/guided.blood tests/state/guided tests/state/workspace.blood tests/catalog/forms.blood tests/state/catalog_choices.blood --engine native
 ```
 
 ## Operating limits

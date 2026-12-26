@@ -52,7 +52,7 @@ The workspace uses [PreviewServiceChange](reference/service-map.md#previewservic
 
 ## Try a monitored cold room
 
-Start from [a disposable local store](../README.md#try-a-private-local-database) through `CreateTenant`. Run the example in the same shell with `jq` installed. The local owner is the synthetic collector named `local`. The commands register a room, link a storage delivery to it and record four degrees Celsius. The one-second pause puts the sample strictly after both definitions.
+Start from [a disposable local store](../README.md#try-a-private-local-database) through `CreateTenant`. Continue in the same Bash shell with `jq` and `curl`. Use a trusted machine with loopback port 39391 free. The owner registers the room and links it to a storage service. Only its registered worker can submit the temperature. This example starts a temporary server for that one reading and stops it before the next local query. The one-second pause puts the reading after both definitions.
 
 ```sh
 site=$(./openmsp call RegisterSite '{
@@ -61,7 +61,7 @@ site=$(./openmsp call RegisterSite '{
 
 monitor=$(jq -cn --arg site "$site" '{
   tenant_id:"acme",site_id:$site,idempotency_key:"cold-monitor",
-  code:"temperature",name:"Temperature",source_actor:"local",resource_uri:"sid:probe:bay",
+  code:"temperature",name:"Temperature",source_actor:"cold-probe",resource_uri:"sid:probe:bay",
   profile:{format:"DECLARED",channel:"PUSH",interval_secs:5,measures:[
     {key:"degrees",impact:"AVAILABILITY",policy:{
       kind:"GAUGE",unit:"celsius",stale_after_secs:120,
@@ -87,10 +87,34 @@ printf '%s\n' "$query" | ./openmsp call EvaluateServiceMap - |
   jq -e '.nodes[0] | .status == "UNKNOWN" and (.recovery_ready | not)'
 
 sleep 1
-printf '%s\n' "$monitor" | jq -c --argjson now "$(date +%s)" '{
+sample=$(printf '%s\n' "$monitor" | jq -c --argjson now "$(date +%s)" '{
   tenant_id,monitor_id:.id,expected_version:.version,observed_at:$now,
   values:{degrees:{value:4}}
-}' | ./openmsp call RecordMonitorSnapshot - | jq -e '.samples == 1'
+}')
+
+(
+  set -eu
+  token=$(./openmsp generate-key)
+  keys="{\"$token\":{\"actor\":\"cold-probe\",\"role\":\"worker\",\"tenant\":\"acme\"}}"
+  OPENMSP_KEYS="$keys" ./openmsp serve 39391 </dev/null &
+  server=$!
+  trap 'kill "$server" 2>/dev/null || true; wait "$server" || true' EXIT
+  url=http://127.0.0.1:39391
+  ready=no
+  for attempt in 1 2 3 4 5; do
+    if curl -q --noproxy '*' -fs --max-time 2 "$url/readyz" >/dev/null; then
+      ready=yes
+      break
+    fi
+    sleep 1
+  done
+  test "$ready" = yes
+  kill -0 "$server"
+  printf 'Authorization: Bearer %s\n' "$token" |
+    curl -q --noproxy '*' -fsS --max-time 10 -H @- -H 'Content-Type: application/json' \
+      --data-binary "$sample" "$url/rpc/RecordMonitorSnapshot" |
+    jq -e '.samples == 1'
+)
 
 printf '%s\n' "$query" | ./openmsp call EvaluateServiceMap - |
   jq -e '.nodes[0] | .status == "UNAFFECTED" and .recovery_ready'
@@ -134,4 +158,4 @@ To assess recovery, supply `recovery_after` as unsigned Unix seconds. The effect
 
 A company graph admits up to 4,096 nodes. A single node can depend directly or indirectly on up to 255 other nodes. Check the [group, membership and total dependency limits](topology.md#bounds-and-verification) when planning large imports. Each normalized write request can occupy at most 256 KiB. Each assessment loads the company graph and reads the current sensor histories. Filtering narrows the response. It does not reduce evaluation work.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/service_map tests/state/service_map tests/topology tests/state/topology --engine native`. See the [proof bounds](verification.md) and [graph limits](topology.md#bounds-and-verification). These checks use synthetic inputs. They cannot establish physical independence, source accuracy or production readiness.
+Run `blood test tests/service_map tests/state/service_map tests/topology tests/state/topology --engine native`. See the [proof bounds](verification.md) and [graph limits](topology.md#bounds-and-verification). These checks use synthetic inputs. They cannot establish physical independence, source accuracy or production readiness.

@@ -68,7 +68,7 @@ The optional [performance summary](performance-history.md) keeps exact statistic
 
 Updates and reads replay retained transitions in O(history length) time with bounded storage. [Integrity checks](../domains/telemetry/integrity.blood) validate the first retained checkpoint after eviction, but cannot reconstruct discarded facts. Authenticated storage and a stable series binding remain essential. The [native performance test](../tests/telemetry/performance.blood) enforces zero heap allocations and zero buffer copies during status, append with eviction, retry and aggregation on warmed 256-point series. This budget excludes growth, JSON, adapters and persistence. It gives no wall-clock guarantee.
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/telemetry tests/state/telemetry --engine native`. [Scenarios](../tests/telemetry/) include record codec round trips, near-maximum values, nonfinite input, clock reversal and fractional rates. [Blood models](../tests/state/telemetry/) require exhaustive `Proved` results and exact counts.
+Run `blood test tests/telemetry tests/state/telemetry --engine native`. [Scenarios](../tests/telemetry/) include record codec round trips, near-maximum values, nonfinite input, clock reversal and fractional rates. [Blood models](../tests/state/telemetry/) require exhaustive `Proved` results and exact counts.
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |

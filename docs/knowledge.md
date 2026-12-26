@@ -117,21 +117,21 @@ After [setting up Blood](../README.md#build), run the focused native tests and [
 ```sh
 blood check --all-errors
 blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/knowledge tests/state/knowledge_*.blood tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
+blood test tests/knowledge tests/state/knowledge tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
 ```
 
 The models call the production commands, require exhaustive `Proved` verdicts and assert exact counts for their finite inputs.
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
-| [ArticleBoundary](../tests/state/knowledge_access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
-| [ArticlePublication](../tests/state/knowledge_publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
-| [Withdrawal](../tests/state/knowledge_withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |
-| [RunbookReview](../tests/state/knowledge_review.blood) | Two workspace actions × six review variants. Only complete, explicit owner confirmation at the current revision changes the provider library. | 12 | 84 |
-| [ArticleRanking](../tests/state/knowledge_ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
-| [RetrievalBoundary](../tests/state/knowledge_settings.blood) | Ten request shapes × two commands. Both validate settings without changing data. | 20 | 220 |
-| [Recommendation](../tests/state/knowledge_intent.blood) | Ten offering states × four utterances × five confirmation cases. Only a current, supported, unambiguous choice accepts valid pinned input. | 200 | 3,600 |
-| [ConfirmedChoices](../tests/state/knowledge_choices.blood) | Four choice lists × six supplied or omitted values × required or optional. Ready drafts retain each explicit value through ordering and retry. | 48 | 432 |
-| [ArticleSource](../tests/state/knowledge_detach.blood) | Seven source edits × two roles × current or stale version. Only a current, authorized edit can unlink a ticket. Omitted service links survive. | 28 | 224 |
+| [ArticleBoundary](../tests/state/knowledge/access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
+| [ArticlePublication](../tests/state/knowledge/publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
+| [Withdrawal](../tests/state/knowledge/withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |
+| [RunbookReview](../tests/state/knowledge/review.blood) | Two workspace actions × six review variants. Only complete, explicit owner confirmation at the current revision changes the provider library. | 12 | 84 |
+| [ArticleRanking](../tests/state/knowledge/ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
+| [RetrievalBoundary](../tests/state/knowledge/settings.blood) | Ten request shapes × two commands. Both validate settings without changing data. | 20 | 220 |
+| [Recommendation](../tests/state/knowledge/intent.blood) | Ten offering states × four utterances × five confirmation cases. Only a current, supported, unambiguous choice accepts valid pinned input. | 200 | 3,600 |
+| [ConfirmedChoices](../tests/state/knowledge/choices.blood) | Four choice lists × six supplied or omitted values × required or optional. Ready drafts retain each explicit value through ordering and retry. | 48 | 432 |
+| [ArticleSource](../tests/state/knowledge/detach.blood) | Seven source edits × two roles × current or stale version. Only a current, authorized edit can unlink a ticket. Omitted service links survive. | 28 | 224 |
 
 These proofs cover the declared data and actions. They do not measure retrieval accuracy on real customer text, guarantee removal of sensitive details or prove correctness for arbitrary languages and catalogs.

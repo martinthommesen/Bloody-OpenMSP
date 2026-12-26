@@ -67,7 +67,7 @@ The [OpenConfig decoder](../domains/discovery/openconfig.blood) follows [opencon
 
 Both YANG examples produce the same two normalized records, sorted by source key. The parent of `card` is `rack`. Each physical row requires a manufacturer, model and serial.
 
-- Source and parent keys are exact case-sensitive strings of 1–128 UTF-8 bytes. Descriptions allow 1–512 bytes. All must be single lines without surrounding Unicode whitespace, C0 or C1 controls, DEL, line separators or paragraph separators.
+- Source and parent keys are exact case-sensitive strings of 1–128 UTF-8 bytes. Descriptions allow 1–512 bytes. The [single-line check](../kernel/identifier.blood) rejects surrounding Unicode whitespace, C0 and C1 controls, DEL and Unicode line and paragraph separators. For example, `ø` takes two bytes. A key with 65 copies exceeds the limit even though the same text fits a printed label.
 - [Shared asset rules](../domains/assets/identity.blood) allow 1–128 Unicode scalars per printed label after removing ordinary space padding. Duplicate identity means the same manufacturer and serial after simple Unicode case folding. Punctuation, internal spacing and leading zeroes matter. Different manufacturers may reuse a serial.
 - A missing parent field denotes a root. A supplied parent must exist. Multiple roots are allowed. When present, `contains-child` or `subcomponents/subcomponent` must name each direct child exactly once. Contradictory reverse links, duplicate keys, self-links and longer cycles fail the whole report.
 - With explicit filtering, only an unserialized IETF stack or a recognized OpenConfig software identity is skipped. The entire hierarchy is checked before filtering. A retained item cannot lose its parent. Malformed fields and serialized logical items still fail. Check `Snapshot.skipped_logical` on success. An entirely filtered report fails with `Problem.OnlyLogical(count)`. A zero-row report fails with `Problem.Empty`.
@@ -76,7 +76,7 @@ Even a valid snapshot contains **no evidence of removal**. Keep prior inventory 
 
 ## Verify or extend
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, malformed and duplicate fields, and a full 1,024-position chain. [Finite Blood models](../tests/state/discovery/) call the production decoder, require `Proved`, and assert exact counts.
+Run `blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, malformed and duplicate fields, and a full 1,024-position chain. [Finite Blood models](../tests/state/discovery/) call the production decoder, require `Proved`, and assert exact counts.
 
 | Model | Invariant and bounds | States | Edges |
 | --- | --- | ---: | ---: |

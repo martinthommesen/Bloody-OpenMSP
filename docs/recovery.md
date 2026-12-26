@@ -63,7 +63,7 @@ Resolution closes the execution, clears pinned active alarms, resolves linked pa
 Follow [plan and pins](../domains/recovery/plan.blood), [evidence](../domains/recovery/receipt.blood), [settlement](../domains/recovery/settlement.blood) and [confirmation](../domains/recovery/confirmation.blood). Run the [native checks](verification.md) with a fetched Blood package.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/recovery tests/tools/network.blood tests/state/incident_recovery.blood tests/state/recovery_*.blood tests/state/lifecycle.blood --engine native
+blood test tests/recovery tests/tools/network.blood tests/state/incident_recovery.blood tests/state/recovery tests/state/lifecycle.blood --engine native
 ```
 
 The [scenario tests](../tests/recovery/) include current and stale evidence, request replay, two alarm revisions, two active pages and form submissions. The [network test](../tests/tools/network.blood) exchanges a typed receipt with a local post-quantum MCP peer. It changes no real infrastructure.

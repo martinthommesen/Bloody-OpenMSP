@@ -53,17 +53,17 @@ Read [the local execution model](docs/architecture.md) and [security guidance](S
 | Question | Start here |
 | --- | --- |
 | How does the request arrive? | [CLI](main.blood), [listener startup](gateway/start.blood), [HTTP routes](gateway/http.blood) and [gateway policy](docs/transport.md) |
-| Who can do this and in which tenant? | [Typed commands](kernel/operation.blood), [routes](kernel/routes.blood) and [authorization](kernel/access.blood) |
-| What commits or replays? | [Command boundary](kernel/command.blood), [transaction](adapters/database.blood) and [state](kernel/state.blood) |
+| Who can do this and in which tenant? | [Typed commands](kernel/operation.blood), [routes](kernel/routes.blood), [role checks](kernel/access.blood) and [current authorization](application/authorization.blood) |
+| What commits or replays? | [Command boundary](application/command.blood), [replay checks](application/receipts.blood), [transaction](adapters/database.blood) and [state](kernel/state.blood) |
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
 | What demonstrates the behavior? | [Scenario tests](tests/) and colocated Blood tests |
 
-Use `blood map --outline --all domains/work.blood` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
+Use `blood map --outline --sig domains/work.blood` and `blood show --callers openmsp.execute`. Compare intent with [OpenMSP at the reference revision](https://github.com/martinthommesen/openmsp/tree/6ae071742e450edbc4f7f8386f6f697ba4cee4edbad3143cc81dd0b9f74d57ba). Distinguish upstream behavior, local behavior and planned integrations.
 
 ## Review guidelines
 
 - Review the diff against its base, including callers and tests. Report concrete regressions introduced by the change. Name the affected actor, triggering input, failing invariant and observable result. Anchor the comment to the smallest relevant changed lines. Separate verified defects from open questions.
-- Check reachability through the public route. A passing helper test can miss a misspelled method, wrong domain, wrong access class or missing write flag.
+- Check reachability through the public route. A passing helper test can miss a misspelled method, wrong domain, wrong access class or unsafe retry policy. A `no_receipt` command still writes. Check `write` and `retry` in `methods --json`.
 - Follow every write, including secondary effects. Check stale versions, conflicting retries, partial failure, repeated delivery and restart. An error after a secondary write must leave the persisted state unchanged. Verify the tenant that owns each event, timer, receipt and outbox record.
 - Check boundary instants, expiry, calendar changes, repeated and skipped local times, empty collections, missing fields and the largest accepted values. Verify visibility on lists, detail views, snapshots, deltas and downloads.
 - Apply [SECURITY.md](SECURITY.md) to authorization, data flow, configuration, storage and dependency changes. Prioritize tenant separation, data loss, irreversible external effects and incorrect operational decisions over cosmetics.
@@ -72,7 +72,7 @@ Use `blood map --outline --all domains/work.blood` and `blood show --callers ope
 
 ## Change and verify
 
-Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain how to select a fresh store after incompatible persistence changes. Never silently reset a store.
+Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Coordinate domain calls in the [application layer](docs/adr/0004-command-orchestration.md). When adding a domain, decide how both new commands and saved replies reach it. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain how to select a fresh store after incompatible persistence changes. Never silently reset a store.
 
 Use the [contributor guide](docs/development.md) for Linux, macOS and Windows prerequisites, shell syntax and output paths. Keep LF line endings. Check all three native CI jobs for platform changes. Run the affected tests first, then the complete gates from the package root.
 
