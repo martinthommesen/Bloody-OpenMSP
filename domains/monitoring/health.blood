@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum SignalHealth { Healthy, Degraded, Unavailable, Unknown }
+
+/// This is an equipment summary. An outage of a delivery also requires
+/// the service's dependency rules, including any healthy alternate path.
+priv fn combine_signals(left: SignalHealth,right: SignalHealth) -> SignalHealth {
+    if left == .Unavailable || right == .Unavailable { return .Unavailable }
+    if left == .Unknown || right == .Unknown { return .Unknown }
+    if left == .Degraded || right == .Degraded { return .Degraded }
+    .Healthy
+}
+
+priv fn metric_health(impact: SignalImpact,status: openmsp.telemetry.Status) -> SignalHealth {
+    if status.quality != .Current { return .Unknown }
+    if status.active { return if impact == .Availability { .Unavailable } else { .Degraded } }
+    if status.streak != 0 { return .Unknown }
+    .Healthy
+}
+
+priv struct MonitorStatus {
+    priv health: SignalHealth = .Unknown
+    priv measures: Vec<Doc> = []
+}
+
+priv fn current_signals(t: Tx,row: Doc) -> MonitorStatus fails { Fault } {
+    let out = MonitorStatus {}
+    if !row.flag("enabled") || !active_monitor_site(t,row)? { return out }
+    let p = row.read<MonitorProfile>("profile")?
+    let resumed = t.get("site",row.require("site_id")?)?.time("resumed_at")?
+    let count: u64 = 0
+    for m in p.measures {
+        let series = monitor_series(t,row,m.key)?
+        if !series.history.is_empty() && series.history[series.history.len()-1].sample.collection_epoch != resumed {
+            return MonitorStatus {}
+        }
+        let status = openmsp.telemetry.status(series,t.now) catch { e => fail sample_error(e) }
+        let summary = field("key",m.key)
+        summary.put("status",status)
+        out.measures.push(summary)
+        if m.impact == .Informational { continue }
+        let signal = metric_health(m.impact,status)
+        out.health = if count == 0 { signal } else { combine_signals(out.health,signal) }
+        count += 1
+    }
+    out
+}
+
+priv fn site_health(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id")?
+    let site = require_site(t,q.require("site_id")?,.View)?
+    let health = SignalHealth.Unknown
+    let total: u64 = 0
+    let unknown: u64 = 0
+    let degraded: u64 = 0
+    let unavailable: u64 = 0
+    for monitor in t.all("monitor") {
+        if monitor.text("site_id") != site.text("id") || !monitor.flag("enabled") { continue }
+        let signal = current_signals(t,monitor)?.health
+        health = if total == 0 { signal } else { combine_signals(health,signal) }
+        total += 1
+        match signal {
+            .Healthy => {}
+            .Unknown => unknown += 1
+            .Degraded => degraded += 1
+            .Unavailable => unavailable += 1
+        }
+    }
+    let out = field("site_id",site.text("id"))
+    out.put("health",health)
+    out.number("monitored",total)
+    out.number("unknown",unknown)
+    out.number("degraded",degraded)
+    out.number("unavailable",unavailable)
+    out
+}
+
+priv fn monitor_summary(t: Tx,row: Doc) -> Doc fails { Fault } {
+    let current = current_signals(t,row)?
+    let out = row.clone()
+    out.put("health",current.health)
+    out.put("signals",current.measures)
+    out
+}
+
+priv fn monitor_list(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_filters(q,"site_id resource_uri")?
+    let rows: Vec<Doc> = []
+    for row in t.all("monitor") {
+        if matches(row,q,"site_id resource_uri") { rows.push(row.clone()) }
+    }
+    let out = page("monitors",rows,q)?
+    let summaries: Vec<Doc> = []
+    for item in out.items("monitors") { summaries.push(monitor_summary(t,item)?) }
+    out.put("monitors",summaries)
+    out
+}
+
+priv fn metric_history(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"monitor_id profile_version metric_key since page")?
+    let id = q.require("monitor_id")?
+    let row = t.get("monitor",id)?
+    let version = if q.has("profile_version") { q.read<u64>("profile_version")? } else { row.num("version") }
+    let key = q.require("metric_key")?
+    if !valid_slug(key) { fail invalid("invalid metric name") }
+    let sid = stream_id(id,version,key)
+    let state = t.get("series",sid)?.read<openmsp.telemetry.Series>("state")?
+    let since = if q.has("since") { q.read<u64>("since")? } else { 0u64 }
+    let summary = openmsp.telemetry.window(state,since,t.now) catch { e => fail sample_error(e) }
+    let rows: Vec<Doc> = []
+    for point in state.history {
+        if point.sample.observed_at < since { continue }
+        let data = field("sample",point.sample)
+        data.put("status",point.status)
+        data.number("received_at",point.received_at)
+        rows.push(data)
+    }
+    let out = page("points",rows,q)?
+    out.number("profile_version",version)
+    out.put("policy",state.policy)
+    out.put("window",summary)
+    out
+}
