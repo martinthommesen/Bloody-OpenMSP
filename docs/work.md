@@ -4,6 +4,8 @@ Use `CreateWorkItem` to start work. A ticket, problem or service order starts op
 
 For an incident with a verified connector and a single primary target, [request recovery](recovery.md) to keep the tool receipt separate from resolution.
 
+Use `ListWorkItems` to filter the queue. Supply `kinds` and `lifecycle_states` as arrays of strings. For example, `{"kinds":["TROUBLE_TICKET"],"lifecycle_states":["OPEN","ACKNOWLEDGED"]}` selects visible tickets in either state. Omit a filter or pass `[]` to leave that field unrestricted. A scalar, `null` or a non-string list element returns 400.
+
 ## Complete and reopen an incident
 
 Each command below uses the version returned by the last one in a fresh tenant.

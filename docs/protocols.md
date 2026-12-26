@@ -38,6 +38,8 @@ To clear the condition, send a **new** event ID, retain the source and subject a
 
 Use `UpsertMaintenanceWindow` to schedule suppression or a change freeze. Provide a positive interval ending in the future. A window includes its start and excludes its end. For an edit, include `maintenance_window_id` and the current `expected_version` before the stored start. To end a scheduled or active window early, call `CancelMaintenanceWindow` with those fields. Expiry and cancellation close the record permanently. A retry with the original idempotency key returns the original result. Schedule a new window for later maintenance.
 
+To narrow `ListAlarms`, pass `states` as an array of strings. For example, `["RAISED","UPDATED"]` selects active alarms. An empty array or an omitted field includes every visible state. A scalar, `null` or a non-string list element returns 400.
+
 For direct `IngestAlarm` calls, an active fingerprint is scoped to its source. Keep its resource and connector fixed until it clears. Use a different fingerprint for an independent condition. A known resource alias and its canonical name select the same maintenance window and active incident. Clear all linked alarms before retargeting a ticket.
 
 To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expected_version` and `acknowledged` set to true. Repeating the acknowledgement with the current version preserves the first responder and time. Set it to false to release the alarm. A repeated release leaves the alarm unchanged. A stale version or a cleared alarm returns 409. Incident pages have a [separate acknowledgement](on-call.md).
