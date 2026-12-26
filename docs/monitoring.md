@@ -135,3 +135,17 @@ Each round claims the earliest due eligible monitor in the supplied set, with on
 Read `monitor.poll` in `GetMonitor`. Check the last measurement time separately from the completion time. An exact repeat may complete the poll without refreshing the measurement. Transport errors, non-200 responses and malformed evidence leave the series alone. Retry starts at the configured interval after completion. Consecutive failures double that delay, capped at the longer of five minutes and the normal interval. A crashed worker's lease becomes eligible at expiry and counts as a missed attempt on reclaim. A missing credential before the claim skips the destination. Fix the profile and restart the worker.
 
 The schedule is best effort. Worker sleep, queue length, storage contention and peer response time add latency. Size the freshness window accordingly. Separate independent queues when a slow peer might delay another site's checks. Run `blood test tests/worker/feed_network.blood tests/state/collector.blood --engine native` for the loopback supplier and lease scenarios. The native test creates disposable server and client identities without using a live supplier.
+
+## Validate simultaneous collection locally
+
+Run `blood test tests/monitoring/frames.blood tests/state/monitoring --engine native` to check mixed adapters, complete replay, rollback and the moment a backup takes over. Then measure a workload close to yours. Keep setup and verification outside the measured interval.
+
+In a disposable Linux loopback run with Blood 0.0.23 and the v10 store, one worker captured three rounds at each size. The two runs grew separate, encrypted databases through the same sizes. Every monitor had one service, an availability signal and an octet counter. Half used IETF and half OpenConfig at even sizes. All links started up, every fifth link failed, then all links recovered. The service response policies were disabled for this ingestion measurement.
+
+| Monitors | CPU seconds for individual snapshots | CPU seconds for one frame per round |
+| ---: | ---: | ---: |
+| 10 | 0.558 | 0.076 |
+| 32 | 3.944 | 0.326 |
+| 100 | 38.593 | 0.551 |
+
+The same development binary handled both paths. Times include the server process for each three-round run. At 100 monitors both stores reopened with 1,319 verified journal entries, matching alert counts, healthy final site status and the expected history lengths on the first and last monitors. This is a single synthetic comparison. It gives no capacity guarantee for WAN polling, active case creation, large existing stores or sustained operation.
