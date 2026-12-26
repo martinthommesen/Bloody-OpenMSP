@@ -30,6 +30,10 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 
 ## Verify or extend
 
-Trace [page routing](../workspace/operations.blood), [editor fields](../workspace/scheduling/defaults.blood) and [submission](../workspace/scheduling/submit.blood). The command handlers own authorization, validation, version checks and persistence. The [on-call guide](on-call.md) describes dispatch and the [deadline guide](deadlines.md) explains clock behavior. For an API edit, omitting `valid_until` keeps the current end. Set `clear_valid_until` to true to remove it. Combining both fields fails validation.
+Start with [page routing](../workspace/operations.blood). The [submission handler](../workspace/scheduling/submit.blood) selects the input fields, command and return tab together. Adding a row keeps the edit in memory until the user saves the form. The command handlers own authorization, validation, version checks and persistence.
+
+The [editor](../workspace/scheduling/defaults.blood) restores the saved revision and row count. Each form keeps its display and submission rules together. For a field change, edit both directions in [rotations](../workspace/scheduling/rotation.blood), [escalations](../workspace/scheduling/escalation.blood), [calendars](../workspace/scheduling/calendar.blood) or [SLA targets](../workspace/scheduling/target.blood). The [row model](../tests/state/scheduling_rows.blood) checks order, exact durations and rejected edits.
+
+The [on-call guide](on-call.md) describes dispatch and the [deadline guide](deadlines.md) explains clock behavior. For an API edit, omitting `valid_until` keeps the current end. Set `clear_valid_until` to true to remove it. Combining both fields fails validation.
 
 Run `blood test tests/workspace/scheduling.blood tests/workspace/scheduling_limits.blood tests/workspace/policy_selection.blood tests/state/policy_selection.blood tests/state/coverage.blood tests/state/scheduling.blood tests/state/scheduling_rows.blood --engine native`. See the [proof bounds](verification.md). The HTTP scenarios use Blood's simulated clock and filesystem with real application routing and storage transactions.
