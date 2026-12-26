@@ -29,7 +29,9 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant, purpose and, for a profile, the subject. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-The v7 format stores historical [usage evidence](usage.md), including seat status, opening priority and monthly service clock outcomes. It also retains ordered retry inputs as fingerprints, typed order plans, connector ownership history and revision-bound actions. Earlier formats lack required evidence. The [greenfield policy](adr/0002-greenfield.md) allows breaking storage changes. Use a new path for an unsupported format. Keep any existing file and key separate.
+Version 8 uses company departments for reporting lines, team assignments and site associations. Opening a v7 partition as v8 would hide its former sub-units. OpenMSP rejects that store before reading or updating its contents. Choose a fresh `OPENMSP_DB` and generate a separate key for the new installation. Keep the old file and its key in separate secure locations if you need them. There is no migration command.
+
+The store also records historical [usage evidence](usage.md), including seat status, opening priority and monthly service clock outcomes. It also retains ordered retry inputs as fingerprints, typed order plans, connector ownership history and revision-bound actions. The [greenfield policy](adr/0002-greenfield.md) allows breaking storage changes.
 
 ## Trade-offs
 
