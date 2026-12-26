@@ -20,7 +20,7 @@ Returns `plans`. Customers need `SUBSCRIPTIONS` at the supplied `site_id` and se
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id`, `plan_id`, `expected_plan_version` and positive integer `quantity`. Optional `starts_at` defaults to now. Optional `ends_at` is exclusive. Optional `external_order_ref` is unique within the company, even after cancellation. Returns `subscription` with the purchased plan revision, stable site, order reference and current effective state.
+Supply `site_id`, `plan_id`, `expected_plan_version` and positive integer `quantity`. Optional `starts_at` defaults to now. Only a provider owner can choose a start in the past. Optional `ends_at` is exclusive. Optional `external_order_ref` is unique within the company, even after cancellation. Returns `subscription` with the purchased plan revision, stable site, order reference and current effective state.
 
 ## ChangeSubscription
 

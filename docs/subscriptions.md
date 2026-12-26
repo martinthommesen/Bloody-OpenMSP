@@ -9,7 +9,7 @@ Use the [command reference](reference/subscriptions.md) for all fields. Start wi
 | Actor | Allowed work |
 | --- | --- |
 | Provider owner | Publish prices, record usage or one-time items, change terms, review adjustments and issue bills. |
-| Company administrator | Purchase an available plan at its published rate, inspect terms, propose corrections and access bills for the company. |
+| Company administrator | Purchase an available plan at its published rate starting now or later, inspect terms, propose corrections and access bills for the company. |
 | Client or requester with `SUBSCRIPTIONS` | Read offered plans and effective contracts at the granted site. |
 | Client or requester with `BILLING` | Read charges, preview bills, propose adjustments and download issued bills at the granted site. |
 | Client or requester with `BILLING` and `APPROVE` | Accept or dispute a proposed adjustment. |
@@ -24,6 +24,8 @@ Run these first two calls once. Save `site.id`, `plan.id` and `plan.version`.
 ./openmsp call RegisterSite '{"tenant_id":"acme","code":"north","name":"North depot","idempotency_key":"north"}'
 ./openmsp call ConfigureSubscriptionPlan '{"tenant_id":"acme","code":"room-care","name":"Cold room support","unit":"room","currency":"EUR","monthly_unit_minor":2800,"activation_unit_minor":100,"meters":[{"code":"visit","unit":"inspection","unit_minor":75}],"idempotency_key":"care-plan"}'
 ```
+
+Only a provider owner can import a historical start. A company administrator should omit `starts_at` to buy now, or select a future instant. An exact retry after the start still returns the original purchase.
 
 Send this body to [CreateSubscription](reference/subscriptions.md#createsubscription) after replacing the IDs. The fresh plan has version 1. Each order line should use its own stable reference. The first successful sale reserves that reference throughout the company. If a response is lost, retry with the identical body and key.
 
