@@ -12,39 +12,48 @@ Start with the [Linux, macOS and Windows contributor guide](docs/development.md)
 blood run .agents/skills/check.blood
 ```
 
-Run the command from the checkout root. It checks, tests and builds both packages. See [shorter checks and outputs](docs/development.md#build-and-test) to test the host or just one package. In PowerShell, start the demo with `.\openmsp.exe demo 3000`. The [Windows example](docs/development.md#try-a-private-store-in-powershell) also shows how to pass JSON and select a database.
+Run the command from the checkout root in Bash or PowerShell. It checks, tests and builds both packages. See [shorter checks and outputs](docs/development.md#build-and-test) to check your computer or one package at a time.
 
 ## Explore the demo
 
-Run `./openmsp demo 3000` and open [127.0.0.1:3000](http://127.0.0.1:3000/). Try the [four sample accounts](docs/workspace.md#compare-two-companies). See a branch stay connected on backup radio and a cold store open a case when the temperature rises. All four accounts share a disposable workspace that resets on restart.
+| Terminal | Start the demo | Try a private store |
+| --- | --- | --- |
+| Bash on Linux or macOS | `./openmsp demo 3000` | [Bash walkthrough](#try-a-private-local-database) |
+| PowerShell 7.4+ on Windows | `.\openmsp.exe demo 3000` | [PowerShell walkthrough](docs/development.md#try-a-private-store-in-powershell) |
+
+Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts](docs/workspace.md#compare-two-companies). See a branch stay connected on backup radio and a cold store open a case when the temperature rises. The accounts share a disposable workspace that resets on restart. Stop the demo with Ctrl+C.
 
 [Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results cite the exact revision and passage used.
 
 ## Try a private local database
 
-Run these commands from the repository root in a new shell. They create a disposable encrypted store, add one tenant and open a ticket. For examples that expect an empty tenant, stop just after `CreateTenant`.
+In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create an encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
 
 ```sh
+set -e
 umask 077
-export OPENMSP_SECRET="$(./openmsp generate-key)"
-export OPENMSP_DB="$(mktemp -d)/openmsp.db"
+store=$(mktemp -d)
+OPENMSP_SECRET=$(./openmsp generate-key)
+export OPENMSP_SECRET
+export OPENMSP_DB="$store/openmsp.db"
 ./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}'
-./openmsp call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
+ticket='{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
+./openmsp call CreateWorkItem "$ticket"
+./openmsp call CreateWorkItem "$ticket"
 ./openmsp call ListWorkItems '{"tenant_id":"acme"}'
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Check for `INC-1` in `work_items` and `chain_intact` set to `true`. Running the same `CreateWorkItem` again replays its receipt. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Use a fresh path for an [unsupported store format](docs/architecture.md#storage-protection). [Check a backup](docs/store-recovery.md) with `./openmsp verify-store` before resuming work.
+Both calls return `INC-1`. The second call replays the first receipt. Check for one ticket in `work_items` and `chain_intact` set to `true`. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Choose a fresh path for an [unsupported store format](docs/architecture.md#storage-protection) and [verify any backup](docs/store-recovery.md) before using it.
 
-To use the same ticket in the browser, stop the demo first. Start the server from this shell.
+To open the ticket in your browser, stop the demo and keep this shell open. Generate a separate sign-in key for the Acme administrator. Have `TOKEN` ready to enter before starting the server. Keep it out of URLs, logs and screenshots.
 
 ```sh
-export TOKEN="$(./openmsp generate-key)"
+TOKEN=$(./openmsp generate-key)
 export OPENMSP_KEYS="{\"$TOKEN\":{\"actor\":\"ada\",\"role\":\"admin\",\"tenant\":\"acme\"}}"
-./openmsp serve 3000
 ```
 
-Enter the value of `TOKEN` in the [workspace sign-in form](http://127.0.0.1:3000/). This example signs in as the Acme administrator. Keep the key out of URLs, logs and screenshots. API clients can POST `{}` to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. The development server binds to loopback. Use the [command guide](docs/commands.md) for access, retry behavior and field naming.
+Run `./openmsp serve 3000` in the same terminal. Enter the key in the [local sign-in form](http://127.0.0.1:3000/) and find `INC-1`. API clients can POST `{}` to `/rpc/ListWorkItems` with `Authorization: Bearer <token>`. Use the exact loopback address shown by the server. [Check sign-in and browser settings](docs/workspace.md#retry-a-private-sign-in) if the page returns to sign-in. Stop the server with Ctrl+C. Closing the shell clears its variables and leaves the disposable database on disk.
 
 Read the [work lifecycle guide](docs/work.md) for status changes, holds and reopening, or [process an order](docs/orders.md). [Reconcile usage](docs/usage.md) for a current or closed UTC month. [Find a command by task](docs/reference.md) or [inspect the registry](docs/commands.md) with `./openmsp methods --json`. To make a change, [trace the ticket and its retry](docs/commands.md#trace-a-request) from the route to the database, then run the focused tests. See [verification](docs/verification.md) for state models, full checks and counterexamples.
 

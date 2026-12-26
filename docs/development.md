@@ -146,18 +146,40 @@ The child processes use a fresh working directory and a database name containing
 
 ## Try a private store in PowerShell
 
-Use the same shell as setup. PowerShell 7.4 preserves JSON arguments passed to a native executable. Keep the generated key private. The temporary database is disposable and losing the key makes it unreadable.
+Use PowerShell 7.4 or newer in the checkout root after [setup](#windows). This is the [Bash walkthrough](../README.md#try-a-private-local-database) with native Windows paths and JSON arguments. Work in a fresh shell on a local volume. The example creates its own temporary store. Local `call` has owner authority.
 
 ```powershell
-$env:OPENMSP_SECRET = .\openmsp.exe generate-key
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
 $store = [IO.Directory]::CreateTempSubdirectory('openmsp-store-')
+$env:OPENMSP_SECRET = .\openmsp.exe generate-key
 $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
 .\openmsp.exe call CreateTenant '{"slug":"acme","display_name":"Acme"}'
-.\openmsp.exe call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Test connectivity"}'
-.\openmsp.exe call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'
+$ticket = '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
+.\openmsp.exe call CreateWorkItem $ticket
+.\openmsp.exe call CreateWorkItem $ticket
+.\openmsp.exe call ListWorkItems '{"tenant_id":"acme"}'
+.\openmsp.exe call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Other command examples use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME = 'value'` and pipe JSON to `ConvertFrom-Json` for property access. Use a separate scratch store per branch when changing the storage format.
+Both submissions should return `INC-1`. The second replays the first receipt. Look for one entry in `work_items` and `chain_intact` set to `true`. To read the ticket by key, run `.\openmsp.exe call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'`. For an exercise that needs an empty tenant, stop after `CreateTenant`.
+
+To open the same ticket in your browser, stop the demo first. Generate a separate sign-in key for the Acme administrator.
+
+```powershell
+$token = .\openmsp.exe generate-key
+$env:OPENMSP_KEYS = @{
+  $token = @{
+    actor = 'ada'
+    role = 'admin'
+    tenant = 'acme'
+  }
+} | ConvertTo-Json -Compress
+```
+
+Have the value of `$token` ready before starting the server. Keep it out of URLs, logs and screenshots. Run `.\openmsp.exe serve 3000` in this terminal. Enter the key in the [local sign-in form](http://127.0.0.1:3000/) and find `INC-1`. Use the [exact loopback address](workspace.md#retry-a-private-sign-in) printed at startup. Stop the server with Ctrl+C. Closing the shell clears its variables. The database stays on disk and losing `OPENMSP_SECRET` makes it unreadable.
+
+Other guides use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME = 'value'` and pipe JSON to `ConvertFrom-Json` for property access. Use a separate scratch store per branch when changing the storage format.
 
 ## Windows storage and clocks
 

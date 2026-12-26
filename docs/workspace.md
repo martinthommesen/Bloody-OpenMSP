@@ -176,6 +176,8 @@ Sign in again from the same active session to replace it without using another s
 
 ### Retry a private sign-in
 
+If a local sign-in returns you to the form, open the exact `http://127.0.0.1` address and port the server prints. Keep that origin for the entire visit. The workspace uses a secure, HTTP-only session cookie. Your browser must accept it on loopback. For a script, use the [documented API](../README.md#try-a-private-local-database) with its own bearer key.
+
 If you see **Sign-in failed**, check your access key. Ask your administrator for help if it still fails. After five consecutive failures the default wait is 30 seconds. A 401 indicates a failed attempt. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. A correct key can work as soon as the wait ends. Your open sessions keep working.
 
 The private sign-in page gives each browser a random, secure, HTTP-only cookie for this purpose. It grants no access. The process keeps a digest, a count and deadlines. It never indexes failures by the submitted key. A successful authentication resets the count. Counts also expire after five idle minutes by default, measured from the end of any wait. A restart clears them. The demo has no retry limit.
