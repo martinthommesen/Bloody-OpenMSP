@@ -1,0 +1,51 @@
+# Company sites and delegated access
+
+A company owns a warehouse. Finance and operations both work there. When finance moves to a different building, the warehouse keeps its identity, service history and access grants. Each company owns its own site record even if two companies occupy the same building. Use one tenant per company. See the [organization design](service-platform.md#company-structure).
+
+## Register a site
+
+Use an owner or company administrator. Send [RegisterSite](reference/organization.md#registersite) with a unique lowercase site code, a display name and a fresh idempotency key. A code permits letters, digits and interior hyphens, up to 64 bytes. A department is optional. Choose an IANA time zone installed on the host or omit it for UTC.
+
+```json
+{
+  "tenant_id": "acme",
+  "code": "north-dock",
+  "name": "North dock",
+  "iana_timezone": "Europe/Oslo",
+  "address": "Warehouse 2",
+  "idempotency_key": "north-dock-registration"
+}
+```
+
+Use `site.id` in other commands. `UpdateSite` requires the current `expected_version`. Replace all associations with `department_ids` containing up to 256 distinct department IDs. Use an empty array to clear the associations. A department cannot be removed until all site links are gone. Site codes and owners are fixed. Suspend a site with `status` set to `SUSPENDED` and a short `reason`. Restore it with `ACTIVE` and another reason.
+
+## Give a customer access
+
+Select a specific principal by its exact actor and role in the [access key map](runtime.md). The subject must have the requester or client role. Issuing a grant does not create an account. Keep these identities stable and revoke grants before retiring an account. Never reassign an actor ID to a different person.
+
+Send [GrantSiteAccess](reference/organization.md#grantsiteaccess) with the returned site ID and a future end time. Use RFC 3339 whole seconds. Access begins at the start instant and ends just before the end instant.
+
+```json
+{
+  "tenant_id": "acme",
+  "site_id": "replace-with-the-returned-id",
+  "subject": "shift-manager",
+  "subject_role": "requester",
+  "rights": ["VIEW", "SUPPORT", "ADMINISTER"],
+  "starts_at": "2030-01-01T00:00:00Z",
+  "ends_at": "2030-04-01T00:00:00Z",
+  "idempotency_key": "north-dock-first-quarter"
+}
+```
+
+Every grant includes `VIEW`. The other rights designate separate activities. Choose `SUPPORT`, `ORDER`, `APPROVE`, `SIGN_OFF`, `SUBSCRIPTIONS` and `BILLING` individually as needed. A right applies only to operations that check it. It cannot change the principal's role or override an approval, a separate audience rule or a contract.
+
+- An owner or company administrator can grant `ADMINISTER` and can explicitly choose `company_wide: true` instead of `site_id`. This covers **all current and future sites** in that company.
+- A delegate names a single site and a live `parent_grant_id` that includes `ADMINISTER` and every requested right. The new interval must fit within that grant. The delegate cannot grant administration, pass authority back to the issuer or issue a grant to themselves.
+- The recipient sees active grants through `ListSiteAccess`. A delegate sees grants they still manage. A company administrator can inspect revoked grants and reasons. `RevokeSiteAccess` takes the grant ID, expected version, reason and a fresh idempotency key. Revoking the parent immediately disables each dependent grant, including on retries.
+
+## Check effective access
+
+Use `ListSites` to see authorized sites and `GetSite` to check one. Both return effective `rights`. Access is checked before paging. A customer cannot filter by department or see internal department links. Staff can still inspect a suspended site. Suspension hides it from customers until restoration, when any unexpired, unrevoked grants take effect again. Revoke a grant if it must stay withdrawn.
+
+The [authority model](../tests/state/site_access.blood) checks direct, company-wide and delegated grants against suspension, expiry, revocation, role and tenant. The [presence model](../tests/state/site_departments.blood) checks department changes independently. See [working scenarios](../tests/sites/) for retry and revision behavior.
