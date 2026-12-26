@@ -1,0 +1,147 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GuideAttempt {
+    Ready, Partial, Placeholders, Invalid, Unrecognized, InjectControl, OtherTenant, OtherOrigin, SignedOut,
+    WrongId, ChangedPin, MissingPin, InvalidToken, NewRevision, Hidden, Ambiguous, WrongAction,
+    MaximumQuestion, OversizedQuestion, BlankQuestion
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct GuideCheck {
+    priv attempt: GuideAttempt = .Ready
+    priv staff: bool = false
+    priv repeat: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum GuideStep { Audience, Replay, Attempt(GuideAttempt) }
+
+@derive(Copy)
+priv struct GuidedReviewModel {}
+
+impl verify.Named<GuideStep> for GuidedReviewModel {
+    fn action_name(_m: Self,a: GuideStep) -> str { std.text.show(a) }
+}
+
+priv fn guided_review_attempt(check: GuideCheck) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/guidance/review.db")?
+    if check.staff {
+        server.keys.insert(TEST_CLIENT.clone(),Principal { tenant:"acme",role:.Admin,actor:"staff" })
+    }
+    let spec = namespace_offering()
+    let _ = test_owner(server,.ApplyBlueprint,spec)?
+    let article = article_input("Kubernetes staff notes","Namespace setup","MSP_INTERNAL")
+    let _ = test_owner(server,.UpsertKnowledgeEntry,article)?
+    provide { Web(server.clone()) } {
+        let cookie = desk_login(TEST_CLIENT)?
+        let start = help_session(cookie)?
+        let suggestion = help_transition(cookie,start,"ask",HELP_QUERY)?
+        if suggestion.contains("Kubernetes staff notes") != check.staff { return false }
+        let form = help_transition(cookie,suggestion,"choose")?
+        let fields = help_payload(form,"review")?
+        let body = "$fields$HELP_VALUES"
+        let site = LOCAL_SITE.clone()
+        let expected: u16 = match check.attempt {
+            .Ready => 200
+            .Partial => { body = "$fields&field.logs=false"; 200 }
+            .Placeholders => { body = "$fields&field.environment=&field.quantity=&field.logs=false"; 200 }
+            .Invalid => { body = "$fields&field.quantity=oops"; 400 }
+            .Unrecognized => { body.push("&field.nonexistent=wrong"); 400 }
+            .InjectControl => { body.push("&priority=1"); 400 }
+            .OtherTenant => { body = body.replace("tenant=acme","tenant=other"); 403 }
+            .OtherOrigin => { site = "null"; 403 }
+            .SignedOut => {
+                let value = hidden_value(start,"csrf")?
+                if http.call_req(form_request("/logout","csrf=$value",cookie)).status != 303 { return false }
+                200
+            }
+            .WrongId => { body = body.replace("&id=","&id=other"); 409 }
+            .ChangedPin => { body = body.replace("&revision=","&revision=changed"); 409 }
+            .MissingPin => {
+                let pin = hidden_value(form,"revision")?
+                body = body.replace("&revision=$pin","")
+                400
+            }
+            .InvalidToken => { body = body.replace("&csrf=","&csrf=bad"); 403 }
+            .NewRevision => {
+                spec.number("minor_version",1)
+                let _ = test_owner(server,.ApplyBlueprint,spec)?
+                409
+            }
+            .Hidden => {
+                let policy = parse(r#"{"blueprint_key":"k8s.namespace.provision","compatible_major_version":1,"cel_guard_extensions":{"ui_visibility_expr":"false"}}"#)?
+                let _ = test_owner(server,.ApplyTenantBlueprintOverride,policy)?
+                409
+            }
+            .Ambiguous => {
+                spec.set("key","other.namespace")
+                let _ = test_owner(server,.ApplyBlueprint,spec)?
+                409
+            }
+            .WrongAction => { body = body.replace("action=review","action=order"); 400 }
+            .MaximumQuestion | .OversizedQuestion | .BlankQuestion => {
+                body = help_payload(start,"ask")?
+                body.push("&question=")
+                if check.attempt == .BlankQuestion { body.push("+++"); 400 } else {
+                    body.push(std.text.repeat("%C3%A9",512))
+                    if check.attempt == .OversizedQuestion { body.push("x"); 400 } else { 200 }
+                }
+            }
+        }
+        let before = current_orders(server)?.ordered()
+        let passes: u64 = if check.repeat { 2 } else { 1 }
+        let last = ""
+        for _i in 0..passes {
+            let reply = http.call_req(form_request(HELP_PATH,body,cookie,site))
+            if reply.status != expected { return false }
+            let page = reply.body_text()?
+            if page.contains("Submit request") != (check.attempt == .Ready) { return false }
+            if check.attempt == .MaximumQuestion && !page.contains("Draft a ticket") { return false }
+            if check.attempt is .OversizedQuestion | .BlankQuestion {
+                if !page.contains("role='alert'") || !page.contains("Find help") || page.contains("Draft a ticket") { return false }
+                if check.attempt == .OversizedQuestion && !page.contains("ééx") { return false }
+            }
+            if check.attempt == .SignedOut && !page.contains("Sign in") { return false }
+            if (check.attempt is .Partial | .Placeholders) && !(page.contains("Review request") && help_choice(page,"false")) { return false }
+            if check.attempt == .Ready {
+                let order = help_payload(page,"order")?
+                if !last.is_empty() && order != last { return false }
+                last = order
+            }
+        }
+        current_orders(server)?.ordered() == before
+    }
+}
+
+impl verify.Model<GuideCheck,GuideStep> for GuidedReviewModel {
+    fn init(_m: Self,mut out: Vec<GuideCheck>) { out.push(GuideCheck {}) }
+    fn actions(_m: Self,_s: GuideCheck,mut out: Vec<GuideStep>) {
+        out.push(.Audience)
+        out.push(.Replay)
+        for item in GuideAttempt.values() { out.push(.Attempt(item)) }
+    }
+    fn step(_m: Self,s: GuideCheck,a: GuideStep) -> Option<GuideCheck> {
+        let next = s
+        match a {
+            .Audience => next.staff = !s.staff
+            .Replay => next.repeat = !s.repeat
+            .Attempt(item) => next.attempt = item
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: GuideCheck,mut failures: Vec<verify.FailureId>) {
+        let valid = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            guided_review_attempt(s) ?? false
+        }
+        if !valid { failures.push(verify.FailureId.invariant("GuidedReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: guided review is read only and offers submission only for the current confirmed selection" {
+    let spec = verify.spec<GuidedReviewModel,GuideCheck,GuideStep>(GuidedReviewModel {})
+    let run = spec.try_explore(.{ name:"GuidedReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 80 && run.space.generated_edges() == 1760
+}
