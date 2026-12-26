@@ -28,6 +28,13 @@ pub fn DeliveryPolicy.retry_delay(p: DeliveryPolicy, attempt: u64) -> u64 {
     if delay < p.retry_limit_seconds { delay } else { p.retry_limit_seconds }
 }
 
+priv fn requeue_delivery(mut row: Doc,now: u64) {
+    row.put("status",DeliveryStatus.Pending)
+    row.remove("last_http_status")
+    row.number("attempt_count",0)
+    row.number("next_attempt_at",now)
+}
+
 priv fn release_delivery(mut d: Doc, state: DeliveryStatus) {
     d.remove("lease_hash")
     d.remove("lease_actor")
@@ -49,22 +56,31 @@ priv fn cancel_delivery(mut t: Tx, original: Doc) fails { Fault } {
 
 /// Stop unsent work immediately on retirement. Give a request already
 /// sent its original observation window. No retired route can retry.
-priv fn retired_notice(t: Tx, row: Doc) -> bool fails { Fault } {
+priv fn retire_if_due(mut t: Tx,row: Doc) -> bool fails { Fault } {
     let status = row.read<DeliveryStatus>("status")?
     if status != .Pending && !(status == .Sending && row.num("next_attempt_at") <= t.now) { return false }
-    !t.get("subscription",row.require("subscription_id")?)?.flag("active")
+    let sub = t.get("subscription",row.require("subscription_id")?)?
+    if sub.has("notice_scope") {
+        if notice_window(t,sub,row)? is .Some(reason) {
+            cancel_service_notice(mut t,row,reason)?
+            return true
+        }
+    }
+    if sub.flag("active") { return false }
+    cancel_delivery(mut t,row)?
+    true
 }
 
 priv fn retire_undeliverable(mut t: Tx, only: str) fails { Fault } {
     if only.is_empty() {
-        let inactive = for sub in t.all("subscription") {
-            if !sub.flag("active") { break true }
+        let scheduled = for sub in t.all("subscription") {
+            if !sub.flag("active") || sub.has("notice_scope") { break true }
         } else { false }
-        if !inactive { return }
+        if !scheduled { return }
     }
     for row in t.all("delivery") {
         if !only.is_empty() && row.text("subscription_id") != only { continue }
-        if retired_notice(t,row)? { cancel_delivery(mut t,row)? }
+        let _ = retire_if_due(mut t,row)?
     }
 }
 
@@ -79,17 +95,22 @@ priv fn delivery_cancellations(t: Tx, start: u64) -> u64 fails { Fault } {
     count
 }
 
-priv fn claim_delivery(mut t: Tx, ids: Vec<str>) -> Doc fails { Fault } {
+priv fn claim_delivery(mut t: Tx, ids: Vec<str>,pinned: bool = false) -> Doc fails { Fault } {
     let result = field("expired_deliveries",0u64)
     for original in t.all("delivery") {
-        if retired_notice(t,original)? {
-            cancel_delivery(mut t,original)?
-            continue
-        }
+        if retire_if_due(mut t,original)? { continue }
         if !ids.contains(original.text("subscription_id")) || original.num("next_attempt_at") > t.now { continue }
         if !(original.read<DeliveryStatus>("status")? is .Pending | .Sending) { continue }
         let s = t.get("subscription", original.text("subscription_id")) ?? continue
         if !s.flag("active") { continue }
+        if s.has("notice_scope") {
+            if !pinned || t.who.role != .Worker || t.who.actor != s.read<NoticeScope>("notice_scope")?.worker_actor { continue }
+            let stop = notice_authority(t,s,original) ?? .Some(NoticeStop.PermissionChanged)
+            if stop is .Some(reason) {
+                cancel_service_notice(mut t,original,reason)?
+                continue
+            }
+        }
         if original.has("page_id") && !current_notice(t,original) {
             cancel_delivery(mut t,original)?
             continue
@@ -110,6 +131,9 @@ priv fn claim_delivery(mut t: Tx, ids: Vec<str>) -> Doc fails { Fault } {
         row.set("lease_hash",digest(lease))
         let _ = t.save("delivery",row.text("id"),row)
         row.remove("lease_hash")
+        row.remove("impact_id")
+        row.remove("retried_by")
+        row.remove("retry_reason")
         row.set("lease",lease)
         row.merge(s,"callback_url hmac_secret_ref_uri")
         row.number("subscription_version",s.num("version"))

@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv layer CustomerReceiver(move expected: str,move id: str,move route: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Post,"/notices",1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("content-type") != .Some("application/cloudevents+json") ||
+            req.header("authorization").is_some() || req.header("x-openmsp-tenant-id") != .Some("acme") ||
+            req.header("x-openmsp-idempotency-key") != .Some(id.clone()) ||
+            req.header("x-openmsp-subscription-id") != .Some(route.clone()) { return http.Response.status(403) }
+        let timestamp = req.header("x-openmsp-delivery-timestamp") ?? return http.Response.status(400)
+        let body = std.text.from_utf8_slice(req.body_bytes()) ?? return http.Response.status(400)
+        let key = std.enc.hex_decode_vec(STORE_TEST_KEY) ?? return http.Response.status(400)
+        let mac = std.enc.hex_32(std.crypto.hmac_sha256(key.view_of(),"$timestamp.$body"))
+        if req.header("x-openmsp-signature-256") != .Some("sha256=$mac") { return http.Response.status(401) }
+        let result = parse(body) ?? return http.Response.status(400)
+        if result.text("source") != "urn:openmsp:tenant:acme" || result.text("type") != "io.openmsp.service.notice.v1" ||
+            result.child("data").ordered() != expected || result.text("datacontenttype") != "application/json" ||
+            result.fields.len() != 7 { return http.Response.status(400) }
+        http.Response.status(202)
+    }
+}
+
+priv fn secure_notice_cycle(w: Worker) -> bool needs { std.tasks.Tasks,
+    std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Poll,openmsp.transport.NativeTls
+} {
+    provide { TestWorkerKeys,SecureChannel } {
+        let result = run_cycle(w) ?? return false
+        result.delivered == 1 && result.deferred == 0 && result.dead_letters == 0
+    }
+}
+
+test "a worker reopens the encrypted store and delivers exactly the customer projection over mutual post-quantum TLS" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls } {
+        let dir = std.r#test.TempDir.with_prefix("notice-delivery")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let peer = WorkerPeer {
+            id:"pending",kind:.Event,path:"/notices",client,
+            secret_ref_uri:"openbao://tenants/acme/notifications",credential_env:"OPENMSP_WORKER_KEY_EVENTS"
+        }
+        let t = trial_tx()
+        let d = supported_delivery(mut t)?
+        let item = d.item
+        let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+        let q = notice_proposal(t,item)
+        q.set("callback_url",peer.url()?)
+        let proposed = offer_notices(mut t,q)?
+        let approved = accept_notices(mut t,proposed)?
+        peer.id = approved.require("id")?
+        peer.version = approved.read<u64>("version")?
+        response_sample(mut t,item,false)?
+        let id = t.all("delivery")[0].require("id")?
+        let expected = service_notices(mut t,item)?[0].ordered()
+        provide { GatewayTime(t.now),CustomerReceiver(expected,id,peer.id.clone()) } {
+            let s = transport_fixture(dir.join("notices.db")?)?
+            save_office_company(s,t)?
+            let profile = WorkerProfile {
+                actor:NOTICE_WORKER,tenant_id:"acme",timers:false,orders:false,actions:false,peers:[peer]
+            }
+            let w = Worker { path:s.path.clone(),secret:s.secret.clone(),profile }
+            let ok = scope {
+                let task = fork { secure_notice_cycle(w) }
+                let received = (try openmsp.transport.accept_for_test(dir.path(),listener,1)).is_ok()
+                match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                    .Ok(success) => received && success
+                    .Err { .. } => false
+                }
+            }
+            assert ok
+            let detail = test_owner(s,.GetServiceNoticeRoute,notice_route_key(approved))?
+            let deliveries = detail.items("deliveries")
+            assert deliveries.len() == 1 && deliveries[0].num("last_http_status") == 202
+            assert deliveries[0].text("status") == "delivered"
+        }
+    }
+}

@@ -62,13 +62,13 @@ Pass `subscription_id` and the reviewed `expected_version` to deactivate this de
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `deliveries` with attempts, status, last HTTP code and scheduling information. Filter by `subscription_id` and `status`, such as `dead_letter`. The list excludes the event body and lease.
+Returns a page of `deliveries` with attempts, status, last HTTP code and scheduling information. Filter by `subscription_id` and `status`, such as `dead_letter`. The list excludes the event body, lease and service notice deliveries. Use [GetServiceNoticeRoute](assurance.md#getservicenoticeroute) for those.
 
 ## ClaimDelivery
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply approved `destinations` for the worker, or explicit `subscription_ids` for a direct claim. With neither, no delivery is selected. Returns one `delivery` with a lease, or `idle`. Check `unavailable` and `expired_deliveries`. Do not put the lease in logs.
+Supply approved `destinations` for the worker, or explicit `subscription_ids` for a direct claim. Service notice routes always require the exact `destinations` entry and approved worker actor. With neither selector, no delivery is selected. Returns one `delivery` with a lease, or `idle`. Check `unavailable` and `expired_deliveries`. Do not put the lease in logs.
 
 ## CompleteDelivery
 
@@ -80,4 +80,4 @@ As the claimant, send `delivery_id`, the current `lease` and `http_status` befor
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Select an active `subscription_id` after correcting its delivery problem. Include its `expected_version` to reject a stale edit. Eligible dead letters return to pending with their attempts reset. Superseded page notices stay out of the queue. Returns `requeued_count`.
+Select an active `subscription_id` after correcting its delivery problem. Include its `expected_version` to reject a stale edit. Eligible dead letters return to pending with their attempts reset. Superseded page notices stay out of the queue. Service notices use [RetryServiceNoticeDelivery](assurance.md#retryservicenoticedelivery) instead. Returns `requeued_count`.

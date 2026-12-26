@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MaintenanceForecastModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EstimateScope { Suppression, Freeze, Company }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EstimatePath { Independent, Shared, Unmapped, Suspended, Stale }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EstimateChange { None, Reading, Remap, Overlap, Timeout }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MaintenanceEstimate {
+    priv scope: EstimateScope = .Suppression
+    priv path: EstimatePath = .Independent
+    priv change: EstimateChange = .None
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EstimateStep { Choose(EstimateScope), Link(EstimatePath), Change(EstimateChange) }
+
+impl verify.Named<EstimateStep> for MaintenanceForecastModel {
+    fn action_name(_m: Self,a: EstimateStep) -> str { std.text.show(a) }
+}
+
+priv fn maintenance_estimate_input(mut t: Tx,pair: SupplyPair,s: MaintenanceEstimate) -> Doc fails { Fault } {
+    if s.path == .Shared { let _ = map_standby_supply(mut t,PRIMARY_SUPPLY)? }
+    if s.path == .Suspended { map_suspend(mut t,pair.standby.require("site_id")?,true)? }
+    if s.path == .Stale { t.now += 30 }
+    let q = equipment_repair(t)
+    if s.path == .Unmapped { q.put<Vec<str>>("affected_sid_uris",[AUXILIARY_SUPPLY]) }
+    if s.scope != .Suppression { q.set("window_kind","CHANGE_FREEZE") }
+    if s.scope == .Company {
+        q.remove("affected_sid_uris")
+        q.toggle("tenant_wide",true)
+    }
+    q
+}
+
+/// The signed decision covers the booked resources, enrollment revisions
+/// and overlapping windows. A new reading alone must never invalidate it.
+priv fn disturb_estimate(mut t: Tx,pair: SupplyPair,s: MaintenanceEstimate) -> bool fails { Fault } {
+    match s.change {
+        .None => false
+        .Reading => {
+            t.now += 1
+            let _ = monitor_sample(mut t,pair.primary.require("monitor_id")?,"DECLARED",false)?
+            false
+        }
+        .Remap => {
+            let revision = if s.path == .Shared { t.get("alias",STANDBY_SUPPLY)?.require("revision")? } else { "" }
+            let identity = if s.path == .Shared { AUXILIARY_SUPPLY } else { PRIMARY_SUPPLY }
+            let _ = map_standby_supply(mut t,identity,revision)?
+            s.path != .Unmapped || s.scope == .Company
+        }
+        .Overlap => {
+            let other = equipment_repair(t)
+            other.remove("affected_sid_uris")
+            other.toggle("tenant_wide",true)
+            other.set("window_kind","CHANGE_FREEZE")
+            let _ = book_repair(mut t,other)?
+            true
+        }
+        .Timeout => {
+            t.now += 600
+            true
+        }
+    }
+}
+
+priv fn complete_forecast_totals(summary: Doc,direct: Doc) -> bool {
+    let rows = direct.items("deliveries")
+    let changed = 0u64
+    let failed = 0u64
+    let uncertain = 0u64
+    for row in rows {
+        let result = row.child("after")
+        if row.child("before").ordered() != result.ordered() { changed += 1 }
+        if result.text("status") == "FAILED" { failed += 1 }
+        if result.text("status") == "UNKNOWN" { uncertain += 1 }
+    }
+    summary.num("count") == rows.len() && summary.num("changed") == changed &&
+        summary.num("failed") == failed && summary.num("uncertain") == uncertain
+}
+
+priv fn maintenance_estimate_case(s: MaintenanceEstimate) -> bool fails { Fault } {
+    let t = trial_tx()
+    let pair = parallel_supplies(mut t)?
+    let q = maintenance_estimate_input(mut t,pair,s)?
+    let unchanged = std.json.encode(t.data)
+    let view = scoped_call(mut t,"PreviewMaintenanceWindow",q)?.read<Doc>("review")?
+    if view.has("forecast") == (s.scope == .Company) { return false }
+    if s.scope != .Company {
+        let request = forecast_targets(view.strings("resource_uris"),"resource_uris")
+        let direct = loss_forecast(mut t,request)?
+        let report = view.read<Doc>("forecast")?
+        let consistency = direct.read<Doc>("consistency")?
+        if consistency.read<u64>("jetstream_seq")? != t.seq() || consistency.text("store_epoch_id") != t.epoch() {
+            return false
+        }
+        direct.remove("consistency")
+        if direct.ordered() != report.only("as_of targets deliveries unmapped").ordered() { return false }
+        if report.num("target_count") != direct.items("targets").len() ||
+            !complete_forecast_totals(report.child("delivery_totals"),direct) { return false }
+    }
+    if std.json.encode(t.data) != unchanged { return false }
+    let input = include_booking_review(q,view)?
+    if disturb_estimate(mut t,pair,s)? { return unchanged_map_error(mut t,"UpsertMaintenanceWindow",input,409) }
+    let saved = scoped_call(mut t,"UpsertMaintenanceWindow",input)?.read<Doc>("maintenance_window")?
+    !saved.has("forecast") && saved.strings("resource_uris") == view.strings("resource_uris")
+}
+
+impl verify.Model<MaintenanceEstimate,EstimateStep> for MaintenanceForecastModel {
+    fn init(_m: Self,mut out: Vec<MaintenanceEstimate>) { out.push(MaintenanceEstimate {}) }
+    fn actions(_m: Self,_s: MaintenanceEstimate,mut out: Vec<EstimateStep>) {
+        for scope in EstimateScope.values() { out.push(.Choose(scope)) }
+        for path in EstimatePath.values() { out.push(.Link(path)) }
+        for change in EstimateChange.values() { out.push(.Change(change)) }
+    }
+    fn step(_m: Self,s: MaintenanceEstimate,a: EstimateStep) -> Option<MaintenanceEstimate> {
+        let next = s
+        match a {
+            .Choose(scope) => next.scope = scope
+            .Link(path) => next.path = path
+            .Change(change) => next.change = change
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MaintenanceEstimate,mut errors: Vec<verify.FailureId>) {
+        if !(maintenance_estimate_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("MaintenanceForecast",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: maintenance forecasts match the independent simulation and only approved scopes reach storage" {
+    let spec = verify.spec<MaintenanceForecastModel,MaintenanceEstimate,EstimateStep>(MaintenanceForecastModel {})
+    let run = spec.try_explore(.{name:"MaintenanceForecast",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 75 && run.space.generated_edges() == 975
+}

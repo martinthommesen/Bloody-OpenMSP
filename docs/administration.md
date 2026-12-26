@@ -14,6 +14,14 @@ An owner signs in to **Organizations**. Open a queue, select **Settings** for an
 
 Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Suspension does not sign members out. A session still within its lifetime can use the portal after restoration. Offboarding is a separate administrative command and cannot be undone from this view.
 
+## Explore a reporting line
+
+As an owner, open **Organizations → Structure**. Choose **Explore** on a group to see its direct child groups and companies. Choose **All levels** to include nested entries. Use **Name or code** and **Show** to search the selected scope. The totals cover all matching entries. A group's direct and descendant counts still describe its whole branch.
+
+Open **Manage company** to change the group or **Open company structure** to enter an active company. A company administrator starts at **Directory → Structure**. Both routes enforce the company's current access policy.
+
+A department can contain teams and other departments. The company root also shows company-wide teams and sites. On a department, select its site count to see the sites it uses. On a site, choose the department count to see the departments present there. Both counts describe direct associations. Use **Open team** or **Open site** for changes.
+
 ## Group companies and assign teams
 
 Each organization represents one company and has its own tenant. Follow the [company structure](service-platform.md#company-structure) to keep reporting, service delivery and authority separate.
@@ -23,7 +31,9 @@ Each organization represents one company and has its own tenant. Follow the [com
 3. As a company administrator, open **Directory → Departments**. Add a department with an optional parent. The type describes its purpose. A department can be present at several [sites](sites.md). The company owns every site.
 4. Open **Teams**. Choose a department when creating a team or use **Reporting line** on an existing team. **Company-wide** clears the reporting link. A move preserves membership, paging routes and historical assignments. SCIM still controls a managed team's name and membership.
 
-A selector with more than 80 options asks for an exact ID. Copy the ID from the department or group editor. Joining a company group, reorganizing a department or moving a team never creates a site grant. A person who needs access to two companies must have separate authorization for each.
+For a long list, choose **Find options** before editing. Search by name or code and use **More options** and **Previous options** to page through matches. Changing the search reloads the page. It leaves the current assignment selected even if it falls outside the results. Open an editor from **Structure** to exclude that unit and every descendant from its parent choices. The server checks the current reporting line again at save time.
+
+Joining a company group, reorganizing a department or moving a team never creates a site grant. A person who needs access to two companies must have separate authorization for each.
 
 ## Configure branding and policy
 

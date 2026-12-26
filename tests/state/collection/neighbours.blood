@@ -1,0 +1,102 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ObserverProgressModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ObserverMoment { Direct, Disabled, Pending, Collecting, Accepted, Late, Credential, Expired, Changed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ObserverProgressCase {
+    priv change: ObserverMoment = .Direct
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ObserverProgressStep { Restart, Edit(ObserverMoment) }
+
+impl verify.Named<ObserverProgressStep> for ObserverProgressModel {
+    fn action_name(_m: Self,a: ObserverProgressStep) -> str { std.text.show(a) }
+}
+
+priv fn observer_progress_matches(s: ObserverProgressCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","dock")?
+    let source = if s.change == .Direct { link_observer(mut t,site,"north")? } else { poll_links(mut t,site)? }
+    let id = source.require("id")?
+    let actor = source.require("source_actor")?
+    let q = field("source_id",id)
+    if s.change == .Disabled {
+        let edit = q.clone()
+        edit.number("expected_version",2)
+        edit.number("resource_version",1)
+        edit.toggle("enabled",false)
+        edit.set("reason","End collection")
+        let _ = scoped_call(mut t,"UpdateLinkSource",edit)?
+    }
+    if s.change == .Changed {
+        let edit = map_edit(t.get("service_resource",source.require("resource_id")?)?)?
+        edit.set("name","Revised")
+        let _ = scoped_call(mut t,"UpdateServiceResource",edit)?
+    }
+    if s.change is .Collecting | .Expired | .Accepted | .Credential | .Late {
+        let bindings = field<Vec<PollBinding>>("sources",[PollBinding {id:id.clone(),version:2}])
+        let task = polling_worker(mut t,"ClaimLinkPoll",bindings,actor)?
+        if s.change == .Expired { t.now += 45 }
+        if s.change is .Accepted | .Credential | .Late {
+            let response = if s.change == .Credential {
+                let error = task.only("source_id expected_version")
+                error.set("failure","CREDENTIAL")
+                error
+            } else {
+                let data = link_document(source,"south")?
+                data.number("observed_at",t.now)
+                data
+            }
+            response.set("lease",task.require("lease")?)
+            let _ = polling_worker(mut t,"ReportLinkPoll",response,actor)?
+            if s.change == .Late { t.now += 31 }
+        }
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let row = scoped_call(mut t,"GetLinkSource",q)?.child("source")
+    let message = collection_details(row,.Link,t.now)?.into_str()
+    if s.change != .Direct && !message.contains("30 seconds") { return false }
+    if message.contains("Last sample") != (s.change is .Accepted | .Late) { return false }
+    if message.contains("Due now") != (s.change is .Late | .Pending | .Expired) { return false }
+    match s.change {
+        .Direct => message.contains("submits observations directly")
+        .Pending => message.contains("worker identity")
+        .Changed | .Disabled => message.contains("resource revision") && !message.contains("Lease deadline")
+        .Collecting => message.contains("neighbour report") && message.contains("Lease deadline")
+        .Accepted | .Late => message.contains("both ends") && message.contains("Scheduled for") == (s.change == .Late)
+        .Credential => message.contains("Check provisioning") && !message.contains("lease")
+        .Expired => message.contains("missed its deadline")
+    }
+}
+
+impl verify.Model<ObserverProgressCase,ObserverProgressStep> for ObserverProgressModel {
+    fn init(_m: Self,mut out: Vec<ObserverProgressCase>) { out.push(ObserverProgressCase {}) }
+    fn actions(_m: Self,_s: ObserverProgressCase,mut out: Vec<ObserverProgressStep>) {
+        out.push(.Restart)
+        for change in ObserverMoment.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ObserverProgressCase,a: ObserverProgressStep) -> Option<ObserverProgressCase> {
+        let next = s
+        match a {
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ObserverProgressCase,mut errors: Vec<verify.FailureId>) {
+        if !(observer_progress_matches(s) ?? false) { errors.push(verify.FailureId.invariant("ObserverProgress",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: observer collection distinguishes disabled or changed bindings, direct reports, overdue evidence and worker failures" {
+    let spec = verify.spec<ObserverProgressModel,ObserverProgressCase,ObserverProgressStep>(ObserverProgressModel {})
+    let run = spec.try_explore(.{ name:"ObserverProgress",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 18 && run.space.generated_edges() == 180
+}

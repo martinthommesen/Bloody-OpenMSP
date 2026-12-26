@@ -106,6 +106,14 @@ Write · Access `any` · Scope `tenant` · Retry `replay`
 
 Supply `order_work_item_id`, `expected_version` and a requester-visible `reason` of up to 750 bytes. Returns `work_item`. An unstarted order can stop immediately. A started order waits for outstanding observations and reverses confirmed changes in dependency order, starting with dependents. A protected site purchase requires [CancelSiteOrder](site-orders.md#cancelsiteorder).
 
+## ListOrderReviews
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Use an empty object for all unresolved orders in this company. Optional `site_id`, `search` (one line, at most 150 characters, case-insensitive title or display key), `state` and `page` narrow the result. Use exact selectors without padding. The [review queue](../orders.md#find-orders-that-need-a-check) explains `ELIGIBLE`, `NEEDS_PEER`, `EXPIRED` and the separate `RETAINED` history.
+
+Returns `orders`, `page`, `counts` and `as_of` in Unix seconds. Each order includes `order_work_item_id`, `display_key`, `title`, optional `site_id` and `site_name`, `item_code`, `direction` (`apply` or `reverse`), `state` and `since` in UTC. Counts use the site and search filters before applying the state or page. Follow [GetOrderJournal](#getorderjournal) for evidence and fresh decision rights.
+
 ## ReconcileOrderStep
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`

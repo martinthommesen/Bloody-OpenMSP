@@ -1,0 +1,106 @@
+namespace openmsp
+
+priv fn equipment_repair(t: Tx) -> Doc {
+    let q = field("title","Test shared power paths")
+    q.set("window_kind","SUPPRESS_ALARMS")
+    q.number("starts_at",t.now+1200)
+    q.number("ends_at",t.now+2400)
+    q.put<Vec<str>>("affected_sid_uris",[PRIMARY_SUPPLY,AUXILIARY_SUPPLY])
+    q
+}
+
+test "one maintenance review shows all mapped losses and gaps without changing the delivery or storing a forecast" {
+    let t = trial_tx()
+    let pair = parallel_supplies(mut t)?
+    let _ = map_standby_supply(mut t,PRIMARY_SUPPLY)?
+    let q = equipment_repair(t)
+    let before = std.json.encode(t.data)
+    let view = scoped_call(mut t,"PreviewMaintenanceWindow",q)?.read<Doc>("review")?
+    let report = view.read<Doc>("forecast")?
+    assert report.num("as_of") == view.num("reviewed_at") && view.num("monitor_count") == 2
+    assert report.strings("unmapped") == [AUXILIARY_SUPPLY]
+    assert report.items("targets").len() == 2 && report.items("deliveries").len() == 1
+    let delivery = report.items("deliveries")[0]
+    assert delivery.text("id") == pair.delivery.text("id")
+    assert delivery.child("before").text("status") == "UNAFFECTED" && delivery.child("after").text("status") == "FAILED"
+    assert std.json.encode(t.data) == before
+    let request = include_booking_review(q,view)?
+    let altered = request.clone()
+    altered.put("forecast",Doc {})
+    assert unchanged_map_error(mut t,"UpsertMaintenanceWindow",altered,400)
+    let booked = scoped_call(mut t,"UpsertMaintenanceWindow",request)?.read<Doc>("maintenance_window")?
+    assert !booked.has("forecast") && booked.strings("resource_uris") == view.strings("resource_uris")
+    assert !t.get("window",booked.require("id")?)?.has("forecast")
+    assert !scoped_call(mut t,"ListMaintenanceWindows",Doc {})?.ordered().contains("forecast")
+    assert map_status(mut t,pair.delivery,0)?.text("status") == "UNAFFECTED"
+}
+
+priv fn office_window_supply(s: Server,id: str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let row = test_owner(s,.GetMonitor,field("monitor_id",id))?.read<Doc>("monitor")?
+    let site = row.require("site_id")?
+    let source = map_input(site,"power")
+    source.set("name","Power feed")
+    source.set("idempotency_key","power-feed")
+    map_binding(mut source,id)
+    let resource = test_owner(s,.RegisterServiceResource,source)?.read<Doc>("resource")?
+    let delivery = map_input(site,"pumping")
+    delivery.set("name","Pumping <west>")
+    delivery.set("idempotency_key","pumping")
+    map_links(mut delivery,[resource.clone()],1)?
+    let _ = test_owner(s,.RegisterServiceDelivery,delivery)?
+}
+
+test "the confirmation page distinguishes a hypothetical loss from the real maintenance effect" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(8134)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = monitor_office()?
+        let id = maintenance_office(s)?
+        office_window_supply(s,id)?
+        provide { Web(s.clone()) } {
+            let admin = office_login("admin")?
+            let page = visit("$MAINTENANCE_HOME&id=$id&goal=new",admin).body_text()?
+            assert page.contains("1 monitor in this list") && page.contains("Other resources")
+            let fields = office_form(page,"prepare_window")?
+            let input = window_form_input(id).replace("sid_uris=","sid_uris=sid%3Aspare")
+            let view = office_post(admin,"$fields&$input",MONITOR_PATH)
+            assert view.status == 200
+            let shown = view.body_text()?
+            for label in ["1 matching monitor.","Loss forecast","1 unmapped resource","sid:spare","1 delivery","Power feed",
+                "Pumping &lt;west&gt;","Projected","Unavailable","Schedule window"] { assert shown.contains(label) }
+            assert !shown.contains("Pumping <west>")
+            let terms = "title=Freeze&starts_at=2027-01-15T08%3A02&ends_at=2027-01-15T08%3A20"
+            let company = "$terms&window_kind=CHANGE_FREEZE&tenant_wide=on"
+            let full = office_post(admin,"$fields&$company",MONITOR_PATH).body_text()?
+            assert full.contains("Entire company") && !full.contains("Loss forecast") && !full.contains("Power feed")
+            assert test_owner(s,.ListMaintenanceWindows,Doc {})?.items("windows").is_empty()
+        }
+    }
+}
+test "a shared failure beyond 32 paths remains counted without inflating the approval response" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","depot")?
+    let monitors: Vec<str> = []
+    for index in 0..33 {
+        let input = monitor_definition(site,"feed-$index","DECLARED")?
+        input.set("resource_uri",PRIMARY_SUPPLY)
+        let id = scoped_call(mut t,"RegisterMonitor",input)?.child("monitor").require("id")?
+        let power = map_resource(mut t,site,"unit-$index",id)?
+        let _ = map_branch(mut t,site,"line-$index",power)?
+        monitors.push(id)
+    }
+    t.now += 1
+    for id in monitors { let _ = monitor_sample(mut t,id,"DECLARED",true)? }
+    let before = std.json.encode(t.data)
+    let draft = equipment_repair(t)
+    let view = scoped_call(mut t,"PreviewMaintenanceWindow",draft)?.read<Doc>("review")?
+    let report = view.read<Doc>("forecast")?
+    let counts = report.read<Doc>("delivery_totals")?
+    assert report.num("target_count") == 33 && report.items("targets").len() == 32
+    assert report.items("deliveries").len() == 32 && counts.num("count") == 33
+    assert counts.num("changed") == 33 && counts.num("failed") == 33 && counts.num("uncertain") == 0
+    let full = loss_forecast(mut t,forecast_targets(view.strings("resource_uris"),"resource_uris"))?
+    assert full.items("targets").len() == 33 && full.items("deliveries").len() == 33
+    assert full.items("deliveries")[31].text("id") == report.items("deliveries")[31].text("id")
+    assert !full.has("delivery_totals") && before == std.json.encode(t.data)
+}

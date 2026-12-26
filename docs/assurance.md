@@ -51,7 +51,7 @@ An interruption can open one internal trouble ticket and one corresponding custo
 
 Only the monitoring case follows the verified recovery. A [private report](support.md) about the same service stays open for a separate answer.
 
-A permitted notice appears once in the [site inbox](reference/assurance.md#listservicenotices). Acknowledging it changes only the reader’s receipt. The inbox sends no email, text messages or supplier instructions.
+A permitted notice appears once in the [site inbox](reference/assurance.md#listservicenotices). Acknowledging it changes only the reader’s receipt. To deliver new notices to an external customer system, configure a [service notice route](notice-delivery.md). Inbox access and receiver approval are independent. OpenMSP sends no email, text messages or supplier instructions from the inbox.
 
 If `closure_pending` is set, a work transition failed after recovery. Check the private incident, correct the blocking condition and use `TransitionWorkItem` to resolve that incident at its current version. Recheck the action for `SETTLED_BY_STAFF`. This preserves the actual time and identity of the staff decision.
 

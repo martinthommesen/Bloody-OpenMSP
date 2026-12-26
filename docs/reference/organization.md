@@ -80,7 +80,7 @@ Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reje
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `departments`. Use a saved ID and version when changing or removing one. Filter by `parent_department_id` for direct children or an empty string for top-level departments.
+Returns a page of `departments`. Select one with `department_id`. Use a saved ID and version when changing or removing one. Filter by `parent_department_id` for direct children or an empty string for top-level departments.
 
 ## DeleteDepartment
 
@@ -188,7 +188,7 @@ Provide a unique `slug` and a `name`. Set `parent_group_id` for a reporting subg
 
 Read · Access `owner` · Scope `directory` · Retry `read_only`
 
-Read a page of `groups` with their direct `company_count`. Limit to one `parent_group_id` or pass an empty string for top-level groups.
+Read a page of `groups` with their direct `company_count`. Select one with `group_id`. Limit to one `parent_group_id` or pass an empty string for top-level groups.
 
 ## UpdateCompanyGroup
 
@@ -218,7 +218,7 @@ Read current service health, open cases, replies, unread notices and pending rev
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured.
+Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured. The `operations.fulfillment` counts `eligible`, `needs_peer`, `expired` and `retained` match [ListOrderReviews](fulfillment.md#listorderreviews) for the same actor and snapshot. Sum the first three for the unresolved total.
 
 ## ListProviderStructure
 
