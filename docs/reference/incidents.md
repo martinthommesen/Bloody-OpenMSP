@@ -74,7 +74,7 @@ Operators and administrators can filter by `monitor_id`, `site_id`, `maintenance
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `maintenance_window_id` and `expected_version` for a scheduled or active window. Include a short `reason` to record why. Returns the updated `maintenance_window` with its cancellation time and actor. A closed window stays closed.
+Pass `maintenance_window_id`, `expected_version` and a required `reason` for a scheduled or active window. Give one line of up to 150 characters. Returns the updated `maintenance_window` with `cancellation_reason`, `cancelled_at` and `cancelled_by`. A closed window stays closed.
 
 ## AttachToMajorIncidentSwarm
 
