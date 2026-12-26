@@ -80,7 +80,7 @@ Send the [proposed settings](#setserviceactionpolicy) without a review token. In
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-As provider owner, propose delivery of future site notices for one `site_id`, `service_id` and `service_version`. Send `worker_actor`, `callback_url`, `ends_at` (UTC seconds or RFC 3339), `max_age_seconds` and `reason`. Optional `hmac_secret_ref_uri` and `delivery_policy` follow the [worker contract](../worker.md). Returns a proposed `route`. See [site notice delivery](../notice-delivery.md) for the consent and destination rules.
+As provider owner, propose delivery of future site notices for one `site_id`, `service_id` and `service_version`. Send `worker_actor`, `callback_url`, `ends_at` (UTC seconds or RFC 3339), `max_age_seconds` and `reason`. Optional `hmac_secret_ref_uri` and `delivery_policy` follow the [worker contract](../worker.md#event-contract). A requested 31-second lease becomes 32 seconds before review. Both remaining consent and maximum age must exceed the effective lease. Returns a proposed `route`. See [site notice delivery](../notice-delivery.md) for the consent and destination rules.
 
 ## ListServiceNoticeRoutes
 

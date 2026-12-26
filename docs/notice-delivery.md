@@ -33,7 +33,9 @@ Open the destination again to inspect **Deliveries**. Use **Retry delivery** onl
 }
 ```
 
-An active service may reserve up to 16 distinct destinations across active and proposed routes. The optional `delivery_policy` uses the [webhook retry settings](worker.md#event-contract). Set `max_age_seconds` above the lease length and no higher than 86,400. A proposed change to the service revision, worker, terms or receiver needs a new route. Use [RevokeServiceNoticeRoute](reference/assurance.md#revokeservicenoticeroute) to stop an old route. Either the company administrator or provider owner can stop it. Changing a site’s address preserves consent. Suspending and resuming the site invalidates it.
+An active service may reserve up to 16 distinct destinations across active and proposed routes. The optional `delivery_policy` uses the [webhook retry settings](worker.md#event-contract). The proposal and review show the effective lease. Entering 31 seconds requests a 32-second lease. Set `max_age_seconds` above that length and no higher than 86,400. Consent must extend strictly past that lease at proposal, approval and each claim. A proposed change to the service revision, worker, terms or receiver needs a new route. Use [RevokeServiceNoticeRoute](reference/assurance.md#revokeservicenoticeroute) to stop an old route. Either the company administrator or provider owner can stop it. Changing a site’s address preserves consent. Suspending and resuming the site invalidates it.
+
+A destination that records a shorter lease than the worker now requires shows `CHANGED`. The worker stops new attempts under that consent. Review and approve a new proposal with the effective lease. A previously issued attempt keeps its original deadline.
 
 ## Receive the event
 
