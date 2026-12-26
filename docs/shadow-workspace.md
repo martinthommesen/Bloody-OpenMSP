@@ -36,7 +36,7 @@ Open a condition for its timeline. Each row represents one scheduled interval, e
 
 ## Review a report
 
-Inspect every condition and its reference mode. Check coverage, false positives, missed impairments, clock skew, matched transitions and maximum detection and recovery delay. Missing or unreliable evidence takes precedence over a performance comparison. A passed assessment still describes only the specific scheduled exercise.
+Inspect every condition and its reference mode. Check coverage, false positives, missed impairments, clock skew, matched transitions and maximum detection and recovery delay. Coverage measures paired evidence. A candidate that detects a failure one five-second interval after the reference can achieve 100% coverage and still fail a two-second limit. Use **First issue** to jump to the affected slot. A false negative counts an interval with an impairment only on the reference side. A false positive counts an impairment only on the candidate side. A passed assessment still describes only the specific scheduled exercise.
 
 A reviewer may **Confirm** a passed report while all original bindings remain current. Use **Investigate** to record follow-up for any result. A changed monitor, suspended site or resumed collection epoch can prevent confirmation after sealing. The original report stays intact.
 
