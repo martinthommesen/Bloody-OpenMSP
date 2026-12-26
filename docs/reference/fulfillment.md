@@ -86,7 +86,7 @@ Supply `blueprint_key`, `compatible_major_version`, `expected_override_id` and `
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Optionally choose `order_work_item_id` and supply approved `destinations` or `connector_binding_ids`. Without remote destinations only local progress is possible. Check `action`. Only `dispatch` calls for a send. Keep the 120-second lease private and report the outcome before expiry.
+Optionally choose `order_work_item_id` and supply approved `destinations` or `connector_binding_ids`. Without remote destinations only local progress is possible. Check `action`. Only `dispatch` calls for a send. A site purchase must still fit the [billing limits](../subscriptions.md#keep-a-month-billable) before a new forward step. Reporting an outstanding operation and reversing a cancelled order remain possible. Keep the 120-second lease private and report the outcome before expiry.
 
 ## ReportOrderStep
 

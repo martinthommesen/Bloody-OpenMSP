@@ -42,7 +42,7 @@ Send `site_id` and optional `status`. Returns `orders` visible under the same ru
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-A different actor with `VIEW`, `APPROVE` and `SUBSCRIPTIONS` at the site must review the terms. Send `site_id`, `site_order_id`, `expected_version`, `expected_terms_digest`, `decision` of `APPROVE` or `REJECT` and a `reason` up to 750 bytes. Approval rechecks the buyer’s rights and current terms, then releases one protected fulfillment order. Rejection can close a stale proposal. Buyers see the reason, so keep prices out of it. Returns the `order` acknowledgement.
+A different actor with `VIEW`, `APPROVE` and `SUBSCRIPTIONS` at the site must review the terms. Send `site_id`, `site_order_id`, `expected_version`, `expected_terms_digest`, `decision` of `APPROVE` or `REJECT` and a `reason` up to 750 bytes. Approval rechecks the buyer’s rights, current terms and [billing limits](../subscriptions.md#keep-a-month-billable) for an immediate start, then releases one protected fulfillment order. Rejection can close a stale proposal. Buyers see the reason, so keep prices out of it. Returns the `order` acknowledgement.
 
 ## CancelSiteOrder
 
