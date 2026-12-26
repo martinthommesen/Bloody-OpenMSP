@@ -13,6 +13,21 @@ Use the same names in the workspace, command line, protocols and worker logs. Th
 | **Audience** | The readers allowed to see an item or update. A wider audience on an update cannot widen access to its **work item**. |
 | **JIT elevation** | Time-limited support access granted to a particular **principal** under a **tenant** policy. It can expire or be revoked. |
 
+## Service design
+
+These terms describe the [service platform plan](docs/service-platform.md). The [command guide](docs/commands.md) covers available operations.
+
+| Term | Meaning |
+| --- | --- |
+| **Place** | A location in one **tenant**, assigned to a department. A place can host several services. |
+| **Agreement** | Terms assigning responsibilities, entitlements and service targets to parties for a scope and interval. Multiple agreements may apply. |
+| **Product subscription** | The customer's purchase of an offering over time. A hub subscription separately routes events. |
+| **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |
+| **Asset** | Something tracked through acquisition, custody and disposal. A leased device can provide a service even when the customer owns no asset. |
+| **Resource** | A physical or logical dependency of a service. It can support several customers. |
+| **Baseline** | The configuration accepted for a scope and revision. Observations describe what a source reported. |
+| **Case** | An obligation to support a particular customer. Several cases can share a single **incident**. |
+
 ## Operations
 
 | Term | Meaning |

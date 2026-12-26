@@ -12,6 +12,8 @@ Every agent must thoroughly understand Blood **before working on this repository
 
 Build a modern alternative to ServiceNow for MSP and enterprise teams. This is a [greenfield rewrite](docs/adr/0002-greenfield.md). Start from what the requester or operator needs to accomplish. Do not copy a product feature or workflow solely for parity. Preserve user outcomes and intent. You may break or replace any API, format, module or deployment choice to improve the project. Do not add backward compatibility, legacy aliases or migration shims. Reviewers should flag lost outcomes, unexplained trade-offs and unsafe handling of data. An intentional break alone is acceptable.
 
+Keep the [service platform](docs/service-platform.md) useful across industries. Managed networks are the first use case. Express commercial terms, metrics and approval limits in typed policies. Isolate supplier formats and effects behind adapters. Check a second business before making an industry-specific field mandatory. Read the [service boundaries decision](docs/adr/0003-service-boundaries.md) before changing relationships across domains.
+
 Use only quantum-resistant encryption. Require authenticated AES-256 for stored content and verified post-quantum key exchange and authentication for remote traffic. Keep unsupported paths closed. Use established cryptographic libraries and the [security policy](SECURITY.md).
 
 ## Agent skills

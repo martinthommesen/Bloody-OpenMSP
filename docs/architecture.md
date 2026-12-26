@@ -2,6 +2,8 @@
 
 A requester can send a ticket twice if the first reply never arrives. The server must recognize that retry, check whether the requester can still see the ticket and avoid creating another incident. The same [command boundary](../kernel/command.blood) makes these decisions for the CLI, web forms and workers.
 
+Use the [service platform plan](service-platform.md) to place a new rule in its domain and identify which customers may see the result.
+
 ## From caller to commit
 
 1. **Identify the caller.** Local `call` runs as the owner with direct access to the database. HTTP uses a configured bearer or workspace session. A [remote request](transport.md) also authenticates both peers. The principal supplies the actor, role and tenant binding. Those fields cannot be selected in a command body.
