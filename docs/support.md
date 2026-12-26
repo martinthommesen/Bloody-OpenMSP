@@ -2,7 +2,17 @@
 
 A shop still cannot take payments after a carrier reports recovery. A branch employee can open a private request linked to the interruption. The carrier event keeps its verified recovery time. The employee’s report has its own team, commitments and resolution.
 
-## Ask for help
+## Use the workspace
+
+Open **Cases and notices** and choose a site. Narrow the list to the delivery you need. A site viewer can read notices and mark them as read. This changes only that reader’s inbox. With support access you can also see cases, customer deadlines and their status.
+
+- To report a problem, choose **Report a problem**. Select the delivery and check the available support duties. Choose the duty, enter a subject and describe the symptoms. Use **Submit request** once. If the connection drops, check your cases before trying again.
+- To follow up about a shared outage, open the monitored incident and choose **Report a related problem**. To follow up after a private case closes, use **Open a follow-up**. The conversation stays private in either case.
+- To read a reply, open your case. The newest message appears first. **Awaiting provider** shows open reports where you sent the last message.
+
+Provider staff can filter by **Needs a reply**. Use **Send reply** to write to the reporter and **Open internal ticket** for private provider work. Files on that ticket are visible only to provider staff. **Resolve case** separates the customer response from the internal reason and evidence. Refresh before resubmitting if the ticket or conversation has changed.
+
+## Ask for help through the API
 
 1. Select the company site. Use a client or requester account with both `VIEW` and `SUPPORT` at that site.
 2. Find the affected [delivery](service-map.md). Check its current version and [support coverage](agreement-workspace.md) for the duty you need.
