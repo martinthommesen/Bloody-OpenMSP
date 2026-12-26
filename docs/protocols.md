@@ -33,6 +33,20 @@ Omit `filter` for an unfiltered list. An empty, blank or malformed expression re
 
 Compare `id` and `externalId` exactly, including letter case. Name and email filters ignore case. String comparisons support `eq`, `ne`, `sw`, `ew`, `co` and `pr`. Each `emails.value` comparison, including `ne`, needs a matching element. To find people without an address use `not (emails.value pr)`.
 
+### Document limits
+
+For every user and group POST, PUT or PATCH, the [JSON reader](../adapters/document_limits.blood) measures the whole document before decoding a resource. A limit includes its endpoint.
+
+| Limit | What counts |
+| --- | --- |
+| 16 levels | The root is level one. Each array element and field value adds one level, including a scalar. |
+| 16,384 values | Every object, array, string, number, boolean and null counts once. Siblings share the same allowance. |
+| 4,096 fields | Count the keys in each object separately. Keys do not count as values. |
+| 4,096 items | Count the elements of each array separately. |
+| 256 bytes | Count the UTF-8 bytes of each decoded key, including any schema prefix. |
+
+The reader counts nested edits, metadata and ignored extension data. The adapter accepts core attribute names without regard to ASCII case and rejects duplicate names after normalization. It skips top-level `urn:` extension data and read-only fields such as `id` and `meta` on resource writes. A PATCH envelope carries `Operations` and optional `schemas`. An unsupported top-level attribute or an exceeded limit returns HTTP 400 with a SCIM error and leaves the directory unchanged.
+
 ### Provision or edit a profile
 
 The [directory adapter](../adapters/scim_http.blood) supports the SCIM 2.0 core user and group subset. There is no bulk endpoint, password storage, nested groups or general extension processing. A configuration probe validates a scoped token without opening profiles.
@@ -50,6 +64,12 @@ User names are independent of primary email addresses. Only an explicit `emails`
 [Address edits](../domains/directory/email_paths.blood) accept `emails.value` for the primary, `emails[primary eq true].value` or `emails[type eq "home"].value` for one matching address. Filtered remove and replace require one match. A valid selector with no match returns 400 with `scimType` set to `noTarget`. A malformed or ambiguous selector rejects the patch. An add can supply a new label. Removing the selected primary promotes the first remaining address. Removing unfiltered `emails.value` clears the list.
 
 ### Maintain groups
+
+Each request can supply **4,096 member references** across all operations. A repeated member counts every time, even when a later operation replaces the whole list. An add, replace or removal list costs one per entry. A removal by filter costs one and takes no value. Clearing all members costs zero. The rule applies equally to bare, schema-qualified and pathless changes and to direct `ProvisionGroup` calls.
+
+A PATCH can contain 1–256 operations. Each step can produce up to 4,096 distinct members. Rechecking the staged group uses no additional references. Only the final membership updates the team and its mapped roles.
+
+If a batch exceeds a limit, read the current group and send smaller ordered additions and removals. Retry a failed batch after correcting it. Each successful request commits independently. Keep an atomic replacement in a single request because a later replacement discards the earlier list.
 
 A group owns a team and optionally a role mapping. Only active users inherit membership and mapped roles. Independent role grants survive a directory change. Adding a group member again preserves member order, revision, team and `meta.lastModified` unless another operation in the same request requires a write.
 

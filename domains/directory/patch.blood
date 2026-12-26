@@ -9,10 +9,38 @@ priv struct DirectoryEdit {
     priv input: Doc
 }
 
+priv const SCIM_MEMBERS: u64 = 4096
+
+@derive(Copy)
+priv struct MembershipBudget {
+    priv limit: u64 = SCIM_MEMBERS
+    priv used: u64 = 0
+}
+
+priv fn filtered_member(path: str) -> bool {
+    std.text.ascii_lower_str(path).starts_with("members[value eq ") && path.ends_with("]")
+}
+
+priv fn charge_members(mut budget: MembershipBudget,verb: DirectoryVerb,path: str,input: Doc) fails { Fault } {
+    let cost = 0u64
+    if verb == .Remove && filtered_member(path) {
+        if !input.fields.is_empty() { fail invalid("filtered removal takes no value") }
+        cost = 1
+    } else if input.has("members") {
+        let .List { items } = input.value("members") else { fail invalid("members must be an array") }
+        cost = items.len()
+    }
+    if cost > budget.limit - budget.used {
+        fail scim_fault(.InvalidValue,"SCIM limit of ${budget.limit} member references exceeded, split the update across requests")
+    }
+    budget.used += cost
+}
+
 /// Decode every operation once. Preserve order even when later assignments
 /// address the same field. No interim identity or role is ever published.
-priv fn directory_edits(q: Doc,kind: str) -> Vec<DirectoryEdit> fails { Fault } {
+priv fn directory_edits(q: Doc,kind: str,member_limit: u64 = SCIM_MEMBERS) -> Vec<DirectoryEdit> fails { Fault } {
     let _ = q.require("id")?
+    let budget = MembershipBudget { limit: member_limit }
     let ops = q.read<Vec<Doc>>("operations")?
     if ops.is_empty() || ops.len() > 256 { fail invalid("expected 1 to 256 SCIM operations") }
     let edits: Vec<DirectoryEdit> = []
@@ -33,6 +61,7 @@ priv fn directory_edits(q: Doc,kind: str) -> Vec<DirectoryEdit> fails { Fault } 
             if input.fields.is_empty() { fail invalid("empty SCIM operation") }
         } else if op.has("value") { input.fields.insert(path.clone(),op.value("value")) }
         else if verb != .Remove { fail invalid("operation needs a value") }
+        if kind == "group" { charge_members(mut budget,verb,path,input)? }
         edits.push(DirectoryEdit { verb,path,input })
     }
     edits
@@ -75,26 +104,27 @@ priv fn group_edit(t: Tx,mut row: Doc,edit: DirectoryEdit) fails { Fault } {
 priv fn group_fields(row: Doc,edit: DirectoryEdit) -> Doc fails { Fault } {
     let path = edit.path
     let values = edit.input.clone()
-    let members = row.items("members")
     if edit.verb == .Remove {
-        if std.text.ascii_lower_str(path).starts_with("members[value eq ") && path.ends_with("]") {
+        let members = row.items("members")
+        if filtered_member(path) {
             let actor = std.json.decode<str>(path[17..(path.len() - 1)]) ?? fail invalid("invalid membership filter")
             let keep = members.filter { m => m.text("value") != actor }
             return field("members",keep)
         }
         if path != "members" { fail invalid("unsupported attribute removal") }
         if !values.has("members") { return field<Vec<Doc>>("members",[]) }
+        let remove = Set.new<str>()
         for item in values.read<Vec<Doc>>("members")? {
-            let id = item.require("value")?
-            let keep = members.filter { m => m.text("value") != id }
-            members = keep
+            let _ = remove.insert(item.require("value")?)
         }
-        return field("members",members)
+        let keep = members.filter { m => !remove.contains(m.text("value")) }
+        return field("members",keep)
     }
     for key in values.fields.keys_view() {
         if !among(key,"members displayName externalId") { fail invalid("unsupported group attribute") }
     }
     if edit.verb == .Add && values.has("members") {
+        let members = row.items("members")
         for item in values.read<Vec<Doc>>("members")? { members.push(item.clone()) }
         values.put("members",members)
     }
@@ -105,13 +135,15 @@ priv fn stage_group(t: Tx,mut row: Doc,values: Doc) fails { Fault } {
     row.merge(values,"displayName members externalId")
     let _ = row.require("displayName")?
     if row.has("externalId") { let _ = row.require("externalId")? }
-    if !row.has("members") { return }
+    if !values.has("members") { return }
     let seen = Set.new<str>()
     let members: Vec<Doc> = []
     for m in row.read<Vec<Doc>>("members")? {
         let id = m.require("value")?
+        if !seen.insert(id.clone()) { continue }
+        if members.len() == SCIM_MEMBERS { fail scim_fault(.InvalidValue,"group exceeds $SCIM_MEMBERS unique members") }
         let _ = t.get("user",id)?
-        if seen.insert(id.clone()) { members.push(field("value",id)) }
+        members.push(field("value",id))
     }
     row.put("members",members)
 }
