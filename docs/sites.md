@@ -2,6 +2,8 @@
 
 A company owns a warehouse. Finance and operations both work there. When finance moves to a different building, the warehouse keeps its identity, service history and access grants. Each company owns its own site record even if two companies occupy the same building. Use one tenant per company. See the [organization design](service-platform.md#company-structure).
 
+For [commercial orders](site-orders.md), grant the buyer `VIEW` and `ORDER`. A different actor with `VIEW`, `APPROVE` and `SUBSCRIPTIONS` must inspect and decide the exact terms at that site.
+
 ## In the workspace
 
 1. Open **Sites**. Search by name, code or address. The count and pages cover only sites you can view.

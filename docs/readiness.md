@@ -2,12 +2,14 @@
 
 A company has installed two cold rooms. Both appear in the [equipment inventory](inventory.md), and the provider has checked the alarm signals. A new responder must know where to find the recovery procedure. The company must be able to check the scope of support and decline it. Only after those steps can the site become ready for support.
 
+Use a [fresh version 9 store](architecture.md) for shared handovers. A signature from an earlier layout cannot establish this scope. OpenMSP refuses the old store and leaves it in place.
+
 ## Prepare the handover
 
 1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Choose a minimum of 1 to 256 available members. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
 2. Publish a company-local [runbook](knowledge.md) with `MSP_INTERNAL` visibility. Keep internal recovery steps in the runbook. Write a short customer-facing summary with contact instructions.
 3. Verify the equipment at the site. Every installed unit must be in service and mapped. Check each enabled source against fresh observations. Resolve discrepancies or obtain [explicit approval for an eligible temporary exception](exceptions.md). Changing the submitted list cannot exclude equipment at the site.
-4. Select up to 128 critical [monitors](monitoring.md) at the same site. At least one is required at a site with no installed assets. Choose monitors with an operational signal. A chart-only or stale reading cannot establish that service works.
+4. Select critical [monitors](monitoring.md) and accepted [shared resources](sharing.md) at this site. You can choose up to 128 of each. A site with no installed assets needs at least one of these signals. Each one needs a fresh, healthy observation at submission and sign-off. A chart-only reading cannot establish that service works.
 5. As a provider operator, owner or company administrator, run [CheckSiteReadiness](reference/readiness.md#checksitereadiness). Replace each identifier below with the one returned by its command. For a revision use the current `readiness.version` from `GetSiteReadiness`. Use 0 before the first submission.
 
 ```json
@@ -24,6 +26,8 @@ A company has installed two cold rooms. Both appear in the [equipment inventory]
   }
 }
 ```
+
+For an externally supplied service, pass the local resource IDs in `config.shared_resource_ids`. Use [ListServiceResources](reference/service-map.md#listserviceresources) with the receiving `site_id` and select rows marked `shared_inlet`. The provider can include a shared line without adding a copy of the carrier equipment. The customer sees the count in `shared_resources`.
 
 Check the returned `blockers`. A preview writes nothing. Send the same input with a fresh `idempotency_key` to [SubmitSiteReadiness](reference/readiness.md#submitsitereadiness). The server checks again and records a proposal only if every requirement is met. A pending or accepted handover must be explicitly withdrawn before resubmission. This keeps an operator from cancelling customer acceptance just by submitting another plan. Previewing a revision leaves the existing decision intact.
 
@@ -58,5 +62,7 @@ A new approval creates a distinct internal acceptance ID. This lets staff follow
 - After sign-off a failure in a selected monitor calls for support. The failure does not invalidate the agreement to provide it. Evaluate health, impact and entitlements independently. A technical readiness result alone grants no new customer entitlement and sends no notification.
 
 An [approved exact substitution](replacements.md) can revise the accepted equipment manifest when a fresh report confirms it. All other manifest changes require a new decision.
+
+`MISSING_SHARED_RESOURCE` means a selected connection is unavailable at this site. Check that both companies are active and the offer is still accepted. `SHARED_RESOURCE_UNVERIFIED` means a selected connection lacks a fresh healthy reading for a new handover. After sign-off a failed or late reading still needs the support team. Revocation, expiry or a replacement offer invalidate the old signature, even if a new connection uses the same resource. Staff can check `evidence.supplies` for the local resource, signal and observation times.
 
 Use [ListReadinessHistory](reference/readiness.md#listreadinesshistory) as staff to inspect the recorded actors, revisions and exact evidence references at each decision. Staff can inspect `evidence.signals` for the health, observation times, units, readings and threshold states evaluated at submission and decision. The snapshots survive rotation of monitor history. New samples change the live assessment without rewriting the signed record. Run `blood test tests/readiness tests/state/readiness --engine native` for [the verification scopes](verification.md).

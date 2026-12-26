@@ -4,6 +4,8 @@ As the provider owner, [validate and review a structured blueprint release](blue
 
 A key is 3–64 characters, begins with a lowercase ASCII letter and uses lowercase letters, digits, dots, underscores or hyphens. Surrounding whitespace is removed before validation, storage and revision ID construction. A key selects the latest visible published revision. An explicit revision ID selects that exact offering. Both lists and individual lookups limit clients and requesters to published editions. Orders retain their effective specification and [provider plan](orders.md#connector-changes).
 
+Publishing a [site offer](site-orders.md) reserves every selected key for site orders throughout the company. The generic catalog hides those keys. Use the owner’s `ListSiteOfferings` catalog view to inspect current revisions and digests.
+
 ## Restrict tenant inputs
 
 Use a JSON object schema. Properties can be strings, numbers, integers or booleans. Supply `required` to make declared fields mandatory. `additionalProperties: false` closes an object to every undeclared field. Supported checks include choices, character counts, patterns and inclusive or exclusive numeric limits. This is a bounded schema subset. Unsupported keywords do not establish a validation guarantee.

@@ -26,6 +26,8 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Site** | A location owned by one company. Multiple departments can use it. A site can host several services. |
 | **Agreement** | [Terms](docs/agreements.md) assigning responsibilities, entitlements and service targets to parties for a scope and interval. Multiple agreements may apply. |
 | **Duty** | A named responsibility such as restoring service. A supplier may promise the provider a different response from the one the provider owes its customer. |
+| **Site offer** | A published bundle of catalog items, dependencies and one plan revision available at a specific site. |
+| **Site order** | A [purchase request](docs/site-orders.md) for a quantity of one **site offer**, subject to independent approval. Successful fulfillment starts a **product subscription**. |
 | **Product subscription** | A customer's [purchase](docs/subscriptions.md) of a plan for a site over time. It keeps the agreed prices across changes to the published plan. A hub subscription separately routes events. |
 | **Site bill** | A frozen record of charges and approved corrections for one site, currency and UTC calendar month. |
 | **Billing adjustment** | A proposed debit or credit. Only the provider can authorize it. A debit also needs customer acceptance. |

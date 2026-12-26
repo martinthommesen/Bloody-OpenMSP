@@ -1,0 +1,94 @@
+namespace openmsp
+
+/// Require one map for each published line, including lines with no
+/// controls. No request field can change the dependency graph or targets.
+priv fn site_order_inputs(q: Doc,offer: SiteOffering,specs: Vec<Doc>) -> Map<str,Doc> fails { Fault } {
+    let raw = q.read<Map<str,Map<str,str>>>("values")?
+    let values = Map.new<str,Doc>()
+    let mode: CatalogValueMode = if q.has("value_mode") { q.read<CatalogValueMode>("value_mode")? } else { .Explicit }
+    if raw.len() != offer.items.len() || specs.len() != offer.items.len() { fail invalid("Supply each item form once.") }
+    for i in 0..specs.len() {
+        let code = offer.items[i].item_code
+        let form = raw.get(code) ?? fail invalid("Supply each item form once.")
+        let schema = parse(specs[i].require("json_schema")?)?
+        values.insert(code.clone(),catalog_input(schema,form,mode)?)
+    }
+    values
+}
+
+priv fn selected_offer(row: Doc,expected: u64) -> SiteOffering fails { Fault } {
+    if !row.flag("available") || row.num("version") != expected {
+        fail conflict("Review the current site offering.")
+    }
+    site_offer_record(row)?
+}
+
+priv fn site_work_request(terms: SiteOrderTerms) -> Doc {
+    let q = field("kind","SERVICE_ORDER")
+    q.set("title",terms.offering.name)
+    q.put("order_items",site_bundle(terms.offering.items,terms.inputs))
+    q
+}
+
+priv fn place_site_order(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id offering_id expected_version quantity values value_mode")?
+    let site = service_id_field(q,"site_id")?
+    if !site_order_rights(t,site)?.purchase { fail denied() }
+    let id = service_id_field(q,"offering_id")?
+    let offered = commercial_record(t,"site_offering",site,id)?
+    let version = q.read<u64>("expected_version")?
+    let offer = selected_offer(offered,version)?
+    let specs = current_site_specs(t,offer,true)?
+    let quantity = q.read<u64>("quantity")?
+    validate_term(ContractTerm { effective_at:t.now,quantity,price:offer.price.clone() })?
+    let inputs = site_order_inputs(q,offer,specs)?
+    let terms = SiteOrderTerms {
+        offering_id:id,offering_version:version,offering:offer,buyer:t.who.clone(),quantity,inputs
+    }
+    let _ = work_record(t,site_work_request(terms))?
+    let row = field("terms",terms)
+    row.set("terms_digest",digest(row.ordered()))
+    row.set("site_id",site)
+    row.put("status",SiteOrderState.PendingApproval)
+    site_order_ack(t.add("site_order",row))
+}
+
+priv fn site_order_reason(q: Doc) -> str fails { Fault } {
+    let reason = q.require("reason")?
+    if reason.len() > 750 { fail invalid("Use a reason of at most 750 bytes.") }
+    reason
+}
+
+priv fn decide_site_order(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id site_order_id expected_version expected_terms_digest decision reason")?
+    let site = service_id_field(q,"site_id")?
+    if !site_order_rights(t,site)?.review { fail denied() }
+    let id = service_id_field(q,"site_order_id")?
+    let row = commercial_record(t,"site_order",site,id)?
+    let terms = site_order_terms(t,row)?
+    if terms.buyer.actor == t.who.actor { fail denied() }
+    service_revision(row,q)?
+    if row.read<SiteOrderState>("status")? != .PendingApproval ||
+        row.text("terms_digest") != service_id_field(q,"expected_terms_digest")? {
+        fail conflict("Review the exact pending order terms.")
+    }
+    let decision = q.read<SiteOrderDecision>("decision")?
+    row.put("decision",decision)
+    row.set("decision_reason",tokenize(t,site_order_reason(q)?))
+    row.set("decided_by",t.who.actor)
+    row.set("decided_at",stamp(t.now))
+    match decision {
+        .Reject => row.put("status",SiteOrderState.Rejected)
+        .Approve => {
+            require_buyer(t,terms)?
+            let current = commercial_record(t,"site_offering",site,terms.offering_id)?
+            let offer = selected_offer(current,terms.offering_version)?
+            if offer != terms.offering { fail conflict("Review the current offering.") }
+            let _ = current_site_specs(t,offer,false)?
+            let work = approved_site_work(mut t,id,terms)?
+            row.set("work_item_id",work.require("id")?)
+            row.put("status",SiteOrderState.Approved)
+        }
+    }
+    site_order_ack(t.save("site_order",id,row))
+}

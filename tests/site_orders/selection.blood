@@ -1,0 +1,124 @@
+namespace openmsp
+
+priv fn site_offer_edit(offer: Doc) -> Doc fails { Fault } {
+    let edit = field("offering_id",offer.require("id")?)
+    edit.set("site_id",offer.require("site_id")?)
+    edit.number("expected_version",offer.read<u64>("version")?)
+    edit
+}
+
+test "an offer validates the entire dependency graph before reserving catalog keys" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let cyclic = shop.proposal.clone()
+    let lines = cyclic.read<Vec<Doc>>("items")?
+    lines[1].put<Vec<str>>("relies_on_item_codes",["connectivity"])
+    cyclic.put("items",lines)
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",cyclic,400)
+    lines[1].put<Vec<str>>("relies_on_item_codes",["absent"])
+    cyclic.put("items",lines)
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",cyclic,400)
+    lines[1].remove("relies_on_item_codes")
+    lines[1].set("expected_spec_digest","earlier")
+    cyclic.put("items",lines)
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",cyclic,409)
+    assert t.all("site_catalog_key").is_empty()
+    let offer = storefront_publish(mut t,shop)?
+    assert t.all("site_catalog_key").len() == 2
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",shop.proposal,409)
+    let draft = site_offer_edit(offer)?
+    draft.set("site_id",shop.outside)
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",draft,403)
+    draft.set("site_id",shop.site)
+    draft.toggle("available",false)
+    let disabled = scoped_call(mut t,"ConfigureSiteOffering",draft)?.child("offering")
+    assert commerce_rejection(mut t,"ConfigureSiteOffering",draft,409)
+    t.who = site_principal("buyer")
+    let inquiry = field("site_id",shop.site)
+    assert scoped_call(mut t,"ListSiteOfferings",inquiry)?.items("offerings").is_empty()
+    assert scoped_call(mut t,"ResolveEffectiveCatalog",Doc {})?.items("effective_catalog_specs").is_empty()
+    assert commerce_rejection(mut t,"PlaceSiteOrder",storefront_request(disabled)?,409)
+    let generic = order_request([request_line("access.vpn","free")])
+    assert commerce_rejection(mut t,"CreateWorkItem",generic,403)
+}
+
+test "placement accepts typed form strings and rejects misplaced selectors, quantities and duplicate authorities" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    let q = storefront_request(offer)?
+    let wrong = q.clone()
+    wrong.set("site_id",shop.outside)
+    assert commerce_rejection(mut t,"PlaceSiteOrder",wrong,403)
+    t.who = site_principal("buyer")
+    for field_name in ["plan_id","order_items","work_item_id","subscription_id","price","buyer","terms_digest","site_order_id"] {
+        let injected = q.clone()
+        injected.set(field_name,"user-supplied")
+        assert commerce_rejection(mut t,"PlaceSiteOrder",injected,400)
+    }
+    let short = q.clone()
+    short.put("values",field("connectivity",Doc {}))
+    assert commerce_rejection(mut t,"PlaceSiteOrder",short,400)
+    let mismatch = q.child("values")
+    mismatch.put("connectivity",field("quantity","1"))
+    short.put("values",mismatch)
+    assert commerce_rejection(mut t,"PlaceSiteOrder",short,400)
+    for count in [0u64,18446744073709551615u64] {
+        let over = q.clone()
+        over.number("quantity",count)
+        assert commerce_rejection(mut t,"PlaceSiteOrder",over,400)
+    }
+    let original = scoped_call(mut t,"PlaceSiteOrder",q)?.child("order")
+    q.number("quantity",3)
+    assert commerce_rejection(mut t,"PlaceSiteOrder",q,409)
+    t.who = site_principal("manager")
+    let vote = storefront_decision(storefront_view(mut t,original)?,true)?
+    vote.set("expected_terms_digest","different")
+    assert commerce_rejection(mut t,"DecideSiteOrder",vote,409)
+    t.who = site_principal("buyer")
+    let private = storefront_view(mut t,original)?
+    assert !private.has("terms_digest") && !private.has("subscription_id")
+    assert t.all("work_item").is_empty() && t.all("commercial_subscription").is_empty()
+}
+
+test "protected fulfillment cannot be retargeted, repriced, exposed or cancelled through another workflow" {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    t.who = site_principal("buyer")
+    let order = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order")
+    t.who = site_principal("manager")
+    let vote = storefront_decision(storefront_view(mut t,order)?,true)?
+    let _ = scoped_call(mut t,"DecideSiteOrder",vote)?
+    t.who = owner
+    let view = storefront_view(mut t,order)?
+    let id = view.require("work_item_id")?
+    let expose = field("work_item_id",id)
+    expose.set("visibility","PUBLIC_REQUESTER")
+    expose.number("expected_version",view.read<u64>("work_version")?)
+    assert commerce_rejection(mut t,"UpdateWorkItem",expose,409)
+    let cancel = field("order_work_item_id",id)
+    cancel.number("expected_version",view.read<u64>("work_version")?)
+    cancel.set("reason","Cancel selected order")
+    assert commerce_rejection(mut t,"CancelServiceOrder",cancel,409)
+    let direct = subscription_order(shop.site,shop.plan,1,t.now,"invoice")
+    direct.set("site_order_id",order.text("id"))
+    assert commerce_rejection(mut t,"CreateSubscription",direct,400)
+    let _ = site_revoke(mut t,shop.reviewer_grant)?
+    t.who = site_principal("manager")
+    assert commerce_rejection(mut t,"DecideSiteOrder",vote,403)
+    let _ = storefront_claim(mut t,id)?
+    let _ = storefront_claim(mut t,id)?
+    t.who = commerce_reviewer()
+    let finished = storefront_view(mut t,order)?
+    let contract = t.get("commercial_subscription",finished.require("subscription_id")?)?
+    let issued = revised_contract(mut t,contract_edit(contract,"SUSPEND",t.now+1))?
+    let cancelled = revised_contract(mut t,contract_edit(issued,"CANCEL",t.now+2))?
+    assert cancelled.text("site_order_id") == order.text("id")
+    let later = contract_at(mut t,cancelled,t.now+2)?
+    assert later.text("status") == "CANCELLED"
+    assert commerce_rejection(mut t,"CancelSiteOrder",storefront_cancel(finished)?,409)
+    assert storefront_view(mut t,order)?.text("status") == "COMPLETED"
+    assert t.all("commercial_subscription").len() == 1
+}

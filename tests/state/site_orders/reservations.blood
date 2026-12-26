@@ -1,0 +1,95 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReservedCatalogModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReservationPhase { Standalone, Draft, Active, AnotherSite, Withdrawn }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReservedCatalogCase {
+    priv phase: ReservationPhase = .Standalone
+    priv action: OrderAction = .Add
+    priv staff: bool = false
+    priv by_key: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReservationAction { Phase(ReservationPhase), Line(OrderAction), Staff, Reference }
+
+impl verify.Named<ReservationAction> for ReservedCatalogModel {
+    fn action_name(_m: Self,a: ReservationAction) -> str { std.text.show(a) }
+}
+
+priv fn reserve_catalog_fixture(mut t: Tx,shop: Storefront,phase: ReservationPhase) fails { Fault } {
+    if phase == .Standalone { return }
+    let q = shop.proposal.clone()
+    if phase == .Draft { q.toggle("available",false) }
+    if phase == .AnotherSite { q.set("site_id",shop.outside) }
+    let offer = scoped_call(mut t,"ConfigureSiteOffering",q)?.child("offering")
+    if phase == .Withdrawn {
+        let edit = site_offer_edit(offer)?
+        edit.toggle("available",false)
+        let _ = scoped_call(mut t,"ConfigureSiteOffering",edit)?
+    }
+}
+
+priv fn reserved_case(s: ReservedCatalogCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let setup = order_request([request_line(shop.root,"starter")])
+    let work = scoped_call(mut t,"CreateWorkItem",setup)?.child("work_item")
+    let _ = storefront_claim(mut t,work.require("id")?)?
+    let lines = work.read<Vec<OrderLine>>("order_items")?
+    if lines.len() != 1 { return false }
+    let target = lines[0].target_cfs_uri
+    t.who = owner
+    reserve_catalog_fixture(mut t,shop,s.phase)?
+    t.who = if s.staff { Principal { actor:"tech",role:.Operator,tenant:"acme" } } else { site_principal("buyer") }
+    let reserved = !(s.phase is .Standalone | .Draft)
+    let catalog = scoped_call(mut t,"ResolveEffectiveCatalog",Doc {})?.items("effective_catalog_specs")
+    if catalog.is_empty() != reserved { return false }
+    let item = request_line(if s.by_key { "access.vpn" } else { shop.root.clone() },"generic")
+    item.put("order_action",s.action)
+    if s.action != .Add { item.set("target_cfs_uri",target) }
+    let q = order_request([item])
+    let allowed = if s.action == .Add { !reserved } else { s.staff }
+    if !allowed { return commerce_rejection(mut t,"CreateWorkItem",q,403) }
+    let created = scoped_call(mut t,"CreateWorkItem",q)?.child("work_item")
+    let id = created.require("id")?
+    let _ = storefront_claim(mut t,id)?
+    t.get("work_item",id)?.text("lifecycle_state") == "COMPLETED" &&
+        (try t.get("order_target",target)).is_ok() == (s.action != .Delete) &&
+        t.all("site_order").is_empty() && t.all("commercial_subscription").is_empty()
+}
+
+impl verify.Model<ReservedCatalogCase,ReservationAction> for ReservedCatalogModel {
+    fn init(_m: Self,mut out: Vec<ReservedCatalogCase>) { out.push(ReservedCatalogCase {}) }
+    fn actions(_m: Self,_s: ReservedCatalogCase,mut out: Vec<ReservationAction>) {
+        out.push(.Staff)
+        out.push(.Reference)
+        for phase in ReservationPhase.values() { out.push(.Phase(phase)) }
+        for line in OrderAction.values() { out.push(.Line(line)) }
+    }
+    fn step(_m: Self,s: ReservedCatalogCase,a: ReservationAction) -> Option<ReservedCatalogCase> {
+        let next = s
+        match a {
+            .Staff => next.staff = !s.staff
+            .Reference => next.by_key = !s.by_key
+            .Phase(value) => next.phase = value
+            .Line(value) => next.action = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReservedCatalogCase,mut errors: Vec<verify.FailureId>) {
+        if !(reserved_case(s) ?? false) { errors.push(verify.FailureId.invariant("ReservedCatalog",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: site reservations govern new additions while preserving prior managed targets" {
+    let spec = verify.spec<ReservedCatalogModel,ReservedCatalogCase,ReservationAction>(ReservedCatalogModel {})
+    let run = spec.try_explore(.{ name:"ReservedCatalog",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 80 && run.space.generated_edges() == 880
+}

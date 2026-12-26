@@ -4,6 +4,8 @@ A company buys support for two cold rooms at one site. The provider prices each 
 
 Use the [command reference](reference/subscriptions.md) for all fields. Start with an active tenant named `acme` in a [disposable local store](../README.md#try-a-private-local-database). Use synthetic data only. Local `call` acts as the provider owner. Use authenticated requests with distinct actors to exercise customer review and independent approval.
 
+Use [site orders](site-orders.md) for customer purchases with approval and installation. Completion creates one subscription with a server-assigned `site_order_id`. Direct subscription entry cannot set that field or start fulfillment.
+
 ## Set authority
 
 | Actor | Allowed work |
