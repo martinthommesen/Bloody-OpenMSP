@@ -141,6 +141,12 @@ In a synthetic loopback trial, a single observer reported 32 conditions over fiv
 
 An earlier run with individual writes missed the six-second receipt deadline under load. Repeat both methods with the same interval, delay limit and signal schedule on a fresh store. Include one impairment and recovery per condition. Check the sealed report for missing or late evidence before comparing times. These development timings depend on host load and store size.
 
+## How evidence is stored
+
+Each comparison keeps its reference and candidate histories separate. The [storage module](../domains/shadow/storage.blood) groups up to 32 consecutive intervals for a single entity and lane. It stores only populated positions and uses absolute indexes so a missing interval stays missing. The reader checks every column length, slot order and receipt time before returning a block.
+
+Each first observation or newly recorded anomaly changes one block revision and appends one journal entry. The row records the interval that changed. An exact command retry reuses its receipt. To count observations, read the interval pairs or the cancellation totals. The row count in `verify-store` includes the physical blocks.
+
 ## Seal and investigate
 
 At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity with its reference mode. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
@@ -212,6 +218,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
 | GroupedOutcomes | All combinations of four port outcomes. A missing reading on either side makes the run insufficient while a missed alarm stays visible on the affected port. | 256 | 4,096 |
 | ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
+| [EvidenceBlocks](../tests/state/shadow/storage.blood) | Six interval positions through slot 4,095, either lane, both anomaly flags, both arrival orders and restart. The first value persists and adjacent gaps stay empty. | 192 | 2,112 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
 | ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
 | ShadowEvidence | Twelve changes in each of five slots on both sides. Bad evidence cannot pass. | 120 | 2,160 |
