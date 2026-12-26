@@ -69,3 +69,9 @@ Pass `site_id` and `service_id` for a delivery at an active company site. Use th
 Inspect `response` (`MISSING`, `DISABLED`, `CHANGED` or `CURRENT`), any open `impact_id` and `impact_status`, and each input's `sign_off`, `status` and `basis`. A current local monitor includes `conditions` with an assessment state, comparison and entity when available. For a confirmed condition, `before_change` means the run started at or before `path_updated_at`. All timestamps on this report are epoch seconds.
 
 The [service evidence rules](../shadow-workspace.md#check-a-delivery) define `totals` and `evidence_complete`. Both cover the full path on every page. This read never seals a report, approves a change or switches collectors.
+
+## RecordShadowFrame
+
+Write · Access `worker` · Scope `tenant` · Retry `require_key`
+
+Send `comparison_id`, `site_id` and every `REPORTED` condition assigned to the authenticated worker in this interval. Each member of `samples` carries `entity_key`, `resource_uri`, `feed_id`, `revision`, `metric_key` and a `reading`. Returns `comparison_id`, zero-based `interval_index` and ordered `results` with `entity_key`, `duplicate` and `conflict`. All samples commit together. See [complete intervals](../shadow.md#submit-a-complete-interval) for limits and replay rules.
