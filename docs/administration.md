@@ -10,7 +10,9 @@ The [preference cookie](../workspace/preferences.blood) lasts up to one year. It
 
 ## Choose the organization
 
-An owner signs in to **Organizations**. Open a queue, select **Settings** for an active tenant or create an organization with a unique, permanent slug. The organization name above the navigation returns owners to the list. Other interactive users have one assigned organization. Trying a different slug fails without selecting a substitute.
+An owner signs in to **Organizations**. Open a queue, select **Settings** for an active tenant or create an organization with a unique, permanent slug. The organization name above the navigation returns owners to the list.
+
+A [provider operator](#assign-a-provider-operator) starts at **Assigned companies** and can open any company with an active shift. Other interactive users have one assigned organization. Trying a different slug fails without selecting a substitute.
 
 Only owners can change the provider name or suspend and restore a tenant. Expand **Suspend**, enter the exact organization ID and confirm. The tenant stays in the list with its status and a restore control. Access to its work pages stops. **Restore access** reopens the same tenant. Suspension does not sign members out. A session still within its lifetime can use the portal after restoration. Offboarding is a separate administrative command and cannot be undone from this view.
 
