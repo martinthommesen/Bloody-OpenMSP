@@ -29,6 +29,10 @@ Use the display key from creation if this tenant already has work. The order sho
 
 ## Check the current service name
 
+A reservation protects each `target_cfs_uri` until the order releases it, including the gap between a deletion and its possible reversal. An alias edit that would redirect a reserved name rejects the whole batch. Retry unrelated edits separately. After release, check the latest alias revision and whether recorded services or assertions still use the name.
+
+Before dispatch and publication, OpenMSP rechecks the reservation and canonical SID. If the identity no longer matches, inspect `GetOrderJournal` and reconcile with the service owner. The order holds its reservation and any received provider evidence for review. Do not send another provider request.
+
 A published order link keeps a service eligible for the portal even without a current subscription. A discovered customer-facing service appears while a `SUBSCRIBES_TO` relationship is active. `ListPortalServices` returns each eligible SID once with only `sid_uri` and `display_name`.
 
 After a rename, compare the label with `GetNode` and the TMF638 detail at the returned [service link](protocols.md#track-service-link-changes). Adding or retiring a subscription leaves the current name intact. The order line retains the item code originally submitted.

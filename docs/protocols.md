@@ -4,7 +4,9 @@ Use the same tenant, identity, transaction, audit and retry rules as a local com
 
 ## Provision people and groups
 
-Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_seconds` and an optional description. Keep the returned token private. Send it in the Authorization header. A bearer is bound to a single tenant. Use `RevokeScimToken` with the token id to withdraw it. For an owner operating locally, supply `tenant_id` in the query.
+Issue a scoped bearer once using `CreateScimToken` with `tenant_id`, `ttl_seconds` and an optional description. Keep the returned token private. Send it in the Authorization header. A bearer is bound to a single tenant. Use `RevokeScimToken` with the token ID to withdraw it. For an owner operating locally, supply `tenant_id` in the query.
+
+Keep the public `token_id` with your rotation record. For each write, including derived membership, team and role changes, [ListAuditEntries](reference/evidence.md#listauditentries) reports that ID as `seal.actor` with `seal.provisioning_role` set to `scim`. A tenant administrator can match it to `ListScimTokens` after revocation or expiry. An auditor can compare it with the rotation record. Another credential issued by the same administrator has its own ID. A retry of a keyed issuance omits the bearer. If you lost the first reply, revoke the credential and issue another.
 
 | Path | Operations |
 | --- | --- |
@@ -132,7 +134,9 @@ For a saved platform usage revision or every revision in one UTC month, follow t
 
 Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute a code from [the resource registry](../kernel/tmf.blood) to discover any of the eleven v5 projections. These are explicit subsets. No claim of TM Forum certification is implied. Collections use `tenantId`, `limit`, `offset` and optional comma-separated `fields`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array. A selection such as `fields=name,status` always includes `id`, `href` and `@type`. Follow the response's `href` using the same tenant.
 
-For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. If the server reports that inventory changed during a multi-page lookup, retry the detail GET.
+For [service and resource inventory](../tests/tmf/read.blood), follow the complete `href` and append `?tenantId=acme` for company `acme`. The `id` field remains the exact SID. A selector starting with `~` stands for a SID that starts with `~`, cannot fit safely in one route segment or exceeds 4,096 bytes after URL encoding. This keeps room for the route, tenant, authorization and validator in Blood’s 8,192-byte request head. Keep the selector intact. A literal percent sign already has its own encoding. An ambiguous link returns 409 without an item or validator. A plain alias resolves to the canonical SID in the same company. The response uses the canonical link.
+
+Each JSON detail GET uses one authorized snapshot, including a miss. Use an internal ID or display key for work and the returned link for other resources. The adapter uses [secondary indexes](../kernel/lookups.blood) and checks the resource kind, current visibility and any billing period before evaluating validators. Inventory reads project only facts and stored nodes in the requested SID's bucket. The cost still includes opening the encrypted partitions and processing that subject's history. A collection's offset and page size do not affect a detail request.
 
 Send the last detail `ETag` as `If-None-Match` on GET. Only an authorized read can return a bodyless 304. Use a strong or weak equivalent, a comma-separated list in one field, or `*` for any visible representation. When the representation changes, the response includes the current validator.
 
