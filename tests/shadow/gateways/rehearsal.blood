@@ -1,0 +1,106 @@
+namespace openmsp
+
+/// Expected transitions after two consecutive samples. Keep this timetable
+/// independent of the port decoder, thresholds and simulated device replies.
+priv fn expected_alarm(key: str) -> u64 {
+    if key == "fibre-east" || key == "radio-west" { 2 } else { 3 }
+}
+
+priv fn independent_interval(s: Server,comparison: Doc,slot: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let observer = Principal { tenant:"acme",actor:"reference-1",role:.Worker }
+    let q = reference_frame(comparison,slot)?
+    let rows = q.items("samples")
+    for i in 0..rows.len() {
+        let first = expected_alarm(rows[i].require("entity_key")?)
+        let active = slot == first || slot == first+1
+        let reading = rows[i].child("reading")
+        reading.set("signal",if active { "IMPAIRED" } else { "HEALTHY" })
+        reading.set("notice",if slot == first { "RAISED" } else if slot == first+2 { "CLEARED" } else { "QUIET" })
+        rows[i].put("reading",reading)
+    }
+    q.put("samples",rows)
+    let result = run_command(s.path,s.secret,observer,.RecordShadowFrame,q)?
+    assert result.read<u64>("interval_index")? == slot && result.items("results").len() == 4
+    let repeated = run_command(s.path,s.secret,observer,.RecordShadowFrame,q)?
+    assert repeated.ordered() == result.ordered()
+}
+
+priv fn grouped_cycle(w: Worker) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks,WorkerCredentials,WorkerChannel } {
+    let result = run_cycle(w) ?? return false
+    result.collected == 4 && result.poll_failures == 0 && result.repeat_samples == 0
+}
+
+priv fn verify_port_history(s: Server,comparison: Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let plan = comparison.read<openmsp.shadow.Plan>("plan")?
+    for entity in plan.entities {
+        let first = expected_alarm(entity.key)
+        let q = comparison_query(comparison)
+        q.set("entity_key",entity.key)
+        let slots = test_owner(s,.GetShadowComparison,q)?.items("intervals")
+        assert slots.len() == 6
+        for row in slots {
+            assert row.read<openmsp.shadow.Cell>("candidate")? == row.read<openmsp.shadow.Cell>("reference")?
+        }
+        let key = field("monitor_id",entity.candidate.feed_id)
+        key.set("metric_key","ready")
+        let history = test_owner(s,.GetPerformanceHistory,key)?.items("points")
+        assert history.len() == 6
+        for point in history {
+            let status = point.child("status")
+            let index = (status.read<u64>("observed_at")?-plan.starts_at)/5
+            assert status.read<bool>("active")? == (index == first || index == first+1)
+        }
+    }
+}
+
+priv fn verify_rehearsal(s: Server,comparison: Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    verify_port_history(s,comparison)?
+    let request = shadow_revision(comparison)
+    request.set("idempotency_key","seal-practice")
+    let sealed = test_owner(s,.SealShadowComparison,request)?
+    let proof = sealed.child("report").read<openmsp.shadow.Report>("assessment")?
+    assert proof.verdict == .Passed && proof.assessments.len() == 4
+    for result in proof.assessments {
+        assert result.coverage_bps == 10000 && result.detection.matched == 1 && result.recovery.matched == 1
+    }
+    let decision = shadow_decision(sealed.child("comparison"),"CONFIRM")
+    decision.set("idempotency_key","accept-practice")
+    let reviewer = Principal { tenant:"acme",actor:"practice-review",role:.Operator }
+    let reviewed = run_command(s.path,s.secret,reviewer,.ReviewShadowReport,decision)?
+    assert reviewed.child("review").text("disposition") == "CONFIRM"
+    let criteria = field("criteria",field("minimum_duration_secs",30u64))
+    assert test_owner(s,.GetShadowCoverage,criteria)?.child("totals").flag("all_confirmed")
+    assert !test_owner(s,.GetShadowCoverage,Doc {})?.child("totals").flag("all_confirmed")
+    assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+}
+
+test "two grouped RESTCONF reads per round match four independent alarm timelines across both vendors" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks,ComparisonKeys,SecureChannel } {
+        let dir = std.r#test.TempDir.with_prefix("switch-trial")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let begin = GATEWAY_TRIAL_START-5
+        let s = provide { GatewayTime(begin) } { transport_fixture(dir.join("run.db")?)? }
+        let pair = provide { GatewayTime(begin) } { practice_network(s,endpoint)? }
+        for slot in 0..6 {
+            provide { GatewayTime(GATEWAY_TRIAL_START+5*slot),PracticeSwitches(slot) } {
+                if slot%2 == 0 { independent_interval(s,pair.comparison,slot)? }
+                let complete = scope {
+                    let task = fork { grouped_cycle(pair.worker) }
+                    let served = (try openmsp.transport.accept_for_test(dir.path(),listener,2)).is_ok()
+                    let collected = std.tasks.Task.join_ok<bool>(move task)
+                    collected && served
+                }
+                assert complete
+                if slot%2 != 0 { independent_interval(s,pair.comparison,slot)? }
+            }
+        }
+        provide { GatewayTime(GATEWAY_TRIAL_START+32) } { verify_rehearsal(s,pair.comparison)? }
+    }
+}

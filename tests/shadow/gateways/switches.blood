@@ -1,0 +1,105 @@
+namespace openmsp
+
+/// Both devices use the same port names. Reverse their fault order so a
+/// lookup by interface name alone cannot produce the right histories.
+priv fn practice_port(name: str,down: bool,open_config: bool,slot: u64) -> Doc {
+    let row = field("name",name)
+    let stats = field("in-octets","${300+slot*10}")
+    if open_config {
+        let state = field("name",name)
+        state.set("oper-status",if down { "DOWN" } else { "UP" })
+        state.put("counters",stats)
+        row.put("state",state)
+    } else {
+        row.set("oper-status",if down { "down" } else { "up" })
+        stats.set("discontinuity-time","2025-01-01T00:00:00Z")
+        row.put("statistics",stats)
+    }
+    row
+}
+
+priv layer PracticeSwitches(slot: u64): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,IETF_PORTS,1)?
+        b.add(.Get,OC_PORTS,2)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let radio = req.route_id == 2
+        let token = if radio { TEST_GATEWAY_RIGHT } else { TEST_GATEWAY_LEFT }
+        if req.header("authorization") != .Some("Bearer $token") ||
+            req.header("accept") != .Some("application/yang-data+json") ||
+            req.header("cache-control") != .Some("no-cache") || !req.body_bytes().is_empty() ||
+            req.header("x-openmsp-monitor").is_some() || req.header("x-openmsp-lease").is_some() {
+            return http.Response.status(403)
+        }
+        let early = slot == 1 || slot == 2
+        let late = slot == 2 || slot == 3
+        let west = practice_port("west",if radio { early } else { late },radio,slot)
+        let east = practice_port("east",if radio { late } else { early },radio,slot)
+        let root = if radio { "openconfig-interfaces:interfaces" } else { "ietf-interfaces:interfaces" }
+        let snapshot = field(root,field("interface",[move west,move east]))
+        http.Response.ok(snapshot.ordered()).with_content_type("application/yang-data+json")
+    }
+}
+
+priv struct PracticeRun {
+    priv worker: Worker
+    priv comparison: Doc
+}
+
+priv fn practice_network(s: Server,endpoint: openmsp.transport.Endpoint) -> PracticeRun
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let request = site_input("","riverside")
+    request.set("idempotency_key","register-site")
+    let site = test_owner(s,.RegisterSite,request)?.child("site").require("id")?
+    let plan = shadow_plan_input(GATEWAY_TRIAL_START,site,"pending").read<openmsp.shadow.Plan>("plan")?
+    plan.ends_at = plan.starts_at+30
+    plan.policy.minimum_duration_secs = 30
+    let first = plan.entities[0].clone()
+    plan.entities = []
+    let config = WorkerProfile {
+        tenant_id:"acme",actor:"source-1",monitor_concurrency:4,max_per_cycle:4,
+        timers:false,actions:false,orders:false
+    }
+    for link in ["fibre","radio"] {
+        let radio = link == "radio"
+        let format = if radio { "OPEN_CONFIG" } else { "IETF" }
+        for port in ["east","west"] {
+            let key = "$link-$port"
+            let input = polling_instrument(monitor_definition(site,key,format)?)
+            let profile = input.child("profile")
+            profile.set("interface_name",port)
+            let measures = profile.items("measures")
+            for i in 0..measures.len() {
+                let rule = measures[i].child("policy")
+                rule.number("history_limit",6)
+                measures[i].put("policy",rule)
+            }
+            profile.put("measures",measures)
+            input.put("profile",profile)
+            input.set("idempotency_key","register-$key")
+            let id = test_owner(s,.RegisterMonitor,input)?.child("monitor").require("id")?
+            let entry = first.clone()
+            entry.key = key.clone()
+            entry.resource_uri = input.require("resource_uri")?
+            entry.reference.feed_id = "independent-$key"
+            entry.candidate.feed_id = id.clone()
+            plan.entities.push(move entry)
+            let pin = RestconfBinding {
+                resource:if radio { .OpenConfigInterfaces } else { .IetfInterfaces },
+                site_id:site.clone(),resource_uri:input.require("resource_uri")?,snapshot_group:link.clone()
+            }
+            config.peers.push(WorkerPeer {
+                kind:.Monitor,id,client:endpoint.clone(),restconf:.Some(move pin),
+                path:if radio { OC_PORTS.clone() } else { IETF_PORTS.clone() },
+                credential_env:"OPENMSP_WORKER_KEY_$format",secret_ref_uri:"openbao://tenants/acme/$link"
+            })
+        }
+    }
+    let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(std.json.encode(config))? }
+    let command = field("plan",plan)
+    command.set("idempotency_key","start-practice")
+    let comparison = test_owner(s,.StartShadowComparison,command)?.child("comparison")
+    PracticeRun { worker,comparison }
+}
