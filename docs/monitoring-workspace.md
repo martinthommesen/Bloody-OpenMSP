@@ -15,6 +15,23 @@ Open **Maintenance** to [review booked windows](maintenance.md#schedule-from-the
 
 The list and detail views use current server time on load. Refresh to see new samples or ageing data. A monitor's health can become unknown without receiving another event. A suspended site stops collection, and a resumed site needs a fresh observation.
 
+## Check collector progress
+
+A poll label on the monitor list describes the enrolled worker's latest attempt. The separate health badge describes measured conditions. A completed poll can contain data that has since gone stale. When pickup is overdue, **Scheduled for** keeps the original due time visible. Changing the source revision starts a separate collection cycle. Open **Signals → Collection** to compare the poll interval, lease deadline, next due time, last completion and last sample. [Inventory checks](inventory-workspace.md) and [neighbour reports](observed-links.md) use the same timing and failure categories.
+
+| Collector state | What to check |
+| --- | --- |
+| Direct submission | The worker sends readings itself. There is no polling schedule. |
+| Pending | Check the enrolled ID, revision, worker identity and active site if a poll stays due. A due time marks eligibility. It cannot guarantee pickup. |
+| Collecting | The worker has a lease. Wait for completion or its deadline before investigating a missed poll. |
+| Expired | The worker missed the deadline. Another eligible worker can claim the next attempt. Check the count of previous failures as well. |
+| Failed | Inspect the safe failure category. Check approved transport, worker provisioning, supplier access or document format. The next due time includes retry delay. |
+| Duplicate | The completion time can advance without a new sample. Check upstream acquisition times before treating the data as current. |
+| Collected | Check the actual measurements, alert state and [service evidence](service-map.md#interpret-the-evidence) before confirming recovery. |
+| Paused or site suspended | Check the monitor and site records. Resuming may require an updated worker revision. Wait for new evidence. |
+
+Collection status is read-only. Refresh the page to update deadline and freshness decisions. The view never provides a worker lease, supplier endpoint or credential.
+
 ## Register a monitor
 
 To reuse settings on several resources, open an enabled monitor and [copy its policy](monitor-enrollment.md). Check the worker and site on each row before confirming.
@@ -59,4 +76,4 @@ From the repository root, run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspa
 | Actions | Four roles and six submissions. The HTTP handlers reject unauthorized or stale changes, and retries preserve the original decision. | 24 | 240 |
 | Profile | Three formats, two impact settings and eight draft variants. Editing preserves the typed policy and prior revision or rejects the change. | 48 | 576 |
 
-The [workspace navigation model](../tests/state/workspace.blood) also checks ten roles, sixteen screens and three tenant selections across 480 states and 320 transitions. These bounds cover the supplied scenarios. They do not establish real collector independence or production capacity.
+The [workspace navigation model](../tests/state/workspace.blood) checks direct links and navigation across the registered screens, roles and three tenant selections. The model derives its bounds from the screen count. Separate exercises must establish collector independence and deployment capacity.

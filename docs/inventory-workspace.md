@@ -2,6 +2,8 @@
 
 Choose **Operations → Inventory checks** in a company workspace. Start on a [site](sites.md), follow the link from [Monitoring](monitoring-workspace.md) or use the site selector above the source list. Change company to inspect another tenant. The screen and its direct links require an owner with a selected company, a company administrator or an operator. Client staff and requesters cannot access collector settings, technical observations or discrepancy reviews.
 
+See [collector progress](monitoring-workspace.md#check-collector-progress) for the shared deadline, retry and failure labels. A completed collection still needs review against the saved installation.
+
 ## Enroll a source
 
 1. An owner or administrator chooses **Add source** and an active site. Enter a stable company-wide code, a name and the exact worker identity. The site and code stay fixed.
