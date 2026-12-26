@@ -8,7 +8,9 @@ Select one active company and one active site. Each write requires a distinct `i
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-An owner, operator or company administrator supplies `site_id`, `site_order_id`, `expected_order_version`, `expected_readiness_version`, `expected_version`, `items`, `summary`, `reason` and `evidence_reference`. Use a non-sensitive customer-facing `summary` of up to 150 characters. Use version 0 for the first proposal on a completed purchase. Use the existing activation version for later proposals. The order identifies exactly one active subscription. A direct subscription or a free-text order reference cannot establish that link.
+An owner, operator or company administrator supplies `site_id`, `site_order_id`, `expected_order_version`, `expected_activation_basis`, `expected_readiness_version`, `expected_version`, `items`, `summary`, `reason` and `evidence_reference`. Use a non-sensitive customer-facing `summary` of up to 150 characters. Use version 0 for the first proposal on a completed purchase. Use the existing activation version for later proposals. The order identifies exactly one active subscription. A direct subscription or a free-text order reference cannot establish that link.
+
+Use [GetSiteOrder](site-orders.md#getsiteorder) and copy the entire `order.activation_basis` into `expected_activation_basis`. It pins the current `quantity`, `subscription_version` and effective `term_index`. A scheduled change can take effect without a new subscription version. Read and confirm the new quantity before resubmitting.
 
 Each item requires `item_code`, `service_id` and `expected_service_version`. Include every purchased item exactly once. Use deliveries at this site with fresh, healthy observations after purchase completion. The signed site handover must include every local monitor and shared connection on the delivery and its dependencies. An open proposal blocks another submission. Refresh stale records before retrying. A pending replacement leaves the last signed assignment in effect.
 
