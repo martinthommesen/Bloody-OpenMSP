@@ -1,0 +1,175 @@
+namespace openmsp.transport
+
+@derive(Copy)
+priv struct GatewayTurnModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QueueEvent { Ready, Before, Exact, Later, Withdraw, LateCancel, Stop }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct GatewayTurnCase {
+    priv change: QueueEvent = .Ready
+    priv several: bool = false
+    priv by_role: bool = false
+    priv other_peer: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum GatewayTurnStep { Several, By_role, Other_peer, Edit(QueueEvent) }
+
+impl verify.Named<GatewayTurnStep> for GatewayTurnModel {
+    fn action_name(_m: Self,a: GatewayTurnStep) -> str { std.text.show(a) }
+}
+
+priv fn turn_client(tenant: str,role: str = "operator") -> Client {
+    .Principal { tenant:tenant.clone(),actor:"ada",role:role.clone() }
+}
+
+priv fn schedule_view(pool: Pool) -> Schedule {
+    std.sync.Mutex.with<Schedule,Schedule>(pool.state,|mut q: Schedule| { q.clone() })
+}
+
+priv fn accounted(pool: Pool,running: u64,waiting: u64) -> bool {
+    let q = schedule_view(pool)
+    let l = pool.limits
+    if q.active.len() != running || q.waiting.len() != waiting || running > l.workers || waiting > l.ready { return false }
+    let used = Set.new<u64>()
+    for job in q.active {
+        if job.audience.peer != pool.peer || used.contains(job.lane) || client_load(q.active,job.audience) > l.client_workers { return false }
+        let _ = used.insert(job.lane)
+    }
+    for job in q.waiting {
+        if job.audience.peer != pool.peer || used.contains(job.lane) || client_load(q.waiting,job.audience) > l.client_queue { return false }
+        let _ = used.insert(job.lane)
+    }
+    true
+}
+
+priv fn arrive(pool: Pool,id: u64,who: Client,until: u64,expected: Decision,running: u64,waiting: u64)
+    -> bool needs { std.sys.Clock } {
+    if !pool.setup.try_acquire_one() { return false }
+    let decision = reserve(pool,id,who,until)
+    if decision != expected { return false }
+    if !(decision is .Run | .Wait) { release_lane(pool,id) }
+    pool.setup.available_permits() == 1 && accounted(pool,running,waiting)
+}
+
+priv fn next_is(pool: Pool,id: u64) -> bool {
+    let q = schedule_view(pool)
+    !q.active.is_empty() && q.active[q.active.len()-1].lane == id && pool.turns[id].available_permits() == 1
+}
+
+priv fn drained(pool: Pool) -> bool {
+    for index in 0..pool.turns.len() { if pool.turns[index].available_permits() != 0 { return false } }
+    accounted(pool,0,0) && pool.setup.available_permits() == pool.limits.setups
+}
+
+priv fn turn_consistent(s: GatewayTurnCase) -> bool fails { Problem } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,SyntheticLink(true) } {
+        let workers = if s.several { 3u64 } else { 1u64 }
+        let profile = Gateway {
+            address:"127.0.0.1:443",identity:test_identity("/test",.Server),server_name:"server.test",workers,
+            admission:Admission { setups:.Some(2),ready:.Some(4),principal_running:.Some(1) }
+        }
+        let policy = checked_limits(profile)?
+        let peer = if s.other_peer { "other.test" } else { "client.test" }
+        let pool = new_pool(peer,policy)
+        defer close_pool(move pool)
+        let first = turn_client("north")
+        let second = if s.by_role { turn_client("north","requester") } else { turn_client("south") }
+        let third = turn_client("west")
+        let until = deadline_at(std.sys.Clock.now(),200)?
+        let cutoff = deadline_at(std.sys.Clock.now(),100)?
+        let setup = lanes(policy)-1
+        let extra = setup-1
+        // Keep the last lane paused in setup for the entire trace.
+        if !pool.setup.try_acquire_one() { return false }
+        for i in 0..(workers-1) {
+            if !arrive(pool,i+5,turn_client("other-$i"),until,.Run,i+1,0) { return false }
+        }
+        if !arrive(pool,0,first,until,.Run,workers,0) { return false }
+        for id in [1u64,2] { if !arrive(pool,id,first,until,.Wait,workers,id) { return false } }
+        if !arrive(pool,extra,first,until,.ClientFull,workers,2) { return false }
+        if !arrive(pool,3,second,cutoff,.Wait,workers,3) { return false }
+        if !arrive(pool,4,third,until,.Wait,workers,4) { return false }
+        for _ in 0..4 {
+            if !arrive(pool,extra,turn_client("later"),until,.PeerFull,workers,4) { return false }
+        }
+        let delta = match s.change {
+            .Before => 99999999u64
+            .Exact => 100000000u64
+            .Later => 100000001u64
+            _ => 0u64
+        }
+        std.sim.ClockCtrl.advance(delta)
+        let stale = s.change is .Exact | .Later
+        if stale {
+            if !arrive(pool,extra,second,cutoff,.Expired,workers,4) { return false }
+        }
+        if s.change == .Stop {
+            for i in 0..4 {
+                release_lane(pool,i+1)
+                if !accounted(pool,workers,3-i) { return false }
+            }
+            release_lane(pool,0)
+        } else {
+            if s.change == .Withdraw { release_lane(pool,3) }
+            release_lane(pool,0)
+            if stale || s.change == .Withdraw {
+                if !next_is(pool,4) { return false }
+                if stale { release_lane(pool,3) }
+            } else {
+                if !next_is(pool,3) || !accounted(pool,workers,3) { return false }
+                if s.change != .LateCancel && !await_turn(pool,3,cutoff) { return false }
+                // An uncollected grant must also disappear on cancellation.
+                release_lane(pool,3)
+                if !next_is(pool,1) { return false }
+                release_lane(pool,1)
+                if !next_is(pool,4) { return false }
+            }
+            release_lane(pool,4)
+            if stale || s.change == .Withdraw {
+                if !next_is(pool,1) { return false }
+                release_lane(pool,1)
+            }
+            if !next_is(pool,2) || !accounted(pool,workers,0) { return false }
+            release_lane(pool,2)
+        }
+        if !accounted(pool,workers-1,0) { return false }
+        if !arrive(pool,extra,second,until,.Run,workers,0) { return false }
+        release_lane(pool,extra)
+        for i in 0..(workers-1) { release_lane(pool,i+5) }
+        release_lane(pool,setup)
+        drained(pool)
+    }
+}
+
+impl verify.Model<GatewayTurnCase,GatewayTurnStep> for GatewayTurnModel {
+    fn init(_m: Self,mut out: Vec<GatewayTurnCase>) { out.push(GatewayTurnCase {}) }
+    fn actions(_m: Self,_s: GatewayTurnCase,mut out: Vec<GatewayTurnStep>) {
+        out.push(.Several)
+        out.push(.By_role)
+        out.push(.Other_peer)
+        for change in QueueEvent.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: GatewayTurnCase,a: GatewayTurnStep) -> Option<GatewayTurnCase> {
+        let next = s
+        match a {
+            .Several => next.several = !s.several
+            .By_role => next.by_role = !s.by_role
+            .Other_peer => next.other_peer = !s.other_peer
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: GatewayTurnCase,mut errors: Vec<verify.FailureId>) {
+        if !(turn_consistent(s) ?? false) { errors.push(verify.FailureId.invariant("GatewayTurn",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: limited setup and fair principal turns keep their absolute deadline and release every permit" {
+    let spec = verify.spec<GatewayTurnModel,GatewayTurnCase,GatewayTurnStep>(GatewayTurnModel {})
+    let run = spec.try_explore(.{ name:"GatewayTurn",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 560
+}

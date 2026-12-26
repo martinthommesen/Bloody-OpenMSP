@@ -16,7 +16,7 @@ Web → principal → command → tenant transaction
 
 Use 64-bit Linux, Blood 0.0.23, Clang 16 or newer and a threaded build of OpenSSL 3.5 or newer in the 3.x series with the default provider, CLI and development libraries. Build and run with the same supported library. The Blood package links `libssl` and `libcrypto`. Treat the native libraries, provider configuration, system clock and host account as trusted. The CLI is also required for fresh certificates in tests. Confirm your installation with `openssl version -a` and `blood test tests/transport --engine native`.
 
-The pinned Blood TLS library lacks the required algorithms. [The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. Blood owns configuration, checks, socket I/O and the HTTP codec. OpenSSL handles TLS and certificate verification. Every worker has its own context and each connection has a single owner. Follow [OpenSSL's threading rules](https://docs.openssl.org/3.5/man7/openssl-threads/) when changing the binding.
+The pinned Blood TLS library lacks the required algorithms. [The binding](../transport/abi.blood) allows only explicitly listed OpenSSL symbols. Blood owns configuration, checks, socket I/O and the HTTP codec. OpenSSL handles TLS and certificate verification. Each connection handler has its own context and each connection has a single owner. Follow [OpenSSL's threading rules](https://docs.openssl.org/3.5/man7/openssl-threads/) when changing the binding.
 
 ## Provision identities
 
@@ -47,7 +47,14 @@ Create a private gateway profile like `gateway.json`. Bind to an address on your
     "peer_name": "worker.example.test"
   },
   "timeout_ms": 10000,
-  "workers": 4
+  "workers": 4,
+  "admission": {
+    "setups": 4,
+    "pending": 4,
+    "ready": 8,
+    "principal_running": 2,
+    "principal_queued": 4
+  }
 }
 ```
 
@@ -89,3 +96,29 @@ A successful command writes JSON to stdout. Failures write a structured error to
 - The timeout defaults to 10 seconds and accepts 100 through 120000 milliseconds. Time spent waiting in the bounded queue counts against the socket deadline. This does not interrupt an application transaction already in progress. The gateway defaults to four workers, configurable from one to 64. HTTP request and client reply bodies are capped at 4 MiB. Use bounded queries.
 - Outbound `Endpoint.send` starts one monotonic deadline before address validation, credential loading and HTTP encoding. An expired request stops before connect. Otherwise the socket receives only the remaining time for connect and the original deadline for TLS, request and response. A slow local file operation may finish after expiry.
 - This profile is intended for explicitly provisioned peers. Many browsers and SaaS endpoints cannot negotiate it. Use the [trusted loopback demo](workspace.md) for ordinary browser evaluation. Do not weaken the remote profile to connect a peer. There is no automatic certificate renewal, live CRL or OCSP checking, hardware key custody, multi-node session replication or independent security certification. Keep lifetimes short and restart with fresh trust material when a credential changes.
+
+### Share one gateway among clients
+
+The optional `admission` object controls one listener. Its settings apply to all tasks in the serving process for the configured peer. Separate metrics listeners have their own budget. The loopback development server uses Blood's local HTTP server.
+
+| Field | Default for four workers | Rule |
+| --- | --- | --- |
+| `workers` at the top level | 4 | 1–64 running requests, including response writes |
+| `setups` | 4 | 1–64 TLS handshakes and request reads. Defaults to the smaller of `workers` and 4 |
+| `pending` | 4 | 1–64 sockets waiting for setup. Defaults to the smaller of `workers` and 16 |
+| `ready` | 8 | 2–64 complete requests waiting for a worker. Defaults to twice `workers`, capped at 32 |
+| `principal_running` | 2 | 1 through `workers`. Defaults to half the workers rounded up |
+| `principal_queued` | 4 | 1 through `ready` minus one. Defaults to half the ready queue rounded down |
+
+The first four limits together cannot exceed 128. Choose a smaller total to reduce memory, descriptor and TLS context use. At one worker the defaults allow one setup, one socket waiting for setup and two ready requests, at most one waiting per client. A stalled handshake can delay other handshakes until its deadline. It cannot take the worker from a complete request.
+
+Setup ends after peer verification, a complete single HTTP request and identification. The [identity adapter](../adapters/capacity.blood) uses the configured principal's home tenant, actor and role across keys and live browser sessions. Provisioning uses the issued credential ID after a current read. No lease is held while waiting. Sign-in and unidentified requests share an allowance. The metrics token uses a separate identity. No submitted tenant selects a budget. The application authenticates again and checks current command permissions at dispatch.
+
+The [scheduler](../transport/admission/schedule.blood) grants a free worker immediately when a client has room. On release it takes the earliest eligible client, preferring a different client from the last grant. It keeps each client's order and moves the winner's other requests behind waiting competitors. An independent client can use spare workers while a busy client waits. With one worker, a ready second client gets the next turn ahead of another request from the running client. An eligible client's first request waits at most `ready + 1` grants while eligible. Elapsed time depends on the running handlers. A command already running may finish after the connection deadline.
+
+### Recover from capacity limits
+
+- A full setup queue closes the new socket before TLS. Wait before reconnecting. A client that already sent a command must still reconcile an uncertain outcome.
+- A full client queue returns 429. A full peer queue or an unavailable identity store returns 503. An admission refusal carries `Retry-After: 1` and confirms the command did not start. Wait at least that long, then submit the same input with the original key.
+- While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
+- One absolute deadline runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.

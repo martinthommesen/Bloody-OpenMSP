@@ -19,8 +19,15 @@ priv fn next_connection(listener: std.os.Fd, pending: std.sync.Channel<Accepted>
             return
         }
     }
-    let job = Accepted { fd, deadline:std.sys.Clock.now() + timeout_ms * 1000000 }
-    match pending.send(move job) {
+    let deadline = deadline_at(std.sys.Clock.now(),timeout_ms) catch {
+        failure => {
+            std.sys.Net.close_quiet(move fd)
+            std.sys.Stdio.eprintln("gateway deadline: ${std.text.show(failure)}")
+            return
+        }
+    }
+    let job = Accepted { fd,deadline }
+    match pending.try_send(move job) {
         .Ok(_) => ()
         .Err(.Full { item }) => discard(move item)
         .Err(.Closed { item }) => discard(move item)
@@ -32,19 +39,47 @@ priv fn time_left(now: u64, deadline: u64) -> Option<u64> {
     .Some((left + 999999)/1000000)
 }
 
-priv fn worker(contexts: std.sync.Channel<Context>, pending: std.sync.Channel<Accepted>, router: http.Router)
-    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App } {
-    let ctx = contexts.recv() ?? return
-    defer ctx.close()
-    loop {
-        let Accepted { fd, deadline } = pending.recv() ?? return
-        let .Some(remaining) = time_left(std.sys.Clock.now(),deadline) else {
-            std.sys.Net.close_quiet(move fd)
-            continue
+priv fn serve_lane(ctx: Context,move job: Accepted,router: http.Router,pool: Pool,lane: u64)
+    needs { NativeTls,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,http.App,ClientSource } {
+    defer release_lane(pool,lane)
+    if !before_cutoff(job.deadline) { discard(move job); return }
+    let watch = monitor(job.fd) catch {
+        err => {
+            discard(move job)
+            std.sys.Stdio.eprintln("gateway connection monitor: ${std.text.show(err.kind)}")
+            return
         }
+    }
+    defer close_monitor(move watch)
+    serve_monitored(ctx,move job,router,pool,lane,watch)
+}
+
+priv fn serve_monitored(ctx: Context,move job: Accepted,router: http.Router,pool: Pool,lane: u64,
+    watch: std.sync.Mutex<std.sys.Poller>)
+    needs { NativeTls,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,http.App,ClientSource } {
+    let Accepted { fd,deadline } = move job
+    let .Some(remaining) = time_left(std.sys.Clock.now(),deadline) else {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    provide { ConnectionWatch(watch),AdmissionGate(pool,lane,deadline) } {
         serve_connection(ctx,move fd,router,deadline,remaining) catch {
             reason => std.sys.Stdio.eprintln("gateway connection: ${std.text.show(reason)}")
         }
+    }
+}
+
+priv fn worker(contexts: std.sync.Channel<Context>,pending: std.sync.Channel<Accepted>,
+    router: http.Router,pool: Pool,lane: u64)
+    needs { NativeTls,std.sys.Net,std.sys.Poll,std.sys.Clock,std.sys.Stdio,http.App,ClientSource } {
+    let ctx = contexts.recv() ?? return
+    defer ctx.close()
+    while !std.tasks.scope_cancelled() {
+        pool.setup.acquire(1)
+        let job = pending.recv() catch {
+            std.sync.ChannelClosed {} => { pool.setup.release(1); return }
+        }
+        serve_lane(ctx,move job,router,pool,lane)
     }
 }
 
@@ -59,8 +94,8 @@ priv fn server_context(g: Gateway) -> Context needs { NativeTls, std.sys.Fs } fa
     move ctx
 }
 
-priv fn prepare_contexts(g: Gateway, contexts: std.sync.Channel<Context>) needs { NativeTls, std.sys.Fs } fails { Problem } {
-    for _ in 0..g.workers {
+priv fn prepare_contexts(g: Gateway,count: u64,contexts: std.sync.Channel<Context>) needs { NativeTls, std.sys.Fs } fails { Problem } {
+    for _ in 0..count {
         let ctx = server_context(g)?
         match contexts.try_send(move ctx) {
             .Ok(_) => ()
@@ -75,21 +110,25 @@ priv fn prepare_contexts(g: Gateway, contexts: std.sync.Channel<Context>) needs 
 /// and bounded queues. Each descriptor has one owner and its deadline
 /// includes time in the queue.
 pub fn serve(g: Gateway)
-    needs { NativeTls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App, std.tasks.Tasks } fails { Problem } {
+    needs { NativeTls, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Stdio, http.App, ClientSource, std.tasks.Tasks } fails { Problem } {
     let address = g.listen_address()?
     let router = http.compile_app() ?? fail Problem.Protocol
-    let contexts = std.sync.Channel.new<Context>(g.workers)
+    let limits = checked_limits(g)?
+    let count = lanes(limits)
+    let pool = new_pool(g.identity.peer_name,limits)
+    defer close_pool(move pool)
+    let contexts = std.sync.Channel.new<Context>(count)
     defer contexts.close_drain(|move ctx: Context| { ctx.close() })
-    prepare_contexts(g,contexts)?
-    let pending = std.sync.Channel.new<Accepted>(g.workers)
+    prepare_contexts(g,count,contexts)?
+    let pending = std.sync.Channel.new<Accepted>(limits.pending)
     defer pending.close_drain(|move job: Accepted| { discard(move job) })
     let listener = std.sys.Net.listen(address,std.sys.ListenOptions {}) ?? fail Problem.Socket
     defer std.sys.Net.close_quiet(move listener)
     std.sys.Stdio.eprintln("OpenMSP gateway listening on ${address.text()}")
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(),std.tasks.NoError>>()
-        for _ in 0..g.workers {
-            let task: std.tasks.Task<(),std.tasks.NoError> = fork { worker(contexts,pending,router) }
+        for lane in 0..count {
+            let task: std.tasks.Task<(),std.tasks.NoError> = fork { worker(contexts,pending,router,pool,lane) }
             tasks.push_linear(move task)
         }
         while !std.tasks.scope_cancelled() { next_connection(listener,pending,g.timeout_ms) }

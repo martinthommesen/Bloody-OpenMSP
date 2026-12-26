@@ -1,0 +1,105 @@
+namespace openmsp.transport
+
+priv layer SyntheticLink(live: bool): ConnectionStatus {
+    fn connected() -> bool { live }
+}
+
+priv fn active_pool() -> Pool fails { Problem } {
+    let g = Gateway { address:"127.0.0.1:443",server_name:"server.test",identity:test_identity("/test",.Server),workers:1 }
+    new_pool(g.identity.peer_name,checked_limits(g)?)
+}
+
+priv fn gate_request(pool: Pool,id: u64,until: u64) -> http.TestRes
+    needs { http.App,ClientSource,std.sys.Clock,ConnectionStatus } {
+    pool.setup.acquire(1)
+    defer release_lane(pool,id)
+    provide { AdmissionGate(pool,id,until) } {
+        http.call_req(http.TestReq.post("/exchange").header("x-test","probe").body_text("started"))
+    }
+}
+
+test "the admission response is a safe retry only when no HTTP work has started" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,Mirror,SyntheticLink(true) } {
+        let pool = active_pool()?
+        defer close_pool(move pool)
+        let until = deadline_at(std.sys.Clock.now(),1000)?
+        assert pool.setup.try_acquire_one()
+        assert reserve(pool,0,.Guest,until) == .Run
+        provide { SyntheticLink(false) } { assert gate_request(pool,1,until).status == 408 }
+        assert accounted(pool,1,0)
+        assert pool.setup.try_acquire_one()
+        assert reserve(pool,1,.Guest,until) == .Wait
+        let limited = gate_request(pool,2,until)
+        assert limited.status == 429 && limited.header("Retry-After") == .Some("1")
+        assert limited.header("Cache-Control") == .Some("no-store")
+        assert accounted(pool,1,1)
+        release_lane(pool,1)
+        for slot in [1u64,2] {
+            assert pool.setup.try_acquire_one()
+            assert reserve(pool,slot,turn_client("client-$slot"),until) == .Wait
+        }
+        let full = gate_request(pool,3,until)
+        assert full.status == 503 && full.header("Retry-After") == .Some("1")
+        assert accounted(pool,1,2)
+        release_lane(pool,1)
+        release_lane(pool,2)
+        release_lane(pool,0)
+        assert drained(pool)
+        provide { SyntheticLink(false) } { assert gate_request(pool,3,until).status == 408 }
+        assert drained(pool)
+        let ok = gate_request(pool,3,until)
+        assert ok.status == 200 && ok.body_text()? == "started"
+        std.sim.ClockCtrl.advance(1000000000)
+        let expired = gate_request(pool,3,until)
+        assert expired.status == 408 && expired.header("Retry-After").is_none()
+        assert drained(pool)
+    }
+}
+
+priv layer SignalWaiter(entered: std.sync.Semaphore): ConnectionStatus {
+    fn connected() -> bool { entered.release(1); true }
+}
+
+priv fn signal_on_wait(pool: Pool,entered: std.sync.Semaphore,until: u64) -> u16
+    needs { std.sys.Clock,http.App,ClientSource } {
+    provide { SignalWaiter(entered) } { gate_request(pool,1,until).status }
+}
+
+test "a native waiter is woken by a completed request without depending on new connections" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,Mirror } {
+        let pool = active_pool()?
+        defer close_pool(move pool)
+        let until = deadline_at(std.sys.Clock.now(),5000)?
+        assert pool.setup.try_acquire_one()
+        assert reserve(pool,0,turn_client("north"),until) == .Run
+        let entered = std.sync.Semaphore.new(0)
+        let status = scope {
+            let next = fork { signal_on_wait(pool,entered,until) }
+            let held = entered.acquire_timeout(1,std.time.nanos(5000000000)) && accounted(pool,1,1)
+            release_lane(pool,0)
+            let code = std.tasks.Task.join_ok<u16>(move next)
+            if held { code } else { 0u16 }
+        }
+        assert status == 200 && drained(pool)
+    }
+}
+
+test "independent clients can run while earlier arrivals wait on their own allowance" {
+    let who = turn_client("north")
+    let job = Audience { peer:"first.test",client:who.clone() }
+    let peer = Audience { peer:"second.test",client:who }
+    let tenant = Audience { peer:"first.test",client:turn_client("south") }
+    let roles = Audience { peer:"first.test",client:turn_client("north","administrator") }
+    let l = Limits { workers:4,setups:1,pending:2,ready:2,client_workers:1,client_queue:1 }
+    let q = Schedule {}
+    let requests = [job.clone(),job,peer,tenant,roles]
+    for id in 0..requests.len() {
+        let ticket = Ticket { lane:id,audience:requests[id].clone(),until:1000 }
+        let expected = if id == 1 { Decision.Wait } else { Decision.Run }
+        assert admit(mut q,l,move ticket,0) == expected
+    }
+    assert q.active.len() == 4 && q.waiting.len() == 1
+    assert depart(mut q,l,0,1) == .Wake(1)
+    for id in 1..5 { assert depart(mut q,l,id,2) == .Released }
+    assert q.active.is_empty() && q.waiting.is_empty()
+}
