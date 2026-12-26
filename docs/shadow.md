@@ -129,6 +129,18 @@ Send one comparison and site, a new idempotency key and 1–32 samples. Include 
 
 The reply lists the zero-based `interval_index` and each entity’s duplicate and conflict flags in submission order. The server records a single receipt time. An invalid or unassigned reading, a changed source, an exhausted duplicate or a missing member rejects the entire frame. Nothing from it survives a rejection. Retry a lost reply with the exact original body, key and order. A new key can add flags to previously recorded evidence but never replaces a reading. Inspect each returned flag before continuing.
 
+### Measure the cost of submission
+
+In a synthetic loopback trial, a single observer reported 32 conditions over five eight-second intervals. We measured the total time spent submitting the reference readings, excluding the wait for each interval. Each completed trial had 160 timely pairs and 838 audit records after review and restart.
+
+| Submission method | Reference writes | Time across five intervals |
+| --- | ---: | ---: |
+| One command per reading | 160 | 20.725 s |
+| One complete interval per command | 5 | 0.773 s |
+| Repeat with a fresh store | 5 | 0.711 s |
+
+An earlier run with individual writes missed the six-second receipt deadline under load. Repeat both methods with the same interval, delay limit and signal schedule on a fresh store. Include one impairment and recovery per condition. Check the sealed report for missing or late evidence before comparing times. These development timings depend on host load and store size.
+
 ## Seal and investigate
 
 At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity with its reference mode. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
