@@ -1,6 +1,6 @@
 # Connect two OpenMSP installations
 
-Use `gateway` and `request` for a private evaluation with synthetic data. They use the same HTTP application and commands as the local workspace. The gateway checks the client certificate first. Each API request also needs its own bearer credential to select a principal, role and tenant. A certificate by itself conveys no application permissions.
+Use `gateway` and `request` for a private evaluation with synthetic data. They use the same HTTP application and commands as the local workspace. The gateway checks the client certificate first. The RPC, event, object, SCIM and TM Forum APIs also require a bearer credential. Browser requests use a session. Health probes and schema documents need no application credential. A certificate by itself conveys no application permissions.
 
 ```text
 client profile + OPENMSP_TOKEN
@@ -122,3 +122,11 @@ The [scheduler](../transport/admission/schedule.blood) grants a free worker imme
 - A full client queue returns 429. A full peer queue or an unavailable identity store returns 503. An admission refusal carries `Retry-After: 1` and confirms the command did not start. Wait at least that long, then submit the same input with the original key.
 - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
 - One absolute deadline runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.
+
+## Add an HTTP endpoint
+
+For a new RPC, [add a command](commands.md). The router already accepts its name. When a protocol needs a distinct method or path, add a variant to [WebEndpoint](../adapters/endpoints.blood). Set its verb, path and handler in `web_route`. The [router](../gateway/http.blood) assigns a process-local ID and compiles the method and path together. Keep that number out of storage, client requests and metric labels.
+
+Choose `Bearer` for an authenticated API and check permissions again at the command boundary. A workspace POST must check origin and, after sign-in, the session's CSRF token. Review the [body policy](../gateway/http.blood), [capacity source](../gateway/capacity.blood) and [metric label](../gateway/metrics.blood). The file upload is the only route with a custom HTTP body limit.
+
+Run `blood test tests/state/http_endpoints.blood tests/http.blood tests/gateway_identity.blood tests/observability/http.blood --engine native`. Add a client test that sends a real request and checks the response and stored outcome.
