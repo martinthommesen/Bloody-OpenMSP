@@ -1,0 +1,100 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupplyCoordinationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssignmentChange { HandOff, Escalate, Watch, Recover, Lost, Open, StaleEvent, StaleClaim, Actor, Admin, Worker, WrongTenant, Unknown, Incomplete, Closed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupplyCoordinationCase {
+    priv change: AssignmentChange = .HandOff
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SupplyCoordinationStep { Restart, Edit(AssignmentChange) }
+
+impl verify.Named<SupplyCoordinationStep> for SupplyCoordinationModel {
+    fn action_name(_m: Self,a: SupplyCoordinationStep) -> str { std.text.show(a) }
+}
+
+priv fn exercise_coordination(s: SupplyCoordinationCase) -> bool fails { Fault } {
+    let d = coordination_case()?
+    let claim = coordination_command(d.source,0)?
+    let _ = scoped_call(mut d.source,"ClaimSharedOutage",claim)?
+    let input = coordination_command(d.source,1,"ESCALATED")?
+    let operation = "UpdateSharedOutage"
+    match s.change {
+        .Escalate => {}
+        .HandOff => {
+            operation = "ClaimSharedOutage"
+            d.source.who.actor = "night-shift"
+            input.remove("phase")
+        }
+        .Watch => input.set("phase","MONITORING")
+        .Recover => {
+            interval_feed(mut d,true)?
+            input = coordination_command(d.source,1,"CLOSED")?
+        }
+        .Lost => {
+            let _ = scoped_call(mut d.source,"RevokeSharedOffer",connection_revoke(d.offer))?
+            input = coordination_command(d.source,1,"CLOSED")?
+        }
+        .Open => input.set("phase","CLOSED")
+        .StaleEvent => interval_feed(mut d,true)?
+        .StaleClaim => input.number("coordination_version",0)
+        .Actor => d.source.who.actor = "another-manager"
+        .Admin => d.source.who = trial_tx().who
+        .Worker => d.source.who = Principal { role:.Worker,tenant:"acme",actor:"desk-owner" }
+        .WrongTenant => input.set("tenant_id","east")
+        .Unknown => input.set("phase","RESOLVED")
+        .Incomplete => input.remove("evidence_reference")
+        .Closed => {
+            interval_feed(mut d,true)?
+            let closed = coordination_command(d.source,1,"CLOSED")?
+            let _ = scoped_call(mut d.source,operation,closed)?
+            input = coordination_command(d.source,2,"MONITORING")?
+        }
+    }
+    if s.restart { d.source.data = std.json.decode<Partition>(std.json.encode(d.source.data)) ?? return false }
+    let before = std.json.encode(d.source.data)
+    let directory = std.json.encode(d.source.directory)
+    let success = s.change is .HandOff | .Escalate | .Watch | .Recover | .Lost
+    let result = try scoped_call(mut d.source,operation,input)
+    if std.json.encode(d.source.directory) != directory { return false }
+    if !success { return result.is_err() && std.json.encode(d.source.data) == before }
+    let update = result.ok() ?? return false
+    let record = update.read<Doc>("coordination")?
+    let phase = if s.change == .HandOff { "INVESTIGATING" } else { input.text("phase") }
+    let outage = shared_issue(d.source)?
+    record.text("phase") == phase && record.num("version") == 2 && record.text("coordinator") == d.source.who.actor &&
+        d.source.all("outage_update").len() == 2 && (outage.text("status") == "RECOVERED") == (s.change == .Recover) &&
+        (outage.text("status") == "ENDED") == (s.change == .Lost)
+}
+
+impl verify.Model<SupplyCoordinationCase,SupplyCoordinationStep> for SupplyCoordinationModel {
+    fn init(_m: Self,mut out: Vec<SupplyCoordinationCase>) { out.push(SupplyCoordinationCase {}) }
+    fn actions(_m: Self,_s: SupplyCoordinationCase,mut out: Vec<SupplyCoordinationStep>) {
+        out.push(.Restart)
+        for change in AssignmentChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SupplyCoordinationCase,a: SupplyCoordinationStep) -> Option<SupplyCoordinationCase> {
+        let next = s
+        match a {
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SupplyCoordinationCase,mut errors: Vec<verify.FailureId>) {
+        if !(exercise_coordination(s) ?? false) { errors.push(verify.FailureId.invariant("SupplyCoordination",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: supplier coordination serializes the assignment and keeps closure separate from observed recovery" {
+    let spec = verify.spec<SupplyCoordinationModel,SupplyCoordinationCase,SupplyCoordinationStep>(SupplyCoordinationModel {})
+    let run = spec.try_explore(.{ name:"SupplyCoordination",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 30 && run.space.generated_edges() == 480
+}

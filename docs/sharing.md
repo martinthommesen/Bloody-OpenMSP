@@ -59,6 +59,14 @@ Until a new reading arrives **after acceptance**, the receiving resource has unk
 - `RECOVERED` requires a healthy observation after detection. Losing contact cannot establish recovery. `ENDED` records that tracking stopped, for example on ending the last connection. Host publication runs on evidence changes and the supplier's `Tick`. A customer's disconnection takes effect immediately for its own reads. The supplier's register catches up on the next publication.
 - The receiving company sees an expiring signal through its own resource. For [impact review](impacts.md#check-for-a-short-supplier-interruption) the supplier also retains a bounded mark of the latest failure, impairment or gap in evidence. The receiving site can use that mark only with current consent and a fresh reading. A new connection ignores earlier interruptions. It does not see the supplier's asset, readings, staff identities, incident identifiers, dependencies or other recipients. Site viewers see their own delivery status. Connecting a signal confers no entitlement to support or permission to send a message.
 
+### Reconstruct the supplier response
+
+Use [GetSharedOutage](reference/sharing.md#getsharedoutage) in the supplying company. An exposure records the first eligible fault reading per connection after approval. It does not prove that the receiving site read the signal or lost service. The supplier record contains no receiving-site equipment, case or service data.
+
+[ClaimSharedOutage](reference/sharing.md#claimsharedoutage) and [UpdateSharedOutage](reference/sharing.md#updatesharedoutage) check both the measured outage revision and the latest coordinator revision. Read [the history](reference/sharing.md#listsharedoutageupdates) after a handoff. A new observation can change the outage while an operator is preparing an update.
+
+To check current service health, select one receiving company and call [GetSharedExposure](reference/sharing.md#getsharedexposure) with the connection’s offer ID. It requires independent owner access there, including temporary elevation when configured. It can show a newer service state than the latest recorded assessment. Reassess before acting. See the [workspace steps](sharing-workspace.md#record-an-accountable-response).
+
 ## Stop or revise supply
 
 Use [RevokeSharedOffer](reference/sharing.md#revokesharedoffer) to withdraw a pending offer or disconnect. Editing the receiving resource requires disconnecting first. The deadline is exclusive. An edit to the source definition or monitor supersedes existing offers in the same transaction. Restore a valid local definition before making a new offer. Reconnection always requires fresh consent and a new observation.

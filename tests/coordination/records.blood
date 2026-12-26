@@ -1,0 +1,123 @@
+namespace openmsp
+
+priv fn coordination_case() -> IntervalFixture fails { Fault } {
+    let scene = delivery_interval(0)?
+    interval_feed(mut scene,true)?
+    let _ = assess_response(mut scene.customer)?
+    interval_feed(mut scene,false)?
+    scene.source.who = supply_owner()
+    scene
+}
+
+priv fn shared_issue(t: Tx) -> Doc fails { Fault } {
+    let rows = t.all("shared_outage")
+    if rows.len() != 1 { fail missing("shared event") }
+    rows[0].clone()
+}
+
+priv fn coordination_command(t: Tx,revision: u64,phase: str = "") -> Doc fails { Fault } {
+    let row = shared_issue(t)?
+    let input = field("outage_id",row.require("id")?)
+    input.number("expected_version",row.read<u64>("version")?)
+    input.number("coordination_version",revision)
+    input.set("reason","Check reserve supply with the duty manager")
+    input.set("evidence_reference","desk/incident/37")
+    if !phase.is_empty() { input.set("phase",phase) }
+    input
+}
+
+priv fn outage_detail(mut t: Tx) -> Doc fails { Fault } {
+    let id = shared_issue(t)?.require("id")?
+    scoped_call(mut t,"GetSharedOutage",field("outage_id",id))?
+}
+
+test "historical recipients survive disconnection, late acceptance and a repeated supplier failure" {
+    let d = coordination_case()?
+    let resource = d.source.get("service_resource",shared_issue(d.source)?.require("resource_id")?)?
+    let first = outage_detail(mut d.source)?
+    let initial = first.items("recipients")
+    assert initial.len() == 1 && initial[0].text("recipient_company") == "west"
+    assert initial[0].flag("connected") && initial[0].num("observed_at") == d.source.now
+    let _ = share_offer(mut d.source,resource,"east")?
+    let east = signal_receiver(d.source,"east")
+    let second = customer_inlet(mut east)?
+    let offers = open_offers(mut east)?
+    let q = offer_review(offers[0],second)?
+    let _ = scoped_call(mut east,"DecideSharedOffer",q)?
+    apply_directory(mut d.source,east)
+    assert outage_detail(mut d.source)?.items("recipients").len() == 1
+    interval_feed(mut d,false)?
+    interval_feed(mut d,false)?
+    let _ = scoped_call(mut d.customer,"RevokeSharedOffer",connection_revoke(d.offer))?
+    apply_directory(mut d.source,d.customer)
+    interval_feed(mut d,true)?
+    d.source.who = supply_owner()
+    let result = outage_detail(mut d.source)?
+    assert result.child("outage").text("status") == "RECOVERED"
+    assert result.items("recipients").len() == 2
+    let id = field("outage_id",shared_issue(d.source)?.text("id"))
+    id.put("page",field("page_size",1u64))
+    let page1 = scoped_call(mut d.source,"GetSharedOutage",id)?
+    let page = id.child("page")
+    page.number("offset",1)
+    id.put("page",page)
+    let page2 = scoped_call(mut d.source,"GetSharedOutage",id)?
+    assert page1.child("page").num("total_count") == 2
+    assert page1.items("recipients")[0].text("offer_id") != page2.items("recipients")[0].text("offer_id")
+    for row in result.items("recipients") {
+        assert row.flag("connected") == (row.text("recipient_company") == "east")
+        assert !row.has("inlet_id") && !row.has("site_name") && !row.has("work_item_id")
+    }
+    assert !std.json.encode(d.source.directory).contains("outage_exposure")
+}
+
+test "a coordinator can investigate current service dependencies without exposing another company or opening a case" {
+    let d = coordination_case()?
+    let _ = assess_response(mut d.customer)?
+    let impact = impact_row(mut d.customer,d.item)?
+    let q = field("offer_id",d.offer.require("id")?)
+    let before = std.json.encode(d.customer.data)
+    assert (try scoped_call(mut d.customer,"GetSharedExposure",q)) is .Err(e) && e.status == 403
+    assert (try scoped_call(mut d.source,"GetSharedExposure",q)).is_err()
+    d.customer.who = supply_owner()
+    let result = scoped_call(mut d.customer,"GetSharedExposure",q)?
+    assert result.items("services").len() == 1
+    let row = result.items("services")[0]
+    assert row.text("service_id") == d.item.service.text("id")
+    assert row.text("health") == "FAILED" && row.flag("monitored")
+    assert row.child("impact").text("id") == impact.text("id") && row.child("impact").text("status") == "OUTAGE"
+    for hidden in ["private-supply","transformer","desk-owner",d.item.monitor.clone(),"reason","evidence_reference","acme"] {
+        assert !result.ordered().contains(hidden)
+    }
+    assert std.json.encode(d.customer.data) == before && d.customer.all("service_case").is_empty()
+    let _ = scoped_call(mut d.source,"RevokeSharedOffer",connection_revoke(d.offer))?
+    apply_directory(mut d.customer,d.source)
+    assert (try scoped_call(mut d.customer,"GetSharedExposure",q)).is_err()
+}
+
+test "a supplier handoff records each operator decision and never resolves customer work" {
+    let d = coordination_case()?
+    let _ = assess_response(mut d.customer)?
+    let before = std.json.encode(d.customer.data)
+    let initial = coordination_command(d.source,0)?
+    initial.set("idempotency_key","claim")
+    let first = scoped_call(mut d.source,"ClaimSharedOutage",initial)?
+    assert first.child("coordination").text("phase") == "INVESTIGATING"
+    let report = coordination_command(d.source,1,"ESCALATED")?
+    let _ = scoped_call(mut d.source,"UpdateSharedOutage",report)?
+    assert scoped_call(mut d.source,"ClaimSharedOutage",initial)?.ordered() == first.ordered()
+    let end = coordination_command(d.source,2,"CLOSED")?
+    assert (try scoped_call(mut d.source,"UpdateSharedOutage",end)) is .Err(e) && e.status == 409
+    interval_feed(mut d,true)?
+    d.source.who = supply_owner()
+    assert (try scoped_call(mut d.source,"UpdateSharedOutage",end)).is_err()
+    let fresh = coordination_command(d.source,2,"CLOSED")?
+    let _ = scoped_call(mut d.source,"UpdateSharedOutage",fresh)?
+    let query = field("outage_id",end.require("outage_id")?)
+    let history = scoped_call(mut d.source,"ListSharedOutageUpdates",query)?.items("updates")
+    assert history.len() == 3 && history[0].text("phase") == "CLOSED"
+    assert history[1].text("phase") == "ESCALATED" && history[2].text("actor") == "desk-owner"
+    assert std.json.encode(d.customer.data) == before
+    let view = open_offers(mut d.customer)?
+    assert !view[0].ordered().contains("desk/incident") && !view[0].ordered().contains("duty manager")
+}
