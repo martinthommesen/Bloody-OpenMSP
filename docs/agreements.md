@@ -66,6 +66,8 @@ A user with current `VIEW` access can call `GetSupportCoverage` for a `site_id` 
 
 For private evidence the provider owner calls `ResolveAgreement` with the same fields and any applicable `resource_id`, `asset_id` and RFC 3339 `at`. Use one duty per verified path. A resource on another active site in the company must be a direct or transitive dependency of this delivered service. An asset on that path must match the resource's equipment. Omitting the asset uses the linked one. An asset outside a delivered service must belong to the selected site. Site ownership and dependencies come from the current inventory. Earlier terms can be evaluated on a verified path. This lookup does not reconstruct historical topology.
 
+Use [work deadlines](work-deadlines.md) to bind an open incident, follow its customer clocks and record a supplier's independent progress.
+
 ## Use a result in Blood
 
 Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements/coverage.blood) with an authorized transaction, trusted `AgreementPath` and whole Unix seconds. The facade reads the current partition without side effects. A failed binding stops processing. Do not accept paths or permission flags from reports or callers as proof of affected services. Independently verify actual impact and a complete path before any effect. Re-evaluate when responsibility, links or time change.

@@ -8,7 +8,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | --- | --- |
 | Record an incident, find a queue, post a note or attach a file | [Work, updates and files](reference/workspace.md) |
 | Acknowledge alerts, page a responder or broadcast an update | [Alarms and incident response](reference/incidents.md) |
-| Publish terms, withdraw an agreement or check support | [Agreements and coverage](reference/agreements.md) |
+| Publish terms, check support or follow work deadlines | [Agreements and coverage](reference/agreements.md) |
 | Set business calendars, SLA targets, shifts or escalations | [Service hours and on-call response](reference/coverage.md) |
 | Publish a service, place an order or settle a provider outcome | [Catalog and fulfillment](reference/fulfillment.md) |
 | Configure a tenant, organize staff or grant temporary access | [Organizations, teams and access](reference/organization.md) |
