@@ -1,0 +1,128 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupplyContinuityModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyHistory { Steady, Down, Missed, Repeated, Expired, OffDuty, Revoked, Reported }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupplyContinuityCase {
+    priv change: SupplyHistory = .Steady
+    priv restart: bool = false
+    priv parallel: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SupplyContinuityStep { Restart, Parallel, Edit(SupplyHistory) }
+
+impl verify.Named<SupplyContinuityStep> for SupplyContinuityModel {
+    fn action_name(_m: Self,a: SupplyContinuityStep) -> str { std.text.show(a) }
+}
+
+
+priv fn check_supply_interval(s: SupplyContinuityCase) -> bool fails { Fault } {
+    let d = delivery_interval(0)?
+    let branches: Vec<ResponseFixture> = [d.item.clone()]
+    if s.parallel {
+        let second = map_branch(mut d.customer,d.item.site,"second-room",d.item.node)?
+        let peer = d.item.clone()
+        peer.service = second
+        let _ = enroll_response(mut d.customer,peer)?
+        branches.push(peer)
+    }
+    interval_feed(mut d,true)?
+    let _ = assess_response(mut d.customer)?
+    if s.change == .OffDuty {
+        for item in branches {
+            let request = response_request(item)
+            request.number("expected_version",1)
+            request.toggle("enabled",false)
+            let _ = scoped_call(mut d.customer,"ConfigureServiceResponse",request)?
+        }
+    }
+    match s.change {
+        .Steady => interval_feed(mut d,true)?
+        .Expired => interval_feed(mut d,true,21)?
+        .Down => interval_feed(mut d,false)?
+        .Revoked => {
+            interval_feed(mut d,false)?
+            interval_feed(mut d,true)?
+            let _ = scoped_call(mut d.customer,"RevokeSharedOffer",connection_revoke(d.offer))?
+        }
+        .Missed | .Repeated | .OffDuty | .Reported => {
+            interval_feed(mut d,false)?
+            if s.change == .Reported { let _ = assess_response(mut d.customer)? }
+            interval_feed(mut d,true)?
+            if s.change == .Repeated {
+                interval_feed(mut d,false)?
+                interval_feed(mut d,true)?
+            }
+        }
+    }
+    if s.change == .OffDuty {
+        for item in branches {
+            let request = response_request(item)
+            request.number("expected_version",2)
+            let _ = scoped_call(mut d.customer,"ConfigureServiceResponse",request)?
+        }
+    }
+    if s.restart {
+        d.customer.data = std.json.decode<Partition>(std.json.encode(d.customer.data)) ?? return false
+        d.customer.directory = std.json.decode<Partition>(std.json.encode(d.customer.directory)) ?? return false
+    }
+    let _ = assess_response(mut d.customer)?
+    let count = d.customer.seq()
+    let _ = assess_response(mut d.customer)?
+    if count != d.customer.seq() { return false }
+    for item in branches {
+        let rows = impact_rows(mut d.customer,item)?
+        if s.change is .Steady | .OffDuty {
+            if !rows.is_empty() { return false }
+            continue
+        }
+        if rows.len() != 1 { return false }
+        let status = rows[0].read<ImpactStatus>("status")?
+        let proof = rows[0].read<ImpactProof>("proof")?
+        let missed = s.change is .Missed | .Repeated | .Expired
+        if s.change == .Down && status != .Outage { return false }
+        if s.change == .Reported && status != .Recovered { return false }
+        if (s.change == .Revoked || missed) && status != .Uncertain { return false }
+        if !missed && !proof.interruptions.is_empty() { return false }
+        if missed {
+            if proof.interruptions.len() != 1 { return false }
+            let mark = proof.interruptions[0]
+            if mark.resource_id != d.item.node.text("id") || rows[0].ordered().contains(d.item.monitor) { return false }
+            if (mark.interruption.signal == .Unknown) != (s.change == .Expired) { return false }
+        }
+    }
+    true
+}
+
+impl verify.Model<SupplyContinuityCase,SupplyContinuityStep> for SupplyContinuityModel {
+    fn init(_m: Self,mut out: Vec<SupplyContinuityCase>) { out.push(SupplyContinuityCase {}) }
+    fn actions(_m: Self,_s: SupplyContinuityCase,mut out: Vec<SupplyContinuityStep>) {
+        out.push(.Restart)
+        out.push(.Parallel)
+        for change in SupplyHistory.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: SupplyContinuityCase,a: SupplyContinuityStep) -> Option<SupplyContinuityCase> {
+        let next = s
+        match a {
+            .Restart => next.restart = !s.restart
+            .Parallel => next.parallel = !s.parallel
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SupplyContinuityCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_supply_interval(s) ?? false) { errors.push(verify.FailureId.invariant("SupplyContinuity",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: shared interruption evidence is scoped, durable and consumed independently per delivery" {
+    let spec = verify.spec<SupplyContinuityModel,SupplyContinuityCase,SupplyContinuityStep>(SupplyContinuityModel {})
+    let run = spec.try_explore(.{ name:"SupplyContinuity",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 320
+}
