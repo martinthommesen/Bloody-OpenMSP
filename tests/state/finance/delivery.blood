@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TransferPhase { None, Pending, Rejected, Retried, Accepted }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TransferAction { Begin, Fetch, Accept, Reject, Retry, Previous, WrongHash, System, Future, Earlier, Empty }
+
+priv fn transfer_protocol_case(s: TransferProtocolCase) -> bool fails { Fault } {
+    let sample = ledger_example()?
+    let current = bill_query(sample.bill)
+    let last = Doc {}
+    let method = "PrepareSiteBillDelivery"
+    if s.phase != .None {
+        last = transfer_input(sample.bill)
+        current = transfer_begin(mut sample)?
+    }
+    if s.phase is .Rejected | .Retried | .Accepted {
+        method = "ConfirmSiteBillDelivery"
+        last = transfer_outcome(current,sample.t.now,s.phase == .Accepted)
+        current = transfer_record(mut sample.t,last)?
+    }
+    if s.phase == .Retried {
+        method = "PrepareSiteBillDelivery"
+        last = transfer_input(sample.bill,2,"JSON")
+        current = transfer_begin(mut sample,2,"JSON")?
+    }
+    if s.reopened { sample.t.data = std.json.decode<Partition>(std.json.encode(sample.t.data)) ?? return false }
+    let active = s.phase is .Pending | .Retried
+    let op = "ConfirmSiteBillDelivery"
+    let q = transfer_outcome(current,sample.t.now,s.action != .Reject,"batch-95")
+    let expected = false
+    let before = std.json.encode(sample.t.data)
+    match s.action {
+        .Begin => {
+            op = "PrepareSiteBillDelivery"
+            q = transfer_input(sample.bill,current.num("version"))
+            expected = s.phase is .None | .Rejected
+        }
+        .Fetch => { op = "DownloadSiteBillDelivery"; q = transfer_read(current); expected = active }
+        .Accept | .Reject => expected = active
+        .Retry => { op = method; q = last; expected = s.phase != .None }
+        .Previous => {
+            op = "PrepareSiteBillDelivery"
+            q = transfer_input(sample.bill)
+            expected = s.phase is .None | .Pending
+        }
+        .WrongHash => q.set("expected_sha256","stale")
+        .System => q.set("system_code","other")
+        .Future => q.set("received_at",stamp(sample.t.now+1))
+        .Earlier => q.set("received_at",stamp(sample.t.now-1))
+        .Empty => q.set("external_reference"," ")
+    }
+    let result = try scoped_call(mut sample.t,op,q)
+    if result.is_ok() != expected { return false }
+    let replay = s.action == .Retry || (s.action == .Previous && s.phase == .Pending)
+    let change = expected && !replay && s.action != .Fetch
+    if (before != std.json.encode(sample.t.data)) != change { return false }
+    let state = scoped_call(mut sample.t,"GetSiteBillDelivery",bill_query(sample.bill))?
+    let n = current.num("version") + if change { 1u64 } else { 0u64 }
+    if state.read<u64>("version")? != n || state.items("history").len() != n { return false }
+    if !expected { return true }
+    let receipt = result.ok() ?? return false
+    if s.action == .Fetch { return digest(receipt.require("content")?) == current.text("sha256") }
+    let head = receipt.read<Doc>("delivery")?
+    if replay { return head.ordered() == current.ordered() }
+    let status = if s.action == .Accept { "ACCEPTED" } else if s.action == .Reject { "REJECTED" } else { "PENDING" }
+    head.text("status") == status && head.num("version") == n
+}
+
+@derive(Copy)
+priv struct TransferProtocolModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TransferProtocolCase {
+    priv phase: TransferPhase = .None
+    priv action: TransferAction = .Begin
+    priv reopened: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TransferProtocolStep { Phase(TransferPhase), Action(TransferAction), Reopened }
+
+impl verify.Named<TransferProtocolStep> for TransferProtocolModel {
+    fn action_name(_m: Self,a: TransferProtocolStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TransferProtocolCase,TransferProtocolStep> for TransferProtocolModel {
+    fn init(_m: Self,mut out: Vec<TransferProtocolCase>) { out.push(TransferProtocolCase {}) }
+    fn actions(_m: Self,_s: TransferProtocolCase,mut out: Vec<TransferProtocolStep>) {
+        for value in TransferPhase.values() { out.push(.Phase(value)) }
+        for value in TransferAction.values() { out.push(.Action(value)) }
+        out.push(.Reopened)
+    }
+    fn step(_m: Self,s: TransferProtocolCase,a: TransferProtocolStep) -> Option<TransferProtocolCase> {
+        let next = s
+        match a {
+            .Phase(value) => next.phase = value
+            .Action(value) => next.action = value
+            .Reopened => next.reopened = !s.reopened
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TransferProtocolCase,mut errors: Vec<verify.FailureId>) {
+        if !(transfer_protocol_case(s) ?? false) { errors.push(verify.FailureId.invariant("TransferProtocol",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only pending reservations can deliver and a final acceptance cannot reopen after restart" {
+    let spec = verify.spec<TransferProtocolModel,TransferProtocolCase,TransferProtocolStep>(TransferProtocolModel {})
+    let run = spec.try_explore(.{name:"TransferProtocol",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 110 && run.space.generated_edges() == 1870
+}
