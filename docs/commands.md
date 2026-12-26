@@ -9,11 +9,11 @@ Start with [the command reference](reference.md) or a name such as `CreateWorkIt
 | Field | Meaning |
 | --- | --- |
 | `name` | Exact CLI name and final segment of the `/rpc/` path |
-| `domain` | The dispatch arm in [handle](../kernel/command.blood) |
+| `domain` | The dispatch arm in [handle](../application/dispatch.blood) |
 | `access` | Required capability. Look up the principal's role in [Principal.allows](../kernel/access.blood) |
 | `scope` | Primary partition used for the transaction, either tenant or provider directory |
-| `write` | Whether the command may mutate the store |
-| `retry` | How the application handles an optional `idempotency_key` |
+| `write` | Whether the command may change the store. Derived from `retry` |
+| `retry` | Whether to supply an `idempotency_key` and what a retry returns |
 
 Discovery describes the service. Authorization also depends on the selected tenant, current grants, lifecycle, visibility, input and record revisions. Even `any` requires an authenticated principal with that capability. A write may update secondary records, other partitions or the outbox in the same transaction.
 
@@ -29,7 +29,7 @@ Use an explicit `tenant_id` for a tenant command from an [owner](runtime.md#bind
 
 If a command returns 503 with `store_busy`, another connection prevented the transaction from completing. Pause before resending the same request with the same key. A 409 needs separate handling. Read the error and check the current record before changing a revision or the request body.
 
-Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` field before resending a request after a lost response.
+Check the command's `retry` field before resending a request after a lost response. The [route](../kernel/routes.blood) selects the policy. The [kernel](../kernel/receipts.blood) validates the key and binds it to the caller. The [application](../application/receipts.blood) decides which fields to retain and which access checks to repeat.
 
 | Policy | Behavior |
 | --- | --- |
@@ -73,12 +73,12 @@ argument or URL segment → Operation.from_wire
                       execute → handle → domain
 ```
 
-The [WireName derive](../kernel/wire_name.blood) emits exact matches for the declared identifiers at compile time. [Operation](../kernel/operation.blood) uses Blood's `std.Variants` to enumerate them. Internal callers pass an enum value. This lets the compiler catch misspelled or removed commands across the application. Use `blood show openmsp.Operation.route`, `blood show --callers openmsp.execute` and `blood map --outline --all domains/work.blood` to follow the boundary.
+The [WireName derive](../kernel/wire_name.blood) emits exact matches for the declared identifiers at compile time. [Operation](../kernel/operation.blood) uses Blood's `std.Variants` to enumerate them. Internal callers pass an enum value. This lets the compiler catch misspelled or removed commands across the application. Use `blood show openmsp.Operation.route`, `blood show --callers openmsp.execute` and `blood map --outline --sig domains/work.blood` to follow the boundary.
 
 ## Add one command
 
 1. Add a failing Blood test through a public adapter and a state check for allowed and rejected transitions. Use synthetic data.
-2. Add one variant to [Operation](../kernel/operation.blood). The exhaustive [route match](../kernel/routes.blood) now requires a decision about capability, scope, mutation and domain. Check whether the command grants access or returns a one-time secret and choose an appropriate replay policy. Keep the declaration list alphabetic and the dispatch table grouped by domain.
-3. Implement the typed transition in the owning domain. Parse open input at the boundary. Bind access checks to the target before returning or changing it. For a new domain also add one exhaustive arm in `handle`. Avoid dispatch by fragments of the wire name.
-4. Wire the relevant adapter or workspace action using the typed variant. Ensure read-only calls never save records. Exercise stale changes, retries, unexpected inputs, visibility and rollback. Add the command to a [reference chapter](reference.md). Use its exact wire name as the level-three heading, copy the metadata format from a nearby entry and describe the actual request fields and externally visible result.
-5. Run the [full checks](verification.md). The access model automatically adds 50 cases and 40 edges per command. It verifies the declared matrix, so independently test that the chosen capability and scope match the user outcome.
+2. Add one alphabetized variant to [Operation](../kernel/operation.blood). In the [exhaustive match](../kernel/routes.blood), choose `tenant_route` or `directory_route` and specify the domain, capability and retry policy. Group commands with identical decisions. Use `ReadOnly` only when no record can change. Choose `NoReceipt` when replay would issue a second lease. For one-time credentials, review `OmitSecret` and test what the retry returns.
+3. Implement the typed transition in the owning domain. Parse open input at the boundary. Bind access checks to the target before returning or changing it. For a new domain, add an arm in both [dispatch](../application/dispatch.blood) and [replay](../application/receipts.blood). If a saved reply mentions a record that can change audience, test the retry after losing access. Avoid dispatch by fragments of the wire name.
+4. Wire the relevant adapter or workspace action using the typed variant. Ensure read-only calls never save records. Exercise stale changes, retries, unexpected inputs, visibility and rollback. Add the command to a [reference chapter](reference.md). Use its exact wire name as a level-two heading (`## Name`), copy the metadata format from a nearby entry and describe the actual request fields and externally visible result.
+5. Run the [full checks](verification.md). Each command adds 55 states and 44 transitions to the [access model](../tests/state/access.blood), plus eight states and seven transitions to the [key checks](../tests/state/receipt_modes.blood). Both models check conformance to the declared policy. Independently test the capability, partition and retry behavior the caller needs.

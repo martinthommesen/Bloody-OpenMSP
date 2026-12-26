@@ -32,7 +32,7 @@ Supply `monitor_id` for a single `monitor` with its configured policy, live `hea
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Only the bound source actor can submit a push. Supply `monitor_id`, `expected_version`, `observed_at` in Unix seconds and either `values` or `snapshot`. Repeating an identical retained sample does not fire another alert. The reply reports `samples`, `raised`, `cleared` and `duplicate`.
+The caller must be a `worker` in this company with the monitor's exact `source_actor`. An owner running `openmsp call` cannot submit a reading. See the [cold-room example](../service-map.md#try-a-monitored-cold-room). Supply `monitor_id`, `expected_version`, `observed_at` in Unix seconds and either `values` or `snapshot`. Repeating an identical retained sample does not fire another alert. The reply reports `samples`, `raised`, `cleared` and `duplicate`.
 
 ## GetPerformanceHistory
 

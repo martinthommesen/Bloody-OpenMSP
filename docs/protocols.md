@@ -80,8 +80,7 @@ To clear a group’s optional external ID, PATCH its `meta.location` with `{"Ope
 The [SCIM checks](verification.md) exercise these operations through HTTP with simulated storage.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test domains/scim_filter.blood tests/scim \
-  tests/state/scim_*.blood tests/state/directory.blood tests/transport.blood --engine native
+blood test domains/scim_filter.blood tests/scim tests/state/scim tests/state/directory.blood tests/transport.blood --engine native
 ```
 
 ## Report an alarm

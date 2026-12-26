@@ -87,5 +87,5 @@ Record a reason and an evidence reference such as `review/42`. The reference mus
 Use the [native comparison rules](shadow.md#verify-the-rules), [workspace scenarios](../tests/workspace/parallel/) and [state checks](../tests/state/parallel/). Run the focused suites from the package root.
 
 ```console
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/parallel tests/state/parallel tests/shadow tests/state/shadow --engine native
+blood test tests/workspace/parallel tests/state/parallel tests/shadow tests/state/shadow --engine native
 ```

@@ -14,7 +14,7 @@ Start with a fresh tenant from the [private database example](../README.md#try-a
 ./openmsp call ListTenantUsageStatements '{"tenant_id":"acme"}'
 ```
 
-Expect revisions 2 and 1, newest first. On a new tenant without January activity, both show zero work and 10,000 compliance basis points. Substitute the first revision's `id` below. Check `digest_valid`, `signature_valid` and the returned `statement`.
+In `statements`, expect `statement_revision` 2 followed by 1. A company without January activity shows `work_items_total` of 0 and `sla_compliance_basis_points` of 10,000 in both records. Substitute the first revision's `id` below. Check `digest_valid`, `signature_valid` and the returned `statement`.
 
 ```sh
 ./openmsp call VerifyUsageStatementSignature '{"tenant_id":"acme","statement_id":"<saved-id>"}'
@@ -83,7 +83,7 @@ A [service clock](deadlines.md) splits business seconds at UTC month boundaries 
 Start with [issue and verify](../domains/usage.blood), [seat evidence](../domains/usage/seats.blood), [work and timers](../domains/usage/work.blood), [business-time allocation](../domains/sla/monthly.blood), [execution and trace counts](../domains/usage/agents.blood) or [observation intervals](../domains/usage/resources.blood). The [exporter](../domains/usage/export.blood) takes its counter names and order from `UsageTotals`. Review the wire format whenever those fields change.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/state/monthly_frames.blood tests/workspace/usage_export.blood --engine native
+blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/state/monthly_frames.blood tests/workspace/usage_export.blood --engine native
 blood test tests/usage_csv_cells.blood --engine vm
 ```
 

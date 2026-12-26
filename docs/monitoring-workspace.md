@@ -69,7 +69,7 @@ The chart scales the visible range for readability. For a constant series the do
 
 In a disposable demo, sign in as the operator, open **Monitoring** and inspect **Oslo gateway latency**. Its worker submitted 15 one-minute readings with one recovered condition and one firing condition. The example stops sending after startup. Freshness expires after 30 minutes. Acknowledge the firing alert, reopen the monitor's history and review the larger markers and the table. Sign in as a requester and verify the technical screen is absent.
 
-From the repository root, run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/monitoring tests/state/monitoring_ui tests/monitoring tests/state/monitored_health.blood tests/state/workspace.blood tests/workspace.blood tests/state/reference.blood tests/state/demo.blood --engine native`. The [HTTP scenarios](../tests/workspace/monitoring/) use the production forms, role checks and encrypted transactions. The [state models](../tests/state/monitoring_ui/) require exhaustive `Proved` results over these finite inputs.
+From the repository root, run `blood test tests/workspace/monitoring tests/state/monitoring_ui tests/monitoring tests/state/monitored_health.blood tests/state/workspace.blood tests/workspace.blood tests/state/reference.blood tests/state/demo.blood --engine native`. The [HTTP scenarios](../tests/workspace/monitoring/) use the production forms, role checks and encrypted transactions. The [state models](../tests/state/monitoring_ui/) require exhaustive `Proved` results over these finite inputs.
 
 | Model | Scope and check | States | Transitions |
 | --- | --- | ---: | ---: |
