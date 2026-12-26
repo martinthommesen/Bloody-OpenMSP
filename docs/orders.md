@@ -84,6 +84,10 @@ Every read checks company access again. The server computes eligibility for the 
 
 ## Cancel and reconcile
 
+Assessment and pending cancellation immediately end the order's agent executions and temporary access. Pending approvals and queued actions are cancelled in the same transaction. Workers with an outstanding lease must stop and leave the outcome for independent review. Completed receipts stay in the journal. Starting another execution or requesting access against this order requires active work.
+
+Assessment pauses new dispatch while the provider result is recorded. Pending cancellation also allows the worker to reverse confirmed changes. Neither state marks the work resolved. A stale version or repeated cancellation leaves the order and its dependent records unchanged.
+
 `CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public [reason](actions.md#reasons-and-independent-evidence) of up to 750 UTF-8 bytes. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
 
 Use `GetOrderJournal` as an administrator. Compare the operation ID and the pinned connector revision with the record and current state at that provider. A changed connector can block a reversal before a worker sends anything. Confirm the result at the original provider in that case.

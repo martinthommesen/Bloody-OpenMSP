@@ -1,0 +1,177 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderActionStage { Pending, Ready, Leased, Review, Succeeded }
+
+priv struct OrderAutomation {
+    order: str
+    execution: str
+    unrelated: Doc
+    other: Doc
+    action: Doc
+    approval: str
+    pins: Doc
+    provider: Doc
+    lease: Doc
+    access: Doc
+}
+
+priv fn support_for_order(mut t: Tx,id: str) -> Doc fails { Fault } {
+    let q = field("verified_work_item_id",id)
+    q.number("duration_seconds",300)
+    q.set("justification","Check the remote gateway")
+    q.set("policy_token",own_support_access(mut t)?.require("policy_token")?)
+    scoped_call(mut t,"RequestJitElevation",q)?
+}
+
+priv fn automate_order(mut t: Tx,phase: OrderActionStage,peer: bool) -> OrderAutomation fails { Fault } {
+    let input = proposal(t,"sid:db")
+    let pins = action_claim(t)
+    let id = ordered_fixture(mut t,true,2)?.require("id")?
+    let another = order_request([request_line("access.vpn","unaffected")])
+    let unrelated = commit_test(mut t,.CreateWorkItem,another)?.child("work_item")
+    let other = commit_test(mut t,.CreateAgentExecution,field("work_item_id",unrelated.require("id")?))?.child("execution")
+    let provider = reserve_next(mut t,id)?
+    t.who.role = .Admin
+    let start = field("work_item_id",id)
+    start.toggle("tainted_untrusted_input",false)
+    let ex = commit_test(mut t,.CreateAgentExecution,start)?.child("execution").require("id")?
+    input.set("agent_execution_id",ex)
+    let result = propose(mut t,input)?
+    let approval = result.require("approval_request_id")?
+    let action = result.require("agent_action_id")?
+    if phase != .Pending {
+        t.who.actor = "reviewer"
+        let pending = t.get("approval",approval)?
+        let _ = decide_action(mut t,pending,true)?
+    }
+    let lease = field("agent_action_id",action)
+    if phase is .Leased | .Review | .Succeeded {
+        t.who = Principal { tenant:"acme",role:.Worker,actor:"bot" }
+        lease.set("lease",commit_test(mut t,.ClaimAgentAction,pins)?.require("lease")?)
+        if phase != .Leased {
+            let report = recovery_evidence(lease,"")
+            if phase == .Review {
+                let receipt = report.child("receipt")
+                receipt.set("outcome","UNKNOWN")
+                report.put("receipt",receipt)
+            }
+            let _ = commit_test(mut t,.ReportAgentAction,report)?
+        }
+    }
+    elevation_case_tenant(mut t,if peer { .MspPeerDualControl } else { .SelfServiceTicketVerified })
+    t.who = Principal { tenant:"acme",role:.Operator,actor:"technician" }
+    let access = support_for_order(mut t,id)?
+    t.who = Principal { tenant:"acme",role:.Admin,actor:"manager" }
+    OrderAutomation { order:id,execution:ex,unrelated,other,action:t.get("action",action)?,approval,pins,provider,lease,access }
+}
+
+priv fn hold_automation(mut t: Tx,c: OrderAutomation,assessment: bool) fails { Fault } {
+    let w = work_by_ref(t,c.order)?
+    let q = field("order_work_item_id",c.order)
+    q.set("reason","Confirm the handoff")
+    q.number("expected_version",w.num("version")-1)
+    if !refused_command(mut t,.CancelServiceOrder,q,409) { fail conflict("stale cancellation changed the order") }
+    if assessment {
+        order_move_to(mut t,mut w,.AssessingCancellation,"Await provider assessment")?
+        let lines = w.read<Vec<OrderLine>>("order_items")?
+        let _ = save_order(mut t,w,lines)?
+    } else {
+        q.number("expected_version",w.num("version"))
+        let _ = commit_test(mut t,.CancelServiceOrder,q)?
+    }
+}
+
+priv fn held_automation(mut t: Tx,c: OrderAutomation,assessment: bool) -> bool fails { Fault } {
+    let w = work_by_ref(t,c.order)?
+    let state: WorkStatus = if assessment { .AssessingCancellation } else { .PendingCancellation }
+    if lifecycle(w)?.state != state || w.has("resolved_at") || w.text("active_operation_id") != c.provider.require("operation_id")? { return false }
+    if t.get("work_item",c.unrelated.text("id"))?.ordered() != c.unrelated.ordered() { return false }
+    if t.get("execution",c.execution)?.read<ExecutionStatus>("status")? != .Cancelled ||
+        t.get("execution",c.other.text("id"))?.ordered() != c.other.ordered() { return false }
+    let a = t.get("action",c.action.text("id"))?
+    match c.action.read<ActionStatus>("status")? {
+        .Pending => if a.text("status") != "CANCELLED" || t.get("approval",c.approval)?.text("status") != "CANCELLED" { return false }
+        .Ready => if a.text("status") != "CANCELLED" { return false }
+        .Leased | .Review => if a.text("status") != "REVIEW" || a.child("receipt").ordered() != c.action.child("receipt").ordered() { return false }
+        .Succeeded => if a.ordered() != c.action.ordered() { return false }
+        _ => return false
+    }
+    if !t.all("jit").is_empty() { return false }
+    if c.access.has("pending_approval_request_id") &&
+        t.get("approval",c.access.text("pending_approval_request_id"))?.text("status") != "CANCELLED" { return false }
+    let retry = field("order_work_item_id",c.order)
+    retry.number("expected_version",w.num("version"))
+    retry.set("reason","Confirm the handoff")
+    if !refused_command(mut t,.CancelServiceOrder,retry,409) ||
+        !refused_command(mut t,.CreateAgentExecution,field("work_item_id",c.order),409) { return false }
+    t.who = Principal { tenant:"acme",role:.Operator,actor:"technician" }
+    let retry_access = try support_for_order(mut t,c.order)
+    if !(retry_access is .Err(f) && f.status == 409 && f.message == "active work required") { return false }
+    t.who = Principal { tenant:"acme",role:.Worker,actor:"bot" }
+    if commit_test(mut t,.ClaimAgentAction,c.pins)?.flag("has_action") || reserve_next(mut t,c.order)?.text("action") != "idle" { return false }
+    if c.action.text("status") == "LEASED" {
+        if !commit_test(mut t,.HeartbeatAgentAction,c.lease)?.flag("cancel_requested") ||
+            !refused_command(mut t,.ReportAgentAction,recovery_evidence(c.lease,""),409) { return false }
+    }
+    if a.text("status") == "REVIEW" {
+        t.who = Principal { tenant:"acme",role:.Admin,actor:"independent" }
+        let evidence = recovery_evidence(c.lease.only("agent_action_id"),"")
+        evidence.number("expected_version",a.num("version"))
+        evidence.set("reason","Confirmed by the provider")
+        if commit_test(mut t,.ReconcileAgentAction,evidence)?.child("action").text("status") != "SUCCEEDED" { return false }
+    }
+    true
+}
+
+test "a cancellation hold stops an execution and its grant before the order settles" {
+    let t = agent_fixture()?
+    let c = automate_order(mut t,.Ready,false)?
+    assert t.get("jit","technician")?.text("work_item_id") == c.order
+    hold_automation(mut t,c,false)?
+    assert t.get("execution",c.execution)?.text("status") == "CANCELLED"
+    assert held_automation(mut t,c,false)?
+}
+
+test "the encrypted journal preserves both cancellation holds and independent evidence" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("order-hold")?
+        defer dir.close_quiet()
+        for assessment in [false,true] {
+            for phase in OrderActionStage.values() {
+                let t = agent_fixture()?
+                let c = automate_order(mut t,phase,false)?
+                hold_automation(mut t,c,assessment)?
+                let s = transport_fixture(dir.join("order-$assessment-${std.text.show(phase)}")?)?
+                let sequence = t.seq()
+                flush_segment_fixture(s.path,t.data)?
+                t.data = reopen_segment_fixture(s.path,.Complete)?
+                assert t.seq() == sequence && test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+                assert held_automation(mut t,c,assessment)?
+            }
+        }
+    }
+}
+
+test "a final in-flight result can settle during assessment and reverse only once after cancellation" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,1)?.require("id")?
+    let provider = reserve_next(mut t,id)?
+    let w = work_by_ref(t,id)?
+    let lines = w.read<Vec<OrderLine>>("order_items")?
+    order_move_to(mut t,mut w,.AssessingCancellation,"Review in-flight result")?
+    let _ = save_order(mut t,w,lines)?
+    accept_reference(mut t,provider,"installed")?
+    let held = work_by_ref(t,id)?
+    assert lifecycle(held)?.state == .AssessingCancellation
+    assert reserve_next(mut t,id)?.text("action") == "idle"
+    let recorded = held.read<Vec<OrderLine>>("order_items")?
+    assert recorded[0].item_state == .Completed && t.all("order_step").len() == 1
+    order_move_to(mut t,mut held,.PendingCancellation,"Undo the confirmed work")?
+    let _ = save_order(mut t,held,recorded)?
+    let undo = reserve_next(mut t,id)?
+    assert undo.child("payload").text("reverses") == provider.require("operation_id")?
+    accept_reference(mut t,undo,"restored")?
+    assert lifecycle(work_by_ref(t,id)?)?.state == .Cancelled
+    assert reserve_next(mut t,id)?.text("action") == "idle" && t.all("order_step").len() == 2
+}
