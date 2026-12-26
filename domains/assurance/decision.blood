@@ -1,0 +1,78 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum ActionGate {
+    Disabled, MonitoringChanged, SignOffChanged, SubscriptionRequired, PolicyChanged,
+    ImpactReview, UnderReview, OutsidePolicy, Verifying, AgreementReview, NoSupport,
+    Assessed, Restored, ReviewRequired
+}
+
+@derive(std.Json)
+priv struct ImpactPaths {
+    priv resources: Vec<str> = []
+    priv direct: bool = false
+}
+
+priv struct ActionPlan {
+    priv gate: ActionGate
+    priv paths: ImpactPaths = ImpactPaths {}
+    priv create: bool = false
+    priv notify: bool = false
+    priv coverage: Option<AgreementCoverage> = .None
+}
+
+priv fn action_paths(map: ServiceAssessment,id: str) -> ImpactPaths fails { Fault } {
+    let paths = ImpactPaths {}
+    let landing = map.report.nodes.get_view(id) ?? fail denied()
+    if landing.root_candidates.is_empty() { fail conflict("no confirmed cause") }
+    for root in landing.root_candidates {
+        let node = map.records.get_view(root) ?? fail denied()
+        if node.kind == .Resource { paths.resources.push(root.clone()) }
+        else { paths.direct = true }
+    }
+    paths.resources.sort()
+    paths
+}
+
+priv fn response_gate(status: ImpactStatus,review: Option<ImpactReview>,impairment: bool) -> ActionGate {
+    if status == .Verifying { return .Verifying }
+    if status == .Recovered { return .Restored }
+    if demand_review(status) { return .ImpactReview }
+    if review is .Some(choice) && choice != .ReportedToSupplier { return .UnderReview }
+    if status == .Impaired && !impairment { return .OutsidePolicy }
+    .Assessed
+}
+
+priv fn plan_service_action(t: Tx,map: ServiceAssessment,profile: Doc,settings: Doc,episode: Doc,previous: Doc)
+    -> ActionPlan fails { Fault } {
+    if !settings.flag("enabled") { return ActionPlan { gate:.Disabled } }
+    let policy = settings.read<ServiceActionPolicy>("policy")?
+    let status = episode.read<ImpactStatus>("status")?
+    let review: Option<ImpactReview> = if episode.has("review") {
+        .Some(episode.child("review").read<ImpactReview>("decision")?)
+    } else { .None }
+    let gate = response_gate(status,review,policy.include_impairment)
+    if !(gate is .Assessed | .Restored) { return ActionPlan { gate } }
+    if gate == .Restored && !previous.has("notice_id") { return ActionPlan { gate } }
+    if !profile.flag("enabled") || settings.num("response_version") != profile.num("version") {
+        return ActionPlan { gate:.MonitoringChanged }
+    }
+    let id = profile.require("service_id")?
+    let current = action_basis(t,map,id) ?? return ActionPlan { gate:.SignOffChanged }
+    if current != settings.read<ActionBasis>("basis")? { return ActionPlan { gate:.SignOffChanged } }
+    if !purchase_permits_response(t,settings,policy.require_subscription)? { return ActionPlan { gate:.SubscriptionRequired } }
+    if gate == .Restored && previous.num("notice_policy_version") != settings.num("version") {
+        return ActionPlan { gate:.PolicyChanged }
+    }
+    let paths = if gate == .Restored { previous.read<ImpactPaths>("notice_paths")? } else { action_paths(map,id)? }
+    let path = AgreementPath { site_id:profile.require("site_id")?,service_id:id }
+    let coverage = affected_coverage(t,path,paths.resources,policy.duty,t.now,paths.direct)?
+    let decision = coverage.decision
+    let verdict = if decision.requires_review { ActionGate.AgreementReview } else if !decision.support_eligible {
+        ActionGate.NoSupport
+    } else { gate }
+    let create = gate == .Assessed && policy.create_cases && decision.automatic_case_allowed
+    let notify = policy.publish_notices && decision.notification_allowed
+    ActionPlan { gate:verdict,paths,create,notify,coverage:.Some(coverage) }
+}

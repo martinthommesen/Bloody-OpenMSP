@@ -1,0 +1,94 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum ServiceNoticeKind { Outage, Impaired, Restored }
+
+priv fn publish_service_notice(mut t: Tx,episode: Doc,status: ImpactStatus) -> str fails { Fault } {
+    let notice = episode.only("site_id service_id")
+    let service = t.get("service_delivery",episode.require("service_id")?)?
+    notice.set("service_name",service.require("name")?)
+    let kind = match status {
+        .Outage => ServiceNoticeKind.Outage
+        .Impaired => ServiceNoticeKind.Impaired
+        .Recovered => ServiceNoticeKind.Restored
+        _ => fail conflict("verify impact before issuing a service notice")
+    }
+    notice.put("kind",kind)
+    t.add("service_notice",notice).require("id")?
+}
+
+priv fn record_service_action(mut t: Tx,id: str,row: Doc,before: Doc) {
+    if before.ordered() == row.ordered() { return }
+    let saved = t.save("service_action",id,row)
+    let event = field("impact_id",id)
+    event.put("action",saved)
+    let _ = t.add("service_action_event",event)
+}
+
+priv fn execute_service_action(mut t: Tx,episode: Doc,settings: Doc,plan: ActionPlan,mut row: Doc) fails { Fault } {
+    let status = episode.read<ImpactStatus>("status")?
+    let restoring = status == .Recovered
+    let issue = plan.notify && !row.has(if restoring { "restored_notice_id" } else { "notice_id" })
+    let open = plan.create && !row.has("case_id")
+    if !issue && !open { return }
+    let .Some(coverage) = plan.coverage else { fail denied() }
+    if open { row.set("case_id",staff_case(mut t,episode,settings,coverage)?) }
+    if issue {
+        let id = publish_service_notice(mut t,episode,status)?
+        if restoring { row.set("restored_notice_id",id) }
+        else {
+            row.set("notice_id",id)
+            row.put("notice_paths",plan.paths)
+            row.number("notice_policy_version",settings.read<u64>("version")?)
+        }
+    }
+    let record = field("impact_id",episode.require("id")?)
+    record.number("impact_version",episode.read<u64>("version")?)
+    record.number("policy_version",settings.read<u64>("version")?)
+    record.toggle("created_case",open)
+    record.toggle("published_notice",issue)
+    record.put("decision",coverage.decision)
+    let _ = t.add("action_authority",record)
+}
+
+/// The monitor must retain its reading even when downstream work needs
+/// intervention. Commit the case, clocks and notification together or
+/// discard the provisional writes and leave a visible review decision.
+priv fn apply_service_actions(mut t: Tx,map: ServiceAssessment,profile: Doc,episode: Doc) fails { Fault } {
+    let service = profile.require("service_id")?
+    let settings = t.get("service_action_policy",service) ?? return
+    let id = episode.require("id")?
+    let previous = t.get("service_action",id) ?? Doc {}
+    if !settings.flag("enabled") && !previous.has("id") { return }
+    let status = episode.read<ImpactStatus>("status")?
+    let row = previous.clone()
+    row.merge(episode,"site_id service_id status")
+    row.set("impact_id",id)
+    row.number("policy_version",settings.read<u64>("version")?)
+    row.number("impact_version",episode.read<u64>("version")?)
+    let plan = plan_service_action(t,map,profile,settings,episode,previous) ?? ActionPlan { gate:.ReviewRequired }
+    row.put("gate",plan.gate)
+    row.toggle("case_allowed",plan.create)
+    row.toggle("notice_allowed",plan.notify)
+    if status == .Recovered && row.has("case_id") {
+        let staged = t.clone()
+        if (try restore_case(mut staged,row.require("case_id")?)).is_ok() { t = staged }
+        else {
+            row.put("gate",ActionGate.ReviewRequired)
+            row.toggle("closure_pending",true)
+            record_service_action(mut t,id,row,previous)
+            return
+        }
+    }
+    if (plan.create && !row.has("case_id")) ||
+        (plan.notify && !row.has(if status == .Recovered { "restored_notice_id" } else { "notice_id" })) {
+        let staged = t.clone()
+        let result = row.clone()
+        if (try execute_service_action(mut staged,episode,settings,plan,mut result)).is_ok() {
+            t = staged
+            row = result
+        } else { row.put("gate",ActionGate.ReviewRequired) }
+    }
+    record_service_action(mut t,id,row,previous)
+}
