@@ -12,6 +12,16 @@ Open **Services**, then the site and delivery. **Requirements** shows how many m
 
 Open **Signals and history** for a direct monitor, or **View unit** for linked equipment. **Possible causes** identifies the inputs contributing to the current assessment. **Shared dependencies** identifies common points across paths, including dependencies used by healthy branches. A suspended site has no link. **Unknown** calls for evidence. Check the source and freshness before treating a signal as failed or recovered.
 
+## Review a definition before applying it
+
+1. Open **Services**, choose a site and select **New service**. For a supporting component, choose **Resources** and **New resource**. To revise an existing definition, open it and choose **Edit definition**. Change a shared inlet through the [sharing agreement](sharing.md).
+2. Give it a recognizable name, a stable code and a category. Search for an available local monitoring signal or installed unit. A service can have a direct signal. Only a resource can bind an installed unit.
+3. Add a requirement for each condition the service needs. For example, select two carrier links and set **Minimum available** to 1. Add a separate group for power. Every group must meet its minimum. Remove and recreate a group to refresh a changed input.
+4. Choose **Preview change**. Compare current and projected health, check affected deliveries and identify any active monitoring settings. **Continue editing** keeps the draft in the form. Previewing writes nothing.
+5. Choose **Apply definition**. Reread the service and collect fresh evidence. Review [impact tracking](impacts.md) and signed support arrangements after changing a dependency.
+
+The workspace uses [PreviewServiceChange](reference/service-map.md#previewservicechange) before every write. The actor, definition, affected deliveries, monitoring settings and projected health must still match at commit. The preview lasts 15 minutes. An unrelated record update need not interrupt a valid review. For scripted changes you can commit a versioned definition directly or include both review fields to require the same check.
+
 ## Try a monitored cold room
 
 Start from [a disposable local store](../README.md#try-a-private-local-database) through `CreateTenant`. Run the example in the same shell with `jq` installed. The local owner is the synthetic collector named `local`. The commands register a room, link a storage delivery to it and record four degrees Celsius. The one-second pause puts the sample strictly after both definitions.

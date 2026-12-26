@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Map a service](../service-map.md) · [Read a dependency assessment](../topology.md)
 
-Owners, administrators and operators manage an active company’s map. The handler narrows the `staff` route to those roles. Clients and requesters can see delivery summaries at a named active site with `VIEW`. No operation grants access to another company. Every write requires an `idempotency_key`.
+Owners, administrators and operators manage an active company’s map. The handler narrows the `staff` route to those roles. Clients and requesters can see delivery summaries at a named active site with `VIEW`. No operation grants access to another company. Every write requires an `idempotency_key`. Register and update commands accept `reviewed_at` and `review_token` together to require a current [preview](#previewservicechange).
 
 ## RegisterServiceResource
 
@@ -63,3 +63,15 @@ Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned n
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` and `node_id` as a provider owner, company administrator or operator. Returns `topology` with one `as_of` time, the selected `node`, its `result`, the evidence `basis` and `links` indexed by node ID. The response covers direct requirements, shared dependencies, possible causes and dependent services. A suspended site has no followable link. Use the service and resource lists to locate nodes.
+
+## GetServiceInputs
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Send `site_id` and optionally the current `node_id` when editing. Returns other active company nodes, plus up to 50 available site monitors and assets per kind. Use `search` to narrow these two lists. Include a selected `monitor_id` or `asset_id` to retain an eligible choice across searches. Check `more_monitors` and `more_assets`.
+
+## PreviewServiceChange
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Send `kind` (`RESOURCE` or `SERVICE`) and `definition` with exactly the fields of one register or update command. Keep request metadata on the outer request. Returns the projected status, affected deliveries, monitoring state, `reviewed_at` and `review_token`. To commit, send the original definition fields to the matching write with both review fields and a fresh idempotency key. Refresh the preview after a conflict or after 15 minutes.
