@@ -14,6 +14,8 @@ Open **Signals and history** for a direct monitor, or **View unit** for linked e
 
 ## Forecast a loss
 
+Open **Services** and choose **Loss forecast**. Alternatively, choose **Forecast loss** on a resource or delivery. Add inputs one by one across sites, then compare live and projected outcomes. Use **Remove** to test an alternative plan. The selection is in the page link. **Recalculate** reloads the inputs using current signals and permissions.
+
 Before taking equipment out of service, call [ForecastServiceImpact](reference/service-map.md#forecastserviceimpact) as an operator, administrator or owner. Select all the inputs that may go offline together. For example, compare the result for one carrier with the result for both paths.
 
 ```json
