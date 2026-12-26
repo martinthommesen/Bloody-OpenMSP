@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DispatchChoiceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderMoment { Open, Acknowledged, Running, MailPending, Held, Waiting, Finished, Stopping, Delivered, Partial, Unchanged }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DispatchChoiceCase {
+    priv change: OrderMoment = .Open
+    priv vpn: bool = false
+    priv mail: bool = false
+    priv revised: bool = false
+    priv retired: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DispatchChoiceStep { Vpn, Mail, Revised, Retired, Edit(OrderMoment) }
+
+impl verify.Named<DispatchChoiceStep> for DispatchChoiceModel {
+    fn action_name(_m: Self,a: DispatchChoiceStep) -> str { std.text.show(a) }
+}
+
+priv fn dispatch_choice(s: DispatchChoiceCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let lines = order_across_providers(mut t)?.read<Vec<OrderLine>>("order_items")?
+    let vpn = lines[0].plan.connector_binding_id
+    let mail = lines[2].plan.connector_binding_id
+    let allowed: Vec<str> = []
+    if s.vpn { allowed.push(vpn.clone()) }
+    if s.mail { allowed.push(mail.clone()) }
+    if s.revised {
+        let binding = t.get("binding",vpn)?
+        edit_order_binding(mut t,binding,.Metadata)?
+    }
+    if s.retired {
+        let binding = t.get("binding",mail)?
+        edit_order_binding(mut t,binding,.Disabled)?
+    }
+    let drift = s.revised || s.retired
+    let state = WorkStatus.InProgress
+    let expected = OrderIntent.Idle
+    match s.change {
+        .Held => state = .Held
+        .Open | .Acknowledged | .Running => {
+            if s.change == .Open { state = .Open }
+            if s.change == .Acknowledged { state = .Acknowledged }
+            if drift { expected = if s.change == .Running { .Cancel } else { .Reject } }
+            else if s.vpn { expected = .Apply(0) }
+        }
+        .Waiting => {
+            lines[0].item_state = .Review
+            if !drift {
+                let .Err(problem) = try order_intent(t,state,lines,allowed) else { return false }
+                return problem.status == 409
+            }
+            expected = .Cancel
+        }
+        .MailPending => {
+            lines[0].item_state = .Completed
+            lines[1].item_state = .Completed
+            if s.retired { expected = .Cancel }
+            else if s.mail { expected = .Apply(2) }
+        }
+        .Finished => {
+            for line in mut lines { line.item_state = .Completed }
+            expected = .Settle
+        }
+        .Stopping => {
+            state = .PendingCancellation
+            expected = .Settle
+        }
+        .Delivered | .Partial | .Unchanged => {
+            state = .PendingCancellation
+            for line in mut lines { line.item_state = .Completed }
+            if s.change == .Partial { lines[2].item_state = .Partial }
+            if s.change == .Unchanged {
+                lines[2].order_action = .NoChange
+                if s.revised { expected = .ReviewReversal(1) }
+                else if s.vpn { expected = .Reverse(1) }
+            } else {
+                if s.retired { expected = .ReviewReversal(2) }
+                else if s.mail { expected = .Reverse(2) }
+            }
+        }
+    }
+    order_intent(t,state,lines,allowed)? == expected
+}
+
+impl verify.Model<DispatchChoiceCase,DispatchChoiceStep> for DispatchChoiceModel {
+    fn init(_m: Self,mut out: Vec<DispatchChoiceCase>) { out.push(DispatchChoiceCase {}) }
+    fn actions(_m: Self,_s: DispatchChoiceCase,mut out: Vec<DispatchChoiceStep>) {
+        out.push(.Vpn)
+        out.push(.Mail)
+        out.push(.Revised)
+        out.push(.Retired)
+        for change in OrderMoment.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: DispatchChoiceCase,a: DispatchChoiceStep) -> Option<DispatchChoiceCase> {
+        let next = s
+        match a {
+            .Vpn => next.vpn = !s.vpn
+            .Mail => next.mail = !s.mail
+            .Revised => next.revised = !s.revised
+            .Retired => next.retired = !s.retired
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DispatchChoiceCase,mut errors: Vec<verify.FailureId>) {
+        if !(dispatch_choice(s) ?? false) { errors.push(verify.FailureId.invariant("DispatchChoice",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: order dispatch considers every pending provider and reverses only changed services" {
+    let spec = verify.spec<DispatchChoiceModel,DispatchChoiceCase,DispatchChoiceStep>(DispatchChoiceModel {})
+    let run = spec.try_explore(.{ name:"DispatchChoice",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 176 && run.space.generated_edges() == 2640
+}
