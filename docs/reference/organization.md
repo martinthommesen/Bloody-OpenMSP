@@ -134,7 +134,7 @@ Provider owners, local operators and assigned provider operators can check their
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Use the current `policy_token` from [GetSupportAccess](#getsupportaccess), an active `verified_work_item_id`, a `justification`, a positive `duration_seconds` within the limit and a new `idempotency_key`. The internal ID or display key can use up to 128 UTF-8 bytes. The justification can use up to 1,000 UTF-8 bytes. Surrounding spaces count in both fields before trimming. The protected reason must still fit after the service replaces private values. Remove personal data and shorten the field named in a 400 response. No text is truncated.
+Use the current `policy_token` from [GetSupportAccess](#getsupportaccess), an active `verified_work_item_id`, a `justification`, a positive `duration_seconds` within the limit and a new `idempotency_key`. The internal ID or display key can use up to 128 UTF-8 bytes. The justification can use up to 1,000 UTF-8 bytes. Surrounding spaces count in both fields before trimming. The reason must still fit after the service replaces each token containing `@` with `[redacted]`. Access requests never look up a profile for those tokens. Remove personal data and shorten the field named in a 400 response. No text is truncated.
 
 One role can have one current request. Read `state` and `expires_at` to distinguish a review deadline from the end of an active lease. A pending response includes `pending_approval_request_id` for an [independent decision](automation.md#decideapprovalrequest). Check the current state after a conflict.
 
