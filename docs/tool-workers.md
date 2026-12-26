@@ -2,6 +2,8 @@
 
 The [action policy](actions.md) decides what may run. A deployment profile controls where it can run. A tenant record cannot supply an arbitrary network address. A local lookup needs no peer. A remote action stays ready until a worker advertises the exact binding and version or the dispatch window closes.
 
+For `service.changeProfile`, require the [verified before and after profiles](managed-changes.md#check-the-result) and a new supplier revision. Confirm recovery independently.
+
 A trusted verifier may return [incident evidence](recovery.md#interpret-evidence) inside the typed receipt. Only a reviewed recovery request accepts this extension.
 
 For an isolated execution zone, follow the [edge setup](edge.md). The provider contract is the same on both planes.

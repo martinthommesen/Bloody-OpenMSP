@@ -1,0 +1,91 @@
+namespace openmsp
+
+/// Check what actually crosses the supplier boundary with an independent
+/// Blood MCP receiver. The second revision models a lost reply after apply.
+priv fn profile_confirmation(request: Doc,input: ActionInput) -> ToolReceipt fails { Fault } {
+    let id = request.require("id")?
+    let params = request.child("params")
+    let trace = params.child("_meta").child("openmsp/action")
+    if trace.text("agent_action_id") != id || trace.text("tenant_id") != "acme" ||
+        trace.text("payload_digest") != digest(params.child("arguments").ordered()) ||
+        input.target_uris.len() != 1 || input.target_uris[0] != PROFILE_TARGET ||
+        !among(input.expected_revision,"rev-19 lost-19") || input.recover_incident_version.is_some() ||
+        input.parameters.text("from_profile") != "standard" || input.parameters.text("to_profile") != "reserve" { fail denied() }
+    let observed = ProfileConfirmation {
+        target_uri:PROFILE_TARGET,previous_profile:"standard",previous_revision:input.expected_revision.clone(),
+        profile:"reserve",revision:"rev-20"
+    }
+    ToolReceipt { agent_action_id:id,outcome:.Succeeded,evidence_reference:"supplier/change/54",profile:.Some(observed) }
+}
+
+priv fn enrolled_profile_worker(s: Server,client: openmsp.transport.Endpoint,lost: bool) -> Worker
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault,bsqlite.Error } {
+    let peer = WorkerPeer {
+        id:"profiles",kind:.Tool,path:"/tools",secret_ref_uri:"openbao://tenants/acme/actions",
+        credential_env:"OPENMSP_WORKER_KEY_ORDERS",client:client.clone()
+    }
+    let t = trial_tx()
+    t.now = wall_seconds() - 2
+    let proposal = profile_scene(mut t,600,peer.url()?)?
+    if lost {
+        let payload = proposal.child("tool_input")
+        payload.set("expected_revision","lost-19")
+        proposal.put("tool_input",payload)
+    }
+    peer.id = proposal.require("connector_binding_id")?
+    let _ = approved_profile(mut t,proposal)?
+    let policy = t.settings()?.only("default_autonomy_tier autonomy_governance")
+    policy.number("expected_version",1)
+    let _ = test_owner(s,.UpdateTenant,policy)?
+    let key = std.crypto.SipKey.random() ?? fail conflict("test entropy")
+    let db = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move db)
+    write_partition(mut db,s.secret,t.tenant,t.data)?
+    let profile = WorkerProfile { tenant_id:"acme",actor:"dispatcher",peers:[peer],timers:false,orders:false }
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile }
+}
+
+priv fn deliver_profile(w: Worker,lost: bool) -> bool needs {
+    std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Poll,openmsp.transport.NativeTls
+} {
+    provide { TestWorkerKeys,SecureChannel } {
+        let result = run_cycle(w) ?? return false
+        result.tool_calls == 1 && result.tool_failures == 0 && result.reviewed_later == (if lost { 1u64 } else { 0u64 }) &&
+            result.unavailable_tools == 0
+    }
+}
+
+test "a post-quantum supplier confirms the exact profile and a lost reply never triggers another dispatch" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls,ToolReceiver } {
+        for lost in [false,true] {
+            let dir = std.r#test.TempDir.with_prefix("profile-worker")?
+            defer dir.close_quiet()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+            let s = transport_fixture(dir.join("profiles.db")?)?
+            let w = enrolled_profile_worker(s,client,lost)?
+            let ok = scope {
+                let task = fork { deliver_profile(w,lost) }
+                let received = (try openmsp.transport.accept_for_test(dir.path(),listener,1)).is_ok()
+                match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                    .Ok(value) => value && received
+                    .Err { .. } => false
+                }
+            }
+            let row = tool_status(s)?
+            assert ok && !row.ordered().contains(PROVIDER_TEST_KEY)
+            if lost {
+                assert row.text("status") == "REVIEW" && row.child("receipt").text("outcome") == "UNKNOWN"
+            } else {
+                assert row.text("status") == "SUCCEEDED"
+                assert row.child("receipt").child("profile").text("revision") == "rev-20"
+            }
+            provide { TestWorkerKeys,SecureChannel } {
+                let again = run_cycle(w)?
+                assert again.tool_calls == 0
+            }
+            assert tool_status(s)?.num("version") == row.num("version")
+        }
+    }
+}

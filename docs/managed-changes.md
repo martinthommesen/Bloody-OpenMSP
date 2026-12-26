@@ -1,0 +1,62 @@
+# Change a supplier profile
+
+A branch needs its backup circuit switched to a higher service tier. A cold store needs its controller on reserve power. In both cases a supplier owns the implementation. OpenMSP sends one named transition to one approved target and records the result. It never sends an arbitrary command or an entire ticket.
+
+Use a synthetic controller for the first run. The supplier must compare its current profile and revision with the approved values before applying anything. It must deduplicate on the action ID, keep the result available for investigation and support a read independent of the write. A successful write alone cannot establish customer recovery.
+
+## Define the permitted change
+
+1. Register the target's monitor and link it to a [resource or service](service-map.md) at the site. A service can use a controller directly. The review includes that service and every service that relies on it. Check every service that depends on it, including standby paths. Obtain [customer sign-off](readiness.md) at the affected sites. Check the freshness and ownership of the observation.
+2. Under **Integrations**, register a `managed.service` connector with one or more exact permitted targets. Choose `service.changeProfile`. Enter one target, original profile and destination profile per line, separated by spaces. A binding can allow up to 512 distinct transitions. Each target needs at least one. Configure the [worker peer](tool-workers.md) independently and pin the same destination, binding version and secret reference.
+3. Choose an internal incident or a scheduled or in-progress change. Use `MSP_INTERNAL` and set `primary_resource_uri` to the target. A monitored service case instead needs a verified dependency on the resource. For a change, set both `planned_start_at` and `planned_end_at`. Approval, claim and lease renewal require the open window. A lease ends no later than the window's exclusive end.
+
+For a typed connector request, supply this `action_scope` alongside the [binding fields](integrations.md).
+
+```json
+{
+  "tools": ["service.changeProfile"],
+  "target_uris": ["sid:device:probe-room"],
+  "profile_transitions": [
+    {"target_uri": "sid:device:probe-room", "from_profile": "standard", "to_profile": "reserve"},
+    {"target_uri": "sid:device:probe-room", "from_profile": "reserve", "to_profile": "standard"}
+  ]
+}
+```
+
+## Submit for approval
+
+Start a [ticket execution](actions.md). On the worker proposal set `mcp_tool_name` to `service.changeProfile`, choose the matching `connector_binding_id` and supply this `tool_input`.
+
+```json
+{
+  "target_uris": ["sid:device:probe-room"],
+  "expected_revision": "rev-19",
+  "parameters": {"from_profile": "standard", "to_profile": "reserve"}
+}
+```
+
+Check the destination, version, resource, transition and affected services before voting. The proposal always requires an independent reviewer. Tenant policy can require more signers or deny it entirely. The impact summary counts monitored inputs, affected services and shared links. A signed fingerprint binds those results to the work revision, service dependencies, customer sign-offs and current health. Review a fresh proposal after a material change. Decline a wrong transition and start again.
+
+The dispatcher checks authority when claiming and again before submitting. A closed window, revoked approval or changed dependency prevents a new send. The supplier receives the reviewed arguments and the [MCP request identity](tool-workers.md). It has no need for staff notes, unrelated customers or a worker lease.
+
+## Check the result
+
+For success, return the matching action ID, `SUCCEEDED`, a durable `evidence_reference` and this `profile` object in the tool receipt.
+
+```json
+{
+  "target_uri": "sid:device:probe-room",
+  "previous_profile": "standard",
+  "previous_revision": "rev-19",
+  "profile": "reserve",
+  "revision": "rev-20"
+}
+```
+
+The new revision must differ. A timeout, missing proof or contradictory confirmation leaves the action in `REVIEW`. Stop automatic retries. Check the supplier log and read back the target. An independent administrator can [reconcile the action](reference/automation.md#reconcileagentaction) with its current version, a reason and the verified receipt. Record `FAILED` only when the supplier has confirmed failure. Record a missing reply as unknown until that decision is possible.
+
+A pending, dispatchable, leased or unresolved request holds the target across tickets. A succeeded change consumes its starting revision. To return to `standard`, confirm `reserve` at `rev-20` and obtain fresh approval for the second permitted transition. Verify customer recovery separately using [current readings](impacts.md).
+
+## Verify the boundary
+
+Run `blood test tests/profiles tests/state/profiles tests/state/agent_policy.blood tests/tools --engine native`. The [receiver](../tests/profiles/transport.blood) uses a loopback post-quantum TLS connection and a separate Blood MCP session. The [finite models](../tests/state/profiles/) cover scope, expiry, restart, approval, reauthorization and evidence. This scenario exercises the OpenMSP contract. Live supplier APIs, equipment behavior, atomic conditional writes and physical rollback require validation with each supplier.

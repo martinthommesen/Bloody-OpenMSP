@@ -1,5 +1,7 @@
 # Authorize an agent action
 
+For a supervised supplier transition, start with [Change a supplier profile](managed-changes.md).
+
 An execution gathers evidence for one ticket. A worker proposes a tool, a typed input and an optional confidence. OpenMSP decides whether to refuse, wait for a person or allow automatic dispatch. A vote never carries a worker credential. A single durable action moves from review to one tenant-bound worker or edge zone.
 
 A tool can resolve its incident only through a [reviewed recovery](recovery.md) that pins the current work and alarms.
