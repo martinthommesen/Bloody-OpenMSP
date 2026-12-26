@@ -6,12 +6,12 @@ Use [site orders](reference/site-orders.md) for work that purchases a plan. [Ord
 
 ## Prepare the offer as the provider
 
-Use [a fresh private store](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
+Before writing, choose a [fresh private store and key](../README.md#try-a-private-local-database) and stop the setup after creating `acme`. [Version 10](architecture.md#storage-protection) keeps the published labels and units with each purchase. This example uses synthetic data and local fulfillment. Each write needs its own key. Replace the capitalized selectors with the returned values.
 
 ```sh
 ./openmsp call RegisterSite '{"tenant_id":"acme","code":"clinic","name":"North clinic","address":"Building 12","iana_timezone":"UTC","idempotency_key":"clinic-site"}'
 ./openmsp call ConfigureSubscriptionPlan '{"tenant_id":"acme","code":"storage","name":"Cold storage monitor","currency":"NOK","unit":"room","monthly_unit_minor":2300,"activation_unit_minor":100,"idempotency_key":"storage-plan"}'
-./openmsp call ApplyBlueprint '{"key":"storage.monitor","title":"Room monitoring","json_schema":"{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"temperature\":{\"type\":\"integer\"}},\"required\":[\"room\",\"temperature\"]}","fulfillment_workflow_name":"recordInventoryWorkflow"}'
+./openmsp call ApplyBlueprint '{"key":"storage.monitor","title":"Room monitoring","json_schema":"{\"type\":\"object\",\"properties\":{\"room\":{\"type\":\"string\"},\"temperature\":{\"type\":\"integer\",\"title\":\"Temperature in °C\"}},\"required\":[\"room\",\"temperature\"]}","fulfillment_workflow_name":"recordInventoryWorkflow"}'
 ./openmsp call ListSiteOfferings '{"tenant_id":"acme","site_id":"SITE","view":"CATALOG"}'
 ```
 
