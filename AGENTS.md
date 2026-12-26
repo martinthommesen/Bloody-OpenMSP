@@ -74,7 +74,7 @@ Use `blood map --outline --all domains/work.blood` and `blood show --callers ope
 
 Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain how to select a fresh store after incompatible persistence changes. Never silently reset a store.
 
-Install the [native prerequisites](docs/transport.md#dependencies). Run the affected tests first, then the complete gates from the package root.
+Use the [contributor guide](docs/development.md) for Linux, macOS and Windows prerequisites, shell syntax and output paths. Keep LF line endings. Check all three native CI jobs for platform changes. Run the affected tests first, then the complete gates from the package root.
 
 ```sh
 blood check

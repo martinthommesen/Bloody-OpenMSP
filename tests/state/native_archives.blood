@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReleaseFixture { Ready, BadHash, Oversize, NoCompiler, NoDeveloperTool, NoStore, FakeCompiler }
+
+priv struct ReleaseModel {
+    priv accepted: Set<ReleaseFixture>
+}
+
+impl verify.Named<ReleaseFixture> for ReleaseModel {
+    fn action_name(_m: Self,a: ReleaseFixture) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ReleaseFixture,ReleaseFixture> for ReleaseModel {
+    fn init(_m: Self,mut out: Vec<ReleaseFixture>) { out.push(.Ready) }
+    fn actions(_m: Self,_s: ReleaseFixture,mut out: Vec<ReleaseFixture>) {
+        for layout in ReleaseFixture.values() { out.push(layout) }
+    }
+    fn step(_m: Self,_s: ReleaseFixture,a: ReleaseFixture) -> Option<ReleaseFixture> { .Some(a) }
+    fn check(m: Self,s: ReleaseFixture,mut errors: Vec<verify.FailureId>) {
+        if m.accepted.contains(s) != (s == .Ready) {
+            errors.push(verify.FailureId.invariant("NativeArchive",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+// Only the reviewed local checksum, expansion and file checks can run here.
+// The network, compiler and PATH selection steps stay outside the boundary.
+priv fn reviewed_guard(workflow: str,guide: str,start: str,end: str,hash: str) -> str fails { Fault } {
+    let marker = std.text.split_once(workflow,start) ?? fail missing("archive guard start")
+    let stop = std.text.split_once(marker.after,end) ?? fail missing("archive guard end")
+    let script = start.clone()
+    script.push(stop.before)
+    if digest(script) != hash || !guide.contains(script) { fail conflict("review the native setup and update both copies") }
+    script
+}
+
+priv fn unix_release(root: str,s: ReleaseFixture,guard: str) -> bool needs { std.sys.Process } fails { Fault } {
+    let script = r#"set -euo pipefail
+umask 077
+archive=sample.tar.gz
+tar -czf "$archive" -C sample .
+"#
+    let rules = guard.clone()
+    if s != .BadHash {
+        rules = rules.replace("f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355",
+            r#"$(shasum -a 256 "$archive" | cut -d' ' -f1)"#)
+    }
+    if s == .Oversize { rules = rules.replace("301989888","1") }
+    script.push(rules)
+    setup_command("bash",["--noprofile","--norc","-c",script],root)?
+}
+
+priv fn windows_release(root: str,s: ReleaseFixture,guard: str) -> bool needs { std.sys.Process } fails { Fault } {
+    let script = r#"$ErrorActionPreference = 'Stop'
+try {
+    $tools = (New-Item -ItemType Directory -Path 'tools').FullName
+    $archive = Join-Path $PWD 'sample.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory((Join-Path $PWD 'sample'),$archive)
+} catch { exit 2 }
+try {
+"#
+    let rules = guard.clone()
+    if s != .BadHash {
+        rules = rules.replace("'5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc'",
+            r#"(Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash"#)
+    }
+    if s == .Oversize { rules = rules.replace("288MB","1") }
+    script.push(rules)
+    script.push(r#"
+} catch {
+    if ($_.Exception.Message -match '^(Wrong Blood archive|Oversized Blood release|Missing )') { exit 1 }
+    exit 2
+}
+exit 0"#)
+    setup_command("pwsh",["-NoProfile","-NonInteractive","-Command",script],root)?
+}
+
+priv fn inspect_release(root: str,s: ReleaseFixture,guard: str) -> bool
+    needs { std.sys.Process,std.sys.Fs } fails { Fault,std.sys.IoError } {
+    let win = std.os.windows()
+    let bin = if win { "$root/sample/bin" } else { "$root/sample" }
+    let data = if win { "$root/sample/share/blood/std-store" } else { "$root/sample/std-store" }
+    let compiler = if win { "$bin/blood.exe" } else { "$bin/blood" }
+    let dev = if win { "$bin/bdev.exe" } else { "$bin/blood-dev" }
+    std.sys.Fs.make_dir_all(bin)?
+    std.sys.Fs.make_dir_all(data)?
+    if s == .FakeCompiler { std.sys.Fs.make_dir_all(compiler)? }
+    else if s != .NoCompiler {
+        std.sys.write_text(compiler,"fixture")?
+        if !win { setup_fixture("chmod",["0700",compiler])? }
+    }
+    if s != .NoDeveloperTool {
+        std.sys.write_text(dev,"fixture")?
+        if !win { setup_fixture("chmod",["0700",dev])? }
+    }
+    if s != .NoStore { std.sys.write_text("$data/sysroot.k2","fixture")? }
+    if win { windows_release(root,s,guard)? } else { unix_release(root,s,guard)? }
+}
+
+test "model: the native release gate admits only a complete, bounded and verified archive" {
+    provide { std.sys.Host } {
+        let workflow = std.sys.Fs.read_text(".github/workflows/blood.yml")?.replace("\n          ","\n")
+        let guide = std.sys.Fs.read_text("docs/development.md")?
+        let unix = reviewed_guard(workflow,guide,r#"echo "f211878"#,"\n)\nssl=",
+            "5d76bbb428b13d2823ab993b851e0202d9b77f0cdc0cd3d34aef2ef7862a5852")?
+        let win = reviewed_guard(workflow,guide,"if ((Get-FileHash","\n$$ssl =",
+            "8eb861230a0789dff3659e63119b8563f9b209e29b1afcdda3b44f4e927027da")?
+        let guard = if std.os.windows() { win } else { unix }
+        let dir = std.r#test.TempDir.with_prefix("native-release")?
+        defer dir.close_quiet()
+        let accepted = Set.new<ReleaseFixture>()
+        for fixture in ReleaseFixture.values() {
+            let root = dir.join(std.text.show(fixture))?
+            if inspect_release(root,fixture,guard)? { let _ = accepted.insert(fixture) }
+        }
+        let spec = verify.spec<ReleaseModel,ReleaseFixture,ReleaseFixture>(ReleaseModel { accepted })
+        let run = spec.try_explore(.{ name:"NativeArchive",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 7 && run.space.generated_edges() == 49
+    }
+}
