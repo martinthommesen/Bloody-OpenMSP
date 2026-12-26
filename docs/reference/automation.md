@@ -56,7 +56,7 @@ Supply `agent_execution_id` and, to resume, `since_step_index`. Returns a finite
 
 Write · Access `worker` · Scope `tenant` · Retry `require_key`
 
-Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`, `deny_reasons`, `agent_action_id` and any `approval_request_id`. A retry returns the original decision. For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval-from-an-agent).
+Supply `agent_execution_id`, `mcp_tool_name`, typed `tool_input` and a fresh `idempotency_key`. Remote calls also need `connector_binding_id`. Optional `model_reported_confidence` ranges from zero to one. Check `outcome`, `deny_reasons`, `agent_action_id` and any `approval_request_id`. A retry returns the original decision. For `service.changeProfile` see [permitted inputs and approval](../managed-changes.md#submit-for-approval-from-an-agent). An exact return to the previous profile at the last confirmed revision requires a [separate staff change](../managed-changes.md#restore-a-previous-profile).
 
 ## ListApprovalRequests
 
@@ -80,7 +80,9 @@ Send `approval_request_id`, `expected_version` and `expected_payload_digest`. Fo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions` and their effective status. Filter by `agent_execution_id`, `work_item_id` (ID or display key), `status`, `execution_plane` or `mcp_tool_name`. Use `status=REVIEW` with `mcp_tool_name=service.changeProfile` for uncertain supplier changes. Check unresolved evidence before closing an incident.
+Read a page of `actions` and their effective status. Filter by `agent_action_id`, `agent_execution_id`, `work_item_id` (ID or display key), `status`, `execution_plane` or `mcp_tool_name`. Use `status=REVIEW` with `mcp_tool_name=service.changeProfile` for uncertain supplier changes. Check unresolved evidence before closing an incident.
+
+Provider staff see `restoration` on a confirmed supplier action. `AVAILABLE` means the recorded action can be used to plan a separate change. `OUTSTANDING` means another action holds the resource. `SUPERSEDED`, `CONSUMED` or `UNORDERED` indicate a later result, a spent revision or missing order evidence. `TARGET_CHANGED`, `BINDING_CHANGED` and `DIRECTION_MISSING` require a review of the monitored resource and supplier permissions. Planning a return grants no dispatch authority.
 
 ## GetAgentAction
 
@@ -160,16 +162,16 @@ Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_ver
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply a private, open change or incident in `work_item_id`. Page the enabled transitions for its monitored resource or service inputs. Optionally filter by `search`. An option identifies a possible change. Support readiness, current authority and timing are checked at preview and again on submission.
+Supply a private, open change or incident in `work_item_id`. Page the enabled transitions for its monitored resource or service inputs. Optionally filter by `search`. An option identifies a possible change. Support readiness, current authority and timing are checked at preview and again on submission. A matching return option on a separate change includes `compensation` with `source_action_id`, `source_version`, `source_work_key`, `source_execution_id` and `confirmed_revision`. These identify the prior effect for independent verification.
 
 ## PreviewSupplierChange
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `work_item_id`, `expected_version`, `connector_binding_id`, `binding_version`, `target_uri`, `from_profile`, `to_profile`, `supplier_revision` and `reason`. Inspect the exact proposal, affected scope and required votes in `review`. The preview creates no execution and sends nothing to the supplier.
+Supply `work_item_id`, `expected_version`, `connector_binding_id`, `binding_version`, `target_uri`, `from_profile`, `to_profile`, `supplier_revision` and `reason`. Inspect the exact proposal, affected scope and required votes in `review`. The preview creates no execution and sends nothing to the supplier. For a [restoration](../managed-changes.md#restore-a-previous-profile), add `compensation` containing only `source_action_id`, numeric `source_version` and a separate `evidence_reference`. Enter the verified current revision in `supplier_revision`.
 
 ## RequestSupplierChange
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Repeat the preview fields with `reviewed_at` and `review_token` from the same staff member’s review. The review lasts less than 15 minutes and expires earlier if the window closes or the evidence changes. On success use `request.agent_execution_id` to follow the single proposal. A separate reviewer must authorize dispatch.
+Repeat the preview fields, including any `compensation`, with `reviewed_at` and `review_token` from the same staff member’s review. The review lasts less than 15 minutes and expires earlier if the window closes or the evidence changes. On success use `request.agent_execution_id` to follow the single proposal. A separate reviewer must authorize dispatch.
