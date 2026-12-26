@@ -100,6 +100,7 @@ Choose a [record accessor](../kernel/document.blood) that preserves the distinct
 | --- | --- |
 | A required, nonblank label | `q.require("title")?` trims surrounding ASCII whitespace and rejects missing, blank or non-string input. |
 | An exact type | `q.read<u64>("quantity")?` rejects a quoted number, fraction or negative quantity. Validate the allowed range separately. |
+| An exact form choice | `q.named<FinanceTab>("tab")?` uses the spelling produced by `tab.name()`. Use [the choice model](../tests/state/choice_names.blood) for a new control. Keep `read` for uppercase codes and custom JSON names. |
 | A distinction between omission and JSON `null` | Test `q.has("field")` before decoding. A missing field decodes like `null` through `read` alone. |
 | A display default | `text`, `num` and `flag` can return an empty string, zero or false. `num` also accepts a string of decimal digits. Keep these defaults out of authorization decisions. |
 
