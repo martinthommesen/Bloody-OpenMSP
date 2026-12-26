@@ -6,6 +6,8 @@ Use a parallel comparison to check whether two collectors report the same servic
 
 Use a [fresh private database](../README.md#try-a-private-local-database) with a new path for this revision. Reservations now pin the capture lane in `ShadowWatch.lane` and every report records the reference mode. A store with earlier comparison records is incompatible. Keep the original store and binary together if you need its history. The application provides no migration or automatic reset.
 
+Use [Parallel runs](shadow-workspace.md) for the browser workflow. The examples below use typed commands and the same evidence and review rules.
+
 ## Choose the measurement
 
 1. Choose one active [company site](sites.md). Enroll a [native monitor](monitoring.md) with a threshold, a stable resource URI, a collector actor, a known polling interval and a policy revision.

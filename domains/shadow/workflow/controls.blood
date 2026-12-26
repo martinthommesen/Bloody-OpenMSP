@@ -1,0 +1,82 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum ComparisonPhase { Scheduled, Observing, Receiving, ReadyToSeal, AwaitingReview, Reviewed, Cancelled }
+
+@derive(Copy,std.Json)
+priv struct ComparisonPermissions {
+    priv can_cancel: bool = false
+    priv can_seal: bool = false
+    priv can_review: bool = false
+    priv can_confirm: bool = false
+}
+
+/// A read describes the action that would be accepted at that instant.
+/// Every command rechecks the same conditions in its own transaction.
+priv fn comparison_phase(t: Tx,row: Doc,plan: openmsp.shadow.Plan) -> ComparisonPhase fails { Fault } {
+    match row.read<ComparisonStatus>("status")? {
+        .Sealed => .AwaitingReview
+        .Reviewed => .Reviewed
+        .Cancelled => .Cancelled
+        .Collecting => {
+            if t.now < plan.starts_at { return .Scheduled }
+            if t.now < plan.ends_at { return .Observing }
+            if t.now < row.read<u64>("close_at")? { .Receiving } else { .ReadyToSeal }
+        }
+    }
+}
+
+priv fn require_trial_cancellation(t: Tx,row: Doc,plan: openmsp.shadow.Plan) fails { Fault } {
+    if !site_admin(t) || shadow_contributor(plan,t.who.actor) { fail denied() }
+    if !(comparison_phase(t,row,plan)? is .Scheduled | .Observing) {
+        fail conflict("only an unfinished observation window can be cancelled")
+    }
+}
+
+priv fn require_trial_seal(t: Tx,row: Doc,plan: openmsp.shadow.Plan,bounds: openmsp.shadow.Schedule) fails { Fault } {
+    if row.read<ComparisonStatus>("status")? != .Collecting { fail conflict("comparison closed") }
+    if !site_staff(t) || shadow_contributor(plan,t.who.actor) { fail denied() }
+    if t.now < bounds.close_at { fail shadow_fault(.Incomplete) }
+}
+
+priv fn require_trial_reviewer(t: Tx,row: Doc,plan: openmsp.shadow.Plan,report: Doc,outcome: openmsp.shadow.Report) fails { Fault } {
+    if !site_staff(t) || report.require("comparison_id")? != row.require("id")? || report.require("sealed_by")? == t.who.actor ||
+        row.require("opened_by")? == t.who.actor || shadow_contributor(plan,t.who.actor) { fail denied() }
+    if t.now < outcome.finalized_at { fail conflict("report time is ahead of the server clock") }
+}
+
+priv fn live_trial_scope(t: Tx,row: Doc,plan: openmsp.shadow.Plan) -> Vec<openmsp.shadow.Eligibility> fails { Fault } {
+    let site = t.get("site",plan.site_id)?
+    let epoch = row.read<u64>("collection_epoch")?
+    let current: Vec<openmsp.shadow.Eligibility> = []
+    for entity in plan.entities {
+        current.push(shadow_eligibility(t,site,epoch,entity,plan.policy.interval_secs)?)
+    }
+    current
+}
+
+priv fn require_trial_confirmation(outcome: openmsp.shadow.Report,current: Vec<openmsp.shadow.Eligibility>) fails { Fault } {
+    if outcome.verdict != .Passed { fail conflict("investigate discrepancies before a new comparison") }
+    for status in current {
+        if status != .Current { fail conflict("the comparison scope changed") }
+    }
+}
+
+priv fn comparison_permissions(t: Tx,row: Doc,plan: openmsp.shadow.Plan,bounds: openmsp.shadow.Schedule,
+    report: Doc,current: Vec<openmsp.shadow.Eligibility>) -> ComparisonPermissions fails { Fault } {
+    let allowed = ComparisonPermissions {}
+    match row.read<ComparisonStatus>("status")? {
+        .Collecting => {
+            allowed.can_cancel = (try require_trial_cancellation(t,row,plan)).is_ok()
+            allowed.can_seal = (try require_trial_seal(t,row,plan,bounds)).is_ok()
+        }
+        .Sealed => {
+            let outcome = report.read<openmsp.shadow.Report>("assessment")?
+            allowed.can_review = (try require_trial_reviewer(t,row,plan,report,outcome)).is_ok()
+            allowed.can_confirm = allowed.can_review && (try require_trial_confirmation(outcome,current)).is_ok()
+        }
+        .Reviewed | .Cancelled => {}
+    }
+    allowed
+}

@@ -1,0 +1,112 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TrialPlannerModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TrialEdit {
+    Current, MissingCsrf, NoConfirmation, Past, BadCadence, BadRows, TooManySlots, AbsentKey, Repeated, OtherField,
+    CrossTenant, WrongSource, StaleCandidate, WrongRole
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TrialPlanCase {
+    priv edit: TrialEdit = .Current
+    priv reported: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TrialPlanStep { SwitchMode, Edit(TrialEdit) }
+
+impl verify.Named<TrialPlanStep> for TrialPlannerModel {
+    fn action_name(_m: Self,a: TrialPlanStep) -> str { std.text.show(a) }
+}
+
+priv fn trial_plan_edit(s: TrialPlanCase,body: str,d: ComparisonDesk) -> str {
+    match s.edit {
+        .Current | .Past | .CrossTenant | .WrongRole => body.clone()
+        .MissingCsrf => body.replace("csrf=","csrf=bad")
+        .NoConfirmation => body.replace("&confirm=on","")
+        .BadCadence => body.replace("max_skew_secs=1","max_skew_secs=5")
+        .BadRows => body.replace("rows=1","rows=33")
+        .TooManySlots => body.replace("intervals=5","intervals=4097")
+        .AbsentKey => body.replace("e0_key=uptime","e0_key=")
+        .Repeated => if s.reported { body.replace("e0_actor=observer","e0_actor=source-1") }
+            else { body.replace("e0_reference=${d.right}","e0_reference=${d.left}") }
+        .OtherField => "$body&override=yes"
+        .WrongSource => if s.reported { body.replace("e0_revision=4","e0_revision=0") }
+            else { body.replace("${d.right}%2F1%2Fready","${d.right}%2F9%2Fready") }
+        .StaleCandidate => body.replace("${d.left}%2F1%2Fready","${d.left}%2F2%2Fready")
+    }
+}
+
+priv fn trial_plan_status(s: TrialPlanCase) -> u16 {
+    match s.edit {
+        .Current => 303
+        .MissingCsrf | .WrongRole | .CrossTenant => 403
+        .Past | .StaleCandidate => 409
+        .WrongSource => if s.reported { 400 } else { 409 }
+        .NoConfirmation | .BadCadence | .BadRows | .TooManySlots | .AbsentKey | .Repeated | .OtherField => 400
+    }
+}
+
+priv fn trial_plan_response(s: TrialPlanCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
+    let server = comparison_office()?
+    let d = comparison_instruments(server)?
+    provide { Web(server.clone()) } {
+        let cookie = office_login("admin")?
+        let page = visit(trial_location(d),cookie).body_text()?
+        let request = trial_draft(page,d,s.reported)?
+        let body = trial_plan_edit(s,request,d)
+        if s.edit is .WrongRole | .CrossTenant {
+            cookie = office_login(if s.edit == .CrossTenant { "other" } else { "staff" })?
+            let location = if s.edit == .CrossTenant { "/app/monitoring?tenant=west" } else { MONITOR_HOME }
+            let header = visit(location,cookie).body_text()?
+            body = body.replace(hidden_value(page,"csrf")?,hidden_value(header,"csrf")?)
+        }
+        if s.edit == .Past { std.sim.ClockCtrl.advance(5000000000) }
+        let expected = trial_plan_status(s)
+        for _ in 0..2 {
+            if office_post(cookie,body,MONITOR_PATH).status != expected { return false }
+        }
+        let rows = test_owner(server,.ListShadowComparisons,Doc {})?.items("comparisons")
+        if expected != 303 { return rows.is_empty() }
+        if rows.len() != 1 { return false }
+        let trial = test_owner(server,.GetShadowComparison,comparison_query(rows[0]))?
+        let mode = if s.reported { "REPORTED" } else { "ENROLLED" }
+        let entities = trial.child("comparison").child("plan").items("entities")
+        entities.len() == 1 && entities[0].text("reference_mode") == mode && trial.child("permissions").flag("can_cancel")
+    }
+}
+
+priv fn trial_plan_scenario(s: TrialPlanCase) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(3077)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        trial_plan_response(s) ?? false
+    }
+}
+
+impl verify.Model<TrialPlanCase,TrialPlanStep> for TrialPlannerModel {
+    fn init(_m: Self,mut out: Vec<TrialPlanCase>) { out.push(TrialPlanCase {}) }
+    fn actions(_m: Self,_s: TrialPlanCase,mut out: Vec<TrialPlanStep>) {
+        out.push(.SwitchMode)
+        for edit in TrialEdit.values() { out.push(.Edit(edit)) }
+    }
+    fn step(_m: Self,s: TrialPlanCase,action: TrialPlanStep) -> Option<TrialPlanCase> {
+        let next = s
+        match action { .SwitchMode => next.reported = !s.reported, .Edit(edit) => next.edit = edit }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TrialPlanCase,mut errors: Vec<verify.FailureId>) {
+        if !trial_plan_scenario(s) { errors.push(verify.FailureId.invariant("planner respects reviewed inputs",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: both planner modes preserve author, revision, source identity and bounds across HTTP retries" {
+    let spec = verify.spec<TrialPlannerModel,TrialPlanCase,TrialPlanStep>(TrialPlannerModel {})
+    let run = spec.try_explore(.{ name:"TrialPlanner",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 420
+}

@@ -40,8 +40,12 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Provide `comparison_id` to read the plan, sealed report and review when present. Include `entity_key` to read a page of `intervals` with optional `reference` and `candidate` evidence. A missing side remains empty and retains its interval position. Supply `page` only with an entity.
 
+`progress` includes the site name, current server time, collection phase, intervals per entity and `live_scope` in plan order. Without an entity selector, `progress.received` counts both streams, duplicates and conflicts. This overview reads up to 4,096 interval pairs. An interval page reads only the selected positions. Neither response equates arrival with usable coverage.
+
+`permissions` returns `can_cancel`, `can_seal`, `can_review` and `can_confirm` for the authenticated actor at read time. The command repeats the authority and freshness checks. The [workspace guide](../shadow-workspace.md) explains when each control appears.
+
 ## ListShadowComparisons
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `comparisons` and the `ready_to_seal` flag. Optionally filter by `site_id` and `status` (`COLLECTING`, `CANCELLED`, `SEALED` or `REVIEWED`). Use `page` for pagination.
+Returns the newest `comparisons` first, including `ready_to_seal`, `phase`, site name, timing, `entity_count` and `enrolled_references`. The optional `monitor_id` selects either enrolled lane. You can also filter by `site_id` and `status` (`COLLECTING`, `CANCELLED`, `SEALED` or `REVIEWED`). Use `page` for pagination.
