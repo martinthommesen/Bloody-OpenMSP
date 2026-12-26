@@ -4,6 +4,8 @@ A company can operate a cold room and buy separate maintenance from an equipment
 
 [Agreements](reference/agreements.md) capture the published terms for one company. They do not prove that an outside party signed a document. Retain the signed instrument in the authorized records system. Use a short, non-sensitive record reference in the reason. Never put credentials or personal contact data in these records. For local evaluation, use only synthetic data and the [private local setup](runtime.md).
 
+A [subscription](subscriptions.md) records a purchase. Activating it grants no automatic case or notification rights. Use the [service map](service-map.md) to identify the actual delivery and dependencies, then check the current agreement for that company, site, service and duty.
+
 ## Publish a promise
 
 1. As the provider owner, select a company with `tenant_id`. If the company requires temporary access, obtain valid elevation. A tenant administrator can maintain sites and calendars. Only the owner can manage parties and publish, inspect or withdraw the underlying terms.
@@ -75,14 +77,14 @@ Call [`agreement_coverage(t,path,duty,at)`](../domains/agreements/coverage.blood
 
 ## Verify the boundary
 
-Run `blood test tests/agreements tests/state/agreements tests/state/terms tests/state/reference.blood --engine native`. The [command tests](../tests/agreements/) cover temporary provider authority, encrypted store reopen, keyed retries, site grants, customer privacy, cross-site dependencies, calendar changes and terminal withdrawal. Service records use typed inventory fixtures.
+Run `blood test tests/agreements tests/state/agreements tests/state/terms tests/state/reference.blood --engine native`. The [command tests](../tests/agreements/) cover temporary provider authority, encrypted store reopen, keyed retries, site grants, customer privacy, cross-site dependencies, calendar changes and terminal withdrawal. The path checks use real installation, registration, dependency, suspension and detach commands.
 
 | Production model | States | Edges | Scope |
 | --- | ---: | ---: | --- |
 | [Authority](../tests/state/agreements/authority.blood) | 56 | 840 | Seven principals and eight commands |
 | [Binding](../tests/state/agreements/binding.blood) | 52 | 1,404 | Twenty-six inputs for a creation or replacement |
 | [Windows](../tests/state/agreements/history.blood) | 36 | 360 | Six instants, three revision histories and both retry choices |
-| [Paths](../tests/state/agreements/paths.blood) | 20 | 220 | Ten path shapes on one or two sites |
+| [Paths](../tests/state/agreements/paths.blood) | 22 | 264 | Eleven paths across up to three sites, including suspended intermediaries and stale equipment claims |
 | [Clocks](../tests/state/agreements/clocks.blood) | 40 | 480 | Ten overlapping promises, two calendars and intact or missing supplier snapshots |
 
 The models establish these finite scenarios only. They cannot establish that a reported outage represents a real customer impact or that an external system honored the agreement.
