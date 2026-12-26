@@ -31,3 +31,5 @@ Each delivery contributes once to `services` and one health category. A service 
 ## Verify the report
 
 Run `blood test tests/overview tests/state/overview tests/workspace/overview.blood --engine native`. The [access model](../tests/state/overview/access.blood) covers 32 states and 320 edges. [Handover](../tests/state/overview/handover.blood) covers 16 states and 144 edges. [Filter checks](../tests/state/overview/focus.blood) cover 22 states and 264 edges. These finite scopes include recovery, role changes, loss of access, competing signatories, stale evidence and serialized reload. They do not bound query time or guarantee a consistent snapshot across separate requests.
+
+Before any site grants, the overview shows up to three open work items in queue priority order. Use the queue link for the full list. The same audience rules apply to both views.
