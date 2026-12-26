@@ -1,0 +1,137 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PageIdentityModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkedSelection {
+    Exact, AlarmSpace, PolicySpace, Both, OtherAlarm, OtherPolicy,
+    SameWork, AfterMaintenance, UnknownAlarm, UnknownPolicy, Client, OtherCompany, StaleTeam
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PageIdentityCase {
+    priv selection: LinkedSelection = .Exact
+    priv automatic: bool = false
+    priv acknowledged: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PageIdentityStep { Choose(LinkedSelection), Automatic, Acknowledge }
+
+impl verify.Named<PageIdentityStep> for PageIdentityModel {
+    fn action_name(_m: Self,a: PageIdentityStep) -> str { std.text.show(a) }
+}
+
+priv fn check_page_identity(s: PageIdentityCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let policy = pager_policy(mut t,team.require("id")?,true)?.require("id")?
+    let event = panel_alarm("north",if s.automatic { "MAJOR" } else { "WARNING" })
+    if s.selection == .AfterMaintenance {
+        let _ = future_window(mut t)?
+        event.set("affected_resource_uri","sid:db")
+        t.now += 10
+    }
+    let alarm = commit_test(mut t,.IngestAlarm,event)?.read<Doc>("alarm")?
+    let id = alarm.require("id")?
+    if !s.automatic || s.selection == .AfterMaintenance {
+        let initial = select_alarm_route(" $id "," $policy ")
+        let _ = commit_test(mut t,.TriggerIncidentPage,initial)?
+    }
+    let pages = commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages")
+    if pages.len() != 1 || pages[0].text("alarm_id") != id || pages[0].text("escalation_policy_id") != policy { return false }
+    let first = if s.acknowledged { acknowledge_page(mut t,pages[0],false)? } else { pages[0].clone() }
+    let notifications = t.all("notification").len()
+    let q = select_alarm_route(id,policy)
+    let refused = 0u64
+    match s.selection {
+        .Exact => {}
+        .AlarmSpace => q.set("alarm_id"," $id ")
+        .PolicySpace => q.set("escalation_policy_id"," $policy ")
+        .Both => { q = select_alarm_route(" $id "," $policy ") }
+        .OtherAlarm => {
+            let next = commit_test(mut t,.IngestAlarm,panel_alarm("west"))?.child("alarm")
+            q.set("alarm_id",next.require("id")?)
+        }
+        .OtherPolicy => {
+            let next = parse(r#"{"name":"Secondary","steps":[{"target_kind":"subject","target_id":"backup"}]}"#)?
+            next.set("team_id",team.require("id")?)
+            q.set("escalation_policy_id",commit_test(mut t,.UpsertEscalationPolicy,next)?.child("policy").require("id")?)
+        }
+        .SameWork => {
+            q.remove("alarm_id")
+            q.set("work_item_id",alarm.require("work_item_id")?)
+        }
+        .AfterMaintenance => {
+            t.now += 10
+            let now = commit_test(mut t,.IngestAlarm,event)?.child("alarm")
+            if alarm.has("work_item_id") || now.text("work_item_id").is_empty() || now.text("id") != id { return false }
+        }
+        .UnknownAlarm => { q.set("alarm_id","absent"); refused = 404 }
+        .UnknownPolicy => { q.set("escalation_policy_id","absent"); refused = 404 }
+        .Client => { t.who.role = .Client; refused = 403 }
+        .OtherCompany => { q.set("tenant_id","bravo"); refused = 403 }
+        .StaleTeam => { q.number("expected_team_version",99); refused = 409 }
+    }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let separate = s.selection is .OtherAlarm | .OtherPolicy | .SameWork
+    if refused > 0 {
+        if !refused_command(mut t,.TriggerIncidentPage,q,refused) { return false }
+        if s.selection == .Client && !commit_test(mut t,.ListIncidentPages,Doc {})?.items("pages").is_empty() { return false }
+        t.who.role = .Admin
+    } else {
+        let reply = commit_test(mut t,.TriggerIncidentPage,q)?
+        if reply.flag("reused_active_page") == separate { return false }
+        if !separate && first.ordered() != reply.child("page").ordered() { return false }
+    }
+    let extra = if separate { 1u64 } else { 0u64 }
+    if t.all("page").len() != 1 + extra || t.all("notification").len() != notifications + extra { return false }
+    let _ = run_deadlines(mut t,10)?
+    let live = listed_page(mut t,first.require("id")?)?
+    if s.acknowledged {
+        if live.ordered() != first.ordered() { return false }
+    } else if live.text("current_responder_pseudonym_id") != "backup" { return false }
+    let settled = t.all("notification").len()
+    event.set("perceived_severity","CLEARED")
+    event.set("idempotency_key","observe-clear")
+    let ended = commit_test(mut t,.IngestAlarm,event)?
+    if ended.ordered() != commit_test(mut t,.IngestAlarm,event)?.ordered() { return false }
+    for p in t.all("page") {
+        if (p.text("status") == "RESOLVED") != (p.text("alarm_id") == id) { return false }
+    }
+    if !t.all("delivery").is_empty() || t.all("notification").len() != settled + (if s.selection == .OtherPolicy { 2 } else { 1 }) { return false }
+    let resolved = listed_page(mut t,first.require("id")?)?
+    let _ = run_deadlines(mut t,600)?
+    listed_page(mut t,first.require("id")?)?.ordered() == resolved.ordered()
+}
+
+impl verify.Model<PageIdentityCase,PageIdentityStep> for PageIdentityModel {
+    fn init(_m: Self,mut out: Vec<PageIdentityCase>) { out.push(PageIdentityCase {}) }
+    fn actions(_m: Self,_s: PageIdentityCase,mut out: Vec<PageIdentityStep>) {
+        for choice in LinkedSelection.values() { out.push(.Choose(choice)) }
+        out.push(.Automatic)
+        out.push(.Acknowledge)
+    }
+    fn step(_m: Self,s: PageIdentityCase,a: PageIdentityStep) -> Option<PageIdentityCase> {
+        let next = s
+        match a {
+            .Choose(choice) => next.selection = choice
+            .Automatic => next.automatic = !s.automatic
+            .Acknowledge => next.acknowledged = !s.acknowledged
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PageIdentityCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_page_identity(s) ?? false) {
+            errors.push(verify.FailureId.invariant("PageIdentity",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: manual and automatic pages share canonical alarm and policy identity through restart and clear" {
+    let spec = verify.spec<PageIdentityModel,PageIdentityCase,PageIdentityStep>(PageIdentityModel {})
+    let run = spec.try_explore(.{name:"PageIdentity",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 52 && run.space.generated_edges() == 780
+}
