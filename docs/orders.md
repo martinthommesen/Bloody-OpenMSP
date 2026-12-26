@@ -55,6 +55,21 @@ A dispatch response is confidential. Keep the lease in memory. Send only the `pa
 
 Report `lease` and a `receipt` containing `operation_id`, `outcome` and, for applied or partial changes, an opaque `reference`. The outcomes are `applied`, `partial`, `rejected` (confirmed no change) and `unknown`. For a time-boxed role, include the observed `requester_pseudonym_id` and `expires_at`. The expiry must identify the same instant as the approved whole-second value. Equivalent time zone offsets and zero fractional seconds are valid. A different requester, any nonzero fraction or an invalid timestamp initiates reversal of an applied grant. The journal keeps the provider's timestamp spelling. After reporting, claim again to publish the result. The system stores references and receipts separately from requester-visible records.
 
+## Find orders that need a check
+
+As a company administrator or provider owner, open **Work queue** and select **Order reviews**. The [provider report](provider-operations.md) links directly to each company's unresolved orders. Search by order number or title. Open a row to read its protected journal. A list entry never authorizes a decision or sends another request.
+
+| View | What it means | Next action |
+| --- | --- | --- |
+| For you · `ELIGIBLE` | The current actor may review a stopped dispatch. | Verify the actual outcome independently. Refresh the journal before recording a decision. |
+| Another reviewer · `NEEDS_PEER` | You dispatched this step or the change it reverses. | Find an independent, currently authorized administrator or owner. This view makes no claim that a peer is assigned or available. |
+| Worker check · `EXPIRED` | The 120-second dispatch deadline passed without a definitive receipt. | Check the worker. Its next claim stops the existing step for review. Avoid repeating the provider change. |
+| Retained · `RETAINED` | A reviewer confirmed refusal to undo a published change. The order ended with that effect still in place. | Inspect the journal and plan remediation separately. This history stays out of the unresolved total. |
+
+[ListOrderReviews](reference/fulfillment.md#listorderreviews) orders results by waiting time, oldest first, then by immutable order ID. Waiting begins at the missed deadline, the step's recorded review time or the retention decision. Each order appears once. Both standard requests and protected site purchases use the same journal. A recorded decision leaves this queue before a later worker pass publishes the result. Follow the order status until the desired change is verified.
+
+Every read checks company access again. The server computes eligibility for the signed-in actor from the same dispatch records used by the decision command. Counts and pages can change as time passes or workers and reviewers act. Refresh from the first page after a change. Queue reads scan visible service orders and inspect their active or retained steps. The provider report reuses the count pass and omits individual records.
+
 ## Cancel and reconcile
 
 `CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public `reason` of up to 750 bytes. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.

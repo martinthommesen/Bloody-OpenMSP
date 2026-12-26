@@ -218,7 +218,7 @@ Read current service health, open cases, replies, unread notices and pending rev
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured.
+Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured. The `operations.fulfillment` counts `eligible`, `needs_peer`, `expired` and `retained` match [ListOrderReviews](fulfillment.md#listorderreviews) for the same actor and snapshot. Sum the first three for the unresolved total.
 
 ## ListProviderStructure
 
