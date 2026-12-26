@@ -4,6 +4,12 @@
 
 Follow the [replacement guide](../replacements.md) for evidence requirements. Each write needs an `idempotency_key`. Use RFC 3339 dates in whole seconds. The first instant of the window is included and the last is excluded.
 
+## PreviewAssetReplacement
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id`, `old_asset_id` and `new_asset_id`. Select an installed unit and a spare in local stock. The preview includes the units and an `outcome`. For `ELIGIBLE`, `proposal` pins the installation, spare, source, position, manifest and handover for a new plan. `UNVERIFIED` requires reconciliation, `PENDING` requires reviewing the open plan and `UNMANAGED` allows consideration of a direct swap. Every write checks again.
+
 ## PlanAssetReplacement
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
@@ -14,7 +20,7 @@ Send `site_id`, `old_asset_id`, its `expected_version`, `new_asset_id` and `expe
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` with active `VIEW` and optional `page`. Returns `replacements` with windows, customer notices, unit references and current status. Eligible customer reviewers see the `review_token` of the pending plan. Only staff see stock, observation and actor references.
+Supply `site_id` with active `VIEW`, optional `replacement_id` and optional `page`. Returns `replacements` with windows, customer notices, unit references and current status. Each eligible signer sees a `review_token` bound to their identity, role and the pending plan. The proposer cannot review their own plan. Only staff see stock, observation and actor references.
 
 ## DecideAssetReplacement
 

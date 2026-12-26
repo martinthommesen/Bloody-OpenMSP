@@ -50,7 +50,7 @@ Send `asset_id`, current `site_id`, `expected_version`, `action`, `reason`, `evi
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `old_asset_id`, `site_id`, `expected_version`, `new_asset_id`, `new_asset_site_id`, `expected_new_version`, `reason` and `evidence_reference`. The replacement must be in stock. [Detach the outgoing unit](../service-map.md#change-a-definition) from any service resource before the swap. The outgoing unit goes to stock at the installation site or to the vendor if you supply `rma_reference`. Returns `old_asset`, `new_asset` and one `swap_id` for both history entries.
+Supply `old_asset_id`, `site_id`, `expected_version`, `new_asset_id`, `new_asset_site_id`, `expected_new_version`, `reason` and `evidence_reference`. The replacement must be in stock and available for an immediate swap. Use a [reviewed plan](../replacements.md) for a signed site. A pending handover or an open plan also stops a direct swap. [Detach the outgoing unit](../service-map.md#change-a-definition) from any service resource before the swap. The outgoing unit goes to stock at the installation site or to the vendor if you supply `rma_reference`. Returns `old_asset`, `new_asset` and one `swap_id` for both history entries.
 
 ## ListAssetHistory
 

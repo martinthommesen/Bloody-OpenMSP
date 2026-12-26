@@ -1,0 +1,62 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum PairEligibility { Eligible, Pending, Unverified, Unmanaged }
+
+priv fn protected_installation(t: Tx,site: str) -> bool fails { Fault } {
+    let row = t.get("site_readiness",site) ?? return false
+    row.read<HandoverStatus>("status")? is .Ready | .AwaitingSignOff
+}
+
+priv fn spare_reserved(t: Tx,spare: Doc) -> bool fails { Fault } {
+    let .Some(plan) = site_plan(t,spare.require("site_id")?)? else { return false }
+    plan.read<ExchangeTarget>("target")?.replacement.id == spare.require("id")?
+}
+
+/// Find the reviewed position for the installed unit without asking a
+/// dispatcher to copy record IDs between procurement and discovery.
+priv fn preview_exchange(t: Tx,site: Doc,q: Doc) -> Doc fails { Fault } {
+    if !site_staff(t) { fail denied() }
+    service_input(q,"site_id old_asset_id new_asset_id")?
+    let id = site.require("id")?
+    let old = t.get("asset",service_id_field(q,"old_asset_id")?)?
+    let spare = t.get("asset",service_id_field(q,"new_asset_id")?)?
+    if old.require("site_id")? != id || spare.require("site_id")? != id { fail denied() }
+    if !(old.read<AssetStatus>("status")? is .Installed | .InService | .Maintenance) ||
+        spare.read<AssetStatus>("status")? != .InStock { fail conflict("select an installed unit and a spare in stock") }
+    let link = mounted_resource(t,old.require("id")?)?
+    let result = field("outcome",if link.is_some() { PairEligibility.Unverified } else { PairEligibility.Unmanaged })
+    result.put("installed",old)
+    result.put("spare",spare)
+    if site_plan(t,id)?.is_some() {
+        result.put("outcome",PairEligibility.Pending)
+        return result
+    }
+    let readiness = t.get("site_readiness",id) ?? return result
+    if !protected_installation(t,id)? { return result }
+    result.put("outcome",PairEligibility.Unverified)
+    if readiness.read<HandoverStatus>("status")? != .Ready { return result }
+    let evidence = check_placement(t,site,readiness)?
+    if !evidence.blockers.is_empty() || !evidence.bindings.exceptions.is_empty() { return result }
+    for source in evidence.bindings.installations {
+        let manifest = t.get("inventory_manifest",source.source_id)?
+        for position in manifest.read<Vec<ExpectedPosition>>("positions")? {
+            if position.asset_id != old.text("id") { continue }
+            let offer = q.only("site_id old_asset_id new_asset_id")
+            offer.number("expected_version",old.read<u64>("version")?)
+            offer.number("expected_new_version",spare.read<u64>("version")?)
+            offer.set("source_id",source.source_id)
+            offer.set("source_key",position.source_key)
+            offer.number("expected_source_version",source.source_version)
+            offer.number("expected_manifest_version",source.manifest_version)
+            offer.number("expected_readiness_version",readiness.read<u64>("version")?)
+            let target = exchange_target(t,id,offer)?
+            if exchange_subject(t,site,target)?.is_none() { return result }
+            result.put("outcome",PairEligibility.Eligible)
+            result.put("proposal",offer)
+            return result
+        }
+    }
+    result
+}
