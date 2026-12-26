@@ -30,8 +30,17 @@ A new connection needs a fresh reading after acceptance. **Unknown** means there
 
 Either side can disconnect an accepted supply with a reason. The company keeps its local resource. Its dependent services lose that source of evidence. Restarting supply requires a new invitation, approval and reading. Review the support plan before relying on the replacement signal.
 
+### Record an accountable response
+
+1. Choose **Coordinate outage**. The left column includes one row per connection that could receive an impaired or failed signal during this interruption. The time is the first such observation for that connection. This list can grow after detection. Disconnecting does not erase it.
+2. Claim responsibility with a reason and evidence reference. A new coordinator can take over from the current revision. **History** shows both operators’ records. An update stays in the supplier company.
+3. Choose **Review current services** to enter a connected company. OpenMSP checks access to that company separately. An expired grant, a disconnected signal or a suspended receiving site blocks the review. A recipient may already have recovered or have a working backup. Compare fresh health with the time of the recorded impact, then follow links to customer cases and notices.
+4. Record an escalation or monitoring update. Close coordination only after the supplier outage recovers or ends. If measurement ended without verified recovery, retain a separate follow-up and cite it in the closing entry. Customer work and clocks continue independently.
+
+For example, a provider selling two paths may see one outage in the carrier company, a site operating on its backup path and a separate site with no remaining connectivity. Use the [impact review queue](impacts.md#use-the-review-queue) for the first site. Check the [customer action decision](assurance.md) for the second.
+
 ## Verify a change
 
 - [Command selection](../domains/sharing/) enforces access, filters and signal freshness. [Service queries](../domains/service_map/queries.blood) apply sharing eligibility before counts and paging.
 - [Workspace](../workspace/sharing.blood) routes the forms. [Two-company HTTP tests](../tests/workspace/sharing/) cover decisions, isolation and recovery.
-- Run `blood test tests/shared tests/state/shared tests/workspace/sharing tests/state/sharing_ui --engine native`. The [finite scopes](verification.md) cover command and form transitions with synthetic data. They do not certify a physical connection or a third party’s claims.
+- Run `blood test tests/coordination tests/state/coordination tests/shared tests/state/shared tests/workspace/sharing tests/state/sharing_ui --engine native`. The [finite scopes](verification.md) cover command and form transitions with synthetic data. They do not certify a physical connection or a third party’s claims.
