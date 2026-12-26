@@ -1,0 +1,127 @@
+namespace openmsp
+
+test "a reviewed meter file posts once, preserves exact source order and reconciles with the issued bill" {
+    let m = meter_example()?
+    m.input.number("expected_total_minor",56)
+    let before = std.json.encode(m.t.data)
+    let read = scoped_call(mut m.t,"PreviewMeterImport",m.input)?
+    let summary = read.read<Doc>("preview")?
+    assert summary.text("sha256") == digest(m.input.text("csv"))
+    assert summary.num("row_count") == 2 && summary.num("byte_count") == m.input.text("csv").len()
+    assert summary.num("total_minor") == 56 && summary.num("period_before_minor") == 2900
+    assert summary.num("period_after_minor") == 2956
+    assert read.items("charges").len() == 2 && before == std.json.encode(m.t.data)
+    let q = approved_meter_request(m.input,read)?
+    let seq = m.t.seq()
+    let result = scoped_call(mut m.t,"ImportMeterUsage",q)?
+    let receipt = result.read<Doc>("import")?
+    let ids = receipt.read<Vec<str>>("charge_ids")?
+    assert m.t.seq() == seq+3 && receipt.text("imported_by") == "ada"
+    assert !receipt.has("review_token") && !receipt.has("csv") && ids.len() == 2 && ids[0] != ids[1]
+    assert receipt.text("sha256") == summary.text("sha256") && receipt.num("total_minor") == 56
+    let lookup = meter_lookup(receipt)?
+    m.t.data = std.json.decode<Partition>(std.json.encode(m.t.data))?
+    let stored = scoped_call(mut m.t,"GetMeterImport",lookup)?
+    let rows = stored.items("charges")
+    assert stored.child("import").ordered() == receipt.ordered()
+    assert rows.len() == 2 && rows[0].text("id") == ids[0] && rows[1].text("id") == ids[1]
+    assert rows[0].text("external_charge_ref") == "edge-41" && rows[0].num("amount_minor") == 21
+    assert rows[1].text("occurred_at") == stamp(MAR_1-1) && rows[1].num("amount_minor") == 35
+    let filter = m.input.only("site_id source currency billing_period")
+    assert scoped_call(mut m.t,"ListMeterImports",filter)?.items("imports").len() == 1
+    filter.set("source","another-vendor")
+    assert scoped_call(mut m.t,"ListMeterImports",filter)?.items("imports").is_empty()
+    let month = m.input.only("site_id currency billing_period")
+    let preview = quote_month(mut m.t,month)?
+    assert preview.num("total_minor") == 2956 && charge_sum(preview,"USAGE")? == 56
+    let bill = issued_month(mut m.t,bill_issuance(preview))?
+    let reconciliation = scoped_call(mut m.t,"ReconcileSiteBill",bill_query(bill))?
+    assert reconciliation.child("reconciliation").flag("reconciled")
+    let export = scoped_call(mut m.t,"ExportSiteBill",bill_export(bill,"JSON"))?
+    assert export.text("content").contains(ids[0]) && !export.ordered().contains("edge-41")
+    assert !export.ordered().contains("private-feed") && !export.ordered().contains("north-gateway")
+    let frozen = std.json.encode(m.t.data)
+    assert scoped_call(mut m.t,"ImportMeterUsage",q)?.ordered() == result.ordered()
+    assert frozen == std.json.encode(m.t.data)
+    assert commerce_rejection(mut m.t,"PreviewMeterImport",m.input,409)
+    map_suspend(mut m.t,m.site,true)?
+    assert commerce_rejection(mut m.t,"ImportMeterUsage",q,403)
+    assert commerce_rejection(mut m.t,"GetMeterImport",lookup,403)
+}
+
+test "a cold store changing inspection rates pays the price effective at each observation" {
+    let t = finance_tx()
+    t.now = MAR_1+1
+    let site = site_fixture(mut t,"","depot")?
+    let config = sale_plan("ice","USD",2800)
+    let first = MeterRate { code:"service",unit:"visit, night",unit_minor:11 }
+    config.put<Vec<MeterRate>>("meters",[first])
+    let plan = scoped_call(mut t,"ConfigureSubscriptionPlan",config)?.read<Doc>("plan")?
+    let sale = sold_contract(mut t,subscription_order(site,plan,1,FEB_1,"depot-order"))?
+    let change = field("plan_id",plan.text("id"))
+    change.number("expected_version",1)
+    let second = MeterRate { code:"service",unit:"visit, night",unit_minor:19 }
+    change.put<Vec<MeterRate>>("meters",[second])
+    let _ = scoped_call(mut t,"ConfigureSubscriptionPlan",change)?
+    let apply = contract_edit(sale,"CHANGE",FEB_1+14*86400)
+    apply.set("plan_id",plan.text("id"))
+    apply.number("expected_plan_version",2)
+    let revised = revised_contract(mut t,apply)?
+    let id = revised.text("id")
+    let event = "$id,2,service,\"visit, night\""
+    let line1 = "\"shift \"\"A\"\"\",$event,3,2026-02-14T23:59:59Z"
+    let line2 = "shift-B,$event,2,2026-02-15T00:00:00Z"
+    let q = meter_inputs(site,id)
+    q.set("source","night-maintenance")
+    q.set("csv","$TEST_METER_HEADERS\n$line1\n$line2")
+    let proposal = scoped_call(mut t,"PreviewMeterImport",q)?
+    let commit = approved_meter_request(q,proposal)?
+    let receipt = scoped_call(mut t,"ImportMeterUsage",commit)?.read<Doc>("import")?
+    assert receipt.num("total_minor") == 71
+    let detail = scoped_call(mut t,"GetMeterImport",meter_lookup(receipt)?)?
+    let charges = detail.items("charges")
+    assert charges.len() == 2 && charges[0].text("external_charge_ref") == "shift \"A\""
+    assert charges[0].num("plan_version") == 1 && charges[0].num("unit_minor") == 11
+    assert charges[1].num("plan_version") == 2 && charges[1].num("unit_minor") == 19
+}
+
+test "a receipt and exact retry both reject changed ledger evidence" {
+    let m = meter_example()?
+    let review = scoped_call(mut m.t,"PreviewMeterImport",m.input)?
+    let commit = approved_meter_request(m.input,review)?
+    let receipt = scoped_call(mut m.t,"ImportMeterUsage",commit)?.read<Doc>("import")?
+    let id = receipt.strings("charge_ids")[0].clone()
+    let line = m.t.get("subscription_charge",id)?
+    line.number("quantity",4)
+    m.t.data.rows.insert("subscription_charge/$id",line)
+    assert commerce_rejection(mut m.t,"GetMeterImport",meter_lookup(receipt)?,409)
+    assert commerce_rejection(mut m.t,"ImportMeterUsage",commit,409)
+}
+
+test "several sources share a month and keep stable receipt pages at equal timestamps" {
+    let m = meter_example()?
+    let ids: Vec<str> = []
+    let input = m.input.clone()
+    for source in ["west-link","east-radio","maintenance"] {
+        input.set("source",source)
+        input.set("csv",m.input.text("csv").replace("edge-",source))
+        let review = scoped_call(mut m.t,"PreviewMeterImport",input)?
+        let commit = approved_meter_request(input,review)?
+        commit.set("idempotency_key","upload-$source")
+        let result = scoped_call(mut m.t,"ImportMeterUsage",commit)?
+        ids.push(result.child("import").require("id")?)
+    }
+    ids.sort()
+    let page = field("page_size",1u64)
+    let q = m.input.only("site_id currency billing_period")
+    for i in 0..ids.len() {
+        m.t.data = std.json.decode<Partition>(std.json.encode(m.t.data))?
+        q.put("page",page)
+        let result = scoped_call(mut m.t,"ListMeterImports",q)?
+        let meta = result.child("page")
+        let summaries = result.items("imports")
+        assert summaries.len() == 1 && summaries[0].text("id") == ids[i] && meta.num("total_count") == 3
+        if i+1 == ids.len() { assert !meta.has("next_page_token") }
+        else { page.set("page_token",meta.require("next_page_token")?) }
+    }
+}

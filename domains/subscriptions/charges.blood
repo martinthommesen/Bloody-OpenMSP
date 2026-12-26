@@ -4,52 +4,69 @@ namespace openmsp
 @std.Json(rename_all:"SCREAMING_SNAKE_CASE")
 priv enum ChargeKind { Usage, OneTime }
 
-priv fn charge_price(q: Doc,kind: ChargeKind,price: SubscriptionPrice) -> MeterRate fails { Fault } {
-    match kind {
-        .Usage => {
-            let code = q.require("meter_code")?
+priv struct OneTimePrice {
+    priv unit: str
+    priv unit_minor: u64
+}
+
+priv enum ChargeBasis { Meter(str), Fee(OneTimePrice) }
+
+/// A meter event can name a contractual rate but cannot supply one.
+priv struct ChargeRequest {
+    priv subscription_id: str
+    priv expected_version: u64
+    priv occurred_at: u64
+    priv quantity: u64
+    priv reference: str
+    priv basis: ChargeBasis
+}
+
+priv fn charge_price(basis: ChargeBasis,price: SubscriptionPrice) -> (ChargeKind,MeterRate) fails { Fault } {
+    match basis {
+        .Meter(code) => {
             for rate in price.meters {
-                if rate.code == code { return rate.clone() }
+                if rate.code == code { return (.Usage,rate.clone()) }
             }
             fail invalid("The plan has no matching meter.")
         }
-        .OneTime => {
-            let unit = directory_label(q.require("unit")?)?
-            let rate = q.read<u64>("unit_minor")?
-            if rate == 0 { fail invalid("A one-time item must have a positive price.") }
-            MeterRate { code:"",unit,unit_minor:rate }
+        .Fee(fee) => {
+            if fee.unit_minor == 0 { fail invalid("A one-time item must have a positive price.") }
+            (.OneTime,MeterRate { code:"",unit:directory_label(fee.unit)?,unit_minor:fee.unit_minor })
         }
     }
 }
 
+/// Both entry paths use the same company-wide reference set. A file
+/// extends its local set while quoting so a later row cannot reuse a key.
+priv fn posted_charge_refs(t: Tx) -> Set<str> fails { Fault } {
+    let seen = Set.new<str>()
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("subscription_charge/") { continue }
+        let row = t.data.rows.get_view(key) ?? fail missing("posted charge")
+        let _ = seen.insert(row.require("external_charge_ref")?)
+    }
+    seen
+}
+
 /// The occurrence chooses the pinned price. The expected version protects
 /// against an intervening contract change while usage is being recorded.
-priv fn prepare_subscription_charge(t: Tx,q: Doc) -> Doc fails { Fault } {
-    require_finance(t)?
-    let kind = q.read<ChargeKind>("kind")?
-    let extra = if kind == .Usage { "meter_code" } else { "unit unit_minor" }
-    service_input(q,"site_id subscription_id expected_version kind quantity occurred_at external_charge_ref $extra")?
-    let site = billing_site(t,q)?
-    let id = q.require("subscription_id")?
-    let sale = site_contract(t,site,id)?
-    service_revision(sale,q)?
-    let at = exact_second(q.require("occurred_at")?)?
+/// Callers check the open month once per single charge or import batch.
+priv fn rate_charge(t: Tx,site: str,item: ChargeRequest,mut seen: Set<str>) -> Doc fails { Fault } {
+    let sale = site_contract(t,site,item.subscription_id)?
+    sale.check_version(field("expected_version",item.expected_version))?
+    let at = item.occurred_at
     if at > t.now { fail invalid("A charge requires a past or current occurrence.") }
-    require_open_period(t,site,sale.require("currency")?,at)?
     let terms = contract_history(sale)?
     let term = terms[term_index(terms,at)]
     if contract_status(term,at) != .Active { fail conflict("The subscription was inactive at this instant.") }
-    let reference = directory_label(q.require("external_charge_ref")?)?
-    if (try t.find("subscription_charge","external_charge_ref",reference)).is_ok() {
-        fail conflict("This charge reference was already recorded.")
-    }
-    let rate = charge_price(q,kind,term.price)?
-    let quantity = q.read<u64>("quantity")?
-    let total = extended_price(rate.unit_minor,quantity)?
+    let reference = directory_label(item.reference)?
+    if !seen.insert(reference.clone()) { fail conflict("This charge reference was already recorded.") }
+    let (kind,rate) = charge_price(item.basis,term.price)?
+    let total = extended_price(rate.unit_minor,item.quantity)?
     let occurred = stamp(at)
     let row = field("site_id",site)
-    row.set("subscription_id",id)
-    row.number("subscription_version",sale.num("version"))
+    row.set("subscription_id",item.subscription_id)
+    row.number("subscription_version",item.expected_version)
     row.set("currency",term.price.currency)
     row.set("plan_id",term.price.plan_id)
     row.number("plan_version",term.price.plan_version)
@@ -60,9 +77,30 @@ priv fn prepare_subscription_charge(t: Tx,q: Doc) -> Doc fails { Fault } {
     row.put("kind",kind)
     if kind == .Usage { row.set("meter_code",rate.code) }
     row.set("unit",rate.unit)
-    row.number("quantity",quantity)
+    row.number("quantity",item.quantity)
     row.number("unit_minor",rate.unit_minor)
     row.number("amount_minor",total)
+    row
+}
+
+priv fn prepare_subscription_charge(t: Tx,q: Doc) -> Doc fails { Fault } {
+    require_finance(t)?
+    let kind = q.read<ChargeKind>("kind")?
+    let extra = if kind == .Usage { "meter_code" } else { "unit unit_minor" }
+    service_input(q,"site_id subscription_id expected_version kind quantity occurred_at external_charge_ref $extra")?
+    let site = billing_site(t,q)?
+    let basis: ChargeBasis = match kind {
+        .Usage => ChargeBasis.Meter(q.require("meter_code")?)
+        .OneTime => .Fee(OneTimePrice { unit:q.require("unit")?,unit_minor:q.read<u64>("unit_minor")? })
+    }
+    let item = ChargeRequest {
+        subscription_id:q.require("subscription_id")?,expected_version:q.read<u64>("expected_version")?,
+        occurred_at:exact_second(q.require("occurred_at")?)?,quantity:q.read<u64>("quantity")?,
+        reference:q.require("external_charge_ref")?,basis
+    }
+    let seen = posted_charge_refs(t)?
+    let row = rate_charge(t,site,item,mut seen)?
+    require_open_period(t,site,row.require("currency")?,item.occurred_at)?
     row
 }
 

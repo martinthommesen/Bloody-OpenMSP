@@ -6,7 +6,7 @@ Select a filename to download it. Refresh the page for new links after five minu
 
 ## Send a file
 
-The [workspace](../workspace/attachments.blood) submits one file to `POST /files` using the session cookie, exact origin, form token and action key. The [Blood multipart parser](../workspace/attachment_form.blood) accepts the browser form with six text fields and one file in any order. It rejects duplicate fields, unknown parts, malformed delimiters and truncated bodies. Only this route allows an additional 16 KiB of multipart framing.
+The [workspace](../workspace/attachments.blood) submits one file to `POST /files` using the session cookie, exact origin, form token and action key. The [Blood multipart parser](../workspace/multipart.blood) accepts the browser form with six text fields and one file in any order. It rejects duplicate fields, unknown parts, malformed delimiters and truncated bodies. The limit includes an additional 16 KiB of multipart framing. [Meter imports](meter-import.md) use a separate set of fields and a smaller file limit.
 
 The [attachment commands](../domains/attachments.blood) enforce the same access and validation on every transport. Supply `tenant_id` when acting as the owner. Use a fresh `idempotency_key` for each write and reuse that key only to retry the same command.
 

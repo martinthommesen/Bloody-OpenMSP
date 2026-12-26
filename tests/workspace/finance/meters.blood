@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv fn meter_form_fields(page: str) -> Doc fails { Fault } {
+    let section = page.split("id=\"meter-upload\"").get(1) ?? fail missing("meter-upload")
+    let form = field("tenant","acme")
+    for key in ["csrf","action","action_key","proof","review"] { form.set(key,hidden_value(section,key)?) }
+    form.set("source","north-gateway")
+    form.set("batch_ref","private-feed-2")
+    form.set("period","2026-02")
+    form.set("currency","USD")
+    form.set("expected_row_count","2")
+    form.set("expected_total_minor","56")
+    form
+}
+
+priv fn post_meter_file(cookie: str,fields: Doc,raw: [u8],repeat: bool = false) -> http.TestRes needs { http.App } {
+    let body = std.bytes.Bytes.new()
+    for key in fields.fields.keys_view() {
+        body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"$key\"\r\n\r\n${fields.text(key)}\r\n")
+    }
+    let count: u64 = if repeat { 2 } else { 1 }
+    for _i in 0..count {
+        body.push_str("--$TEST_BOUNDARY\r\nContent-Disposition: form-data; name=\"file\"; filename=\"meters.csv\"\r\n")
+        body.push_str("Content-Type: text/csv\r\n\r\n")
+        body.push_bytes(raw)
+        body.push_str("\r\n")
+    }
+    body.push_str("--$TEST_BOUNDARY--\r\n")
+    let req = http.TestReq.post("/app/finance").header("Origin",LOCAL_SITE).header("Cookie",cookie)
+        .header("Content-Type","multipart/form-data; boundary=$TEST_BOUNDARY")
+        .body_bytes(body.into_vec())
+    http.call_req(req)
+}
+
+test "a finance owner reviews the complete CSV before posting it and recovers a private receipt after restart" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("meter-review")?
+        defer dir.close_quiet()
+        let path = dir.join("meters.db")?
+        let o = billing_office(path)?
+        let location = "${o.home}&tab=imports"
+        let raw = meter_inputs(o.site,o.subscription).text("csv")
+        let receipt = ""
+        let original = stored_text(path,"acme")?
+        provide { Web(o.api.clone()) } {
+            let owner = evidence_login(TEST_OWNER)?
+            let customer = evidence_login(TEST_CLIENT)?
+            let admin = evidence_login("company-users")?
+            let log = "${o.home}&tab=charges"
+            assert visit(log,owner).body_text()?.contains("Import usage")
+            assert !visit(log,customer).body_text()?.contains("Import usage")
+            assert visit(location,customer).status == 403 && visit(location,admin).status == 403
+            let upload = visit(location,owner).body_text()?
+            assert upload.contains("multipart/form-data") && upload.contains("expected_row_count")
+            let fields = meter_form_fields(upload)?
+            assert post_meter_file(owner,fields,raw,true).status == 400
+            assert post_meter_file(owner,fields,b"\xff").status == 400
+            let oversize = std.text.repeat("a",65537)
+            assert post_meter_file(owner,fields,oversize).status == 400
+            let preview = post_meter_file(owner,fields,raw)
+            let screen = preview.body_text()?
+            assert preview.status == 200 && screen.contains("edge-41") && screen.contains("edge-42")
+            assert screen.contains("USD 0.56") && screen.contains("USD 29.56") && screen.contains(digest(raw))
+            let intent = finance_fields(screen,"confirm-import")?
+            assert billing_post(intent,owner).status == 400
+            let confirm = "$intent&confirm=on"
+            assert billing_post(confirm.replace("proof=","proof=y"),owner).status == 403
+            assert billing_post(confirm.replace("review=","review=y"),owner).status == 403
+            assert billing_post(confirm,admin).status == 403
+            assert stored_text(path,"acme")? == original
+            receipt = billing_redirect(billing_post(confirm,owner))?
+            assert billing_redirect(billing_post(confirm,owner))? == receipt
+            assert !receipt.contains("edge-") && !receipt.contains("private-feed") && !receipt.contains("review")
+            assert visit(receipt,customer).status == 403 && visit(receipt,admin).status == 403
+        }
+        let saved = stored_text(path,"acme")?
+        assert saved != original && !saved.contains("edge-42") && !saved.contains("private-feed-2")
+        provide { Web(o.api.clone()) } {
+            let owner = evidence_login(TEST_OWNER)?
+            let page = visit(receipt,owner).body_text()?
+            assert page.contains("private-feed-2") && page.contains(digest(raw)) && page.contains("edge-42")
+            let list = visit(location,owner).body_text()?
+            assert list.contains("private-feed-2") && list.contains("north-gateway")
+            let customer = evidence_login(TEST_CLIENT)?
+            let ledger = visit("${o.home}&tab=charges",customer).body_text()?
+            assert ledger.contains("USD 0.21") && !ledger.contains("edge-41") && !ledger.contains("north-gateway")
+            let query = field("site_id",o.site)
+            let charges = exchange(http.TestReq.post("/rpc/ListSubscriptionCharges").json(query),200,TEST_CLIENT).json<Doc>()?
+            assert charges.items("charges").len() == 2 && !charges.ordered().contains("external_charge_ref")
+            let _ = exchange(http.TestReq.post("/rpc/ListMeterImports").json(query),403,TEST_CLIENT)
+            let _ = exchange(http.TestReq.post("/rpc/ListMeterImports").json(query),403,"company-users")
+            assert test_owner(o.api,.ListMeterImports,query)?.items("imports").len() == 1
+        }
+        assert saved == stored_text(path,"acme")?
+    }
+}

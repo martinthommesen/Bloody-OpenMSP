@@ -1,0 +1,92 @@
+namespace openmsp
+
+priv struct MeterReview {
+    priv summary: Doc
+    priv charges: Vec<Doc>
+    priv token: str
+}
+
+priv fn meter_source(q: Doc) -> str fails { Fault } {
+    let source = q.read<str>("source")?
+    if !valid_slug(source) { fail invalid("Use a lowercase source code with letters, digits and hyphens.") }
+    source
+}
+
+priv fn check_meter_batch(t: Tx,source: str,reference: str) fails { Fault } {
+    for key in t.data.rows.keys_view() {
+        if !key.starts_with("meter_import/") { continue }
+        let row = t.data.rows.get_view(key) ?? fail missing("meter import")
+        if row.text("source") == source && row.text("batch_ref") == reference {
+            fail conflict("This source batch was already posted. Check its receipt.")
+        }
+    }
+}
+
+/// New usage joins the nonnegative lines before any credit or debit.
+/// Starting with the batch amount checks the same maximum running value
+/// regardless of its eventual placement among those nonnegative lines.
+priv fn meter_period_total(bill: Doc,total: i64) -> i64 fails { Fault } {
+    let due = total
+    for line in bill.read<Vec<BillLine>>("lines")? {
+        due = std.i64.checked_add(due,line.amount_minor) ?? fail invalid("The import exceeds the billing range for this month.")
+    }
+    due
+}
+
+priv fn rate_meter_reading(t: Tx,scope: BillScope,item: MeterReading,mut seen: Set<str>) -> Doc fails { Fault } {
+    let at = item.charge.occurred_at
+    if at < scope.month.start || at >= scope.month.end { fail invalid("Occurrence outside the selected UTC billing month.") }
+    let row = rate_charge(t,scope.site,item.charge,mut seen)?
+    if row.text("currency") != scope.currency { fail invalid("Use one billing currency per file.") }
+    if row.text("unit") != item.unit { fail invalid("The unit differs from the effective meter unit.") }
+    row
+}
+
+priv fn review_meter_import(t: Tx,q: Doc,commit: bool) -> MeterReview fails { Fault } {
+    require_finance(t)?
+    let keys = "site_id billing_period currency source batch_ref csv expected_row_count expected_total_minor"
+    service_input(q,if commit { "$keys review_token" } else { keys.clone() })?
+    let site = service_id_field(q,"site_id")?
+    let location = require_site(t,site,.Billing)?
+    let scope = BillScope {
+        site,currency:billing_currency(q)?,period:q.require("billing_period")?,month:commercial_month(q)?
+    }
+    let source = meter_source(q)?
+    let reference = directory_label(service_id_field(q,"batch_ref")?)?
+    check_meter_batch(t,source,reference)?
+    let raw = q.read<str>("csv")?
+    let readings = meter_readings(raw)?
+    if q.read<u64>("expected_row_count")? != readings.len() { fail conflict("Reading count differs from the source report.") }
+    let seen = posted_charge_refs(t)?
+    let charges: Vec<Doc> = []
+    let total = 0i64
+    for item in readings {
+        let charge = rate_meter_reading(t,scope,item,mut seen) catch { problem => fail meter_error(charges.len()+1,problem) }
+        total = std.i64.checked_add(total,charge.read<i64>("amount_minor")?) ?? fail invalid("The import total exceeds the billing range.")
+        charges.push(charge)
+    }
+    let summary = field("site_id",scope.site)
+    summary.number("site_version",location.read<u64>("version")?)
+    summary.set("currency",scope.currency)
+    summary.set("billing_period",scope.period)
+    summary.set("source",source)
+    summary.set("batch_ref",reference)
+    summary.number("row_count",charges.len())
+    summary.number("byte_count",raw.len())
+    summary.set("sha256",digest(raw))
+    summary.put("total_minor",total)
+    if q.has("expected_total_minor") {
+        let expected = minor_value(q.read<u64>("expected_total_minor")?)?
+        if total != expected { fail conflict("Meter charges differ from the expected total.") }
+        summary.put("expected_total_minor",expected)
+    }
+    let sales = bill_sources(t,scope,"commercial_subscription")
+    let next = next_bill_start(t,scope,sales)?
+    if scope.month.start < next { fail conflict("This billing month is closed. Use a correction in a later period.") }
+    let before = site_bill_quote(t,scope,next,sales)?
+    summary.set("period_digest",before.require("digest")?)
+    summary.put("period_before_minor",before.read<i64>("total_minor")?)
+    summary.put("period_after_minor",meter_period_total(before,total)?)
+    let signed = encode_parts([t.who.actor.clone(),t.who.role.label(),summary.ordered(),field("charges",charges).ordered()])
+    MeterReview { summary,charges,token:t.sign("meter-import-v1",signed) }
+}

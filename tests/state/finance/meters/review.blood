@@ -1,0 +1,103 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MeterDisturbance {
+    Unchanged, Actor, Role, Suspension, Restored, Site, Currency, Batch, Input, Total, Version, Occurrence,
+    NewLine, NewTerm, Issued, ManualPosting, NoProof, BadProof, UnknownField
+}
+
+priv fn disturb_meter(mut m: MeterExample,mut q: Doc,change: MeterDisturbance) fails { Fault } {
+    let raw = m.input.text("csv")
+    match change {
+        .Unchanged => {}
+        .Actor => m.t.who = commerce_reviewer()
+        .Role => m.t.who = Principal { actor:"ada",role:.Admin,tenant:"acme" }
+        .Suspension => map_suspend(mut m.t,m.site,true)?
+        .Restored => {
+            map_suspend(mut m.t,m.site,true)?
+            map_suspend(mut m.t,m.site,false)?
+        }
+        .Site => q.set("site_id",site_fixture(mut m.t,"","other")?)
+        .Currency => q.set("currency","EUR")
+        .Batch => q.set("batch_ref","private-feed-3")
+        .Input => q.set("csv",raw.replace("\r\n","\n"))
+        .Total => q.number("expected_total_minor",56)
+        .Version => q.set("csv",raw.replace(",1,traffic,",",2,traffic,"))
+        .Occurrence => q.set("csv",raw.replace("00:00:00Z","00:00:01Z"))
+        .NewLine => { let _ = posted_charge(mut m.t,single_request(m.sale,FEB_1,"job-1"))? }
+        .NewTerm => {
+            let edit = contract_edit(m.sale,"CHANGE",MAR_1)
+            edit.number("quantity",2)
+            let _ = revised_contract(mut m.t,edit)?
+        }
+        .Issued => {
+            let quote = quote_month(mut m.t,bill_period(m.site,"2026-02"))?
+            let _ = issued_month(mut m.t,bill_issuance(quote))?
+        }
+        .ManualPosting => { let _ = posted_charge(mut m.t,metered_request(m.sale,FEB_1,3,"edge-41"))? }
+        .NoProof => q.remove("review_token")
+        .BadProof => q.set("review_token","wrong")
+        .UnknownField => q.set("skip_review","yes")
+    }
+}
+
+priv fn meter_review_holds(s: MeterReviewCase) -> bool fails { Fault } {
+    let m = meter_example()?
+    let proposal = scoped_call(mut m.t,"PreviewMeterImport",m.input)?
+    let q = approved_meter_request(m.input,proposal)?
+    disturb_meter(mut m,mut q,s.change)?
+    if s.restart { m.t.data = std.json.decode<Partition>(std.json.encode(m.t.data)) ?? return false }
+    let before = std.json.encode(m.t.data)
+    let reply = try scoped_call(mut m.t,"ImportMeterUsage",q)
+    if s.change != .Unchanged { return reply.is_err() && before == std.json.encode(m.t.data) }
+    let .Ok(receipt) = reply else { return false }
+    if receipt.child("import").num("total_minor") != 56 { return false }
+    if m.t.all("subscription_charge").len() != 2 || m.t.all("meter_import").len() != 1 { return false }
+    if s.restart { m.t.data = std.json.decode<Partition>(std.json.encode(m.t.data)) ?? return false }
+    let stored = std.json.encode(m.t.data)
+    if scoped_call(mut m.t,"ImportMeterUsage",q)?.ordered() != receipt.ordered() { return false }
+    q.set("idempotency_key","fresh")
+    commerce_rejection(mut m.t,"ImportMeterUsage",q,409) && stored == std.json.encode(m.t.data)
+}
+
+@derive(Copy)
+priv struct MeterReviewModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MeterReviewCase {
+    priv change: MeterDisturbance = .Unchanged
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MeterReviewStep { Change(MeterDisturbance), Restart }
+
+impl verify.Named<MeterReviewStep> for MeterReviewModel {
+    fn action_name(_m: Self,a: MeterReviewStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<MeterReviewCase,MeterReviewStep> for MeterReviewModel {
+    fn init(_m: Self,mut out: Vec<MeterReviewCase>) { out.push(MeterReviewCase {}) }
+    fn actions(_m: Self,_s: MeterReviewCase,mut out: Vec<MeterReviewStep>) {
+        for change in MeterDisturbance.values() { out.push(.Change(change)) }
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: MeterReviewCase,a: MeterReviewStep) -> Option<MeterReviewCase> {
+        let next = s
+        match a {
+            .Change(change) => next.change = change
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MeterReviewCase,mut errors: Vec<verify.FailureId>) {
+        if !(meter_review_holds(s) ?? false) { errors.push(verify.FailureId.invariant("MeterReview",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a confirmed meter import binds the owner, bytes, terms, site and open period across retries" {
+    let spec = verify.spec<MeterReviewModel,MeterReviewCase,MeterReviewStep>(MeterReviewModel {})
+    let run = spec.try_explore(.{name:"MeterReview",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 38 && run.space.generated_edges() == 760
+}
