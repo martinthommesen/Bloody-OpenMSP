@@ -9,6 +9,8 @@ Use the pinned package and a disposable database for a local walkthrough. The se
 
 Identify the steps that require the user and complete the remaining authorized work yourself. Distinguish an explanation, a live walkthrough and a request for a reusable script. Inspect project docs, example configuration and CI variable names. Avoid reading or printing real secret values.
 
+For contributor setup, follow the [native host guide](../../../docs/development.md). Use its [tool diagnostic](doctor.blood) to check the current shell. Confirm the actual link and local store with the host checks before attributing a failure to application code.
+
 ## Plan the steps
 
 For each stage, identify the service, target account or repository, prerequisite, expected result and non-sensitive verification. Verify dashboard paths against current official documentation or the accessible UI. Keep the user informed of meaningful progress and flag irreversible steps before they occur. Reuse decisions the user has supplied.
