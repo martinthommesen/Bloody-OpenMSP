@@ -80,7 +80,7 @@ Send `approval_request_id`, `expected_version` and `expected_payload_digest`. Fo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions` and their effective status. Filter by `agent_execution_id`, `work_item_id` (ID or display key), `status` or `execution_plane`. Check unresolved evidence before closing an incident.
+Read a page of `actions` and their effective status. Filter by `agent_execution_id`, `work_item_id` (ID or display key), `status`, `execution_plane` or `mcp_tool_name`. Use `status=REVIEW` with `mcp_tool_name=service.changeProfile` for uncertain supplier changes. Check unresolved evidence before closing an incident.
 
 ## GetAgentAction
 
@@ -110,7 +110,7 @@ Send `agent_action_id`, `lease` and the provider `receipt` with matching action 
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success.
+An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. Pass `mcp_tool_name` to require an exact match before recording evidence. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success.
 
 ## ConfirmIncidentRecovery
 
@@ -141,3 +141,21 @@ Submit `agent_action_id`, `lease` and the matching `receipt` through the claimin
 Write · Access `edge` · Scope `tenant` · Retry `replay`
 
 Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_version` and `chunk_index`. The binding must belong to the authenticated edge zone. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
+
+## ListSupplierOptions
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply a private, open change or incident in `work_item_id`. Page the enabled transitions for its monitored resource or service inputs. Optionally filter by `search`. An option identifies a possible change. Support readiness, current authority and timing are checked at preview and again on submission.
+
+## PreviewSupplierChange
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `work_item_id`, `expected_version`, `connector_binding_id`, `binding_version`, `target_uri`, `from_profile`, `to_profile`, `supplier_revision` and `reason`. Inspect the exact proposal, affected scope and required votes in `review`. The preview creates no execution and sends nothing to the supplier.
+
+## RequestSupplierChange
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Repeat the preview fields with `reviewed_at` and `review_token` from the same staff member’s review. The review lasts less than 15 minutes and expires earlier if the window closes or the evidence changes. On success use `request.agent_execution_id` to follow the single proposal. A separate reviewer must authorize dispatch.
