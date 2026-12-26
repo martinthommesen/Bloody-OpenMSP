@@ -1,7 +1,10 @@
 namespace openmsp
 
 priv fn audience(c: ViewContext, current: str = "PUBLIC_REQUESTER") -> html.Html {
-    if !c.person.allows(.Staff) { return hidden("visibility","PUBLIC_REQUESTER") }
+    if !c.person.allows(.Staff) {
+        let field = hidden("visibility","PUBLIC_REQUESTER")
+        return html"$field<small>Visible to you and the support team.</small>"
+    }
     let opts: Vec<Choice> = [
         choice("PUBLIC_REQUESTER","Requester and staff",current),
         choice("TENANT_INTERNAL","Organization staff",current)
@@ -45,10 +48,11 @@ priv fn new_work(s: Server, c: ViewContext, question: str = "") -> html.Html nee
           <label>Description<textarea name="description_md" rows="6" maxlength="20000" placeholder="Include who is affected and anything you have already tried.">$question</textarea></label>
           $more
           <div class="pair">
-            <label>Priority<select name="priority">$levels</select></label>
+            <label>Priority<select name="priority" aria-describedby="priority-guide">$levels</select></label>
             $visibility
           </div>
-          <div class="actions"><button class="primary">$submit_label</button><a href="$back">Cancel</a></div>
+          <small id="priority-guide">Follow your company’s priority policy. For example, P1 is most urgent when many people cannot work. P3 can mean one person has a workaround. P5 is for routine requests.</small>
+          <div class="actions">${submit_button(submit_label,.Primary)}<a href="$back">Cancel</a></div>
           <p>Looking for a service? <a href="$catalog">Browse the service catalog</a> or <a href="$help">get help</a>.</p>
         </form>
         """
@@ -75,6 +79,12 @@ priv fn work_submit(s: Server, c: ViewContext) -> http.Response needs { std.sys.
             Operation.AppendTimelineEntry
         }
         "edit" => {
+            if !c.person.allows(.Staff) { fail denied() }
+            let current = browse(s,c,.GetWorkItem,field("id_or_display_key",id))?.child("work_item")
+            if current.num("version") == input.num("version") {
+                let names = work_responders(s,c)?
+                if edit_issue(input,current.text("assignee_pseudonym_id"),names) is .Some(issue) { return recover_edit(s,c,issue)? }
+            }
             q.number("expected_version",input.num("version"))
             q.number("priority",input.num("priority"))
             q.set("assignee_pseudonym_id",input.text("assignee").trim())
@@ -92,11 +102,18 @@ priv fn work_submit(s: Server, c: ViewContext) -> http.Response needs { std.sys.
         }
         _ => fail invalid("Unknown work action.")
     }
-    let _ = commit_form(s,c,operation,q)?
-    redirect(address(.Detail,c.tenant,id))
+    let _ = commit_form(s,c,operation,q) catch {
+        problem => {
+            if action == "edit" && problem.status == 409 && problem.message == "stale version" {
+                return recover_edit(s,c,.Outdated)?
+            }
+            fail problem
+        }
+    }
+    redirect(queue_item(c,id))
 }
 
-priv fn work_controls(c: ViewContext, w: Doc,service_case: Doc) -> html.Html {
+priv fn work_controls(c: ViewContext,w: Doc,service_case: Doc,names: Vec<str>,draft: Option<WorkDraft>) -> html.Html {
     let key = w.text("display_key")
     let user = w.text("assignee_pseudonym_id")
     let who = if user.is_empty() { "Unassigned" } else { user.clone() }
@@ -104,13 +121,13 @@ priv fn work_controls(c: ViewContext, w: Doc,service_case: Doc) -> html.Html {
     let state = human(w.text("lifecycle_state"))
     let requester = w.text("requester_pseudonym_id")
     if !c.person.allows(.Staff) {
-        return html"<section class='stack'><h2>Details</h2><p>Priority P$rank</p><p>$state</p><p>$who</p></section>"
+        return html"<section class='stack' id='details'><h2>Details</h2><p>Priority P$rank</p><p>$state</p><p>$who</p></section>"
     }
     if w.has("site_order_id") {
         let site = address(.Sites,c.tenant,w.text("site_id"))
         let quantity = w.num("quantity")
         return html"""
-            <section class="stack">
+            <section class="stack" id="details">
               <h2>Site order</h2>
               <p>Requested by <strong>$requester</strong></p>
               <p>Quantity <strong>$quantity</strong></p>
@@ -119,38 +136,50 @@ priv fn work_controls(c: ViewContext, w: Doc,service_case: Doc) -> html.Html {
             </section>
             """
     }
+    let context = queue_context(c)
     let take = if user == c.person.actor { html.Html.empty() } else {
         let assign = form_fields(c,"take",key,w.num("version"))
-        html"<form method='post'>$assign<button>Assign to me</button></form>"
+        html"<form method='post'>$assign $context${submit_button("Assign to me")}</form>"
     }
+    let requested = ""
+    let reason = ""
+    let unknown = false
+    if draft is .Some(edit) {
+        user = edit.assignee.clone()
+        rank = edit.priority
+        requested = edit.state.clone()
+        reason = edit.reason.clone()
+        unknown = edit.issue == .UnknownAssignee
+    }
+    let assignment = assignment_input(names,user,unknown)
     let levels = priorities("$rank")
     let updates: Vec<Choice> = []
     if (try lifecycle(w)).ok() is .Some(current) {
         for to in WorkStatus.values() {
             if w.has("service_case_id") && !service_case.strings("work_states").contains(to.code()) { continue }
-            if current.permits(to,.Staff) { updates.push(choice(to.code(),human(to.code()),"")) }
+            if current.permits(to,.Staff) { updates.push(choice(to.code(),human(to.code()),requested)) }
         }
     }
     let fields = form_fields(c,"edit",key,w.num("version"))
     let transition = if updates.is_empty() {
-        html"<p>State <strong>$state</strong></p>"
+        let held = if reason.is_empty() { html.Html.empty() } else { html"<label>Unsent reason<textarea readonly>$reason</textarea></label>" }
+        html"<p>State <strong>$state</strong></p>$held"
     } else {
         let hint = if w.has("service_case_id") { "Provider staff only" } else if terminal(w.text("lifecycle_state")) { "Required when reopening" } else { "Visible to the requester" }
         html"""
             <label>State<select name="state"><option value="">$state</option>$updates</select></label>
-            <label>Reason for change<input name="reason" maxlength="750" placeholder="$hint"></label>
+            <label>Reason for state change<input name="reason" value="$reason" maxlength="750"><small>$hint</small></label>
             """
     }
     html"""
-        <section class="stack">
+        <section class="stack" id="details">
           <div class="line"><h2>Details</h2>$take</div>
           <p>Requested by <strong>$requester</strong></p>
           <form method="post" class="stack">
-            $fields
-            <label>Assignee<input name="assignee" value="$user" maxlength="150" placeholder="Unassigned"></label>
+            $fields $context $assignment
             <label>Priority<select name="priority">$levels</select></label>
             $transition
-            <button class="primary">Save changes</button>
+            ${submit_button("Save changes",.Primary)}
           </form>
         </section>
         """
@@ -158,13 +187,14 @@ priv fn work_controls(c: ViewContext, w: Doc,service_case: Doc) -> html.Html {
 
 priv fn activity(e: Doc) -> html.Html {
     let author = e.text("author_pseudonym_id")
-    let when = e.text("created_at")
+    let when = display_timestamp(e,"created_at")
     let visibility = match e.text("visibility") {
         "PUBLIC_REQUESTER" => "Requester and staff"
         "MSP_INTERNAL" => "Provider staff only"
         _ => "Organization staff"
     }
     let body = e.text("body_tokenized_md")
+    let note = if e.text("visibility") == "PUBLIC_REQUESTER" { html.Html.empty() } else { html"<strong class='private-note'>Internal note</strong>" }
     let change = if e.has("from_lifecycle_state") {
         let before = human(e.text("from_lifecycle_state"))
         let after = human(e.text("to_lifecycle_state"))
@@ -173,7 +203,7 @@ priv fn activity(e: Doc) -> html.Html {
     } else { html.Html.empty() }
     html"""
         <article>
-          <div class="byline"><strong>$author</strong> · $visibility · <time>$when</time></div>
+          <div class="byline">$note<strong>$author</strong> · $visibility · <time>$when</time></div>
           $change
           <p class="body-text">$body</p>
         </article>
@@ -203,14 +233,14 @@ priv fn activity_history(s: Server,c: ViewContext,key: str) -> html.Html needs {
     }
     let pages = if timeline.child("page").num("total_count") > size { pager(view,timeline,size) } else { html.Html.empty() }
     html"""
-        <section aria-labelledby="activity-title">
+        <section aria-labelledby="activity-title" tabindex="0">
           <h2 class="section-title" id="activity-title">Activity</h2>
           $entries $pages
         </section>
         """
 }
 
-priv fn work_detail(s: Server, c: ViewContext) -> html.Html needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
+priv fn work_detail(s: Server,c: ViewContext,draft: Option<WorkDraft> = .None) -> html.Html needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Fault } {
     let id = c.query.require("id")?
     let explain = c.query.text("tab") == "analysis"
     if explain && !c.person.allows(.Staff) { fail denied() }
@@ -223,36 +253,46 @@ priv fn work_detail(s: Server, c: ViewContext) -> html.Html needs { std.sys.Fs, 
     let kind = work_label(w.text("kind"))
     let subject = w.text("title")
     let text = w.text("description_tokenized_md")
-    let state = state_badge(w.text("lifecycle_state"))
+    let state = state_badge(w.text("lifecycle_state"),c.person.role == .Requester)
+    let target = queue_target(w)?
+    let updated = signal_time(c.now)
+    let due = if target.due == 0 { "" } else { " · Due ${signal_time(target.due)}" }
+    let context = queue_context(c)
     let time = time_left(w,c.now)?
     let progress = fulfillment_detail(s,c,w)?
     let deadlines = work_timer_link(c,w)
     let service_case = case_for_work(s,c,w)?
     let conversation = case_work_link(c,w,service_case)
-    let controls = work_controls(c,w,service_case)
+    let names: Vec<str> = if c.person.allows(.Staff) && !w.has("site_order_id") { work_responders(s,c)? } else { [] }
+    let message = if draft is .Some(edit) { edit_notice(c,w,edit) } else { html.Html.empty() }
+    let controls = work_controls(c,w,service_case,names,draft)
     let token = form_fields(c,"comment",key)
-    let scope = if w.has("service_case_id") {
-        let private_scope = hidden("visibility","MSP_INTERNAL")
-        html"$private_scope<small>Provider staff only</small>"
-    } else { audience(c) }
+    let scope = update_audience(c,w.has("service_case_id"))
     let history = activity_history(s,c,key)?
     let files = attachment_panel(s,c,w)?
     html"""
-        <div class="meta"><code>$key · $kind</code>$state $time</div>
-        <h1>$subject</h1>
-        <div class="split">
-          <section>
-            <p class="body-text">$text</p>
-            $progress
-            <div class="actions">$analysis $deadlines $conversation</div>
-            $supplier
-            <form method="post" class="stack">
-              $token
-              <label>Add an update<textarea name="body_md" required rows="4" maxlength="20000"></textarea></label>
-              <div class="actions">$scope<button class="primary">Post update</button></div>
-            </form>
-            $files
+        <section class="work-heading">
+          <div class="meta"><code>$key · $kind</code>$state $time</div>
+          <h1>$subject</h1>
+          <small class="work-clock">Updated $updated$due</small>
+          $message
+        </section>
+        <div class="work-body">
+          <section class="work-thread">
+            <div class="work-report">
+              <p class="body-text">$text</p>
+              $progress
+              <div class="actions">$analysis $deadlines $conversation</div>
+              $supplier
+            </div>
+            <nav class="thread-links" aria-label="Work shortcuts"><a href="#update">Write an update</a><a href="#files">Files</a><a href="#details">Details</a></nav>
             $history
+            <form method="post" class="stack" id="update">
+              $token $context
+              <label>Add an update<textarea name="body_md" required rows="4" maxlength="20000"></textarea></label>
+              <div class="actions update-actions">$scope</div>
+            </form>
+            <div id="files">$files</div>
           </section>
           $controls
         </div>
