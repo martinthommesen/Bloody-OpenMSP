@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv fn checked_rights(q: Doc) -> Vec<SiteRight> fails { Fault } {
+    let rights = q.read<Vec<SiteRight>>("rights")?
+    if !rights.contains(.View) { fail invalid("include VIEW in site rights") }
+    let distinct: Vec<SiteRight> = []
+    for right in rights {
+        if distinct.contains(right) { fail invalid("duplicate site right") }
+        distinct.push(right)
+    }
+    rights
+}
+
+priv fn checked_grant(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let subject = q.require("subject")?
+    if subject != q.text("subject") || directory_label(subject)? != subject { fail invalid("invalid subject") }
+    if subject == t.who.actor { fail denied() }
+    let role = q.read<Role>("subject_role")?
+    if !(role is .Requester | .Client) { fail invalid("choose a requester or client") }
+    let start = exact_second(q.require("starts_at")?)?
+    let end = exact_second(q.require("ends_at")?)?
+    if start >= end || end <= t.now { fail invalid("use a nonempty interval ending in the future") }
+    let grant = field("subject",subject)
+    grant.put("subject_role",role)
+    grant.put("rights",checked_rights(q)?)
+    grant.set("starts_at",stamp(start))
+    grant.set("ends_at",stamp(end))
+    grant.set("granted_by",t.who.actor)
+    grant.put("issuer_role",t.who.role)
+    grant
+}
+
+/// A delegate must demonstrate every right and the complete interval from
+/// one grant. Combining grants would make revocation ambiguous.
+priv fn check_delegation(t: Tx,parent: Doc,site: Doc,grant: Doc) fails { Fault } {
+    if parent.has("parent_grant_id") || !holds_grant(t,parent) || !grant_matches(parent,site) ||
+        !grant_live(t,parent)? || grant.text("subject") == parent.text("granted_by") { fail denied() }
+    let allowed = parent.read<Vec<SiteRight>>("rights")?
+    if !allowed.contains(.Administer) || grant.time("starts_at")? < parent.time("starts_at")? ||
+        grant.time("ends_at")? > parent.time("ends_at")? { fail denied() }
+    for right in grant.read<Vec<SiteRight>>("rights")? {
+        if right == .Administer || !allowed.contains(right) { fail denied() }
+    }
+}
+
+priv fn grant_site_access(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"subject subject_role site_id company_wide parent_grant_id starts_at ends_at rights")?
+    if q.has("site_id") == q.has("company_wide") { fail invalid("choose a site or explicit company-wide access") }
+    let grant = checked_grant(t,q)?
+    if site_admin(t) {
+        if q.has("parent_grant_id") { fail invalid("administrators issue direct grants") }
+        if q.has("site_id") {
+            let site = require_site(t,q.require("site_id")?,.Administer)?
+            grant.set("site_id",site.text("id"))
+        } else {
+            if !q.read<bool>("company_wide")? { fail invalid("company_wide must be true") }
+            grant.toggle("company_wide",true)
+        }
+    } else {
+        if !q.has("site_id") || !q.has("parent_grant_id") { fail denied() }
+        let parent = t.get("site_grant",q.require("parent_grant_id")?) ?? fail denied()
+        let site = require_site(t,q.require("site_id")?,.Administer)?
+        check_delegation(t,parent,site,grant)?
+        grant.set("parent_grant_id",parent.text("id"))
+        grant.set("site_id",site.text("id"))
+    }
+    field("grant",t.add("site_grant",grant))
+}
+
+priv fn grant_manager(t: Tx,g: Doc) -> bool fails { Fault } {
+    if site_admin(t) { return true }
+    if !g.has("parent_grant_id") || t.who.actor != g.text("granted_by") || t.who.role.label() != g.text("issuer_role") { return false }
+    let parent = t.get("site_grant",g.require("parent_grant_id")?)?
+    let site = t.get("site",g.require("site_id")?)?
+    site.read<SiteStatus>("status")? == .Active && holds_grant(t,parent) && grant_live(t,parent)?
+}
+
+priv fn revoke_site_access(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"grant_id expected_version reason")?
+    let id = q.require("grant_id")?
+    let grant = t.get("site_grant",id) ?? fail denied()
+    if !grant_manager(t,grant)? { fail denied() }
+    service_revision(grant,q)?
+    if grant.has("revoked_at") { fail conflict("grant already revoked") }
+    grant.set("revoked_at",stamp(t.now))
+    grant.set("revoked_by",t.who.actor)
+    grant.set("reason",directory_label(q.require("reason")?)?)
+    field("grant",t.save("site_grant",id,grant))
+}
+
+priv fn list_site_access(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"page site_id")?
+    let site = if q.has("site_id") { t.get("site",q.require("site_id")?) ?? fail denied() } else { Doc {} }
+    if q.has("site_id") && !site_rights(t,site)?.contains(.View) { fail denied() }
+    let rows: Vec<Doc> = []
+    for row in t.all("site_grant") {
+        if q.has("site_id") && !grant_matches(row,site) { continue }
+        let manager = grant_manager(t,row)?
+        let live = grant_live(t,row)?
+        if !manager && !(holds_grant(t,row) && live) { continue }
+        let visible = row.only("id version site_id company_wide subject subject_role rights starts_at ends_at revoked_at")
+        if manager { visible.merge(row,"parent_grant_id granted_by issuer_role revoked_by reason") }
+        visible.toggle("active",live)
+        rows.push(visible)
+    }
+    page("grants",rows,q)?
+}
+
+priv fn check_site_retry(t: Tx,saved: Doc) fails { Fault } {
+    if !(t.op is .GrantSiteAccess | .RevokeSiteAccess) { return }
+    let current = t.get("site_grant",saved.child("grant").require("id")?)?
+    if !grant_manager(t,current)? { fail denied() }
+    if t.op == .GrantSiteAccess && (current.has("revoked_at") || current.time("ends_at")? <= t.now) {
+        fail conflict("site access ended")
+    }
+}

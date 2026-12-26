@@ -1,5 +1,7 @@
 # Administer an organization
 
+To register a location or limit a customer's access, see [Company sites and delegated access](sites.md).
+
 ## Try two views of one portal
 
 Run the [workspace demo](workspace.md) and sign in as Alex Kim. Open **Directory → Organization**, keep the organization name and set a portal name, **Indigo** and `help.northstar.example`. Save and sign out. As Casey Liu, open **My requests** and check the new header and link color. Open the account menu, choose **Dark** and **Compact**, save, then reload. Use **System** and **Comfortable** to restore the defaults.

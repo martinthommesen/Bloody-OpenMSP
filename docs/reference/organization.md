@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md)
 
-A tenant is the organization boundary. A team groups responders. A sub-unit groups work. [Administration](../administration.md) describes the workspace. [Directory provisioning](directory.md) owns synchronized membership. Membership, profiles and party roles do not by themselves create login credentials.
+A tenant isolates one company. [Sites](../sites.md) belong directly to that company. A team groups responders. A sub-unit groups work. [Administration](../administration.md) describes the workspace. [Directory provisioning](directory.md) owns synchronized membership. Membership, profiles and party roles do not by themselves create login credentials.
 
 ## GetProvider
 
@@ -135,3 +135,45 @@ An operator or owner supplies an active `verified_work_item_id`, `justification`
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Use the acting principal and tenant. Withdraws that actor's active elevation and cancels any pending elevation approvals for the actor in that tenant. It takes no target actor argument.
+
+## RegisterSite
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply a company-unique `code` and a `name`. An `address`, `iana_timezone` and `department_ids` are optional. The time zone defaults to UTC. Returns the new active `site`.
+
+## UpdateSite
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Supply `site_id` and `expected_version`. Change the name, address, time zone or entire department list. To set `status` to `ACTIVE` or `SUSPENDED`, include a brief `reason`. The site code and company stay fixed.
+
+## GetSite
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send `site_id` to read `site` with your effective `rights`. A caller with no site access receives the same denial for a missing site and a hidden one.
+
+## ListSites
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read a page of visible `sites`. Company administrators and operators can filter by `department_id`. The server applies access checks before counting and paging.
+
+## GrantSiteAccess
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Choose `site_id` or `company_wide: true`. Supply an exact `subject`, a `subject_role` of `requester` or `client`, a `rights` array including `VIEW`, and `starts_at` and `ends_at` in RFC 3339. A delegated administrator must give a `parent_grant_id` and one site. Returns the `grant`.
+
+## ListSiteAccess
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read a page of `grants`, optionally by `site_id`. Administrators can see issued grants including their status. Recipients see current rights. Delegates see grants they still manage.
+
+## RevokeSiteAccess
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Supply `grant_id`, `expected_version` and `reason`. Returns the revoked `grant`. Child grants immediately lose effect.
