@@ -1,0 +1,92 @@
+namespace openmsp
+
+priv const ORDER_DISPATCH_PINS: str = "operation_id connector_binding_id connector_binding_version payload_digest"
+
+priv struct OrderReservation {
+    priv work: Doc
+    priv line: OrderLine
+    priv step: OrderStep
+    priv version: u64
+    priv pending_since: str
+}
+
+/// A fresh worker identity and all four dispatch pins identify a past
+/// request. Neither a lease nor the current connector grants this read.
+priv fn order_reservation(t: Tx,q: Doc) -> OrderReservation fails { Fault } {
+    if t.who.role != .Worker { fail denied() }
+    let id = service_id_field(q,"operation_id")?
+    let row = t.get("order_step",id) ?? fail denied()
+    let step = row.read<OrderStep>("step")?
+    if step.actor != t.who.actor || step.operation_id != id || step.payload_digest.is_empty() { fail denied() }
+    let work = t.get("work_item",step.work_item_id)?
+    if work.text("active_operation_id") != id || !step.reviewed_by.is_empty() { fail conflict("Order moved on.") }
+    let line = matching_line(work,step)?
+    if line.plan.connector_binding_id != service_id_field(q,"connector_binding_id")? ||
+        line.plan.connector_binding_version != q.read<u64>("connector_binding_version")? ||
+        step.payload_digest != service_id_field(q,"payload_digest")? {
+        fail conflict("Check the original provider dispatch.")
+    }
+    let pending_since = match step.phase {
+        .Sending => {
+            if t.now < step.deadline { fail conflict("Use the current reservation to report the outcome.") }
+            stamp(step.deadline)
+        }
+        .Review => {
+            let _ = review_rights(t,work,line,step)?
+            if step.receipt is .Some(earlier) && earlier.outcome != .Unknown {
+                fail conflict("The provider already returned a definitive result.")
+            }
+            row.require("updated_at")?
+        }
+        .Recorded | .Published => fail conflict("The order already has a result.")
+    }
+    OrderReservation { work,line,step,version:row.read<u64>("version")?,pending_since }
+}
+
+priv fn order_dispatch_progress(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,ORDER_DISPATCH_PINS)?
+    let reservation = order_reservation(t,q)?
+    if reservation.step.delayed_receipt.is_some() { fail conflict("The delayed receipt is already recorded.") }
+    let progress = field("expected_version",reservation.version)
+    progress.number("expected_order_version",reservation.work.read<u64>("version")?)
+    field("progress",progress)
+}
+
+priv fn record_delayed_order(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let fields = "$ORDER_DISPATCH_PINS expected_version expected_order_version receipt"
+    service_input(q,fields)?
+    let reservation = order_reservation(t,q)?
+    let step = reservation.step
+    let work = reservation.work
+    let version = work.read<u64>("version")?
+    let expected = q.read<u64>("expected_version")?
+    let order = q.read<u64>("expected_order_version")?
+    let fingerprint = t.sign("delayed-order-v1",q.only(fields).ordered())
+    if step.delayed_receipt.is_some() {
+        if reservation.version == 0 || reservation.version-1 != expected || version == 0 || version-1 != order ||
+            !std.crypto.ct_eq(step.delayed_fingerprint,fingerprint) {
+            fail conflict("Another report or an updated order needs review.")
+        }
+        return order_review_ack(step)
+    }
+    if version != order || reservation.version != expected { fail conflict("Check the current order and dispatch revisions.") }
+    let receipt = q.read<ProviderReceipt>("receipt")?
+    if receipt.outcome == .Unknown { fail invalid("An unanswered request stays under review.") }
+    verify_receipt(work,reservation.line,step,mut receipt)?
+    step.delayed_receipt = .Some(DelayedOrderReceipt {
+        received_at:stamp(t.now),pending_since:reservation.pending_since,receipt,
+        initial_receipt:step.receipt.clone(),initial_observed_at:if step.observed_at == 0 { "" } else { stamp(step.observed_at) }
+    })
+    step.delayed_fingerprint = fingerprint
+    step.lease_hash = ""
+    let reason = if step.review_reason.is_empty() { "Provider reply arrived after the response deadline." }
+        else { step.review_reason.clone() }
+    freeze_order(mut t,mut work,mut step,reason)?
+}
+
+priv fn separate_order_evidence(step: OrderStep,reference: str) fails { Fault } {
+    let .Some(report) = step.delayed_receipt else { return }
+    if report.receipt.reference.trim() == reference || reference.contains("@") {
+        fail invalid("Provide a separate reference for the independent check.")
+    }
+}
