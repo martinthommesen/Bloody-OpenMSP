@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct InventoryPollModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryPollTime { Now, Reopened, LastSecond, Deadline, Reissued, BeforeClaim }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryPollEdit {
+    Valid, Failure, Mixed, Missing, Future, AsOwner, DifferentActor, PaddedLease, WrongVersion,
+    Revised, Disabled, Suspended, Resumed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct InventoryPollCase {
+    priv at: InventoryPollTime = .Now
+    priv edit: InventoryPollEdit = .Valid
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum InventoryPollStep { At(InventoryPollTime), Edit(InventoryPollEdit) }
+
+impl verify.Named<InventoryPollStep> for InventoryPollModel {
+    fn action_name(_m: Self,a: InventoryPollStep) -> str { std.text.show(a) }
+}
+
+priv fn complete_inventory_case(s: InventoryPollCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","supply")?
+    let id = enroll_inventory_poll(mut t,site)?
+    let routes = inventory_routes(id)
+    t.now += 5
+    let task = inventory_claim(mut t,routes)?
+    let deadline = task.read<u64>("expires_at")?
+    match s.at {
+        .Now => {}
+        .Reopened => t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        .LastSecond => t.now = deadline-1
+        .Deadline => t.now = deadline
+        .Reissued => {
+            t.now = deadline
+            let next = inventory_claim(mut t,routes)?
+            if next.text("lease") == task.text("lease") { return false }
+        }
+        .BeforeClaim => t.now -= 1
+    }
+    let request = inventory_response(t,task)?
+    match s.edit {
+        .Valid | .DifferentActor => {}
+        .Failure => {
+            request.remove("snapshot_json")
+            request.remove("observed_at")
+            request.set("failure","TRANSPORT")
+        }
+        .Mixed => request.set("failure","REFUSED")
+        .Missing => request.set("snapshot_json",r#"{"equipment":[]}"#)
+        .Future => request.number("observed_at",t.now+1)
+        .AsOwner => request.set("tenant_id","acme")
+        .PaddedLease => request.set("lease"," ${task.text("lease")}")
+        .WrongVersion => request.number("expected_version",2)
+        .Revised => {
+            let change = field("source_id",id)
+            change.number("expected_version",1)
+            change.number("poll_interval_secs",30)
+            change.set("reason","Adjust schedule")
+            let _ = scoped_call(mut t,"UpdateInventorySource",change)?
+        }
+        .Disabled => inventory_pause(mut t,id,false,1)?
+        .Suspended => change_site_state(mut t,site,"SUSPENDED")?
+        .Resumed => {
+            change_site_state(mut t,site,"SUSPENDED")?
+            change_site_state(mut t,site,"ACTIVE")?
+            t.now += 1
+            request.number("observed_at",t.now)
+        }
+    }
+    let actor = if s.edit == .DifferentActor { "someone-else" } else { "capture-1" }
+    let before = std.json.encode(t.data)
+    let actual = if s.edit == .AsOwner {
+        t.who = Principal { actor:actor.clone(),tenant:"*",role:.Owner }
+        try commit_test(mut t,.ReportInventoryPoll,request)
+    } else { try inventory_complete(mut t,request,actor) }
+    let permitted = (s.edit is .Valid | .Failure) && (s.at is .Now | .Reopened | .LastSecond)
+    if actual.is_ok() != permitted { return false }
+    if !permitted { return before == std.json.encode(t.data) }
+    let .Ok(result) = actual else { return false }
+    if result.text("outcome") != (if s.edit == .Valid { "COLLECTED" } else { "FAILED" }) { return false }
+    if !t.all("inventory_snapshot").is_empty() != (s.edit == .Valid) { return false }
+    let accepted = std.json.encode(t.data)
+    (try inventory_complete(mut t,request)).is_err() && std.json.encode(t.data) == accepted
+}
+
+impl verify.Model<InventoryPollCase,InventoryPollStep> for InventoryPollModel {
+    fn init(_m: Self,mut out: Vec<InventoryPollCase>) { out.push(InventoryPollCase {}) }
+    fn actions(_m: Self,_s: InventoryPollCase,mut out: Vec<InventoryPollStep>) {
+        for at in InventoryPollTime.values() { out.push(.At(at)) }
+        for edit in InventoryPollEdit.values() { out.push(.Edit(edit)) }
+    }
+    fn step(_m: Self,s: InventoryPollCase,a: InventoryPollStep) -> Option<InventoryPollCase> {
+        let next = s
+        match a { .At(value) => next.at = value, .Edit(value) => next.edit = value }
+        .Some(next)
+    }
+    fn check(_m: Self,s: InventoryPollCase,mut failures: Vec<verify.FailureId>) {
+        if !(complete_inventory_case(s) ?? false) {
+            failures.push(verify.FailureId.invariant("inventory collection authority",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: inventory evidence needs the same unexpired poll, source, site and worker even after restart" {
+    let spec = verify.spec<InventoryPollModel,InventoryPollCase,InventoryPollStep>(InventoryPollModel {})
+    let run = spec.try_explore(.{ name:"InventoryPoll",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 78 && run.space.generated_edges() == 1482
+}

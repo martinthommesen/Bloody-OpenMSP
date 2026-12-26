@@ -1,0 +1,53 @@
+namespace openmsp
+
+/// Preserve the configured period after a successful read. Cap retry delay
+/// at five minutes unless the normal collection interval is already longer.
+priv fn poll_delay(interval: u64,failures: u64) -> u64 {
+    if interval >= 300 || failures <= 1 { return interval }
+    let delay = interval
+    let remaining = failures - 1
+    while remaining > 0 && delay < 300 {
+        remaining -= 1
+        delay *= 2
+    }
+    if delay > 300 { 300 } else { delay }
+}
+
+priv fn accept_feed(mut t: Tx,kind: PollKind,row: Doc,q: Doc) -> Doc fails { Fault } {
+    match kind {
+        .Monitor => {
+            let reply = save_snapshot(mut t,row,row.read<MonitorProfile>("profile")?,q)?
+            reply.only("raised cleared samples duplicate")
+        }
+        .Inventory => receive_inventory(mut t,q.only("source_id expected_version observed_at snapshot_json"))?
+    }
+}
+
+priv fn report_poll(mut t: Tx,route: PollContract,q: Doc) -> Doc fails { Fault } {
+    let fields = if q.has("failure") { "failure" } else { route.samples }
+    service_input(q,"${route.id} expected_version lease $fields")?
+    let binding = PollBinding { id:q.read<str>(route.id)?,version:q.read<u64>("expected_version")? }
+    let .Some(target) = current_poll_binding(t,route,binding)? else { fail denied() }
+    let state = poll_state(t,route,target.source)?
+    if state.expires_at <= t.now || t.now < state.claimed_at || state.lease_hash.is_empty() ||
+        !std.crypto.ct_eq(state.lease_hash,digest(q.read<str>("lease")?)) { fail denied() }
+    let out = Doc {}
+    if q.has("failure") {
+        state.last_failure = .Some(q.read<FeedFailure>("failure")?)
+        state.consecutive_failures += 1
+    } else {
+        out = accept_feed(mut t,route.kind,target.source,q)?
+        state.last_failure = .None
+        state.duplicate = out.flag("duplicate")
+        if !state.duplicate { state.last_sample_at = .Some(q.read<u64>("observed_at")?) }
+        state.consecutive_failures = 0
+    }
+    state.completed_at = .Some(t.now)
+    state.next_poll_at = t.now + poll_delay(target.interval_secs,state.consecutive_failures)
+    state.lease_hash = ""
+    state.expires_at = 0
+    let _ = t.save(route.records,poll_key(target.source),field("state",state))
+    out.set(route.id,binding.id)
+    out.merge(poll_summary(state,t.now),"outcome next_poll_at consecutive_failures failure")
+    out
+}

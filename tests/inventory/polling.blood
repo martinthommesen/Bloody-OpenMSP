@@ -1,0 +1,150 @@
+namespace openmsp
+
+priv fn enroll_inventory_poll(mut t: Tx,site: str,code: str = "supply") -> str fails { Fault } {
+    let source = inventory_profile(site,code)
+    source.number("poll_interval_secs",5)
+    scoped_call(mut t,"RegisterInventorySource",source)?.child("source").require("id")?
+}
+
+priv fn inventory_binding(id: str,version: u64 = 1) -> Doc {
+    let entry = field("id",id)
+    entry.number("version",version)
+    entry
+}
+
+priv fn inventory_routes(id: str,version: u64 = 1) -> Doc {
+    field<Vec<Doc>>("sources",[inventory_binding(id,version)])
+}
+
+priv fn inventory_claim(mut t: Tx,input: Doc,actor: str = "capture-1") -> Doc fails { Fault } {
+    polling_worker(mut t,"ClaimInventoryPoll",input,actor)?
+}
+
+priv fn inventory_complete(mut t: Tx,input: Doc,actor: str = "capture-1") -> Doc fails { Fault } {
+    polling_worker(mut t,"ReportInventoryPoll",input,actor)?
+}
+
+priv fn inventory_response(t: Tx,task: Doc,serial: str = "N-101") -> Doc fails { Fault } {
+    let q = inventory_sample(t,task.require("source_id")?,[inventory_equipment(serial)])
+    q.merge(task,"lease expected_version")
+    q
+}
+
+priv fn inventory_poll_view(mut t: Tx,id: str) -> Doc fails { Fault } {
+    scoped_call(mut t,"GetInventorySource",field("source_id",id))?.child("source").child("poll")
+}
+
+test "an enrolled worker can collect one inventory snapshot per due lease without exposing credentials or changing the manifest" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = enroll_inventory_poll(mut t,site)?
+    let bindings = inventory_routes(id)
+    let before = t.seq()
+    assert inventory_poll_view(mut t,id)?.text("outcome") == "PENDING"
+    assert inventory_claim(mut t,bindings,"another")?.num("unavailable") == 1
+    assert inventory_claim(mut t,inventory_routes(id,2))?.num("unavailable") == 1
+    let push = inventory_sample(t,id,[inventory_equipment("N-101")])
+    assert (try inventory_report(mut t,push)).is_err()
+    assert t.seq() == before
+    let task = inventory_claim(mut t,bindings)?
+    assert task.text("source_id") == id && task.text("site_id") == site && task.num("expected_version") == 1
+    assert task.text("source_actor") == "capture-1" && task.text("tenant_id") == "acme"
+    assert task.num("expires_at") == t.now+45 && inventory_claim(mut t,bindings)?.flag("idle")
+    let listed = scoped_call(mut t,"ListInventorySources",field("site_id",site))?.items("sources")[0]
+    assert listed.child("poll").text("outcome") == "COLLECTING" && !listed.ordered().contains("lease")
+    let q = inventory_response(t,task)?
+    let result = inventory_complete(mut t,q)?
+    assert result.text("outcome") == "COLLECTED" && result.num("sequence") == 1
+    assert result.num("next_poll_at") == t.now+5 && result.num("equipment_count") == 1
+    let latest = inventory_inspect(mut t,id)?
+    assert latest.text("status") == "UNMAPPED" && latest.child("latest").num("sequence") == 1
+    assert t.all("inventory_manifest").is_empty() && t.all("inventory_review").is_empty()
+    let accepted = t.seq()
+    assert (try inventory_complete(mut t,q)).is_err()
+    t.now += 4
+    assert inventory_claim(mut t,bindings)?.flag("idle") && t.seq() == accepted
+    t.now += 1
+    let next = inventory_claim(mut t,bindings)?
+    let duplicate = q.clone()
+    duplicate.set("lease",next.require("lease")?)
+    assert inventory_complete(mut t,duplicate)?.text("outcome") == "DUPLICATE"
+    let view = inventory_poll_view(mut t,id)?
+    assert view.num("last_sample_at") == t.now-5 && view.num("completed_at") == t.now
+    assert !view.ordered().contains("lease") && t.all("inventory_snapshot").len() == 1
+}
+
+
+test "inventory schedules are explicit and always shorter than freshness" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","south")?
+    let source = inventory_profile(site)
+    let before = t.seq()
+    for value in [300u64,301,std.u64.MAX] {
+        source.number("poll_interval_secs",value)
+        assert (try scoped_call(mut t,"RegisterInventorySource",source)).is_err()
+    }
+    source.set("poll_interval_secs","5")
+    assert (try scoped_call(mut t,"RegisterInventorySource",source)).is_err()
+    assert t.seq() == before
+    let id = enroll_inventory_poll(mut t,site)?
+    let q = field("source_id",id)
+    q.number("expected_version",1)
+    q.set("reason","Record snapshots directly")
+    q.number("stale_after_secs",5)
+    assert (try scoped_call(mut t,"UpdateInventorySource",q)).is_err()
+    q.number("poll_interval_secs",0)
+    let _ = scoped_call(mut t,"UpdateInventorySource",q)?
+    assert inventory_claim(mut t,inventory_routes(id,2))?.num("unavailable") == 1
+    assert inventory_poll_view(mut t,id)?.fields.is_empty()
+    let sample = inventory_sample(t,id,[inventory_equipment("ABC")])
+    sample.number("expected_version",2)
+    assert inventory_report(mut t,sample)?.num("sequence") == 1
+}
+
+test "reject conflicting collection targets and a same-name owner before any lease" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = enroll_inventory_poll(mut t,site)?
+    let q = inventory_routes(id)
+    let before = t.seq()
+    let duplicate = inventory_binding(id)
+    assert (try inventory_claim(mut t,field<Vec<Doc>>("sources",[duplicate.clone(),duplicate.clone()]))).is_err()
+    duplicate.set("endpoint","https://invalid.example")
+    assert (try inventory_claim(mut t,field<Vec<Doc>>("sources",[duplicate]))).is_err()
+    let retry = q.clone()
+    retry.set("idempotency_key","unavailable")
+    assert (try inventory_claim(mut t,retry)).is_err()
+    t.who = Principal { actor:"capture-1",tenant:"*",role:.Owner }
+    q.set("tenant_id","acme")
+    assert (try commit_test(mut t,.ClaimInventoryPoll,q)) is .Err(e) && e.status == 403
+    assert t.seq() == before
+}
+
+test "inventory retries wait for the next deadline and later sources get their turn before a failed one" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let early = enroll_inventory_poll(mut t,site,"early")?
+    let later = enroll_inventory_poll(mut t,site,"later")?
+    let routes = field<Vec<Doc>>("sources",[inventory_binding(early),inventory_binding(later)])
+    let lost = inventory_claim(mut t,routes)?
+    assert lost.text("source_id") == early
+    t.now = lost.num("expires_at")
+    assert inventory_poll_view(mut t,early)?.text("outcome") == "EXPIRED"
+    let next = inventory_claim(mut t,routes)?
+    assert next.text("source_id") == later
+    let current = inventory_response(t,next)?
+    let _ = inventory_complete(mut t,current)?
+    let stale = inventory_claim(mut t,routes)?
+    assert stale.text("source_id") == early
+    let report = stale.only("source_id lease expected_version")
+    report.set("failure","TRANSPORT")
+    let failed = inventory_complete(mut t,report)?
+    assert failed.num("consecutive_failures") == 2 && failed.num("next_poll_at") == t.now+10
+    t.now += 9
+    assert inventory_claim(mut t,inventory_routes(early))?.flag("idle")
+    t.now += 1
+    let fresh = inventory_claim(mut t,inventory_routes(early))?
+    let sample = inventory_response(t,fresh)?
+    let success = inventory_complete(mut t,sample)?
+    assert success.num("consecutive_failures") == 0 && success.num("next_poll_at") == t.now+5
+}
