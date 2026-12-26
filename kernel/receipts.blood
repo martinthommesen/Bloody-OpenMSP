@@ -2,7 +2,7 @@ namespace openmsp
 
 priv struct RequestIdentity { priv key: str, priv fingerprint: str }
 
-priv fn request_identity(t: Tx, q: Doc) -> Option<RequestIdentity> fails { Fault } {
+priv fn request_identity(t: Tx,q: Doc,assignment: str) -> Option<RequestIdentity> fails { Fault } {
     let mode = t.op.route().retry
     if !q.has("idempotency_key") {
         if mode == .RequireKey { fail invalid("supply an idempotency key for this action") }
@@ -22,111 +22,8 @@ priv fn request_identity(t: Tx, q: Doc) -> Option<RequestIdentity> fails { Fault
     // Reusing a key after a handoff must neither expose the prior reply nor
     // repeat the original side effect under the next assignment.
     let purpose = if t.who.role == .ProviderOperator {
-        let shift = checked_assignment(t,t.who.actor)?
-        "receipt-input/assignment/$shift"
+        if assignment.is_empty() { fail denied() }
+        "receipt-input/assignment/$assignment"
     } else { "receipt-input" }
     .Some(RequestIdentity { key, fingerprint:t.sign(purpose,body) })
-}
-
-priv fn retained_result(op: Operation, result: Doc) -> Doc {
-    let copy = result.clone()
-    if op.route().retry == .OmitSecret && copy.has("plaintext_bearer_token") {
-        copy.remove("plaintext_bearer_token")
-        copy.toggle("secret_omitted",true)
-    }
-    if op == .CreateAttachmentUploadUrl { copy.remove("presigned_put_url") }
-    copy
-}
-
-priv fn replay_work(t: Tx, id: str) fails { Fault } {
-    let _ = work_by_ref(t,id)?
-}
-
-/// Authorization and consistency are checked before lookup. Recheck any
-/// records that can move out of the caller's audience after commit.
-priv fn replay_result(t: Tx, q: Doc, saved: Doc) -> Doc fails { Fault } {
-    let domain = t.op.route().domain
-    if t.op == .EvaluateAgentAction { return replay_evaluation(t,q,saved)? }
-    if t.op is .RequestServiceSupport | .PostServiceCaseMessage | .ResolveReportedCase {
-        let id = saved.child("case").require("id")?
-        let _ = accessible_case(t,assurance_site(t,q,true)?,id)?
-    }
-    if t.op == .AcknowledgeServiceNotice { let _ = permitted_notice(t,q)? }
-    if domain == .Replacements { check_replacement_retry(t,q)? }
-    if domain == .InventoryExceptions { check_exception_retry(t,q)? }
-    if domain == .Readiness { check_readiness_retry(t,q)? }
-    if domain == .Sharing { check_shared_receipt(t,q)? }
-    if t.op == .RequestSupplierChange { check_supplier_retry(t,q,saved)? }
-    if domain == .Reliability { let _ = objective_delivery(t,q)? }
-    if domain == .Impacts && !site_staff(t) { fail denied() }
-    if domain == .ServiceMap { check_service_map_retry(t,saved)? }
-    if domain == .Inventory { check_inventory_retry(t,saved)? }
-    if domain == .LinkEvidence { check_link_retry(t,saved)? }
-    if domain == .Sites { check_site_retry(t,saved)? }
-    if domain == .Assets { check_asset_retry(t,q,saved)? }
-    if domain == .Subscriptions { check_subscription_retry(t,q,saved)? }
-    if domain == .Finance { check_finance_retry(t,q,saved)? }
-    if domain == .SiteOrders { check_site_order_retry(t,q,saved)? }
-    if domain == .Activation { check_activation_retry(t,q,saved)? }
-    if domain == .Shadow { check_shadow_retry(t,q,saved)? }
-    match t.op {
-        .BindWorkAgreement | .AddSupplierDuties | .TransitionSupplierDuty => check_duty_retry(t,q,saved)?
-        .CreateWorkItem | .UpdateWorkItem | .TransitionWorkItem | .CancelServiceOrder => {
-            replay_work(t,saved.child("work_item").require("id")?)?
-        }
-        .AppendTimelineEntry => {
-            let row = saved.child("entry")
-            replay_work(t,row.require("work_item_id")?)?
-            check_audience(t,row.require("visibility")?)?
-        }
-        .CreateAttachmentUploadUrl | .UploadAttachment | .ConfirmAttachmentUpload | .PutAttachment => {
-            let id = if t.op is .CreateAttachmentUploadUrl | .UploadAttachment { saved.require("attachment_id")? } else { q.require("attachment_id")? }
-            let a = t.get("attachment",id)?
-            replay_work(t,a.require("work_item_id")?)?
-            check_audience(t,a.require("visibility")?)?
-            if t.op == .CreateAttachmentUploadUrl { return replay_upload(t,a,saved)? }
-        }
-        .DeleteAttachment => {
-            if q.has("work_item_id") { replay_work(t,q.require("work_item_id")?)? }
-        }
-        .LinkWorkItems => {
-            let link = saved.child("link")
-            replay_work(t,link.require("source_work_item_id")?)?
-            replay_work(t,link.require("target_work_item_id")?)?
-        }
-        .CreateAgentExecution | .CancelAgentExecution => replay_work(t,saved.child("execution").require("work_item_id")?)?
-        .TriggerIncidentPage | .AcknowledgeIncidentPage => {
-            let p = t.get("page",saved.child("page").require("id")?)?
-            if !page_visible(t,p) { fail denied() }
-        }
-        .DecideApprovalRequest => {
-            let approval = saved.child("approval")
-            if approval.has("work_item_id") { replay_work(t,approval.require("work_item_id")?)? }
-        }
-        .PromoteKnowledgeEntry => {
-            let id = saved.require("knowledge_entry_id")?
-            let live = shared_runbook(t,t.directory,id) ?? fail conflict("publication no longer available")
-            if live.num("version") != saved.num("version") { fail conflict("publication changed") }
-        }
-        .ReconcileOrderStep => replay_work(t,q.require("order_work_item_id")?)?
-        .RequestJitElevation => {
-            let access = ticket_access(t)?
-            verify_ticket_policy(t,q,access)?
-            let assignment = access.assignment
-            if saved.text("state") == "ACTIVE" {
-                let current = t.get("jit",t.who.actor) ?? fail conflict("elevation ended")
-                if access.state != .Active || current.text("request_stamp") != digest(q.require("idempotency_key")?) {
-                    fail conflict("elevation superseded")
-                }
-                if current.num("until") <= t.now || stamp(current.num("until")) != saved.text("expires_at") { fail conflict("elevation changed") }
-            } else {
-                let approval = t.get("approval",saved.require("pending_approval_request_id")?)?
-                if approval_status(approval,t.now)? != "PENDING" { fail conflict("elevation review ended") }
-                let lease = parse(approval.require("current_payload_json")?)?
-                if lease.text("operator_assignment_id") != assignment { fail conflict("operator assignment changed") }
-            }
-        }
-        _ => {}
-    }
-    saved.clone()
 }
