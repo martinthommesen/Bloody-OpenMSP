@@ -1,0 +1,75 @@
+namespace openmsp
+
+priv fn panel_alarm(external: str,severity: str = "WARNING") -> Doc {
+    let q = field("external_alarm_id",external)
+    q.set("affected_resource_uri","sid:plant:$external")
+    q.set("specific_problem","Overheating")
+    q.set("perceived_severity",severity)
+    q
+}
+
+priv fn select_alarm_route(alarm: str,policy: str) -> Doc {
+    let q = field("alarm_id",alarm)
+    q.set("escalation_policy_id",policy)
+    q.set("summary","Check the temperature")
+    q
+}
+
+priv fn end_panel_alarm(alarm: Doc) -> Doc fails { Fault } {
+    let q = field("alarm_id",alarm.require("id")?)
+    q.number("expected_version",alarm.read<u64>("version")?)
+    q.set("clear_reason","Temperature normal")
+    q.set("idempotency_key","confirm-normal")
+    q
+}
+
+test "manual page references resolve to stable IDs across acknowledgement, equivalent selection and clear" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("alarm-pages")?
+        defer dir.close_quiet()
+        let path = dir.join("pages.db")?
+        let s = transport_fixture(path)?
+        let team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support","paging_webhook":"https://server.test:4533/events"}"#)?)?.child("team")
+        let plan = parse(r#"{"name":"Cooling","steps":[{"target_kind":"subject","target_id":"primary"}]}"#)?
+        plan.set("team_id",team.require("id")?)
+        let policy = test_owner(s,.UpsertEscalationPolicy,plan)?.child("policy").require("id")?
+        let alarm = test_owner(s,.IngestAlarm,panel_alarm("cold-room"))?.child("alarm")
+        let id = alarm.require("id")?
+        let request = select_alarm_route(" $id "," $policy ")
+        request.set("idempotency_key","page-one")
+        let accepted = test_owner(s,.TriggerIncidentPage,request)?
+        let page = accepted.child("page")
+        assert page.text("alarm_id") == id && page.text("escalation_policy_id") == policy
+        assert page.text("visibility") == "MSP_INTERNAL" && page.text("delivery_status") == "INTERNAL_ONLY"
+        let ack = field("page_id",page.require("id")?)
+        ack.number("expected_version",page.num("version"))
+        let confirmed = test_owner(s,.AcknowledgeIncidentPage,ack)?.child("page")
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        assert test_owner(reopened,.TriggerIncidentPage,request)?.ordered() == accepted.ordered()
+        let again = test_owner(reopened,.TriggerIncidentPage,select_alarm_route(id,policy))?
+        assert again.flag("reused_active_page") && again.child("page").ordered() == confirmed.ordered()
+        assert worker_events(reopened)?.is_empty()
+        let query = field("alarm_id",id)
+        let clear = end_panel_alarm(alarm)?
+        let ended = test_owner(reopened,.ClearAlarm,clear)?
+        assert test_owner(reopened,.ClearAlarm,clear)?.ordered() == ended.ordered()
+        let pages = test_owner(reopened,.ListIncidentPages,query)?.items("pages")
+        assert pages.len() == 1 && pages[0].text("status") == "RESOLVED" && pages[0].num("version") == 3
+        assert worker_events(reopened)?.is_empty()
+    }
+}
+
+test "manual work selection reuses its visible page without issuing a second notification" {
+    let t = trial_tx()
+    let page = pager_fixture(mut t)?
+    let policy = page.require("escalation_policy_id")?
+    let request = field("escalation_policy_id"," $policy ")
+    request.set("work_item_id"," INC-1 ")
+    let current = acknowledge_page(mut t,page,false)?
+    let deliveries = std.json.encode(t.all("delivery"))
+    let repeated = commit_test(mut t,.TriggerIncidentPage,request)?
+    assert repeated.flag("reused_active_page") && repeated.child("page").ordered() == current.ordered()
+    request.set("work_item_id","INC-2")
+    assert refused_command(mut t,.TriggerIncidentPage,request,404)
+    assert std.json.encode(t.all("delivery")) == deliveries && t.all("page").len() == 1
+}
