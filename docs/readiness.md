@@ -57,4 +57,6 @@ A new approval creates a distinct internal acceptance ID. This lets staff follow
 - `REJECTED` and `WITHDRAWN` stop the handover. Use [WithdrawSiteReadiness](reference/readiness.md#withdrawsitereadiness) to withdraw a pending or signed-off handover with its current version and a reason. This retains the original decision, history and evidence.
 - After sign-off a failure in a selected monitor calls for support. The failure does not invalidate the agreement to provide it. Evaluate health, impact and entitlements independently. A technical readiness result alone grants no new customer entitlement and sends no notification.
 
+An [approved exact substitution](replacements.md) can revise the accepted equipment manifest when a fresh report confirms it. All other manifest changes require a new decision.
+
 Use [ListReadinessHistory](reference/readiness.md#listreadinesshistory) as staff to inspect the recorded actors, revisions and exact evidence references at each decision. Staff can inspect `evidence.signals` for the health, observation times, units, readings and threshold states evaluated at submission and decision. The snapshots survive rotation of monitor history. New samples change the live assessment without rewriting the signed record. Run `blood test tests/readiness tests/state/readiness --engine native` for [the verification scopes](verification.md).
