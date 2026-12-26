@@ -15,6 +15,8 @@ The suggestions are deterministic. They use the service state, target freshness,
 
 Call [PreviewIncidentAnalysis](reference/automation.md#previewincidentanalysis) with `{"work_item_id":"INC-1"}` or the stable work ID in the selected company. Staff must be able to see the incident. Service cases additionally require provider access to the current site and a valid link between the case and its internal ticket. A requester cannot use this route. Closed or resolved work returns a conflict.
 
+For a read that must include a specific commit, pass the [common consistency fields](commands.md) along with the work ID. If the visible library exceeds 1,024 articles or 8 MiB of titles and bodies, `brief.reading_limited` is true. OpenMSP returns the rest of the assessment with no citations. Browse knowledge by article type to narrow the search. A search with no matching articles leaves this flag false.
+
 Compare `brief.work_version` with the ticket. The `evidence_digest` identifies the returned evidence and advice, including the revisions of the selected citations. It can change when observations age, articles change or a different reader has access to other material. It is a comparison aid. It has no signing, permission or concurrency semantics. Keep the entire response inside the same access boundary as the ticket.
 
 ## Verify the behavior
