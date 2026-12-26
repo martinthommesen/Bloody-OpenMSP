@@ -20,13 +20,13 @@ Supply `monitor_id`, `expected_version` and `reason`. Change `name`, `enabled` o
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Operators and administrators can read a page of `monitors` and their current signals. Filter by `site_id` or `resource_uri`. The client role cannot see the raw technical inventory.
+Operators and administrators can read a page of `monitors`, their site names and status, and current signals. Filter by `site_id` or `resource_uri`. The client role cannot see the raw technical inventory.
 
 ## GetMonitor
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `monitor_id` for a single `monitor` with its configured policy, live `health` and latest `signals`. Restricted to operators and administrators.
+Supply `monitor_id` for a single `monitor` with its configured policy, live `health` and latest `signals`. Select `profile_version` to retrieve a prior revision under its original name and measurement keys. A historical result has `historical` set to true and omits `signals` and `health`. Restricted to operators and administrators.
 
 ## RecordMonitorSnapshot
 
@@ -44,13 +44,13 @@ Supply `monitor_id` and `metric_key`. Optional `profile_version` selects a histo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Operators and administrators read a page of `alerts`. Filter by `monitor_id`, `site_id` or `status` of `FIRING` or `RECOVERED`.
+Operators and administrators read a page of `alerts`, newest first. Each alert retains the monitor name and measurement policy at firing time and shows the current site name. Filter by `monitor_id`, `site_id` or `status` of `FIRING` or `RECOVERED`.
 
 ## AcknowledgeMonitorAlert
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Operators and administrators send `alert_id` and `expected_version` for a firing condition. The updated `alert` records who acknowledged it and when. Only measured recovery can clear the condition.
+Operators and administrators send `alert_id` and `expected_version` for a firing condition. An optional `note` accepts a single line of up to 150 characters and is required in the workspace. The updated `alert` records who acknowledged it, when and the `acknowledgement_note` if supplied. Only measured recovery can clear the condition.
 
 ## GetSiteHealth
 
