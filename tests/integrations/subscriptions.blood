@@ -1,0 +1,69 @@
+namespace openmsp
+
+priv fn reject_event(s: Server,subscription: str) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let worker = Principal { role:.Worker,tenant:"acme",actor:"delivery-worker" }
+    let q = field<Vec<str>>("subscription_ids",[subscription.clone()])
+    let picked = run_command(s.path,s.secret,worker,.ClaimDelivery,q)?.child("delivery")
+    let report = field("delivery_id",picked.require("id")?)
+    report.set("lease",picked.require("lease")?)
+    report.number("http_status",503)
+    let _ = run_command(s.path,s.secret,worker,.CompleteDelivery,report)?
+    picked
+}
+
+priv fn integration_events(s: Server) needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    provide { Web(s.clone()) } {
+        let session = integration_session()?
+        let page = visit("$CONNECTIONS&id=new&tab=subscriptions",session).body_text()?
+        let create = integration_form(page,"register_subscription")?
+        let target = "callback_url=https%3A%2F%2Fnotify.test%2Fevents&hmac_secret_ref_uri="
+        let filter = "tmf_api_code=TMF621&event_type=io.openmsp.v1.work_item.upserted&contains=Print+%26+Scan"
+        let limits = "lease_seconds=60&retry_base_seconds=5&retry_limit_seconds=300&max_attempts=1"
+        let form = "$create&$target&$filter&$limits"
+        assert integration_post(session,form.replace("lease_seconds=60","lease_seconds=2")).status == 400
+        assert integration_post(session,form.replace("TMF621","unknown")).status == 400
+        assert integration_post(session,form.replace("TMF621","TMF642")).status == 400
+        assert integration_post(session,"$form&event_type=unknown").status == 400
+        assert integration_post(session,form.replace("notify.test","user%40notify.test")).status == 400
+        assert test_owner(s,.ListHubSubscriptions,Doc {})?.items("subscriptions").is_empty()
+        let created = integration_post(session,form)
+        assert created.status == 303 && integration_post(session,form).status == 303
+        let all = test_owner(s,.ListHubSubscriptions,Doc {})?.items("subscriptions")
+        assert all.len() == 1 && all[0].child("filter").text("contains") == "Print & Scan"
+        let id = all[0].require("id")?
+        let path = created.header("Location") ?? ""
+        assert path.contains(id)
+        let other = field("kind","TROUBLE_TICKET")
+        other.set("title","Other")
+        let _ = test_owner(s,.CreateWorkItem,other)?
+        other.set("title","Print & Scan for internal staff")
+        let _ = test_owner(s,.CreateWorkItem,other)?
+        let queued = test_owner(s,.ListWebhookDeliveries,Doc {})?.items("deliveries")
+        assert queued.len() == 1 && queued[0].text("status") == "pending"
+        let reservation = reject_event(s,id)?
+        let delivery = visit("$CONNECTIONS&id=$id&tab=deliveries&state=dead_letter",session).body_text()?
+        assert delivery.contains("Dead letter") && delivery.contains("503") && delivery.contains(id)
+        assert !delivery.contains("internal staff") && !delivery.contains(reservation.require("lease")?)
+        let detail = visit(path,session).body_text()?
+        assert detail.contains("Print &amp; Scan") && detail.contains("notify.test")
+        let retry = integration_form(detail,"replay")?
+        let team = parse(r#"{"slug":"desk","display_name":"Desk","paging_webhook":"https://receiver.invalid/pages"}"#)?
+        let paging = test_owner(s,.UpsertTeam,team)?.child("team").require("paging_subscription_id")?
+        assert integration_post(session,retry.replace("id=$id","id=$paging")).status == 404
+        assert integration_post(session,retry).status == 303
+        assert integration_post(session,retry).status == 303
+        let reset = test_owner(s,.ListWebhookDeliveries,Doc {})?.items("deliveries")[0]
+        assert reset.text("status") == "pending" && reset.num("attempt_count") == 0
+        let stop = integration_form(detail,"unregister")?
+        assert integration_post(session,"$stop&confirmation=$id").status == 303
+        assert test_owner(s,.ListHubSubscriptions,Doc {})?.items("subscriptions").is_empty()
+        assert test_owner(s,.ListWebhookDeliveries,Doc {})?.items("deliveries")[0].text("status") == "cancelled"
+    }
+}
+
+test "filtered subscriptions queue only matching events, show safe delivery outcomes, replay dead letters and retire dispatch" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(822)
+        integration_events(integration_server()?)?
+    }
+}

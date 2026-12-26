@@ -1,0 +1,111 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SubscriptionRevisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OutboxPhase { Queued, Reserved, Received, Failed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SubscriptionRevisionCase {
+    priv phase: OutboxPhase = .Queued
+    priv retire: bool = false
+    priv stale: bool = false
+    priv staff: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SubscriptionRevisionStep { Retire, Stale, Staff, At(OutboxPhase) }
+
+impl verify.Named<SubscriptionRevisionStep> for SubscriptionRevisionModel {
+    fn action_name(_m: Self,a: SubscriptionRevisionStep) -> str { std.text.show(a) }
+}
+
+priv fn check_subscription_revision(s: SubscriptionRevisionCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let form = parse(r#"{"tmf_api_code":"TMF621","event_type":"io.openmsp.v1.work_item.upserted","contains":"Billing & Items","callback_url":"https://receiver.test/events","lease_seconds":"60","retry_base_seconds":"5","retry_limit_seconds":"300","max_attempts":"1"}"#)?
+    let input = subscription_input(form)?
+    let sub = commit_test(mut t,.RegisterHubSubscription,input)?.child("subscription")
+    let id = sub.require("id")?
+    let _ = swarm_ticket(mut t,"Unrelated")?
+    let _ = swarm_ticket(mut t,"Billing & Items")?
+    if t.all("delivery").len() != 1 { return false }
+    let picked = Doc {}
+    if s.phase != .Queued {
+        t.who.role = .Worker
+        picked = pickup(mut t,id)?.child("delivery")
+        if s.phase != .Reserved {
+            let status: u64 = if s.phase == .Received { 204 } else { 503 }
+            let _ = commit_test(mut t,.CompleteDelivery,delivery_report(picked,status))?
+        }
+    }
+    t.who.role = if s.staff { .Operator } else { .Admin }
+    let op = if s.retire { Operation.UnregisterHubSubscription } else { Operation.ReplayDeadLetterDeliveries }
+    let q = field("subscription_id",id)
+    q.number("expected_version",if s.stale { 2 } else { 1 })
+    q.set("idempotency_key","subscription-change")
+    let before = std.json.encode(t.data)
+    let result = commit_test(mut t,op,q) catch {
+        e => {
+            let expected: u64 = if s.staff { 403 } else if s.stale { 409 } else { 0 }
+            return expected == e.status && before == std.json.encode(t.data)
+        }
+    }
+    if s.staff || s.stale { return false }
+    let replayed = !s.retire && s.phase == .Failed
+    if result.num("requeued_count") != (if replayed { 1 } else { 0 }) { return false }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let saved = std.json.encode(t.data)
+    let retry = commit_test(mut t,op,q)?
+    if result.ordered() != retry.ordered() || saved != std.json.encode(t.data) { return false }
+    if t.get("subscription",id)?.flag("active") == s.retire { return false }
+    let list = commit_test(mut t,.ListWebhookDeliveries,field("subscription_id",id))?.items("deliveries")
+    if list.len() != 1 || list[0].has("payload") || list[0].has("lease_hash") { return false }
+    let state = match s.phase {
+        .Queued => if s.retire { DeliveryStatus.Cancelled } else { DeliveryStatus.Pending }
+        .Reserved => DeliveryStatus.Sending
+        .Received => DeliveryStatus.Delivered
+        .Failed => if s.retire { DeliveryStatus.DeadLetter } else { DeliveryStatus.Pending }
+    }
+    if list[0].read<DeliveryStatus>("status")? != state { return false }
+    if replayed && (list[0].num("attempt_count") != 0 || list[0].has("last_http_status")) { return false }
+    t.who.role = .Worker
+    if s.phase == .Reserved {
+        let done = commit_test(mut t,.CompleteDelivery,delivery_report(picked,503))?
+        if done.text("status") != (if s.retire { "cancelled" } else { "dead_letter" }) { return false }
+    }
+    let available = !s.retire && (s.phase is .Queued | .Failed)
+    pickup(mut t,id)?.flag("idle") != available
+}
+
+impl verify.Model<SubscriptionRevisionCase,SubscriptionRevisionStep> for SubscriptionRevisionModel {
+    fn init(_m: Self,mut out: Vec<SubscriptionRevisionCase>) { out.push(SubscriptionRevisionCase {}) }
+    fn actions(_m: Self,_s: SubscriptionRevisionCase,mut out: Vec<SubscriptionRevisionStep>) {
+        out.push(.Retire)
+        out.push(.Stale)
+        out.push(.Staff)
+        for phase in OutboxPhase.values() { out.push(.At(phase)) }
+    }
+    fn step(_m: Self,s: SubscriptionRevisionCase,a: SubscriptionRevisionStep) -> Option<SubscriptionRevisionCase> {
+        let next = s
+        match a {
+            .Retire => next.retire = !s.retire
+            .Stale => next.stale = !s.stale
+            .Staff => next.staff = !s.staff
+            .At(value) => next.phase = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SubscriptionRevisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_subscription_revision(s) ?? false) {
+            errors.push(verify.FailureId.invariant("subscription revision",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only active authorized subscription changes can release deliveries or retire a reservation" {
+    let spec = verify.spec<SubscriptionRevisionModel,SubscriptionRevisionCase,SubscriptionRevisionStep>(SubscriptionRevisionModel {})
+    let run = spec.try_explore(.{ name:"SubscriptionRevisions",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 224
+}
