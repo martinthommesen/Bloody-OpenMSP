@@ -4,7 +4,9 @@
 
 ## Bind the source first
 
-Give each approved profile a tenant, site, stable source ID and revision. Pin its transport endpoint, expected peer identity and allowed post-quantum transport in trusted configuration. Follow the [security policy](../SECURITY.md). Keep redirects disabled. The sender cannot choose these values through the document. At receipt, recheck the active lease, source revision and acquisition time before committing any evidence.
+Follow the [reconciliation guide](inventory.md) to register the profile and map purchased units to positions.
+
+Give each approved profile a tenant, site, stable source ID and revision. Pin its transport endpoint, expected peer identity and allowed post-quantum transport in trusted configuration. Follow the [security policy](../SECURITY.md). Keep redirects disabled. The sender cannot choose these values through the document. At receipt, recheck the authenticated worker, source revision, site status and acquisition time before committing any evidence.
 
 Call `openmsp.discovery.decode(profile,payload)` with the original UTF-8 JSON text. Re-encoding an untrusted object before decoding it can erase duplicate keys. Use the [typed Profile](../domains/discovery/types.blood). `format` is required. `skip_unserialized_logical` defaults to false.
 

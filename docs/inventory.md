@@ -1,0 +1,80 @@
+# Reconcile a site installation
+
+A carrier reports a router in a rack. Its serial belongs to a spare in the warehouse. Keep the purchased assets where the records place them. Compare the evidence with the installation plan, inspect the rack and record the outcome. A later healthy report alone cannot settle that discrepancy.
+
+## Establish the expected equipment
+
+1. Create the company's [site](sites.md) and [receive and install its equipment](assets.md). Keep each unit's ID and current version. Stock, retired equipment and assets held at another site cannot be assigned to this installation.
+2. Use [RegisterInventorySource](reference/inventory.md#registerinventorysource) as an owner or company administrator. Choose an exact account provisioned as a worker. Assign a unique source code in the company, a freshness window appropriate for the collection interval and one [document format](discovery-formats.md). A report belongs to one site. No field in the document selects its destination.
+3. If the locations of the components are unknown, record a report first. Read the retained equipment through [GetInventorySnapshot](reference/inventory.md#getinventorysnapshot) and compare the physical labels with the purchase records. No observed unit is purchased or installed automatically.
+4. Send [SetExpectedInventory](reference/inventory.md#setexpectedinventory) as a provider operator, owner or company administrator. Map each position to one installed asset. Give each child its direct parent, including when multiple assemblies share the site. Require a new reading after recording or changing these expectations.
+
+An example enrollment and the first manifest follow. Replace the sample identifiers with the issued site, source and asset IDs. Use the latest source and unit versions.
+
+```json
+{
+  "tenant_id": "acme",
+  "idempotency_key": "warehouse-1",
+  "site_id": "site-id",
+  "name": "Receiving dock",
+  "code": "dock",
+  "source_actor": "equipment-feed",
+  "profile": { "format": "DECLARED" },
+  "stale_after_secs": 300
+}
+```
+
+```json
+{
+  "tenant_id": "acme",
+  "idempotency_key": "dock-manifest-1",
+  "source_id": "source-id",
+  "expected_version": 1,
+  "expected_manifest_version": 0,
+  "reason": "Checked installation against the delivery note",
+  "positions": [
+    { "source_key": "chassis", "asset_id": "rack-id", "expected_version": 4 },
+    { "source_key": "linecard-2", "parent_key": "chassis", "asset_id": "card-id", "expected_version": 4 }
+  ]
+}
+```
+
+A manifest specifies the whole expected installation for this source. Its hierarchy cannot contain a cycle. An enabled source has exclusive use of each mapped asset. To transfer collection duties to another source, disable the first, establish the new manifest and collect fresh evidence. A disabled source cannot resume while another enabled source holds those same assets.
+
+## Record evidence
+
+Use a worker account bound to this company and source. Send [RecordInventorySnapshot](reference/inventory.md#recordinventorysnapshot) with the source ID, source version, acquisition time in Unix seconds and the original UTF-8 document as a JSON string. Omit an idempotency key. This is an example for an installation with the two positions above.
+
+```json
+{
+  "tenant_id": "acme",
+  "source_id": "source-id",
+  "expected_version": 1,
+  "observed_at": 1800000000,
+  "snapshot_json": "{\"equipment\":[{\"source_key\":\"chassis\",\"manufacturer\":\"Fjord\",\"model\":\"Edge 4\",\"serial\":\"N-101\"},{\"source_key\":\"linecard-2\",\"parent_key\":\"chassis\",\"manufacturer\":\"Fjord\",\"model\":\"Link 2\",\"serial\":\"N-102\"}]}"
+}
+```
+
+Substitute a real acquisition instant from your synthetic source. The server checks the worker role and account, active site, current source revision and freshness against receipt time. Observations cannot predate configuration or come from the future. After a site resumes they must be newer than its resumption time. Only a byte-identical retry of the latest valid report at the same instant and source revision can repeat. An identical retry after a manifest change still belongs to the prior manifest.
+
+The last 16 valid reports per source retain normalized equipment and a digest of the original document. [ListInventoryHistory](reference/inventory.md#listinventoryhistory) exposes their sequence numbers. A number never selects the contents of a later report after its slot is overwritten. Invalid documents are rejected as a unit. They cannot erase prior evidence or refresh its timestamp. Watch collection errors at the sender as well as evidence age. Use only enrolled authenticated sources. This workflow never contacts an address in a document.
+
+## Read the result
+
+Use [GetInventoryReconciliation](reference/inventory.md#getinventoryreconciliation). The answer checks the current installation, even when the newest evidence remains unchanged.
+
+| Status | Next step |
+| --- | --- |
+| `PAUSED` | Check whether the source or site is inactive. |
+| `UNMAPPED` | Match positions to installed assets and submit a manifest. |
+| `UNOBSERVED` | Obtain a report under the current settings, site activation and manifest. |
+| `STALE` | Check the source clock and collection process. At the freshness limit the report has already expired. |
+| `DRIFT` | Check each missing or unexpected position, unavailable asset, changed manufacturer and serial identity, model or parent. |
+| `REVIEW` | The latest equipment matches. Resolve earlier changes with a reason and evidence. |
+| `VERIFIED` | All mapped positions match fresh evidence and no reviews are open for the source. Site acceptance remains a separate decision. |
+
+The same reported discrepancy stays in one open review. Even after report rotation, [ListInventoryReviews](reference/inventory.md#listinventoryreviews) retains the initial discrepancy and a reference to the original observation. Inspect the installation. Fix the physical condition or correct recorded expectations through an authorized change. After fresh evidence matches all positions, use [DecideInventoryReview](reference/inventory.md#decideinventoryreview) with the review ID and version, a brief reason and an opaque reference to the inspection. A closure never marks a missing device as disposed.
+
+Only staff and company administrators can inspect source reports. A client with delegated site access sees the approved asset projection through [ListAssets](reference/assets.md#listassets). Company groups and department associations confer no additional access.
+
+Run `blood test tests/discovery tests/state/discovery tests/inventory tests/state/inventory --engine native` for the decoder, command scenarios and finite models. See [verification bounds](verification.md) for their limits.
