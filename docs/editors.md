@@ -23,6 +23,19 @@ Choose **Terminal → Run Build Task** in the [OpenMSP workspace](../OpenMSP.cod
 
 Read the first failing command in the task terminal. Retry it in the directory shown in brackets. A task builds the same files as the terminal command, so finish one build before starting another. On Windows stop a running development binary before replacing it.
 
+## Run tests for the file you’re editing
+
+Save the Blood file. Choose **Terminal → Run Task** and select **Run tests for active Blood file**. Try the [order model](../tests/state/orders/decision.blood) and then the [editor task check](../.agents/skills/tests/editor.blood). Both should pass. In any editor, run the same checks from the checkout root in Bash or PowerShell.
+
+```sh
+blood run .agents/skills/check.blood -- file tests/state/orders/decision.blood
+blood run .agents/skills/check.blood -- file .agents/skills/tests/editor.blood
+```
+
+Use a checkout-relative path. The [runner](../.agents/skills/check.blood) starts Blood in the package that owns the file so tests can read their fixtures. The file task runs `blood test` with automatic engine selection. It leaves dependency fetching to the [initial setup](development.md#build-and-test).
+
+Check which tests ran. A source file can select tests that call it. If Blood refuses a large selection, [pick a related test file](development.md#choose-tests-while-editing). Run the full checks before submission.
+
 ## Add language support
 
 The [pinned Blood source](https://github.com/anomalyco/blood/tree/v0.0.23/editors) contains these optional editor integrations. The installation paths in the upstream instructions are relative to a separate checkout of **Blood** at `v0.0.23`.
