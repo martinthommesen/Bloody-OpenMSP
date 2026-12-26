@@ -4,6 +4,8 @@ A provider runs a shared power feed for two cold stores. One has backup power. T
 
 The supplier owns the measured resource. Each receiving company owns an unbound resource at one of its own [sites](sites.md). A provider owner offers a signal to a particular company. A different person acting as that company's administrator must approve the connection. Neither party gets general access to the other's inventory.
 
+Use [Shared supply in the workspace](sharing-workspace.md) for a guided handoff or follow the command sequence below.
+
 ## Offer one local signal
 
 1. In a disposable installation, create a company for the shared infrastructure and a separate one for each customer. Register an active site in each. Treat each company as an independent access boundary, even when all belong to one group.
