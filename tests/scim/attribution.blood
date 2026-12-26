@@ -1,0 +1,90 @@
+namespace openmsp
+
+priv fn provisioning_journal(s: Server,tenant: str,lo: u64,hi: u64) -> Vec<Doc>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let query = field("tenant_id",tenant)
+    query.number("from_seq",lo)
+    query.number("to_seq",hi)
+    query.toggle("verify",true)
+    let reader = Principal { role:.Auditor,tenant:tenant.clone(),actor:"auditor" }
+    let result = run_command(s.path,s.secret,reader,.ListAuditEntries,query)?
+    if !result.child("verification").flag("chain_intact") { fail conflict("journal verification failed") }
+    result.items("entries")
+}
+
+priv fn records_credential(entries: Vec<Doc>,issued: Doc) -> bool fails { Fault } {
+    let id = issued.require("token_id")?
+    let token = issued.require("plaintext_bearer_token")?
+    let encoded = std.json.encode(entries)
+    if entries.is_empty() || encoded.contains(token) || encoded.contains(digest(token)) { return false }
+    for entry in entries {
+        let seal = entry.child("seal")
+        if seal.text("actor") != id || seal.text("provisioning_role") != "scim" { return false }
+    }
+    true
+}
+
+test "SCIM journal attribution survives rotation, segment archival and a fresh connection" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/scim/attribution")?
+        let make = field("ttl_seconds",60u64)
+        make.set("idempotency_key","provisioning")
+        let one = test_owner(s,.CreateScimToken,make)?
+        let repeat = test_owner(s,.CreateScimToken,make)?
+        assert repeat.flag("secret_omitted") && !repeat.has("plaintext_bearer_token")
+        assert repeat.text("token_id") == one.text("token_id")
+        make.set("idempotency_key","second")
+        let two = test_owner(s,.CreateScimToken,make)?
+        assert one.text("token_id") != two.text("token_id")
+        let initial = directory_count(s)?
+        let (_,group) = provide { Web(s.clone()) } { directory_seed(one.require("plaintext_bearer_token")?)? }
+        let after = directory_count(s)?
+        let entries = provisioning_journal(s,"acme",initial+1,after)?
+        assert records_credential(entries,one)?
+        let mapping = field("group_id",group.require("id")?)
+        mapping.set("spicedb_relation","viewer")
+        let _ = test_owner(s,.UpsertScimGroupRoleMapping,mapping)?
+        let _ = test_owner(s,.RevokeScimToken,field("token_id",one.require("token_id")?))?
+        let batch: Vec<Doc> = []
+        for i in 0..JOURNAL_SEGMENT_SIZE { batch.push(evidence_node("sid:db-$i","RESOURCE")) }
+        let _ = test_owner(s,.IngestAssertions,field("assertions",batch))?
+        let lo = directory_count(s)?
+        let url = group.child("meta").require("location")?
+        let clear = parse(r#"{"Operations":[{"op":"remove","path":"members"}]}"#)?
+        provide { Web(s.clone()) } {
+            let _ = scim_result(http.TestReq.patch(url).json(clear),one.require("plaintext_bearer_token")?,403)?
+            assert directory_count(s)? == lo
+            let _ = scim_result(http.TestReq.patch(url).json(clear),two.require("plaintext_bearer_token")?)?
+        }
+        let hi = directory_count(s)?
+        let more = provisioning_journal(s,"acme",lo+1,hi)?
+        assert records_credential(more,two)?
+        let seen = Set.new<str>()
+        for row in more { let _ = seen.insert(row.child("seal").text("collection")) }
+        assert seen.contains("team") && seen.contains("role") && seen.contains("group")
+        assert std.json.encode(provisioning_journal(s,"acme",initial+1,after)?) == std.json.encode(entries)
+        assert std.json.encode(test_owner(s,.ListScimTokens,Doc {})?).contains(one.text("token_id"))
+    }
+}
+
+test "earlier provisioning evidence stays sealed while its lookup value disappears from the view" {
+    let t = trial_tx()
+    t.op = .ProvisionGroup
+    let before = Change {
+        tenant_id:"acme",tenant_seq:1,occurred_at:t.now,actor:digest("retired credential"),operation:t.op.wire(),
+        collection:"group",entity_id:"historical",deleted:false,payload_hash:digest("group"),previous_hash:""
+    }
+    let hash = digest(std.json.encode(before))
+    t.data.journal.push(Entry { change:before.clone(),hash:hash.clone() })
+    let q = field("idempotency_key","earlier")
+    let _ = commit_test(mut t,.SealMerkleAnchor,q)?
+    let saved = std.json.encode(t.data)
+    t.who.role = .Auditor
+    let result = commit_test(mut t,.ListAuditEntries,field("verify",true))?
+    let view = result.items("entries")[0]
+    assert view.flag("attribution_unavailable") && view.child("seal").text("actor") == "unattributed"
+    assert view.text("hash") == hash && !std.json.encode(result).contains(before.actor)
+    assert result.child("verification").flag("chain_intact")
+    assert commit_test(mut t,.GetMerkleProof,field("tenant_seq",1u64))?.flag("proof_verified")
+    assert std.json.encode(t.data) == saved && t.data.journal[0].hash == hash
+}
