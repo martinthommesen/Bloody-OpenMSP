@@ -1,0 +1,80 @@
+namespace openmsp
+
+priv fn indexed_target(i: u64) -> Doc {
+    let q = field("name","Target $i")
+    q.put<Vec<TargetRule>>("target_rules",[TargetRule { kind:.Some(.TroubleTicket),response_target_secs:i }])
+    q
+}
+
+/// Write one encrypted fixture with the requested number of unique policies.
+/// The boundary test adds the final two through their public command.
+priv fn seed_selector(s: Server,total: u64) -> Vec<str> needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let ids: Vec<str> = []
+    if total == 0 { return ids }
+    let t = trial_tx()
+    let template = commit_test(mut t,.UpsertSlaPolicy,indexed_target(1))?.read<Doc>("sla_policy")?
+    ids.push(template.require("id")?)
+    for i in 2..=total {
+        let row = template.clone()
+        row.set("name","Target $i")
+        ids.push(t.add("sla_policy",row).require("id")?)
+    }
+    let key = std.crypto.SipKey.random() ?? fail conflict("missing test entropy")
+    let db = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    write_partition(mut db,s.secret,"acme",t.data)?
+    let _ = db.exec("COMMIT")?
+    ids
+}
+
+priv fn policy_values(body: str) -> Vec<str> fails { Fault } {
+    let field_body = body.split("name=\"sla_policy_id\"").get(1) ?? fail missing("policy selector")
+    let options = field_body.split("</select>")[0].split("<option")
+    if options.len() < 2 || !options[1].contains("value=\"\">No target</option>") { fail missing("No target") }
+    let ids: Vec<str> = []
+    for i in 2..options.len() {
+        let value = options[i].split("value=\"").get(1) ?? fail missing("option ID")
+        ids.push(value.split("\"")[0].clone())
+    }
+    ids
+}
+
+test "new work reaches the complete 500 and 501 policy lists and assigns policy 501 exactly once" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/workspace/targets.db")?
+        s.keys.insert("desk-account",Principal { actor:"desk",tenant:"acme",role:.Operator })
+        let ids = seed_selector(s,499)?
+        ids.push(test_owner(s,.UpsertSlaPolicy,indexed_target(500))?.child("sla_policy").require("id")?)
+        provide { Web(s.clone()) } {
+            let staff = plan_login("desk-account")?
+            let path = "/app/new?tenant=acme"
+            assert policy_values(visit(path,staff).body_text()?)? == ids
+            let last = test_owner(s,.UpsertSlaPolicy,indexed_target(501))?.child("sla_policy").require("id")?
+            ids.push(last.clone())
+            let q = field("page",field("page_size",501u64))
+            let first = test_owner(s,.ListSlaPolicies,q)?
+            assert first.items("sla_policies").len() == 500 && first.child("page").text("next_page_token") == "500"
+            q.put("page",field("offset",500u64))
+            let later = test_owner(s,.ListSlaPolicies,q)?.items("sla_policies")
+            assert later.len() == 1 && later[0].text("id") == last
+            let form = visit(path,staff).body_text()?
+            let choices = policy_values(form)?
+            assert choices == ids
+            let selected = choices[500]
+            assert policy_values(visit("$path&offset=500",staff).body_text()?)? == ids
+            let token = hidden_value(form,"csrf")?
+            let action = hidden_value(form,"action_key")?
+            let fields = "tenant=acme&csrf=$token&action_key=$action&action=create&kind=TROUBLE_TICKET&priority=3&title=Help&visibility=TENANT_INTERNAL&sla_policy_id=$selected"
+            assert http.call_req(form_request("/app/new",fields,staff)).status == 303
+            let request = field("id_or_display_key","INC-1")
+            let work = test_owner(s,.GetWorkItem,request)?.read<Doc>("work_item")?
+            let timers = work.read<Vec<ServiceTimer>>("sla_timers")?
+            assert work.text("sla_policy_id") == last && timers.len() == 1
+            assert timers[0].metric_kind == .FirstResponse && timers[0].target_duration_secs == 501
+            let requester = plan_login(TEST_CLIENT)?
+            assert !visit(path,requester).body_text()?.contains("sla_policy_id")
+        }
+    }
+}

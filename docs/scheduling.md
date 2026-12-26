@@ -13,6 +13,8 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 5. Under **Calendars**, create **Support hours** with UTC weekdays from 09:00 to 17:00. Enter one holiday per line. Save and reopen the calendar to check the selected weekdays.
 6. Under **SLA policies**, create **Support targets**. Select **Support hours**, choose a 30-minute first response and a four-hour resolution, then save. Go to **Work queue**, select **New work** and choose this policy for a test incident. Open the saved item to review its deadline.
 
+**New work** offers every currently active SLA policy to staff, including policies after the first page of 500. Choose **No target** to leave the policy unassigned. Requesters keep the tenant defaults. The work command checks the policy again at submission.
+
 ## Understand the controls
 
 | Area | Behavior |
@@ -30,4 +32,4 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 
 Trace [page routing](../workspace/operations.blood), [editor fields](../workspace/scheduling/defaults.blood) and [submission](../workspace/scheduling/submit.blood). The command handlers own authorization, validation, version checks and persistence. The [on-call guide](on-call.md) describes dispatch and the [deadline guide](deadlines.md) explains clock behavior. For an API edit, omitting `valid_until` keeps the current end. Set `clear_valid_until` to true to remove it. Combining both fields fails validation.
 
-Run `blood test tests/workspace/scheduling.blood tests/workspace/scheduling_limits.blood tests/state/scheduling.blood tests/state/scheduling_rows.blood --engine native`. See the [proof bounds](verification.md). The HTTP scenarios use Blood's simulated clock and filesystem with real application routing and storage transactions.
+Run `blood test tests/workspace/scheduling.blood tests/workspace/scheduling_limits.blood tests/workspace/policy_selection.blood tests/state/policy_selection.blood tests/state/coverage.blood tests/state/scheduling.blood tests/state/scheduling_rows.blood --engine native`. See the [proof bounds](verification.md). The HTTP scenarios use Blood's simulated clock and filesystem with real application routing and storage transactions.
