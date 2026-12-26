@@ -24,19 +24,19 @@ Only a `REPORTED` entity accepts this command. An `ENROLLED` reference is captur
 
 ## SealShadowComparison
 
-Write · Access `staff` · Scope `tenant` · Retry `require_key`
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 At or after `close_at`, provide `comparison_id` and `expected_version`. A source contributor cannot seal the run. Returns the updated `comparison` and immutable `report`. Every entry in `report.assessment.assessments` records the entity’s `reference_mode`. A failed or incomplete run can always be reported. A second seal cannot replace the first.
 
 ## ReviewShadowReport
 
-Write · Access `staff` · Scope `tenant` · Retry `require_key`
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 Supply `comparison_id`, `expected_version`, `report_id`, `disposition`, a one-line `reason` and an opaque `evidence_reference`. Choose `CONFIRM` only for a passing report with current bindings, or `INVESTIGATE` for any result. The reviewer must differ from the opener, sealer and all sources. Returns the updated `comparison` and a separate `review`. A review never changes the report.
 
 ## GetShadowComparison
 
-Read · Access `staff` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Provide `comparison_id` to read the plan, sealed report and review when present. Include `entity_key` to read a page of `intervals` with optional `reference` and `candidate` evidence. A missing side remains empty and retains its interval position. Supply `page` only with an entity.
 
@@ -46,13 +46,13 @@ Provide `comparison_id` to read the plan, sealed report and review when present.
 
 ## ListShadowComparisons
 
-Read · Access `staff` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Returns the newest `comparisons` first, including `ready_to_seal`, `phase`, site name, timing, `entity_count` and `enrolled_references`. The optional `monitor_id` selects either enrolled lane. You can also filter by `site_id` and `status` (`COLLECTING`, `CANCELLED`, `SEALED` or `REVIEWED`). Use `page` for pagination.
 
 ## GetShadowCoverage
 
-Read · Access `staff` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Owners, company administrators and operators can inspect all alarm conditions in one company. The optional `criteria` object accepts `minimum_duration_secs` (default 3,600), `maximum_age_secs` (default 604,800) and `reference` (`REPORTED_ONLY` by default, or `EITHER`). Both durations must be positive integers up to 31,536,000 seconds. Age starts at the end of observation. The limit itself is expired.
 
@@ -62,7 +62,7 @@ The response includes `as_of` in epoch seconds, applied `criteria`, company-wide
 
 ## GetServiceMonitoringEvidence
 
-Read · Access `staff` · Scope `tenant` · Retry `read_only`
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
 Pass `site_id` and `service_id` for a delivery at an active company site. Use the same optional `criteria` as [GetShadowCoverage](#getshadowcoverage). A `page` selects rows from `inputs`. Every row represents one active node on the delivery's path. The response includes the root, standby members and upstream sites. It counts a reused node once. Suspended inputs contribute to `totals.suspended` without disclosing their identities.
 
