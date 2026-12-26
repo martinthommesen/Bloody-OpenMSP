@@ -17,7 +17,7 @@ The list and detail views use current server time on load. Refresh to see new sa
 
 ## Check collector progress
 
-A poll label on the monitor list describes the enrolled worker's latest attempt. The separate health badge describes measured conditions. A completed poll can contain data that has since gone stale. When pickup is overdue, **Scheduled for** keeps the original due time visible. Changing the source revision starts a separate collection cycle. Open **Signals → Collection** to compare the poll interval, lease deadline, next due time, last completion and last sample. [Inventory checks](inventory-workspace.md) use the same timing and failure categories.
+A poll label on the monitor list describes the enrolled worker's latest attempt. The separate health badge describes measured conditions. A completed poll can contain data that has since gone stale. When pickup is overdue, **Scheduled for** keeps the original due time visible. Changing the source revision starts a separate collection cycle. Open **Signals → Collection** to compare the poll interval, lease deadline, next due time, last completion and last sample. [Inventory checks](inventory-workspace.md) and [neighbour reports](observed-links.md) use the same timing and failure categories.
 
 | Collector state | What to check |
 | --- | --- |
