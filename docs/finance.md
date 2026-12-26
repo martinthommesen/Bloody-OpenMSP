@@ -9,6 +9,8 @@ Open **Billing** and select the company site. Or follow **Billing periods** on t
 | Company administrator | Read billing records and propose corrections across the company's active sites. |
 | Provider owner | Record charges, decide corrections, issue bills and manage private accounting transfers. |
 
+An operator's site role covers support and viewing only, so operators cannot open Billing. A customer can open the site chooser before receiving access. It stays empty until a site qualifies.
+
 Customers need an active site grant with `VIEW` and `BILLING`. Revoking it blocks further reads and downloads, including old links. Holding `SUBSCRIPTIONS` or belonging to a team does not give billing access. Customer statements omit purchase references, internal reviewers, import destinations and external receipts.
 
 ## Review usage and the next period
@@ -32,7 +34,7 @@ When the month ends and every correction is decided, review the first open month
 
 In **Bills**, select the issued period. OpenMSP checks the statement digest, independently adds the signed lines, then rates the original month again from contract revisions and posted evidence. **Compare an external total** also checks a supplied signed total and line count. Comparison reads leave the statement intact and do not store the external balance.
 
-Use **Statement copies** for a reader's spreadsheet report or the complete JSON statement. Copies are available after delivery. For an operational import, use the provider-only **Accounting** section instead.
+The archive lists the newest months first. Currencies within a month follow alphabetical order. Use **CSV copy** for a spreadsheet report or **JSON copy** for the complete statement. These customer copies remain available after delivery. They do not reserve a transfer or create a receipt. A provider importing a bill must use **Accounting** and send only the reserved file.
 
 1. Confirm the bill has not been imported. Choose the receiving system by a stable lowercase code and select CSV or JSON. **Prepare transfer** reserves one file after checking its reconciliation. This does not send anything.
 2. Download the reserved file. Compare its byte count and SHA-256 to the displayed evidence. Pass the **transfer reference** to the receiving system as its deduplication key. It stays the same across all attempts for this bill. Configure the receiving system to reject a duplicate key before using the workflow.

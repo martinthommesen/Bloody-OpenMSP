@@ -86,7 +86,7 @@ Send the same `site_id`, `currency` and `billing_period` as the preview. Copy it
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` for `site_id`. Optional `billing_period` and `currency` filter issued `bills`. Each summary includes ID, digest, issuance time, line count and total. Provider owners can see and filter `delivery_status` by `UNPREPARED`, `PENDING`, `REJECTED` or `ACCEPTED` for the [external billing system](finance.md). Use `GetSiteBill` to inspect the lines.
+Requires `BILLING` for `site_id`. Optional `billing_period` and `currency` filter issued `bills`. Results show newest months first, then ascending currency and bill ID. Each summary includes ID, digest, issuance time, line count and total. Provider owners can see and filter `delivery_status` by `UNPREPARED`, `PENDING`, `REJECTED` or `ACCEPTED` for the [external billing system](finance.md). Use `GetSiteBill` to inspect the lines.
 
 ## GetSiteBill
 
