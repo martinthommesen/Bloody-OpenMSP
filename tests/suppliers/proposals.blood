@@ -1,0 +1,95 @@
+namespace openmsp
+
+priv fn supplier_proposal(mut t: Tx) -> Doc fails { Fault } {
+    let draft = profile_scene(mut t,2400)?
+    let work = t.get("execution",draft.require("agent_execution_id")?)?.require("work_item_id")?
+    let binding = draft.require("connector_binding_id")?
+    let q = field("work_item_id",work)
+    q.number("expected_version",1)
+    q.set("connector_binding_id",binding)
+    q.number("binding_version",1)
+    q.set("target_uri",PROFILE_TARGET)
+    q.set("from_profile","standard")
+    q.set("to_profile","reserve")
+    q.set("supplier_revision","rev-19")
+    q.set("reason","Restore cold room reserve capacity")
+    t.who = Principal { role:.Operator,tenant:"acme",actor:"field-lead" }
+    q
+}
+
+priv fn reviewed_supplier_request(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let preview = scoped_call(mut t,"PreviewSupplierChange",q)?.child("review")
+    let request = q.clone()
+    request.merge(preview,"review_token reviewed_at")
+    request.set("idempotency_key","confirmed-change")
+    request
+}
+
+test "staff review one named supplier transition before an independent approval and a single dispatch" {
+    let t = trial_tx()
+    let q = supplier_proposal(mut t)?
+    let work = field("work_item_id",q.require("work_item_id")?)
+    let actor = t.who.clone()
+    let before = std.json.encode(t.data)
+    let options = scoped_call(mut t,"ListSupplierOptions",work)?
+    assert options.child("page").num("total_count") == 2
+    assert !options.ordered().contains("secret_ref_uri") && !options.ordered().contains("endpoint_url")
+    let request = reviewed_supplier_request(mut t,q)?
+    assert !request.text("review_token").is_empty() && std.json.encode(t.data) == before
+    t.now += 1
+    let result = scoped_call(mut t,"RequestSupplierChange",request)?
+    let confirmation = result.child("request")
+    let id = confirmation.require("agent_action_id")?
+    let approval = t.get("approval",confirmation.require("approval_request_id")?)?
+    assert approval.text("change_reason") == q.text("reason") && approval.text("proposed_by") == actor.actor
+    assert approval.text("status") == "PENDING" && approval.child("policy").child("profile_impact").num("services") == 1
+    assert (try decide_action(mut t,approval,true)).is_err()
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("journal")
+    assert scoped_call(mut t,"RequestSupplierChange",request)?.ordered() == result.ordered()
+    let count = t.all("execution").len()
+    let other = reviewed_new_key(request)
+    assert (try scoped_call(mut t,"RequestSupplierChange",other)).is_err()
+    assert t.all("action").len() == 1 && t.all("execution").len() == count
+    t.who = trial_tx().who
+    assert decide_action(mut t,approval,true)?.text("status") == "APPROVED"
+    t.who = Principal { role:.Worker,tenant:"acme",actor:"worker" }
+    let claim = action_claim(t)
+    let grant = commit_test(mut t,.ClaimAgentAction,claim)?
+    assert grant.flag("has_action")
+    let report = profile_report(id,grant)?
+    assert commit_test(mut t,.ReportAgentAction,report)?.child("action").text("status") == "SUCCEEDED"
+    assert !commit_test(mut t,.ClaimAgentAction,claim)?.flag("has_action")
+    let attempt = field("agent_execution_id",confirmation.require("agent_execution_id")?)
+    attempt.put("mcp_tool_name",AgentTool.Discover)
+    attempt.put("tool_input",ActionInput { target_uris:[PROFILE_TARGET] })
+    assert (try scoped_call(mut t,"EvaluateAgentAction",attempt)).is_err()
+    t.who = actor
+    assert scoped_call(mut t,"RequestSupplierChange",request)?.ordered() == result.ordered()
+    assert t.all("action").len() == 1
+}
+
+priv fn reviewed_new_key(original: Doc) -> Doc {
+    let changed = original.clone()
+    changed.set("idempotency_key","different-key")
+    changed
+}
+
+test "a review cannot open a general tool session or transfer access to another tenant" {
+    let t = trial_tx()
+    let q = supplier_proposal(mut t)?
+    let signed = reviewed_supplier_request(mut t,q)?
+    let before = std.json.encode(t.data)
+    for role in [Role.Client,.Requester,.Worker,.Auditor,.Edge] {
+        t.who.role = role
+        assert (try scoped_call(mut t,"ListSupplierOptions",q.only("work_item_id"))).is_err()
+        assert (try scoped_call(mut t,"PreviewSupplierChange",q)).is_err()
+        assert (try scoped_call(mut t,"RequestSupplierChange",signed)).is_err()
+    }
+    t.who.role = .Operator
+    for key in ["mcp_tool_name","tool_input","agent_execution_id","config_payload_json","reviewed_model","secret_ref_uri","tenant_id"] {
+        let request = signed.clone()
+        request.set(key,"other")
+        assert (try scoped_call(mut t,"RequestSupplierChange",request)).is_err()
+    }
+    assert before == std.json.encode(t.data)
+}
