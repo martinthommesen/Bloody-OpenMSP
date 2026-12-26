@@ -7,15 +7,22 @@ priv struct BillScope {
     priv month: UsageMonth
 }
 
-/// Stable source order makes a reviewed digest reproducible after a reload.
-priv fn bill_sources(t: Tx,scope: BillScope,table: str) -> Vec<str> {
+@derive(Copy,Eq)
+priv enum BillSource { Contract, Charge, Adjustment, Statement }
+
+/// Contracts can span months. Charges, adjustments and issued statements
+/// contribute to one period. Sort by ID so reloading cannot change a digest.
+priv fn bill_sources(t: Tx,scope: BillScope,source: BillSource) -> Vec<str> {
+    let table = match source {
+        .Contract => "commercial_subscription"
+        .Charge => "subscription_charge"
+        .Adjustment => "billing_adjustment"
+        .Statement => "site_bill"
+    }
     let ids: Vec<str> = []
-    let prefix = "$table/"
-    for key in t.data.rows.keys_view() {
-        if !key.starts_with(prefix) { continue }
-        let row = t.data.rows.get_view(key) ?? continue
-        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { continue }
-        if table != "commercial_subscription" && row.text("billing_period") != scope.period { continue }
+    t.data.visit(table) { row =>
+        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { return }
+        if source != .Contract && row.text("billing_period") != scope.period { return }
         ids.push(row.text("id"))
     }
     ids.sort()
@@ -32,13 +39,11 @@ priv fn next_bill_start(t: Tx,scope: BillScope,sales: Vec<str>) -> u64 fails { F
         first = std.num.min(first,row.time("starts_at")?)
     }
     let next = usage_month(first).start
-    for key in t.data.rows.keys_view() {
-        if !key.starts_with("site_bill/") { continue }
-        let bill = t.data.rows.get_view(key) ?? continue
+    t.data.visit("site_bill") { bill =>
         if bill.text("site_id") == scope.site && bill.text("currency") == scope.currency {
             next = std.num.max(next,bill.time("period_end")?)
         }
-    }
+    }?
     next
 }
 
@@ -61,10 +66,10 @@ priv fn price_bill(t: Tx,scope: BillScope,sales: Vec<str>,basis: BillCalculation
         let row = t.get("commercial_subscription",id)?
         rate_subscription(mut result,row.require("id")?,contract_history(row)?,scope.month)?
     }
-    for id in bill_sources(t,scope,"subscription_charge") {
+    for id in bill_sources(t,scope,.Charge) {
         append_charge(mut result,posted_line(t.get("subscription_charge",id)?)?)?
     }
-    for id in bill_sources(t,scope,"billing_adjustment") {
+    for id in bill_sources(t,scope,.Adjustment) {
         if basis is .Correction(proposal) && proposal.entry.source_id == id {
             append_charge(mut result,proposal)?
         } else {
@@ -111,7 +116,7 @@ priv fn prepare_site_bill(mut t: Tx,q: Doc) -> Doc fails { Fault } {
     let scope = BillScope {
         site:billing_site(t,q)?,currency:billing_currency(q)?,period:q.require("billing_period")?,month:commercial_month(q)?
     }
-    let sales = bill_sources(t,scope,"commercial_subscription")
+    let sales = bill_sources(t,scope,.Contract)
     let next = next_bill_start(t,scope,sales)?
     if scope.month.start < next { fail conflict("That month is closed or predates the subscription.") }
     let bill = site_bill_quote(t,scope,next,sales)?
@@ -150,20 +155,18 @@ priv fn read_site_bills(t: Tx,q: Doc) -> Doc fails { Fault } {
     if q.has("billing_period") { let _ = commercial_month(q)? }
     if q.has("currency") { let _ = billing_currency(q)? }
     let rows: Vec<Doc> = []
-    for key in t.data.rows.keys_view() {
-        if !key.starts_with("site_bill/") { continue }
-        let bill = t.data.rows.get_view(key) ?? continue
-        if bill.text("site_id") != site || bill.text("tenant_id") != t.tenant { continue }
-        if q.has("billing_period") && bill.text("billing_period") != q.text("billing_period") { continue }
-        if q.has("currency") && bill.text("currency") != q.text("currency") { continue }
+    t.data.visit("site_bill") { bill =>
+        if bill.text("site_id") != site || bill.text("tenant_id") != t.tenant { return }
+        if q.has("billing_period") && bill.text("billing_period") != q.text("billing_period") { return }
+        if q.has("currency") && bill.text("currency") != q.text("currency") { return }
         let summary = bill.only("id version tenant_id site_id currency billing_period period_start period_end issued_at digest line_count total_minor")
         if provider_finance(t) {
             let status = bill_transfer_state(t,site,summary.require("id")?)?
-            if filter is .Some(required) && required != status { continue }
+            if filter is .Some(required) && required != status { return }
             summary.put("delivery_status",status)
         }
         rows.push(summary)
-    }
+    }?
     // Each currency closes independently. Stable ordering keeps a page
     // boundary through the same month independent of row insertion order.
     rows.sort_by { a,b =>
