@@ -56,7 +56,7 @@ A live assessment without `at` also returns `coverage_token`. This provider-spec
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and the same path selectors as `ResolveAgreement`. Omit `duty` and `at`. Returns paged candidate `duties` for the verified paths, each with a `duty` label. Always resolve the selected duty again for the combined decision.
+Supply `site_id` and the same path selectors as `ResolveAgreement`. Omit `duty` and `at`. Returns paged candidate `duties` for the verified paths, each with a `duty` label. All selected paths must support the duty and agree on accountability. Always resolve the selected duty again for the combined decision.
 
 ## ListSupportDuties
 

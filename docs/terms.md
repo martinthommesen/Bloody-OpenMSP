@@ -83,6 +83,8 @@ Separate agreements may overlap at several scopes. A more specific agreement doe
 
 ## Multiple affected paths
 
+To discover support labels, leave the duty blank. Use [`support_duties`](../domains/terms/discovery.blood) for one authorized path or `shared_support_duties` for all confirmed paths on the affected delivery. History is selected once at the shared instant. A common label requires an eligible grant on every route and a coherent combined decision. Two independently covered routes can have different accountable providers. In that case the common picker omits the duty.
+
 Use [`resolve_paths`](../domains/terms/paths.blood) on verified subjects for the same company, delivery, site, duty and second. Supply each affected resource once. A clause covering the entire site can match several resources. The resulting decision keeps that clause once, preserves its exclusion evidence and lists the individual subjects in resource order.
 
 Every path must have its own support and action permissions. If the primary line permits notifications and the standby link does not, losing both links cannot authorize contact. Check `UNCOVERED_PATH`, `PARTIAL_CASE_COVERAGE` and `PARTIAL_NOTIFICATION_COVERAGE` when the combined terms appear to permit more than an individual path does. Resolve conflicting responsibility even when each path has one clear owner on its own.
