@@ -16,6 +16,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |
 | Inspect an execution, review a proposal or confirm recovery | [Agent execution, approval and dispatch](reference/automation.md) |
 | Bind a destination, subscribe to events or retry delivery | [Connectors and event delivery](reference/delivery.md) |
+| Map a delivery, explain a failure or check recovery evidence | [Service inventory and impact](reference/service-map.md) |
 | Resolve identifiers or explain which services a change affects | [Service context and impact](reference/context.md) |
 | Refresh a view, inspect a journal or verify monthly usage | [Discovery, synchronization and evidence](reference/evidence.md) |
 | Find, edit or share a runbook or suggest a service | [Knowledge and intent](reference/knowledge.md) |

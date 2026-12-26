@@ -81,6 +81,8 @@ Supply `asset_id`, its current `site_id`, `expected_version`, `action`, a one-li
 
 ## Replace an installed unit
 
+If a [service resource](service-map.md#change-a-definition) refers to the unit, detach it and its monitor before a stock return or public swap. The resource remains in the service map. Bind the replacement at its current revision and collect fresh evidence before relying on it.
+
 If the supplier sends a different serial, receive it as a separate unit. [SwapAssets](../domains/assets/swap.blood) checks both current versions and both sites before recording either change. The spare takes over the site, location, custodian and operating status. A unit under maintenance passes on its prior status. The original returns to local stock unless you supply a return authorization. Neither unit changes its acquisition details.
 
 ```sh

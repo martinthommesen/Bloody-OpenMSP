@@ -1,0 +1,76 @@
+namespace openmsp
+
+priv fn service_signal(health: SignalHealth) -> openmsp.topology.Signal {
+    match health {
+        .Healthy => .Healthy
+        .Degraded => .Impaired
+        .Unavailable => .Failed
+        .Unknown => .Unknown
+    }
+}
+
+@derive(Copy)
+priv struct ServiceWatermark {
+    priv at: u64
+    priv basis: ServiceBasis = .BeforeBinding
+}
+
+/// All measures in a snapshot share one observation time. A current
+/// failure establishes an outage despite another expired metric. An
+/// impairment needs known availability and one live performance fault.
+/// Recovery requires every relevant metric to be fresh.
+priv fn service_snapshot(t: Tx,node: ServiceRecord,monitor: Doc,after: ServiceWatermark) -> ServiceEvidence fails { Fault } {
+    let profile = monitor.read<MonitorProfile>("profile")?
+    let current = current_signals(t,monitor)?
+    if current.measures.is_empty() { return service_gap(t,node,.NoSample)? }
+    if current.measures.len() != profile.measures.len() { fail conflict("incomplete monitor projection") }
+    let oldest = std.u64.MAX
+    let valid_until = std.u64.MAX
+    for i in 0..profile.measures.len() {
+        let metric = profile.measures[i]
+        if metric.impact == .Informational { continue }
+        let status = current.measures[i].read<openmsp.telemetry.Status>("status")?
+        let health = metric_health(metric.impact,status)
+        if current.health == .Unavailable && health != .Unavailable { continue }
+        if current.health == .Degraded && metric.impact == .Performance && health != .Degraded { continue }
+        let at = status.observed_at ?? return service_gap(t,node,.NoSample)?
+        if at <= after.at { return service_gap(t,node,after.basis)? }
+        if at > std.u64.MAX - metric.policy.stale_after_secs { fail conflict("invalid sample clock") }
+        oldest = std.num.min(oldest,at)
+        valid_until = std.num.min(valid_until,at+metric.policy.stale_after_secs)
+    }
+    if oldest == std.u64.MAX { return service_gap(t,node,.NoSample)? }
+    let sample = openmsp.topology.Observation {
+        company_id:t.tenant.clone(),node_id:node.id.clone(),
+        evidence_id:"monitor/${node.monitor_id}/${node.monitor_profile_version}/$oldest",
+        signal:service_signal(current.health),observed_at:oldest,valid_until
+    }
+    let basis: ServiceBasis = if valid_until <= t.now { .Stale } else if current.health == .Unknown { .Unconfirmed } else { .Snapshot }
+    ServiceEvidence { basis,observation:.Some(sample) }
+}
+
+priv fn service_measurement(t: Tx,node: ServiceRecord,windows: ServiceMaintenance) -> ServiceEvidence fails { Fault } {
+    if !service_site_active(t,node.site_id)? { return service_gap(t,node,.SiteUnavailable)? }
+    let after = ServiceWatermark { at:node.bound_since }
+    if !node.asset_id.is_empty() {
+        let asset = t.get("asset",node.asset_id) ?? return service_gap(t,node,.AssetUnavailable)?
+        if asset.text("tenant_id") != t.tenant || asset.text("site_id") != node.site_id ||
+            asset.read<AssetStatus>("status")? != .InService { return service_gap(t,node,.AssetUnavailable)? }
+        let changed = asset.time("updated_at")?
+        if changed > after.at { after = ServiceWatermark { at:changed,basis:.BeforeAssetChange } }
+    }
+    if node.monitor_id.is_empty() {
+        if node.requirements.is_empty() || !node.asset_id.is_empty() { return service_gap(t,node,.Unmeasured)? }
+        return ServiceEvidence { basis:.Dependencies }
+    }
+    let monitor = t.get("monitor",node.monitor_id) ?? return service_gap(t,node,.MonitorUnavailable)?
+    if monitor.text("tenant_id") != t.tenant || monitor.text("site_id") != node.site_id || !monitor.flag("enabled") {
+        return service_gap(t,node,.MonitorUnavailable)?
+    }
+    if monitor.read<u64>("version")? != node.monitor_profile_version { return service_gap(t,node,.ProfileChanged)? }
+    let uri = canonical(t,monitor.require("resource_uri")?)
+    if windows.active.contains(uri) { return service_gap(t,node,.Suppressed)? }
+    let end = windows.closed.get(uri) ?? 0
+    if end > after.at { after = ServiceWatermark { at:end,basis:.BeforeMaintenanceEnd } }
+    service_snapshot(t,node,monitor,after)?
+}
