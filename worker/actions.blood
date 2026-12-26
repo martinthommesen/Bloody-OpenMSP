@@ -6,12 +6,14 @@ priv service ToolQueue {
     fn claim(request: Doc) -> Doc fails { Fault };
     fn renew(request: Doc) -> Doc fails { Fault };
     fn report(request: Doc) -> Doc fails { Fault };
+    fn delayed(request: Doc) -> Doc fails { Fault };
 }
 
 priv layer LocalToolQueue(worker: Worker): ToolQueue needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     fn claim(request: Doc) -> Doc fails { Fault } { worker_call(worker,.ClaimAgentAction,request)? }
     fn renew(request: Doc) -> Doc fails { Fault } { worker_call(worker,.HeartbeatAgentAction,request)? }
     fn report(request: Doc) -> Doc fails { Fault } { worker_call(worker,.ReportAgentAction,request)? }
+    fn delayed(request: Doc) -> Doc fails { Fault } { worker_call(worker,.RecordDelayedSupplierReceipt,request)? }
 }
 
 priv fn poll_action(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
@@ -21,22 +23,31 @@ priv fn poll_action(worker: Worker, routes: Doc, mut cycle: Cycle) -> bool
     }
 }
 
-priv fn no_tool_dispatch(id: str, reason: str) -> ToolReceipt {
-    ToolReceipt { agent_action_id:id.clone(),outcome:.Failed,evidence_reference:"worker/not-sent/$reason" }
+priv struct ToolObservation {
+    priv receipt: ToolReceipt
+    priv version: u64 = 0
+    priv leased_until: u64 = 0
 }
 
-priv fn perform_tool(profile: WorkerProfile, grant: Doc, lease: Doc, mut cycle: Cycle) -> Option<ToolReceipt>
+priv fn no_tool_dispatch(id: str, reason: str) -> ToolObservation {
+    let receipt = ToolReceipt { agent_action_id:id.clone(),outcome:.Failed,evidence_reference:"worker/not-sent/$reason" }
+    ToolObservation { receipt }
+}
+
+priv fn perform_tool(profile: WorkerProfile, grant: Doc, lease: Doc, mut cycle: Cycle) -> Option<ToolObservation>
     needs { ToolQueue, std.sys.Clock, WorkerChannel, WorkerCredentials } fails { Fault } {
     let id = lease.require("agent_action_id")?
     let call = prepare_tool(profile,grant) ?? return .Some(no_tool_dispatch(id,"binding"))
     let seconds = (call.peer.client.timeout_ms + 999) / 1000
     let renewed = ToolQueue.renew(lease)?
     if renewed.read<bool>("cancel_requested")? { return .None }
-    if renewed.read<u64>("leased_until")? <= wall_seconds() + seconds + 1 {
+    let leased_until = renewed.read<u64>("leased_until")?
+    if leased_until <= wall_seconds() + seconds + 1 {
         return .Some(no_tool_dispatch(id,"dispatch-window"))
     }
+    let version = renewed.read<u64>("version")?
     cycle.tool_calls += 1
-    .Some(submit_mcp(call))
+    .Some(ToolObservation { receipt:submit_mcp(call),version,leased_until })
 }
 
 priv fn poll_tool(profile: WorkerProfile, routes: Doc, mut cycle: Cycle) -> bool
@@ -51,12 +62,11 @@ priv fn poll_tool(profile: WorkerProfile, routes: Doc, mut cycle: Cycle) -> bool
     }
     let request = field("agent_action_id",action.require("id")?)
     request.set("lease",grant.require("lease")?)
-    let receipt = perform_tool(profile,grant,request,mut cycle)? ?? {
+    let response = perform_tool(profile,grant,request,mut cycle)? ?? {
         cycle.cancelled += 1
         return true
     }
-    request.put("receipt",receipt)
-    let report = ToolQueue.report(request)?
+    let report = record_tool_observation(action,request,response)?
     match report.child("action").read<ActionStatus>("status")? {
         .Review => { cycle.reviewed_later += 1 }
         .Failed => { cycle.tool_failures += 1 }
