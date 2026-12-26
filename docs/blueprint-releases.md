@@ -104,18 +104,18 @@ Start with [manifest preparation](../domains/blueprints/manifest.blood), [type c
 ```sh
 blood check --all-errors
 blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/blueprints tests/state/blueprint_*.blood tests/catalog.blood tests/catalog_revision.blood tests/state/access.blood tests/operations.blood --engine native
+blood test tests/blueprints tests/state/blueprints tests/catalog.blood tests/catalog_revision.blood tests/state/access.blood tests/operations.blood --engine native
 ```
 
 Each [finite model](verification.md) invokes the implementation, requires an exhaustive `Proved` result and asserts exact state and edge counts.
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
-| [ManifestCheck](../tests/state/blueprint_validation.blood) | Twenty manifest shapes × two read commands × two ownership scopes. Rejections and valid previews leave data unchanged. | 80 | 1,760 |
-| [ReleasePlan](../tests/state/blueprint_release.blood) | Ten publication paths × post-review edit × retry. Only a matching plan can publish a permitted revision. | 40 | 480 |
-| [BlueprintSource](../tests/state/blueprint_source.blood) | Ten release cases × two ownership scopes × retry. Wrong, stale and previously released sources cannot take control. | 40 | 480 |
-| [BlueprintRules](../tests/state/blueprint_rules.blood) | Ten expressions × priority × environment. Static checks and runtime values agree for the admitted cases. | 40 | 480 |
-| [BlueprintReaders](../tests/state/blueprint_readers.blood) | Three publication states × two scopes × four roles × kind × enablement × site reservation × visibility rule. List, key, revision, effective and override reads enforce the [role matrix](catalog.md#choose-a-catalog-view). | 384 | 4,608 |
-| [BlueprintPresentation](../tests/state/blueprint_workspace.blood) | Four tenant configurations × grouping × reader role. The page and catalog agree on visibility, and the order retains grouped and ungrouped values. | 16 | 96 |
+| [ManifestCheck](../tests/state/blueprints/validation.blood) | Twenty manifest shapes × two read commands × two ownership scopes. Rejections and valid previews leave data unchanged. | 80 | 1,760 |
+| [ReleasePlan](../tests/state/blueprints/release.blood) | Ten publication paths × post-review edit × retry. Only a matching plan can publish a permitted revision. | 40 | 480 |
+| [BlueprintSource](../tests/state/blueprints/source.blood) | Ten release cases × two ownership scopes × retry. Wrong, stale and previously released sources cannot take control. | 40 | 480 |
+| [BlueprintRules](../tests/state/blueprints/rules.blood) | Ten expressions × priority × environment. Static checks and runtime values agree for the admitted cases. | 40 | 480 |
+| [BlueprintReaders](../tests/state/blueprints/readers.blood) | Three publication states × two scopes × four roles × kind × enablement × site reservation × visibility rule. List, key, revision, effective and override reads enforce the [role matrix](catalog.md#choose-a-catalog-view). | 384 | 4,608 |
+| [BlueprintPresentation](../tests/state/blueprints/workspace.blood) | Four tenant configurations × grouping × reader role. The page and catalog agree on visibility, and the order retains grouped and ungrouped values. | 16 | 96 |
 
 The models cover the declared combinations. They do not prove every possible expression, every interleaving of concurrent database writers or correctness of a remote fulfillment service.

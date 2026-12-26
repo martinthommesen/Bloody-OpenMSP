@@ -76,7 +76,7 @@ Even a valid snapshot contains **no evidence of removal**. Keep prior inventory 
 
 ## Verify or extend
 
-Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, malformed and duplicate fields, and a full 1,024-position chain. [Finite Blood models](../tests/state/discovery/) call the production decoder, require `Proved`, and assert exact counts.
+Run `blood test tests/discovery tests/state/discovery tests/assets/identity.blood tests/state/assets/identity.blood --engine native`. [Examples](../tests/discovery/) cover schema differences, exact byte and scalar limits, malformed and duplicate fields, and a full 1,024-position chain. [Finite Blood models](../tests/state/discovery/) call the production decoder, require `Proved`, and assert exact counts.
 
 | Model | Invariant and bounds | States | Edges |
 | --- | --- | ---: | ---: |

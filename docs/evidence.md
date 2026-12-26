@@ -30,7 +30,7 @@ The [workspace handlers](../workspace/evidence/) translate form fields into type
 ```sh
 blood check --all-errors
 blood lint
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/evidence.blood tests/state/evidence.blood tests/state/evidence_usage.blood tests/state/audit.blood tests/usage --engine native
+blood test tests/workspace/evidence.blood tests/state/evidence.blood tests/state/evidence_usage.blood tests/state/audit.blood tests/usage --engine native
 ```
 
 The [proof index](verification.md#what-the-proofs-cover) gives the input bounds and exclusions.

@@ -66,7 +66,7 @@ The [ring](../domains/monitoring/summaries/) keeps one head per active measureme
 Push, frame and poll receipts all apply summary changes in the transaction that saves the raw reading. A retry that contributes no new measurement leaves both histories unchanged. A rejected write discards provisional updates. The head must match the latest raw observation and the numbered slot it references. Never repair a mismatch by inserting a fabricated reading.
 
 ```console
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/performance tests/state/performance tests/telemetry tests/state/telemetry tests/monitoring tests/state/monitoring tests/workspace/monitoring tests/state/monitoring_ui tests/shadow/gateways --engine native
+blood test tests/performance tests/state/performance tests/telemetry tests/state/telemetry tests/monitoring tests/state/monitoring tests/workspace/monitoring tests/state/monitoring_ui tests/shadow/gateways --engine native
 ```
 
 [Scenarios](../tests/performance/) exercise eviction, exact arithmetic, acquisition versus receipt, source changes, HTTP controls, poll sweeps and retries. [Post-quantum loopback gateways](../tests/shadow/gateways/) exercise both interface formats using synthetic reports. The [state checks](../tests/state/performance/) require exhaustive `Proved` results and exact nonempty counts.
