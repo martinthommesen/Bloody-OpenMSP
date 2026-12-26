@@ -4,6 +4,8 @@ Open **Operations → Monitoring** in a selected company. The [command guide](re
 
 Open **Parallel runs** to [compare two monitoring streams](shadow-workspace.md) across a scheduled exercise. Operators can inspect the evidence, seal a report and take part in an independent review. Collection and alert handling continue throughout the exercise.
 
+Open **Maintenance** to [review booked windows](maintenance.md#schedule-from-the-workspace) for one resource, a site or the company. Check the end time before using fresh readings to verify recovery.
+
 ## Start a shift
 
 1. Open **Firing**. Follow a monitor name to see its site, resource, collector and current signals. Select **All sites** to clear a site filter. From a site, **View monitors** limits the list to that location.

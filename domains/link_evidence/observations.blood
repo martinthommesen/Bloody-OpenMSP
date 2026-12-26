@@ -1,0 +1,102 @@
+namespace openmsp
+
+priv const LINK_HISTORY: u64 = 8
+
+priv fn link_slot(source: str,sequence: u64) -> str { "$source/${sequence%LINK_HISTORY}" }
+
+priv fn link_header(row: Doc) -> Doc {
+    row.only("source_id source_version site_id site_version sequence observed_at received_at payload_hash reported_by reading_count")
+}
+
+priv fn prior_observation(t: Tx,id: str,sequence: u64) -> Doc fails { Fault } {
+    let item = t.get("link_snapshot",link_slot(id,sequence))?
+    if item.num("sequence") != sequence || item.text("source_id") != id { fail missing("link snapshot") }
+    item
+}
+
+priv fn link_history(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let id = service_id_field(q,"source_id")?
+    let _ = authorized_link_source(t,id)?
+    if t.op == .GetLinkSnapshot {
+        service_input(q,"source_id sequence")?
+        let snapshot = prior_observation(t,id,q.read<u64>("sequence")?)?
+        let answer = link_header(snapshot)
+        answer.merge(snapshot,"readings device")
+        return field("snapshot",answer)
+    }
+    service_input(q,"source_id page")?
+    let results: Vec<Doc> = []
+    let latest = t.get("link_latest",id) ?? Doc {}
+    let cursor = latest.num("sequence")
+    while cursor > 0 && results.len() < LINK_HISTORY {
+        results.push(link_header(prior_observation(t,id,cursor)?))
+        cursor -= 1
+    }
+    page("snapshots",results,q)?
+}
+
+/// Count suspended sites as well, so restoring a site cannot invalidate
+/// the comparison. A new observer revision invalidates the previous sample.
+priv fn reserve_link_reports(t: Tx,id: str,size: u64) fails { Fault } {
+    let total = size
+    for head in t.all("link_latest") {
+        let other = head.require("source_id")?
+        if id == other { continue }
+        let source = t.get("link_source",other)?
+        if source.num("version") == head.num("source_version") { total += head.read<u64>("reading_count")? }
+    }
+    if total > openmsp.links.MAX_REPORTS { fail conflict("company connection report limit reached") }
+}
+
+priv fn link_read_ack(row: Doc,repeated: bool) -> Doc {
+    let answer = field("snapshot",link_header(row))
+    answer.toggle("duplicate",repeated)
+    answer
+}
+
+priv fn record_connections(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"source_id expected_version observed_at snapshot_json")?
+    if t.who.role != .Worker { fail denied() }
+    let id = service_id_field(q,"source_id")?
+    // A collector may submit only to its enrolled source. It has no right
+    // to browse the site or inspect the other endpoint.
+    let source = t.get("link_source",id) ?? fail denied()
+    if source.text("tenant_id") != t.tenant || source.text("source_actor") != t.who.actor ||
+        !service_site_active(t,source.require("site_id")?)? || !observer_enabled(t,source)? { fail denied() }
+    service_revision(source,q)?
+    let version = source.read<u64>("version")?
+    let at = q.read<u64>("observed_at")?
+    let raw = q.read<str>("snapshot_json")?
+    let hash = digest(raw)
+    let before = t.get("link_latest",id) ?? Doc {}
+    if at > t.now || at < source.time("updated_at")? || t.now-at >= source.num("stale_after_secs") {
+        fail conflict("submit a current connection snapshot after enrollment")
+    }
+    if at <= before.num("observed_at") {
+        if at == before.num("observed_at") && version == before.num("source_version") && before.text("payload_hash") == hash {
+            return link_read_ack(before,true)
+        }
+        fail conflict("a newer or different observation was already recorded")
+    }
+    let profile = link_profile(source)?
+    let readings = openmsp.links.read(profile,raw) catch {
+        e => fail invalid("invalid connection report (${std.text.show(e)})")
+    }
+    reserve_link_reports(t,id,readings.len())?
+    let sequence = before.num("sequence")+1
+    let row = field("source_id",id)
+    row.set("site_id",source.require("site_id")?)
+    row.number("site_version",t.get("site",source.require("site_id")?)?.read<u64>("version")?)
+    row.number("source_version",version)
+    row.number("sequence",sequence)
+    row.number("observed_at",at)
+    row.number("received_at",t.now)
+    row.number("reading_count",readings.len())
+    row.set("reported_by",t.who.actor)
+    row.set("payload_hash",hash)
+    row.put("device",profile.device)
+    row.put("readings",readings)
+    let _ = t.save("link_snapshot",link_slot(id,sequence),row)
+    let head = t.save("link_latest",id,link_header(row))
+    link_read_ack(head,false)
+}

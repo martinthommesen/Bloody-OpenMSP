@@ -37,7 +37,7 @@ export OPENMSP_DB="$(mktemp -d)/openmsp.db"
 ./openmsp call VerifyAuditChain '{"tenant_id":"acme"}'
 ```
 
-Check for `INC-1` in `work_items` and `chain_intact` set to `true`. Running the same `CreateWorkItem` again replays its receipt. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Use a fresh path for an [unsupported store format](docs/architecture.md#storage-protection).
+Check for `INC-1` in `work_items` and `chain_intact` set to `true`. Running the same `CreateWorkItem` again replays its receipt. Local `call` has owner authority. Keep the random 32-byte key separate from the database. Losing it makes encrypted content unreadable. Use a fresh path for an [unsupported store format](docs/architecture.md#storage-protection). [Check a backup](docs/store-recovery.md) with `./openmsp verify-store` before resuming work.
 
 To use the same ticket in the browser, stop the demo first. Start the server from this shell.
 

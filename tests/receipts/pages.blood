@@ -1,0 +1,85 @@
+namespace openmsp
+
+priv fn repeated_ticket(token: str) -> Doc {
+    let q = field("title","No cooling on the loading dock")
+    q.set("kind","TROUBLE_TICKET")
+    q.set("idempotency_key",token)
+    q
+}
+
+priv fn two_in_one_page() -> (str,str) fails { Fault } {
+    let t = trial_tx()
+    t.who = Principal { tenant:"*",actor:"operator",role:.Owner }
+    t.op = .CreateWorkItem
+    t.secret = STORE_TEST_KEY
+    let seen = Map.new<str,str>()
+    // More candidate requests than possible pages guarantees a shared page.
+    for i in 0..257 {
+        let token = "synthetic-$i"
+        let key = request_identity(t,repeated_ticket(token))? ?? fail invalid("expected a receipt")
+        let slot = receipt_slot(key.key)?
+        if (try seen.get(slot)) is .Ok(prior) { return (prior,token) }
+        seen.insert(slot,token)
+    }
+    fail conflict("expected a shared page")
+}
+
+priv fn only_receipt_page(path: str) -> str needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    let db = bsqlite.Database.open(path)?
+    defer bsqlite.Database.close(move db)
+    let rows = db.query("SELECT state FROM receipt_pages")?
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("expected a sealed page") }
+    if rows.cell(1,0) is .Some { fail conflict("expected one receipt page") }
+    std.text.from_utf8_slice(bytes) ?? fail conflict("invalid receipt text")
+}
+
+test "two commands sharing a page replay their own receipt after restart and preserve the journal" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("receipts")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let (a,b) = two_in_one_page()?
+        let first = test_owner(s,.CreateWorkItem,repeated_ticket(a))?
+        let second = test_owner(s,.CreateWorkItem,repeated_ticket(b))?
+        assert first.child("work_item").text("id") != second.child("work_item").text("id")
+        let original = stored_text(s.path,"acme")?
+        let sealed = only_receipt_page(s.path)?
+        assert sealed.contains("ciphertext") && !sealed.contains("cooling") && !sealed.contains("synthetic-")
+        let current = reopen_segment_fixture(s.path,.Complete)?
+        assert current.receipts.is_empty() && current.receipt_pages.len() == 1
+        assert test_owner(s,.CreateWorkItem,repeated_ticket(b))?.ordered() == second.ordered()
+        assert test_owner(s,.CreateWorkItem,repeated_ticket(a))?.ordered() == first.ordered()
+        let changed = repeated_ticket(a)
+        changed.set("title","Changed decision")
+        assert (try test_owner(s,.CreateWorkItem,changed)) is .Err(e) && e.status == 409
+        assert stored_text(s.path,"acme")? == original && only_receipt_page(s.path)? == sealed
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.num("verified_entry_count") == 2
+    }
+}
+
+test "a missing or obsolete receipt page cannot turn a committed action into a second write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("receipt-loss")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let (a,b) = two_in_one_page()?
+        let _ = test_owner(s,.CreateWorkItem,repeated_ticket(a))?
+        let earlier = only_receipt_page(s.path)?
+        let _ = test_owner(s,.CreateWorkItem,repeated_ticket(b))?
+        let original = stored_text(s.path,"acme")?
+        for missing in [false,true] {
+            {
+                let db = bsqlite.Database.open_rw(s.path)?
+                defer bsqlite.Database.close(move db)
+                if missing { let _ = db.exec("DELETE FROM receipt_pages")? }
+                else { let _ = db.exec_params("UPDATE receipt_pages SET state=?",[bsqlite.OwnedVal.text(earlier)])? }
+            }
+            for token in [a.clone(),b.clone()] {
+                let result = try test_owner(s,.CreateWorkItem,repeated_ticket(token))
+                assert result is .Err(e) && e.status == 409 && e.message.contains("receipt")
+            }
+            assert test_owner(s,.ListWorkItems,Doc {})?.items("work_items").len() == 2
+            assert stored_text(s.path,"acme")? == original
+        }
+    }
+}

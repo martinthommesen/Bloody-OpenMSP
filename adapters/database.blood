@@ -1,27 +1,39 @@
 namespace openmsp
 
 priv fn read_partition(mut db: bsqlite.Database, secret: str, id: str, mode: JournalRead = .Complete) -> Partition needs { std.sys.Fs } fails { bsqlite.Error, Fault } {
+    let .Some(s) = partition_text(mut db,id)? else { return Partition {} }
+    open_partition(mut db,secret,id,mode,s)?
+}
+
+priv fn partition_text(mut db: bsqlite.Database,id: str) -> Option<str> needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
     let args = [bsqlite.OwnedVal.text(id)]
-    let rows = db.query_params("SELECT state FROM tenants WHERE id=?", args)?
-    if rows.is_empty() { return Partition {} }
-    let .Some(.Text(bytes)) = rows.cell(0, 0) else { fail conflict("invalid partition type") }
-    let s = std.text.from_utf8_slice(bytes) ?? fail conflict("invalid partition text")
+    let rows = db.query_params("SELECT state FROM tenants WHERE id=?",args)?
+    if rows.is_empty() { return .None }
+    let .Some(.Text(bytes)) = rows.cell(0,0) else { fail conflict("invalid partition type") }
+    .Some(std.text.from_utf8_slice(bytes) ?? fail conflict("invalid partition text"))
+}
+
+priv fn open_partition(mut db: bsqlite.Database,secret: str,id: str,mode: JournalRead,s: str)
+    -> Partition needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
     let sealed = std.json.decode<Envelope>(s) ?? fail conflict("unsupported store format, select a new OPENMSP_DB")
     let data = decrypt<Partition>(secret, id, .Partition, sealed)?
     validate_current_history(data,id)?
+    if !data.receipts.is_empty() || data.receipt_pages.len() > 256 { fail conflict("invalid receipt directory") }
     if mode == .Complete && data.archived.count > 0 { restore_journal(mut db,secret,id,mut data)? }
     data
 }
 
 priv fn write_partition(mut db: bsqlite.Database, secret: str, id: str, data: Partition, prior: u64 = 0)
     needs { std.sys.Fs, std.sys.Random } fails { bsqlite.Error, Fault } {
-    if data.journal.len() < JOURNAL_SEGMENT_SIZE {
-        seal_partition(mut db,secret,id,data)?
-        return
-    }
     let current = data.clone()
-    split_journal(mut db,secret,id,mut current,prior)?
-    seal_partition(mut db,secret,id,current)?
+    commit_partition(mut db,secret,id,mut current,prior)?
+}
+
+priv fn commit_partition(mut db: bsqlite.Database,secret: str,id: str,mut data: Partition,prior: u64)
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    if data.journal.len() >= JOURNAL_SEGMENT_SIZE { split_journal(mut db,secret,id,mut data,prior)? }
+    if !data.receipts.is_empty() { close_receipt_pages(mut db,secret,id,mut data)? }
+    seal_partition(mut db,secret,id,data)?
 }
 
 priv fn seal_partition(mut db: bsqlite.Database, secret: str, id: str, data: Partition)
@@ -65,6 +77,7 @@ priv fn begin_partition_access(mut db: bsqlite.Database,write: bool,exists: bool
         if !exists {
             let _ = db.exec("CREATE TABLE IF NOT EXISTS tenants (id TEXT PRIMARY KEY, state TEXT NOT NULL)")?
             let _ = db.exec("CREATE TABLE IF NOT EXISTS journal_segments (id TEXT PRIMARY KEY, state TEXT NOT NULL)")?
+            let _ = db.exec("CREATE TABLE IF NOT EXISTS receipt_pages (id TEXT PRIMARY KEY, state TEXT NOT NULL)")?
         }
     } else {
         // bsqlite refreshes an idle reader between statements. Pin one
@@ -95,20 +108,22 @@ priv fn transact(path: str, secret: str, who: Principal, op: Operation, q: Doc, 
     if r.domain == .Swarm { read_peers(mut db, mut tx, q)? }
     if !r.write { let _ = db.exec("COMMIT")? }
     load_zones(mut tx, q)?
+    let plan = authorize_command(tx,q)?
+    if plan.retry is .Some(identity) { load_receipt_page(mut db,secret,tenant,mut tx.data,identity.key)? }
     let original = tx.seq()
     let receipts = tx.data.receipts.len()
     let directory_seq = tx.directory.sequence()
-    let result = execute(mut tx, q)?
+    let result = execute_authorized(mut tx,q,move plan)?
     if r.write {
         if directory_seq != tx.directory.sequence() {
-            write_partition(mut db, secret, "_provider", tx.directory)?
+            commit_partition(mut db,secret,"_provider",mut tx.directory,directory_seq)?
         }
         for peer in tx.changed_peers.items_view() {
             let state = tx.peers.get_view(peer) ?? fail conflict("child transaction missing")
             write_partition(mut db, secret, peer, state)?
         }
         if tx.seq() != original || receipts != tx.data.receipts.len() {
-            write_partition(mut db, secret, tenant, tx.data,original)?
+            commit_partition(mut db,secret,tenant,mut tx.data,original)?
         }
         let _ = db.exec("COMMIT")?
     }
