@@ -52,23 +52,29 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Pass `page_id` and `expected_version` to acknowledge a triggered page. Set `resolve` to true to resolve an open page instead. An optional `note` is tokenized. The returned `page` has no pending escalation deadline.
 
+## PreviewMaintenanceWindow
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply a title, start and end, window kind and resource selection. For a scheduled edit include `maintenance_window_id` and `expected_version`. Read `review` for the pinned resource URIs, matching monitors and overlapping windows. Inspect the full counts alongside up to 32 examples in each list. Preview writes nothing. See [maintenance](../maintenance.md).
+
 ## UpsertMaintenanceWindow
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `title`, `starts_at`, `ends_at`, `window_kind` and `affected_sid_uris`. Choose `SUPPRESS_ALARMS` or `CHANGE_FREEZE`. Only a freeze can use `tenant_wide` instead of targets. To edit a future window add `maintenance_window_id` and `expected_version`. Returns `maintenance_window`. The end instant is excluded.
+Return the previewed fields, `review_token` and `reviewed_at`. Set `confirm_tenant_wide` to true only for a company-wide change freeze. Use `SUPPRESS_ALARMS` or `CHANGE_FREEZE` and select up to 32 distinct resources through `affected_sid_uris` and `monitored_resources`. The same actor and role must confirm before the ten-minute review expires and no later than the start. Only scheduled windows can be edited. Returns `maintenance_window` with its pinned targets. The end instant is excluded.
 
 ## ListMaintenanceWindows
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `windows`, including expired and cancelled records. Check `cancelled_at` before comparing the interval with current time.
+Operators and administrators can filter by `monitor_id`, `site_id`, `maintenance_window_id`, title `search` and `view` of `SCHEDULE`, `HISTORY` or `ALL` (default). A site filter includes matching monitored resources and company-wide freezes. The result includes `windows`, `as_of`, `schedule_count` and `history_count`. Check `cancelled_at` before comparing the interval with current time.
 
 ## CancelMaintenanceWindow
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `maintenance_window_id` and `expected_version` for a scheduled or active window. Returns the updated `maintenance_window` with its cancellation time. A closed window stays closed.
+Pass `maintenance_window_id` and `expected_version` for a scheduled or active window. Include a short `reason` to record why. Returns the updated `maintenance_window` with its cancellation time and actor. A closed window stays closed.
 
 ## AttachToMajorIncidentSwarm
 
