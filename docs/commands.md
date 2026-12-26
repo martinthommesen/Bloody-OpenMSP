@@ -39,7 +39,7 @@ Read [the policy](../kernel/receipts.blood) or inspect the command's `retry` fie
 
 For keyed writes, choose a fresh string of 1 to 200 UTF-8 bytes with no surrounding whitespace or ASCII control characters. The scope includes the principal's tenant binding, actor, role and command within the selected partition. Reuse the original request, including explicit tenant selectors, expected versions and consistency requirements. Object member order and whitespace outside strings may vary. Array order and numeric spelling matter. Duplicate members are invalid. The storage adapter checks the depth of the complete encoded result before sealing it.
 
-Authorization and consistency checks still run. Work records must remain visible. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store currently retains receipts for the life of the partition.
+Authorization and consistency checks still run. Work records must remain visible. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store retains [receipts](architecture.md#retry-receipts) for the life of the partition. If a required page is unavailable, recover a consistent database snapshot. Never change the idempotency key to bypass a storage error.
 
 ## Drain a tenant's audit backlog
 

@@ -26,11 +26,11 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 ## Storage protection
 
-[Encryption](../kernel/encryption.blood) seals the current state and each completed journal segment before SQLite receives them. This covers receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
+[Encryption](../kernel/encryption.blood) seals the current state, each retry page and each completed journal segment before SQLite receives them. This covers receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
 
-Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It also binds a profile to its subject and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
+Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). Version 13 stores older journal entries in [sealed segments](#journal-segments) and authenticates their boundary in the active partition. Older stores lack the checkpoint.
+Before making any writes, choose a fresh [`OPENMSP_DB` path and key](../README.md#try-a-private-local-database). The current format is version 14. It keeps [retry receipts](#retry-receipts) in separate authenticated pages. Version 13 introduced [sealed journal segments](#journal-segments) with a checkpoint in the active partition.
 
 Version 12 records the initial duration and included entitlements on the purchased plan. Earlier orders and contracts lack this evidence. Looking up a current plan could change the rights the buyer purchased.
 
@@ -51,8 +51,16 @@ A company with frequent measurements can have many changes to the same equipment
 - Operational commands use the active row. A new change links to the previous entry even when the last segment ended exactly at the checkpoint. A retry, resource notification or cursor still refers to the same absolute sequence.
 - Audit, sync and usage commands read the complete history within a single snapshot. They authenticate each segment and reconstruct the checkpoint before using the history. A missing segment stops these commands. Ordinary operational reads and writes do not check archived pages. Run `VerifyAuditChain` to check a company's whole journal. Restore the entire database from a verified backup if a page is missing.
 
+## Retry receipts
+
+A retry can return the original result even after the record changes. Restore all three SQLite tables from one snapshot. Recover the matching key from separate secure storage.
+
+After authorizing a command, the [kernel](../kernel/command.blood) signs its replay identity. The first byte of that 32-byte identifier selects one of 256 possible [receipt pages](../adapters/database/receipts.blood). The full identifier selects the result within the page. Two commands that land on the same page retain distinct receipts. Each page grows as needed. There is no eviction.
+
+The authenticated partition tracks the exact [encrypted revision](../kernel/receipt_pages.blood) of each occupied slot. A missing, stale or misplaced page fails the matching command before any domain work. A command that needs no receipt opens no page. Unrelated pages remain unchecked until accessed. Changing one page and its partition metadata shares the same transaction as the domain writes. Restoring the entire database to an older snapshot rolls back both the records and those checks. Keep an independent trusted backup and compare the audit head before resuming external work.
+
 ## Trade-offs
 
-- **Capacity.** The local deployment serializes writes. Time and memory depend on the live records and receipts. Commands requiring all history also grow with the journal. Replaying an unchanged receipt avoids a second encryption and write. Keep the database private to one installation.
+- **Capacity.** The local deployment serializes writes. Time and memory depend on the live records and the size of any selected receipt page. Commands requiring all history also grow with the journal. Replaying an unchanged receipt avoids a second encryption and write. Keep the database private to one installation.
 - **Confidentiality.** Database metadata still exposes tenant slugs, sizes and timing. The running process can access the root key. The Blood crypto package is pre-alpha. Follow [the security policy](../SECURITY.md) and use synthetic data.
 - **Audit.** The journal records change hashes and metadata. A local key authenticates the Merkle anchors. A valid older snapshot, deletion of an entire partition or compromise of the running process can escape local verification. Detecting rollback requires independently retained evidence.
