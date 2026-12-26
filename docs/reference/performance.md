@@ -89,3 +89,21 @@ Supply 1–128 enrolled `monitors` bindings, each with an `id` and `version`, an
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Send 1–16 `reports` for distinct monitors. Each has the [single-poll fields](#reportmonitorpoll). The reply contains `results` in request order. Check each `outcome` even on success. A denied or expired lease returns `DENIED` and cannot consume a newer claim. [Settle a poll sweep](../monitoring.md#settle-a-poll-sweep) explains failure handling.
+
+## PreviewMonitorEnrollment
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Use an enabled `template_id` and `expected_version` or an inline `profile` without an interface name. Provide `reason`, `expected_count` and the UTF-8 `csv` from the [enrollment guide](../monitor-enrollment.md). Returns the reviewed policy, normalized targets and file digest in `preview`, plus `review_token`. No collector runs.
+
+## GetMonitorEnrollment
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Supply an `enrollment_id` to recover the recorded decision and monitor IDs in source order. This is a historical receipt. Use `GetMonitor` for the current settings.
+
+## EnrollMonitors
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Send the [reviewed enrollment](#previewmonitorenrollment) with its `review_token` and a fresh `idempotency_key`. Writes all monitors and their independent series together. Returns `enrollment` with its original review and registered identities. Any conflict rejects the complete file.

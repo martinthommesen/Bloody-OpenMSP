@@ -6,6 +6,8 @@ Use the [operator workspace](monitoring-workspace.md) to inspect alerts, view ch
 
 ## Enrol a source
 
+For 1–128 planned registrations under one policy, [review and enroll a batch](monitor-enrollment.md). Each monitor gets its own identity and empty history.
+
 An owner or company administrator chooses an active site, a unique monitor code, a resource identifier and a collector. Use the exact authenticated worker actor for `source_actor`. Only a worker can push, claim or complete a measurement. An owner with a matching name cannot act as that worker. Keep each actor and credential dedicated to its source and company. A monitor definition contains no credential or executable address. A resource identifier names a thing and is never fetched. Bind a stable identifier. An existing alias resolves at registration.
 
 Send `RegisterMonitor` after replacing the site ID and actor. This example measures temperature in tenths of a degree Celsius with an unsigned offset of 500. Thus 580 means 8°C. Choose the same scale at the producer. With fresh observations every 30 seconds, three readings at or above 8°C raise a performance alert. Two at or below 5°C clear it.

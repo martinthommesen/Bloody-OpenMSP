@@ -15,6 +15,8 @@ The list and detail views use current server time on load. Refresh to see new sa
 
 ## Register a monitor
 
+To reuse settings on several resources, open an enabled monitor and [copy its policy](monitor-enrollment.md). Check the worker and site on each row before confirming.
+
 As an administrator, choose **Add monitor** and select an active site. Register a site first if the company has none. Supply a unique lowercase code, a descriptive name, a resource URI and the exact identity of the enrolled worker. The resource URI identifies equipment and is never fetched. The site, code, resource and worker stay bound for this registration.
 
 | Source | Choose in the form | Validate with the worker |
