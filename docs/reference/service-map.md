@@ -82,7 +82,7 @@ Send `kind` (`RESOURCE` or `SERVICE`) and `definition` with exactly the fields o
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Choose exactly one selector, either `node_ids` (resource or delivery IDs) or `resource_uris` (exact stored monitor resource identifiers). Send 1 to 32 distinct strings. An unknown or suspended node ID fails the request. A URI with no accessible mapped monitor appears in `unmapped`.
+Choose exactly one selector. Use `node_ids` for explicit resource or delivery IDs. Use `resource_uris` for every active path bound to the same physical identity. Send 1 to 32 distinct strings. An unknown or suspended node ID fails the request. A URI and its current alias count as the same target. Both submitted and resolved URIs must contain 1 to 512 bytes without whitespace or control characters. An input with no accessible mapped monitor appears in `unmapped` exactly as submitted.
 
 Returns `as_of` in UTC epoch seconds, matched `targets`, `unmapped` and potentially affected `deliveries` for one company. Each node includes its site, code, name, kind, version and current and hypothetical capacity bounds in `before` and `after`. Count a delivery once even if it uses several selected targets. A selected delivery also appears in `deliveries`. Read the [forecast limits](../service-map.md#forecast-a-loss) before relying on a result.
 

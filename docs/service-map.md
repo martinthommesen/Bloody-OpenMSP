@@ -24,7 +24,9 @@ Before taking equipment out of service, call [ForecastServiceImpact](reference/s
 {"node_ids":["primary-resource-id","backup-resource-id"]}
 ```
 
-Use `resource_uris` instead when planning around monitored equipment. An exact stored URI can match several definitions. A site without an active mapping may still depend on that equipment. Investigate anything in `unmapped` and check the dependency map before deciding it is safe to proceed.
+For a physical outage, pass `resource_uris` with up to 32 distinct exact identifiers. At the current company snapshot, the forecast resolves each input and each enrolled monitor through the [alias directory](reference/context.md#upsertentityaliases). If the primary and standby circuits share one power supply under different names, selecting either name withdraws both mapped paths. Passing both names together fails as a duplicate. Select just one graph node by ID to simulate a local loss.
+
+Only active mappings at authorized sites enter the simulation. A site without an active mapping may still depend on the equipment. Investigate each spelling returned in `unmapped` before scheduling work. Recalculate after editing aliases or dependencies. An earlier forecast does not reserve the graph or prevent later changes.
 
 The forecast uses one snapshot of the company's active services. It treats the chosen nodes as failed, then recalculates every requirement. Each delivery appears once, including services that would continue on backup capacity. Compare the observed `before.status` with `after.status`. If `best` and `worst` differ, a missing or uncertain signal could change the outcome. A live outage can leave a service in the same failed state under both conditions.
 
