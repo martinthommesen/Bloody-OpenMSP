@@ -19,7 +19,11 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 
 | Term | Meaning |
 | --- | --- |
-| **Site** | A location in one **tenant**, assigned to a department. A site can host several services. |
+| **Company group** | A reporting group of companies. Group membership confers no access to another company's records. |
+| **Company** | The business responsible for its departments and sites. Each company has its own **tenant**. |
+| **Department** | A company unit that can contain teams and operate at several sites. |
+| **Team** | Responders in one company. A team can report to a department or serve the whole company. |
+| **Site** | A location owned by one company. Multiple departments can use it. A site can host several services. |
 | **Agreement** | Terms assigning responsibilities, entitlements and service targets to parties for a scope and interval. Multiple agreements may apply. |
 | **Product subscription** | The customer's purchase of an offering over time. A hub subscription separately routes events. |
 | **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |

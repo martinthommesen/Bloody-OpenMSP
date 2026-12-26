@@ -4,11 +4,24 @@ Start with a service the customer can name. A branch loses connectivity. The net
 
 This is a design and verification plan. For available operations see the [command guide](commands.md), [workspace](workspace.md) and [verification record](verification.md). The [service boundaries decision](adr/0003-service-boundaries.md) explains why one identifier cannot stand for the purchase, delivery, equipment, evidence and support obligation.
 
+## Company structure
+
+```text
+Company group (optional)
+└── Company (tenant)
+    ├── Department
+    │   └── Team
+    ├── Company-wide team
+    └── Site
+```
+
+Each company owns its sites. A single department can use several sites, and a site can host several departments. Keep these associations distinct from reporting lines. A move between departments must preserve the site identity, service history and access policy. Grouping companies must preserve the separation between tenants. A business with one location can start with a company and a site.
+
 ## Ownership and configuration
 
 | Decision | Owner and input | Evidence to retain |
 | --- | --- | --- |
-| Who may act here? | An organization administrator delegates explicit rights within a site or department and time window. | The acting principal, grant chain and authority at decision time. |
+| Who may act here? | An organization administrator delegates explicit rights for a site or company during a time window. | The acting principal, grant chain and authority at decision time. |
 | What can a customer buy? | Catalog maintainers publish typed offerings and dependencies. Customers choose quantities and terms. | The chosen revision, approval, delivery and subscription. |
 | Who owes what? | Each agreement names a party, duty, covered scope, conditions, effective interval and service clock. | Every matching term, any disagreement, the decision and separate deadlines. |
 | What do we own or operate? | Purchasing records acquisition and custody. Operations associates physical and logical resources with services. | Source line identity, movements, assignments, replacements and disposal evidence. |
@@ -39,6 +52,7 @@ A local pass describes only the tested sources, workload and intervals. It canno
 
 ## Reference points
 
+- [W3C Organization Ontology](https://www.w3.org/TR/vocab-org/) distinguishes organizational units, membership and sites. The reporting structure and isolation rules here are OpenMSP design choices.
 - [CSDM](https://www.servicenow.com/products/it-operations-management/what-is-csdm.html) links business outcomes, service delivery and technical configuration. Keep those links traceable across owners.
 - [TM Forum Open APIs](https://www.tmforum.org/open-digital-architecture/open-apis) distinguish product, service and resource inventories (TMF637, 638 and 639), agreement and ordering (651, 622 and 641), performance and alarms (628 and 642), service problems and tickets (656 and 621), usage and billing (635 and 678). These are modelling references. The [protocol guide](protocols.md) defines the implemented wire contracts.
 - [RFC 8345](https://www.rfc-editor.org/rfc/rfc8345) separates a topology from its supporting networks. [RFC 8348](https://www.rfc-editor.org/rfc/rfc8348) describes hardware identity. [RFC 8343](https://www.rfc-editor.org/rfc/rfc8343) identifies counter discontinuities. [RFC 8641](https://www.rfc-editor.org/rfc/rfc8641) distinguishes periodic and on-change updates.

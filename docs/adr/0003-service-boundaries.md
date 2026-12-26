@@ -2,7 +2,7 @@
 
 One business sells managed connectivity. Another sells refrigerated storage. Both need to know who can ask for help, what was promised, which equipment matters, whether service has recovered and who pays. Only one needs to interpret a router's interface counters.
 
-Use an organization as the boundary for customer records. Narrow access to a department or site inside that organization. Give shared equipment a single provider owner. Link it to each affected delivery through a provider-controlled relationship. Project only that customer's service, evidence and allowed actions. Recheck authority when reading a projection, following a link or retrying a command. Never rely on a hidden navigation item to enforce a grant.
+Give each company a tenant for its customer records. Company groups support reporting. Departments organize teams. Sites belong directly to the company. Department presence at a site describes where people work. Use separate, explicit grants for access. Give shared equipment a single provider owner. Link it to each affected delivery through a provider-controlled relationship. Project only that customer's service, evidence and allowed actions. Recheck authority when reading a projection, following a link or retrying a command. Never rely on a hidden navigation item to enforce a grant.
 
 Keep four independent histories.
 
