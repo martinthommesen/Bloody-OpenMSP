@@ -1,0 +1,118 @@
+namespace openmsp
+
+priv fn publish_duty(mut t: Tx,site: str,inbound: bool,calendar_id: str,code: str) -> str fails { Fault } {
+    let party = agreement_party_id(mut t,code,if inbound { "SUPPLIER" } else { "PROVIDER" })?
+    let term = repair_term(party,site)
+    if inbound {
+        term.set("promise","SUPPLIER")
+        term.set("party_role","SUPPLIER")
+        term.remove("automatic_case")
+        term.remove("notification")
+        term.remove("support")
+    }
+    let clock = field("metric_kind","resolution")
+    clock.number("target_duration_secs",if inbound { 900u64 } else { 3600u64 })
+    clock.put<Vec<str>>("pause_on_states",["WAITING_VENDOR"])
+    if !calendar_id.is_empty() {
+        clock.set("calendar_id",calendar_id)
+        clock.number("calendar_version",t.get("calendar",calendar_id)?.num("version"))
+    }
+    term.put<Vec<Doc>>("clocks",[clock])
+    agreement_call(mut t,"PublishAgreement",repair_offer(term,code))?.child("agreement").require("id")?
+}
+
+test "provider clock snapshots resist a changed or deleted tenant calendar while supplier deadlines remain independent" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let shift = field("name","Repair shift")
+    shift.set("iana_timezone","UTC")
+    let morning = r#"[{"days":[1,2,3,4,5],"start":"07:00","end":"12:00"}]"#
+    shift.set("weekly_windows_json",morning)
+    let calendar_id = agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar").require("id")?
+    let outbound = publish_duty(mut t,site,false,calendar_id,"service")?
+    let inbound = publish_duty(mut t,site,true,"","supplies")?
+    let path = AgreementPath { site_id:site.clone() }
+    let eligible = agreement_coverage(t,path,"repair",t.now)?
+    assert eligible.customer_clocks.len() == 1 && eligible.supplier_clocks.len() == 1
+    let promise = eligible.customer_clocks[0]
+    assert promise.agreement_id == outbound && promise.version == 1 && promise.clause_id == "restore"
+    assert promise.spec.pause_on_states.contains(.WaitingVendor) && promise.spec.target_duration_secs == 3600
+    assert promise.calendar.text("id") == calendar_id && promise.calendar.num("version") == 1
+    let contractor = eligible.supplier_clocks[0]
+    assert contractor.agreement_id == inbound && contractor.spec.target_duration_secs == 900
+    assert contractor.calendar.fields.len() == 0
+    t.who = Principal { actor:"tenant",role:.Admin,tenant:"acme" }
+    shift.set("calendar_id",calendar_id)
+    shift.number("expected_version",1)
+    shift.set("weekly_windows_json","[]")
+    let _ = agreement_call(mut t,"UpsertBusinessCalendar",shift)?
+    let remove = field("calendar_id",calendar_id)
+    remove.number("expected_version",2)
+    let _ = agreement_call(mut t,"DeleteBusinessCalendar",remove)?
+    t.who = agreement_owner()
+    let current = agreement_coverage(t,path,"repair",t.now)?
+    assert current.customer_clocks[0].calendar.text("weekly_windows_json") == morning
+    let pinned = calendar(t,current.customer_clocks[0].calendar)?
+    let monday = exact_second("2026-01-05T06:00:00Z")?
+    assert elapsed(pinned,monday,monday+7200,7200).used == 3600
+    let _ = agreement_call(mut t,"WithdrawAgreement",end_repair(outbound,1))?
+    let after = agreement_coverage(t,path,"repair",t.now)?
+    assert after.customer_clocks.is_empty() && after.supplier_clocks.len() == 1
+    assert !after.decision.automatic_case_allowed && !after.decision.notification_allowed
+}
+
+test "an unavailable supplier calendar stops internal evaluation without disclosing its existence to site readers" {
+    provide { std.sys.Host } {
+        let t = agreement_tx()
+        let site = agreement_call(mut t,"RegisterSite",site_input("","depot"))?.child("site").require("id")?
+        let query = repair_coverage(site)
+        let _ = publish_duty(mut t,site,false,"","customer")?
+        let view = agreement_call(mut t,"GetSupportCoverage",query)?.child("coverage")
+        t.zones.insert("Europe/Oslo",time.load_system("Europe/Oslo")?)
+        let shift = parse(r#"{"name":"Remote shift","iana_timezone":"Europe/Oslo"}"#)?
+        let calendar = agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar").require("id")?
+        let supplier = publish_duty(mut t,site,true,calendar,"supplier")?
+        let remove = field("calendar_id",calendar)
+        remove.number("expected_version",1)
+        let _ = agreement_call(mut t,"DeleteBusinessCalendar",remove)?
+        t.zones = Map.new<str,time.TimeZone>()
+        assert (try agreement_call(mut t,"ResolveAgreement",query)).is_err()
+        assert agreement_call(mut t,"GetSupportCoverage",query)?.child("coverage").ordered() == view.ordered()
+        let _ = agreement_call(mut t,"WithdrawAgreement",end_repair(supplier,1))?
+        assert agreement_call(mut t,"ResolveAgreement",query)?.items("supplier_clocks").is_empty()
+    }
+}
+
+test "provider publication binds the reviewed calendar version and rejects intervening tenant edits" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let term = repair_term(provider,site)
+    let shift = parse(r#"{"iana_timezone":"UTC","name":"Service"}"#)?
+    let cal = agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar")
+    let id = cal.require("id")?
+    let clock = field("metric_kind","first_response")
+    clock.number("target_duration_secs",600)
+    clock.set("calendar_id",id)
+    term.put<Vec<Doc>>("clocks",[clock.clone()])
+    let before = t.seq()
+    assert (try agreement_call(mut t,"PublishAgreement",repair_offer(term))).is_err()
+    assert t.seq() == before
+    let version = cal.num("version")
+    clock.number("calendar_version",version)
+    term.put<Vec<Doc>>("clocks",[clock.clone()])
+    t.who = Principal { actor:"tenant",role:.Admin,tenant:"acme" }
+    shift.set("calendar_id",id)
+    shift.number("expected_version",version)
+    shift.set("weekly_windows_json",r#"[{"days":[1],"start":"18:00","end":"22:00"}]"#)
+    let current = agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar")
+    t.who = agreement_owner()
+    let stable = std.json.encode(t.data)
+    assert (try agreement_call(mut t,"PublishAgreement",repair_offer(term))) is .Err(e) && e.status == 409
+    assert std.json.encode(t.data) == stable
+    clock.number("calendar_version",current.num("version"))
+    term.put<Vec<Doc>>("clocks",[clock])
+    let _ = agreement_call(mut t,"PublishAgreement",repair_offer(term))?
+    let active = agreement_call(mut t,"ResolveAgreement",repair_coverage(site))?
+    assert active.items("customer_clocks")[0].child("calendar").num("version") == 2
+}

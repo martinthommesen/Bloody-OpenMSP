@@ -1,0 +1,110 @@
+namespace openmsp
+
+test "a replacement cannot erase earlier restrictions and withdrawal also stops scheduled grants" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","depot"))?.child("site").require("id")?
+    let party = agreement_party_id(mut t,"operations","PROVIDER")?
+    let term = repair_term(party,site)
+    let auth = repair_offer(term)
+    auth.set("idempotency_key","signed-agreement")
+    let initial = agreement_call(mut t,"PublishAgreement",auth)?
+    let id = initial.child("agreement").require("id")?
+    let rights = repair_coverage(site)
+    let began = t.now
+    assert agreement_call(mut t,"ResolveAgreement",rights)?.child("decision").flag("automatic_case_allowed")
+    term.set("automatic_case","DENY")
+    let restriction = repair_offer(term,"privacy")
+    let guard = agreement_call(mut t,"PublishAgreement",restriction)?.child("agreement").require("id")?
+    assert !agreement_call(mut t,"ResolveAgreement",rights)?.child("decision").flag("automatic_case_allowed")
+    t.now += 10
+    let future = repair_revision(term,id,1)
+    future.set("starts_at",stamp(began+20))
+    let changed = agreement_call(mut t,"PublishAgreement",future)?.child("agreement")
+    assert changed.num("version") == 2
+    let stop = end_repair(guard,1)
+    stop.set("idempotency_key","approval-ended")
+    let ended = agreement_call(mut t,"WithdrawAgreement",stop)?
+    assert ended.child("agreement").text("withdrawn_at") == stamp(t.now)
+    assert agreement_call(mut t,"ResolveAgreement",rights)?.child("decision").flag("automatic_case_allowed")
+    let historical = rights.clone()
+    historical.set("at",stamp(began+9))
+    let then = agreement_call(mut t,"ResolveAgreement",historical)?.child("decision")
+    assert !then.flag("automatic_case_allowed") && then.text("automatic_case") == "AMBIGUOUS"
+    let _ = agreement_call(mut t,"WithdrawAgreement",end_repair(id,2))?
+    let seq = t.seq()
+    assert agreement_call(mut t,"PublishAgreement",auth)?.ordered() == initial.ordered()
+    assert agreement_call(mut t,"WithdrawAgreement",stop)?.ordered() == ended.ordered()
+    assert (try agreement_call(mut t,"WithdrawAgreement",end_repair(id,3))).is_err()
+    assert (try agreement_call(mut t,"PublishAgreement",repair_revision(term,id,3))).is_err()
+    future.set("idempotency_key","signed-agreement")
+    assert (try agreement_call(mut t,"PublishAgreement",future)).is_err()
+    t.now += 20
+    let later = agreement_call(mut t,"ResolveAgreement",rights)?.child("decision")
+    assert !later.flag("automatic_case_allowed") && later.text("support") == "MISSING"
+    assert later.items("inactive").len() == 3
+    for row in later.items("inactive") { assert row.text("reason") == "WITHDRAWN" }
+    let detail = agreement_call(mut t,"GetAgreement",field("agreement_id",id))?
+    assert detail.child("agreement").num("version") == 3 && detail.items("revisions").len() == 2
+    assert agreement_call(mut t,"ListAgreements",Doc {})?.items("agreements").len() == 2
+    assert agreement_call(mut t,"ListAgreementParties",Doc {})?.items("parties").len() == 1
+    assert t.seq() == seq && verify_journal(t).flag("chain_intact")
+}
+
+test "contract party identity is unique, requires a key and carries no system role" {
+    let t = agreement_tx()
+    let q = named_party("cold-room","SUPPLIER")
+    q.set("tenant_id","acme")
+    let op = operation("RegisterAgreementParty")?
+    assert (try commit_test(mut t,op,q)) is .Err(no_key) && no_key.status == 400
+    q.set("idempotency_key","holder")
+    let first = commit_test(mut t,op,q)?
+    let saved = std.json.encode(t.data)
+    assert first.child("party").text("role") == "SUPPLIER" && t.all("role").is_empty()
+    assert commit_test(mut t,op,q)?.ordered() == first.ordered()
+    q.set("role","PROVIDER")
+    assert (try commit_test(mut t,op,q)) is .Err(key) && key.status == 409
+    q.set("idempotency_key","second")
+    assert (try commit_test(mut t,op,q)) is .Err(code) && code.status == 409
+    q.set("code","second")
+    q.set("role","OWNER")
+    assert (try commit_test(mut t,op,q)).is_err()
+    q.set("role","CUSTOMER")
+    q.set("code"," Padded ")
+    assert (try commit_test(mut t,op,q)).is_err()
+    assert std.json.encode(t.data) == saved
+}
+
+test "only reviewed whole-second revisions can be selected and later withdrawal survives a suspended site" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let party = agreement_party_id(mut t,"operator","PROVIDER")?
+    let term = repair_term(party,site)
+    let id = agreement_call(mut t,"PublishAgreement",repair_offer(term))?.child("agreement").require("id")?
+    term.set("notification","ALLOW")
+    let next = repair_revision(term,id,1)
+    let at = t.now+60
+    next.set("starts_at",stamp(at))
+    let _ = agreement_call(mut t,"PublishAgreement",next)?
+    let select = field("agreement_id",id)
+    select.number("version",1)
+    let page_input = field("page_size",1u64)
+    select.put("page",page_input)
+    let past = agreement_call(mut t,"GetAgreement",select)?
+    assert past.child("publication").child("revision").num("version") == 1
+    assert past.items("revisions").len() == 1 && past.items("revisions")[0].num("version") == 2
+    assert past.child("page").text("next_page_token") == "1"
+    select.number("version",3)
+    assert (try agreement_call(mut t,"GetAgreement",select)).is_err()
+    let query = repair_coverage(site)
+    t.now = at
+    assert agreement_call(mut t,"ResolveAgreement",query)?.child("decision").flag("notification_allowed")
+    query.set("at","2027-02-01T00:00:00.00000000001Z")
+    assert (try agreement_call(mut t,"ResolveAgreement",query)).is_err()
+    let suspend = field("site_id",site)
+    suspend.number("expected_version",1)
+    suspend.set("reason","Site handover")
+    suspend.set("status","SUSPENDED")
+    let _ = agreement_call(mut t,"UpdateSite",suspend)?
+    let changed = agreement_call(mut t,"WithdrawAgreement",end_repair(id,2))?
+    assert changed.child("agreement").text("withdrawn_at") == stamp(t.now)
+}
