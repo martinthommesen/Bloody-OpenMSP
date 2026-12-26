@@ -1,0 +1,63 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderIntervention { None, Freeze, OtherReport, Decision }
+
+priv fn intervene_order(s: Server,job: Doc,change: OrderIntervention)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    if change == .None { return }
+    let id = job.require("order_work_item_id")?
+    let q = field("order_work_item_id",id)
+    let rival = order_actor(s,.Worker,"poller",.ClaimOrderStep,q)?
+    if rival.text("action") != "review" || rival.has("lease") { fail conflict("expected competing freeze") }
+    if change == .OtherReport {
+        let pins = order_dispatch_ids(job)
+        let progress = order_actor(s,.Worker,"runner",.GetOrderDispatchProgress,pins)?.child("progress")
+        pins.merge(progress,"expected_version expected_order_version")
+        pins.put("receipt",provider_report(job,"applied").child("receipt"))
+        let _ = order_actor(s,.Worker,"runner",.RecordDelayedOrderReceipt,pins)?
+    } else if change == .Decision {
+        let journal = test_owner(s,.GetOrderJournal,q)?
+        q.number("expected_order_version",journal.num("order_version"))
+        q.number("expected_version",journal.items("steps")[0].num("version"))
+        q.set("decision_reason","Independent inspection found no service change")
+        q.set("evidence_reference","case/51")
+        q.put("receipt",provider_report(job,"rejected").child("receipt"))
+        let _ = order_actor(s,.Admin,"reviewer",.ReconcileOrderStep,q)?
+    }
+}
+
+priv fn competing_order_reply(change: OrderIntervention,outcome: ProviderOutcome) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/orders/competing.db")?
+        let binding = order_offer(s,true)?
+        let id = submit_lines(s,[ordered_line("trial","ADD","sid:cfs:trial")])?
+        let job = claim_saved(s,id,binding)?
+        let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile:WorkerProfile { tenant_id:"acme",actor:"runner" } }
+        std.sim.ClockCtrl.advance(ORDER_DEADLINE * 1000000000)
+        let pins = order_dispatch_ids(job)
+        let state = worker_call(worker,.GetOrderDispatchProgress,pins)?.read<Doc>("progress")?
+        intervene_order(s,job,change)?
+        let before = std.json.encode(order_storage(s)?)
+        let receipt = ProviderReceipt { operation_id:job.require("operation_id")?, outcome,
+            reference:if outcome == .Rejected { "" } else { "supplier/32" } }
+        let result = try submit_order_evidence(worker,pins,state,receipt)
+        if change is .Decision | .OtherReport {
+            return result is .Err(e) && e.status == 409 && before == std.json.encode(order_storage(s)?)
+        }
+        if !(result is .Ok(accepted) && accepted) { return false }
+        let steps = saved_steps(s,id)?
+        if steps.len() != 1 || steps[0].text("phase") != "review" ||
+            steps[0].child("delayed_receipt").read<ProviderReceipt>("receipt")? != receipt { return false }
+        let saved = order_storage(s)?
+        saved.all("order_lock").len() == 1 && saved.all("order_target").is_empty() &&
+            claim_saved(s,id,binding)?.text("action") == "idle" && std.json.encode(saved) == std.json.encode(order_storage(s)?)
+    }
+}
+
+test "the original worker saves a late answer even when a competing claim freezes both revisions" {
+    assert competing_order_reply(.Freeze,.Applied)?
+    assert competing_order_reply(.Decision,.Applied)?
+    assert competing_order_reply(.OtherReport,.Applied)?
+}
