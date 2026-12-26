@@ -1,0 +1,124 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show)
+priv enum NativeChoice {
+    AppleSilicon, IntelMac, Linux, Root, Switched
+    DefaultKit, AlternativeKit, PartialFirst, Explicit, Missing, Split, NoCli, Directory
+}
+
+priv struct NativeChoiceModel {
+    priv cases: Vec<NativeChoice>
+    priv selected: Set<NativeChoice>
+}
+
+impl verify.Named<NativeChoice> for NativeChoiceModel {
+    fn action_name(_m: Self,s: NativeChoice) -> str { std.text.show(s) }
+}
+
+impl verify.Model<NativeChoice,NativeChoice> for NativeChoiceModel {
+    fn init(m: Self,mut out: Vec<NativeChoice>) { out.push(m.cases[0]) }
+    fn actions(m: Self,_s: NativeChoice,mut out: Vec<NativeChoice>) {
+        for choice in m.cases { out.push(choice) }
+    }
+    fn step(_m: Self,_s: NativeChoice,choice: NativeChoice) -> Option<NativeChoice> { .Some(choice) }
+    fn check(m: Self,s: NativeChoice,mut errors: Vec<verify.FailureId>) {
+        let allowed = s is .AppleSilicon | .DefaultKit | .AlternativeKit | .PartialFirst | .Explicit
+        if m.selected.contains(s) != allowed {
+            errors.push(verify.FailureId.invariant("NativeSetup",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+priv fn mac_shell(s: NativeChoice,guard: str) -> bool needs { std.sys.Process } fails { Fault } {
+    let arch = match s {
+        .IntelMac => "Darwin x86_64"
+        .Linux => "Linux x86_64"
+        _ => "Darwin arm64"
+    }
+    let effective = if s == .Root { "0" } else { "501" }
+    let user = if s == .Switched { "502" } else { effective.clone() }
+    let rules = guard.replace(r#"$(uname -sm)"#,arch)
+        .replace(r#"$UID"#,user).replace(r#"$EUID"#,effective)
+    // A command follows the guard during setup. A failed test in the
+    // left half of an AND list alone does not stop Bash under -e.
+    let script = "set -euo pipefail\n$rules\nexit 0"
+    setup_command("bash",["--noprofile","--norc","-c",script])?
+}
+
+priv fn install_fake_kit(root: str,s: NativeChoice) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let lib = if s == .AlternativeKit { "$root/lib" } else { "$root/lib/VC/x64/MD" }
+    std.sys.Fs.make_dir_all("$root/bin")?
+    std.sys.Fs.make_dir_all(lib)?
+    if s != .NoCli { std.sys.write_text("$root/bin/openssl.exe","fixture")? }
+    std.sys.write_text("$lib/libssl_static.lib","fixture")?
+    match s {
+        .Directory => std.sys.Fs.make_dir_all("$lib/libcrypto_static.lib")?
+        .Split => std.sys.write_text("$root/lib/libcrypto_static.lib","fixture")?
+        _ => std.sys.write_text("$lib/libcrypto_static.lib","fixture")?
+    }
+}
+
+priv fn windows_kit(root: str,s: NativeChoice,guard: str) -> bool
+    needs { std.sys.Process,std.sys.Fs } fails { Fault,std.sys.IoError } {
+    let first = "$root/Program Files/OpenSSL"
+    let second = "$root/Program Files/OpenSSL-Win64"
+    let custom = "$root/Custom 東京"
+    if s != .AlternativeKit { install_fake_kit(first,if s == .PartialFirst { .Split } else { .DefaultKit })? }
+    if s is .AlternativeKit | .PartialFirst | .Missing | .NoCli { install_fake_kit(second,.AlternativeKit)? }
+    let script = r#"$ErrorActionPreference = 'Stop'
+$env:ProgramFiles = Join-Path $PWD 'Program Files'
+$env:OPENSSL_ROOT_DIR = $null
+$wanted = Join-Path $env:ProgramFiles 'OpenSSL'
+$folder = 'lib\VC\x64\MD'
+"#
+    if s is .AlternativeKit | .PartialFirst {
+        script.push(r#"$wanted = Join-Path $env:ProgramFiles 'OpenSSL-Win64'
+$folder = 'lib'
+"#)
+    } else if s != .DefaultKit {
+        if s != .Missing { install_fake_kit(custom,s)? }
+        script.push(r#"$wanted = Join-Path $PWD 'Custom 東京'
+$env:OPENSSL_ROOT_DIR = $wanted
+"#)
+    }
+    script.push("try {\n$guard\n")
+    script.push(r#"} catch {
+    if ($_.Exception.Message -like 'No complete x64 OpenSSL kit*') { exit 1 }
+    exit 2
+}
+"#)
+    if s is .DefaultKit | .AlternativeKit | .PartialFirst | .Explicit {
+        script.push(r#"if ($ssl -ne $wanted -or $lib -ne (Join-Path $wanted $folder)) { exit 1 }
+"#)
+    }
+    script.push("exit 0")
+    setup_command("pwsh",["-NoProfile","-NonInteractive","-Command",script],root)?
+}
+
+test "model: native setup checks the Apple shell and selects a complete Windows kit" {
+    provide { std.sys.Host } {
+        let workflow = std.sys.Fs.read_text(".github/workflows/blood.yml")?.replace("\n          ","\n")
+        let guide = std.sys.Fs.read_text("docs/development.md")?
+        let mac = reviewed_guard(workflow,guide,r#"test "$(uname -sm)" = "Darwin arm64""#,"\nunset BLOOD_TOOLCHAIN",
+            "dc7bf12debe821b268fd3aa139bb73a0a5718328ad1b6e853a31fd6caf7a016f")?
+        let win = reviewed_guard(workflow,guide,"$$ssl = ","\n$$env:LIB =",
+            "0f338a223dae0bc0e1411a7d315300dd1001dc3d697ed1057f57e71744054b2e")?
+        let windows = std.os.windows()
+        let cases: Vec<NativeChoice> = if windows {
+            [.DefaultKit,.AlternativeKit,.PartialFirst,.Explicit,.Missing,.Split,.NoCli,.Directory]
+        } else { [.AppleSilicon,.IntelMac,.Linux,.Root,.Switched] }
+        let dir = std.r#test.TempDir.with_prefix("native-setup")?
+        defer dir.close_quiet()
+        let selected = Set.new<NativeChoice>()
+        for choice in cases {
+            let ok = if windows { windows_kit(dir.join(std.text.show(choice))?,choice,win)? }
+                else { mac_shell(choice,mac)? }
+            if ok { let _ = selected.insert(choice) }
+        }
+        let spec = verify.spec<NativeChoiceModel,NativeChoice,NativeChoice>(NativeChoiceModel { cases,selected })
+        let run = spec.try_explore(.{ name:"NativeSetup",deadlock:true })
+        run.verdict.assert_proved()
+        if windows { assert run.space.states_len() == 8 && run.space.generated_edges() == 64 }
+        else { assert run.space.states_len() == 5 && run.space.generated_edges() == 25 }
+    }
+}
