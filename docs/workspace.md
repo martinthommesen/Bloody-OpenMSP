@@ -153,7 +153,11 @@ Follow the [private database setup](../README.md#try-a-private-local-database). 
 
 [Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
-Each login gets a fresh handle, a separate submission token and a fixed expiry. The server stores a digest of the handle and the principal in memory. Sign-out invalidates the handle. A restart ends all sessions. A full session table returns 503 for a new login. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
+Each login gets a fresh handle, a separate submission token and a fixed expiry. The server stores a digest of the handle and the principal in memory. Sign-out invalidates the handle. A restart ends all sessions. Browser writes require both a valid form token and the configured origin, except sign-in which verifies origin before a session exists. The browser never needs to read the session cookie. Command API callers still use bearer credentials.
+
+A private process admits up to 512 sessions by default, with up to eight for one tenant, actor and role across all devices. The same actor name at another company has a separate allowance. Set [both limits](runtime.md#settings) for your deployment. A process with one slot can serve just one signed-in user at a time.
+
+Sign in again from the same active session to replace it without using another slot. A failed replacement leaves that session usable. A different user needs a free slot. We check both limits under the session lock, after removing expired sessions. A full process returns 503. If there is space but you have reached your own limit, you get 429. In either case, sign out on another device or wait for an existing session to expire. Closing the tab leaves the session active.
 
 | Identity | Starting page and access |
 | --- | --- |
