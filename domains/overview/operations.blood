@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct HandoverCounts {
+    priv ready: u64 = 0
+    priv unprepared: u64 = 0
+    priv waiting: u64 = 0
+    priv blocked: u64 = 0
+}
+
+@derive(std.Json)
+priv struct OperationsSignals {
+    priv monitors: u64 = 0
+    priv missing: u64 = 0
+    priv firing: u64 = 0
+    priv unacknowledged: u64 = 0
+}
+
+@derive(std.Json)
+priv struct CompanyOperations {
+    priv as_of: u64
+    priv window_seconds: u64
+    priv overview: OverviewCounts = OverviewCounts {}
+    priv readiness: HandoverCounts = HandoverCounts {}
+    priv signals: OperationsSignals
+    priv impacts: ImpactCounts
+    priv customer: DeadlineTotals
+    priv supplier: DeadlineTotals
+    priv uncertain_actions: u64 = 0
+}
+
+/// Equipment evidence can expire while an unacknowledged alert remains
+/// open. Never infer recovery from the absence of recent measurements.
+priv fn operations_signals(t: Tx,scope: Map<str,OverviewCell>) -> OperationsSignals fails { Fault } {
+    let counts = OperationsSignals {}
+    for row in t.all("monitor") {
+        if !row.flag("enabled") || !scope.contains(row.require("site_id")?) { continue }
+        counts.monitors += 1
+        let state = current_signals(t,row)?
+        let missing = state.measures.is_empty()
+        for entry in state.measures {
+            if entry.status.quality is .Absent | .Stale { missing = true }
+        }
+        if missing { counts.missing += 1 }
+    }
+    for row in t.all("monitor_alert") {
+        if row.text("status") != "FIRING" { continue }
+        counts.firing += 1
+        if !row.has("acknowledged_at") { counts.unacknowledged += 1 }
+    }
+    counts
+}
+
+/// Recorded work includes unresolved incidents at suspended sites.
+priv fn operations_impacts(t: Tx) -> ImpactCounts fails { Fault } {
+    let counts = ImpactCounts {}
+    for row in t.all("service_impact") {
+        let action = impact_action_summary(t,row.require("id")?)
+        let recovered = row.read<ImpactStatus>("status")? == .Recovered
+        let _ = count_episode(mut counts,.Active,recovered,response_needs_attention(action,recovered)?)
+    }
+    for row in t.all("impact_investigation") {
+        let _ = count_investigation(mut counts,.Unassigned,row.read<InvestigationState>("state")?,investigation_owner(t,row))
+    }
+    counts
+}
+
+/// Keep each company's decisions on its own authorized read snapshot.
+/// Only totals can cross the boundary to the provider's directory page.
+priv fn company_operations(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"window_seconds")?
+    let filter = deadline_filter(t,q)?
+    let scope = overview_scope(t,Doc {})?
+    let deadlines = company_deadlines(t,filter,false)?
+    let report = CompanyOperations {
+        as_of:t.now,window_seconds:filter.window,signals:operations_signals(t,scope)?,
+        impacts:operations_impacts(t)?,customer:deadlines.customer,supplier:deadlines.supplier
+    }
+    for id in scope.keys_view() {
+        let cell = scope.get_view(id) ?? fail missing("service overview")
+        add_overview_site(mut report.overview,cell.counts)
+        let site = t.get("site",id)?
+        let health = site_readiness(t,site)?.child("readiness")
+        match health.read<HandoverStatus>("status")? {
+            .Ready => report.readiness.ready += 1
+            .AwaitingSignOff => report.readiness.waiting += 1
+            .Blocked => report.readiness.blocked += 1
+            .Rejected | .Withdrawn | .Unprepared => report.readiness.unprepared += 1
+        }
+    }
+    for action in t.all("action") {
+        if linked_work_visible(t,action) && action_status(action,t.now)? == .Review {
+            report.uncertain_actions += 1
+        }
+    }
+    field("operations",report)
+}
