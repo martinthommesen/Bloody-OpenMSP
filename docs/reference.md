@@ -26,6 +26,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Compare independent monitoring streams and review their evidence | [Parallel monitoring](reference/shadow.md) |
 | Check support coverage and sign off a site | [Site readiness](reference/readiness.md) |
 | Accept, inspect and revoke bounded risks | [Inventory exceptions](reference/exceptions.md) |
+| Approve and verify a planned asset substitution | [Observed replacements](reference/replacements.md) |
 
 ## Read an entry
 

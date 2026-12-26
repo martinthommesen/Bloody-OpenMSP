@@ -1,0 +1,93 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ExchangeAuthorizationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ExchangeRole { Valid, NoApprove, NoSignOff, Staff, Owner, Issuer, WrongSite, Other, NewRevision, Lagged, Deadline, SpareMoved }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ExchangeAuthorizationCase {
+    priv change: ExchangeRole = .Valid
+    priv reject: bool = false
+    priv retry: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ExchangeAuthorizationStep { Reject, Retry, Edit(ExchangeRole) }
+
+impl verify.Named<ExchangeAuthorizationStep> for ExchangeAuthorizationModel {
+    fn action_name(_m: Self,a: ExchangeAuthorizationStep) -> str { std.text.show(a) }
+}
+
+
+priv fn exchange_authority(s: ExchangeAuthorizationCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = replacement_setup(mut t)?
+    let q = swap_plan(t,d)?
+    let _ = scoped_call(mut t,"PlanAssetReplacement",q)?
+    let admin = t.who.clone()
+    t.who = site_principal("lee")
+    let vote = replacement_vote(swap_list(mut t,d.site)?[0],!s.reject)?
+    vote.set("idempotency_key","decide-substitution")
+    let customer = t.who.clone()
+    t.who = admin.clone()
+    match s.change {
+        .Valid => {}
+        .NoApprove | .NoSignOff => {
+            let right = if s.change == .NoApprove { "SIGN_OFF" } else { "APPROVE" }
+            let _ = scoped_call(mut t,"GrantSiteAccess",site_permission(t,"jay","site_id",d.site,["VIEW",right]))?
+            customer = site_principal("jay")
+        }
+        .Staff => customer = Principal { actor:"dispatch",tenant:"acme",role:.Operator }
+        .Owner => customer = Principal { actor:"provider",tenant:"*",role:.Owner }
+        .Issuer => customer = admin.clone()
+        .WrongSite => vote.set("site_id",site_fixture(mut t,"","other")?)
+        .Other => vote.set("review_token","other")
+        .NewRevision => vote.number("expected_version",2)
+        .Lagged => t.now += 13
+        .Deadline => t.now += 60
+        .SpareMoved => { let _ = asset_action(mut t,d.spare,"ASSIGN")? }
+    }
+    t.who = customer
+    let seq = t.seq()
+    let result = try scoped_call(mut t,"DecideAssetReplacement",vote)
+    let valid = s.change is .Valid | .Lagged || (s.reject && s.change == .SpareMoved)
+    if result.is_ok() != valid || (!valid && seq != t.seq()) { return false }
+    if s.retry {
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        let after = t.seq()
+        if (try scoped_call(mut t,"DecideAssetReplacement",vote)).is_ok() != valid || after != t.seq() { return false }
+    }
+    t.who = admin
+    let expectation = if s.reject { "REJECTED" } else { "APPROVED" }
+    (swap_list(mut t,d.site)?[0].text("status") == expectation) == valid
+}
+
+impl verify.Model<ExchangeAuthorizationCase,ExchangeAuthorizationStep> for ExchangeAuthorizationModel {
+    fn init(_m: Self,mut out: Vec<ExchangeAuthorizationCase>) { out.push(ExchangeAuthorizationCase {}) }
+    fn actions(_m: Self,_s: ExchangeAuthorizationCase,mut out: Vec<ExchangeAuthorizationStep>) {
+        out.push(.Reject)
+        out.push(.Retry)
+        for change in ExchangeRole.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ExchangeAuthorizationCase,a: ExchangeAuthorizationStep) -> Option<ExchangeAuthorizationCase> {
+        let next = s
+        match a {
+            .Reject => next.reject = !s.reject
+            .Retry => next.retry = !s.retry
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ExchangeAuthorizationCase,mut errors: Vec<verify.FailureId>) {
+        if !(exchange_authority(s) ?? false) { errors.push(verify.FailureId.invariant("ExchangeAuthorization",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: replacement consent requires both customer rights and independent review of a current plan" {
+    let spec = verify.spec<ExchangeAuthorizationModel,ExchangeAuthorizationCase,ExchangeAuthorizationStep>(ExchangeAuthorizationModel {})
+    let run = spec.try_explore(.{ name:"ExchangeAuthorization",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}
