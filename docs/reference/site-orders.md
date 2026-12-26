@@ -1,0 +1,51 @@
+# Site offers and customer orders
+
+[Command reference](../reference.md) · [Order a service for a site](../site-orders.md) · [Site rights](../sites.md)
+
+Select one active company and one active site. Every write requires an `idempotency_key`. Retrying the same request returns its original acknowledgement if the actor still has the necessary rights. Read the current record for fresh state. Lists accept [standard pagination](../reference.md#common-fields).
+
+## ConfigureSiteOffering
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Supply `site_id`, a lowercase `code` unique at the site, `name`, `plan_id`, `expected_plan_version` and 1–128 `items`. Each item needs a unique `item_code`, `blueprint_id` and `expected_spec_digest` from the catalog view below. Optional `relies_on_item_codes` lists distinct prerequisites. Optional `available` defaults to true. First publication reserves all item keys for new site orders throughout the company, including older and future editions. Staff can still maintain or retire existing standalone services. Returns `offering` with `id`, `site_id`, `version` and `available`.
+
+For edits, supply `site_id`, `offering_id`, `expected_version` and changed fields. Site and code stay fixed. To adopt a plan revision, send both plan selectors. To update any item, resubmit the complete item list. Setting `available` to false withdraws the offer and preserves its key reservations.
+
+## ListSiteOfferings
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send `site_id`. The default `view` is `OFFERS`. Buyers, commercial reviewers and site staff can read `offerings`. Only `SUBSCRIPTIONS` grants access to `price`. The provider owner also sees withdrawn or stale offers. A customer sees only current available offers that satisfy every item’s catalog visibility rules.
+
+For `view` set to `CATALOG`, only the provider owner can read `catalog`. Each entry supplies the current effective form, `key`, `blueprint_id`, `expected_spec_digest`, `reserved_for_site` and `ready`. Readiness checks the registered fulfillment workflow and provider selection. Include reserved keys when refreshing an offer.
+
+## PlaceSiteOrder
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Requires `VIEW` and `ORDER` at `site_id`. Supply `offering_id`, its `expected_version`, a positive integer `quantity` and `values`. Give each item code exactly one map of form field names to strings, including an empty object for a line without inputs. Optional `value_mode` selects `explicit` or `browser_form` conversion. Returns `order` with `id`, `site_id`, `status`, `version` and timestamps. A new order starts at `PENDING_APPROVAL`.
+
+## GetSiteOrder
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id` and `site_order_id`. The current buyer with `ORDER`, a reviewer with `APPROVE` and `SUBSCRIPTIONS`, or site staff can inspect `order`. The response includes the submitted forms, ordered items, quantity and any `work_version`, `work_status` or review flag. Only staff see `work_item_id`. Only readers with `SUBSCRIPTIONS` see `price`, `terms_digest` and any `subscription_id`.
+
+## ListSiteOrders
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Send `site_id` and optional `status`. Returns `orders` visible under the same rules as `GetSiteOrder`. Filtering and visibility checks precede pagination.
+
+## DecideSiteOrder
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+A different actor with `VIEW`, `APPROVE` and `SUBSCRIPTIONS` at the site must review the terms. Send `site_id`, `site_order_id`, `expected_version`, `expected_terms_digest`, `decision` of `APPROVE` or `REJECT` and a `reason` up to 750 bytes. Approval rechecks the buyer’s rights and current terms, then releases one protected fulfillment order. Rejection can close a stale proposal. Returns the `order` acknowledgement.
+
+## CancelSiteOrder
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+The original buyer with `VIEW` and `ORDER`, or site staff, can cancel a pending or approved purchase. Send `site_id`, `site_order_id`, `expected_version` and a `reason` up to 750 bytes. Approved purchases also require `expected_work_version`. Returns an `order` acknowledgement. Active work enters `CANCELLING` until the provider effects are reconciled. For an already completed sale, use the [subscription lifecycle](subscriptions.md#changesubscription).

@@ -1,0 +1,106 @@
+namespace openmsp
+
+priv fn approved_site_work(mut t: Tx,id: str,terms: SiteOrderTerms) -> Doc fails { Fault } {
+    let work = work_record(t,site_work_request(terms))?
+    work.set("visibility","MSP_INTERNAL")
+    work.set("requester_pseudonym_id",terms.buyer.actor)
+    work.set("site_id",terms.offering.site_id)
+    work.set("site_order_id",id)
+    work.number("quantity",terms.quantity)
+    t.add("work_item",work)
+}
+
+priv fn fulfillment_for_order(t: Tx,row: Doc) -> Doc fails { Fault } {
+    let w = commercial_record(t,"work_item",row.require("site_id")?,row.require("work_item_id")?)?
+    if w.text("site_order_id") != row.text("id") || w.text("kind") != "SERVICE_ORDER" ||
+        w.text("visibility") != "MSP_INTERNAL" { fail conflict("Review the fulfillment link.") }
+    w
+}
+
+priv fn authorized_site_work(t: Tx,w: Doc) -> Doc fails { Fault } {
+    let row = commercial_record(t,"site_order",w.require("site_id")?,w.require("site_order_id")?)?
+    let status = row.read<SiteOrderState>("status")?
+    if !(status is .Approved | .Cancelling) || fulfillment_for_order(t,row)?.text("id") != w.text("id") {
+        fail conflict("Review the approved site order.")
+    }
+    row
+}
+
+/// A worker may record an outstanding provider response during a
+/// suspension. Further dispatch and publication await reactivation.
+priv fn check_site_dispatch(t: Tx,w: Doc) fails { Fault } {
+    let row = authorized_site_work(t,w)?
+    let site = t.get("site",row.require("site_id")?)?
+    if site.read<SiteStatus>("status")? != .Active { fail denied() }
+}
+
+priv fn record_cancellation(t: Tx,mut row: Doc,reason: str) {
+    row.set("cancelled_by",t.who.actor)
+    row.set("cancellation_reason",reason)
+    row.set("cancellation_requested_at",stamp(t.now))
+}
+
+priv fn cancel_site_order(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id site_order_id expected_version expected_work_version reason")?
+    let site = purchase_selector(q,"site_id")?
+    let rights = site_order_rights(t,site)?
+    let id = purchase_selector(q,"site_order_id")?
+    let row = commercial_record(t,"site_order",site,id)?
+    if !can_cancel_site_order(t,site_order_terms(t,row)?,rights) { fail denied() }
+    service_revision(row,q)?
+    let reason = site_order_reason(q)?
+    match row.read<SiteOrderState>("status")? {
+        .PendingApproval => {
+            if q.has("expected_work_version") { fail invalid("A pending order has no fulfillment work.") }
+            row.put("status",SiteOrderState.Cancelled)
+            record_cancellation(t,mut row,tokenize(t,reason))
+            site_order_ack(t.save("site_order",id,row))
+        }
+        .Approved => {
+            let work = fulfillment_for_order(t,row)?
+            let request = field("reason",reason)
+            request.number("expected_version",q.read<u64>("expected_work_version")?)
+            let _ = cancel_request(mut t,mut work,request)?
+            site_order_ack(t.get("site_order",id)?)
+        }
+        _ => fail conflict("Only pending or approved orders can be cancelled.")
+    }
+}
+
+priv fn site_order_outcome(state: WorkStatus) -> Option<SiteOrderState> {
+    match state {
+        .PendingCancellation => .Some(.Cancelling)
+        .Cancelled => .Some(.Cancelled)
+        .Failed => .Some(.Failed)
+        .Rejected => .Some(.Rejected)
+        .Partial => .Some(.Partial)
+        .CompensationFailed => .Some(.CompensationFailed)
+        .Completed => .Some(.Completed)
+        _ => .None
+    }
+}
+
+/// Commit the journal, order outcome and first contract revision in
+/// the same transaction. Only completed lines can start a subscription.
+priv fn settle_site_work(mut t: Tx,w: Doc,lines: Vec<OrderLine>) fails { Fault } {
+    let next = site_order_outcome(lifecycle(w)?.state) ?? return
+    let row = authorized_site_work(t,w)?
+    let status = row.read<SiteOrderState>("status")?
+    if status == next { return }
+    let id = row.require("id")?
+    if t.op == .CancelSiteOrder { record_cancellation(t,mut row,w.text("status_change_reason")) }
+    if next == .Completed {
+        let terms = site_order_terms(t,row)?
+        if status != .Approved || lines.len() != terms.offering.items.len() || lines.is_empty() {
+            fail conflict("Incomplete or cancelled order.")
+        }
+        for line in lines {
+            if line.item_state != .Completed { fail conflict("Incomplete fulfillment.") }
+        }
+        let term = ContractTerm { price:terms.offering.price.clone(),quantity:terms.quantity,effective_at:t.now }
+        let sale = issue_subscription(mut t,terms.offering.site_id,move term,.SiteOrder(id.clone()))?
+        row.set("subscription_id",sale.require("id")?)
+    }
+    row.put("status",next)
+    let _ = t.save("site_order",id,row)
+}

@@ -1,0 +1,130 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PurchaseRightsModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PurchaseReader { Buyer, Peer, CustomerAgent, Administrator, Operator, Foreign }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PurchaseRights {
+    priv reader: PurchaseReader = .Buyer
+    priv order: bool = false
+    priv approve: bool = false
+    priv prices: bool = false
+    priv suspended: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PurchaseChange { Order, Approve, Prices, Suspend, Reader(PurchaseReader) }
+
+impl verify.Named<PurchaseChange> for PurchaseRightsModel {
+    fn action_name(_m: Self,a: PurchaseChange) -> str { std.text.show(a) }
+}
+
+priv fn purchase_identity(reader: PurchaseReader) -> Principal {
+    let p = site_principal(if reader == .Buyer { "buyer" } else { "peer" })
+    match reader {
+        .Buyer | .Peer => {}
+        .CustomerAgent => p.role = .Client
+        .Administrator => p.role = .Admin
+        .Operator => p.role = .Operator
+        .Foreign => p.tenant = "outside"
+    }
+    p
+}
+
+priv fn storefront_suspend(mut t: Tx,id: str,suspend: bool) fails { Fault } {
+    let q = field("site_id",id)
+    q.number("expected_version",t.get("site",id)?.num("version"))
+    q.set("status",if suspend { "SUSPENDED" } else { "ACTIVE" })
+    q.set("reason","Site review")
+    let _ = scoped_call(mut t,"UpdateSite",q)?
+}
+
+priv fn current_rights(mut t: Tx,s: PurchaseRights,shop: Storefront) fails { Fault } {
+    let p = purchase_identity(s.reader)
+    if s.reader == .Buyer { let _ = site_revoke(mut t,shop.buyer_grant)? }
+    if p.role is .Client | .Requester {
+        let rights: Vec<str> = ["VIEW"]
+        if s.order { rights.push("ORDER") }
+        if s.approve { rights.push("APPROVE") }
+        if s.prices { rights.push("SUBSCRIPTIONS") }
+        let grant = site_permission(t,p.actor,"site_id",shop.site,rights)
+        grant.set("subject_role",p.role.label())
+        let _ = scoped_call(mut t,"GrantSiteAccess",grant)?
+    }
+    if s.suspended { storefront_suspend(mut t,shop.site,true)? }
+    t.who = p
+}
+
+priv fn purchase_rights_case(s: PurchaseRights) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    t.who = site_principal("buyer")
+    let request = storefront_request(offer)?
+    let order = scoped_call(mut t,"PlaceSiteOrder",request)?.child("order")
+    t.who = site_principal("manager")
+    let vote = storefront_decision(storefront_view(mut t,order)?,true)?
+    t.who = owner
+    current_rights(mut t,s,shop)?
+    let active = s.reader != .Foreign && !s.suspended
+    let admin = s.reader == .Administrator
+    let agent = s.reader == .Operator
+    let can_order = active && (admin || (!agent && s.order))
+    let can_price = active && (admin || (!agent && s.prices))
+    let review = can_price && (admin || s.approve)
+    let visible = (active && agent) || review || (can_order && s.reader == .Buyer)
+    let query = storefront_query(order)?
+    let view = try scoped_call(mut t,"GetSiteOrder",query)
+    if visible {
+        let row = match view { .Ok(result) => result.child("order"), .Err(_) => return false }
+        if row.has("price") != can_price || row.ordered().contains("monthly_unit_minor") != can_price { return false }
+    } else if !(view is .Err(f) && f.status == 403) { return false }
+    let offers = try scoped_call(mut t,"ListSiteOfferings",field("site_id",shop.site))
+    if offers is .Ok(result) && !can_price && result.ordered().contains("monthly_unit_minor") { return false }
+    let sources = field("site_id",shop.site)
+    sources.set("view","CATALOG")
+    if !commerce_rejection(mut t,"ListSiteOfferings",sources,403) { return false }
+    let before = std.json.encode(t.data)
+    let placed = try scoped_call(mut t,"PlaceSiteOrder",request)
+    if placed.is_ok() != can_order || (!can_order && before != std.json.encode(t.data)) { return false }
+    let allowed = review && s.reader != .Buyer
+    if !allowed { return commerce_rejection(mut t,"DecideSiteOrder",vote,403) }
+    let approved = scoped_call(mut t,"DecideSiteOrder",vote)?
+    approved.child("order").text("status") == "APPROVED" && t.all("work_item").len() == 1
+}
+
+impl verify.Model<PurchaseRights,PurchaseChange> for PurchaseRightsModel {
+    fn init(_m: Self,mut out: Vec<PurchaseRights>) { out.push(PurchaseRights {}) }
+    fn actions(_m: Self,_s: PurchaseRights,mut out: Vec<PurchaseChange>) {
+        out.push(.Order)
+        out.push(.Approve)
+        out.push(.Prices)
+        out.push(.Suspend)
+        for reader in PurchaseReader.values() { out.push(.Reader(reader)) }
+    }
+    fn step(_m: Self,s: PurchaseRights,a: PurchaseChange) -> Option<PurchaseRights> {
+        let next = s
+        match a {
+            .Order => next.order = !s.order
+            .Approve => next.approve = !s.approve
+            .Prices => next.prices = !s.prices
+            .Suspend => next.suspended = !s.suspended
+            .Reader(value) => next.reader = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PurchaseRights,mut errors: Vec<verify.FailureId>) {
+        if !(purchase_rights_case(s) ?? false) { errors.push(verify.FailureId.invariant("PurchaseRights",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: placement, price access and independent approval require live site rights" {
+    let spec = verify.spec<PurchaseRightsModel,PurchaseRights,PurchaseChange>(PurchaseRightsModel {})
+    let run = spec.try_explore(.{ name:"PurchaseRights",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 96 && run.space.generated_edges() == 960
+}

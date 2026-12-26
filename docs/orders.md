@@ -2,6 +2,8 @@
 
 An order requests one or more changes. Each line has its own [catalog offering](catalog.md), inputs and dependencies. OpenMSP admits at most one provider submission for each line and direction. A human checks uncertain effects before work can continue. Remote providers must keep their own durable operation records.
 
+Use [site orders](site-orders.md) for a purchase that needs an explicit location, reviewed prices and a subscription. The same worker handles those orders. Site-specific work stays out of company-wide order callbacks and service links.
+
 ## Run an order without an external account
 
 Use a new private database and key from the [setup guide](../README.md). The example uses the existing local service reference and makes no network calls.

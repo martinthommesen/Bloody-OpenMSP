@@ -20,7 +20,7 @@ Returns `plans`. Customers need `SUBSCRIPTIONS` at the supplied `site_id` and se
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id`, `plan_id`, `expected_plan_version` and positive integer `quantity`. Optional `starts_at` defaults to now. Only a provider owner can choose a start in the past. Optional `ends_at` is exclusive. Optional `external_order_ref` is unique within the company, even after cancellation. Returns `subscription` with the purchased plan revision, stable site, order reference and current effective state.
+Supply `site_id`, `plan_id`, `expected_plan_version` and positive integer `quantity`. Optional `starts_at` defaults to now. Only a provider owner can choose a start in the past. Optional `ends_at` is exclusive. Optional `external_order_ref` is unique within the company, even after cancellation. Returns `subscription` with the purchased plan revision, stable site, order reference and current effective state. A manual order reference cannot claim the server-owned `site_order_id` assigned by [site order fulfillment](site-orders.md).
 
 ## ChangeSubscription
 
@@ -32,7 +32,7 @@ Send `site_id`, `subscription_id`, `expected_version` and `action`. Optional `ef
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `SUBSCRIPTIONS` for `site_id` and a matching `subscription_id`. Optional `at` selects the effective terms. Returns `subscription` with current record `version`, effective prices, quantity, status, `active` and the next scheduled change when present.
+Requires `SUBSCRIPTIONS` for `site_id` and a matching `subscription_id`. Optional `at` selects the effective terms. Returns `subscription` with current record `version`, effective prices, quantity, status, `active` and the next scheduled change when present. A fulfilled site purchase also includes `site_order_id`.
 
 ## ListSubscriptions
 
