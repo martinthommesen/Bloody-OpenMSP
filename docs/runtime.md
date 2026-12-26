@@ -38,6 +38,7 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 | Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
 | `OPENMSP_DB` | `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | Private SQLite file. Defaults to `openmsp.db` in the current directory. Use the same absolute path for the service and its worker. |
 | `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
+| `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
 | `OPENMSP_MAX_SESSIONS` | `serve`, `gateway` | 1–100,000 live sessions per process. Defaults to 512. |
