@@ -13,6 +13,8 @@ In **Services**, select the delivery and open **Response settings**. Choose a re
 
 An enrolled delivery keeps one active impact. A service revision change moves it to review until an administrator explicitly binds the new revision. An open impact prevents disabling tracking. An interval change takes effect on the next interruption. To stop tracking, wait for proof of recovery and submit a revision with `enabled: false`.
 
+To report a service level, [start a reliability objective](reliability.md) on this delivery. Its history includes assessments where no incident was necessary.
+
 ## Check for a short supplier interruption
 
 A carrier can report a failure and recovery before the next customer cycle. The current service map then shows a healthy signal. The receiving company's next assessment still records `UNCERTAIN` if the delivery otherwise looks healthy. Check `proof.interruptions` for the receiving resource, connection version, last interrupted signal, observation time and report time. Each affected delivery records its own assessment, even when several depend indirectly on the same inlet.
