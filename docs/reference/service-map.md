@@ -1,0 +1,59 @@
+# Service inventory and impact
+
+[Command reference](../reference.md) · [Map a service](../service-map.md) · [Read a dependency assessment](../topology.md)
+
+Owners, administrators and operators manage an active company’s map. The handler narrows the `staff` route to those roles. Clients and requesters can see delivery summaries at a named active site with `VIEW`. No operation grants access to another company. Every write requires an `idempotency_key`.
+
+## RegisterServiceResource
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `code`, `name` and `category`. Optionally supply [requirements and versions](../service-map.md#change-a-definition), `asset_id` with `asset_version`, or `monitor_id` with `monitor_profile_version`. Both bindings can coexist at the same site. Returns the stored `resource`.
+
+## UpdateServiceResource
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Supply `resource_id`, `site_id`, `expected_version` and `reason`. Change `name`, `category`, requirements, direct dependency versions or bindings. Use `detach_asset` and `detach_monitor` to remove existing bindings. Removing equipment also requires detaching its monitor. Returns the updated `resource`.
+
+## GetServiceResource
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `resource_id` and optionally `site_id`. Returns the stored `resource` with its current `status`. Read `EvaluateServiceMap` for the evidence behind that status.
+
+## ListServiceResources
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Read a page of `resources` ordered by ID. Optionally filter by `site_id`, `category` and `service_id`. The service filter includes direct and transitive dependencies along active site paths, including backups. The site filter applies to the returned resources.
+
+## RegisterServiceDelivery
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `code`, `name` and `category`. Optionally add `requirements` with `dependency_versions` and a direct `monitor_id` with `monitor_profile_version`. Link equipment through a resource. Returns the stored `delivery`.
+
+## UpdateServiceDelivery
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Supply `service_id`, `site_id`, `expected_version` and `reason`. Change `name`, `category`, `requirements` with `dependency_versions` or the monitoring binding. To remove the monitor send `detach_monitor: true`. Returns the updated `delivery`.
+
+## GetServiceDelivery
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `service_id` and, for clients and requesters, `site_id`. The `delivery` summary includes `id`, `tenant_id`, `site_id`, `code`, `name`, `category`, `version` and current `status`. Only inventory staff receive the full definition.
+
+## ListServiceDeliveries
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read a page of `deliveries` ordered by ID. The site and summary rules for `GetServiceDelivery` apply. Optionally filter by `category`. Only inventory staff can filter by `resource_id` for direct and transitive dependencies through active sites. Filtering precedes counts and paging.
+
+## EvaluateServiceMap
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag. Evaluation always includes the company’s full graph.

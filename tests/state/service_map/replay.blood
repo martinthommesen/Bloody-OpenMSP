@@ -1,0 +1,95 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ServiceReplayModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ServiceReceipt { RegisterResource, UpdateResource, RegisterDelivery, UpdateDelivery }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ServiceAudience { Live, OwnSite, OldTarget, CurrentTarget, Restored, Client, OtherCompany }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ServiceReplayCase {
+    priv receipt: ServiceReceipt = .RegisterResource
+    priv audience: ServiceAudience = .Live
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ServiceRetryStep { Receipt(ServiceReceipt), Authority(ServiceAudience) }
+
+impl verify.Named<ServiceRetryStep> for ServiceReplayModel {
+    fn action_name(_m: Self,a: ServiceRetryStep) -> str { std.text.show(a) }
+}
+
+priv fn service_replay_case(s: ServiceReplayCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","local")?
+    let first = site_fixture(mut t,"","first")?
+    let second = site_fixture(mut t,"","second")?
+    let original = map_resource(mut t,first,"original")?
+    let replacement = map_resource(mut t,second,"replacement")?
+    let register = s.receipt is .RegisterResource | .RegisterDelivery
+    let service = s.receipt is .RegisterDelivery | .UpdateDelivery
+    let record = if service { "delivery" } else { "resource" }
+    let create = if service { "RegisterServiceDelivery" } else { "RegisterServiceResource" }
+    let update = if service { "UpdateServiceDelivery" } else { "UpdateServiceResource" }
+    let method = if register { create } else { update }
+    let input = map_input(site,"node")
+    let q = if register { input.clone() } else { map_edit(scoped_call(mut t,create,input)?.child(record))? }
+    map_links(mut q,[original.clone()],1)?
+    let before = std.json.encode(t.data)
+    let unkeyed = try commit_test(mut t,operation(method)?,q)
+    if !(unkeyed is .Err(e) && e.status == 400) || before != std.json.encode(t.data) { return false }
+    q.set("idempotency_key","saved")
+    let receipt = scoped_call(mut t,method,q)?
+    let edit = map_edit(receipt.child(record))?
+    map_links(mut edit,[replacement.clone()],1)?
+    let _ = scoped_call(mut t,update,edit)?
+    match s.audience {
+        .Live => {}
+        .OwnSite => map_suspend(mut t,site,true)?
+        .OldTarget => map_suspend(mut t,first,true)?
+        .CurrentTarget => map_suspend(mut t,second,true)?
+        .Restored => {
+            map_suspend(mut t,second,true)?
+            if !unchanged_map_error(mut t,method,q,403) { return false }
+            map_suspend(mut t,second,false)?
+        }
+        .Client => t.who.role = .Client
+        .OtherCompany => t.who.tenant = "other"
+    }
+    let stored = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(stored) ?? return false
+    if !(s.audience is .Live | .Restored) { return unchanged_map_error(mut t,method,q,403) }
+    let retry = scoped_call(mut t,method,q)?
+    if retry.ordered() != receipt.ordered() || std.json.encode(t.data) != stored { return false }
+    q.set("name","New request")
+    unchanged_map_error(mut t,method,q,409)
+}
+
+impl verify.Model<ServiceReplayCase,ServiceRetryStep> for ServiceReplayModel {
+    fn init(_m: Self,mut out: Vec<ServiceReplayCase>) { out.push(ServiceReplayCase {}) }
+    fn actions(_m: Self,_s: ServiceReplayCase,mut out: Vec<ServiceRetryStep>) {
+        for receipt in ServiceReceipt.values() { out.push(.Receipt(receipt)) }
+        for audience in ServiceAudience.values() { out.push(.Authority(audience)) }
+    }
+    fn step(_m: Self,s: ServiceReplayCase,a: ServiceRetryStep) -> Option<ServiceReplayCase> {
+        let next = s
+        match a {
+            .Receipt(value) => next.receipt = value
+            .Authority(value) => next.audience = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ServiceReplayCase,mut errors: Vec<verify.FailureId>) {
+        if !(service_replay_case(s) ?? false) { errors.push(verify.FailureId.invariant("ServiceReplay",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: service receipts retain original intent across retargeting, lost authority and restart" {
+    let spec = verify.spec<ServiceReplayModel,ServiceReplayCase,ServiceRetryStep>(ServiceReplayModel {})
+    let run = spec.try_explore(.{ name:"ServiceReplay",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 308
+}

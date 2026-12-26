@@ -44,13 +44,13 @@ Read a page of visible `assets` by ID. Filter on current `site_id`, `status`, `m
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Send `asset_id`, current `site_id`, `expected_version`, `action`, `reason`, `evidence_reference` and the [fields for that action](../assets.md#move-one-unit). Returns the updated `asset`. A move between sites requires an available unit and two active sites. Disposal requires a retired unit, method and certificate reference.
+Send `asset_id`, current `site_id`, `expected_version`, `action`, `reason`, `evidence_reference` and the [fields for that action](../assets.md#move-one-unit). Returns the updated `asset`. A move between sites requires an available unit and two active sites. Disposal requires a retired unit, method and certificate reference. [Detach linked equipment](../service-map.md#change-a-definition) before returning it to stock.
 
 ## SwapAssets
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `old_asset_id`, `site_id`, `expected_version`, `new_asset_id`, `new_asset_site_id`, `expected_new_version`, `reason` and `evidence_reference`. The replacement must be in stock. The outgoing unit goes to stock at the installation site or to the vendor if you supply `rma_reference`. Returns `old_asset`, `new_asset` and one `swap_id` for both history entries.
+Supply `old_asset_id`, `site_id`, `expected_version`, `new_asset_id`, `new_asset_site_id`, `expected_new_version`, `reason` and `evidence_reference`. The replacement must be in stock. [Detach the outgoing unit](../service-map.md#change-a-definition) from any service resource before the swap. The outgoing unit goes to stock at the installation site or to the vendor if you supply `rma_reference`. Returns `old_asset`, `new_asset` and one `swap_id` for both history entries.
 
 ## ListAssetHistory
 
