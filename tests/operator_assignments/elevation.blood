@@ -1,0 +1,79 @@
+namespace openmsp
+
+priv fn assigned_lease() -> Doc fails { Fault } {
+    parse(r#"{"tenant_id":"acme","verified_work_item_id":"INC-1","justification":"Confirm repair","duration_seconds":300,"idempotency_key":"lease"}"#)?
+}
+
+priv fn adjacent_shifts(mode: ElevationPolicy) -> Tx fails { Fault } {
+    let t = elevation_setup(mode)?
+    let start = t.now
+    // Route setup through the regular customer and provider workflow, then
+    // require a separate support approval before either shift starts work.
+    t.directory.rows.insert("tenant/acme",field("status","ACTIVE"))
+    let first = assignment_terms(start)
+    let second = assignment_terms(start+3600)
+    let _ = assign_operator(mut t,first)?
+    let _ = assign_operator(mut t,second)?
+    elevation_case_tenant(mut t,mode)
+    t.now = start+3590
+    t.who = assigned_responder()
+    t
+}
+
+test "a verified ticket cannot carry temporary access or a receipt into an adjacent shift" {
+    let t = adjacent_shifts(.SelfServiceTicketVerified)?
+    let company = field("tenant_id","acme")
+    let input = assigned_lease()?
+    assert unchanged_map_error(mut t,"ListWorkItems",company,403)
+    let result = commit_test(mut t,.RequestJitElevation,input)?
+    assert result.text("state") == "ACTIVE" && result.time("expires_at")? == t.now+10
+    assert t.get("jit","rowan")?.num("until") == t.now+10
+    let _ = commit_test(mut t,.ListWorkItems,company)?
+    t.now += 10
+    assert unchanged_map_error(mut t,"RequestJitElevation",input,409)
+    assert unchanged_map_error(mut t,"ListWorkItems",company,403)
+    input.set("idempotency_key","lease-two")
+    let second = commit_test(mut t,.RequestJitElevation,input)?
+    assert second.time("expires_at")? == t.now+300
+}
+
+test "a pending customer or peer decision expires with the exact operator assignment" {
+    for mode in [ElevationPolicy.MspPeerDualControl,ElevationPolicy.ClientCustomerLockbox] {
+        let t = adjacent_shifts(mode)?
+        let input = assigned_lease()?
+        let pending = commit_test(mut t,.RequestJitElevation,input)?
+        assert pending.text("state") == "PENDING" && pending.time("expires_at")? == t.now+10
+        let vote = t.get("approval",pending.require("pending_approval_request_id")?)?
+        t.now += 10
+        t.who = fixture().who
+        if mode == .ClientCustomerLockbox { t.who.role = .Client }
+        assert (try decide_action(mut t,vote,true)).is_err()
+        assert (try t.get("jit","rowan")).is_err()
+        t.who = assigned_responder()
+        assert unchanged_map_error(mut t,"RequestJitElevation",input,409)
+    }
+}
+
+test "an earlier revocation blocks a pending approval and a replacement shift needs its own vote" {
+    let t = adjacent_shifts(.MspPeerDualControl)?
+    let input = assigned_lease()?
+    let pending = commit_test(mut t,.RequestJitElevation,input)?
+    let vote = t.get("approval",pending.require("pending_approval_request_id")?)?
+    let grant = t.get("operator_assignment",checked_assignment(t,"rowan")?)?
+    t.who = fixture().who
+    let revoke = field("assignment_id",grant.require("id")?)
+    revoke.number("expected_version",grant.num("version"))
+    revoke.set("reason","Responder unavailable")
+    let _ = scoped_call(mut t,"RevokeOperatorAssignment",revoke)?
+    assert (try decide_action(mut t,vote,true)).is_err()
+    assert (try t.get("jit","rowan")).is_err()
+    t.now += 10
+    t.who = assigned_responder()
+    input.set("idempotency_key","new-shift")
+    let fresh = commit_test(mut t,.RequestJitElevation,input)?
+    let review = t.get("approval",fresh.require("pending_approval_request_id")?)?
+    t.who = fixture().who
+    assert decide_action(mut t,review,true)?.text("status") == "APPROVED"
+    t.who = assigned_responder()
+    let _ = commit_test(mut t,.ListWorkItems,field("tenant_id","acme"))?
+}
