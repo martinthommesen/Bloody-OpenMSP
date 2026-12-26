@@ -1,0 +1,73 @@
+namespace openmsp
+
+priv fn offered_notice_with_failure(mut t: Tx) -> Doc fails { Fault } {
+    let d = supported_delivery(mut t)?
+    let item = d.item
+    let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+    let q = notice_proposal(t,item)
+    q.put("delivery_policy",DeliveryPolicy { max_attempts:1 })
+    let offered = offer_notices(mut t,q)?
+    let accepted = accept_notices(mut t,offered)?
+    response_sample(mut t,item,false)?
+    let send = polling_worker(mut t,"ClaimDelivery",notice_peers(accepted),NOTICE_WORKER)?.child("delivery")
+    let report = delivery_report(send,0)
+    let _ = polling_worker(mut t,"CompleteDelivery",report,NOTICE_WORKER)?
+    accepted
+}
+
+test "retrying a dead letter checks its version and authority and preserves both identifiers" {
+    let t = trial_tx()
+    let route = offered_notice_with_failure(mut t)?
+    let row = notice_route_details(mut t,route)?.items("deliveries")[0].clone()
+    assert row.read<DeliveryStatus>("status")? == .DeadLetter
+    assert scoped_call(mut t,"ListWebhookDeliveries",Doc {})?.items("deliveries").is_empty()
+    let q = notice_route_key(route)
+    q.set("delivery_id",row.require("id")?)
+    q.number("expected_version",row.num("version"))
+    q.set("reason","Reconnected customer endpoint")
+    let cmd = "RetryServiceNoticeDelivery"
+    let expired = t.clone()
+    expired.now += 900
+    assert unchanged_map_error(mut expired,cmd,q,409)
+    q.set("idempotency_key","retry-notice")
+    let first = scoped_call(mut t,cmd,q)?
+    let previous = q.clone()
+    previous.set("idempotency_key","stale-retry")
+    assert unchanged_map_error(mut t,cmd,previous,409)
+    let replay = scoped_call(mut t,cmd,q)?
+    assert first.ordered() == replay.ordered()
+    let send = polling_worker(mut t,"ClaimDelivery",notice_peers(route),NOTICE_WORKER)?.child("delivery")
+    assert send.text("id") == row.text("id") && send.text("notice_id") == row.text("notice_id")
+    assert send.num("attempt_count") == 1 && !send.has("retry_reason") && !send.has("retried_by")
+    let status = polling_worker(mut t,"CompleteDelivery",delivery_report(send,200),NOTICE_WORKER)?
+    assert status.text("status") == "delivered"
+    assert polling_worker(mut t,"ClaimDelivery",notice_peers(route),NOTICE_WORKER)?.flag("idle")
+}
+
+test "a revoked in-flight delivery accepts only its original lease and cannot reopen the route" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let item = d.item
+    let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+    let q = notice_proposal(t,item)
+    let offered = offer_notices(mut t,q)?
+    let route = accept_notices(mut t,offered)?
+    response_sample(mut t,item,false)?
+    let send = polling_worker(mut t,"ClaimDelivery",notice_peers(route),NOTICE_WORKER)?.child("delivery")
+    let revoke = notice_route_key(route)
+    revoke.number("expected_version",route.num("version"))
+    revoke.set("reason","Disconnect the site inbox")
+    let result = scoped_call(mut t,"RevokeServiceNoticeRoute",revoke)?
+    assert result.child("route").text("status") == "REVOKED"
+    let report = delivery_report(send,200)
+    assert (try polling_worker(mut t,"CompleteDelivery",report,"other")).is_err()
+    let finished = polling_worker(mut t,"CompleteDelivery",report,NOTICE_WORKER)?
+    assert finished.text("status") == "cancelled"
+    response_sample(mut t,item,true)?
+    let delivery = notice_route_details(mut t,route)?.items("deliveries")
+    assert delivery.len() == 1 && delivery[0].text("cancellation_reason") == "REVOKED"
+    assert service_notices(mut t,item)?.len() == 2
+    assert unchanged_map_error(mut t,"RevokeServiceNoticeRoute",revoke,409)
+    t.now += 60
+    assert (try polling_worker(mut t,"CompleteDelivery",report,NOTICE_WORKER)).is_err()
+}

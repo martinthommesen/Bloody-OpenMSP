@@ -1,0 +1,119 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct NoticeAuthorityModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NoticeChange { Current, Authority, Site, Resumed, Role, Age, Consent, Revoked, Recovery, Stale, Address, Secret, Worker, Service, Revision }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct NoticeAuthorityCase {
+    priv change: NoticeChange = .Current
+    priv retry: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum NoticeAuthorityStep { Retry, Restart, Edit(NoticeChange) }
+
+impl verify.Named<NoticeAuthorityStep> for NoticeAuthorityModel {
+    fn action_name(_m: Self,a: NoticeAuthorityStep) -> str { std.text.show(a) }
+}
+
+priv fn delivery_authorized(s: NoticeAuthorityCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let item = d.item
+    let _ = apply_reviewed_policy(mut t,action_configuration(item))?
+    let q = notice_proposal(t,item)
+    let proposed = offer_notices(mut t,q)?
+    let route = accept_notices(mut t,proposed)?
+    response_sample(mut t,item,false)?
+    let destination = notice_peers(route)
+    let actor = NOTICE_WORKER
+    if s.retry {
+        let original = polling_worker(mut t,"ClaimDelivery",destination,actor)?.child("delivery")
+        let report = delivery_report(original,503)
+        let _ = polling_worker(mut t,"CompleteDelivery",report,actor)?
+        t.now += 5
+    }
+    let peer = destination.items("destinations")[0].clone()
+    let before = t.seq()
+    match s.change {
+        .Current => {}
+        .Worker => actor = "wrong-collector"
+        .Address => peer.set("url","https://other.example.test/site")
+        .Secret => peer.set("secret_ref_uri","openbao://tenants/acme/other")
+        .Revision => peer.number("version",1)
+        .Stale => t.now += 20
+        .Age => t.now = t.all("service_notice")[0].time("created_at")? + 840
+        .Consent => t.now = route.child("notice_scope").num("ends_at") - 60
+        .Revoked => {
+            let stop = notice_route_key(route)
+            stop.number("expected_version",route.num("version"))
+            stop.set("reason","Stop dispatch")
+            let _ = scoped_call(mut t,"RevokeServiceNoticeRoute",stop)?
+        }
+        .Service => {
+            let edit = map_edit(item.service)?
+            edit.set("name","New service")
+            let _ = scoped_call(mut t,"UpdateServiceDelivery",edit)?
+        }
+        .Site | .Resumed => {
+            map_suspend(mut t,item.site,true)?
+            if s.change == .Resumed { t.now += 1; map_suspend(mut t,item.site,false)? }
+        }
+        .Recovery => response_sample(mut t,item,true)?
+        .Authority => {
+            t.who = agreement_owner()
+            let _ = agreement_call(mut t,"WithdrawAgreement",end_repair(d.customer,1))?
+        }
+        .Role => {
+            t.who.role = .Operator
+            if !unchanged_map_error(mut t,"GetServiceNoticeRoute",notice_route_key(route),403) { return false }
+            return t.seq() == before
+        }
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let response = polling_worker(mut t,"ClaimDelivery",field<Vec<Doc>>("destinations",[peer]),actor)?
+    let send = response.child("delivery")
+    let rows = t.all("delivery")
+    let expected = if s.change == .Recovery { "RESTORED" } else { "OUTAGE" }
+    if s.change is .Current | .Recovery {
+        if s.change == .Recovery && (rows.len() != 2 || rows[0].text("status") != "cancelled") { return false }
+        return parse(send.require("payload")?)?.child("data").text("kind") == expected &&
+            !send.has("impact_id") && send.text("subscription_id") == route.text("id")
+    }
+    if !response.flag("idle") || send.has("payload") || rows.len() != 1 { return false }
+    let wrong = s.change is .Address | .Worker | .Secret | .Revision
+    if wrong { return rows[0].text("status") == "pending" && t.seq() == before }
+    rows[0].text("status") == "cancelled" && rows[0].has("cancellation_reason")
+}
+
+impl verify.Model<NoticeAuthorityCase,NoticeAuthorityStep> for NoticeAuthorityModel {
+    fn init(_m: Self,mut out: Vec<NoticeAuthorityCase>) { out.push(NoticeAuthorityCase {}) }
+    fn actions(_m: Self,_s: NoticeAuthorityCase,mut out: Vec<NoticeAuthorityStep>) {
+        out.push(.Retry)
+        out.push(.Restart)
+        for change in NoticeChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: NoticeAuthorityCase,a: NoticeAuthorityStep) -> Option<NoticeAuthorityCase> {
+        let next = s
+        match a {
+            .Retry => next.retry = !s.retry
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: NoticeAuthorityCase,mut errors: Vec<verify.FailureId>) {
+        if !(delivery_authorized(s) ?? false) { errors.push(verify.FailureId.invariant("NoticeAuthority",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: service notice dispatch needs a current approved destination, contract, worker, signal and site on every attempt" {
+    let spec = verify.spec<NoticeAuthorityModel,NoticeAuthorityCase,NoticeAuthorityStep>(NoticeAuthorityModel {})
+    let run = spec.try_explore(.{ name:"NoticeAuthority",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 1020
+}

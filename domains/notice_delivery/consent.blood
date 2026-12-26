@@ -1,0 +1,90 @@
+namespace openmsp
+
+priv const NOTICE_ROUTE_LIMIT: u64 = 16
+
+priv fn reserve_notice_endpoint(t: Tx,service: str,url: str) fails { Fault } {
+    let reserved = 0u64
+    for row in t.all("subscription") {
+        if !row.has("notice_scope") || row.text("service_id") != service { continue }
+        if !(notice_route_state(t,row)? is .Proposed | .Active) { continue }
+        if row.text("callback_url") == url { fail conflict("A notice route already reserves this destination for this service.") }
+        reserved += 1
+    }
+    if reserved >= NOTICE_ROUTE_LIMIT { fail conflict("Release an unused notice route before proposing another.") }
+}
+
+priv fn propose_notice_route(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id service_id service_version callback_url hmac_secret_ref_uri worker_actor ends_at max_age_seconds delivery_policy reason")?
+    let service = action_service(t,q)?
+    let site = t.get("site",service.require("site_id")?)?
+    if site.read<SiteStatus>("status")? != .Active { fail conflict("Reactivate this site before proposing a destination.") }
+    let version = q.read<u64>("service_version")?
+    if version != service.read<u64>("version")? { fail conflict("Review the current service revision.") }
+    let url = destination_url(service_id_field(q,"callback_url")?)?
+    check_reference(q,"hmac_secret_ref_uri",t.tenant)?
+    let worker = service_text(q,"worker_actor")?
+    if worker != q.text("worker_actor") || worker == t.who.actor { fail invalid("Choose an independent worker account.") }
+    let policy = delivery_policy(q)?
+    let limit = q.read<u64>("max_age_seconds")?
+    let end = q.time("ends_at")?
+    if limit <= policy.lease_seconds || limit > 86400 {
+        fail invalid("Allow more than one delivery lease and at most 24 hours.")
+    }
+    if end <= t.now+policy.lease_seconds { fail invalid("Choose a consent deadline beyond the first lease.") }
+    reserve_notice_endpoint(t,service.require("id")?,url)?
+    let scope = NoticeScope {
+        worker_actor:worker,service_version:version,site_epoch:site.num("resume_revision"),
+        ends_at:end,max_age_seconds:limit
+    }
+    let row = q.only("site_id service_id hmac_secret_ref_uri")
+    row.set("service_name",service.require("name")?)
+    row.put("notice_scope",scope)
+    row.set("callback_url",url)
+    row.put("delivery_policy",policy)
+    row.set("proposed_by",t.who.actor)
+    row.set("proposal_reason",service_text(q,"reason")?)
+    row.put("decision",NoticeDecision.Propose)
+    row.toggle("active",false)
+    let saved = t.add("subscription",row)
+    field("route",notice_route_view(t,saved)?)
+}
+
+priv fn decide_notice_route(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    let revoke = t.op == .RevokeServiceNoticeRoute
+    let fields = "site_id service_id route_id expected_version reason"
+    if revoke { service_input(q,fields)? }
+    else { service_input(q,"$fields decision review_token")? }
+    let row = selected_notice_route(t,q)?
+    service_revision(row,q)?
+    let before = row.read<NoticeDecision>("decision")?
+    let next = if revoke { NoticeDecision.Revoke } else { q.read<NoticeDecision>("decision")? }
+    let reason = service_text(q,"reason")?
+    if revoke {
+        if !(before is .Propose | .Approve) { fail conflict("This notice route has ended.") }
+        row.set("revoked_by",t.who.actor)
+        row.set("revocation_reason",reason)
+        row.set("revoked_at",stamp(t.now))
+    } else {
+        if !may_review_notice_route(t,row)? { fail denied() }
+        if before != .Propose { fail conflict("The proposal has already been decided.") }
+        if !(next is .Approve | .Reject) { fail invalid("Approve or reject this proposal.") }
+        if !std.crypto.ct_eq(q.require("review_token")?,site_decision_token(t,"notice-route",row)) {
+            fail conflict("Review the exact destination before deciding.")
+        }
+        if next == .Approve {
+            let scope = row.read<NoticeScope>("notice_scope")?
+            if notice_route_state(t,row)? != .Proposed || t.now + delivery_policy(row)?.lease_seconds >= scope.ends_at {
+                fail conflict("The consent window, site or service has changed.")
+            }
+        }
+        row.set("decided_by",t.who.actor)
+        row.set("decision_reason",reason)
+        row.set("decided_at",stamp(t.now))
+    }
+    row.put("decision",next)
+    row.toggle("active",next == .Approve)
+    let id = row.require("id")?
+    let saved = t.save("subscription",id,row)
+    if revoke { cancel_route_deliveries(mut t,id,.Revoked)? }
+    field("route",notice_route_view(t,saved)?)
+}

@@ -98,7 +98,7 @@ Only 2xx acknowledges delivery. Other responses and timeouts retry on an active 
 | `retry_base_seconds` | 5 | 1 through the limit |
 | `retry_limit_seconds` | 3600 | 1–86400 |
 
-The delay is the base multiplied by the square of the attempt number, capped at the limit. Expired claims consume attempts too. Use `ListWebhookDeliveries` to inspect attempts and status. After correcting a failed subscription's environment, an administrator can run `ReplayDeadLetterDeliveries` with `subscription_id`. Replay preserves delivery IDs. A manually integrated worker must explicitly pass `subscription_ids` to `ClaimDelivery`. Only the same actor can use the returned lease with `CompleteDelivery` before expiry.
+The delay is the base multiplied by the square of the attempt number, capped at the limit. Expired claims consume attempts too. Use `ListWebhookDeliveries` to inspect attempts and status. After correcting a failed subscription's environment, an administrator can run `ReplayDeadLetterDeliveries` with `subscription_id`. Replay preserves delivery IDs. With `ClaimDelivery`, a manually integrated worker selects event destinations explicitly. For [service notices](notice-delivery.md), pass pinned `destinations` and use the approved worker account. Other events also accept `subscription_ids`. Only the same actor can use the returned lease with `CompleteDelivery` before expiry.
 
 ## Read cycle counters
 
