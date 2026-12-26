@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PollScheduleModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PollArrival { OnTime, Slow, Late, Boundary, Missed, Reclaimed, Duplicate, Rejected, RepeatedFailure }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PollScheduleCase {
+    priv change: PollArrival = .OnTime
+    priv delayed: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PollScheduleStep { Delayed, Restart, Edit(PollArrival) }
+
+impl verify.Named<PollScheduleStep> for PollScheduleModel {
+    fn action_name(_m: Self,a: PollScheduleStep) -> str { std.text.show(a) }
+}
+
+priv fn check_schedule(s: PollScheduleCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","ferry")?
+    let q = monitor_definition(site,"slip","DECLARED")?
+    let p = q.child("profile")
+    p.set("channel","POLL")
+    p.set("poll_timing",if s.delayed { "FIXED_DELAY" } else { "FIXED_RATE" })
+    q.put("profile",p)
+    let id = scoped_call(mut t,"RegisterMonitor",q)?.child("monitor").require("id")?
+    let routes = monitor_routes(id)
+    let start = t.now
+    let first = polling_worker(mut t,"ClaimMonitorPoll",routes)?
+    let sample = monitor_finish(t,first,true)?
+    let result = if s.change == .RepeatedFailure {
+        let failed = first.only("monitor_id expected_version lease")
+        failed.set("failure","TRANSPORT")
+        polling_worker(mut t,"ReportMonitorPoll",failed)?
+    } else { polling_worker(mut t,"ReportMonitorPoll",sample)? }
+    if result.num("next_poll_at") != start+5 { return false }
+    t.now = start+5
+    if s.change == .Late { t.now += 2 }
+    let claim = polling_worker(mut t,"ClaimMonitorPoll",routes)?
+    if s.change == .Reclaimed {
+        t.now += 46
+        claim = polling_worker(mut t,"ClaimMonitorPoll",routes)?
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    t.now += match s.change {
+        .OnTime => 0u64
+        .Boundary => 5
+        .Missed => 17
+        .Duplicate => 1
+        _ => 2
+    }
+    let failure = s.change is .Rejected | .RepeatedFailure
+    let report = if failure {
+        let body = claim.only("monitor_id expected_version lease")
+        body.set("failure","TRANSPORT")
+        body
+    } else if s.change == .Duplicate {
+        let duplicate = sample.clone()
+        duplicate.set("lease",claim.require("lease")?)
+        duplicate
+    } else { monitor_finish(t,claim,true)? }
+    let next = polling_worker(mut t,"ReportMonitorPoll",report)?
+    let due = next.read<u64>("next_poll_at")?
+    let expected = if failure || s.delayed {
+        t.now+(if s.change == .RepeatedFailure { 10u64 } else { 5u64 })
+    } else {
+        let tick = start+5
+        while tick <= t.now { tick += 5 }
+        tick
+    }
+    if expected != due || (s.change == .Duplicate && !next.flag("duplicate")) { return false }
+    t.now = due-1
+    if !polling_worker(mut t,"ClaimMonitorPoll",routes)?.flag("idle") { return false }
+    t.now = due
+    !polling_worker(mut t,"ClaimMonitorPoll",routes)?.flag("idle")
+}
+
+impl verify.Model<PollScheduleCase,PollScheduleStep> for PollScheduleModel {
+    fn init(_m: Self,mut out: Vec<PollScheduleCase>) { out.push(PollScheduleCase {}) }
+    fn actions(_m: Self,_s: PollScheduleCase,mut out: Vec<PollScheduleStep>) {
+        out.push(.Delayed)
+        out.push(.Restart)
+        for change in PollArrival.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: PollScheduleCase,a: PollScheduleStep) -> Option<PollScheduleCase> {
+        let next = s
+        match a {
+            .Delayed => next.delayed = !s.delayed
+            .Restart => next.restart = !s.restart
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PollScheduleCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_schedule(s) ?? false) { errors.push(verify.FailureId.invariant("PollSchedule",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a late device never shifts the fixed-rate timeline or shortens failure backoff" {
+    let spec = verify.spec<PollScheduleModel,PollScheduleCase,PollScheduleStep>(PollScheduleModel {})
+    let run = spec.try_explore(.{ name:"PollSchedule",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 396
+}
