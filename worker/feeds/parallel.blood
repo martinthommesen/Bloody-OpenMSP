@@ -1,0 +1,73 @@
+namespace openmsp
+
+priv fn monitor_slots(p: WorkerProfile,claimed: u64) -> u64 {
+    if claimed >= p.max_per_cycle { return 0 }
+    std.num.min(p.max_per_cycle-claimed,p.monitor_concurrency)
+}
+
+priv fn read_peer_response(req: FeedRequest) -> Doc needs { WorkerChannel,std.sys.Clock } {
+    fetch_feed(req) catch { e => field("failure",e) }
+}
+
+/// Only the transport and the clock cross task boundaries. The caller
+/// holds the leases and performs all database work outside this scope.
+priv fn fetch_in_parallel(requests: Vec<FeedRequest>) -> Vec<Doc>
+    needs { WorkerChannel,std.sys.Clock,std.tasks.Tasks } {
+    let answers: Vec<Doc> = []
+    scope {
+        let handles = Vec.new_linear<std.tasks.Task<Doc,std.tasks.NoError>>()
+        for i in 0..requests.len() {
+            let handle: std.tasks.Task<Doc,std.tasks.NoError> = fork { read_peer_response(requests[i]) }
+            handles.push_linear(move handle)
+        }
+        for handle in move handles { answers.push(std.tasks.Task.join_ok<Doc>(move handle)) }
+    }
+    answers
+}
+
+priv fn fetch_monitor_tasks(profile: WorkerProfile,route: PollContract,tasks: Vec<Doc>) -> Vec<Doc>
+    needs { WorkerCredentials,WorkerChannel,std.sys.Clock } {
+    let requests: Vec<FeedRequest> = []
+    defer { for i in 0..requests.len() { std.text.zeroize(mut requests[i].headers) } }
+    let reports: Vec<Doc> = []
+    for i in 0..tasks.len() {
+        let report = tasks[i].only("monitor_id expected_version lease")
+        match try prepare_feed(profile,route,tasks[i],i) {
+            .Ok(request) => requests.push(move request)
+            .Err(reason) => report.put("failure",reason)
+        }
+        reports.push(report)
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let answers = fetch_in_parallel(requests)
+        for i in 0..requests.len() {
+            let position = requests[i].index
+            reports[position].merge(answers[i],"observed_at values snapshot failure")
+        }
+    }
+    reports
+}
+
+priv fn parallel_monitor_round(worker: Worker,mut queue: FeedQueue,mut cycle: Cycle) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials } fails { Fault } {
+    let limit = monitor_slots(worker.profile,queue.claimed)
+    if limit == 0 { queue.active = false; return false }
+    let input = queue.input.clone()
+    input.number("limit",limit)
+    let batch = worker_call(worker,.ClaimMonitorSweep,input)?
+    cycle.unavailable_monitors = std.num.max(cycle.unavailable_monitors,batch.read<u64>("unavailable")?)
+    let tasks = batch.read<Vec<Doc>>("tasks")?
+    if tasks.len() > limit { fail conflict("Too many monitor reservations.") }
+    queue.claimed += tasks.len()
+    if tasks.len() < limit || queue.claimed == worker.profile.max_per_cycle { queue.active = false }
+    if tasks.is_empty() { return false }
+    let reports = fetch_monitor_tasks(worker.profile,queue.route,tasks)
+    let reply = worker_call(worker,.ReportMonitorSweep,field("reports",reports))?
+    let results = reply.read<Vec<Doc>>("results")?
+    if results.len() != reports.len() { fail conflict("Missing monitor receipts.") }
+    for row in results {
+        if row.text("outcome") == "DENIED" { cycle.poll_failures += 1 }
+        else { record_poll(mut cycle,.Monitor,row.read<PollCompletion>("outcome")?) }
+    }
+    true
+}
