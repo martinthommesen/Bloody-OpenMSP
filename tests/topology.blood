@@ -34,3 +34,91 @@ test "suppression ends at exclusive deadline then retries correlate once" {
     assert t.all("work_item").len() == 1 && t.all("alarm").len() == 1
     assert t.all("work_item")[0].strings("impacted_cfs_uris").contains("sid:cfs:app")
 }
+
+priv fn evidence_source(s: Server,name: str) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let setup = field("name",name)
+    setup.set("connector_type","topology")
+    setup.set("execution_plane","CONTROL_PLANE")
+    let binding = test_owner(s,.RegisterConnectorBinding,setup)?.child("binding")
+    let input = field("connector_binding_id",binding.require("id")?)
+    input.number("connector_binding_version",binding.num("version"))
+    input
+}
+
+priv fn retire_source_fact(edge: bool,padded: bool,paired: bool,reverse: bool)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/topology/retirement.db")?
+    let db = evidence_node("sid:db","RESOURCE")
+    let app = evidence_node("sid:app","CUSTOMER_FACING_SERVICE")
+    if edge {
+        let _ = test_owner(s,.IngestAssertions,field<Vec<Doc>>("assertions",[app.clone(),db.clone()]))?
+    }
+    let fact = if edge { evidence_edge(app,"DEPENDS_ON",db) } else { db.clone() }
+    let first = evidence_source(s,"Alpha")?
+    let beta = if paired { evidence_source(s,"Beta")? } else { Doc {} }
+    let order: Vec<Doc> = [first.clone()]
+    if paired { order.push(beta) }
+    if reverse { order.reverse() }
+    for source in order {
+        let input = source.clone()
+        let current = fact.clone()
+        let label = if source.text("connector_binding_id") == first.text("connector_binding_id") { "Alpha" } else { "Beta" }
+        if !edge { current.set("attributes_json",field("display_name",label).ordered()) }
+        input.put<Vec<Doc>>("assertions",[current])
+        if test_owner(s,.IngestAssertions,input)?.num("accepted_count") != 1 { return false }
+    }
+    let kind = if edge { "EDGE_RETIRE" } else { "NODE_RETIRE" }
+    let received = if padded { "$kind " } else { kind.clone() }
+    fact.set("assertion_kind",received)
+    first.put<Vec<Doc>>("assertions",[fact.clone()])
+    if test_owner(s,.IngestAssertions,first)?.num("accepted_count") != 1 { return false }
+
+    // Each public command reopens the encrypted partition. Retain the exact
+    // bytes accepted by older writers while interpreting their enum value.
+    let query = field("subject_uri",fact.require("subject_uri")?)
+    let before = test_owner(s,.ListNodeAssertions,query)?
+    let records = before.items("assertions")
+    if records.is_empty() || records[0].text("assertion_kind") != received ||
+        records[0].text("source_binding_id") != first.text("connector_binding_id") { return false }
+    if edge {
+        let graph = test_owner(s,.GetServiceSubgraph,field("root_sid_uri","sid:app"))?
+        if graph.items("edges").len() != (if paired { 1 } else { 0 }) { return false }
+    } else {
+        let node = try test_owner(s,.GetNode,field("sid_uri","sid:db"))
+        if paired {
+            let .Ok(current) = node else { return false }
+            if current.child("node").text("display_name") != "Beta" { return false }
+        } else if !(node is .Err(e) && e.status == 404) { return false }
+    }
+    test_owner(s,.ListNodeAssertions,query)?.ordered() == before.ordered() &&
+        test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+}
+
+priv fn retirement_scope(edge: bool,padded: bool,paired: bool,reverse: bool) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        retire_source_fact(edge,padded,paired,reverse) ?? false
+    }
+}
+
+test "reopened exact and padded node and edge retirements remove only the contributing source" {
+    for edge in [false,true] {
+        for padded in [false,true] {
+            assert retirement_scope(edge,padded,false,false)
+            assert retirement_scope(edge,padded,true,true)
+        }
+    }
+}
+
+test "an unknown assertion kind rejects an entire batch before its first fact is committed" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/topology/batch.db")?
+        let first = evidence_node("sid:first","RESOURCE")
+        let invalid = evidence_node("sid:invalid","RESOURCE")
+        invalid.set("assertion_kind","NODE_DELETE")
+        let q = field<Vec<Doc>>("assertions",[first,invalid])
+        let before = test_owner(s,.ListNodes,Doc {})?
+        let rejected = try test_owner(s,.IngestAssertions,q)
+        assert rejected is .Err(e) && e.status == 400
+        assert test_owner(s,.ListNodes,Doc {})?.ordered() == before.ordered()
+    }
+}
