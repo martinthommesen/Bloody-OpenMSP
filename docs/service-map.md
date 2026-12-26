@@ -6,6 +6,8 @@ For a purchased service, [assign the delivered service to the order](service-act
 
 Use the [service commands](reference/service-map.md) through the [local or authenticated remote client](runtime.md). Owners, administrators and operators manage a single company’s service inventory. Resources and deliveries belong to one site. A dependency can cross sites in that company. Keep provider-owned equipment in the provider’s inventory. Use a [shared signal](sharing.md) to connect it to another company by consent. A link cannot grant site access.
 
+For a complete installation, [import a reviewed layout](service-map-import.md) with site, asset and monitor bindings.
+
 ## Follow a service in the workspace
 
 Open **Services**, then the site and delivery. **Requirements** shows how many members each group needs. Follow an input to its site or inspect **Services using this input** to see which deliveries depend on it. A listed dependency does not establish a service interruption. A backup might still carry the full load.

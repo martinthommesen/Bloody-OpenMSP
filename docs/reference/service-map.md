@@ -85,3 +85,27 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 Choose exactly one selector, either `node_ids` (resource or delivery IDs) or `resource_uris` (exact stored monitor resource identifiers). Send 1 to 32 distinct strings. An unknown or suspended node ID fails the request. A URI with no accessible mapped monitor appears in `unmapped`.
 
 Returns `as_of` in UTC epoch seconds, matched `targets`, `unmapped` and potentially affected `deliveries` for one company. Each node includes its site, code, name, kind, version and current and hypothetical capacity bounds in `before` and `after`. Count a delivery once even if it uses several selected targets. A selected delivery also appears in `deliveries`. Read the [forecast limits](../service-map.md#forecast-a-loss) before relying on a result.
+
+## PreviewServiceMapImport
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `source_reference`, `reason`, `expected_count` and `nodes` using the [service map format](../service-map-import.md). Returns `review`, `reviewed_at` and `review_token` without recording a change. Check the resolved site, equipment and monitor in `review.bindings` and the existing dependencies in `review.external`.
+
+## ImportServiceMap
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Repeat the reviewed manifest with `review_token`, `reviewed_at` and a new `idempotency_key` within 15 minutes. Returns `import` with the original review and the new IDs in `entries` in input order. A company can use each source reference once. Keep the key to retry the same request.
+
+## GetServiceMapImport
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `import_id` to read the original `import` for a map whose sites and current links are still available. This historical receipt includes no live health assessment.
+
+## ListServiceMapImports
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Optionally supply `page`. Returns visible `imports` with their IDs, source references, expected counts, reasons, authors and creation times. An import spanning a suspended site is omitted before counting and paging.
