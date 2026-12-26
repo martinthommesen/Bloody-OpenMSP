@@ -23,7 +23,7 @@ Open **Monitoring → Parallel runs**. Use synthetic feeds in a disposable compa
 
 Choose a run across all sites, narrow it by status or open the runs for a particular monitor. Received counts show which scheduled observations arrived. The sealed assessment determines how many intervals were usable. A late submission, duplicate or conflict can make a populated interval unusable.
 
-Open a condition for its timeline. Each row represents one scheduled interval, even when neither stream reported. Compare the observation and receipt times, signal and alarm notice. A missing reading cannot establish recovery. A baseline or counter reset is distinct from a healthy reading. Use the linked measurement revision to inspect retained history. The bounded history may expire before the sealed evidence.
+Open a condition for its timeline. Each row represents one scheduled interval, even when neither stream reported. The chart shows the current page in time order. The table gives the same readings with observation and receipt times, signal and alarm notice. A missing reading cannot establish recovery. A baseline or counter reset is distinct from a healthy reading. The table marks empty intervals as missing once the last on-time receipt could have arrived. An actual late submission may still appear before the run closes. Cancelling leaves unfilled slots marked as uncollected. Use the linked measurement revision to inspect retained history. The bounded history may expire before the sealed evidence.
 
 | Stage | Next action |
 | --- | --- |
