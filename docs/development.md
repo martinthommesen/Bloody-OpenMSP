@@ -10,6 +10,8 @@ Use a personal checkout, a private scratch directory and synthetic data. Keep th
 
 [Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. The releases target Apple Silicon and x86-64 Windows. We have no CI result for Intel Macs or native Windows on Arm.
 
+Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout named `OpenMSP 東京` to exercise spaces and non-ASCII characters. Linux uses the default checkout path.
+
 Use a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
 
 ## macOS
@@ -156,6 +158,8 @@ Use a local NTFS directory for disposable stores. The [pinned database library](
 macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 60 states and 556 transitions. Simulated process failures test when the sequence stops. The host jobs build and run the real programs.
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
+
+A new commit on a pull request supersedes that request’s earlier Blood run. Each push to `main` has an independent run.
 
 ## Verify a guide
 
