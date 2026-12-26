@@ -50,7 +50,7 @@ Send `tenant_id` and `expected_version` to enter `OFFBOARDING`. This closes norm
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. Use the provisioning source for a managed group. An optional `department_id` sets the reporting line. Set `paging_webhook` to an HTTPS URL of at most 2,048 UTF-8 bytes or clear it with an empty string. Read the [queue replacement rules](../on-call.md#send-a-page-outside-the-workspace) before changing it.
+Send `slug` and `display_name` for a local team. To change an existing team include `team_id` and `expected_version`. The command returns `team`. For creation omit both the ID and the revision. A duplicate slug never selects an existing team. You can pass `create_only` to reject any supplied team ID. Use the provisioning source for a managed group. An optional `department_id` sets the reporting line. Set `paging_webhook` to an HTTPS URL of at most 2,048 UTF-8 bytes or clear it with an empty string. Read the [queue replacement rules](../on-call.md#send-a-page-outside-the-workspace) before changing it.
 
 ## ListTeams
 
@@ -74,7 +74,7 @@ Supply a local `team_id` and `expected_version`. Optional `confirmation` must ma
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Otherwise, without `department_id` a matching slug selects the existing row. To rename safely pass `department_id` and `expected_version`. Returns `department`. Use `parent_department_id` to nest a department, or an empty string to detach it. Parent changes require the current revision of an existing department.
+Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Without `create_only` or `department_id`, a matching slug selects the existing row. A supplied ID always takes precedence. If another department already uses the requested slug the change fails. To rename safely pass `department_id` and `expected_version`. Returns `department`. Use `parent_department_id` to nest a department, or an empty string to detach it. Parent changes require the current revision of an existing department.
 
 ## ListDepartments
 
