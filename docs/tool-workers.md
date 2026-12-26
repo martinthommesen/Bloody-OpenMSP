@@ -78,7 +78,7 @@ Each action is one stateless [MCP 2026-07-28 Streamable HTTP](https://modelconte
 }
 ```
 
-For an explicit failure return `FAILED` with `isError` true and evidence. A partial or uncertain change must not be reported as a definitive failure. A timeout, redirect, malformed result, unrecognized response ID or contradictory evidence requires [reconciliation](actions.md#worker-contract). Never automatically resend an uncertain action.
+For an explicit failure return `FAILED` with `isError` true and evidence. A partial or uncertain change must not be reported as a definitive failure. A timeout, redirect, malformed result, unrecognized response ID or contradictory evidence requires [reconciliation](actions.md#worker-contract). Never automatically resend an uncertain action. For a delayed supplier profile response, the enrolled worker can [forward the evidence](managed-changes.md#record-a-delayed-supplier-reply) separately. The control gateway retains it for review.
 
 ## Verify a peer integration
 

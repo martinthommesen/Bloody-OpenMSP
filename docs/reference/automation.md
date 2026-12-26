@@ -98,7 +98,7 @@ Supply worker-approved `destinations` or a `bindings` array of ID and version pa
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-As the claimant, send `agent_action_id` and `lease`. Stop work on `cancel_requested`. A heartbeat cannot extend the action's overall authorization deadline.
+As the claimant, send `agent_action_id` and `lease`. Stop work on `cancel_requested`. A heartbeat cannot extend the action's overall authorization deadline. A successful renewal returns the current action `version` and `leased_until`.
 
 ## ReportAgentAction
 
@@ -106,11 +106,19 @@ Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Send `agent_action_id`, `lease` and the provider `receipt` with matching action ID, outcome and evidence reference. The returned `action` reports the recorded state. An unknown outcome requires review before any further change.
 
+## RecordDelayedSupplierReceipt
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+The original control-plane worker may submit one delayed `service.changeProfile` result for an action in `REVIEW`. Send the original `agent_action_id`, `connector_binding_id`, `connector_binding_version` and `payload_digest`, the action's `expected_version` and a definitive `receipt`. Use the latest acknowledged heartbeat version or the review version when reporting after an unknown result. Omit leases and idempotency keys. The [evidence rules](../managed-changes.md#record-a-delayed-supplier-reply) also apply after a restart.
+
+The response contains `action.id`, `action.status` and `action.version`. The action stays in `REVIEW`. An identical submission at the same resulting revision returns the same acknowledgement. Changing the input or submitting after a newer action revision fails.
+
 ## ReconcileAgentAction
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. Pass `mcp_tool_name` to require an exact match before recording evidence. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success.
+An independent administrator checks the provider evidence and sends `agent_action_id`, `expected_version`, `reason` and a definitive `receipt`. This settles uncertainty about a previous dispatch. Reconciliation never retransmits the tool call. Pass `mcp_tool_name` to require an exact match before recording evidence. For a [supplier profile](../managed-changes.md#check-the-result), include the verified transition and supplier revisions on success. Use a verification reason of at most 1,000 bytes and a separate evidence reference when the supplier reported late.
 
 ## ConfirmIncidentRecovery
 
@@ -128,13 +136,19 @@ Claim work for the authenticated edge zone using the approved `destinations` and
 
 Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
 
-Use the claiming zone's identity, `agent_action_id` and `lease`. A true `cancel_requested` means the worker must stop. Never start a second send after losing contact.
+Use the claiming zone's identity, `agent_action_id` and `lease`. A true `cancel_requested` means the worker must stop. Never start a second send after losing contact. Successful renewal includes the new action `version` and `leased_until`.
 
 ## CompleteEdgeTask
 
 Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
 
 Submit `agent_action_id`, `lease` and the matching `receipt` through the claiming zone. The result follows the same evidence rules as `ReportAgentAction`.
+
+## RecordDelayedEdgeReceipt
+
+Write · Access `edge` · Scope `tenant` · Retry `no_receipt`
+
+Use the original authenticated edge zone and the [delayed receipt fields](#recorddelayedsupplierreceipt). If present, `zone` must match the original zone exactly. The edge worker may only submit evidence for its own action. The action remains under independent review.
 
 ## StreamEdgeAssertions
 
