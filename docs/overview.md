@@ -22,7 +22,7 @@ Use the name or site code to narrow the list. Select a focus, such as **Unread n
 | `INTERRUPTED` | At least one `failed` or `impaired` service. |
 | `WATCH` | Reduced backup capacity (`reduced`) or insufficient current evidence (`unknown`). |
 | `CASES` | Visible `open_cases`. Staff can follow all reports. A customer needs support access and sees monitoring cases plus their own reports under the same actor and role. |
-| `REPLIES` | `needs_reply` counts open customer reports waiting for staff or explicitly awaiting this customer's reply. |
+| `REPLIES` | `needs_reply` counts open customer reports waiting for staff or explicitly awaiting this customer's reply. Follow the reply link for the same selection in the [case inbox](support.md). |
 | `NOTICES` | `unread` counts publication receipts still outstanding for the individual reader. |
 | `REVIEWS` | `orders` counts pending orders for an eligible reviewer other than the buyer. `handovers` counts sign-offs with current evidence for an independent signatory. |
 
