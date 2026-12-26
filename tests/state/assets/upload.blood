@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReceivingStep {
+    Inspect, Save, Retry, Count, Amount, SecondFile, NoConfirm, NoSignature,
+    ChangedBody, ChangedAction, ChangedSession, ReassignedOrder
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReceivingState {
+    priv step: ReceivingStep = .Inspect
+    priv shipment: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReceivingAction { Select(ReceivingStep), Shipment }
+
+@derive(Copy)
+priv struct ReceivingModel {}
+
+impl verify.Named<ReceivingAction> for ReceivingModel {
+    fn action_name(_m: Self,a: ReceivingAction) -> str { std.text.show(a) }
+}
+
+priv fn upload_case(s: ReceivingState)
+    -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault,std.Malformed } {
+    let server = office_server()?
+    let site = enrolled_office(server)?.require("id")?
+    let scope = field("site_id",site)
+    let path = "$ASSETS_URI&site=$site"
+    let route = "$path&tab=import"
+    let text = import_box()
+    if s.shipment {
+        let q = invoice_box(site)?
+        review_stock_host(server,mut q)?
+        q.set("idempotency_key","first-drop")
+        let order = test_owner(server,.ImportAssetPurchase,q)?.child("purchase")
+        text = finish_box(order)?.text("csv")
+        route = "$path&tab=receive&id=${order.text("id")}"
+    }
+    provide { Web(server.clone()) } {
+        let user = office_login("admin")?
+        let page = visit(route,user).body_text()?
+        let fields = box_fields(page,site,s.shipment)?
+        if s.step == .Count { fields.set("expected_quantity","4") }
+        if s.step == .Amount { fields.set("amount_minor","4201") }
+        let baseline = test_owner(server,.ListAuditEntries,Doc {})?.num("head_seq")
+        let preview = post_csv_file(ASSETS_FORM,user,fields,text,s.step == .SecondFile)
+        if s.step is .Count | .Amount | .SecondFile {
+            if preview.status != 400 { return false }
+        } else {
+            let screen = preview.body_text()?
+            if preview.status != 200 || !screen.contains(digest(text)) { return false }
+            let payload = stock_commit_fields(screen)?
+            let confirm = "$payload&confirm=on"
+            match s.step {
+                .Inspect => {}
+                .Save | .Retry => {
+                    let result = office_post(user,confirm,ASSETS_FORM)
+                    if result.status != 303 { return false }
+                    if s.step == .Retry && office_post(user,confirm,ASSETS_FORM).status != 303 { return false }
+                }
+                .NoConfirm => { if office_post(user,payload,ASSETS_FORM).status != 400 { return false } }
+                .NoSignature => { if office_post(user,confirm.replace("proof=","proof=x"),ASSETS_FORM).status != 403 { return false } }
+                .ChangedBody => { if office_post(user,confirm.replace("review=","review=x"),ASSETS_FORM).status != 403 { return false } }
+                .ChangedAction => {
+                    let altered = if s.shipment { confirm.replace("confirm_delivery","confirm_purchase") }
+                        else { confirm.replace("confirm_purchase","confirm_delivery") }
+                    if office_post(user,altered,ASSETS_FORM).status != 403 { return false }
+                }
+                .ChangedSession => {
+                    let other = office_login("admin")?
+                    let csrf = hidden_value(visit(path,other).body_text()?,"csrf")?
+                    if office_post(other,confirm.replace(fields.text("csrf"),csrf),ASSETS_FORM).status != 403 { return false }
+                }
+                .ReassignedOrder => { if office_post(user,"$confirm&site_id=other",ASSETS_FORM).status != 400 { return false } }
+                _ => return false
+            }
+        }
+        let posted = s.step is .Save | .Retry
+        let count: u64 = if s.shipment { if posted { 5 } else { 2 } } else if posted { 2 } else { 0 }
+        let purchases = test_owner(server,.ListAssetPurchases,scope)?.items("purchases")
+        if !posted && test_owner(server,.ListAuditEntries,Doc {})?.num("head_seq") != baseline { return false }
+        test_owner(server,.ListAssets,scope)?.items("assets").len() == count &&
+            purchases.len() == (if count == 0 { 0 } else { 1 }) && (count == 0 || purchases[0].num("received_quantity") == count)
+    }
+}
+
+priv fn upload_holds(s: ReceivingState) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        upload_case(s) ?? false
+    }
+}
+
+impl verify.Model<ReceivingState,ReceivingAction> for ReceivingModel {
+    fn init(_m: Self,mut out: Vec<ReceivingState>) { out.push(ReceivingState {}) }
+    fn actions(_m: Self,_s: ReceivingState,mut out: Vec<ReceivingAction>) {
+        for step in ReceivingStep.values() { out.push(.Select(step)) }
+        out.push(.Shipment)
+    }
+    fn step(_m: Self,s: ReceivingState,a: ReceivingAction) -> Option<ReceivingState> {
+        let next = s
+        match a { .Select(step) => next.step = step, .Shipment => next.shipment = !s.shipment }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReceivingState,mut failures: Vec<verify.FailureId>) {
+        if !upload_holds(s) { failures.push(verify.FailureId.invariant("StockImport",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only an explicit confirmation from the same session accepts either inventory upload" {
+    let spec = verify.spec<ReceivingModel,ReceivingState,ReceivingAction>(ReceivingModel {})
+    let run = spec.try_explore(.{ name:"StockImport",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 312
+}

@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StockEvidenceCase {
+    Complete, Transferred, Suspended, RoleLost, OtherSite, MissingRecord, ChangedSequence, MissingUnit,
+    AcquisitionChanged, PurchaseSiteChanged, WrongAmount, WrongBalance,
+    NewStaffRole, CustomerRole, OriginSuspended, DestinationSuspended
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct StockEvidenceState {
+    priv scenario: StockEvidenceCase = .Complete
+    priv delivery: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StockEvidenceStep { Select(StockEvidenceCase), EarlierOrLater }
+
+@derive(Copy)
+priv struct StockEvidenceModel {}
+
+impl verify.Named<StockEvidenceStep> for StockEvidenceModel {
+    fn action_name(_m: Self,a: StockEvidenceStep) -> str { std.text.show(a) }
+}
+
+priv fn stock_evidence_case(s: StockEvidenceState) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = site_fixture(mut t,"","room")?
+    let second = site_fixture(mut t,"","returns")?
+    let q = invoice_box(first)?
+    let _ = review_stock(mut t,mut q)?
+    q.set("idempotency_key","reviewed-import")
+    let purchase = scoped_call(mut t,"ImportAssetPurchase",q)?
+    let remaining = finish_box(purchase.child("purchase"))?
+    let _ = review_stock(mut t,mut remaining,true)?
+    remaining.set("idempotency_key","reviewed-delivery")
+    let delivery = scoped_call(mut t,"ReceiveAssetPurchase",remaining)?
+    let query = field("site_id",first)
+    query.set("purchase_id",delivery.child("purchase").require("id")?)
+    let selected = if s.delivery { delivery.clone() } else { purchase.clone() }
+    let receipt = selected.read<Doc>("receipt")?
+    let unit = selected.read<Vec<Doc>>("assets")?.get(0) ?? return false
+    let key = "asset/${unit.require("id")?}"
+    let evidence = "asset_purchase_receipt/${receipt.require("id")?}"
+    let status: u64 = 409
+    match s.scenario {
+        .Complete => status = 200
+        .Transferred => {
+            let _ = transfer_stock(mut t,unit,second)?
+            status = 200
+        }
+        .NewStaffRole | .CustomerRole | .OriginSuspended | .DestinationSuspended => {
+            let moved = transfer_stock(mut t,unit,second)?
+            let retry_status: u64 = 403
+            if s.scenario == .NewStaffRole {
+                // A newly assigned operator can inspect procurement, but the
+                // previous administrator's idempotency key has a different scope.
+                t.who.role = .Operator
+                retry_status = 409
+                status = 200
+            } else if s.scenario == .CustomerRole {
+                let installed = asset_action(mut t,moved,"INSTALL")?
+                let person = t.who.clone()
+                t.who.actor = "approver"
+                for site in [first.clone(),second.clone()] {
+                    let grant = site_permission(t,person.actor,"site_id",site,["VIEW"])
+                    grant.set("subject_role","client")
+                    let _ = scoped_call(mut t,"GrantSiteAccess",grant)?
+                }
+                t.who = person
+                t.who.role = .Client
+                let shown = inspect_unit(mut t,installed)?
+                if shown.has("purchase_id") || shown.has("purchase_site_id") || shown.has("unit_amount_minor") { return false }
+                status = 403
+            } else if s.scenario == .OriginSuspended {
+                change_site_status(mut t,first,"SUSPENDED",1)?
+                status = 403
+            } else {
+                change_site_status(mut t,second,"SUSPENDED",1)?
+                status = 200
+            }
+            if s.delivery {
+                if !unchanged_asset_failure(mut t,"ReceiveAssetPurchase",remaining,retry_status) { return false }
+            } else if !unchanged_asset_failure(mut t,"ImportAssetPurchase",q,retry_status) { return false }
+        }
+        .Suspended => { change_site_status(mut t,first,"SUSPENDED",1)?; status = 403 }
+        .RoleLost => { t.who.role = .Client; status = 403 }
+        .OtherSite => { query.set("site_id",second); status = 403 }
+        .MissingRecord => { let _ = t.data.rows.remove(evidence) }
+        .ChangedSequence => { receipt.number("purchase_version",4); t.data.rows.insert(evidence,receipt) }
+        .MissingUnit => { let _ = t.data.rows.remove(key) }
+        .AcquisitionChanged => { unit.set("asset_tag","different"); t.data.rows.insert(key,unit) }
+        .PurchaseSiteChanged => { unit.set("purchase_site_id",second); t.data.rows.insert(key,unit); status = 403 }
+        .WrongAmount => { receipt.number("batch_amount_minor",0); t.data.rows.insert(evidence,receipt) }
+        .WrongBalance => { receipt.number("remaining_quantity",1); t.data.rows.insert(evidence,receipt) }
+    }
+    if status != 200 { return unchanged_asset_failure(mut t,"GetAssetPurchase",query,status) }
+    let history = scoped_call(mut t,"GetAssetPurchase",query)?
+    let records = history.read<Vec<Doc>>("receipts")?
+    records.len() == 2 && records[0].ordered() == delivery.child("receipt").ordered() &&
+        records[1].ordered() == purchase.child("receipt").ordered() && !history.ordered().contains(second)
+}
+
+impl verify.Model<StockEvidenceState,StockEvidenceStep> for StockEvidenceModel {
+    fn init(_m: Self,mut out: Vec<StockEvidenceState>) { out.push(StockEvidenceState {}) }
+    fn actions(_m: Self,_s: StockEvidenceState,mut out: Vec<StockEvidenceStep>) {
+        for item in StockEvidenceCase.values() { out.push(.Select(item)) }
+        out.push(.EarlierOrLater)
+    }
+    fn step(_m: Self,s: StockEvidenceState,a: StockEvidenceStep) -> Option<StockEvidenceState> {
+        let next = s
+        match a { .Select(item) => next.scenario = item, .EarlierOrLater => next.delivery = !s.delivery }
+        .Some(next)
+    }
+    fn check(_m: Self,s: StockEvidenceState,mut failures: Vec<verify.FailureId>) {
+        if !(stock_evidence_case(s) ?? false) { failures.push(verify.FailureId.invariant("StockEvidence",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: recorded deliveries survive transfers and reject mismatched evidence at either revision" {
+    let spec = verify.spec<StockEvidenceModel,StockEvidenceState,StockEvidenceStep>(StockEvidenceModel {})
+    let run = spec.try_explore(.{ name:"StockEvidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 544
+}

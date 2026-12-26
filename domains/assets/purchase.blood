@@ -1,5 +1,16 @@
 namespace openmsp
 
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum IntakeKind { Order, Delivery }
+
+priv struct PurchaseReview {
+    priv purchase: Doc
+    priv units: Vec<Doc>
+    priv summary: Doc
+    priv token: str
+}
+
 priv fn purchase_currency(q: Doc) -> str fails { Fault } {
     let code = q.read<str>("currency")?
     if code.len() != 3 { fail invalid("use a three-letter currency code") }
@@ -15,51 +26,82 @@ priv fn purchase_number(t: Tx,source: str,reference: str) fails { Fault } {
     for name in t.data.rows.keys_view() {
         if !name.starts_with("asset_purchase/") { continue }
         let record = t.data.rows.get_view(name) ?? continue
+        if record.text("tenant_id") != t.tenant { continue }
         if inventory_key(record.require("source")?)? == origin && inventory_key(record.require("purchase_ref")?)? == key {
-            fail conflict("purchase reference already imported from this source")
+            fail conflict("Source and purchase reference already recorded. Check Purchases for an existing order.")
         }
     }
 }
 
-priv fn import_asset_purchase(mut t: Tx,q: Doc) -> Doc fails { Fault } {
-    service_input(q,"source supplier purchase_ref purchased_at site_id evidence_reference currency amount_minor lines csv received_at")?
-    if q.ordered().len() > PURCHASE_INPUT_LIMIT { fail invalid("purchase import exceeds 256 KiB") }
-    if q.has("lines") == q.has("csv") { fail invalid("choose structured lines or CSV") }
-    let site = require_site(t,q.require("site_id")?,.View)?
+priv fn new_stock_order(t: Tx,site: str,q: Doc) -> (Doc,PurchasePlan) fails { Fault } {
     let ordered_at = exact_second(q.read<str>("purchased_at")?)?
-    if ordered_at > t.now { fail invalid("purchase time is in the future") }
-    let purchase = field("site_id",site.require("id")?)
+    if ordered_at > t.now { fail invalid("Purchase time is in the future.") }
+    let purchase = field("site_id",site)
     for name in ["source","purchase_ref","supplier","evidence_reference"] {
         purchase.set(name,inventory_label(q.read<str>(name)?)?)
     }
     purchase_number(t,purchase.text("source"),purchase.text("purchase_ref"))?
     let raw = if q.has("lines") { q.read<Vec<OrderedAssetLine>>("lines")? } else { purchase_csv(q.read<str>("csv")?)? }
-    let plan = line_plan(raw,ordered_at)?
-    if q.read<u64>("amount_minor")? != plan.amount_minor { fail invalid("purchase amount disagrees with line totals") }
-    if q.has("received_at") && plan.deliveries.is_empty() { fail invalid("no units to receive") }
-    let received_at = if q.has("received_at") { exact_second(q.read<str>("received_at")?)? } else { t.now }
     purchase.set("purchased_at",stamp(ordered_at))
     purchase.set("currency",purchase_currency(q)?)
-    purchase.number("quantity",plan.quantity)
-    purchase.number("amount_minor",plan.amount_minor)
     purchase.set("imported_by",t.who.actor)
-    let id = t.id("asset_purchase")
-    let reference = purchase.text("evidence_reference")
-    post_delivery(mut t,id,purchase,plan.lines,plan.deliveries,received_at,reference)?
+    (purchase,line_plan(raw,ordered_at)?)
 }
 
-priv fn receive_asset_purchase(mut t: Tx,q: Doc) -> Doc fails { Fault } {
-    service_input(q,"purchase_id expected_version site_id lines received_at evidence_reference")?
-    if q.ordered().len() > PURCHASE_INPUT_LIMIT { fail invalid("receipt exceeds 256 KiB") }
-    let id = q.require("purchase_id")?
-    let purchase = t.get("asset_purchase",id)?
-    service_revision(purchase,q)?
-    if q.require("site_id")? != purchase.text("site_id") { fail conflict("deliver to the purchase site") }
-    verify_asset_site(t,purchase)?
-    let reference = inventory_label(q.read<str>("evidence_reference")?)?
-    let received_at = exact_second(q.read<str>("received_at")?)?
-    let delivery = q.read<Vec<DeliveryLine>>("lines")?
-    if delivery.is_empty() || delivery.len() > PURCHASE_UNIT_LIMIT { fail invalid("expected one or more delivery lines") }
-    let lines = purchase.read<Vec<PurchaseLine>>("lines")?
-    post_delivery(mut t,id,purchase,lines,delivery,received_at,reference)?
+priv fn existing_stock_order(t: Tx,site: str,q: Doc) -> (Doc,PurchasePlan) fails { Fault } {
+    let id = service_id_field(q,"purchase_id")?
+    let order = commercial_record(t,"asset_purchase",site,id)?
+    service_revision(order,q)?
+    let key = inventory_key(q.read<str>("evidence_reference")?)?
+    for record in purchase_receipts(t,order)? {
+        if key == inventory_key(record.require("evidence_reference")?)? {
+            fail conflict("Delivery reference already recorded for this purchase. Check its receipts.")
+        }
+    }
+    let lines = order.read<Vec<PurchaseLine>>("lines")?
+    let deliveries = if q.has("lines") { q.read<Vec<DeliveryLine>>("lines")? } else { delivery_csv(q.read<str>("csv")?,lines)? }
+    if deliveries.is_empty() || deliveries.len() > PURCHASE_UNIT_LIMIT { fail invalid("Include one or more delivery lines.") }
+    (order,PurchasePlan { lines,deliveries })
+}
+
+priv fn intake_source(q: Doc) -> str fails { Fault } {
+    if q.has("lines") == q.has("csv") { fail invalid("Choose structured lines or CSV.") }
+    let source = if q.has("csv") { q.read<str>("csv")? } else { q.only("lines").ordered() }
+    if source.len() > PURCHASE_INPUT_LIMIT { fail invalid("Use at most 256 KiB of purchase data.") }
+    source
+}
+
+/// Only the declared business input enters the review. A new idempotency
+/// key or an unrelated journal update must not invalidate a reviewed file.
+priv fn prepare_purchase(t: Tx,q: Doc,kind: IntakeKind,commit: bool) -> PurchaseReview fails { Fault } {
+    let fields = "site_id received_at evidence_reference lines csv expected_quantity amount_minor"
+    if kind == .Order { fields.push(" source supplier purchase_ref purchased_at currency expected_received_quantity") }
+    else { fields.push(" purchase_id expected_version") }
+    service_input(q,if commit { "$fields review_token" } else { fields.clone() })?
+    let site = service_id_field(q,"site_id")?
+    let location = require_site(t,site,.View)?
+    let source = intake_source(q)?
+    let (purchase,plan) = if kind == .Order { new_stock_order(t,site,q)? } else { existing_stock_order(t,site,q)? }
+    let before = purchase_totals(plan.lines)?
+    if plan.deliveries.is_empty() && q.has("received_at") { fail invalid("No units to receive.") }
+    let at = if plan.deliveries.is_empty() { 0u64 } else { exact_second(q.read<str>("received_at")?)? }
+    let units = prepare_delivery(t,purchase.text("id"),purchase,mut plan.lines,plan.deliveries,at)?
+    let after = purchase_totals(plan.lines)?
+    check_delivery_controls(q,kind,before,after)?
+    set_purchase_totals(mut purchase,after)
+    purchase.put("lines",plan.lines)
+    let summary = intake_amounts(before,after)
+    summary.merge(purchase,"site_id source purchase_ref currency")
+    summary.put("kind",kind)
+    summary.number("site_version",location.read<u64>("version")?)
+    summary.set("site_name",location.require("name")?)
+    summary.set("evidence_reference",inventory_label(q.read<str>("evidence_reference")?)?)
+    summary.set("source_format",if q.has("csv") { "CSV" } else { "LINES" })
+    summary.number("byte_count",source.len())
+    summary.set("sha256",digest(source))
+    if !units.is_empty() { summary.set("received_at",stamp(at)) }
+    summary.merge(q,"expected_quantity expected_received_quantity")
+    if q.has("amount_minor") { summary.number("expected_amount_minor",q.read<u64>("amount_minor")?) }
+    let body = encode_parts([std.json.encode(t.who),digest(q.only(fields).ordered()),summary.ordered(),purchase.ordered(),field("units",units).ordered()])
+    PurchaseReview { purchase,units,summary,token:t.sign("asset-intake-v1",body) }
 }
