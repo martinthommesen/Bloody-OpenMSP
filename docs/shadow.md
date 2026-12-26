@@ -70,7 +70,7 @@ No actor or feed may appear in both lanes, even on different entities. An enroll
 
 ## Collect both lanes
 
-The [accepted monitor update](../domains/monitoring/readings.blood) supplies the candidate and every `ENROLLED` reference. Each sample is routed by the series reservation and its assigned lane. Either worker may arrive first. Its evidence and the native samples commit or roll back together. Replaying a monitor snapshot cannot duplicate the evidence. Data from before the active collection epoch or a changed binding cannot enter the comparison.
+The [accepted monitor update](../domains/monitoring/readings.blood) supplies the candidate and every `ENROLLED` reference. Each sample is routed by the series reservation and its assigned lane. Either worker may arrive first. Its evidence and the native samples commit or roll back together. An exact retry still present in monitor history cannot duplicate evidence. Distinct observations within the same interval preserve the first reading and flag a conflict once. The monitor continues to collect and process alerts, even if the comparison already records the conflict. Data from before the active collection epoch or a changed binding cannot enter the comparison.
 
 For `REPORTED` only, the reference worker sends [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) once per scheduled entity interval. Echo the precise scope from the plan and reuse the same idempotency key on a transport retry. Receipt time comes from the server.
 
@@ -141,7 +141,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | ParallelPoll | Four leased poll outcomes across uninterrupted and restarted trials. A failed poll leaves a gap and retries cannot fill two slots. | 8 | 40 |
 | ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
 | EnrolledScope | Twenty-four source and metric choices before and after reload. Both workers and signal definitions are pinned. Enrolled sources cannot submit manual evidence. | 48 | 1,200 |
-| EnrolledCycle | Eight trial outcomes, either worker arriving first, restart and both decisions. Missing evidence or drift cannot earn confirmation. | 64 | 704 |
+| EnrolledCycle | Nine trial outcomes, either worker arriving first, restart and both decisions. Extra readings continue updating alarms. Gaps, conflicts and drift cannot earn confirmation. | 72 | 864 |
 
 An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
 
