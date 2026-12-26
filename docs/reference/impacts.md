@@ -32,7 +32,7 @@ Read the most recent `impacts` first. Filter by `site_id`, `service_id` and `sta
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Provide `impact_id` for an `impact` and a page of its `events` in reverse recording order. Each event names the operation and actor, and snapshots the resulting impact. Supply `page` for earlier evidence.
+Provide `impact_id` for an `impact` and a page of its `events` in reverse recording order. Each event names the operation and actor, and snapshots the resulting impact. Supply `page` for earlier evidence. `current` supplies the delivery and site labels. `links` maps recorded inputs to current authorized labels. `action` summarizes the last customer response decision if one exists. Compare `action.impact_version` with `impact.version` before relying on it.
 
 ## ReviewServiceImpact
 
@@ -50,7 +50,7 @@ Page through `investigations` in arrival order. Filter by `state` (`OPEN`, `IN_R
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. Opening and assignment do not grant customer access to this evidence.
+Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. `current` and `links` describe the directory today. Opening and assignment do not grant customer access to this evidence.
 
 ## ClaimImpactInvestigation
 
@@ -63,3 +63,9 @@ Claim an open `investigation_id` for the current actor and role. Supply `expecte
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
 As the assigned actor and role, supply `investigation_id`, `expected_version`, `outcome` (`CONFIRMED`, `NO_IMPACT` or `INCONCLUSIVE`), `reason` and `evidence_reference`. Returns the closed `investigation`. The finding and service health remain unchanged.
+
+## ListImpactQueue
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Select `bucket` from `ACTIVE`, `ATTENTION`, `UNASSIGNED`, `ASSIGNED`, `MINE`, `CONCLUDED` and `RECOVERED`. Narrow by `site_id`, `service_id`, `impact_id`, `search` or the exact pair `cause_id` and `cause_version`. Use `page` to continue. Returns `items` and pre-pagination `counts` for every bucket. A held action also belongs to its active or recovered group. The assigned queue includes your work. Cause filters match any recorded revision of an impact. The optional `matched_revision` gives the latest matching impact version. Compare it with `version` to distinguish an earlier match. Investigation filters use the original finding. Names and links describe the current directory.

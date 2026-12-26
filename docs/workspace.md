@@ -46,6 +46,10 @@ Open **Sites** to find a location by name, code or address. Select one for equip
 
 Choose **Services** and a site. Search by name, code or category. Choose a health count to narrow the list. Select a delivery for its current health and assessment time. Staff can [trace dependencies](service-map.md#follow-a-service-in-the-workspace) across company sites. A customer sees only the deliveries at a site they can view. Provider staff can [preview and apply a definition](service-map.md#review-a-definition-before-applying-it) and check which services might change.
 
+## Investigate an interruption
+
+Open **Service impacts** to check customers affected by one input, record an assessment or claim an investigation. The [impact guide](impacts.md#use-the-review-queue) explains recovery evidence and the difference between permission to act and a case or notice that was actually created.
+
 ## Check equipment at a site
 
 Open **Assets** or use **Sites → View assets**. Look up an exact serial number or filter by status. Staff can [receive purchases and manage custody](assets.md#in-the-workspace). Customers see only deployed equipment at sites they can view.
