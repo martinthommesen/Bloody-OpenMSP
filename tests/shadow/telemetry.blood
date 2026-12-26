@@ -1,0 +1,72 @@
+namespace openmsp
+
+priv fn comparison_counter(mut t: Tx,key: str,cap: bool) -> Doc fails { Fault } {
+    let site = site_fixture(mut t,"","sensors")?
+    let request = monitor_definition(site,"cooler","IETF")?
+    let profile = request.child("profile")
+    let measures = profile.items("measures")
+    let policy = measures[1].child("policy")
+    policy.put("threshold",parse(r#"{"direction":"HIGH","trigger":1,"clear":0}"#)?)
+    if cap { policy.number("max_value",10) }
+    measures[1].put("policy",policy)
+    measures[1].set("impact","PERFORMANCE")
+    profile.put("measures",measures)
+    request.put("profile",profile)
+    let id = scoped_call(mut t,"RegisterMonitor",request)?.child("monitor").require("id")?
+    let plan = shadow_plan_input(t.now,site,id).read<openmsp.shadow.Plan>("plan")?
+    plan.entities[0].candidate.metric_key = key.clone()
+    scoped_call(mut t,"StartShadowComparison",field("plan",plan))?.child("comparison")
+}
+
+test "a native counter reset and missing value cannot masquerade as successful recovery" {
+    let t = trial_tx()
+    let row = comparison_counter(mut t,"received",false)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    let id = plan.entities[0].candidate.feed_id
+    let _ = monitor_sample(mut t,id,"IETF",true)?
+    t.now += 5
+    assert monitor_sample(mut t,id,"IETF",true)?.num("raised") == 1
+    t.now += 5
+    let changed = sample_input(t,id,"IETF",true)?
+    let snapshot = changed.child("snapshot").ordered().replace("2024-01-01","2024-01-02")
+    changed.put("snapshot",parse(snapshot)?)
+    assert attributed_sample(mut t,changed)?.num("cleared") == 0
+    t.now += 5
+    let omitted = sample_input(t,id,"IETF",true)?
+    let missing = omitted.child("snapshot").ordered().replace("in-octets","out-octets")
+    omitted.put("snapshot",parse(missing)?)
+    assert attributed_sample(mut t,omitted)?.num("cleared") == 0
+    let query = comparison_query(row)
+    query.set("entity_key","cooler")
+    let intervals = scoped_call(mut t,"GetShadowComparison",query)?.items("intervals")
+    let expected = ["BASELINE","IMPAIRED","DISCONTINUITY","UNKNOWN"]
+    for i in 0..4 {
+        let reading = intervals[i].child("candidate").child("reading")
+        assert reading.text("signal") == expected[i]
+        assert reading.text("notice") == (if i == 1 { "RAISED" } else { "QUIET" })
+    }
+    assert !intervals[4].has("candidate")
+    t.now = plan.ends_at+2
+    let sealed = scoped_call(mut t,"SealShadowComparison",shadow_revision(row))?
+    let assessment = sealed.child("report").read<openmsp.shadow.Report>("assessment")?
+    let result = assessment.assessments[0]
+    assert result.verdict == .Insufficient && result.candidate.baselines == 1 && result.candidate.discontinuities == 1
+    assert result.candidate.unknown == 1 && result.candidate.missing == 1
+}
+
+test "a rejected second monitor measure rolls back the first shadow capture and every other staged effect" {
+    let t = trial_tx()
+    let row = comparison_counter(mut t,"ready",true)?
+    let plan = row.read<openmsp.shadow.Plan>("plan")?
+    let id = plan.entities[0].candidate.feed_id
+    let before = std.json.encode(t.data)
+    let q = sample_input(t,id,"IETF",true)?
+    assert (try attributed_sample(mut t,q)).is_err()
+    assert std.json.encode(t.data) == before && t.all("shadow_cell").is_empty()
+    let corrected = q.child("snapshot").ordered().replace("${t.now}","3")
+    q.put("snapshot",parse(corrected)?)
+    assert !attributed_sample(mut t,q)?.flag("duplicate")
+    let seq = t.seq()
+    assert attributed_sample(mut t,q)?.flag("duplicate")
+    assert t.seq() == seq && t.all("shadow_cell").len() == 1
+}

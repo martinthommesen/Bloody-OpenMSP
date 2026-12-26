@@ -1,0 +1,123 @@
+# Compare independent monitoring streams
+
+Use a parallel comparison to check whether two collectors report the same service condition and whether the candidate notices failures and recoveries promptly. A warehouse can compare temperature alarms with a separate sensor. A network operator can compare interface availability with an independent test source. Use only approved synthetic inputs in a disposable environment.
+
+**A passing report describes one bounded exercise. No comparison or review switches production traffic, suppresses alerts or changes a monitor.** See the [service plan](service-platform.md#before-any-monitoring-cutover) for the evidence needed outside this workflow.
+
+## Choose the measurement
+
+1. Choose one active [company site](sites.md). Enroll a [native monitor](monitoring.md) with a threshold, a stable resource URI, a collector actor, a known polling interval and a policy revision.
+2. Identify an independent reference feed reporting the same condition. Give it a distinct authenticated worker identity and a stable feed ID and revision. The software checks the actor and ID. The enrolling administrator must verify that the two producers actually use independent observations and equivalent service definitions. A differently named copy of one stream provides no independent evidence.
+3. Choose an interval equal to the candidate monitor cadence. Schedule complete intervals for every entity. Allow enough time for the monitor's consecutive firing and recovery rules. Include quiet operation, impairment and recovery. The comparison measures the evaluated alarm condition after those rules.
+4. Choose timing budgets before observing results. Keep both producers outside the opening, sealing and review roles. Use a separate reviewer who can inspect the raw intervals.
+
+## Start a synthetic comparison
+
+Send [StartShadowComparison](reference/shadow.md#startshadowcomparison) as the company administrator or provider owner. Replace the synthetic site, timestamps, resource URI and monitor binding with the enrolled values. Start no earlier than server time and strictly after site resumption. Times are Unix seconds.
+
+```json
+{
+  "tenant_id": "acme",
+  "idempotency_key": "cold-room-trial-1",
+  "plan": {
+    "site_id": "north",
+    "starts_at": 1900000000,
+    "ends_at": 1900000250,
+    "policy": {
+      "interval_secs": 5,
+      "minimum_duration_secs": 250,
+      "max_skew_secs": 1,
+      "max_receipt_delay_secs": 2,
+      "max_detection_lag_secs": 1,
+      "max_recovery_lag_secs": 1
+    },
+    "entities": [{
+      "key": "cooler",
+      "resource_uri": "urn:asset:cooler",
+      "reference": {"source_actor":"reference-1","feed_id":"proof-01","revision":3,"metric_key":"running"},
+      "candidate": {"source_actor":"source-1","feed_id":"registered-monitor-id","revision":1,"metric_key":"ready"}
+    }]
+  }
+}
+```
+
+The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. A candidate series can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservation and never issues a verdict.
+
+| Setting | Limit |
+| --- | --- |
+| Window | Half-open `[starts_at,ends_at)`, up to 365 days, at least three complete intervals, and at least the positive `minimum_duration_secs` |
+| Scope | 1–32 entities and up to 4,096 scheduled entity intervals per lane. A single entity sampled every five minutes fits 14 full days. |
+| Cadence | 1–86,400 seconds. End time must be aligned relative to start time. The last allowed close instant is Unix second 9,223,372,036. |
+| Skew | Maximum absolute difference between paired observation times, strictly below the cadence. Default 0 seconds. |
+| Receipt, detection and recovery budgets | Each allows 0–86,400 seconds and defaults to 30. Equality is timely. |
+| Identities | Exact, unpadded single lines. Up to 128 bytes for a site or feed ID, 256 for an actor, 64 for entity and metric keys, and 512 for a resource URI. Revisions must be positive. |
+
+No actor or feed may appear in both lanes, even on different entities. An enrolled feed can report distinct metrics under one revision and actor. A resource and metric cannot be counted twice in a lane.
+
+## Collect both lanes
+
+The candidate is filled by the [accepted monitor update](../domains/monitoring/readings.blood). Its evidence and the native samples commit or roll back together. Replaying a monitor snapshot cannot duplicate the evidence. Data from before the active collection epoch or a changed binding cannot enter the comparison.
+
+The reference worker sends [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) once per scheduled entity interval. Echo the precise scope from the plan and reuse the same idempotency key on a transport retry. Receipt time comes from the server.
+
+```json
+{
+  "tenant_id": "acme",
+  "idempotency_key": "cold-room-trial-1-first",
+  "comparison_id": "returned-comparison-id",
+  "site_id": "north",
+  "entity_key": "cooler",
+  "resource_uri": "urn:asset:cooler",
+  "feed_id": "proof-01",
+  "revision": 3,
+  "metric_key": "running",
+  "reading": {"observed_at":1900000000,"signal":"HEALTHY","notice":"QUIET"}
+}
+```
+
+`HEALTHY` and `IMPAIRED` represent a known alarm state. `UNKNOWN`, `STALE`, `BASELINE` and `DISCONTINUITY` break continuity. Report the notice actually issued. A healthy-to-impaired transition needs `RAISED` and a recovery needs `CLEARED`. Use `QUIET` (the default) for a stable condition, including a sustained impairment. A repeated alarm and a repeated observation are different findings.
+
+The first observation owns its slot. A fresh submission with identical content marks a duplicate slot. Different evidence marks a conflict. Neither changes the original reading or receipt time. Each flag can be added once. A further redundant reference command with a new key fails. At most two cells per scheduled entity interval are stored and each cell changes at most twice after creation. Timestamps outside the run, future observations and receipts at or after `close_at` are rejected for the reference stream. Native observations outside the window continue normal monitoring without contributing evidence.
+
+## Seal and investigate
+
+At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
+
+- `coverage_bps` counts paired, timely, ordered, known observations with no conflicting or duplicate submissions and within skew. Divide by 100 to obtain percent. Disagreement does not erase coverage. `false_negatives` count intervals with a missed impairment. `false_positives` count intervals with a spurious impairment.
+- `detection` and `recovery` count expected reference transitions and matching notices. Lag is the positive difference between server receipt times, or zero for an earlier candidate notice. Pair only within the same reference episode. A late detection leaves the missed intervals visible. `maximum_secs` is absent when nothing matched. `first_problem_at` gives the first anomalous interval start when there is one.
+- `INSUFFICIENT` covers missing or unknown evidence, an unavailable or resumed site, a changed monitor, or a clean run without the required exercise. `FAILED` identifies observed discrepancies, timing or notification errors when the sources are current and known. `PASSED` requires all intervals, no discrepancies, a quiet period followed by impairment and recovery, and a healthy end state. Any insufficient entity makes the overall result insufficient. Otherwise any failed entity fails the run.
+
+Use [ReviewShadowReport](reference/shadow.md#reviewshadowreport) with a distinct staff actor. Bind the comparison version and report ID. Record a reason and an opaque evidence reference starting with an ASCII letter or digit, up to 160 bytes. Subsequent characters may include letters, digits, periods, slashes, hyphens or underscores. No link is followed. `CONFIRM` requires a passing report with still-current bindings. `INVESTIGATE` records follow-up against any report. Neither decision alters the result. A rerun creates a separate comparison.
+
+## Reproduce a two-source trial
+
+Use the [interface observations](monitoring.md) with two separate monitors at one synthetic site. Choose `IETF` and `OPEN_CONFIG`, an availability threshold of one sample in either direction on `OPER_UP`, a two-second cadence and a 20-second freshness limit. For each resource give the independent reference worker its own feed ID. Allow one second of skew, three seconds for receipt and two seconds each for detection and recovery.
+
+Run five consecutive intervals. Send independent healthy, impaired, impaired, healthy and healthy reference readings, with notices on entry into impairment and recovery. Use up, down, down, up and up on the candidate interfaces. Repeat each candidate's first down message exactly. It must have no additional effect. Seal each run after the receipt allowance.
+
+| Run | Changes | Observed on the local HTTP server |
+| --- | --- | --- |
+| 1 | Omit the last IETF reference reading. Keep the OpenConfig candidate up for the first impaired interval. | IETF coverage 80%. OpenConfig coverage 100% with one false negative and two seconds of detection lag. The overall report was `INSUFFICIENT`. Confirmation failed. |
+| 2 | Use all readings with their original timestamps relative to the new start. | Both covered five of five intervals. Each matched its one failure and one recovery, with no false positives or negatives. The report `PASSED`. |
+
+Use a third person to investigate the first report and confirm the second. Restart the local server with the same synthetic store. Compare the decoded reports, both review dispositions and the audit chain. The local exercise used 70 HTTP commands including access denials and retries. Its two short windows demonstrate how to reject bad evidence. Production sizing, alert routing and sustained parallel operation need separate evidence.
+
+## Verify the rules
+
+Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
+
+| Model | Finite scope and invariant | States | Edges |
+| --- | --- | ---: | ---: |
+| ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
+| ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
+| ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
+| ShadowEvidence | Twelve changes in each of five slots on both sides. Bad evidence cannot pass. | 120 | 2,160 |
+| ShadowLatency | Four eligibility states, either lane delayed, four onset and four recovery delays. Timing boundaries are inclusive. | 128 | 1,664 |
+| ShadowAdmission | Ten source conditions and four receipt times. Only a currently bound source can write. | 40 | 560 |
+| ShadowCancellation | Four actors, three observation phases and two revisions. Cancellation preserves evidence without a verdict. | 24 | 192 |
+| ParallelPoll | Four leased poll outcomes across uninterrupted and restarted trials. A failed poll leaves a gap and retries cannot fill two slots. | 8 | 40 |
+| ShadowReview | Eight actor settings, complete or absent evidence and both dispositions. Review never replaces a report. | 32 | 320 |
+
+An equipment alarm is distinct from a customer notification. This workflow compares collector transitions. It does not assess topology freshness, maintenance suppression or downstream notification delivery. The [maintenance scenario](../tests/shadow/maintenance.blood) checks that suppression and expired topology cannot erase raw disagreement. Test customer impact and routing separately before any operational decision.
+
+These synthetic cases cannot establish real collector independence, production coverage or capacity. Keep the measured report and review available for the accountable operator. Follow [security guidance](../SECURITY.md) for approved sources and evidence retention.
