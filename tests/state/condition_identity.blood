@@ -85,3 +85,196 @@ test "model: clearing resolves the same source, subject and effective resource" 
     run.verdict.assert_proved()
     assert run.space.states_len() == 48 && run.space.generated_edges() == 432
 }
+
+@derive(Copy)
+priv struct AliasConditionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmSpelling { Alias, Canonical, Implicit }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NeighborCondition { Alone, OtherSource, OtherResource }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AliasConditionCase {
+    priv initial: AlarmSpelling = .Alias
+    priv update: AlarmSpelling = .Canonical
+    priv neighbor: NeighborCondition = .Alone
+    priv remove_alias: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AliasConditionStep { Raise(AlarmSpelling), Update(AlarmSpelling), Adjacent(NeighborCondition), RemoveAlias }
+
+impl verify.Named<AliasConditionStep> for AliasConditionModel {
+    fn action_name(_m: Self,a: AliasConditionStep) -> str { std.text.show(a) }
+}
+
+priv fn condition_spelling(name: AlarmSpelling,alias: str) -> str {
+    match name { .Alias => alias.clone(), .Canonical => "sid:link", .Implicit => "" }
+}
+
+priv fn active_condition_rows(rows: Partition,id: str,state: str,version: u64) -> bool fails { Fault } {
+    let alarm = rows.get("alarm",id)?
+    let pages = rows.all("page")
+    rows.all("alarm").len() == 1 && alarm.text("alarm_state") == state && alarm.num("version") == version &&
+        alarm.text("affected_resource_uri") == "sid:link" && pages.len() == 1 && pages[0].text("alarm_id") == id &&
+        pages[0].text("status") == "TRIGGERED" && pages[0].num("version") == 1 && rows.all("notification").len() == 1
+}
+
+priv fn alias_condition_case(s: AliasConditionCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = condition_server()?
+    let alias = register_alarm_alias(server)?
+    let name = alias.require("alias_uri")?
+    let first = condition_event("one",condition_spelling(s.initial,name),false)
+    let update = condition_event("two",condition_spelling(s.update,name),false)
+    let opposite: AlarmSpelling = if s.initial == .Alias { .Implicit } else { .Alias }
+    let clear = condition_event("three",condition_spelling(opposite,name),true)
+    let receipts: Vec<Doc> = []
+    let adjacent = s.neighbor != .Alone
+    provide { Web(server.clone()) } {
+        let start = report_condition(first).json<Doc>()?
+        let id = start.require("alarmId")?
+        let created = order_storage(server)?
+        if !active_condition_rows(created,id,"RAISED",1)? { return false }
+        let ticket = start.require("correlatedWorkItemId")?
+        let next = report_condition(update).json<Doc>()?
+        if !next.flag("deduplicated") || next.text("alarmId") != id ||
+            !active_condition_rows(order_storage(server)?,id,"UPDATED",2)? { return false }
+        if adjacent {
+            let other = if s.neighbor == .OtherSource { first.clone() } else { condition_event("another","sid:other",false) }
+            if s.neighbor == .OtherSource { other.set("source","urn:monitor:other") }
+            let separate = report_condition(other).json<Doc>()?
+            if separate.require("alarmId")? == id || separate.flag("deduplicated") { return false }
+        }
+        let closed = report_condition(clear).json<Doc>()?
+        if closed.require("alarmId")? != id || !closed.flag("deduplicated") { return false }
+        let after = order_storage(server)?
+        let alarm = after.get("alarm",id)?
+        let count: u64 = if adjacent { 2 } else { 1 }
+        if after.all("alarm").len() != count || alarm.text("alarm_state") != "CLEARED" || alarm.num("version") != 3 ||
+            after.get("work_item",ticket)?.ordered() != created.get("work_item",ticket)?.ordered() { return false }
+        let pages = after.all("page")
+        if pages.len() != count || after.all("notification").len() != count+1 || after.all("delivery").len() != count+2 { return false }
+        let resolved: u64 = 0
+        for page in pages {
+            if page.text("alarm_id") == id {
+                if page.text("status") != "RESOLVED" || page.num("version") != 2 { return false }
+                resolved += 1
+            } else if page.text("status") != "TRIGGERED" || page.num("version") != 1 { return false }
+        }
+        if resolved != 1 { return false }
+        receipts.push(start)
+        receipts.push(next)
+        receipts.push(closed)
+    }
+    if s.remove_alias {
+        let remove = field("alias_uri",name)
+        remove.set("expected_revision",alias.require("revision")?)
+        let _ = test_owner(server,.DeleteEntityAlias,remove)?
+    }
+    let prior = std.json.encode(order_storage(server)?)
+    provide { Web(server.clone()) } {
+        let events = [first,update,clear]
+        for i in 0..events.len() {
+            let response = report_condition(events[i])
+            if response.status != 202 || response.json<Doc>()?.ordered() != receipts[i].ordered() { return false }
+        }
+    }
+    prior == std.json.encode(order_storage(server)?)
+}
+
+impl verify.Model<AliasConditionCase,AliasConditionStep> for AliasConditionModel {
+    fn init(_m: Self,mut out: Vec<AliasConditionCase>) { out.push(AliasConditionCase {}) }
+    fn actions(_m: Self,_s: AliasConditionCase,mut out: Vec<AliasConditionStep>) {
+        for value in AlarmSpelling.values() { out.push(.Raise(value)); out.push(.Update(value)) }
+        for value in NeighborCondition.values() { out.push(.Adjacent(value)) }
+        out.push(.RemoveAlias)
+    }
+    fn step(_m: Self,s: AliasConditionCase,a: AliasConditionStep) -> Option<AliasConditionCase> {
+        let next = s
+        match a {
+            .Raise(name) => next.initial = name
+            .Update(name) => next.update = name
+            .Adjacent(choice) => next.neighbor = choice
+            .RemoveAlias => next.remove_alias = !s.remove_alias
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AliasConditionCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            alias_condition_case(s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("AliasCondition",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: the active alarm follows its registered resource and retries follow the original delivery" {
+    let spec = verify.spec<AliasConditionModel,AliasConditionCase,AliasConditionStep>(AliasConditionModel {})
+    let run = spec.try_explore(.{ name:"AliasCondition",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 54 && run.space.generated_edges() == 540
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EventScopeEdit {
+    Valid, Direct, Both, NoEvent, NoResource, NoKey, OtherKey, Connector, Binding, Unknown, EmptySource, Contradictory
+}
+
+@derive(Copy)
+priv struct EventScopeModel {}
+
+impl verify.Named<EventScopeEdit> for EventScopeModel {
+    fn action_name(_m: Self,a: EventScopeEdit) -> str { std.text.show(a) }
+}
+
+priv fn event_scope_case(s: EventScopeEdit) -> bool fails { Fault } {
+    let t = trial_tx()
+    let q = alarm_event(condition_event("one","",false),t.who)?
+    let scope = q.read<Doc>("cloud_condition")?
+    match s {
+        .Valid => {}
+        .Direct => {
+            q.remove("cloud_condition")
+            q.set("dedup_fingerprint","manual-7")
+        }
+        .Both => q.set("dedup_fingerprint","manual-7")
+        .NoEvent => q.remove("external_alarm_id")
+        .NoResource => q.remove("affected_resource_uri")
+        .NoKey => q.remove("idempotency_key")
+        .OtherKey => q.set("idempotency_key","manual-7")
+        .Connector => q.set("connector_binding_id","")
+        .Binding => q.set("source_connector_binding_id","")
+        .Unknown => scope.toggle("unrecognized",true)
+        .EmptySource => scope.set("source","")
+        .Contradictory => scope.set("fallback_type","another")
+    }
+    if s != .Direct { q.put("cloud_condition",scope) }
+    if s is .Valid | .Direct {
+        let row = commit_test(mut t,.IngestAlarm,q)?.read<Doc>("alarm")?
+        let fp = row.require("dedup_fingerprint")?
+        return !row.has("cloud_condition") && (if s == .Direct { fp == "manual-7" } else { fp.starts_with("ce-") })
+    }
+    let before = std.json.encode(t.data)
+    let outcome = try commit_test(mut t,.IngestAlarm,q)
+    outcome is .Err(e) && e.status == 400 && before == std.json.encode(t.data)
+}
+
+impl verify.Model<EventScopeEdit,EventScopeEdit> for EventScopeModel {
+    fn init(_m: Self,mut out: Vec<EventScopeEdit>) { out.push(.Valid) }
+    fn actions(_m: Self,_s: EventScopeEdit,mut out: Vec<EventScopeEdit>) {
+        for change in EventScopeEdit.values() { out.push(change) }
+    }
+    fn step(_m: Self,_s: EventScopeEdit,a: EventScopeEdit) -> Option<EventScopeEdit> { .Some(a) }
+    fn check(_m: Self,s: EventScopeEdit,mut errors: Vec<verify.FailureId>) {
+        if !(event_scope_case(s) ?? false) { errors.push(verify.FailureId.invariant("EventScope",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a typed CloudEvents scope cannot replace direct fingerprints or connector IDs" {
+    let spec = verify.spec<EventScopeModel,EventScopeEdit,EventScopeEdit>(EventScopeModel {})
+    let run = spec.try_explore(.{ name:"EventScope",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 144
+}
