@@ -157,6 +157,22 @@ macOS and Windows run each selection above. Linux checks each package directly w
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
+## Verify a guide
+
+Run `blood run .agents/skills/check.blood -- skills` from the checkout root. For a shorter edit cycle, use these commands in Bash or PowerShell from a new shell at the root.
+
+```sh
+cd .agents/skills
+blood pkg fetch
+blood test tests/guides --engine native
+```
+
+The [reader test](../.agents/skills/tests/guides/checkout.blood) follows local Markdown links from [the README](../README.md). Link a new page under `docs/` from a guide that readers can already find. Recheck links to a renamed file or heading. A path must match the on-disk spelling, even on a case-insensitive volume. A failed JSON check names the page and counts its `json` blocks starting at one.
+
+The check reads Markdown in the working tree, including unstaged edits. It skips symbolic links, `bin` and hidden directories except the top-level `.agents` and `.github`. It uses [Blood's Markdown parser](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/md) for paragraphs, headings, tables, images and references. The [model](../.agents/skills/tests/guides/model.blood) covers 88 states and 2,112 transitions, including a page that links only to itself.
+
+Inspect unusual heading punctuation and raw HTML in the rendered page. The check uses letters, numbers, spaces, hyphens and underscores to derive anchors. It skips remote destinations and never runs example commands. Verify those separately with disposable inputs. For a command change, also run the [command reference test](../tests/state/reference.blood).
+
 ## Diagnose setup
 
 - If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.

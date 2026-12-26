@@ -25,6 +25,8 @@ Give each fact one maintained home with stable links. A short local explanation 
 
 ## Verify and deliver
 
+Run the [local guide checks](../../../docs/development.md#verify-a-guide) after editing Markdown. Follow a changed link from the README and verify that its target still answers the reader's question. Test command examples with synthetic data.
+
 Compare the available docs checks with the desired coverage. For a full audit, account for supported modes, concepts, exported names, examples, links, anchors and removed URLs. For focused changes, check touched pages and affected consumers. Run the existing docs build, example and link checks when possible. If a checker is unavailable, inspect source or a representative sample and report exactly what it covers. Continue other checks.
 
 For requested automated checks, use the project's toolchain. Test a known valid case and a deliberately broken example in isolation. Avoid silently extending CI scope. For a visual change, inspect the rendered result in the Codex preview when available.
