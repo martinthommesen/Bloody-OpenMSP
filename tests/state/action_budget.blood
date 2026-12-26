@@ -1,0 +1,91 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReservationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Allowance { AtLimit, Lowered, Raised, NoThreshold, Short, Blocked }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReservationCase {
+    priv change: Allowance = .AtLimit
+    priv owned: bool = false
+    priv expires: bool = false
+    priv tainted: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReservationStep { Owned, Expires, Tainted, Edit(Allowance) }
+
+impl verify.Named<ReservationStep> for ReservationModel {
+    fn action_name(_m: Self,a: ReservationStep) -> str { std.text.show(a) }
+}
+
+priv fn reservation_decision(s: ReservationCase) -> bool fails { Fault } {
+
+    let t = agent_fixture()?
+    let _ = invoke(mut t,.IngestAssertions,r#"{"assertions":[{"assertion_kind":"NODE_UPSERT","subject_layer":"RESOURCE","subject_uri":"sid:test","ttl_seconds":9000}]}"#)?
+    let action = field("agent_action_id","previous")
+    action.number("units",1)
+    let _ = t.add("charge",action)
+    t.now += if s.expires { 3600 } else { 3599 }
+    let settings = t.settings()?
+    let limits = governance(settings)?
+    match s.change {
+        .AtLimit | .Short => {}
+        .Lowered => limits.tier3_hourly_cfs_blast_budget = 0
+        .Raised => limits.tier3_hourly_cfs_blast_budget = 2
+        .NoThreshold => limits.min_tier3_confidence = 0.0
+        .Blocked => limits.denied_mcp_tools = [.ScaleDeployment]
+    }
+    settings.put("autonomy_governance",limits)
+    t.directory.rows.insert("tenant/acme",settings)
+    let ex = t.all("execution")[0].clone()
+    ex.toggle("tainted_untrusted_input",s.tainted)
+    let input = ActionInput { target_uris:["sid:test"] }
+    let confidence = if s.change == .Short { 0.7999f64 } else { 0.8 }
+    let decision = evaluate_policy(t,ex,.ScaleDeployment,input,confidence,if s.owned { "previous" } else { "new" })?
+    let reply = parse(std.json.encode(decision))?
+    let reasons: Vec<str> = []
+    if s.change == .Blocked {
+        return reply.text("outcome") == "DENY" && reply.read<Vec<str>>("deny_reasons")? == ["tool_explicitly_denied"] &&
+            decision.blast_units_to_charge == 0
+    }
+    if s.tainted { reasons.push("untrusted_input") }
+    if s.change is .NoThreshold | .Short { reasons.push("confidence") }
+    let spent = !s.expires && !s.owned
+    if s.change == .Lowered || (s.change != .Raised && spent) { reasons.push("hourly_limit") }
+    let expected = if reasons.is_empty() { "ALLOW_AUTO" } else { "REQUIRE_HUMAN_APPROVAL" }
+    reply.text("outcome") == expected && reply.read<Vec<str>>("review_reasons")? == reasons &&
+        decision.blast_units_to_charge == (if reasons.is_empty() { 1u64 } else { 0u64 })
+}
+
+impl verify.Model<ReservationCase,ReservationStep> for ReservationModel {
+    fn init(_m: Self,mut out: Vec<ReservationCase>) { out.push(ReservationCase {}) }
+    fn actions(_m: Self,_s: ReservationCase,mut out: Vec<ReservationStep>) {
+        out.push(.Owned)
+        out.push(.Expires)
+        out.push(.Tainted)
+        for change in Allowance.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: ReservationCase,a: ReservationStep) -> Option<ReservationCase> {
+        let next = s
+        match a {
+            .Owned => next.owned = !s.owned
+            .Expires => next.expires = !s.expires
+            .Tainted => next.tainted = !s.tainted
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReservationCase,mut errors: Vec<verify.FailureId>) {
+        if !(reservation_decision(s) ?? false) { errors.push(verify.FailureId.invariant("Reservation",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an automatic change excludes only its own active charge and rechecks current limits" {
+    let spec = verify.spec<ReservationModel,ReservationCase,ReservationStep>(ReservationModel {})
+    let run = spec.try_explore(.{ name:"Reservation",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 432
+}
