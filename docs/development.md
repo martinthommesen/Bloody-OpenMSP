@@ -36,9 +36,11 @@ archive=blood-0.0.23-macos-arm64.tar.gz
   mkdir tools
   tar -xzf "$archive" -C tools
   bad=$(find -P tools \( ! -user "$(id -un)" -o ! \( -type d -o -type f \) \
-    -o \( -type f ! -links 1 \) -o -perm +077 \) -print)
+    -o \( -type f ! -links 1 \) -o \( -type d ! -perm 0700 \) \
+    -o \( -type f ! -perm 0600 ! -perm 0700 \) \) -print)
   test -z "$bad" && test -f tools/std-store/sysroot.k2 || exit 1
-  test -x tools/blood && test -x tools/blood-dev || exit 1
+  test -f tools/blood && test -x tools/blood || exit 1
+  test -f tools/blood-dev && test -x tools/blood-dev || exit 1
 )
 ssl=$(brew --prefix openssl@3)
 export PATH="$root/tools:$ssl/bin:$PATH"
@@ -59,6 +61,16 @@ Use PowerShell 7.4 or newer from the x64 developer environment. Check `clang --v
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Use an x64 host' }
+if (!$env:VCToolsInstallDir -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
+  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+  $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+  if (!$vs) { throw 'Install the Visual Studio C++ desktop workload and an x64 Windows SDK' }
+  Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+  Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+}
+foreach ($name in 'kernel32.lib','ucrt.lib','msvcrt.lib') {
+  if (!($env:LIB.Split(';') | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ $name)) })) { throw "Missing x64 SDK or CRT library $name" }
+}
 $env:BLOOD_TOOLCHAIN_AUTO = '0'
 $env:BLOOD_TOOLCHAIN = $null
 $env:BLOOD_STD_STORE = $null
@@ -101,7 +113,7 @@ Run from the repository root. The small transport suite exercises the linked Ope
 
 ```sh
 blood pkg fetch
-blood test tests/state/tls.blood tests/transport tests/state/toolchain.blood --engine native
+blood test tests/state/tls.blood tests/transport tests/state/toolchain.blood tests/state/native_archives.blood --engine native
 blood check
 blood lint
 blood test tests/state --engine native
@@ -127,6 +139,10 @@ $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
 ```
 
 Other command examples use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME = 'value'` and pipe JSON to `ConvertFrom-Json` for property access. Use a separate scratch store per branch when changing the storage format.
+
+## What CI verifies
+
+The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
 ## Diagnose setup
 
