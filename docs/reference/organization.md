@@ -207,3 +207,9 @@ Pass `group_id` and `expected_version`. Move all companies and child groups out 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
 Pass `team_id`, `expected_version` and `department_id` or the empty string for a company-wide team. Returns the updated `team`. This command can move a SCIM-managed team without modifying its name or roster.
+
+## GetCompanyOverview
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Read current service health, open cases, replies, unread notices and pending reviews at accessible active sites. Optionally select one exact `site_id`, search names and codes with `search` or filter by `focus` and `page`. See the [scope and count rules](../overview.md#what-the-counts-mean).
