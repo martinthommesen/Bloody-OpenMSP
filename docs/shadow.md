@@ -167,6 +167,14 @@ Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow/gateways tests/state/shado
 
 An OpenConfig response with the wrong profile revision records a failed poll before the run. Both workers then acquire five aligned intervals from synthetic IETF and OpenConfig sources. The test checks every slot, the two retained histories, independent review, the report after reopening the encrypted database and the audit chain. Both streams still share the Blood evaluator. The [lease model](../tests/state/shadow/enrolled_poll.blood) separately checks disagreement and missing evidence without sending network traffic.
 
+### Compare four monitored ports
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow/gateways/rehearsal.blood tests/state/shadow/grouped.blood --engine native`. The [collector rehearsal](../tests/shadow/gateways/rehearsal.blood) uses one authenticated loopback listener with distinct IETF and OpenConfig paths and credentials. Each device serves ports named east and west. Four leases share two [RESTCONF reads](restconf.md#share-one-device-reading) per round. There are six rounds, five simulated seconds apart.
+
+The devices lose the two ports in opposite orders. The independent reference worker uses a fixed timetable. It submits all four expected conditions together before collection in even rounds and afterwards in odd rounds, then repeats each submission. With two consecutive observations required to change state, the IETF east and OpenConfig west alarms start at 10 seconds and clear at 20 seconds. The other two start at 15 seconds and clear at 25 seconds.
+
+Check all 24 interval pairs against the retained histories. A separate reviewer can confirm the 30-second exercise. The default hour of evidence is still missing. The timetable checks the collector against known outcomes. It does not measure a second vendor’s evaluator or real device latency.
+
 ## Verify the rules
 
 Start with [the schedule and assessment engine](../domains/shadow/) and its [transaction adapters](../domains/shadow/workflow/). Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/shadow tests/state/shadow tests/monitoring tests/state/monitored_health.blood tests/state/reference.blood --engine native`. The [scenarios](../tests/shadow/) exercise real monitor transitions, source changes, rollback, retries, paging and independent review. The [models](../tests/state/shadow/) call the same production transitions and require exhaustive `Proved` results and exact counts.
@@ -177,6 +185,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | MonitoringCriteria | Eight criteria forms across two roles and two pages. Reject unexpected filters, preserve valid time windows and enforce staff access. | 32 | 320 |
 | ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
+| GroupedOutcomes | All combinations of four port outcomes. A missing reading on either side makes the run insufficient while a missed alarm stays visible on the affected port. | 256 | 4,096 |
 | ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
 | ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
