@@ -2,6 +2,8 @@
 
 A company has installed two cold rooms. Both appear in the [equipment inventory](inventory.md), and the provider has checked the alarm signals. A new responder must know where to find the recovery procedure. The company must be able to check the scope of support and decline it. Only after those steps can the site become ready for support.
 
+Use a [fresh version 9 store](architecture.md) for shared handovers. A signature from an earlier layout cannot establish this scope. OpenMSP refuses the old store and leaves it in place.
+
 ## Prepare the handover
 
 1. Create a [team](reference/organization.md#upsertteam) and add the people who will respond. Choose a minimum of 1 to 256 available members. A member whose directory account is disabled, removed or shredded does not count. This check verifies roster capacity. Use [on-call scheduling](on-call.md) for shift coverage.
