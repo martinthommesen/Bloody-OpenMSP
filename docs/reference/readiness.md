@@ -8,7 +8,7 @@ Use the [handover guide](../readiness.md) to prepare the support team, runbook, 
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Preview a proposal with `site_id`, `expected_version` of the current handover (0 for the first), `support_summary` and `config`. Provide `team_id`, `runbook_id`, optional `minimum_responders` (1–256, default 1) and optional distinct `monitor_ids` (up to 128). Returns `readiness` with the current evidence and blockers. A preview cannot grant support.
+Preview a proposal with `site_id`, `expected_version` of the current handover (0 for the first), `support_summary` and `config`. Provide `team_id`, `runbook_id`, optional `minimum_responders` (1–256, default 1) and optional lists `monitor_ids` and `shared_resource_ids` (up to 128 distinct IDs each). Shared IDs identify accepted local resources at the same site. `shared_resources` counts those connections. Returns `readiness` with the current evidence and blockers. A preview cannot grant support.
 
 ## SubmitSiteReadiness
 

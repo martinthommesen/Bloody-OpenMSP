@@ -20,13 +20,13 @@ Supply `resource_id`, `site_id`, `expected_version` and `reason`. Change `name`,
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `resource_id` and optionally `site_id`. Returns the stored `resource` with its current `status`. Read `EvaluateServiceMap` for the evidence behind that status.
+Supply `resource_id` and optionally `site_id`. Returns the stored `resource` with its current `status` and `shared_inlet` flag. Read `EvaluateServiceMap` for the evidence behind that status.
 
 ## ListServiceResources
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `resources` ordered by ID. Optionally filter by `site_id`, `category` and `service_id`. The service filter includes direct and transitive dependencies along active site paths, including backups. The site filter applies to the returned resources.
+Read a page of `resources` ordered by ID. Optionally filter by `site_id`, `category` and `service_id`. The service filter includes direct and transitive dependencies along active site paths, including backups. The site filter applies to the returned resources. `shared_inlet` identifies a current, accepted incoming connection for [site handover](../readiness.md). It does not certify signal health.
 
 ## RegisterServiceDelivery
 
