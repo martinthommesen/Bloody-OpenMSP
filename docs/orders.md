@@ -84,7 +84,7 @@ Every read checks company access again. The server computes eligibility for the 
 
 ## Cancel and reconcile
 
-`CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public `reason` of up to 750 bytes. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
+`CancelServiceOrder` takes `order_work_item_id`, `expected_version` and a public [reason](actions.md#reasons-and-independent-evidence) of up to 750 UTF-8 bytes. An unstarted order stops immediately. Active work waits for any pending observation, stops unstarted lines and reverses confirmed changes in reverse dependency order. No provider request is repeated just because the response deadline expired.
 
 Use `GetOrderJournal` as an administrator. Compare the operation ID and the pinned connector revision with the record and current state at that provider. A changed connector can block a reversal before a worker sends anything. Confirm the result at the original provider in that case.
 
@@ -99,7 +99,7 @@ Only an administrator independent of the dispatching worker can submit `Reconcil
 | `decision_reason` | What you verified and how it supports your conclusion, up to 750 bytes |
 | `receipt` | Confirmed operation ID, outcome and applicable result fields described above |
 
-Enter a visible reference and reason, each on one line without surrounding whitespace. After a delayed reply, cite an independent record. Copying the provider's earlier reference and changing only Unicode spacing, soft hyphens or zero-width marks will fail. The service preserves the submitted spelling. It cannot establish whether a cited record is authentic. Check it before recording a decision.
+Enter a visible reference and reason, each on one line without surrounding whitespace. After a delayed reply, cite an independent record. Copying the provider's earlier reference and changing only Unicode spacing, blank cells, soft hyphens or zero-width marks will fail. The service preserves the submitted spelling. It cannot establish whether a cited record is authentic. Check it before recording a decision.
 
 Leave uncertain effects under review. A confirmed result waits for the next worker pass before publication. An applied role grant requires the observed requester and expiry. A mismatch starts reversal. A restored service keeps its creation time, identity, prior ownership and accepted inputs. The next provider operation uses the reference from the successful reversal receipt.
 
