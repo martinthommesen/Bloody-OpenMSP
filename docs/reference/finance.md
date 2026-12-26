@@ -14,7 +14,7 @@ Supply `site_id` with `BILLING`. Returns site name and code, the signed-in user'
 
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
-Submit the [charge fields](subscriptions.md#recordsubscriptioncharge) without a retry key. Returns `charge` at the rate in force when usage occurred. It leaves the period, external reference and balance unchanged. Recording the charge checks those inputs again.
+Submit the [charge fields](subscriptions.md#recordsubscriptioncharge) without a retry key. Returns `charge` at the rate in force when usage occurred. It leaves the period, external reference and balance unchanged. Preview and recording both verify that the [monthly balance fits](../subscriptions.md#keep-a-month-billable).
 
 ## ReconcileSiteBill
 
