@@ -26,7 +26,7 @@ Supply `resource_id` and optionally `site_id`. Returns the stored `resource` wit
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `resources` ordered by ID. Optionally filter by `site_id`, `category` and `service_id`. The service filter includes direct and transitive dependencies along active site paths, including backups. The site filter applies to the returned resources. `shared_inlet` identifies a current, accepted incoming connection for [site handover](../readiness.md). It does not certify signal health.
+Read a page of `resources` ordered by ID. Optionally filter by `site_id`, `category` and `service_id`. The service filter includes direct and transitive dependencies along active site paths, including backups. The site filter applies to the returned resources. `shared_inlet` identifies a current, accepted incoming connection for [site handover](../readiness.md). It does not certify signal health. Use `search` for a case-insensitive match on name, code or category and `status` for one current health value. `counts` groups matching resources before the status filter and pagination. `as_of` is the server assessment time in Unix seconds.
 
 ## RegisterServiceDelivery
 
@@ -50,10 +50,16 @@ Supply `service_id` and, for clients and requesters, `site_id`. The `delivery` s
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read a page of `deliveries` ordered by ID. The site and summary rules for `GetServiceDelivery` apply. Optionally filter by `category`. Only inventory staff can filter by `resource_id` for direct and transitive dependencies through active sites. Filtering precedes counts and paging.
+Read a page of `deliveries` ordered by ID. The site and summary rules for `GetServiceDelivery` apply. Optionally filter by `category`. Only inventory staff can filter by `resource_id` for direct and transitive dependencies through active sites. Use `search` for a case-insensitive match on name, code or category and `status` for one current health value. `counts` covers the accessible search results before the status filter and pagination. Omitted statuses have a zero count. `as_of` is the server assessment time in Unix seconds.
 
 ## EvaluateServiceMap
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag and effective `recovery_after` cutoff, which advances to the latest edit on this path. Evaluation always includes the company’s full graph.
+
+## GetServiceTopology
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id` and `node_id` as a provider owner, company administrator or operator. Returns `topology` with one `as_of` time, the selected `node`, its `result`, the evidence `basis` and `links` indexed by node ID. The response covers direct requirements, shared dependencies, possible causes and dependent services. A suspended site has no followable link. Use the service and resource lists to locate nodes.
