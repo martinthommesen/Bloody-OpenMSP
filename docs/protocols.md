@@ -38,6 +38,8 @@ Use `UpsertMaintenanceWindow` to schedule suppression or a change freeze. Provid
 
 For direct `IngestAlarm` calls, an active fingerprint is scoped to its source. Keep its resource and connector fixed until it clears. Use a different fingerprint for an independent condition. A known resource alias and its canonical name select the same maintenance window and active incident. Clear all linked alarms before retargeting a ticket.
 
+To acknowledge an active alarm, send `AcknowledgeAlarm` with `alarm_id`, `expected_version` and `acknowledged` set to true. Repeating the acknowledgement with the current version preserves the first responder and time. Set it to false to release the alarm. A repeated release leaves the alarm unchanged. A stale version or a cleared alarm returns 409. Incident pages have a [separate acknowledgement](on-call.md).
+
 `ClearAlarm`, a report of state `CLEARED` and a report of severity `CLEARED` set both alarm fields to `CLEARED` and resolve its open pages. The incident retains its own severity and lifecycle. To change either, review and edit the ticket itself.
 
 ## Integrate a service client
