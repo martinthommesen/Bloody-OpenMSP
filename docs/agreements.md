@@ -11,7 +11,8 @@ A [subscription](subscriptions.md) records a purchase. Activating it grants no a
 1. As the provider owner, select a company with `tenant_id`. If the company requires temporary access, obtain valid elevation. A tenant administrator can maintain sites and calendars. Only the owner can manage parties and publish, inspect or withdraw the underlying terms.
 2. Call `RegisterAgreementParty` with a unique `code`, a display `name` and a `role`. A party is an immutable obligation holder, independent from user roles, groups and grants. For a different contracting identity or role register a new party and publish a replacement. Use `ListAgreementParties` for current IDs.
 3. Choose an active site. Collect exact service, resource, equipment, party and calendar IDs in this company. Choose a stable duty name such as `restore` or `inspect`. Review every included and excluded scope.
-4. Call `PublishAgreement` with the full agreement. Give each write a fresh `idempotency_key`. Use the same key and body only to recover the original result after a lost reply. Authorization and elevation apply again on a retry. A receipt does not renew the agreement.
+4. Check `PreviewAgreement` with the complete proposed terms. Its response confirms the selected schedule and clauses as of that read. A preview does not reserve a code, version or calendar.
+5. Call `PublishAgreement` with the full agreement. Give each write a fresh `idempotency_key`. Use the same key and body only to recover the original result after a lost reply. Authorization and elevation apply again on a retry. A receipt does not renew the agreement.
 
 Example request body for `PublishAgreement`, after replacing the two placeholder IDs with real IDs in the company.
 
@@ -54,7 +55,7 @@ A supplier clause sets `promise` and `party_role` to `SUPPLIER` and references t
 
 ## Change control
 
-`ListAgreements` shows the latest record versions, including withdrawn agreements. `GetAgreement` accepts `agreement_id` and returns the latest publication plus revision summaries. Specify a published `version` to review an earlier publication. The agreement's current version supplies `expected_version` for edits.
+`ListAgreements` shows the latest record versions, including withdrawn agreements. Filter by `site_id` to review the latest company and site scopes, including local services, resources and assets. A match in this directory is insufficient evidence for support. `GetAgreement` accepts `agreement_id` and returns the latest publication plus revision summaries. Specify a published `version` to review an earlier publication. The agreement's current version supplies `expected_version` for edits.
 
 For a replacement send `agreement_id` and `expected_version` instead of `code`. Always provide the full name, reason and clause array. Use RFC 3339 whole seconds for optional `starts_at` and `ends_at`. The start defaults to the transaction's current second and cannot precede publication or the previous revision's start. The end is exclusive. A missing end is open. A scheduled replacement takes effect at its start. A higher version with the same start is a correction. An expired replacement never revives another revision.
 
@@ -62,7 +63,7 @@ For a replacement send `agreement_id` and `expected_version` instead of `code`. 
 
 ## Check coverage
 
-A user with current `VIEW` access can call `GetSupportCoverage` for a `site_id` and `duty`. For one delivered service include `service_id`. The result shows current support, targets, pause states and whether review is needed. It hides parties, supplier commitments, operational evidence, automation policy and calendar contents. A service lookup describes that service at the selected site. It never selects an individual dependency for the customer or authorizes an action.
+A user with current `VIEW` access can discover explicit, eligible grants with `ListSupportDuties`. Duty labels are customer-facing, so keep sensitive information out of them. Use `GetSupportCoverage` for a `site_id` and `duty`. For one delivered service include `service_id`. The result shows current support, targets, pause states and whether review is needed. It hides parties, supplier commitments, operational evidence, automation policy and calendar contents. A service lookup describes that service at the selected site. It never selects an individual dependency for the customer or authorizes an action.
 
 For private evidence the provider owner calls `ResolveAgreement` with the same fields and any applicable `resource_id`, `asset_id` and RFC 3339 `at`. Resolve one duty at a time. A resource on another active site in the company must be a direct or transitive dependency of this delivered service. An asset on that path must match the resource's equipment. Omitting the asset uses the linked one. An asset outside a delivered service must belong to the selected site. Site ownership and dependencies come from the current inventory. Earlier terms can be evaluated on a verified path. This lookup does not reconstruct historical topology.
 
@@ -85,8 +86,9 @@ Run `blood test tests/agreements tests/state/agreements tests/state/terms tests/
 
 | Production model | States | Edges | Scope |
 | --- | ---: | ---: | --- |
-| [Authority](../tests/state/agreements/authority.blood) | 56 | 840 | Seven principals and eight commands |
-| [Binding](../tests/state/agreements/binding.blood) | 52 | 1,404 | Twenty-six inputs for a creation or replacement |
+| [Authority](../tests/state/agreements/authority.blood) | 70 | 1,190 | Seven principals and ten commands |
+| [Discovery](../tests/state/agreements/discovery.blood) | 20 | 220 | Ten agreement states with site-wide and service-specific access |
+| [Binding](../tests/state/agreements/binding.blood) | 52 | 1,404 | Twenty-six inputs for preview and publication of a creation or replacement |
 | [Windows](../tests/state/agreements/history.blood) | 36 | 360 | Six instants, three revision histories and both retry choices |
 | [Concurrent paths](../tests/state/agreements/parallel.blood) | 48 | 672 | Automatic binding across a reroute, withdrawals, mixed duties, substituted clock data, path order and restart |
 | [Paths](../tests/state/agreements/paths.blood) | 22 | 264 | Eleven paths across up to three sites, including suspended intermediaries and stale equipment claims |
