@@ -34,7 +34,7 @@ The [forecast](../domains/topology/forecast.blood) produces no live evidence. It
 
 1. Open **Services**, choose a site and select **New service**. For a supporting component, choose **Resources** and **New resource**. To revise an existing definition, open it and choose **Edit definition**. Change a shared inlet through the [sharing agreement](sharing.md).
 2. Give it a recognizable name, a stable code and a category. Search for an available local monitoring signal or installed unit. A service can have a direct signal. Only a resource can bind an installed unit.
-3. Add a requirement for each condition the service needs. For example, select two carrier links and set **Minimum available** to 1. Add a separate group for power. Every group must meet its minimum. Remove and recreate a group to refresh a changed input.
+3. Add a requirement for each condition the service needs. Use **Find a dependency** to search by site, name, code or ID. The editor shows up to 50 new matches plus earlier selections. Check any changed inputs before adding the group. For example, select two carrier links and set **Minimum available** to 1. Add a separate group for power. Every group must meet its minimum. Remove and recreate a group to refresh a changed input.
 4. Choose **Preview change**. Compare current and projected health, check affected deliveries and identify any active monitoring settings. **Continue editing** keeps the draft in the form. Previewing writes nothing.
 5. Choose **Apply definition**. Reread the service and collect fresh evidence. Review [impact tracking](impacts.md) and signed support arrangements after changing a dependency.
 
@@ -122,6 +122,6 @@ To assess recovery, supply `recovery_after` as unsigned Unix seconds. The effect
 
 ## Limits and checks
 
-The graph admits 256 nodes, 512 named groups and 2,048 member references per company. Each normalized write request can occupy at most 256 KiB. Each assessment loads the company graph and reads the current sensor histories. Filtering narrows the response. It does not reduce evaluation work.
+A company graph admits up to 4,096 nodes. A single node can depend directly or indirectly on up to 255 other nodes. Check the [group, membership and total dependency limits](topology.md#bounds-and-verification) when planning large imports. Each normalized write request can occupy at most 256 KiB. Each assessment loads the company graph and reads the current sensor histories. Filtering narrows the response. It does not reduce evaluation work.
 
 Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/service_map tests/state/service_map tests/topology tests/state/topology --engine native`. See the [proof bounds](verification.md) and [graph limits](topology.md#bounds-and-verification). These checks use synthetic inputs. They cannot establish physical independence, source accuracy or production readiness.
