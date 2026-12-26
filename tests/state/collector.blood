@@ -1,0 +1,104 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PollLeaseModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LeaseMutation { None, Reissue, Restart, Revise, Suspend, Resume, Malformed, Failure }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PollLeaseCase {
+    priv change: LeaseMutation = .None
+    priv expired: bool = false
+    priv foreign: bool = false
+    priv swapped: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PollLeaseStep { Expired, Foreign, Swapped, Edit(LeaseMutation) }
+
+impl verify.Named<PollLeaseStep> for PollLeaseModel {
+    fn action_name(_m: Self,a: PollLeaseStep) -> str { std.text.show(a) }
+}
+
+
+priv fn lease_command(s: PollLeaseCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = poll_monitor(mut t,site,"climate")?
+    let routes = monitor_routes(id)
+    let task = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    if s.expired { t.now = task.num("expires_at") }
+    let q = monitor_finish(t,task,true)?
+    match s.change {
+        .None => {}
+        .Reissue => {
+            let next = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+            if next.flag("idle") == s.expired { return false }
+        }
+        .Restart => t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        .Revise => {
+            let edit = field("monitor_id",id)
+            edit.number("expected_version",1)
+            edit.set("reason","Office moved")
+            edit.set("name","Climate")
+            let _ = scoped_call(mut t,"UpdateMonitor",edit)?
+        }
+        .Suspend => change_site_state(mut t,site,"SUSPENDED")?
+        .Resume => {
+            change_site_state(mut t,site,"SUSPENDED")?
+            change_site_state(mut t,site,"ACTIVE")?
+            t.now += 1
+            q.number("observed_at",t.now)
+        }
+        .Malformed => q.put("values",field("ready",field("value",5u64)))
+        .Failure => {
+            q.remove("observed_at")
+            q.remove("values")
+            q.set("failure","UNREADABLE")
+        }
+    }
+    if s.swapped { q.set("lease","not-this-lease") }
+    let actor = if s.foreign { "other" } else { "source-1" }
+    let before = t.seq()
+    let answer = try monitor_worker(mut t,"ReportMonitorPoll",q,actor)
+    let ok = !s.foreign && !s.expired && !s.swapped &&
+        (s.change is .None | .Reissue | .Restart | .Failure)
+    if answer.is_ok() != ok || (!ok && t.seq() != before) { return false }
+    let original = field("monitor_id",id)
+    original.set("metric_key","ready")
+    original.number("profile_version",1)
+    let saved = scoped_call(mut t,"GetPerformanceHistory",original)?.items("points")
+    if !saved.is_empty() != (ok && s.change != .Failure) { return false }
+    (try monitor_worker(mut t,"ReportMonitorPoll",q,actor)).is_err()
+}
+
+impl verify.Model<PollLeaseCase,PollLeaseStep> for PollLeaseModel {
+    fn init(_m: Self,mut out: Vec<PollLeaseCase>) { out.push(PollLeaseCase {}) }
+    fn actions(_m: Self,_s: PollLeaseCase,mut out: Vec<PollLeaseStep>) {
+        out.push(.Expired)
+        out.push(.Foreign)
+        out.push(.Swapped)
+        for change in LeaseMutation.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: PollLeaseCase,a: PollLeaseStep) -> Option<PollLeaseCase> {
+        let next = s
+        match a {
+            .Expired => next.expired = !s.expired
+            .Foreign => next.foreign = !s.foreign
+            .Swapped => next.swapped = !s.swapped
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PollLeaseCase,mut errors: Vec<verify.FailureId>) {
+        if !(lease_command(s) ?? false) { errors.push(verify.FailureId.invariant("PollLease",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only the active revision, live site and owning collector may consume a polling lease" {
+    let spec = verify.spec<PollLeaseModel,PollLeaseCase,PollLeaseStep>(PollLeaseModel {})
+    let run = spec.try_explore(.{ name:"PollLease",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 704
+}

@@ -1,0 +1,67 @@
+namespace openmsp
+
+priv fn feed_worker(s: Server,endpoint: openmsp.transport.Endpoint,format: str = "DECLARED",code: str = "supply") -> Worker
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let input = site_input("",code)
+    input.set("idempotency_key","site-$code")
+    let site = test_owner(s,.RegisterSite,input)?.child("site").require("id")?
+    let monitor = monitor_definition(site,code,format)?
+    let profile = monitor.child("profile")
+    profile.set("channel","POLL")
+    monitor.put("profile",profile)
+    monitor.set("idempotency_key","monitor-$code")
+    let id = test_owner(s,.RegisterMonitor,monitor)?.child("monitor").require("id")?
+    let peer = parse(std.json.encode(provider_peer()))?
+    peer.set("kind","monitor")
+    peer.set("path","/feed/$code")
+    peer.set("id",id)
+    peer.put("client",endpoint)
+    peer.set("secret_ref_uri","openbao://tenants/acme/monitor-$code")
+    let p = field("tenant_id","acme")
+    p.set("actor","source-1")
+    p.toggle("orders",false)
+    p.toggle("actions",false)
+    p.toggle("timers",false)
+    p.put<Vec<Doc>>("peers",[peer])
+    Worker { path:s.path.clone(),secret:s.secret.clone(),profile:worker_profile(p.ordered())? }
+}
+
+priv fn feed_envelope(id: str,at: u64) -> Doc {
+    let envelope = field("tenant_id","acme")
+    envelope.set("resource_uri","urn:asset:supply")
+    envelope.set("monitor_id",id)
+    envelope.number("profile_version",1)
+    envelope.number("observed_at",at)
+    envelope.put("values",field("ready",field("value",1u64)))
+    envelope
+}
+
+priv layer FeedAdapter: WorkerChannel needs { std.sys.Clock } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if method != .Get || !body.is_empty() || !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") ||
+            !headers.contains("X-OpenMSP-Monitor: ${peer.id}\r\n") || headers.contains("lease") { fail denied() }
+        let value = feed_envelope(peer.id,wall_seconds())
+        if peer.path == "/feed/wrong" { value.set("tenant_id","other") }
+        http.Reply { status:200,headers:"",body:std.bytes.of_str(value.ordered()) }
+    }
+}
+
+test "a read-only feed works without any event, tool or order destinations" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,FeedAdapter,TestWorkerKeys } {
+        let s = transport_fixture("/monitor/test.db")?
+        let w = feed_worker(s,worker_endpoint())?
+        assert wall_seconds() == 0 && run_cycle(w)?.collected == 1
+        assert run_cycle(w)?.collected == 0
+        let q = field("monitor_id",w.profile.peers[0].id)
+        let output = test_owner(s,.GetMonitor,q)?.child("monitor")
+        assert output.text("health") == "HEALTHY"
+        let details = output.child("poll")
+        assert details.read<u64>("last_sample_at")? == 0 && details.read<u64>("completed_at")? == 0
+        std.sys.Clock.sleep(std.time.nanos(5000000000))
+        w.profile.peers[0].path = "/feed/wrong"
+        assert run_cycle(w)?.poll_failures == 1
+        let latest = test_owner(s,.GetMonitor,q)?.child("monitor")
+        assert latest.child("poll").text("failure") == "UNREADABLE"
+        assert !latest.ordered().contains(PROVIDER_TEST_KEY)
+    }
+}

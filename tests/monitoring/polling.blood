@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv fn poll_monitor(mut t: Tx,site: str,code: str) -> str fails { Fault } {
+    let q = monitor_definition(site,code,"DECLARED")?
+    let p = q.child("profile")
+    p.set("channel","POLL")
+    q.put("profile",p)
+    scoped_call(mut t,"RegisterMonitor",q)?.child("monitor").require("id")?
+}
+
+priv fn monitor_worker(mut t: Tx,method: str,input: Doc,actor: str = "source-1") -> Doc fails { Fault } {
+    let before = t.who.clone()
+    t.who = Principal { role:.Worker,actor:actor.clone(),tenant:"acme" }
+    let answer = try commit_test(mut t,operation(method)?,input)
+    t.who = before
+    match answer { .Ok(value) => value, .Err(e) => fail e }
+}
+
+priv fn monitor_routes(id: str,revision: u64 = 1) -> Doc {
+    let entry = field("id",id)
+    entry.number("version",revision)
+    field<Vec<Doc>>("monitors",[entry])
+}
+
+priv fn monitor_finish(t: Tx,task: Doc,up: bool) -> Doc fails { Fault } {
+    let q = sample_input(t,task.require("monitor_id")?,"DECLARED",up)?
+    q.set("lease",task.require("lease")?)
+    q.number("expected_version",task.read<u64>("expected_version")?)
+    q
+}
+
+test "a polling lease cannot be replayed, overlap a new claim or accept a push" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = poll_monitor(mut t,site,"signal")?
+    let routes = monitor_routes(id)
+    let before = t.seq()
+    assert (try monitor_sample(mut t,id,"DECLARED",true)).is_err()
+    assert monitor_worker(mut t,"ClaimMonitorPoll",routes,"other")?.num("unavailable") == 1
+    assert monitor_worker(mut t,"ClaimMonitorPoll",monitor_routes(id,2))?.num("unavailable") == 1
+    assert t.seq() == before
+    let task = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    assert task.text("monitor_id") == id && task.text("resource_uri") == "urn:asset:signal"
+    assert monitor_worker(mut t,"ClaimMonitorPoll",routes)?.flag("idle")
+    let report = monitor_finish(t,task,false)?
+    let claimed = t.seq()
+    assert (try monitor_worker(mut t,"ReportMonitorPoll",report,"other")).is_err()
+    assert (try scoped_call(mut t,"ReportMonitorPoll",report)).is_err()
+    assert t.seq() == claimed
+    assert monitor_worker(mut t,"ReportMonitorPoll",report)?.num("samples") == 1
+    let position = t.seq()
+    assert (try monitor_worker(mut t,"ReportMonitorPoll",report)).is_err()
+    t.now += 4
+    assert monitor_worker(mut t,"ClaimMonitorPoll",routes)?.flag("idle") && t.seq() == position
+    t.now += 1
+    let second = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    let sample = monitor_finish(t,second,false)?
+    assert monitor_worker(mut t,"ReportMonitorPoll",sample)?.num("raised") == 1
+    let summary = scoped_call(mut t,"GetMonitor",field("monitor_id",id))?.child("monitor")
+    assert summary.child("poll").text("outcome") == "COLLECTED" && !summary.ordered().contains("lease_hash")
+}
+
+test "losing a worker, delaying a report or receiving an unreadable feed does not manufacture recovery" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let id = poll_monitor(mut t,site,"signal")?
+    let routes = monitor_routes(id)
+    let task = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    let lost = monitor_finish(t,task,true)?
+    t.now = task.read<u64>("expires_at")?
+    assert (try monitor_worker(mut t,"ReportMonitorPoll",lost)).is_err()
+    let second = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    assert second.require("lease")? != task.text("lease")
+    let q = second.only("monitor_id expected_version lease")
+    q.set("failure","TRANSPORT")
+    let failed = monitor_worker(mut t,"ReportMonitorPoll",q)?
+    assert failed.num("consecutive_failures") == 2 && failed.num("next_poll_at") == t.now + 10
+    assert monitor_worker(mut t,"ClaimMonitorPoll",routes)?.flag("idle")
+    assert scoped_call(mut t,"GetSiteHealth",field("site_id",site))?.text("health") == "UNKNOWN"
+    t.now += 10
+    let latest = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    let fresh = monitor_finish(t,latest,true)?
+    let ok = monitor_worker(mut t,"ReportMonitorPoll",fresh)?
+    assert ok.num("samples") == 1 && ok.num("consecutive_failures") == 0
+    assert scoped_call(mut t,"GetSiteHealth",field("site_id",site))?.text("health") == "HEALTHY"
+}
+test "the oldest due eligible monitor gets a turn even when a different feed repeatedly fails" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","east")?
+    let one = poll_monitor(mut t,site,"one")?
+    let two = poll_monitor(mut t,site,"two")?
+    let routes = monitor_routes(one)
+    let list = routes.items("monitors")
+    list.push(list[0].clone())
+    routes.put("monitors",list)
+    assert (try monitor_worker(mut t,"ClaimMonitorPoll",routes)).is_err()
+    list[1].set("id",two)
+    routes.put("monitors",list)
+    let first = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    assert first.text("monitor_id") == one
+    let fail_poll = first.only("monitor_id expected_version lease")
+    fail_poll.set("failure","REFUSED")
+    let _ = monitor_worker(mut t,"ReportMonitorPoll",fail_poll)?
+    t.now += 5
+    let second = monitor_worker(mut t,"ClaimMonitorPoll",routes)?
+    assert second.text("monitor_id") == two
+    let value = monitor_finish(t,second,true)?
+    let _ = monitor_worker(mut t,"ReportMonitorPoll",value)?
+    assert monitor_worker(mut t,"ClaimMonitorPoll",routes)?.text("monitor_id") == one
+    assert monitor_worker(mut t,"ClaimMonitorPoll",routes)?.flag("idle")
+    assert poll_delay(5,10) == 300 && poll_delay(3600,10000) == 3600 && poll_delay(1,1) == 1
+}

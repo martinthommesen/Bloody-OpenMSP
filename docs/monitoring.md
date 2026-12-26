@@ -74,3 +74,44 @@ For an uplink use a profile like this one. Change `format` to `OPEN_CONFIG` for 
 - A customer with `VIEW` at this site can use `GetSiteHealth`. The response omits raw data and equipment IDs. Among enabled monitors a confirmed availability failure takes precedence, then uncertainty, then performance degradation. Missing, stale and unconfirmed signals count as unknown. No monitors, or only informational measures, cannot establish health. A resource alarm alone cannot prove a service outage where another path could carry traffic.
 
 Keep the [local storage limits](architecture.md#trade-offs) in mind. Each measure keeps a bounded number of points. The audit journal, previous versions and alert records grow with use. Use synthetic feeds, measure the complete write path and verify independent results before making an operational decision.
+
+## Schedule collection
+
+Choose `POLL` when the provider needs to collect evidence on a schedule. Enrol a source that can return the JSON envelope below. Use an explicit feed, a dedicated authenticated account and a separate credential for each supplier. There is no peer enumeration or address discovery. A monitor can select neither a host nor a credential.
+
+Run the [operations worker](worker.md) with a private deployment profile like this. Replace all synthetic values with the matching local test fixture. Choose the exact current monitor ID and version. Configure the private key, certificate and trust root per the [transport guide](transport.md).
+
+```json
+{
+  "tenant_id": "acme", "actor": "cooling-feed",
+  "actions": false, "orders": false, "timers": false,
+  "interval_ms": 1000, "max_per_cycle": 4,
+  "peers": [{
+    "kind": "monitor", "id": "monitor-id", "version": 1,
+    "path": "/feeds/north-cooling",
+    "secret_ref_uri": "openbao://tenants/acme/cooling",
+    "credential_env": "OPENMSP_WORKER_KEY_COOLING",
+    "client": {
+      "address": "127.0.0.1:8443", "timeout_ms": 5000,
+      "identity": {"peer_name": "feed.test", "trust_root": "ca.der",
+        "certificate": "client.der", "private_key": "client.key.der"}
+    }
+  }]
+}
+```
+
+The peer uses the exact configured path. It receives an authenticated `GET` with `X-OpenMSP-Monitor`, `X-OpenMSP-Revision` and `Cache-Control: no-cache`. It must return HTTP 200 with at most 65,536 bytes of UTF-8 JSON. A redirect fails. Use the actual measurement second and repeat the resource, company and profile binding. Select `values` or `snapshot` according to the profile.
+
+```json
+{
+  "tenant_id": "acme", "monitor_id": "monitor-id", "profile_version": 1,
+  "resource_uri": "urn:acme:cooler:12", "observed_at": 1800000000,
+  "values": {"temperature": {"value": 576}}
+}
+```
+
+Each round claims the earliest due eligible monitor in the supplied set, with one opportunity per queue. A 45-second lease keeps another collector from making the same claim. The worker closes the transaction before sending. Completion checks the actor, monitor, version, site revision and unexpired lease. A site edit invalidates outstanding leases. Replace the worker pin after a monitor edit.
+
+Read `monitor.poll` in `GetMonitor`. Check the last measurement time separately from the completion time. An exact repeat may complete the poll without refreshing the measurement. Transport errors, non-200 responses and malformed evidence leave the series alone. Retry starts at the configured interval after completion. Consecutive failures double that delay, capped at the longer of five minutes and the normal interval. A crashed worker's lease becomes eligible at expiry and counts as a missed attempt on reclaim. A missing credential before the claim skips the destination. Fix the profile and restart the worker.
+
+The schedule is best effort. Worker sleep, queue length, storage contention and peer response time add latency. Size the freshness window accordingly. Separate independent queues when a slow peer might delay another site's checks. Run `blood test tests/worker/feed_network.blood tests/state/collector.blood --engine native` for the loopback supplier and lease scenarios. The native test creates disposable server and client identities without using a live supplier.
