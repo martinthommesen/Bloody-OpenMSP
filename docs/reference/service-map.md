@@ -56,4 +56,4 @@ Read a page of `deliveries` ordered by ID. The site and summary rules for `GetSe
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag. Evaluation always includes the company’s full graph.
+Read `as_of` and a page of `nodes` ordered by ID. Optionally restrict returned nodes by `site_id` or `node_id`. Each node has a [status, witnesses and reverse impact](../topology.md) plus an [evidence basis](../service-map.md#interpret-the-evidence). Add `recovery_after` in unsigned Unix seconds to include the advisory `recovery_ready` flag and effective `recovery_after` cutoff, which advances to the latest edit on this path. Evaluation always includes the company’s full graph.

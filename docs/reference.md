@@ -28,6 +28,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Accept, inspect and revoke bounded risks | [Inventory exceptions](reference/exceptions.md) |
 | Approve and verify a planned asset substitution | [Observed replacements](reference/replacements.md) |
 | Connect an external service signal and follow a shared outage | [Shared infrastructure](reference/sharing.md) |
+| Investigate an interruption and verify recovery | [Service impacts](reference/impacts.md) |
 
 ## Read an entry
 

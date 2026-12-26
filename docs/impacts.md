@@ -1,0 +1,37 @@
+# Investigate a service interruption
+
+A warehouse uses two carriers. One circuit supports the trading floor on its own. Either circuit can keep the loading bay online. A lost carrier puts the trading floor out of service. The loading bay still works with less protection. Record the shared cause once on the [service map](service-map.md) and track each delivery independently.
+
+## Enroll a delivery
+
+1. As a company administrator or provider owner, check the enrolled monitors, active company sites, installed equipment and required capacity. Verify the current delivery and its dependency versions. Inspect `EvaluateServiceMap` and confirm that each expected path has evidence.
+2. Call [ConfigureServiceResponse](reference/impacts.md#configureserviceresponse) with the current site and delivery IDs, `service_version`, `enabled: true`, a reason and the required recovery interval. Use `expected_version: 0` for a first enrollment. Use the response version from `ListServiceResponses` for a change.
+3. Call `AssessServiceImpacts` to assess current evidence. Use a new idempotency key for each distinct write. Reuse the original key and input to recover the response after a lost reply.
+4. Keep [worker timers](worker.md) running. The worker assesses every enrolled delivery on `Tick`, even if a missing or expired feed sends nothing. An accepted, nonduplicate local monitor snapshot immediately evaluates affected deliveries in the same transaction. This captures short failures between worker cycles. External inputs that change without a local snapshot need the next assessment.
+
+An enrolled delivery keeps one active impact. A service revision change moves it to review until an administrator explicitly binds the new revision. An open impact prevents disabling tracking. An interval change takes effect on the next interruption. To stop tracking, wait for proof of recovery and submit a revision with `enabled: false`.
+
+## Use the review queue
+
+Operators and administrators can list impacts by site, service or status and use `GetServiceImpact` to page through the evidence behind each transition. Customers see current service health with their site grant. Private causes, operator decisions and evidence stay in the company.
+
+| Recorded status | Meaning and next action |
+| --- | --- |
+| `UNCERTAIN` | Check missing or old readings, maintenance, site availability and the response binding. Inspect `proof.requires_rebind` before deciding that a new reading alone will help. |
+| `REDUNDANCY_LOST` | Capacity still meets the requirement. Restore the affected backup or confirm the planned reduction. |
+| `IMPAIRED` | A confirmed performance fault affects the delivery. Inspect the relevant measures. |
+| `OUTAGE` | The observed failure prevents required service. Follow the response procedure for this service. |
+| `VERIFYING` | Health looks normal. Check the observation times, the route revision and the remaining recovery interval. |
+| `RECOVERED` | The recovery policy passed. A later interruption gets its own ID. |
+
+Review an active finding with [ReviewServiceImpact](reference/impacts.md#reviewserviceimpact). Record the current impact version, disposition, reason and reference to the supporting record. A disposition such as `REPORTED_TO_SUPPLIER` records what the operator did. It sends no message and cannot turn uncertain evidence into a confirmed failure. A changed cause or status clears the active disposition and keeps the original in history. Reassessing identical evidence adds no duplicate event.
+
+The `review` count includes unreviewed uncertain and reduced-redundancy impacts. The list reports the last recorded transition. Use `EvaluateServiceMap` for the current observation times. An impact by itself grants no right to contact a customer, open a case or run a change.
+
+## Prove recovery
+
+Every relevant input, including backups, must be current, healthy and strictly newer than both the affected state and the last edit anywhere on the path. A new binding can move this cutoff forward. `proof.path_updated_at` and `watch.after` are Unix seconds. A spare's old healthy sample cannot close a failure after a reroute.
+
+With `recovery_hold_secs` set to zero, a single qualifying set of observations can restore service. A positive interval of up to one day requires at least one additional fresh observation from every input after verification started. Time alone cannot restore service. If the supporting evidence expires, the interval starts over with the next complete set. An intervening failure keeps the original interruption open. Reassess any recurring fault after recovery as a new interruption.
+
+The [native models](verification.md) cover finite storage, authorization and recovery examples. Set the poll interval and freshness allowance to match realistic sampling delays. A failure entirely between observations cannot be inferred from two healthy readings.
