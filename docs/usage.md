@@ -24,6 +24,35 @@ Filter `ListTenantUsageStatements` by `billing_period` to page through one month
 
 The first call creates the statement. Later calls for that month return the latest saved revision unless `allow_new_revision` is true. Use a fresh [idempotency key](commands.md#retry-a-command) for each intentional revision. A revision recomputes the measurements, so it also works for a month first measured after the next month began. Existing signed records stay available. Symmetric authentication requires the original secret and a trusted local database. See the [storage limits](architecture.md#storage-protection).
 
+## Export verified usage
+
+Open **Audit → Monthly usage** as an auditor, administrator or owner. Filter by UTC month. Choose **Verify** and **Download revision CSV** for the exact statement you reviewed. Choose **Download month CSV** to compare all revisions, including ones on later pages. Each row is a full snapshot. **Never sum revisions.** A statement generated before `period_end` covers an open month.
+
+For the January example above, [ExportTenantUsageStatements](reference/evidence.md#exporttenantusagestatements) returns two data rows. Compare the last two hashes below. The first covers the delivered CSV bytes and the second is computed locally. Use `jq -j` to preserve the file's final line ending.
+
+```sh
+report=$(./openmsp call ExportTenantUsageStatements '{"tenant_id":"acme","billing_period":"2026-01"}')
+printf '%s\n' "$report" | jq -r '.row_count, .sha256'
+printf '%s\n' "$report" | jq -j '.content' | sha256sum
+```
+
+The UTF-8 file uses a header and CRLF line endings. Rows contain `statement_id`, `tenant_id`, `provider_id`, the month and UTC boundaries, generation time, revision, statement digest, signature and every [usage counter](#read-the-counters). Integer cells preserve all digits. Import identifiers, dates, hashes and large token counts as **text** to prevent spreadsheets from changing them. The server verifies each selected record against the original secret before returning the file. Its `statement_sha256` authenticates the saved payload together with the signature. The CSV alone cannot establish that a trusted deployment issued a record.
+
+A monthly export checks the company's statement records against the journal before selecting a month. A missing record can hide a revision, even the latest one. Selected revisions must form a complete sequence starting at 1 and each must pass verification. For a month exceeding 500 revisions, use `ListTenantUsageStatements` to page through IDs and download individual revisions. A single-revision download checks only that statement and its journal link.
+
+Keep exports in an approved location. They contain company activity counts. [Commercial billing](finance.md) uses separate statements and transfer receipts.
+
+### TMF635
+
+With authenticated read access, request either path. Replace the ID with the saved statement's ID.
+
+```text
+GET /tmf-api/usageManagement/v5/usage?tenantId=acme&billingPeriod=2026-01&format=csv
+GET /tmf-api/usageManagement/v5/usage/<statement-id>?tenantId=acme&format=csv
+```
+
+An exact `Accept: text/csv` header also selects CSV. An explicit `format` of `json` or `csv` takes precedence. The JSON list accepts `billingPeriod` and the usual page controls. Omit `offset`, `limit` and `fields` for CSV. Check `X-Result-Count` and `X-Content-SHA256`. Only a verified file with a matching entity tag can return 304.
+
 ## Read the counters
 
 The period includes its start and excludes the next month's midnight. Supply `billing_period` as `YYYY-MM`. If you specify `period_start` or `period_end`, supply both exact UTC month boundaries. Use positive whole Unix seconds or RFC 3339 timestamps. Equivalent offsets and all-zero fractions are valid. The service checks every fractional digit, including those beyond nanosecond precision. An invalid interval returns 400 before the service saves a statement, revision or receipt.
@@ -47,10 +76,11 @@ A [service clock](deadlines.md) splits business seconds at UTC month boundaries 
 
 ## Change and verify
 
-Start with [issue and verify](../domains/usage.blood), [seat evidence](../domains/usage/seats.blood), [work and timers](../domains/usage/work.blood), [business-time allocation](../domains/sla/monthly.blood), [execution and trace counts](../domains/usage/agents.blood) or [observation intervals](../domains/usage/resources.blood).
+Start with [issue and verify](../domains/usage.blood), [seat evidence](../domains/usage/seats.blood), [work and timers](../domains/usage/work.blood), [business-time allocation](../domains/sla/monthly.blood), [execution and trace counts](../domains/usage/agents.blood) or [observation intervals](../domains/usage/resources.blood). The [exporter](../domains/usage/export.blood) takes its counter names and order from `UsageTotals`. Review the wire format whenever those fields change.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 blood test tests/usage tests/worker/usage.blood tests/state/usage.blood tests/state/agent_trace.blood --engine native
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/usage tests/worker/usage.blood tests/state/usage tests/state/usage.blood tests/state/agent_trace.blood tests/workspace/usage_export.blood --engine native
+blood test tests/usage_csv_cells.blood --engine vm
 ```
 
 The [finite models](verification.md) cover selected dates, calendars and evidence. Keep the host clock and time zone data accurate. Computing usage scans the tenant's recorded history.
