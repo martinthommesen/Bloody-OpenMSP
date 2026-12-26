@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MonitorUploadModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SheetEdit { Current, OtherSession, WrongCount, EditedProof, Unconfirmed, Competing, CrossPurpose }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MonitorUploadCase {
+    priv change: SheetEdit = .Current
+    priv retry: bool = false
+    priv duplicate: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MonitorUploadStep { Retry, Duplicate, Edit(SheetEdit) }
+
+impl verify.Named<MonitorUploadStep> for MonitorUploadModel {
+    fn action_name(_m: Self,a: MonitorUploadStep) -> str { std.text.show(a) }
+}
+
+priv fn monitor_sheet_request(s: MonitorUploadCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let api = monitor_office()?
+    let site = enrolled_office(api)?.require("id")?
+    let id = enrolled_monitor(api,site)?.require("id")?
+    provide { Web(api.clone()) } {
+        let admin = office_login("admin")?
+        let page = visit("$MONITOR_HOME&id=$id&tab=enroll",admin).body_text()?
+        if !page.contains("signal-tabs") || !page.contains("Copy policy") { return false }
+        let form = page.split("id=\"monitor-upload\"").get(1) ?? fail missing("upload")
+        let fields = field("tenant","acme")
+        for key in ["csrf","action","action_key","proof","review"] { fields.set(key,hidden_value(form,key)?) }
+        fields.set("reason","Scheduled deployment")
+        fields.set("expected_count",if s.change == .WrongCount { "2" } else { "1" })
+        let csv = "${MONITOR_SHEET}warehouse,power,Electricity,urn:supply,source-2,\r\n"
+        let preview = post_csv_file(MONITOR_PATH,admin,fields,csv,s.duplicate)
+        if s.duplicate || s.change == .WrongCount {
+            return preview.status == (if s.duplicate { 400 } else { 409 }) &&
+                test_owner(api,.ListMonitors,Doc {})?.items("monitors").len() == 1
+        }
+        if preview.status != 200 { return false }
+        let data = finance_fields(preview.body_text()?,"confirm-monitors")?
+        let payload = if s.change == .Unconfirmed { data.clone() } else { "$data&confirm=on" }
+        let cookie = if s.change == .OtherSession { office_login("admin")? } else { admin.clone() }
+        if s.change == .Competing {
+            let addition = monitor_definition(site,"power","DECLARED")?
+            addition.set("idempotency_key","competing")
+            let _ = test_owner(api,.RegisterMonitor,addition)?
+        }
+        if s.change == .EditedProof { payload = payload.replace("proof=","proof=x") }
+        if s.change == .CrossPurpose { payload = payload.replace("action=apply_monitors","action=review_monitors") }
+        let wanted: u16 = match s.change {
+            .Current => 303
+            .Competing => 409
+            .Unconfirmed | .CrossPurpose => 400
+            .OtherSession | .EditedProof => 403
+            .WrongCount => return false
+        }
+        let first = office_post(cookie,payload,MONITOR_PATH)
+        if first.status != wanted { return false }
+        if s.retry {
+            let repeat = office_post(cookie,payload,MONITOR_PATH)
+            if repeat.status != wanted || repeat.header("Location") != first.header("Location") { return false }
+        }
+        let monitors = test_owner(api,.ListMonitors,Doc {})?.items("monitors")
+        monitors.len() == (if s.change is .Current | .Competing { 2u64 } else { 1u64 })
+    }
+}
+
+priv fn monitor_form_conformance(s: MonitorUploadCase) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(424)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        monitor_sheet_request(s) ?? false
+    }
+}
+
+impl verify.Model<MonitorUploadCase,MonitorUploadStep> for MonitorUploadModel {
+    fn init(_m: Self,mut out: Vec<MonitorUploadCase>) { out.push(MonitorUploadCase {}) }
+    fn actions(_m: Self,_s: MonitorUploadCase,mut out: Vec<MonitorUploadStep>) {
+        out.push(.Retry)
+        out.push(.Duplicate)
+        for change in SheetEdit.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: MonitorUploadCase,a: MonitorUploadStep) -> Option<MonitorUploadCase> {
+        let next = s
+        match a {
+            .Retry => next.retry = !s.retry
+            .Duplicate => next.duplicate = !s.duplicate
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MonitorUploadCase,mut errors: Vec<verify.FailureId>) {
+        if !monitor_form_conformance(s) { errors.push(verify.FailureId.invariant("MonitorUpload",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: monitor files require their own purpose, review, complete upload and current target list" {
+    let spec = verify.spec<MonitorUploadModel,MonitorUploadCase,MonitorUploadStep>(MonitorUploadModel {})
+    let run = spec.try_explore(.{ name:"MonitorUpload",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 252
+}

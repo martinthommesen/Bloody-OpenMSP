@@ -1,0 +1,110 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct EnrollmentPolicy {
+    priv profile: MonitorProfile
+    priv template_id: str = ""
+    priv template_name: str = ""
+    priv template_version: u64 = 0
+}
+
+@derive(std.Json)
+priv struct EnrollmentTarget {
+    priv binding: MonitorBinding
+    priv site_version: u64
+    priv site_name: str
+    priv site_code: str
+    priv submitted_uri: str
+    priv interface_name: str
+}
+
+@derive(std.Json)
+priv struct EnrollmentReview {
+    priv policy: EnrollmentPolicy
+    priv targets: Vec<EnrollmentTarget>
+    priv reason: str
+    priv csv_sha256: str
+}
+
+/// Only configuration is reusable. The CSV names each collector, resource
+/// and optional interface explicitly. No observations or leases move.
+priv fn enrollment_policy(t: Tx,q: Doc) -> EnrollmentPolicy fails { Fault } {
+    if q.has("profile") {
+        if q.has("template_id") || q.has("expected_version") { fail invalid("Choose one source of settings.") }
+        let p = q.read<MonitorProfile>("profile")?
+        if !p.interface_name.is_empty() { fail invalid("Put each interface name in the CSV.") }
+        validate_monitor_policy(p)?
+        return EnrollmentPolicy { profile:p }
+    }
+    let template = t.get("monitor",service_id_field(q,"template_id")?)?
+    service_revision(template,q)?
+    let _ = require_site(t,template.require("site_id")?,.Administer)?
+    if !template.flag("enabled") { fail conflict("Choose an enabled monitor.") }
+    let p = checked_monitor_profile(template)?
+    p.interface_name = ""
+    EnrollmentPolicy {
+        profile:p,template_id:template.require("id")?,template_name:template.require("name")?,
+        template_version:template.read<u64>("version")?
+    }
+}
+
+priv struct EnrollmentIndex {
+    priv sites: Map<str,str> = Map.new()
+    priv codes: Set<str> = Set.new()
+    priv bindings: Set<str> = Set.new()
+}
+
+priv fn enrollment_index(t: Tx) -> EnrollmentIndex fails { Fault } {
+    let index = EnrollmentIndex {}
+    for site in t.all("site") {
+        let code = site.require("code")?
+        if index.sites.contains(code) { fail conflict("Site code is ambiguous.") }
+        index.sites.insert(code,site.require("id")?)
+    }
+    for monitor in t.all("monitor") {
+        let _ = index.codes.insert(monitor.require("code")?)
+    }
+    index
+}
+
+priv fn enrollment_target(t: Tx,mut index: EnrollmentIndex,line: EnrollmentLine,format: MonitorFormat)
+    -> EnrollmentTarget fails { Fault } {
+    let id = index.sites.get(line.site_code) ?? fail invalid("Check the site code.")
+    let site = require_site(t,id,.Administer)?
+    let b = checked_monitor_binding(t,MonitorBinding {
+        site_id:id.clone(),code:line.code.clone(),name:line.name.clone(),
+        resource_uri:line.resource_uri.clone(),source_actor:line.source_actor.clone()
+    })?
+    validate_interface(format,line.interface_name)?
+    if !index.codes.insert(b.code.clone()) { fail conflict("This monitor code is already in use.") }
+    let key = encode_parts([id,b.resource_uri.clone(),b.source_actor.clone(),line.interface_name.clone()])
+    if !index.bindings.insert(key) { fail conflict("This file repeats the same source at this site.") }
+    EnrollmentTarget {
+        binding:b,site_version:site.read<u64>("version")?,site_name:site.require("name")?,
+        site_code:line.site_code.clone(),submitted_uri:line.resource_uri.clone(),interface_name:line.interface_name.clone()
+    }
+}
+
+priv fn review_enrollment(t: Tx,q: Doc) -> EnrollmentReview fails { Fault } {
+    let keys = "template_id expected_version profile reason csv expected_count"
+    service_input(q,if t.op == .EnrollMonitors { "$keys review_token" } else { keys.clone() })?
+    let policy = enrollment_policy(t,q)?
+    let reason = directory_label(service_id_field(q,"reason")?)?
+    let csv_text = q.read<str>("csv")?
+    let lines = read_enrollment_sheet(csv_text)?
+    if q.read<u64>("expected_count")? != lines.len() { fail conflict("The number of targets differs from the expected count.") }
+    let index = enrollment_index(t)?
+    let targets: Vec<EnrollmentTarget> = []
+    for line in lines {
+        let target = enrollment_target(t,mut index,line,policy.profile.format) catch {
+            e => {
+                let text = "Target ${targets.len()+1}. ${e.message}"
+                if e.status == 400 { fail invalid(text) }
+                if e.status == 409 { fail conflict(text) }
+                fail e
+            }
+        }
+        targets.push(target)
+    }
+    EnrollmentReview { policy,targets,reason,csv_sha256:digest(csv_text) }
+}
