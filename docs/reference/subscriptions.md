@@ -50,7 +50,7 @@ Supply `site_id`, `subscription_id`, current contract `expected_version`, `occur
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` for `site_id`. Optional `subscription_id` and `billing_period` narrow the posted `charges`. Monthly and activation amounts appear in the bill.
+Requires `BILLING` for `site_id`. Optional `subscription_id` and `billing_period` narrow the posted `charges`. Monthly and activation amounts appear in the bill. Use the charge `id` to match a statement line's `source_id`. Only provider finance can read `external_charge_ref` or [meter receipts](finance.md#getmeterimport).
 
 ## ProposeBillingAdjustment
 
