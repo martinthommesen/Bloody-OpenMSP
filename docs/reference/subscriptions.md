@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Site rights](../sites.md) · [Sell and bill a subscription](../subscriptions.md)
 
-Use one active company per call. Every write requires an `idempotency_key`. Reuse the exact request after a lost reply. Each list supports [standard pagination](../reference.md#common-fields). Dates use whole-second RFC 3339 instants and each `billing_period` is a UTC calendar month written as `YYYY-MM`.
+Use one active company per call. Every write requires an `idempotency_key`. Reuse the exact request after a lost reply. Each list supports [standard pagination](../reference.md#common-fields). Dates use whole-second RFC 3339 instants and each `billing_period` is a UTC calendar month written as `YYYY-MM`. Creating or changing a subscription, posting a charge or approving an adjustment fails before saving if any affected [running total](../subscriptions.md#keep-a-month-billable) would exceed the signed 64-bit range.
 
 ## ConfigureSubscriptionPlan
 

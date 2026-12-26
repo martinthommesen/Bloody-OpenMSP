@@ -97,6 +97,14 @@ The currency determines the meaning of a minor unit. Supply amounts as integers 
 
 Intervals include the start and exclude the end. Monthly charges use each effective rate times quantity times active seconds divided by the UTC calendar month's exact seconds. Carry the fractional remainder between lines of one subscription and round its cumulative amount half up. Rounding each line independently can change the bill. Charge activation once at the first positive active interval, using its effective quantity and price. Renewal and resumption do not trigger another activation.
 
+## Keep a month billable
+
+Each site and currency has its own running total in integer minor units. Every line and every running total must fit from −9,223,372,036,854,775,808 through 9,223,372,036,854,775,807. Rates, quantities and adjustment magnitudes are nonnegative. Only an approved credit subtracts from the balance.
+
+OpenMSP checks a new subscription, change, manual charge, [meter file](meter-import.md) or adjustment approval before saving it. A sale late in a month may fit its first prorated bill and exceed the limit in the next full month. Reducing service can also lower a balance below the minimum when credits already apply.
+
+If a request exceeds this range, check the currency, unit scale, quantities and effective dates. A failed charge leaves the source reference available. A failed approval leaves the proposal open for rejection or a later decision. Each statement adds recurring and activation fees, then posted charges, then approved corrections in ascending source ID order within each group. A later credit cannot rescue an earlier out-of-range subtotal.
+
 ## Change or end service
 
 - The start is inclusive. Before it, the status is `PENDING`. Leave the end out for ongoing service. A fixed term expires at its exact end, including when previously suspended.
@@ -117,5 +125,7 @@ The preview digest identifies what was reviewed. The export hash covers the deli
 ## Verify or extend
 
 Start at [the dispatcher](../domains/subscriptions.blood). [Plans](../domains/subscriptions/plans.blood), [term history](../domains/subscriptions/history.blood), [changes](../domains/subscriptions/changes.blood), [posted charges](../domains/subscriptions/charges.blood), [adjustments](../domains/subscriptions/adjustments.blood), [pricing](../domains/subscriptions/rating.blood), [monthly closure](../domains/subscriptions/bills.blood) and [export](../domains/subscriptions/export.blood) each own one decision. The provider finance check is centralized in the dispatcher module. The [verification index](verification.md) lists the finite model bounds.
+
+[Charge checks](../domains/subscriptions/capacity.blood) and [contract forecasts](../domains/subscriptions/horizon.blood) share the statement pricing rules. The sum of peak rates, activation fees and absolute posted amounts gives a conservative upper bound. Only when this bound is too large does the forecast need to price individual months. It checks the month of each effective date and end, each following month, and each month with a posted charge or approved correction. Between those dates, an ordinary full month costs the same for every calendar length. The calculation covers complete UTC months supported by the time library.
 
 Run the [behavior tests](../tests/subscriptions/) with `blood test tests/subscriptions --engine native`. Run the [generated pricing property](../tests/billing_proration.blood) with `blood test tests/billing_proration.blood`.

@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderCapacityMoment { Approval, FirstDispatch, AfterLocal, AwaitingReceipt }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OrderCapacityCase {
+    priv moment: OrderCapacityMoment = .Approval
+    priv fits: bool = true
+    priv reopen: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OrderCapacityStep { Moment(OrderCapacityMoment), Fit, Reopen }
+
+/// One competing subscription with a 100-unit fee. At midnight the
+/// offered plan adds two times 1,599 monthly plus two times 100.
+priv fn reserve_order_balance(mut t: Tx,site: str,fits: bool) fails { Fault } {
+    t.who = commerce_reviewer()
+    let rate = if fits { MAX_INVOICE-3498 } else { MAX_INVOICE-3497 }
+    let plan = configured_plan(mut t,"standing","NOK",rate)?
+    let _ = sold_contract(mut t,subscription_order(site,plan,1,FEB_1,"standing"))?
+}
+
+priv fn approval_capacity(mut t: Tx,s: OrderCapacityCase) -> bool fails { Fault } {
+    let shop = storefront(mut t,true)?
+    let offer = storefront_publish(mut t,shop)?
+    reserve_order_balance(mut t,shop.site,s.fits)?
+    t.who = site_principal("buyer")
+    let row = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order")
+    if row.has("price") { return false }
+    t.who = site_principal("manager")
+    let order = storefront_view(mut t,row)?
+    let vote = storefront_decision(order,true)?
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    if s.fits {
+        let _ = scoped_call(mut t,"DecideSiteOrder",vote)?
+        return t.all("work_item").len() == 1
+    }
+    if !commerce_rejection(mut t,"DecideSiteOrder",vote,400) { return false }
+    let _ = scoped_call(mut t,"DecideSiteOrder",storefront_decision(order,false)?)?
+    t.all("work_item").is_empty() && storefront_view(mut t,row)?.text("status") == "REJECTED"
+}
+
+priv fn dispatch_capacity(mut t: Tx,s: OrderCapacityCase) -> bool fails { Fault } {
+    let dependent = s.moment == .AfterLocal
+    let pending = s.moment == .AwaitingReceipt
+    let sale = provider_sale(mut t,dependent)?
+    if dependent && provider_site_claim(mut t,sale)?.text("action") != "progress" { return false }
+    let grant = if pending { provider_site_claim(mut t,sale)? } else { Doc {} }
+    reserve_order_balance(mut t,sale.shop.site,s.fits)?
+    if s.reopen { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    if pending { provider_site_report(mut t,grant,"applied")? }
+    if s.fits {
+        if !pending {
+            let sent = provider_site_claim(mut t,sale)?
+            if sent.text("action") != "dispatch" { return false }
+            provider_site_report(mut t,sent,"applied")?
+        }
+        let _ = provider_site_claim(mut t,sale)?
+        t.who = commerce_reviewer()
+        let bill = quote_month(mut t,bill_period(sale.shop.site,"2026-02","NOK"))?
+        return t.all("commercial_subscription").len() == 2 && bill.num("total_minor") == MAX_INVOICE
+    }
+    let before = std.json.encode(t.data)
+    let blocked = try provider_site_claim(mut t,sale)
+    if !(blocked is .Err(e) && e.status == 400) || before != std.json.encode(t.data) { return false }
+    let _ = provider_site_cancel(mut t,sale)?
+    if pending {
+        let _ = provider_site_claim(mut t,sale)?
+        let reverse = provider_site_claim(mut t,sale)?
+        if reverse.child("payload").text("reverses") != grant.text("operation_id") { return false }
+        provider_site_report(mut t,reverse,"applied")?
+        let _ = provider_site_claim(mut t,sale)?
+    }
+    if dependent { let _ = provider_site_claim(mut t,sale)? }
+    t.who = site_principal("manager")
+    let current = storefront_view(mut t,sale.order)?
+    current.text("status") == "CANCELLED" && t.all("commercial_subscription").len() == 1 && t.all("order_lock").is_empty()
+}
+
+priv fn order_capacity_holds(s: OrderCapacityCase) -> bool fails { Fault } {
+    let t = finance_tx()
+    t.now = FEB_1
+    if s.moment == .Approval { return approval_capacity(mut t,s)? }
+    dispatch_capacity(mut t,s)?
+}
+
+@derive(Copy)
+priv struct OrderCapacityModel {}
+
+impl verify.Named<OrderCapacityStep> for OrderCapacityModel {
+    fn action_name(_m: Self,a: OrderCapacityStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<OrderCapacityCase,OrderCapacityStep> for OrderCapacityModel {
+    fn init(_m: Self,mut out: Vec<OrderCapacityCase>) { out.push(OrderCapacityCase {}) }
+    fn actions(_m: Self,_s: OrderCapacityCase,mut out: Vec<OrderCapacityStep>) {
+        for moment in OrderCapacityMoment.values() { out.push(.Moment(moment)) }
+        out.push(.Fit)
+        out.push(.Reopen)
+    }
+    fn step(_m: Self,s: OrderCapacityCase,a: OrderCapacityStep) -> Option<OrderCapacityCase> {
+        let next = s
+        match a {
+            .Moment(value) => next.moment = value
+            .Fit => next.fits = !s.fits
+            .Reopen => next.reopen = !s.reopen
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: OrderCapacityCase,mut errors: Vec<verify.FailureId>) {
+        if !(order_capacity_holds(s) ?? false) { errors.push(verify.FailureId.invariant("OrderCapacity",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: site order capacity blocks forward actions and preserves cancellation and provider evidence" {
+    let spec = verify.spec<OrderCapacityModel,OrderCapacityCase,OrderCapacityStep>(OrderCapacityModel {})
+    let run = spec.try_explore(.{name:"OrderCapacity",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}
