@@ -2,6 +2,8 @@
 
 Use Blood **0.0.23** for both the [application](../package.blood) and [agent tools](../.agents/skills/package.blood). The compiler and the optional `blood-dev` utility have separate version numbers. Both executables must come from the same release directory.
 
+For Apple Silicon or x64 Windows, follow [native contributor setup](development.md). The remaining steps use the Linux x86-64 archive and GNU tools.
+
 ## Install in a private directory
 
 Use a fresh Bash shell as the unprivileged build account on Linux x86-64. Install the [native prerequisites](transport.md#dependencies), curl 8.4 or newer, GNU coreutils, findutils, gzip and tar. Choose an absolute path on private storage with at least 1 GiB free for staging, plus room for the build cache. Each run creates an independent root. No step changes the default compiler or a previous installation.

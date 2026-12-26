@@ -1,0 +1,136 @@
+# Develop OpenMSP on your computer
+
+Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
+
+| Host | Prerequisites | Install Blood 0.0.23 |
+| --- | --- | --- |
+| Linux x86-64 | Clang 16+, OpenSSL 3.5 or later in the 3.x series, CLI and development headers | [Private Linux setup](toolchain.md) |
+| macOS on Apple Silicon | Xcode Command Line Tools with Clang 16+, Homebrew and OpenSSL 3 | [macOS setup](#macos) |
+| Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools and Windows SDK | [Windows setup](#windows) |
+
+[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. The releases target Apple Silicon and x86-64 Windows. We have no CI result for Intel Macs or native Windows on Arm.
+
+Use a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
+
+## macOS
+
+Open a Bash shell. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version`. Keep the Homebrew OpenSSL command and libraries together. The built-in TLS command may point to a different implementation.
+
+```bash
+set -euo pipefail
+umask 077
+test "$(uname -sm)" = "Darwin arm64" && test "$(id -u)" != 0
+unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
+export BLOOD_TOOLCHAIN_AUTO=0
+temp=${TMPDIR:-/tmp}
+root=$(mktemp -d "${temp%/}/openmsp.XXXXXXXX")
+archive=blood-0.0.23-macos-arm64.tar.gz
+(
+  cd "$root"
+  curl --disable --fail --show-error --silent --location --proto '=https' \
+    --connect-timeout 20 --max-time 240 --retry 2 --max-filesize 167772160 \
+    --output "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.23/$archive"
+  echo "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  $archive" | shasum -a 256 --check
+  expanded=$(gzip -dc "$archive" | head -c 301989889 | wc -c)
+  test "$expanded" -le 301989888
+  mkdir tools
+  tar -xzf "$archive" -C tools
+  bad=$(find -P tools \( ! -user "$(id -un)" -o ! \( -type d -o -type f \) \
+    -o \( -type f ! -links 1 \) -o -perm +077 \) -print)
+  test -z "$bad" && test -f tools/std-store/sysroot.k2 || exit 1
+  test -x tools/blood && test -x tools/blood-dev || exit 1
+)
+ssl=$(brew --prefix openssl@3)
+export PATH="$root/tools:$ssl/bin:$PATH"
+export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+test "$(command -v blood)" = "$root/tools/blood"
+test "$(command -v openssl)" = "$ssl/bin/openssl"
+blood --version
+openssl version
+```
+
+## Windows
+
+Install the **Desktop development with C++** workload, an x64 Windows SDK and LLVM with `clang.exe` and `lld-link.exe` on PATH. Install a full x64 [OpenSSL 3.x development build](https://wiki.openssl.org/index.php/Binaries) at version 3.5 or newer, including the CLI, DLLs and MSVC import libraries. The example recognizes `OpenSSL` and `OpenSSL-Win64` under Program Files. Set `$env:OPENSSL_ROOT_DIR` for a custom installation.
+
+Use PowerShell 7.4 or newer from the x64 developer environment. Check `clang --version` and `lld-link --version`. The archive includes `bdev.exe` alongside the compiler. Avoid running these steps as Administrator.
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Use an x64 host' }
+$env:BLOOD_TOOLCHAIN_AUTO = '0'
+$env:BLOOD_TOOLCHAIN = $null
+$env:BLOOD_STD_STORE = $null
+$tools = [IO.Directory]::CreateTempSubdirectory('openmsp-').FullName
+$owner = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$acl = Get-Acl -LiteralPath $tools
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($owner, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+Set-Acl -LiteralPath $tools -AclObject $acl
+$archive = Join-Path $tools 'blood-0.0.23-windows-x86_64.zip'
+$url = 'https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-windows-x86_64.zip'
+curl.exe --disable --fail --show-error --silent --location --proto '=https' --connect-timeout 20 --max-time 240 --retry 2 --max-filesize 167772160 --output $archive $url
+if ((Get-FileHash -Algorithm SHA256 -LiteralPath $archive).Hash -ne '5db3eb5c56217271f373b0000e5e6f8943a2eb22bf043af9d9da8aa95a2869dc') { throw 'Wrong Blood archive' }
+$zip = [IO.Compression.ZipFile]::OpenRead($archive)
+try {
+  if (($zip.Entries | Measure-Object Length -Sum).Sum -gt 288MB) { throw 'Oversized Blood release' }
+} finally { $zip.Dispose() }
+[IO.Compression.ZipFile]::ExtractToDirectory($archive, $tools)
+foreach ($part in 'bin\blood.exe','bin\bdev.exe','share\blood\std-store\sysroot.k2') {
+  if (!(Test-Path -LiteralPath (Join-Path $tools $part) -PathType Leaf)) { throw "Missing $part" }
+}
+$ssl = $env:OPENSSL_ROOT_DIR ?? "$env:ProgramFiles\OpenSSL"
+if (!(Test-Path -LiteralPath "$ssl\bin\openssl.exe")) { $ssl = "$env:ProgramFiles\OpenSSL-Win64" }
+$lib = "$ssl\lib\VC\x64\MD"
+if (!(Test-Path -LiteralPath "$lib\libssl.lib")) { $lib = "$ssl\lib" }
+foreach ($file in "$ssl\bin\openssl.exe","$lib\libcrypto.lib","$lib\libssl.lib") {
+  if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Install the full x64 OpenSSL development kit. Missing $file" }
+}
+$env:LIB = "$lib;$env:LIB"
+$env:PATH = "$tools\bin;$ssl\bin;$env:PATH"
+if ((Get-Command blood.exe).Source -ne "$tools\bin\blood.exe") { throw 'Unexpected Blood executable' }
+if ((Get-Command openssl.exe).Source -ne "$ssl\bin\openssl.exe") { throw 'Unexpected OpenSSL executable' }
+blood --version
+openssl version
+```
+
+## Build and test
+
+Run from the repository root. The small transport suite exercises the linked OpenSSL and the command-line tool with temporary ML-DSA identities. The [verification guide](verification.md) describes what the finite models cover.
+
+```sh
+blood pkg fetch
+blood test tests/state/tls.blood tests/transport tests/state/toolchain.blood --engine native
+blood check
+blood lint
+blood test tests/state --engine native
+blood test
+git diff --exit-code -- package.lock
+```
+
+On macOS or Linux, use `blood build --dev -o openmsp` then `./openmsp demo 3000`. On Windows, use `blood build --dev -o openmsp.exe` then `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Run `methods --json` in place of `demo 3000` for a command inventory.
+
+For the separate [skill package](../.agents/skills/package.blood), change to `.agents/skills`, run `blood pkg fetch`, `blood check`, `blood lint` and `blood test --engine native`. Build with `blood build --dev -o ../../bin/workflows` or `blood build --dev -o ..\..\bin\workflows.exe` after creating the repository's `bin` directory.
+
+## Try a private store in PowerShell
+
+Use the same shell as setup. PowerShell 7.4 preserves JSON arguments passed to a native executable. Keep the generated key private. The temporary database is disposable and losing the key makes it unreadable.
+
+```powershell
+$env:OPENMSP_SECRET = .\openmsp.exe generate-key
+$store = [IO.Directory]::CreateTempSubdirectory('openmsp-store-')
+$env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
+.\openmsp.exe call CreateTenant '{"slug":"acme","display_name":"Acme"}'
+.\openmsp.exe call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Test connectivity"}'
+.\openmsp.exe call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'
+```
+
+Other command examples use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME = 'value'` and pipe JSON to `ConvertFrom-Json` for property access. Use a separate scratch store per branch when changing the storage format.
+
+## Diagnose setup
+
+- If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.
+- If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the x64 import libraries and DLLs from one installation. Confirm `openssl version -a` selects a threaded OpenSSL 3.5+ in the 3.x series with its default provider.
+- A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.
+- To reuse these tools, retain the private directory printed by `command -v blood` or `(Get-Command blood).Source` and reapply the matching PATH and library settings. If the OS removes its temporary files, run the installation again.
