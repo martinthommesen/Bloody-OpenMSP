@@ -2,6 +2,8 @@
 
 Open **Operations → Monitoring** in a selected company. The [command guide](reference/performance.md) covers the same records. A provider owner, company administrator or operator can inspect technical measurements. An owner must select a company first. Only owners and administrators can change collection. A customer with site access sees the equipment summary on **Sites**.
 
+Open **Parallel runs** to [compare two monitoring streams](shadow-workspace.md) across a scheduled exercise. Operators can inspect the evidence, seal a report and take part in an independent review. Collection and alert handling continue throughout the exercise.
+
 ## Start a shift
 
 1. Open **Firing**. Follow a monitor name to see its site, resource, collector and current signals. Select **All sites** to clear a site filter. From a site, **View monitors** limits the list to that location.

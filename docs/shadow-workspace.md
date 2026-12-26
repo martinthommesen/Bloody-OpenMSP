@@ -1,0 +1,51 @@
+# Compare monitoring runs in the workspace
+
+Open **Monitoring → Parallel runs**. Use synthetic feeds in a disposable company. The workspace collects evidence and records a review. No action here changes production routing, promotes a monitor or disables alerts.
+
+## Plan one run
+
+1. A company administrator or provider owner chooses **Plan a comparison**, then an active site. Choose a monitor with a threshold. Enroll a [monitor](monitoring-workspace.md) first if the measurement is missing.
+2. Enter a short key for the service condition. Select the candidate measurement by name, metric and revision. Check the resource URI and source identity.
+3. Choose the reference for that condition. Both choices require separate worker identities and feeds.
+
+   | Choice | Use it to check | Verify separately |
+   | --- | --- | --- |
+   | A second enrolled monitor | Whether adapters such as IETF and OpenConfig agree on the same service condition | They use the same Blood evaluator. A shared implementation error could affect both. |
+   | Reported reference | Whether a separate producer’s reported transitions agree with the candidate | Collection independence, interpretation of measurements and trust in the external producer |
+
+   A reported reference requires the exact worker actor, stable external feed ID, positive revision and metric key. The worker must send a [reference observation](reference/shadow.md#recordshadowevidence) for each interval. The form neither connects to devices nor accepts credentials.
+
+4. Use **Add pair** to include another condition at the same site. Choose between 1 and 32 pairs. Every enrolled series needs the same cadence. Keep each worker and each feed on one side throughout the run. The [matching rules](shadow.md#choose-a-reference-for-each-entity) apply separately to each pair.
+5. Choose a UTC start, complete intervals, minimum duration and timing limits. Leave time to arrange both streams. Schedule a quiet period, an impairment and a recovery long enough for both alarm policies. At least three intervals are required. The total number of pairs multiplied by intervals cannot exceed 4,096.
+6. Review the bindings, then choose **Schedule comparison**. A conflicting reservation or a changed revision requires a fresh selection. Save the run link for the person sealing the result and the independent reviewer.
+
+## Follow the evidence
+
+Choose a run across all sites, narrow it by status or open the runs for a particular monitor. Received counts show which scheduled observations arrived. The sealed assessment determines how many intervals were usable. A late submission, duplicate or conflict can make a populated interval unusable.
+
+Open a condition for its timeline. Each row represents one scheduled interval, even when neither stream reported. Compare the observation and receipt times, signal and alarm notice. A missing reading cannot establish recovery. A baseline or counter reset is distinct from a healthy reading. Use the linked measurement revision to inspect retained history. The bounded history may expire before the sealed evidence.
+
+| Stage | Next action |
+| --- | --- |
+| Scheduled or observing | Watch the observation window. An administrator outside both streams may cancel before the end with a reason. Cancellation retains prior evidence and produces no verdict. |
+| Awaiting receipts | Let the receipt budget expire. No new observation interval begins here. |
+| Ready to seal | A staff member outside both streams chooses **Seal report**. A failed or incomplete comparison can still be sealed. |
+| Awaiting review | A different staff member who neither opened nor sealed the comparison and supplied neither stream inspects the results. |
+| Reviewed | Use the decision and evidence reference to trace the outcome. To retry, create a new comparison. |
+| Cancelled | Inspect the actor, time, reason and captured evidence. Start a new run to collect new evidence. |
+
+## Review a report
+
+Inspect every condition and its reference mode. Check coverage, false positives, missed impairments, clock skew, matched transitions and maximum detection and recovery delay. Missing or unreliable evidence takes precedence over a performance comparison. A passed assessment still describes only the specific scheduled exercise.
+
+A reviewer may **Confirm** a passed report while all original bindings remain current. Use **Investigate** to record follow-up for any result. A changed monitor, suspended site or resumed collection epoch can prevent confirmation after sealing. The original report stays intact.
+
+Record a reason and an evidence reference such as `review/42`. The reference must start with an ASCII letter or digit. It may contain letters, digits, slash, period, underscore and hyphen, up to 160 bytes. No link is opened.
+
+## Verify a change
+
+Use the [native comparison rules](shadow.md#verify-the-rules), [workspace scenarios](../tests/workspace/parallel/) and [state checks](../tests/state/parallel/). Run the focused suites from the package root.
+
+```console
+BLOOD_NO_VERDICT_CACHE=1 blood test tests/workspace/parallel tests/state/parallel tests/shadow tests/state/shadow --engine native
+```
