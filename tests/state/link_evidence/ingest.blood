@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LinkReportModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkSourceEvent { Live, WrongActor, WrongRole, Future, ChangedBytes, TooOld, ForeignTenant, SameSample, Revision, StaleObserver, UnknownSource, ChangedAccount }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LinkReportCase {
+    priv change: LinkSourceEvent = .Live
+    priv suspended: bool = false
+    priv restarted: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkReportStep { Suspended, Restarted, Edit(LinkSourceEvent) }
+
+impl verify.Named<LinkReportStep> for LinkReportModel {
+    fn action_name(_m: Self,a: LinkReportStep) -> str { std.text.show(a) }
+}
+
+priv fn source_scope_holds(s: LinkReportCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let north = link_observer(mut t,site,"north")?
+    let _ = report_port(mut t,north,"south")?
+    let q = link_document(north,if s.change == .ChangedBytes { "west" } else { "south" })?
+    let who = Principal { role:.Worker,tenant:"acme",actor:"collector-north" }
+    q.number("observed_at",t.now)
+    t.now += 5
+    if !(s.change is .SameSample | .ChangedBytes) { q.number("observed_at",t.now) }
+    match s.change {
+        .Live | .SameSample | .ChangedBytes => {}
+        .WrongActor => who.actor = "other"
+        .WrongRole => who.role = .Admin
+        .Future => q.number("observed_at",t.now+1)
+        .TooOld => t.now += 180
+        .ForeignTenant => who.tenant = "other"
+        .Revision => q.number("expected_version",2)
+        .UnknownSource => q.set("source_id","missing")
+        .ChangedAccount => {
+            let edit = field("source_id",north.require("id")?)
+            edit.number("expected_version",1)
+            edit.number("resource_version",1)
+            edit.set("reason","Collector rotation")
+            edit.set("source_actor","other")
+            let _ = scoped_call(mut t,"UpdateLinkSource",edit)?
+        }
+        .StaleObserver => {
+            let resource = t.get("service_resource",north.require("resource_id")?)?
+            let edit = map_edit(resource)?
+            edit.set("name","Updated")
+            let _ = scoped_call(mut t,"UpdateServiceResource",edit)?
+        }
+    }
+    if s.suspended { map_suspend(mut t,site,true)? }
+    if s.restarted { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("restart") }
+    t.who = who
+    let initial = std.json.encode(t.data)
+    let result = try commit_test(mut t,.RecordLinkSnapshot,q)
+    if !s.suspended && s.change == .Live { return result.is_ok() && t.all("link_snapshot").len() == 2 }
+    if initial != std.json.encode(t.data) { return false }
+    if !s.suspended && s.change == .SameSample {
+        let .Ok(reply) = result else { return false }
+        return reply.flag("duplicate")
+    }
+    result.is_err()
+}
+
+impl verify.Model<LinkReportCase,LinkReportStep> for LinkReportModel {
+    fn init(_m: Self,mut out: Vec<LinkReportCase>) { out.push(LinkReportCase {}) }
+    fn actions(_m: Self,_s: LinkReportCase,mut out: Vec<LinkReportStep>) {
+        out.push(.Suspended)
+        out.push(.Restarted)
+        for change in LinkSourceEvent.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: LinkReportCase,a: LinkReportStep) -> Option<LinkReportCase> {
+        let next = s
+        match a {
+            .Suspended => next.suspended = !s.suspended
+            .Restarted => next.restarted = !s.restarted
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LinkReportCase,mut errors: Vec<verify.FailureId>) {
+        if !(source_scope_holds(s) ?? false) { errors.push(verify.FailureId.invariant("LinkReport",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: each report requires a matching actor, active site, current source and unique measurement time" {
+    let spec = verify.spec<LinkReportModel,LinkReportCase,LinkReportStep>(LinkReportModel {})
+    let run = spec.try_explore(.{ name:"LinkReport",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}
