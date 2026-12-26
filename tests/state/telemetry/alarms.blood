@@ -1,0 +1,111 @@
+namespace openmsp.telemetry
+
+@derive(Copy)
+priv struct AlarmModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Band { Trigger, Middle, Clear, Absent, Gap }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmCase {
+    priv first: Band = .Trigger
+    priv second: Band = .Trigger
+    priv third: Band = .Trigger
+    priv low: bool = false
+    priv active: bool = false
+    priv double: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmStep { First(Band), Second(Band), Third(Band), Direction, Alarm, Length }
+
+impl verify.Named<AlarmStep> for AlarmModel {
+    fn action_name(_m: Self,a: AlarmStep) -> str { std.text.show(a) }
+}
+
+/// The oracle knows only bands and whether a second confirmation is due.
+/// Production classifies integer samples and owns all retained state.
+priv fn alarm_trace(s: AlarmCase) -> bool fails { Problem } {
+    let count: u64 = if s.double { 2 } else { 1 }
+    let rule = Threshold {
+        direction:if s.low { .Low } else { .High },trigger:if s.low { 80 } else { 100 },
+        clear:if s.low { 100 } else { 80 },fire_after:count,clear_after:count
+    }
+    let series = start(Policy { kind:.Gauge,stale_after_secs:4,history_limit:2,threshold:.Some(rule) })?
+    if s.active {
+        for at in 0..count { let _ = observe_value(mut series,at,rule.trigger)? }
+    }
+    let active = s.active
+    let pending = false
+    let at = 1u64
+    for input in [s.first,s.second,s.third] {
+        at += if input == .Gap { 4 } else { 1 }
+        let value = match input {
+            .Trigger => rule.trigger
+            .Middle => 90
+            .Clear => rule.clear
+            .Absent => 0
+            .Gap => if active { rule.clear } else { rule.trigger }
+        }
+        let sample = if input == .Absent { Sample { observed_at:at } } else { observed(at,value) }
+        let current = observe(mut series,sample,at)?
+        let crossing = match input {
+            .Trigger => !active
+            .Clear => active
+            .Middle | .Absent => false
+            .Gap => { pending = false; true }
+        }
+        let expected = Transition.Unchanged
+        if crossing && (!s.double || pending) {
+            active = !active
+            expected = if active { .Raised } else { .Cleared }
+            pending = false
+        } else { pending = crossing }
+        let row = current.status
+        if current.transition != expected || row.active != active || row.streak != (if pending { 1 } else { 0 }) { return false }
+        if row.quality != (if input == .Absent { .Absent } else { .Current }) { return false }
+        if status(series,at)? != row { return false }
+    }
+    let restored = std.json.decode<Series>(std.json.encode(series)) ?? return false
+    let old = status(restored,at+4)?
+    restored.history.len() == 2 && restored.truncated && old.quality == .Stale && old.active == active &&
+        old.streak == 0 && old.reading.is_none()
+}
+
+impl verify.Model<AlarmCase,AlarmStep> for AlarmModel {
+    fn init(_m: Self,mut out: Vec<AlarmCase>) { out.push(AlarmCase {}) }
+    fn actions(_m: Self,_s: AlarmCase,mut out: Vec<AlarmStep>) {
+        out.push(.Direction)
+        out.push(.Alarm)
+        out.push(.Length)
+        for band in Band.values() {
+            out.push(.First(band))
+            out.push(.Second(band))
+            out.push(.Third(band))
+        }
+    }
+    fn step(_m: Self,s: AlarmCase,a: AlarmStep) -> Option<AlarmCase> {
+        let next = s
+        match a {
+            .First(b) => next.first = b
+            .Second(b) => next.second = b
+            .Third(b) => next.third = b
+            .Direction => next.low = !s.low
+            .Alarm => next.active = !s.active
+            .Length => next.double = !s.double
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmCase,mut errors: Vec<verify.FailureId>) {
+        if !(alarm_trace(s) ?? false) {
+            errors.push(verify.FailureId.invariant("alarm confirmation",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: high and low alarm hysteresis survives every three-report sequence, restart and loss of signal" {
+    let spec = verify.spec<AlarmModel,AlarmCase,AlarmStep>(AlarmModel {})
+    let run = spec.try_explore(.{ name:"TelemetryAlarms",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 1000 && run.space.generated_edges() == 18000
+}

@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ReadingInput {
+    priv value: Option<u64> = .None
+    priv discontinuity_ns: Option<u64> = .None
+}
+
+priv fn declared_observations(q: Doc,p: MonitorProfile,at: u64) -> Vec<openmsp.telemetry.Sample> fails { Fault } {
+    if q.has("snapshot") { fail invalid("expected declared values") }
+    let values = q.read<Doc>("values")?
+    if values.fields.len() != p.measures.len() { fail invalid("supply every configured metric once") }
+    let samples: Vec<openmsp.telemetry.Sample> = []
+    for m in p.measures {
+        let sample = values.read<ReadingInput>(m.key)?
+        samples.push(openmsp.telemetry.Sample { observed_at:at,value:sample.value,discontinuity_ns:sample.discontinuity_ns })
+    }
+    samples
+}
+
+priv fn measured_values(q: Doc,p: MonitorProfile) -> Vec<openmsp.telemetry.Sample> fails { Fault } {
+    let at = q.read<u64>("observed_at")?
+    let format = match p.format {
+        .Declared => return declared_observations(q,p,at)?
+        .Ietf => openmsp.telemetry.Format.Ietf
+        .OpenConfig => openmsp.telemetry.Format.OpenConfig
+    }
+    if q.has("values") { fail invalid("expected an interface snapshot") }
+    let payload = q.read<Doc>("snapshot")?.ordered()
+    let points = openmsp.telemetry.read_interface(format,payload,p.interface_name,at) ?? fail invalid("invalid interface observation")
+    let chosen: Vec<openmsp.telemetry.Sample> = []
+    for m in p.measures {
+        let key = m.metric ?? fail conflict("missing metric selector")
+        for point in points {
+            if key == point.metric { chosen.push(point.sample) }
+        }
+    }
+    if chosen.len() != p.measures.len() { fail conflict("missing configured metric") }
+    chosen
+}
+
+priv fn sample_error(e: openmsp.telemetry.Problem) -> Fault {
+    match e {
+        .Conflict | .OutOfOrder | .Stale | .Future => conflict("conflicting, stale or out-of-order observation")
+        .InvalidSample | .InvalidPayload | .MissingInterface | .InvalidWindow | .InvalidPolicy => invalid("invalid performance sample")
+        .Clock | .InvalidState => conflict("monitoring history needs review")
+    }
+}
+
+priv fn save_snapshot(mut t: Tx,monitor: Doc,p: MonitorProfile,q: Doc) -> Doc fails { Fault } {
+    let id = monitor.require("id")?
+    let site = t.get("site",monitor.require("site_id")?)?
+    let resumed = site.time("resumed_at")?
+    let at = q.read<u64>("observed_at")?
+    if at < monitor.time("updated_at")? || (site.has("resumed_at") && at <= resumed) {
+        fail conflict("observation predates the active collection window")
+    }
+    let samples = measured_values(q,p)?
+    let raised: u64 = 0
+    let cleared: u64 = 0
+    let duplicates: u64 = 0
+    for i in 0..samples.len() {
+        let measure = p.measures[i]
+        let sid = stream_id(id,monitor.num("version"),measure.key)
+        let row = t.get("series",sid)?
+        let state = row.read<openmsp.telemetry.Series>("state")?
+        let sample = samples[i]
+        sample.collection_epoch = resumed
+        let update = openmsp.telemetry.observe(mut state,sample,t.now) catch { e => fail sample_error(e) }
+        if update.transition == .Duplicate { duplicates += 1; continue }
+        row.put("state",state)
+        let _ = t.save("series",sid,row)
+        match update.transition {
+            .Raised => {
+                open_metric_alert(mut t,monitor,measure,update.status)?
+                raised += 1
+            }
+            .Cleared => {
+                recover_metric_alert(mut t,monitor,measure,update.status)?
+                cleared += 1
+            }
+            .Unchanged | .Duplicate => {}
+        }
+    }
+    if duplicates > 0 && duplicates != samples.len() { fail conflict("incomplete snapshot replay") }
+    let out = field("monitor_id",id)
+    out.number("raised",raised)
+    out.number("cleared",cleared)
+    out.number("samples",samples.len()-duplicates)
+    out.toggle("duplicate",duplicates > 0)
+    out
+}
+
+priv fn record_snapshot(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"monitor_id expected_version observed_at snapshot values")?
+    let monitor = t.get("monitor",q.require("monitor_id")?) ?? fail denied()
+    if monitor.text("source_actor") != t.who.actor { fail denied() }
+    service_revision(monitor,q)?
+    let profile = monitor.read<MonitorProfile>("profile")?
+    if !monitor.flag("enabled") || profile.channel != .Push || !active_monitor_site(t,monitor)? { fail denied() }
+    save_snapshot(mut t,monitor,profile,q)?
+}
+
+priv fn active_monitor_site(t: Tx,monitor: Doc) -> bool fails { Fault } {
+    t.get("site",monitor.require("site_id")?)?.read<SiteStatus>("status")? == .Active
+}
