@@ -1,0 +1,128 @@
+namespace openmsp
+
+priv fn customer_recovery(branch: SupportedSite,case_id: str,completed: bool)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let q = field("case_id",case_id)
+    let detail = lab_customer(branch,.GetServiceCase,q)?
+    assert (detail.child("case").text("lifecycle_state") == "RESOLVED") == completed
+    assert !detail.ordered().contains("work_item_id") && !detail.ordered().contains("supplier")
+    let clocks = detail.items("deadlines")
+    assert clocks.len() == 2
+    let resolution = false
+    for clock in clocks {
+        if clock.text("metric_kind") == "resolution" {
+            resolution = true
+            assert clock.has("completed_at") == completed
+        }
+    }
+    assert resolution
+    q.set("site_id",branch.site)
+    let work = prepare_sample(branch.company,.GetServiceCase,q)?.child("case").require("work_item_id")?
+    let duties = prepare_sample(branch.company,.GetWorkAgreement,field("work_item_id",work))?
+    let supplier = duties.items("supplier")
+    assert supplier.len() == 2
+    for duty in supplier { assert duty.text("state") == "OPEN" }
+}
+
+priv fn coordinate_lab_outage(lab: ServiceLab)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let outages = prepare_sample(lab.carrier,.ListSharedOutages,Doc {})?.items("outages")
+    assert outages.len() == 1
+    let input = field("outage_id",outages[0].require("id")?)
+    let detail = prepare_sample(lab.carrier,.GetSharedOutage,input)?
+    let recipients = detail.items("recipients")
+    assert recipients.len() == 2
+    for connection in recipients {
+        assert connection.flag("connected") && !connection.has("inlet_id") && !connection.has("work_item_id")
+    }
+    input.number("expected_version",outages[0].read<u64>("version")?)
+    input.number("coordination_version",0)
+    input.set("reason","Coordinate loss of fibre")
+    input.set("evidence_reference","carrier/31")
+    let assigned = prepare_sample(lab.carrier,.ClaimSharedOutage,input)?
+    assert assigned.child("coordination").text("phase") == "INVESTIGATING"
+    input.number("coordination_version",1)
+    input.set("phase","ESCALATED")
+    let action = prepare_sample(lab.carrier,.UpdateSharedOutage,input)?
+    assert action.child("coordination").text("phase") == "ESCALATED"
+}
+
+priv fn revoke_lab_access(branch: SupportedSite,ack: Doc)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let grants = prepare_sample(branch.company,.ListSiteAccess,Doc {})?.items("grants")
+    assert grants.len() == 1
+    let revoke = field("grant_id",grants[0].require("id")?)
+    revoke.number("expected_version",grants[0].read<u64>("version")?)
+    revoke.set("reason","Manager transferred to another site")
+    let _ = prepare_sample(branch.company,.RevokeSiteAccess,revoke)?
+    assert (try lab_customer(branch,.ListServiceNotices)).is_err()
+    assert (try lab_customer(branch,.ListServiceCases)).is_err()
+    assert (try lab_customer(branch,.AcknowledgeServiceNotice,ack)).is_err()
+}
+
+test "one carrier incident has two customers, one protected service and one verified recovery" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(390)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let lab = carrier_lab()?
+        let warehouse = lab_site(lab,lab.network,.Requester)?
+        let cold = lab_site(lab,lab.facilities,.Manager)?
+        let remote = training_site(lab.facilities,"hill","Hill depot",[cold.team_department.clone()])?
+        let power = training_monitor(lab.facilities,remote,"power","Power",.Power)?
+        let _ = cooled_delivery(lab.facilities,remote,"supply","Cooler power",power)?
+        std.sim.ClockCtrl.advance(60000000000)
+        training_sample(lab.carrier,lab.fibre,true)?
+        training_sample(lab.network,warehouse.signal,true)?
+        training_sample(lab.facilities,cold.signal,true)?
+        training_sample(lab.facilities,power,true)?
+        grant_lab_support(warehouse,.Requester)?
+        grant_lab_support(cold,.Manager)?
+        let visible = train_as(lab.facilities,cold.customer,.ListSites,Doc {})?.items("sites")
+        assert visible.len() == 1 && visible[0].text("id") == cold.site
+        assert (try train_as(lab.facilities,cold.customer,.ListServiceNotices,field("site_id",remote))).is_err()
+        assert (try train_as(lab.facilities,warehouse.customer,.GetSite,field("site_id",cold.site))).is_err()
+
+        std.sim.ClockCtrl.advance(60000000000)
+        training_sample(lab.carrier,lab.fibre,false)?
+        let _ = lab_assessment(warehouse,"loss")?
+        let first = lab_assessment(cold,"loss")?
+        assert first.ordered() == lab_assessment(cold,"loss")?.ordered()
+        coordinate_lab_outage(lab)?
+        let _ = lab_assessment(cold,"still-down")?
+        assert lab_customer(warehouse,.ListServiceCases)?.items("cases").is_empty()
+        assert lab_customer(warehouse,.ListServiceNotices)?.items("notices").is_empty()
+        let cases = lab_customer(cold,.ListServiceCases)?.items("cases")
+        let alerts = lab_customer(cold,.ListServiceNotices)?.items("notices")
+        assert cases.len() == 1 && alerts.len() == 1 && alerts[0].text("kind") == "OUTAGE"
+        let incident = cases[0].require("id")?
+        customer_recovery(cold,incident,false)?
+        let ack = field("notice_id",alerts[0].require("id")?)
+        let _ = lab_customer(cold,.AcknowledgeServiceNotice,ack)?
+        for private in [lab.fibre.id.clone(),lab.circuit.text("id"),warehouse.inlet.clone(),"Private aggregator","Northstar"] {
+            assert !alerts[0].ordered().contains(private) && !cases[0].ordered().contains(private)
+        }
+
+        std.sim.ClockCtrl.advance(60000000000)
+        training_sample(lab.carrier,lab.fibre,true)?
+        let _ = lab_assessment(cold,"fibre-only")?
+        customer_recovery(cold,incident,false)?
+        training_sample(lab.facilities,cold.signal,true)?
+        training_sample(lab.network,warehouse.signal,true)?
+        std.sim.ClockCtrl.advance(120000000000)
+        let _ = lab_assessment(cold,"elapsed-only")?
+        customer_recovery(cold,incident,false)?
+        training_sample(lab.carrier,lab.fibre,true)?
+        training_sample(lab.facilities,cold.signal,true)?
+        let _ = lab_assessment(cold,"confirmed")?
+        customer_recovery(cold,incident,true)?
+        let restored = lab_customer(cold,.ListServiceNotices)?.items("notices")
+        assert restored.len() == 2 && restored[0].text("kind") == "RESTORED"
+        let outages = prepare_sample(lab.carrier,.ListSharedOutages,Doc {})?.items("outages")
+        assert outages.len() == 1 && outages[0].text("status") == "RECOVERED"
+        revoke_lab_access(cold,ack)?
+        for company in [lab.carrier.clone(),lab.network.clone(),lab.facilities.clone()] {
+            let audit = prepare_sample(company,.VerifyAuditChain,Doc {})?
+            assert audit.flag("chain_intact") && audit.num("verified_entry_count") > 5
+        }
+    }
+}
