@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md)
 
-See [Respond to a confirmed impact](../assurance.md) for the policy, operator decisions and recovery checks. Every write needs a fresh idempotency key. Retry the same input with its original key.
+See [Report a service problem](../support.md) for private support requests and [Respond to a confirmed impact](../assurance.md) for the policy, operator decisions and recovery checks. Every write needs a fresh idempotency key. Retry the same input with its original key.
 
 ## SetServiceActionPolicy
 
@@ -32,13 +32,13 @@ Supply `impact_id` and optional `page`. Returns the latest `action`, the newest 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply an active `site_id` with view and support rights. Optionally filter by `service_id` or continue with `page`. Returns `cases` with the customer reference, service label, initial impact, status and dates.
+Supply an active `site_id` with view and support rights. Optionally filter by `service_id` or continue with `page`. Returns `cases` with origin, reference, service label, initial impact or subject, status and dates. Private reports are limited to the reporter in their original role and authorized provider staff. Visibility applies before pagination.
 
 ## GetServiceCase
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `site_id` and the public `case_id` from `ListServiceCases`. Requires site view and support. Returns `case` and the customer’s `deadlines`. Internal work, resource paths and supplier clocks stay private.
+Supply `site_id` and a visible `case_id` from `ListServiceCases`. Requires site view and support. Returns `case`, customer `deadlines` and `messages` newest first. Continue with `page`. Provider staff also see `work_item_id`, `work_version` and any resolution evidence. Resource paths and supplier clocks stay private.
 
 ## ListServiceNotices
 
@@ -51,3 +51,21 @@ Supply an active `site_id` with view rights. Optionally filter by `service_id` o
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 Supply `site_id` and `notice_id`. Requires current site view access, including on replay. The first acknowledgement for this actor and role fixes `acknowledged_at`. No other reader’s inbox changes.
+
+## RequestServiceSupport
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site_id`, `service_id`, `service_version`, `duty`, a single-line `subject` and a plain-text `message` (1 to 4,000 bytes after trimming). Optionally include a visible `related_case_id` on this service. Requires current sign-off, eligible support terms and an active purchase if previously linked. Returns a private `case` reference and version.
+
+## PostServiceCaseMessage
+
+Write · Access `any` · Scope `tenant` · Retry `require_key`
+
+An authorized reporter or provider team member supplies `site_id`, `case_id`, `expected_version` and `message`. The first provider reply starts work. A reporter reply resumes a wait for customer information. Returns the updated case reference. Use a related request for a closed case or a monitoring incident.
+
+## ResolveReportedCase
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Owners, administrators and operators send `site_id`, `case_id`, `expected_version`, `expected_work_version` and the resolution `message` for the customer. Record internal `reason` and `evidence_reference` separately. Both versions must still match. Closes the conversation and resolves the provider incident in one transaction. The supplier commitment continues independently.
