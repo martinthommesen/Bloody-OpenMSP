@@ -1,0 +1,104 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MonitorSweepModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SweepChange { Healthy, Refusal, Malformed, Repeated, WrongLease, WrongActor, Expired, BadRevision, Future, DuplicateMonitor }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MonitorSweepCase {
+    priv change: SweepChange = .Healthy
+    priv restart: bool = false
+    priv reverse: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MonitorSweepStep { Restart, Reverse, Edit(SweepChange) }
+
+impl verify.Named<MonitorSweepStep> for MonitorSweepModel {
+    fn action_name(_m: Self,a: MonitorSweepStep) -> str { std.text.show(a) }
+}
+
+priv fn sweep_invariant(s: MonitorSweepCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","site")?
+    let a = poll_monitor(mut t,site,"east")?
+    let b = poll_monitor(mut t,site,"west")?
+    let ids: Vec<str> = [a.clone(),b.clone()]
+    let tasks = sweep_tasks(mut t,ids)?
+    if tasks.len() != 2 { return false }
+    let one = monitor_finish(t,tasks[0],true)?
+    let two = monitor_finish(t,tasks[1],true)?
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    match s.change {
+        .WrongLease => two.set("lease",tasks[0].require("lease")?)
+        .BadRevision => two.number("expected_version",2)
+        .Future => two.number("observed_at",t.now+1)
+        .Malformed => two.put("values",Doc {})
+        .Expired => t.now += 45
+        .DuplicateMonitor => two.set("monitor_id",a)
+        .Repeated => { let _ = polling_worker(mut t,"ReportMonitorPoll",two)? }
+        .Refusal => {
+            two = two.only("monitor_id expected_version lease")
+            two.set("failure","REFUSED")
+        }
+        .WrongActor | .Healthy => {}
+    }
+    let before = std.json.encode(t.data)
+    let reports: Vec<Doc> = [one,two]
+    if s.reverse { reports.reverse() }
+    let actor = if s.change == .WrongActor { "different" } else { "source-1" }
+    let reply = try sweep_results(mut t,reports,actor)
+    if s.change == .DuplicateMonitor { return reply.is_err() && before == std.json.encode(t.data) }
+    let .Ok(rows) = reply else { return false }
+    if rows.len() != 2 { return false }
+    let both_denied = s.change is .Expired | .WrongActor
+    if both_denied && before != std.json.encode(t.data) { return false }
+    let second = match s.change {
+        .Healthy => "COLLECTED"
+        .Malformed | .Refusal | .Future => "FAILED"
+        _ => "DENIED"
+    }
+    for i in 0..2 {
+        let row = rows[i]
+        if row.text("monitor_id") != reports[i].text("monitor_id") || row.ordered().contains("lease") { return false }
+        let expected = if row.text("monitor_id") == b { second.clone() } else if both_denied { "DENIED" } else { "COLLECTED" }
+        if row.text("outcome") != expected { return false }
+    }
+    let prior = t.seq()
+    let again = sweep_results(mut t,reports,actor)?
+    for row in again { if row.text("outcome") != "DENIED" { return false } }
+    let east = monitor_series(t,t.get("monitor",a)?,"ready")?
+    let west = monitor_series(t,t.get("monitor",b)?,"ready")?
+    prior == t.seq() && east.history.is_empty() == both_denied && west.history.is_empty() == !(s.change is .Healthy | .Repeated) &&
+        verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<MonitorSweepCase,MonitorSweepStep> for MonitorSweepModel {
+    fn init(_m: Self,mut out: Vec<MonitorSweepCase>) { out.push(MonitorSweepCase {}) }
+    fn actions(_m: Self,_s: MonitorSweepCase,mut out: Vec<MonitorSweepStep>) {
+        out.push(.Restart)
+        out.push(.Reverse)
+        for change in SweepChange.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: MonitorSweepCase,a: MonitorSweepStep) -> Option<MonitorSweepCase> {
+        let next = s
+        match a {
+            .Restart => next.restart = !s.restart
+            .Reverse => next.reverse = !s.reverse
+            .Edit(value) => next.change = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MonitorSweepCase,mut errors: Vec<verify.FailureId>) {
+        if !(sweep_invariant(s) ?? false) { errors.push(verify.FailureId.invariant("MonitorSweep",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: separate poll outcomes cannot spend another lease or refresh rejected observations" {
+    let spec = verify.spec<MonitorSweepModel,MonitorSweepCase,MonitorSweepStep>(MonitorSweepModel {})
+    let run = spec.try_explore(.{ name:"MonitorSweep",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 40 && run.space.generated_edges() == 480
+}
