@@ -1,0 +1,65 @@
+# Observed connections
+
+[Command reference](../reference.md) · [Access and retries](../commands.md)
+
+Compare [observed connections](../observed-links.md) within one company. Each observer belongs to an existing resource at an active site. A reported identifier cannot grant access or create inventory.
+
+## RegisterLinkSource
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Send `site_id`, `resource_id`, `resource_version`, `source_actor`, `profile` and `stale_after_secs` in the range 1–2,592,000. Only the named actor with the worker role in this company can report. A resource and device identity can each have one enrollment. Returns `source`.
+
+## UpdateLinkSource
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Send `source_id`, `expected_version`, `resource_version` and `reason`. Change `enabled`, `source_actor`, `profile` or `stale_after_secs`, or confirm a new resource revision. Withdraw expected links before replacing the device identity. Returns `source`. A new revision requires a fresh report.
+
+## GetLinkSource
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `source_id`. Returns `source` with the current resource name and revision, the latest submission header if any and `collecting`. The last field describes binding eligibility. Check the latest evidence separately for freshness.
+
+## ListLinkSources
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Optionally supply `site_id` and `page`. Returns `sources` at active sites, including disabled observers and bindings that need revision.
+
+## RecordLinkSnapshot
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Send `source_id`, `expected_version`, `observed_at` as Unix seconds and `snapshot_json` as the original text. Omit an idempotency key. Returns `snapshot` and `duplicate`. A repeat of the latest fresh document at the same time and source revision makes no write. Conflicting or older observations fail. [Prepare an observation](../observed-links.md#choose-a-format).
+
+## GetLinkSnapshot
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `source_id` and `sequence`. Returns `snapshot` including normalized `device` and `readings`. A sequence that has left the eight-snapshot history returns 404.
+
+## ListLinkHistory
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Supply `source_id` and optionally `page`. Returns the eight most recent `snapshots` in descending sequence. These headers identify the source revision, observation time, receipt time, worker, document hash and report count.
+
+## GetObservedTopology
+
+Read · Access `operations` · Scope `tenant` · Retry `read_only`
+
+Optionally supply `site_id`, `resource_id`, `condition`, `expected` and `page`. Returns `links`, `as_of` in Unix seconds and a `summary` for the filtered set before pagination. Conditions are [evidence states](../observed-links.md#interpret-a-comparison). Zero counts can be absent. A retrievable `review_token` allows submission for review, subject to fresh checks.
+
+## AcceptObservedLink
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Copy `connection` and `review_token` from a corroborated result. Send its `as_of` as `reviewed_at`, plus `reason` and `evidence_reference`. Requires the same actor and role within 15 minutes, both current observations and no other expected connection at either port. Returns `link`. It makes no service or network change.
+
+## WithdrawExpectedLink
+
+Write · Access `operations` · Scope `tenant` · Retry `require_key`
+
+Supply `link_id`, `expected_version`, `reason` and `evidence_reference`. Returns `link` with `expected` false. Current readings still appear in the comparison. Withdrawals need access to both sites and do not depend on current readings.
