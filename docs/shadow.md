@@ -139,6 +139,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
+| ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
 | ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
