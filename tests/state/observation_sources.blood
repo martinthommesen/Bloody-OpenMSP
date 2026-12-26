@@ -21,6 +21,136 @@ impl verify.Named<ObservationSourcesStep> for ObservationSourcesModel {
     fn action_name(_m: Self,a: ObservationSourcesStep) -> str { std.text.show(a) }
 }
 
+priv fn service_path(left: bool,right: bool,reversed: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let start = evidence_node("db","RESOURCE")
+    let a = evidence_node("left","RESOURCE")
+    let b = evidence_node("right","RESOURCE")
+    let service = evidence_node("app","CUSTOMER_FACING_SERVICE")
+    let edges: Vec<Doc> = [evidence_edge(a,"DEPENDS_ON",start,if left { 1 } else { 60 }),
+        evidence_edge(b,"DEPENDS_ON",start,if right { 1 } else { 60 }),
+        evidence_edge(service,"DEPENDS_ON",a),evidence_edge(service,"DEPENDS_ON",b)]
+    let retired = edges[0].clone()
+    if reversed { edges.reverse() }
+    record_incident_context(mut t,[start,a,b,service])?
+    record_incident_context(mut t,edges)?
+    t.now += 1
+    let q = field<Vec<str>>("target_sid_uris",["db"])
+    let report = commit_test(mut t,.GetBlastRadius,q)?
+    let hits = report.items("authorized_impacted_services")
+    if report.read<bool>("target_is_stale")? || hits.len() != 1 || hits[0].text("cfs_uri") != "app" ||
+        hits[0].num("min_hop_distance") != 2 || hits[0].read<bool>("has_stale_topology_hop")? != (left || right) { return false }
+    retired.set("assertion_kind","EDGE_RETIRE")
+    record_incident_context(mut t,[retired])?
+    let remaining = commit_test(mut t,.GetBlastRadius,q)?.items("authorized_impacted_services")
+    remaining.len() == 1 && remaining[0].num("min_hop_distance") == 2 && remaining[0].read<bool>("has_stale_topology_hop")? == right
+}
+
+priv fn observed_link(mut t: Tx,binding: str,edge: Doc) fails { Fault } {
+    let q = field("connector_binding_id",binding)
+    q.number("connector_binding_version",1)
+    q.put<Vec<Doc>>("assertions",[edge.clone()])
+    let _ = commit_test(mut t,.IngestAssertions,q)?
+}
+
+priv fn shared_observation(one: bool,two: bool,reverse: bool,retire: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let a = evidence_node("app","RESOURCE")
+    let b = evidence_node("db","RESOURCE")
+    record_incident_context(mut t,[a.clone(),b.clone()])?
+    let source = parse(r#"{"name":"One","connector_type":"topology","execution_plane":"CONTROL_PLANE"}"#)?
+    let first = commit_test(mut t,.RegisterConnectorBinding,source)?.child("binding").require("id")?
+    source.set("name","Two")
+    let second = commit_test(mut t,.RegisterConnectorBinding,source)?.child("binding").require("id")?
+    let left = evidence_edge(a,"DEPENDS_ON",b,if one { 1 } else { 600 })
+    let right = evidence_edge(a,"DEPENDS_ON",b,if two { 1 } else { 600 })
+    if reverse { observed_link(mut t,second,right)? }
+    observed_link(mut t,first,left)?
+    if !reverse { observed_link(mut t,second,right)? }
+    t.now += 1
+    if retire {
+        left.set("assertion_kind","EDGE_RETIRE")
+        observed_link(mut t,first,left)?
+    }
+    let expected_stale = (one || retire) && two
+    for elapsed in [1u64,600u64] {
+        if elapsed == 600 { t.now += 599 }
+        for root in ["db","app"] {
+            let report = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri",root))?
+            let edges = report.items("edges")
+            if edges.len() != 1 || edges[0].text("source_uri") != "app" || edges[0].text("target_uri") != "db" ||
+                edges[0].text("predicate") != "DEPENDS_ON" || edges[0].read<bool>("is_stale")? != (elapsed == 600 || expected_stale) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn evidence_source(s: Server,name: str) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let setup = field("name",name)
+    setup.set("connector_type","topology")
+    setup.set("execution_plane","CONTROL_PLANE")
+    let binding = test_owner(s,.RegisterConnectorBinding,setup)?.child("binding")
+    let input = field("connector_binding_id",binding.require("id")?)
+    input.number("connector_binding_version",binding.num("version"))
+    input
+}
+
+priv fn retire_source_fact(edge: bool,padded: bool,paired: bool,reverse: bool)
+    -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture("/topology/retirement.db")?
+    let db = evidence_node("sid:db","RESOURCE")
+    let app = evidence_node("sid:app","CUSTOMER_FACING_SERVICE")
+    if edge {
+        let _ = test_owner(s,.IngestAssertions,field<Vec<Doc>>("assertions",[app.clone(),db.clone()]))?
+    }
+    let fact = if edge { evidence_edge(app,"DEPENDS_ON",db) } else { db.clone() }
+    let first = evidence_source(s,"Alpha")?
+    let beta = if paired { evidence_source(s,"Beta")? } else { Doc {} }
+    let order: Vec<Doc> = [first.clone()]
+    if paired { order.push(beta) }
+    if reverse { order.reverse() }
+    for source in order {
+        let input = source.clone()
+        let current = fact.clone()
+        let label = if source.text("connector_binding_id") == first.text("connector_binding_id") { "Alpha" } else { "Beta" }
+        if !edge { current.set("attributes_json",field("display_name",label).ordered()) }
+        input.put<Vec<Doc>>("assertions",[current])
+        if test_owner(s,.IngestAssertions,input)?.num("accepted_count") != 1 { return false }
+    }
+    let kind = if edge { "EDGE_RETIRE" } else { "NODE_RETIRE" }
+    let received = if padded { "$kind " } else { kind.clone() }
+    fact.set("assertion_kind",received)
+    first.put<Vec<Doc>>("assertions",[fact.clone()])
+    if test_owner(s,.IngestAssertions,first)?.num("accepted_count") != 1 { return false }
+
+    // Each public command reopens the encrypted partition. Retain the exact
+    // bytes accepted by older writers while interpreting their enum value.
+    let query = field("subject_uri",fact.require("subject_uri")?)
+    let before = test_owner(s,.ListNodeAssertions,query)?
+    let records = before.items("assertions")
+    if records.is_empty() || records[0].text("assertion_kind") != received ||
+        records[0].text("source_binding_id") != first.text("connector_binding_id") { return false }
+    if edge {
+        let graph = test_owner(s,.GetServiceSubgraph,field("root_sid_uri","sid:app"))?
+        if graph.items("edges").len() != (if paired { 1 } else { 0 }) { return false }
+    } else {
+        let node = try test_owner(s,.GetNode,field("sid_uri","sid:db"))
+        if paired {
+            let .Ok(current) = node else { return false }
+            if current.child("node").text("display_name") != "Beta" { return false }
+        } else if !(node is .Err(e) && e.status == 404) { return false }
+    }
+    test_owner(s,.ListNodeAssertions,query)?.ordered() == before.ordered() &&
+        test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+}
+
+priv fn retirement_scope(edge: bool,padded: bool,paired: bool,reverse: bool) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        retire_source_fact(edge,padded,paired,reverse) ?? false
+    }
+}
 
 priv fn contribution_rule(s: ObservationSourcesCase) -> bool fails { Fault } {
     match s.change {
