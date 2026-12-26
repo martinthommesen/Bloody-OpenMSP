@@ -1,0 +1,100 @@
+namespace openmsp
+
+/// Keep the granting clauses even when support has no timed target.
+@derive(std.Json)
+priv struct SupportGrant {
+    priv agreement_id: str
+    priv agreement_version: u64
+    priv clause_id: str
+}
+
+priv fn create_work_binding(mut t: Tx,work: Doc,coverage: AgreementCoverage,reason: str,automatic: bool) -> Doc fails { Fault } {
+    let id = work.require("id")?
+    let status = lifecycle(work)?
+    if status.kind != .TroubleTicket || status.state != .Open { fail conflict("select an open incident") }
+    if work.text("tenant_id") != t.tenant || work.ordered() != t.get("work_item",id)?.ordered() { fail denied() }
+    if (try t.get("work_agreement",id)).is_ok() { fail conflict("incident already bound") }
+    let decision = coverage.decision
+    let subject = decision.subject
+    if !decision.support_eligible || subject.company_id != t.tenant || subject.at != t.now { fail denied() }
+    if automatic && !decision.automatic_case_allowed { fail denied() }
+
+    let sources: Vec<SupportGrant> = []
+    for term in decision.customer {
+        if term.clause.support != .Allow { continue }
+        sources.push(SupportGrant {
+            agreement_id:term.agreement_id.clone(),agreement_version:term.version,clause_id:term.clause.id.clone()
+        })
+    }
+    let customers: Vec<str> = []
+    let suppliers: Vec<str> = []
+    let outbound = duty_plans(id,subject,.Customer,coverage.customer_clocks)
+    let inbound = duty_plans(id,subject,.Supplier,coverage.supplier_clocks)
+    start_work_duties(mut t,id,.Customer,outbound,mut customers)?
+    start_work_duties(mut t,id,.Supplier,inbound,mut suppliers)?
+
+    let head = field("subject",subject)
+    head.put("support_grants",sources)
+    head.put("customer_ids",customers)
+    head.put("supplier_ids",suppliers)
+    head.set("bound_by",t.who.actor)
+    head.toggle("automatic",automatic)
+    let binding = t.save("work_agreement",id,head)
+    let event = field("reason",reason)
+    event.put("subject",subject)
+    record_duty_event(mut t,id,"BOUND",event)
+    binding
+}
+
+/// Only for the trusted case creator after verifying impact and readiness.
+/// Re-resolve the path before binding because withdrawal can happen in the
+/// same second. Never charge time using caller-provided calendar snapshots.
+priv fn bind_work_obligations(mut t: Tx,work: Doc,coverage: AgreementCoverage) fails { Fault } {
+    let subject = coverage.decision.subject
+    if !coverage.decision.automatic_case_allowed || subject.at != t.now || subject.company_id != t.tenant { fail denied() }
+    let path = AgreementPath {
+        site_id:subject.site_id.clone(),service_id:subject.service_id.clone(),
+        resource_id:subject.resource_id.clone(),asset_id:subject.asset_id.clone()
+    }
+    let current = agreement_coverage(t,path,subject.duty,t.now)?
+    if current.decision != coverage.decision { fail conflict("coverage changed") }
+    let _ = create_work_binding(mut t,work,current,"Verified automatic case authority",true)?
+}
+
+priv fn bind_work_agreement(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"work_item_id expected_version site_id service_id resource_id asset_id duty reason")?
+    let work = work_by_ref(t,q.require("work_item_id")?)?
+    service_revision(work,q)?
+    let reason = directory_label(q.read<str>("reason")?)?
+    let coverage = agreement_coverage(t,agreement_path(q)?,q.read<str>("duty")?,t.now)?
+    field("binding",create_work_binding(mut t,work,coverage,reason,false)?)
+}
+
+priv fn add_supplier_duties(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"work_item_id expected_version resource_id asset_id reason")?
+    let work = work_by_ref(t,q.require("work_item_id")?)?.require("id")?
+    let head = t.get("work_agreement",work)?
+    service_revision(head,q)?
+    let original = head.read<openmsp.terms.Subject>("subject")?
+    let reason = directory_label(q.read<str>("reason")?)?
+    if !q.has("resource_id") && !q.has("asset_id") { fail invalid("select a resource or asset") }
+    let path = AgreementPath {
+        site_id:original.site_id.clone(),service_id:original.service_id.clone(),
+        resource_id:path_selector(q,"resource_id")?,asset_id:path_selector(q,"asset_id")?
+    }
+    let coverage = agreement_coverage(t,path,original.duty,t.now)?
+    let subject = coverage.decision.subject
+    let plans = duty_plans(work,subject,.Supplier,coverage.supplier_clocks)
+    let ids = head.read<Vec<str>>("supplier_ids")?
+    let prior = ids.len()
+    start_work_duties(mut t,work,.Supplier,plans,mut ids)?
+    if prior == ids.len() { fail conflict("no additional supplier obligations") }
+    let event = field("reason",reason)
+    event.put("subject",subject)
+    event.put("duty_ids",ids.slice(prior,ids.len()))
+    record_duty_event(mut t,work,"SUPPLIER_ADDED",event)
+    head.put("supplier_ids",ids)
+    let out = field("binding",t.save("work_agreement",work,head))
+    out.number("added",ids.len()-prior)
+    out
+}

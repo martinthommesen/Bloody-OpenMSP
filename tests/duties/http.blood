@@ -1,0 +1,94 @@
+namespace openmsp
+
+test "the HTTP boundary reopens private contracts and does not grant supplier controls through ticket visibility" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("work-deadlines")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("clocks.db")?)?
+        let input = site_input("","service")
+        input.set("idempotency_key","site")
+        let site = test_owner(server,.RegisterSite,input)?.child("site").require("id")?
+        let hours = field("name","Cold room hours")
+        hours.set("iana_timezone","Europe/Oslo")
+        let calendar = test_owner(server,.UpsertBusinessCalendar,hours)?.child("calendar").require("id")?
+        for role in ["PROVIDER","SUPPLIER"] {
+            let code = std.text.lower(role)
+            let party = named_party(code,role)
+            party.set("idempotency_key",code)
+            let id = test_owner(server,.RegisterAgreementParty,party)?.child("party").require("id")?
+            let term = obligation_clause(id,site,role == "SUPPLIER")
+            if role == "PROVIDER" {
+                let clocks = term.read<Vec<Doc>>("clocks")?
+                for clock in mut clocks {
+                    clock.set("calendar_id",calendar)
+                    clock.number("calendar_version",1)
+                }
+                term.put("clocks",clocks)
+            }
+            let offer = repair_offer(term,code)
+            offer.set("idempotency_key",code)
+            let _ = test_owner(server,.PublishAgreement,offer)?
+        }
+        let grant = parse(r#"{"subject":"client","subject_role":"requester","rights":["VIEW"],"starts_at":"1970-01-01T00:00:00Z","ends_at":"2100-01-01T00:00:00Z","idempotency_key":"grant"}"#)?
+        grant.set("site_id",site)
+        let _ = test_owner(server,.GrantSiteAccess,grant)?
+        provide { Web(server.clone()) } {
+            let incident = parse(r#"{"kind":"TROUBLE_TICKET","title":"Cold room outage"}"#)?
+            let created = exchange(http.TestReq.post("/rpc/CreateWorkItem").json(incident),200,TEST_CLIENT).json<Doc>()?
+            let id = created.child("work_item").require("id")?
+            let bind = repair_coverage(site)
+            bind.set("work_item_id",id)
+            bind.number("expected_version",1)
+            bind.set("tenant_id","acme")
+            bind.set("reason","Confirmed interruption")
+            let _ = exchange(http.TestReq.post("/rpc/BindWorkAgreement").json(bind),400)
+            bind.set("idempotency_key","bind")
+            let _ = exchange(http.TestReq.post("/rpc/BindWorkAgreement").json(bind),403,TEST_CLIENT)
+            let first = exchange(http.TestReq.post("/rpc/BindWorkAgreement").json(bind),200).json<Doc>()?
+            let query = field("work_item_id",id)
+            query.set("tenant_id","acme")
+            let _ = exchange(http.TestReq.post("/rpc/GetWorkAgreement").json(query),403,TEST_CLIENT)
+            let contract = exchange(http.TestReq.post("/rpc/GetWorkAgreement").json(query),200).json<Doc>()?
+            let vendor = contract.items("supplier")[0]
+            let transition = query.clone()
+            transition.set("duty_id",vendor.require("id")?)
+            transition.number("expected_version",vendor.num("version"))
+            transition.set("target_lifecycle_state","IN_PROGRESS")
+            transition.set("reason","Repair underway")
+            transition.set("evidence_reference","partner/job-849")
+            transition.set("idempotency_key","report")
+            let _ = exchange(http.TestReq.post("/rpc/TransitionSupplierDuty").json(transition),403,TEST_CLIENT)
+            let _ = exchange(http.TestReq.post("/rpc/TransitionSupplierDuty").json(transition),200)
+            let retired = field("calendar_id",calendar)
+            retired.number("expected_version",1)
+            let _ = test_owner(server,.DeleteBusinessCalendar,retired)?
+            let owner = agreement_owner()
+            let company = parse(r#"{"slug":"provider","display_name":"Service provider"}"#)?
+            let _ = run_command(server.path,server.secret,owner,.CreateTenant,company)?
+            incident.set("tenant_id","provider")
+            let root = run_command(server.path,server.secret,owner,.CreateWorkItem,incident)?.child("work_item")
+            let link = field("master_work_item_id",root.require("id")?)
+            link.set("tenant_id","provider")
+            link.set("child_tenant_id","acme")
+            link.set("child_work_item_id",id)
+            link.toggle("propagate_sanitized_updates",true)
+            let _ = run_command(server.path,server.secret,owner,.AttachToMajorIncidentSwarm,link)?
+            let resolve = link.only("master_work_item_id tenant_id")
+            resolve.set("sanitized_public_message_md","Cold storage restored")
+            resolve.toggle("resolve_all_children",true)
+            let sent = run_command(server.path,server.secret,owner,.BroadcastSwarmUpdate,resolve)?
+            assert sent.num("updated_child_ticket_count") == 1 && !sent.ordered().contains(vendor.text("id"))
+            let after = exchange(http.TestReq.post("/rpc/GetWorkAgreement").json(query),200).json<Doc>()?
+            assert after.items("customer")[0].text("state") == "RESOLVED"
+            assert after.items("supplier")[0].text("state") == "IN_PROGRESS"
+            let replay = exchange(http.TestReq.post("/rpc/BindWorkAgreement").json(bind),200).json<Doc>()?
+            assert replay.ordered() == first.ordered()
+            query.set("site_id",site)
+            let view = exchange(http.TestReq.post("/rpc/GetWorkDeadlines").json(query),200,TEST_CLIENT).json<Doc>()?
+            assert view.items("deadlines").len() == 2
+            for clock in view.items("deadlines") { assert !clock.text("completed_at").is_empty() }
+            assert !view.ordered().contains("partner/job-849") && !view.ordered().contains(vendor.text("id"))
+        }
+        assert test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}

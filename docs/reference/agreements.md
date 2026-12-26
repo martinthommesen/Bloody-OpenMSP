@@ -49,3 +49,33 @@ Supply `site_id`, `duty` and relevant `service_id`, `resource_id` and `asset_id`
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Requires a live `VIEW` right on `site_id`. Supply `duty` and optionally a delivered `service_id` at that site. Returns current `coverage` with support status, customer targets and review indication. Supplier duties, party IDs, business calendar data and automation gates stay private.
+
+## BindWorkAgreement
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Bind one open incident to the current support commitments. Supply `work_item_id`, the work item's `expected_version`, `site_id`, `duty`, `reason` and any relevant `service_id`, `resource_id` and `asset_id`. Returns the private `binding`. See [work deadlines](../work-deadlines.md) for the distinction between manual binding and automatic case creation.
+
+## AddSupplierDuties
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Supply `work_item_id`, the binding's `expected_version`, `reason` and the additional affected `resource_id` or `asset_id`. The original site, service and duty stay fixed. Returns the new `binding` and `added` count. No customer clock changes.
+
+## TransitionSupplierDuty
+
+Write · Access `owner` · Scope `tenant` · Retry `require_key`
+
+Record an independently verified supplier update. Supply `work_item_id`, `duty_id`, that supplier duty's `expected_version`, `target_lifecycle_state`, `reason` and `evidence_reference`. Returns the updated `duty`. This records evidence inside the company. It sends no external request.
+
+## GetWorkAgreement
+
+Read · Access `owner` · Scope `tenant` · Retry `read_only`
+
+Supply `work_item_id` for the current `binding`, `customer` and `supplier` duties, plus paged `history`. Each duty contains a revision, status, original agreement and clause references, and live clocks. Use `page` for earlier events.
+
+## GetWorkDeadlines
+
+Read · Access `any` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id` and `work_item_id`. Both current `VIEW` access at the bound site and visibility of the work item are required. Returns projected customer `deadlines`. Supplier records, party IDs, agreement terms and internal evidence stay private.
