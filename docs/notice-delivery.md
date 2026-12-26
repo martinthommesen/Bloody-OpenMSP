@@ -58,7 +58,7 @@ Open [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) to in
 
 - **Pending** means the worker can consider the next attempt at `next_attempt_at`. Check its assignment, pinned destination, credentials and trust material.
 - **Sending** means the named worker holds a lease. A report after expiry cannot complete a later attempt.
-- **Dead letter** means the current attempt budget is exhausted. Check the receiver for an earlier successful effect. Use [RetryServiceNoticeDelivery](reference/assurance.md#retryservicenoticedelivery) on the exact delivery version after correction. A retry keeps both identifiers.
+- **Dead letter** means the current attempt budget is exhausted. A current delivery shows `may_retry`. If false, `retry_block` explains why. Check the receiver for an earlier successful effect. Use [RetryServiceNoticeDelivery](reference/assurance.md#retryservicenoticedelivery) on the exact delivery version after correction. A retry keeps both identifiers.
 - **Cancelled** ends further attempts. Check `cancellation_reason`. A worker needs a full lease inside the consent and age limits. Each claim rechecks the current outage or verified recovery, subscription, policy, support readiness and agreements. When permission or evidence changes, check the service before taking further action. Stopping delivery cannot recall a request already sent.
 
 ## Verify locally
