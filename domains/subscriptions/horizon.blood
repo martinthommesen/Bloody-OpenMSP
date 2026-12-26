@@ -1,0 +1,83 @@
+namespace openmsp
+
+/// A commercial change can affect any open month from its effective
+/// instant onward. Check a finite set even for open-ended contracts.
+priv struct BillingHorizon {
+    priv start: u64
+    priv months: Map<u64,UsageMonth> = Map.new()
+    priv upper: u64 = 0
+}
+
+priv fn include_month(mut horizon: BillingHorizon,month: UsageMonth) {
+    if month.start >= horizon.start && supported_month(month) {
+        horizon.months.insert(month.start,month)
+    }
+}
+
+/// Boundaries can split a month. Between boundaries every ordinary
+/// full month has identical recurring prices regardless of its length.
+priv fn include_boundary(mut horizon: BillingHorizon,at: u64) {
+    let month = usage_month(at)
+    include_month(mut horizon,month)
+    include_month(mut horizon,usage_month(month.end))
+}
+
+/// This bound only permits skipping an exact forecast. Overflow sends us
+/// through the ordinary rating path, which can still accept valid offsets.
+priv fn add_exposure(mut horizon: BillingHorizon,amount: u64) {
+    horizon.upper = std.u64.checked_add(horizon.upper,amount) ?? std.u64.MAX
+}
+
+priv fn include_terms(mut horizon: BillingHorizon,terms: Vec<ContractTerm>) fails { Fault } {
+    let monthly = 0u64
+    let activation = 0u64
+    for term in terms {
+        include_boundary(mut horizon,term.effective_at)
+        if term.ends_at != 0 { include_boundary(mut horizon,term.ends_at) }
+        if term.mode != .Active { continue }
+        monthly = std.num.max(monthly,extended_price(term.price.monthly_unit_minor,term.quantity)?)
+        activation = std.num.max(activation,extended_price(term.price.activation_unit_minor,term.quantity)?)
+    }
+    // Disjoint service intervals share one rounding per subscription.
+    // Their weighted monthly sum cannot exceed the largest whole rate.
+    add_exposure(mut horizon,monthly)
+    add_exposure(mut horizon,activation)
+}
+
+priv fn include_postings(t: Tx,scope: BillScope,mut horizon: BillingHorizon) fails { Fault } {
+    for key in t.data.rows.keys_view() {
+        let adjustment = key.starts_with("billing_adjustment/")
+        if !adjustment && !key.starts_with("subscription_charge/") { continue }
+        let row = t.data.rows.get_view(key) ?? fail missing("billing entry")
+        if row.text("site_id") != scope.site || row.text("currency") != scope.currency { continue }
+        if adjustment && row.read<AdjustmentStatus>("status")? != .Approved { continue }
+        let month = commercial_month(row)?
+        if month.start < horizon.start { continue }
+        include_month(mut horizon,month)
+        add_exposure(mut horizon,row.read<u64>("amount_minor")?)
+    }
+}
+
+priv fn ensure_terms_billable(t: Tx,candidate: Doc,at: u64) fails { Fault } {
+    let first = requested_month(Doc {},at)?
+    let scope = BillScope {
+        site:candidate.require("site_id")?,currency:billing_currency(candidate)?,
+        period:stamp(first.start)[0..7].clone(),month:first
+    }
+    let horizon = BillingHorizon { start:first.start }
+    include_boundary(mut horizon,at)
+    include_terms(mut horizon,contract_history(candidate)?)?
+    let sales = bill_sources(t,scope,"commercial_subscription")
+    for id in sales {
+        if id == candidate.text("id") { continue }
+        include_terms(mut horizon,contract_history(t.get("commercial_subscription",id)?)?)?
+    }
+    include_postings(t,scope,mut horizon)?
+    if (try minor_value(horizon.upper)).is_ok() { return }
+    let basis = BillCalculation.Contract(candidate.clone())
+    for month in horizon.months.values_view() {
+        scope.month = month
+        scope.period = stamp(month.start)[0..7].clone()
+        let _ = price_bill(t,scope,sales,basis)?
+    }
+}
