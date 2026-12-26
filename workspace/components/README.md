@@ -26,6 +26,8 @@ html"$title $empty"
 
 Use `action_link` to navigate and `submit_button` inside a form. Set `.Primary` on the main action. A `decision_picker` starts without a selection. Use `confirmation_field` when the user must acknowledge a consequence. Its default form value is `on`. Pass a specific value when the handler requires it. Recheck the choice, permissions and version on submission. Keep each distinct submitter’s name and value when the choice itself determines the action or audience.
 
+When a user reviews terms before submitting, declare `needs { ReviewSeals }` on the helpers that prepare or check the review. Pick a distinct [review protocol](../form_review.blood) for the feature. Use `sign_form` for the fields and `reviewed_form` to check them on submission. The [HTTP adapter](../http.blood) supplies the signing key through `SessionSeals`. Keep the key out of page code and check current authority when the command runs. The [protocol model](../../tests/state/review_protocol.blood) checks that a review belongs to one feature even if another feature uses identical controls.
+
 Put field names, errors and recovery instructions next to the control. Render select options through `Choice` so dynamic values and labels stay escaped. Use real links, buttons and disclosures in reading order. Keep status text readable without its color. Preserve the company, identity, deadline and next action at phone widths.
 
 ## Restyle and verify
