@@ -1,0 +1,127 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SiteOrderHistoryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteOrderHistoryCase {
+    Owner, Buyer, PriceReader, Reviewer, Delegate, Operator,
+    SameName, Moved, LostOrder, Expired, Suspended, Unrelated,
+    Assigned, AssignmentRevoked, ShiftEnded, WrongOperator
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteOrderHistoryState {
+    priv replay: bool = false
+    priv attempt: SiteOrderHistoryCase = .Owner
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteOrderHistoryStep { ToggleReplay, SetAttempt(SiteOrderHistoryCase) }
+
+impl verify.Named<SiteOrderHistoryStep> for SiteOrderHistoryModel {
+    fn action_name(_m: Self,a: SiteOrderHistoryStep) -> str { std.text.show(a) }
+}
+
+priv fn site_order_history_scenario(s: SiteOrderHistoryState) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    t.who = site_principal("buyer")
+    let old = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order")
+    t.who = owner.clone()
+    amend_offer(mut t,shop,offer,.Rename)?
+    t.who = site_principal("buyer")
+    let request = replacement_input(old)?
+    request.set("tenant_id",t.tenant)
+    let reviewed = replacement_review(mut t,request)?
+    let cmd = "ReplaceSiteOrder"
+    let reply = if s.replay { scoped_call(mut t,cmd,reviewed)? } else { Doc {} }
+    t.who = owner.clone()
+    let subject = site_principal("buyer")
+    match s.attempt {
+        .Owner => subject = owner
+        .Buyer => {}
+        .PriceReader => {
+            subject.actor = "peer"
+            let _ = commerce_grant(mut t,subject.actor,shop.site,["VIEW","SUBSCRIPTIONS"])?
+        }
+        .Reviewer => subject.actor = "manager"
+        .Delegate => {
+            subject.actor = "delegate"
+            let _ = commerce_grant(mut t,subject.actor,shop.site,["VIEW","ORDER"])?
+        }
+        .Operator => subject.role = .Operator
+        .Assigned | .AssignmentRevoked | .ShiftEnded | .WrongOperator => {
+            let terms = assignment_terms(t.now)
+            let assignment = assign_operator(mut t,terms)?
+            subject = assigned_responder()
+            if s.attempt == .AssignmentRevoked { let _ = end_assignment(mut t,assignment)? }
+            if s.attempt == .ShiftEnded { t.now += 3600 }
+            if s.attempt == .WrongOperator { subject.actor = "different" }
+        }
+        .SameName => subject.role = .Admin
+        .Moved => subject.tenant = "other"
+        .LostOrder => {
+            let _ = site_revoke(mut t,shop.buyer_grant)?
+            let _ = commerce_grant(mut t,"buyer",shop.site,["VIEW"])?
+        }
+        .Expired => t.now += 3600
+        .Suspended => map_suspend(mut t,shop.site,true)?
+        .Unrelated => { let _ = site_fixture(mut t,"","spare")? }
+    }
+    t.who = subject
+    let buyer = s.attempt is .Buyer | .Unrelated
+    let see = buyer || (s.attempt is .Owner | .Reviewer | .Operator | .SameName | .Assigned)
+    let prices = s.attempt is .Owner | .Reviewer | .SameName
+    let history: Vec<Doc> = [old.clone()]
+    if s.replay { history.push(reply.read<Doc>("order")?) }
+    for row in history {
+        let query = storefront_query(row)?
+        query.set("tenant_id",t.tenant)
+        if !see {
+            if !commerce_rejection(mut t,"GetSiteOrder",query,403) { return false }
+            continue
+        }
+        let view = scoped_call(mut t,"GetSiteOrder",query)?.read<Doc>("order")?
+        if view.has("price") != prices || view.has("terms_digest") != prices { return false }
+        if s.replay && !view.has(if row.text("id") == old.text("id") { "superseded_by" } else { "supersedes" }) { return false }
+        if view.has("recovery") != (buyer && view.text("status") == "PENDING_APPROVAL") { return false }
+    }
+    if !buyer {
+        return commerce_rejection(mut t,"PreviewSiteOrderReplacement",request,403) &&
+            commerce_rejection(mut t,cmd,reviewed,403)
+    }
+    let before = std.json.encode(t.data)
+    let answer = scoped_call(mut t,cmd,reviewed)?
+    if s.replay { return before == std.json.encode(t.data) && answer.ordered() == reply.ordered() }
+    t.all("site_order").len() == 2 && t.all("work_item").is_empty()
+}
+
+impl verify.Model<SiteOrderHistoryState,SiteOrderHistoryStep> for SiteOrderHistoryModel {
+    fn init(_m: Self,mut out: Vec<SiteOrderHistoryState>) { out.push(SiteOrderHistoryState {}) }
+    fn actions(_m: Self,_s: SiteOrderHistoryState,mut out: Vec<SiteOrderHistoryStep>) {
+        out.push(.ToggleReplay)
+        for value in SiteOrderHistoryCase.values() { out.push(.SetAttempt(value)) }
+    }
+    fn step(_m: Self,s: SiteOrderHistoryState,a: SiteOrderHistoryStep) -> Option<SiteOrderHistoryState> {
+        let next = s
+        match a {
+            .ToggleReplay => next.replay = !s.replay
+            .SetAttempt(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SiteOrderHistoryState,mut broken: Vec<verify.FailureId>) {
+        let ok = site_order_history_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("SiteOrderHistory",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: reads of linked orders and retries of the sealed request require current site rights" {
+    let spec = verify.spec<SiteOrderHistoryModel,SiteOrderHistoryState,SiteOrderHistoryStep>(SiteOrderHistoryModel {})
+    let run = spec.try_explore(.{ name:"SiteOrderHistory",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 544
+}

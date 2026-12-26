@@ -49,7 +49,33 @@ Use [authenticated requests](transport.md#call-from-a-client) to select distinct
 }
 ```
 
-Approval checks that the buyer can still order, the offer is available, the price and effective catalog revisions are current, and the selected provider still matches. A change before approval requires a fresh purchase and review. Reject or cancel the obsolete proposal. A price change after approval leaves the agreed rate intact.
+Approval checks that the buyer can still order, the offer is available, the price and effective catalog revisions are current, and the selected provider still matches. A change before approval requires a fresh purchase and review. A price change after approval leaves the agreed rate intact.
+
+## When an offer changes before approval
+
+The original quote stays on the pending order. The reviewer can reject it and the buyer can cancel it without accepting a revised price. As the buyer, read `GetSiteOrder` again and check `recovery`.
+
+- `CURRENT` means the order still uses the current offer.
+- `UNAVAILABLE` means the buyer can wait or cancel. The provider may need to [publish a revised offer](publication.md).
+- `REVIEW_AVAILABLE` means a newer edition of this offer is available. Inspect it with `ListSiteOfferings` using the original `site_id` and `offering_id`. Check every form and prerequisite before submitting new values.
+
+Suppose the clinic’s order is still pending when the provider publishes offer revision 2. The buyer now needs three rooms. Send [PreviewSiteOrderReplacement](reference/site-orders.md#previewsiteorderreplacement) with the original order version and the new offer version.
+
+```json
+{
+  "site_id": "SITE",
+  "site_order_id": "ORDER",
+  "expected_version": 1,
+  "expected_offering_version": 2,
+  "quantity": 3,
+  "values": {"monitor": {"room": "Tromsø", "temperature": "-18"}},
+  "reason": "Add the third room to the installation"
+}
+```
+
+Compare `review.before` and `review.after`. Check the term, quantity, prerequisites and form values. If you have `SUBSCRIPTIONS`, compare the rates and included benefits too. To decline, leave the original pending or use [CancelSiteOrder](reference/site-orders.md#cancelsiteorder) with its version, a reason and a new write key.
+
+To proceed, send [ReplaceSiteOrder](reference/site-orders.md#replacesiteorder) with the same fields, the returned `review_token` and a new `idempotency_key`. Use the returned `order.id` for a fresh, independent decision. The old order becomes `SUPERSEDED`. `GetSiteOrder` links the two orders and records who requested the change, when and why. If the reply is lost, repeat the identical write and key. If the offer or order changed, reopen the original to check what happened.
 
 ## Fulfill, reconcile or cancel
 
@@ -65,4 +91,6 @@ Site grants govern the order and subscription views. Administrators and provider
 
 ## Verify changes
 
-Run `blood test tests/site_orders tests/state/site_orders --engine native`. The [HTTP scenario](../tests/site_orders/http.blood) reopens encrypted storage between requests. The [state checks](verification.md) exercise site grants, stale terms, retries, suspended sites, uncertain provider effects and recovery using synthetic identities.
+Run `blood test tests/site_orders tests/state/site_orders tests/workspace/service_orders tests/state/service_workspace --engine native`. The [HTTP scenario](../tests/site_orders/http.blood) reopens encrypted storage between requests. The [state checks](verification.md) exercise site grants, stale terms, retries, suspended sites, uncertain provider effects and recovery using synthetic identities.
+
+For [copied form values](../tests/workspace/order_revision_generated.blood), run `blood test tests/workspace/order_revision_generated.blood --engine vm --seeds 96037:100`. These 100 cases reorder items and change individual forms. An unrelated edit must leave valid answers intact.
