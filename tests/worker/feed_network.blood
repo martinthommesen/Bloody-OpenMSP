@@ -1,0 +1,71 @@
+namespace openmsp
+
+priv layer EquipmentFeed: http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/feed/supply",1)?
+        b.add(.Get,"/feed/edge",2)?
+        b.add(.Get,"/feed/transit",3)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("authorization") != .Some("Bearer $PROVIDER_TEST_KEY") ||
+            req.header("x-openmsp-revision") != .Some("1") || req.header("cache-control") != .Some("no-cache") ||
+            !req.body_bytes().is_empty() { return http.Response.status(403) }
+        let id = req.header("x-openmsp-monitor") ?? return http.Response.status(400)
+        let q = feed_envelope(id,wall_seconds())
+        if req.route_id != 1 {
+            let vendor = if req.route_id == 2 {
+                q.set("resource_uri","urn:asset:edge")
+                r#"{"ietf-interfaces:interfaces":{"interface":[{"name":"uplink","oper-status":"up","statistics":{"discontinuity-time":"2025-01-01T00:00:00Z","in-octets":"300"}}]}}"#
+            } else {
+                q.set("resource_uri","urn:asset:transit")
+                r#"{"openconfig-interfaces:interfaces":{"interface":[{"name":"uplink","state":{"oper-status":"UP","counters":{"in-octets":"430"}}}]}}"#
+            }
+            q.remove("values")
+            q.put("snapshot",parse(vendor) ?? return http.Response.status(500))
+        }
+        http.Response.json(200,q)
+    }
+}
+
+priv fn measured_poll(w: Worker) -> bool needs {
+    std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, openmsp.transport.NativeTls
+} {
+    provide { TestWorkerKeys, SecureChannel } {
+        let cycle = run_cycle(w) ?? return false
+        cycle.collected == 3 && cycle.poll_failures == 0 && cycle.unavailable_monitors == 0
+    }
+}
+
+test "three enrolled feeds deliver typed samples through the actual post-quantum worker" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, std.sys.Host, openmsp.transport.NativeTls, EquipmentFeed } {
+        let dir = std.r#test.TempDir.with_prefix("meters")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let endpoint = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let server = transport_fixture(dir.join("feeds.db")?)?
+        let w = feed_worker(server,endpoint)?
+        for format in ["IETF","OPEN_CONFIG"] {
+            let code = if format == "IETF" { "edge" } else { "transit" }
+            let supplier = feed_worker(server,endpoint,format,code)?
+            w.profile.peers.push(supplier.profile.peers[0].clone())
+        }
+        w.profile.max_per_cycle = 3
+        let ok = scope {
+            let task = fork { measured_poll(w) }
+            let got = (try openmsp.transport.accept_for_test(dir.path(),listener,3)).is_ok()
+            match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(value) => got && value
+                .Err { .. } => false
+            }
+        }
+        assert ok
+        for peer in w.profile.peers {
+            let result = test_owner(server,.GetMonitor,field("monitor_id",peer.id))?.child("monitor")
+            assert result.text("health") == "HEALTHY" && result.child("poll").text("outcome") == "COLLECTED"
+            assert !result.ordered().contains(PROVIDER_TEST_KEY)
+        }
+        assert !stored_text(server.path,"acme")?.contains(PROVIDER_TEST_KEY)
+        assert test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}
