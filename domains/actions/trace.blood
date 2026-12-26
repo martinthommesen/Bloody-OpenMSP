@@ -2,11 +2,23 @@ namespace openmsp
 
 priv const TRACE_FIELDS: str = "agent_execution_id phase frame_id timestamp step_index summary tokenized_detail_json"
 
+@derive(Copy,Eq)
+priv enum TraceOrigin { Submission, Recovery }
+
+priv struct TraceBatch {
+    priv latest: u64 = 0
+    priv staged: Map<str,Doc> = Map.new()
+    priv months: Map<u64,TokenCounts> = Map.new()
+}
+
 /// A duplicate must describe the entire original observation. Retry order
 /// and JSON object key order do not affect the original sequence.
-priv fn append_frame(mut t: Tx, id: str, frame: Doc, last: u64) -> u64 fails { Fault } {
+priv fn stage_frame(t: Tx,id: str,frame: Doc,origin: TraceOrigin,mut batch: TraceBatch) fails { Fault } {
     let key = frame.require("frame_id")?
     let phase = frame.require("phase")?
+    if origin == .Submission && (key.starts_with("openmsp.recovery/") || phase.starts_with("RECOVERY_")) {
+        fail invalid("reserved recovery frame")
+    }
     let summary = frame.require("summary")?
     if key.len() > 160 || phase.len() > 80 || summary.len() > 4096 { fail invalid("oversized trace frame") }
     let row_id = digest(encode_parts([id.clone(),key.clone()]))
@@ -23,34 +35,45 @@ priv fn append_frame(mut t: Tx, id: str, frame: Doc, last: u64) -> u64 fails { F
             f.set("timestamp",std.time.format_rfc3339(instant))
         } else { f.set("timestamp",stamp(frame.time("timestamp")?)) }
     }
+    let tokens = TokenCounts {}
     if frame.has("tokenized_detail_json") {
         let data = parse(frame.require("tokenized_detail_json")?)?
-        let _ = trace_tokens(data)?
+        tokens = trace_tokens(data)?
         let detail = data.ordered()
         if detail.contains("@") || detail.len() > 16384 { fail invalid("supply a small redacted detail object") }
         f.set("tokenized_detail_json",detail)
     }
     if frame.has("step_index") { f.number("step_index",frame.read<u64>("step_index")?) }
-    if (try t.get("trace",row_id)).ok() is .Some(old) {
+    let prior = (try batch.staged.get(row_id)).ok()
+    if prior.is_none() { prior = (try t.get("trace",row_id)).ok() }
+    if prior is .Some(old) {
         if !f.has("step_index") { f.number("step_index",old.num("step_index")) }
         if f.ordered() != old.only(TRACE_FIELDS).ordered() { fail conflict("trace frame changed") }
-        return last
+        return
     }
-    if f.has("step_index") && f.num("step_index") != last + 1 { fail conflict("trace sequence gap") }
-    f.number("step_index",last + 1)
-    let _ = t.save("trace",row_id,f)
-    last + 1
+    if f.has("step_index") && f.num("step_index") != batch.latest + 1 { fail conflict("trace sequence gap") }
+    if tokens.prompt != 0 || tokens.completion != 0 {
+        let month = usage_month(if f.has("timestamp") { trace_time(f)? } else { t.now })
+        if !supported_month(month) { fail invalid("trace is outside the supported billing months") }
+        let total = batch.months.get(month.start) ?? TokenCounts {}
+        add_trace_tokens(mut total,month.start,tokens)?
+        batch.months.insert(month.start,total)
+    }
+    batch.latest += 1
+    f.number("step_index",batch.latest)
+    batch.staged.insert(row_id,f)
 }
 
-priv fn trace(mut t: Tx, q: Doc) -> Doc fails { Fault } {
+priv fn trace(mut t: Tx, q: Doc,origin: TraceOrigin = .Submission) -> Doc fails { Fault } {
     let ex = read_execution(t,q)?
     let id = ex.text("id")
     let rows: Vec<Doc> = []
     let last: u64 = 0
-    for f in t.all("trace") {
+    let history = t.all("trace")
+    for f in history {
         if f.text("agent_execution_id") != id { continue }
         last = std.num.max(last,f.num("step_index"))
-        if f.num("step_index") > q.num("since_step_index") { rows.push(f.clone()) }
+        if t.op == .StreamAgentTrace && f.num("step_index") > q.num("since_step_index") { rows.push(f.clone()) }
     }
     if t.op == .StreamAgentTrace {
         rows.sort_by { a,b => a.num("step_index").cmp(b.num("step_index")) }
@@ -61,12 +84,12 @@ priv fn trace(mut t: Tx, q: Doc) -> Doc fails { Fault } {
     if ex.read<ExecutionStatus>("status")? != .Running { fail conflict("trace closed") }
     let frames = q.read<Vec<Doc>>("frames")?
     if frames.is_empty() || frames.len() > 128 { fail invalid("submit 1 to 128 frames") }
-    for frame in frames {
-        if t.op == .AppendAgentTraceFrames &&
-            (frame.text("frame_id").starts_with("openmsp.recovery/") || frame.text("phase").starts_with("RECOVERY_")) {
-            fail invalid("reserved recovery frame")
-        }
-        last = append_frame(mut t,id,frame,last)?
+    let batch = TraceBatch { latest:last }
+    for frame in frames { stage_frame(t,id,frame,origin,mut batch)? }
+    validate_months(mut batch.months,history)?
+    for key in batch.staged.keys_view() {
+        let row = batch.staged.get_view(key) ?? fail conflict("missing staged frame")
+        let _ = t.save("trace",key,row)
     }
-    field("latest_step_index",last)
+    field("latest_step_index",batch.latest)
 }
