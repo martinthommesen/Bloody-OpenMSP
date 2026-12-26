@@ -1,0 +1,97 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ActivationLifecycleModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ActivationTransition {
+    priv change: CommercialChange = .None
+    priv signed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ActivationStep { Decision, Change(CommercialChange) }
+
+impl verify.Named<ActivationStep> for ActivationLifecycleModel {
+    fn action_name(_m: Self,a: ActivationStep) -> str { std.text.show(a) }
+}
+
+priv fn activation_transition(s: ActivationTransition) -> bool fails { Fault } {
+    let t = finance_tx()
+    let f = new_activation_fixture(mut t)?
+    let site = t.get("site",f.office.site)?
+    let signed = t.get("site_readiness",f.office.site)?
+    let approved = check_placement(t,site,signed)?.bindings
+    let request = assignment_request(f.order,f.delivery,f.handover)?
+    let row = scoped_call(mut t,"ProposeServiceActivation",request)?.child("activation")
+    t.who = site_principal("lee")
+    let record = assignment_view(mut t,row)?
+    let vote = assignment_consent(record)?
+    if s.signed { let _ = scoped_call(mut t,"DecideServiceActivation",vote)? }
+    t.who = f.authority.clone()
+    change_activation_evidence(mut t,f,s.change)?
+    let covered = covered_service_inputs(t,evaluate_service_map(t)?,f.delivery.require("id")?,approved)?
+    if covered != (s.change != .SensorEdited) { return false }
+    t.who = site_principal("lee")
+    let before = std.json.encode(t.data)
+    if !s.signed && s.change != .None {
+        if !commerce_rejection(mut t,"DecideServiceActivation",vote,409) { return false }
+        let reject = assignment_consent(record,false)?
+        let _ = scoped_call(mut t,"DecideServiceActivation",reject)?
+        let closed = assignment_view(mut t,row)?
+        return closed.text("status") == "REJECTED" && !closed.flag("commercial_active") &&
+            service_purchase_scope(t,f.office.site,f.delivery.require("id")?)?.state == .NeverLinked
+    }
+    let _ = scoped_call(mut t,"DecideServiceActivation",vote)?
+    if s.signed && std.json.encode(t.data) != before { return false }
+    let current = assignment_view(mut t,row)?
+    let active = !(s.change is .Paused | .Cancelled | .Resized | .UnitsRestored | .PlanChanged)
+    let same = !(s.change is .ReplacedHandover | .HandoverWithdrawn)
+    let ready = !(s.change is .HandoverWithdrawn | .Understaffed | .SensorEdited)
+    if current.text("status") != "ACTIVE" || current.flag("commercial_active") != active ||
+        current.flag("handover_current") != same || current.flag("readiness_current") != ready { return false }
+    let scope = service_purchase_scope(t,f.office.site,f.delivery.require("id")?)?
+    let expected: ServicePurchaseState = if active { .Active } else { .PreviouslyLinked }
+    if scope.state != expected { return false }
+    let links = scope.links
+    if links.len() != (if active { 2 } else { 0 }) { return false }
+    let seen = Set.new<str>()
+    for link in links {
+        if link.activation_id != row.text("id") || link.site_order_id != f.order.text("id") ||
+            link.subscription_id != f.order.text("subscription_id") || link.service_id != f.delivery.text("id") ||
+            link.quantity != 2 || link.handover_current != same || link.readiness_current != ready ||
+            !seen.insert(link.item_code.clone()) { return false }
+    }
+    if s.change == .FutureCancellation {
+        t.now += 60
+        if assignment_view(mut t,row)?.flag("commercial_active") ||
+            !active_service_links(t,f.office.site,f.delivery.require("id")?)?.is_empty() { return false }
+    }
+    t.all("commercial_subscription").len() == 1 && t.all("service_activation").len() == 1
+}
+
+impl verify.Model<ActivationTransition,ActivationStep> for ActivationLifecycleModel {
+    fn init(_m: Self,mut out: Vec<ActivationTransition>) { out.push(ActivationTransition {}) }
+    fn actions(_m: Self,_s: ActivationTransition,mut out: Vec<ActivationStep>) {
+        out.push(.Decision)
+        for change in CommercialChange.values() { out.push(.Change(change)) }
+    }
+    fn step(_m: Self,s: ActivationTransition,a: ActivationStep) -> Option<ActivationTransition> {
+        let next = s
+        match a {
+            .Decision => next.signed = !s.signed
+            .Change(c) => next.change = c
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ActivationTransition,mut errors: Vec<verify.FailureId>) {
+        if !(activation_transition(s) ?? false) { errors.push(verify.FailureId.invariant("ActivationLifecycle",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: service activation rechecks live facts at acceptance and preserves signed links through outages" {
+    let spec = verify.spec<ActivationLifecycleModel,ActivationTransition,ActivationStep>(ActivationLifecycleModel {})
+    let run = spec.try_explore(.{ name:"ActivationLifecycle",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 544
+}

@@ -2,6 +2,8 @@
 
 Start with a delivery that matters to a customer. A cold store needs a room below a temperature limit. A branch needs power and one of two access routes. Register each shared dependency once as a resource. Use its ID wherever that dependency can affect a delivery.
 
+For a purchased service, [assign the delivered service to the order](service-activation.md) after verifying the supporting resources and obtaining site acceptance.
+
 Use the [service commands](reference/service-map.md) through the [local or authenticated remote client](runtime.md). Owners, administrators and operators manage a single company’s service inventory. Resources and deliveries belong to one site. A dependency can cross sites in that company. Keep provider-owned equipment in the provider’s inventory. Use a [shared signal](sharing.md) to connect it to another company by consent. A link cannot grant site access.
 
 ## Try a monitored cold room

@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ServiceTransferModel {}
+
+@derive(Copy,Eq,Show,Hash,std.Enum)
+priv enum TransferChoice { Approve, Reject, Withdraw, Release, Stale, Duplicate, Edited }
+
+@derive(Copy,Eq,Show,Hash)
+priv struct Transfer {
+    priv choice: TransferChoice = .Approve
+    priv replacement: bool = false
+    priv staff: bool = false
+}
+
+@derive(Copy,Eq,Show,Hash)
+priv enum TransferAction { Replace, ChangeActor, Choose(TransferChoice) }
+
+impl verify.Named<TransferAction> for ServiceTransferModel {
+    fn action_name(_m: Self,a: TransferAction) -> str { std.text.show(a) }
+}
+
+priv fn assignment_counts(t: Tx,f: ActivationFixture,primary: u64,backup: u64,was_primary: bool = false) -> bool fails { Fault } {
+    let here = f.office.site
+    let first = service_purchase_scope(t,here,f.delivery.require("id")?)?
+    let second = service_purchase_scope(t,here,f.alternate.require("id")?)?
+    let expected: ServicePurchaseState = if primary != 0 { .Active } else if was_primary { .PreviouslyLinked } else { .NeverLinked }
+    let second_state: ServicePurchaseState = if backup == 0 { .NeverLinked } else { .Active }
+    if first.state != expected || second.state != second_state { return false }
+    first.links.len() == primary && second.links.len() == backup && t.all("service_activation").len() == 1 &&
+        t.all("commercial_subscription").len() == 1 && t.all("commercial_subscription")[0].num("version") == 1
+}
+
+priv fn transfer_case(s: Transfer) -> bool fails { Fault } {
+    let t = finance_tx()
+    let fixture = new_activation_fixture(mut t)?
+    if s.replacement {
+        let original = assignment_request(fixture.order,fixture.delivery,fixture.handover)?
+        let first = scoped_call(mut t,"ProposeServiceActivation",original)?.child("activation")
+        t.who = site_principal("lee")
+        let approve = assignment_consent(assignment_view(mut t,first)?)?
+        let _ = scoped_call(mut t,"DecideServiceActivation",approve)?
+        t.who = fixture.authority.clone()
+    }
+    let rev: u64 = if s.replacement { 2 } else { 0 }
+    let input = assignment_request(fixture.order,fixture.alternate,fixture.handover,rev)?
+    let pending = scoped_call(mut t,"ProposeServiceActivation",input)?.child("activation")
+    let old: u64 = if s.replacement { 2 } else { 0 }
+    if !assignment_counts(t,fixture,old,0)? { return false }
+    t.who = site_principal("lee")
+    let review = assignment_view(mut t,pending)?
+    let vote = assignment_consent(review,s.choice != .Reject)?
+    if s.staff { t.who = fixture.authority.clone() }
+    let method = "DecideServiceActivation"
+    let command = vote
+    let expected: u64 = if s.staff { 403 } else { 200 }
+    match s.choice {
+        .Approve | .Reject => {}
+        .Withdraw | .Release => {
+            method = "WithdrawServiceActivation"
+            command = assignment_release(pending,s.choice == .Withdraw)?
+            if s.choice == .Withdraw { expected = 200 } else if !s.staff { expected = 409 }
+        }
+        .Stale => {
+            if !s.staff {
+                command.number("expected_version",0)
+                if !commerce_rejection(mut t,method,command,400) { return false }
+                expected = 409
+            }
+            command.number("expected_version",if s.replacement { rev } else { rev+2 })
+        }
+        .Duplicate | .Edited => {
+            method = "ProposeServiceActivation"
+            command = input
+            if s.choice == .Duplicate {
+                command.number("expected_version",rev+1)
+                command.set("idempotency_key","duplicate-change")
+            } else { command.set("summary","Change the reviewed service") }
+            expected = if s.staff { 409 } else { 403 }
+        }
+    }
+    if expected != 200 {
+        return commerce_rejection(mut t,method,command,expected) && assignment_counts(t,fixture,old,0)?
+    }
+    let answer = scoped_call(mut t,method,command)?
+    let saved = std.json.encode(t.data)
+    if scoped_call(mut t,method,command)?.ordered() != answer.ordered() || saved != std.json.encode(t.data) { return false }
+    let latest = assignment_view(mut t,pending)?
+    if latest.has("proposal") || latest.num("version") != rev+2 { return false }
+    if s.choice == .Approve { return latest.text("status") == "ACTIVE" && assignment_counts(t,fixture,0,2,s.replacement)? }
+    let expected_status = if s.replacement { "ACTIVE" } else if s.choice == .Reject { "REJECTED" } else { "WITHDRAWN" }
+    latest.text("status") == expected_status && assignment_counts(t,fixture,old,0)?
+}
+
+impl verify.Model<Transfer,TransferAction> for ServiceTransferModel {
+    fn init(_m: Self,mut out: Vec<Transfer>) { out.push(Transfer {}) }
+    fn actions(_m: Self,_s: Transfer,mut out: Vec<TransferAction>) {
+        out.push(.Replace)
+        out.push(.ChangeActor)
+        for choice in TransferChoice.values() { out.push(.Choose(choice)) }
+    }
+    fn step(_m: Self,s: Transfer,a: TransferAction) -> Option<Transfer> {
+        let next = s
+        match a {
+            .Replace => next.replacement = !s.replacement
+            .ChangeActor => next.staff = !s.staff
+            .Choose(choice) => next.choice = choice
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: Transfer,mut errors: Vec<verify.FailureId>) {
+        if !(transfer_case(s) ?? false) { errors.push(verify.FailureId.invariant("ServiceTransfer",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: customer approval transfers purchased items atomically without a second subscription" {
+    let spec = verify.spec<ServiceTransferModel,Transfer,TransferAction>(ServiceTransferModel {})
+    let run = spec.try_explore(.{ name:"ServiceTransfer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 252
+}

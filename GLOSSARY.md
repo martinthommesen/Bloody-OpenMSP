@@ -32,6 +32,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Site bill** | A frozen record of charges and approved corrections for one site, currency and UTC calendar month. |
 | **Billing adjustment** | A proposed debit or credit. Only the provider can authorize it. A debit also needs customer acceptance. |
 | **Delivery** | A specific service provided to a customer. Replacing equipment can preserve this service's identity. |
+| **Service activation** | A [customer-approved assignment](docs/service-activation.md) of **site order** items to a **delivery** at the same **site**. It links the **product subscription** to the service and records the support handover. |
 | **Inventory source** | One worker account and profile authorized to report equipment at a specific site. A position key identifies a slot within that source. |
 | **Manifest** | The expected physical positions, parents and asset IDs for one inventory source. An observation cannot authorize its own addition. |
 | **Inventory review** | An open discrepancy between reported equipment and an expected installation. A matching report can restore evidence but cannot decide the review. |
