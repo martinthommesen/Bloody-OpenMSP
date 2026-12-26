@@ -48,6 +48,7 @@ For example, start a five-second availability check with the declared gauge `rea
 - A profile contains 1–16 measurements. Use **Add measurement** and **Remove measurement** to edit the draft. Only saving the complete profile changes collection.
 - The interval is 1–86,400 seconds. Set freshness above the interval. Retain 1–256 samples per key. See the [metric engine](telemetry.md) for exact counter, unit, threshold, history and continuity rules.
 - An informational measurement contributes no alarm or equipment health. Availability affects availability status, and a performance alert indicates degradation.
+- **Poll timing** defaults to a fixed schedule. Select **Wait after each poll** if a device requires a full interval of rest. Leave the field at the default for push. Review the [examples](monitoring.md#choose-the-polling-schedule) before changing a live profile.
 - **Push** requires the bound worker to send observations. **Poll** requires a separately enrolled worker. Registration does not start a connection.
 
 ## Change a profile

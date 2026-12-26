@@ -140,6 +140,19 @@ Read `monitor.poll` in `GetMonitor`. Check the last measurement time separately 
 
 A collector can only compare simultaneous measurements within one sweep. For more simultaneous inputs, consider a [push frame](#submit-simultaneous-readings).
 
+### Choose the polling schedule
+
+For a `POLL` monitor, `profile.poll_timing` controls the interval between successful reads. Omit it on `PUSH` monitors.
+
+| Timing | When to use it | Next deadline |
+| --- | --- | --- |
+| `FIXED_RATE` (default) | Align sampling with a measurement window or a parallel comparison. | The first scheduled tick strictly after the report completes. A new source starts its schedule on the first claim. |
+| `FIXED_DELAY` | A device needs the whole interval to rest after each response. | One full interval after completion. |
+
+For a 30-second interval, suppose the worker first claims at 12:00:00 and completes at 12:00:04. Fixed rate makes the next read due at 12:00:30. Fixed delay makes it due at 12:00:34. If the next fixed-rate report only completes at 12:01:02, the next claim waits until 12:01:30. There is no backfill. Late completion can leave less than a full interval before a scheduled tick.
+
+An explicit failure starts backoff at completion in either mode. The retry deadline starts the new fixed-rate schedule after recovery. Reopening the store keeps the saved deadline. Changing the monitor or site revision starts a fresh schedule. Hardware discovery and observed links always wait a full interval after completion.
+
 The schedule is best effort. Worker sleep, queue length, storage contention and peer response time add latency. Size the freshness window accordingly. Separate independent queues when a slow peer might delay another site's checks. Run `blood test tests/worker/feed_network.blood tests/state/collector.blood --engine native` for the loopback supplier and lease scenarios. The native test creates disposable server and client identities without using a live supplier.
 
 ## Validate simultaneous collection locally
