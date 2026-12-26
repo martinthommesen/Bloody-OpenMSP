@@ -1,0 +1,152 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RestorationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RestorationEdit {
+    Current, Unlinked, WrongSource, OldSource, MissingProof, OriginalProof, FirstReport, UnexpectedInput, Target, Direction,
+    Revision, SameWork, Client, WorkExpired, SupportWithdrawn, NewBinding, MissingOrder, Pending, InReview
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RestorationCase {
+    priv delayed: bool = false
+    priv edit: RestorationEdit = .Current
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RestorationStep { Delay, Edit(RestorationEdit) }
+
+impl verify.Named<RestorationStep> for RestorationModel {
+    fn action_name(_m: Self,a: RestorationStep) -> str { std.text.show(a) }
+}
+
+priv fn outstanding_restore(mut t: Tx,intent: Doc,claimed: bool) fails { Fault } {
+    let q = intent.clone()
+    q.remove("compensation")
+    q.set("supplier_revision","rev-21")
+    let request = reviewed_supplier_request(mut t,q)?
+    let action = scoped_call(mut t,"RequestSupplierChange",request)?.read<Doc>("request")?
+    if !claimed { return }
+    let actor = t.who.clone()
+    t.who = trial_tx().who
+    let approval = t.get("approval",action.require("approval_request_id")?)?
+    let _ = decide_action(mut t,approval,true)?
+    t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let pending = commit_test(mut t,.ClaimAgentAction,action_claim(t))?
+    t.now = pending.child("action").read<u64>("leased_until")?
+    t.who = actor
+}
+
+priv fn alter_restoration(mut t: Tx,change: RestorationEdit,scene: RestorationScenario,mut q: Doc) fails { Fault } {
+    let source = scene.source
+    let proof = q.child("compensation")
+    match change {
+        .Current => {}
+        .Unlinked => {
+            q.remove("compensation")
+            return
+        }
+        .WrongSource => proof.set("source_action_id","other")
+        .OldSource => proof.number("source_version",source.read<u64>("version")? - 1)
+        .MissingProof => proof.set("evidence_reference","")
+        .OriginalProof => proof.set("evidence_reference",source.child("receipt").require("evidence_reference")?)
+        .FirstReport => proof.set("evidence_reference","supplier/change/28")
+        .UnexpectedInput => proof.set("operation","execute")
+        .Target => q.set("target_uri","sid:device:outside")
+        .Direction => {
+            q.set("from_profile","standard")
+            q.set("to_profile","reserve")
+        }
+        .Revision => q.set("supplier_revision","rev-21")
+        .SameWork => q.set("work_item_id",source.require("work_item_id")?)
+        .Client => t.who.role = .Client
+        .WorkExpired => t.now = scene.change.time("planned_end_at")?
+        .SupportWithdrawn => {
+            let row = t.all("site_readiness")[0].clone()
+            row.put("status",HandoverStatus.Withdrawn)
+            let _ = t.save("site_readiness",row.require("id")?,row)
+        }
+        .NewBinding => {
+            let id = source.require("connector_binding_id")?
+            let binding = t.get("binding",id)?
+            let fresh = t.save("binding",id,binding)
+            q.number("binding_version",fresh.read<u64>("version")?)
+        }
+        .MissingOrder => {
+            let old = source.clone()
+            old.remove("profile_sequence")
+            let saved = t.save("action",old.require("id")?,old)
+            proof.number("source_version",saved.read<u64>("version")?)
+        }
+        .Pending | .InReview => outstanding_restore(mut t,q,change == .InReview)?
+    }
+    q.put("compensation",proof)
+}
+
+priv fn restoration_visibility(mut t: Tx,s: RestorationCase,scene: RestorationScenario) -> bool fails { Fault } {
+    let result = restoration_read(mut t,scene.source)?
+    let rows = result.items("actions")
+    if s.edit == .Client { return rows.is_empty() }
+    if rows.len() != 1 { return false }
+    let expected: ProfileRestoration = match s.edit {
+        .MissingOrder => .Unordered
+        .NewBinding => .BindingChanged
+        .Pending | .InReview => .Outstanding
+        _ => .Available
+    }
+    if rows[0].read<ProfileRestoration>("restoration")? != expected { return false }
+    let info = supplier_followup(supplier_view(t),rows[0])?.into_str()
+    let prefill = try followup_target(result,scene.source.require("id")?)
+    if expected != .Available { return prefill.is_err() && info.contains("Reversal unavailable") }
+    prefill.ok() == .Some(PROFILE_TARGET) && info.contains("Plan a follow-up change")
+}
+
+priv fn exercise_restoration(s: RestorationCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let scene = supplier_restore_scenario(mut t,s.delayed)?
+    let approval = reviewed_supplier_request(mut t,scene.intent)?
+    let plan = supplier_request_input(restoration_form(scene)?,false)?
+    if plan.ordered() != scene.intent.ordered() { return false }
+    alter_restoration(mut t,s.edit,scene,mut plan)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let before = std.json.encode(t.data)
+    if !restoration_visibility(mut t,s,scene)? { return false }
+    let result = try scoped_call(mut t,"PreviewSupplierChange",plan)
+    if before != std.json.encode(t.data) { return false }
+    plan.merge(approval,"review_token reviewed_at")
+    plan.set("idempotency_key","request-restoration")
+    let submitted = try scoped_call(mut t,"RequestSupplierChange",plan)
+    if s.edit != .Current { return result.is_err() && submitted.is_err() && before == std.json.encode(t.data) }
+    let action = (submitted.ok() ?? return false).child("request")
+    let saved = t.get("action",action.require("agent_action_id")?)?
+    result.is_ok() && saved.text("status") == "PENDING" && !saved.has("lease_hash") &&
+        saved.child("compensation").ordered() == plan.child("compensation").ordered()
+}
+
+impl verify.Model<RestorationCase,RestorationStep> for RestorationModel {
+    fn init(_m: Self,mut out: Vec<RestorationCase>) { out.push(RestorationCase {}) }
+    fn actions(_m: Self,_s: RestorationCase,mut out: Vec<RestorationStep>) {
+        out.push(.Delay)
+        for change in RestorationEdit.values() { out.push(.Edit(change)) }
+    }
+    fn step(_m: Self,s: RestorationCase,a: RestorationStep) -> Option<RestorationCase> {
+        let next = s
+        match a {
+            .Delay => next.delayed = !s.delayed
+            .Edit(value) => next.edit = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RestorationCase,mut errors: Vec<verify.FailureId>) {
+        if !(exercise_restoration(s) ?? false) { errors.push(verify.FailureId.invariant("Restoration",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: restoration needs both a current supplier confirmation and a fresh independent check" {
+    let spec = verify.spec<RestorationModel,RestorationCase,RestorationStep>(RestorationModel {})
+    let run = spec.try_explore(.{ name:"Restoration",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 38 && run.space.generated_edges() == 760
+}

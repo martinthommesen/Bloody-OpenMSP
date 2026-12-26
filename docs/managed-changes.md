@@ -83,6 +83,37 @@ For an adapter, use [RecordDelayedSupplierReceipt](reference/automation.md#recor
 
 The service stores one `delayed_receipt` with the server reception time and the supplier's report. A prior unknown result stays visible until reconciliation and moves to `initial_receipt` after the decision. A newer revision, another worker, an altered dispatch or a completed action blocks attachment. A changed connector does not change the origin of historical evidence. A lost vendor reply or an unavailable gateway still needs investigation. The worker has no durable spool of unsent answers.
 
+## Restore a previous profile
+
+Use a **new private change** if the customer wants to return to a previously confirmed profile. The supplier might have made other changes since the recorded result. Check both records before you request a reversal.
+
+1. Open the successful supplier request in **Automation**. Select **Plan a follow-up change**. Check the resource, add the purpose, and give this change its own UTC start and end times. Submit the private change.
+2. During the new window open **Change supplier profile** and select **Restore** for the original ticket. Follow the original request link to check what the supplier confirmed. For example, if the controller moved from `standard` at `rev-19` to `reserve` at `rev-20`, read the live controller through your approved supplier process. Confirm that it still reports `reserve` at `rev-20`.
+3. Enter the current revision, a new evidence reference and the reason for the return. Select **Review reversal**. Check the original action, both profiles, the expected revision and the affected services. Request independent approval. The reviewer must verify the read-back and scope before voting.
+4. Follow the new execution through receipt or [independent verification](#check-the-result). Keep the original request intact. Confirm customer recovery separately in [service health](impacts.md).
+
+**If verification fails**, stop. Keep any unresolved outcome under review. Record the discrepancy in the private ticket, escalate to the service owner and supplier, and obtain an authoritative log and current read-back. Never guess the revision, reuse the delayed reply as independent evidence or repeat a write to learn its outcome. If a newer revision requires a different plan, assess that change from its current state with fresh approval.
+
+### Command contract
+
+[Read the options](reference/automation.md#listsupplieroptions) for the new work. Copy only the action ID and version from the matching option’s `compensation` object. Add the separate evidence reference. Include the following object alongside the ordinary transition fields on [preview](reference/automation.md#previewsupplierchange) and [submission](reference/automation.md#requestsupplierchange).
+
+```json
+{
+  "compensation": {
+    "source_action_id": "action-identifier-from-the-option",
+    "source_version": 4,
+    "evidence_reference": "controller/readback/29"
+  }
+}
+```
+
+The evidence reference follows the [same format as an independent check](#record-a-delayed-supplier-reply). Use an opaque identifier for the read-back, never credentials. Review and approval record this link. The supplier receives only the approved profile transition and its ordinary dispatch identifiers.
+
+A successful action records the tenant journal sequence in `profile_sequence`, so two results in the same second still have a definite order. The latest success must match the resource, current supplier revision, original connection and connection version. The connection must permit the inverse. Missing ordering evidence blocks restoration. A pending, leased or uncertain change must be resolved first. An already consumed revision cannot be used again.
+
+Neither an ordinary profile request nor an agent proposal can reverse the latest confirmed transition at that revision without the linked staff review. A separately observed revision or a different transition uses the usual proposal and approval checks. OpenMSP verifies the evidence references and the recorded facts. Only the operator and supplier can attest to the live read-back.
+
 ## Verify the boundary
 
 Run `blood test tests/profiles tests/state/profiles tests/suppliers tests/state/suppliers tests/state/agent_policy.blood tests/tools --engine native`. The [receiver](../tests/profiles/transport.blood) uses a loopback post-quantum TLS connection and a separate Blood MCP session. The [finite models](../tests/state/profiles/) cover scope, expiry, restart, approval, reauthorization and evidence. This scenario exercises the OpenMSP contract. Live supplier APIs, equipment behavior, atomic conditional writes and physical rollback require validation with each supplier.
