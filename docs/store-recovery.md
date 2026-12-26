@@ -1,0 +1,37 @@
+# Check a restored database
+
+Run `verify-store` as the local database owner before starting any workers on a recovered copy. It reads the entire encrypted store in one SQLite snapshot. It makes no network requests and does not repair the data. A remote account cannot run it.
+
+## Record a checkpoint
+
+Use the [private local database](../README.md#try-a-private-local-database) for a rehearsal. Keep the matching executable, `OPENMSP_DB` and `OPENMSP_SECRET`. Protect the key independently of the copy. Generating a new key will not open it.
+
+1. Stop writers, including scheduled workers. Take a consistent SQLite backup using your backup tool. A file copy is safe only after all connections close and all journal files have been accounted for.
+2. While writers remain stopped, run `./openmsp verify-store` against the original. Require exit status zero. Retain the `snapshot_id` from the JSON result with a trusted off-host record of the backup, time and executable version. Protect that record against modification and deletion independently of the database.
+3. Check the restored copy in a separate private directory. Pass the trusted ID as 64 lowercase hexadecimal characters. This example reads the ID from an environment variable and requires an explicit copy path.
+
+```sh
+OPENMSP_DB="${RESTORED_DB:?set the restored path}" \
+  ./openmsp verify-store --expect "${TRUSTED_ID:?set the original snapshot ID}"
+```
+
+A later write can change the ID. Running the first inspection against the restored copy cannot establish which backup it came from. An older complete database and a store missing a whole company partition can be internally consistent. An independently saved ID detects both changes.
+
+## Interpret the result
+
+A successful check returns only aggregate counts and the snapshot ID. The partition count includes the provider directory. Companies with no writes can have a directory entry without a separate partition. The ID covers the ordered partition identities and their encrypted state, including the recorded journal heads and receipt page revisions. It identifies the logical snapshot, independent of SQLite page layout.
+
+[Verification](../adapters/database/verification.blood) checks all of the following in one read transaction.
+
+- A provider directory, valid company identities and an entry for each stored company
+- The encrypted current records, every historical segment, the audit chain and its anchors
+- Agreement between the final change for each record and the [current projection](../kernel/store_audit.blood), including deletions and readable profiles
+- Each occupied retry page against its recorded revision, the stored request fingerprints and the total numbers of historical segments and pages
+
+The verifier reads one complete company history and up to one receipt page at a time. Budget memory for the largest company. Isolate large checks from live traffic. A busy database can require a retry. A missing file, incompatible format, wrong key, inconsistent record or failed comparison exits with a fault on standard error. Keep the original copy, stop there and investigate. Do not generate a fresh database at that path.
+
+## Before resuming work
+
+Verification establishes record consistency. It cannot tell whether a supplier acted after the backup. Keep delivery and change workers paused while reconciling outstanding order references, leases, acknowledgements, notifications and billing releases against independent records. A restored copy may predate a successful operation and its receipt. Rehearse recovery with synthetic destinations and a separate store. Only reconnect real integrations after an operator has resolved those differences.
+
+For the underlying storage guarantees see [architecture](architecture.md#storage-protection). For checking a single company's history see [audit commands](reference/evidence.md#verifyauditchain).
