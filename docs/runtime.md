@@ -33,7 +33,7 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 
 | Setting | Used by | Contract |
 | --- | --- | --- |
-| Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Use the printed origin for browser forms. |
+| Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
 | `OPENMSP_DB` | `call`, `serve`, `gateway`, `worker` | Private SQLite file. Defaults to `openmsp.db` in the current directory. Use the same absolute path for the service and its worker. |
 | `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
