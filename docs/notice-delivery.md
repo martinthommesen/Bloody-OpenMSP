@@ -2,7 +2,15 @@
 
 A store manager wants their operations system to receive an interruption and its confirmed recovery. First check that the [service action policy and agreements](assurance.md) permit the notice. The site inbox works without an external route. The external route needs a separate, time-limited company decision. It has no access to cases, internal work, agreement details, topology or another service at that site.
 
-## Agree on the destination
+## Set up delivery in the workspace
+
+Open the delivered service and choose **Response settings → Notice destinations**. The provider owner selects **Propose a destination**, enters the receiving system and consent deadline and sends the request for approval. In **Delivery settings**, adjust the lease and retry limits if needed.
+
+A different company administrator opens the same destination. Check the site and service, exact HTTPS address, worker account and signing key reference. Under **Company review**, approve or reject the terms with a reason. After approval, use the destination ID and revision on the page to [configure the worker](worker.md#approve-a-destination).
+
+Open the destination again to inspect **Deliveries**. Use **Retry delivery** only after checking the receiver for an earlier receipt. **Stop this destination** cancels queued work. It cannot recall a request already sent.
+
+## Agree on the destination through the API
 
 1. A provider owner calls [ProposeServiceNoticeRoute](reference/assurance.md#proposeservicenoticeroute). Replace the selectors below with an active service and an approved HTTPS destination. Use a future deadline. The optional signing reference belongs to this company. Keep the key on the worker.
 2. A company administrator reads [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) with the site, service and route IDs. Check the service revision, exact URL, worker account, consent deadline, delivery policy and maximum age. The reviewer must be different from both the proposer and the worker.
@@ -63,4 +71,4 @@ Open [GetServiceNoticeRoute](reference/assurance.md#getservicenoticeroute) to in
 
 ## Verify locally
 
-Use `blood test tests/notice_delivery tests/state/notice_delivery.blood --engine native`. The [loopback check](../tests/notice_delivery/network.blood) reopens an encrypted store and verifies the signature and customer projection with a synthetic receiver. The [state model](../tests/state/notice_delivery.blood) checks route changes before the first attempt and after a temporary failure. No test contacts a live customer system.
+Use `blood test tests/notice_delivery tests/state/notice_delivery.blood --engine native`. The [loopback check](../tests/notice_delivery/network.blood) reopens an encrypted store and verifies the signature and customer projection with a synthetic receiver. The [state model](../tests/state/notice_delivery.blood) checks route changes before the first attempt and after a temporary failure. [Workspace checks](../tests/workspace/impacts/destinations.blood) cover decisions, receipt visibility and retries. The [screen model](../tests/state/assurance/notice_workspace.blood) checks six identities across companies before and after activation. No test contacts a live customer system.
