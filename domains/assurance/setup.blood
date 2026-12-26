@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum SetupChange { Monitoring, Actions }
+
+priv fn planned_profile(t: Tx,id: str) -> Doc {
+    let response = t.get("service_response",id) ?? Doc {}
+    response.only("site_id service_id version service_version enabled recovery_hold_secs reason")
+}
+
+priv fn planned_action_settings(t: Tx,id: str) -> Doc {
+    let settings = t.get("service_action_policy",id) ?? Doc {}
+    settings.only("site_id service_id version response_version handover_version enabled reason policy basis")
+}
+
+priv fn reviewed_actions(t: Tx,settings: Doc,mut review: Doc) fails { Fault } {
+    if !settings.flag("enabled") { return }
+    let policy = settings.read<ServiceActionPolicy>("policy")?
+    let subscription = purchase_permits_response(t,settings,policy.require_subscription)?
+    review.toggle("subscription_ok",subscription)
+    let path = AgreementPath { site_id:settings.require("site_id")?,service_id:settings.require("service_id")? }
+    let coverage = agreement_coverage(t,path,policy.duty,t.now)?
+    review.set("direct_terms",coverage_token(t,coverage)?)
+    review.toggle("direct_support",coverage.decision.support_eligible)
+    review.toggle("direct_case",coverage.decision.automatic_case_allowed)
+    review.toggle("direct_notice",coverage.decision.notification_allowed)
+    review.toggle("direct_review",coverage.decision.requires_review)
+}
+
+priv fn forecast_actions(t: Tx,map: ServiceAssessment,profile: Doc,settings: Doc,active: Doc,
+    finding: ImpactFinding,mut review: Doc) fails { Fault } {
+    let row = active.clone()
+    if !row.has("id") || row.read<ImpactStatus>("status")? != finding.status || row.text("scope") != finding.scope {
+        row.remove("review")
+    }
+    row.put("status",finding.status)
+    let before = if row.has("id") { t.get("service_action",row.text("id")) ?? Doc {} } else { Doc {} }
+    let plan = plan_service_action(t,map,profile,settings,row,before) ?? ActionPlan { gate:.ReviewRequired }
+    review.put("gate",plan.gate)
+    review.put("paths",plan.paths)
+    review.number("action_version",before.num("version"))
+    if plan.coverage is .Some(coverage) { review.set("affected_terms",coverage_token(t,coverage)?) }
+    review.toggle("would_open",plan.create && !before.has("case_id"))
+    let key = if finding.status == .Recovered { "restored_notice_id" } else { "notice_id" }
+    review.toggle("would_notify",plan.notify && !before.has(key))
+}
+
+/// Compare decisions, not the wall-clock timestamp of an identical reading.
+/// Only the owner previews terms. Monitoring administrators need to see
+/// whether their edit will suspend a policy, without its commercial detail.
+priv fn setup_review(t: Tx,id: str,change: SetupChange) -> Doc fails { Fault } {
+    let settings = planned_action_settings(t,id)
+    let response = planned_profile(t,id)
+    let active = live_impact(t,id)?
+    let review = field("response",response)
+    review.number("policy_version",settings.num("version"))
+    if active.has("id") {
+        review.set("impact_id",active.require("id")?)
+        review.number("impact_version",active.read<u64>("version")?)
+        review.number("current_hold_secs",active.read<u64>("recovery_hold_secs")?)
+    }
+    if change == .Monitoring {
+        review.toggle("policy_needs_review",settings.flag("enabled") && settings.num("response_version") != response.num("version"))
+    } else {
+        review.put("settings",settings)
+        if !settings.flag("enabled") { return review }
+        reviewed_actions(t,settings,mut review)?
+    }
+    if !response.flag("enabled") { return review }
+    let map = evaluate_service_map(t)?
+    let profile = t.get("service_response",id)?
+    let breaks = delivery_breaks(t,map,profile)?
+    let finding = assess_delivery(map,profile,active,breaks.unseen)?
+    review.put("health",finding.proof.topology)
+    review.set("scope",finding.scope)
+    if !active.has("id") && finding.status == .Verifying { return review }
+    review.put("status",finding.status)
+    if change == .Actions { forecast_actions(t,map,profile,settings,active,finding,mut review)? }
+    review
+}
+
+/// Stage only the configuration. Assessing a live observation is a
+/// separate command and rechecks authorization before publishing anything.
+priv fn review_service_setup(mut t: Tx,q: Doc,change: SetupChange) -> Doc fails { Fault } {
+    let submit = t.op.route().write
+    let input = q.clone()
+    if submit { input.remove("review_token") }
+    let staged = t.clone()
+    let response = match change {
+        .Monitoring => configure_response(mut staged,input)?
+        .Actions => set_action_policy(mut staged,input)?
+    }
+    let review = setup_review(staged,input.require("service_id")?,change)?
+    let purpose = match change { .Monitoring => "service-response-v1", .Actions => "service-actions-v1" }
+    let terms = field("review",review)
+    terms.set("reason",input.require("reason")?)
+    let token = site_decision_token(t,purpose,terms)
+    if !submit {
+        let out = field("review",review)
+        out.set("review_token",token)
+        return out
+    }
+    if !std.crypto.ct_eq(q.require("review_token")?,token) { fail conflict("Response terms changed. Review the proposal again.") }
+    t = staged
+    response
+}
