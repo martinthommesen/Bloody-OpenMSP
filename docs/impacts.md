@@ -34,6 +34,16 @@ Review an active finding with [ReviewServiceImpact](reference/impacts.md#reviews
 
 The `review` count includes unreviewed uncertain and reduced-redundancy impacts. The list reports the last recorded transition. Use `EvaluateServiceMap` for the current observation times. An impact by itself grants no right to contact a customer, open a case or run a change.
 
+## Follow an investigation to a conclusion
+
+Each new `UNCERTAIN` or `REDUNDANCY_LOST` finding opens a private investigation. The active review count above measures immediate triage. Use [ListImpactInvestigations](reference/impacts.md#listimpactinvestigations) with `state` set to `OPEN` or `IN_REVIEW` for outstanding work across shifts. The oldest arrival comes first. A change in cause starts a separate investigation. A repeat assessment of the same finding does not duplicate it.
+
+1. Inspect the original finding and its observations with `GetImpactInvestigation`, even after recovery.
+2. Use `ClaimImpactInvestigation` and record a reason. Another operator cannot silently take the assignment. An administrator or provider owner can take over with a new reason and the current revision.
+3. As the assigned responder, use `ConcludeImpactInvestigation` with evidence and a reason. Choose `CONFIRMED` for verified customer impact, `NO_IMPACT` when service was unaffected, or `INCONCLUSIVE` when evidence is insufficient.
+
+The live episode follows its monitoring evidence independently. A conclusion never creates a case, issues a notice, changes a service reading or rewrites an earlier decision.
+
 ## Prove recovery
 
 Every relevant input, including backups, must be current, healthy and strictly newer than both the affected state and the last edit anywhere on the path. A new binding, equipment change or completed suppression window moves this cutoff forward. Each verification and recovery record preserves the individual observations and evidence IDs, even when the monitor history rotates. `proof.path_updated_at` and `watch.after` are Unix seconds. A spare's old healthy sample cannot close a failure after a reroute.
