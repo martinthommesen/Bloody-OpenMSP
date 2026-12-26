@@ -165,7 +165,9 @@ Expect `true`, then `RECEIVE`, `INSTALL` and `SWAP_OUT`. Both histories include 
 
 ## Visibility and limits
 
-Clients and requesters must name one active site with a live `VIEW` grant. They can see only installed, active and maintained units there. The response contains ID, company, site, version, manufacturer, model, serial and status. A department or team gives no access. Staff can inspect equipment history at suspended sites.
+Clients and requesters must name one active site with a live `VIEW` grant. They can see only installed, active and maintained units there. [GetAsset and ListAssets](../domains/assets/read.blood) return the same eight fields for each visible unit. They are the ID, company, site, version, manufacturer, model, serial and status. A department or team gives no access.
+
+Staff can search across the company and inspect equipment history at suspended sites. Only staff can filter by purchase or [space](spaces.md), inspect custody and location details or retrieve purchase receipts. On a history request, an optional `site_id` must match the unit's current site. The history includes movements at earlier sites.
 
 A transfer moves equipment within one company. The order and receipts stay at the original site. To inspect them or post another delivery, staff need that site to be active. Retrying a write also requires access to each affected unit’s current site. If your role changes, confirm the order’s status with an authorized colleague before taking further action. Keep provider-owned equipment in the provider's company.
 
