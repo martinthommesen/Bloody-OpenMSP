@@ -6,6 +6,8 @@ The Blood module `openmsp.topology` evaluates a single company's directed depend
 
 Use the [service map](service-map.md) to store definitions and evaluate them against monitored equipment. The rest of this guide describes the underlying Blood evaluator.
 
+To compare what two enrolled endpoints report, use [observed connections](observed-links.md). Review the findings before changing service dependencies.
+
 ## Build the graph
 
 Use the [input types](../domains/topology/input.blood). A `Graph` has a `company_id` and `nodes`. Each node has a unique `id`, matching `company_id`, a `kind` of `SERVICE` or `RESOURCE` and zero or more named `requirements`. All requirements of a node apply. Each requirement names distinct members and the `minimum` count needed to serve. List a dependency once in a group. Reuse it in other groups or services when the equipment really is shared.

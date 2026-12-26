@@ -1,0 +1,53 @@
+# Compare reported connections
+
+The warehouse switch reports a cable from its first port to a port on the branch switch. The branch switch reports the reverse. Those two statements can corroborate the connection. Neither tells you which customer needs it, whether traffic can pass or whether the two paths share a duct. Keep those decisions in the [service map](service-map.md).
+
+The [Blood library](../domains/links/compare.blood) accepts evidence for one company at a time. The caller must select approved observers, authenticate each source, check its registration revision and supply the original document and the actual observation time. Neither decoder connects to a device or follows a reported address.
+
+## Choose a format
+
+For a switch, pass `OPEN_CONFIG_LLDP` in the [profile](../domains/links/snapshot.blood) and supply a complete `openconfig-lldp:lldp` JSON tree. The decoder uses [OpenConfig LLDP 1.2.0](https://github.com/openconfig/public/blob/master/release/models/lldp/openconfig-lldp.yang) and its [identifier types](https://github.com/openconfig/public/blob/master/release/models/lldp/openconfig-lldp-types.yang).
+
+- Require the observer's exact `state/chassis-id` and `state/chassis-id-type`. Device names, management addresses and descriptions never identify a peer.
+- Each `interfaces/interface` has a name. The default local port is that exact `INTERFACE_NAME`. If the other end sees a different ID, explicitly map the local name to its advertised type and value with `ports`. An alias collision rejects the snapshot.
+- Each neighbor needs a unique `id` at this interface, both typed IDs in `state`, numeric `ttl` and quoted `last-update` seconds. [RFC 7951](https://www.rfc-editor.org/rfc/rfc7951#section-6.1) encodes a YANG int64 as a JSON string. The older `age` field counts time since discovery and cannot establish freshness.
+
+For a business feed, choose `DECLARED` and use the [typed document](../tests/links/examples.blood). A cooling controller can report a pipe joining two local connectors.
+
+```json
+{
+  "device": {"kind": "LOCAL", "value": "chiller"},
+  "readings": [{
+    "local": {"kind": "LOCAL", "value": "outlet"},
+    "remote": {
+      "device": {"kind": "LOCAL", "value": "tank"},
+      "port": {"kind": "LOCAL", "value": "intake"}
+    },
+    "ttl_secs": 120,
+    "age_secs": 4
+  }]
+}
+```
+
+Both formats use `openmsp.links.read(profile, payload)`. Keep the source text intact through decoding so duplicate keys can be detected. IDs are case-sensitive except for hexadecimal digits in a colon-separated six-byte MAC address. An explicit empty list contains no positive evidence. A malformed document cannot clear an earlier observation.
+
+## Interpret a comparison
+
+Build one [observer](../domains/links/assessment.blood) per authorized resource with its current readings. Supply the observed and comparison times as Unix seconds. Call `openmsp.links.compare(observers, plans, now)`. Plans are previously agreed pairs. The `expected` flag survives a missing report. Unknown peers are never enrolled implicitly.
+
+| Condition | What the evidence says |
+| --- | --- |
+| `CORROBORATED` | Both sides report exactly the same pair in opposite directions. |
+| `ONE_SIDED` | Only one enrolled end supplies current evidence. |
+| `UNRECOGNIZED` | A current report names a device outside the supplied observer set. |
+| `CONFLICT` | A port occurs in multiple distinct current pairs. Check whether the interface represents a shared medium. |
+| `EXPIRED` | Neither direction supplies current positive evidence and at least one relevant observation is unavailable or too old. |
+| `NOT_REPORTED` | Both ends supplied current snapshots that omit a planned connection. This alone cannot establish a physical disconnection. |
+
+The earlier of the observer's freshness limit and its remaining advertisement lifetime governs. In the example, 116 seconds remain when the sample is taken. The reading expires at exactly that boundary, or sooner if the collector's window closes. Either end can expire first.
+
+## Bounds and verification
+
+The decoder accepts at most 256 KiB, 24 nested containers, 1,024 interfaces and 1,024 reports per observer. Comparison accepts 4,096 observers, 32,768 directions and 8,192 plans. Do not truncate evidence to fit. Divide collection into authorized scopes or reduce the configured input.
+
+Run `blood test tests/links tests/state/links --engine native`. The [decoding model](../tests/state/links/advertisement.blood) varies identity, form and lifetime. The [pairing model](../tests/state/links/compare.blood) varies ordering, expectations, withdrawals, conflicting claims and cutoff times.
