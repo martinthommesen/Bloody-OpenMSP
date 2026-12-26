@@ -1,0 +1,146 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SiteOrderRevisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteOrderRevisionCase {
+    Ready, Unrelated, NoChange, Withdrawn, Approved, Cancelled,
+    Rejected, Repriced, Republished, ChangedCatalog, SameEdition, Duplicate,
+    OtherKey, NoToken, ChangedQuantity, ChangedValue, ChangedMode, Injected,
+    Incomplete, EmptyReason, ChangedReason, WrongVersion, WrongOffer, WrongSite,
+    Visibility, SiteRenamed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteOrderRevisionState {
+    priv prices: bool = false
+    priv attempt: SiteOrderRevisionCase = .Ready
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteOrderRevisionStep { TogglePrices, SetAttempt(SiteOrderRevisionCase) }
+
+impl verify.Named<SiteOrderRevisionStep> for SiteOrderRevisionModel {
+    fn action_name(_m: Self,a: SiteOrderRevisionStep) -> str { std.text.show(a) }
+}
+
+priv fn site_order_revision_scenario(s: SiteOrderRevisionState) -> bool fails { Fault } {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    let permission = if s.prices { commerce_grant(mut t,"buyer",shop.site,["VIEW","SUBSCRIPTIONS"])? } else { "" }
+    t.who = site_principal("buyer")
+    let old = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order")
+    let q = replacement_input(old)?
+    if s.attempt == .NoChange {
+        q.number("expected_offering_version",1)
+        return commerce_rejection(mut t,"PreviewSiteOrderReplacement",q,409)
+    }
+    if s.attempt == .Approved {
+        t.who = site_principal("manager")
+        let decision = storefront_decision(storefront_view(mut t,old)?,true)?
+        let _ = scoped_call(mut t,"DecideSiteOrder",decision)?
+    }
+    t.who = owner.clone()
+    let edit = site_offer_edit(offer)?
+    edit.set("name","New managed office")
+    let published = apply_reviewed_offering(mut t,edit)?.child("offering")
+    t.who = site_principal("buyer")
+    if s.attempt == .Approved { return commerce_rejection(mut t,"PreviewSiteOrderReplacement",q,409) }
+    let preview = scoped_call(mut t,"PreviewSiteOrderReplacement",q)?
+    for side in ["before","after"] {
+        let view = preview.child("review").child(side)
+        if view.has("price") != s.prices || view.ordered().contains("monthly_unit_minor") != s.prices ||
+            view.has("terms_digest") || view.ordered().contains("connector_binding_id") { return false }
+    }
+    let cmd = replacement_review(mut t,q)?
+    let write = "ReplaceSiteOrder"
+    let status = 409u64
+    t.who = owner
+    match s.attempt {
+        .Ready => {}
+        .Unrelated => { let _ = site_fixture(mut t,"","unrelated")? }
+        .Withdrawn => amend_offer(mut t,shop,published,.Withdraw)?
+        .Repriced => amend_offer(mut t,shop,published,.NewRate)?
+        .Republished => {
+            let next = site_offer_edit(published)?
+            next.set("name","Revised again")
+            let _ = apply_reviewed_offering(mut t,next)?
+            cmd.number("expected_offering_version",3)
+        }
+        .ChangedCatalog => amend_offer(mut t,shop,published,.NewEdition)?
+        .Rejected => {
+            t.who = site_principal("manager")
+            let vote = storefront_decision(storefront_view(mut t,old)?,false)?
+            let _ = scoped_call(mut t,"DecideSiteOrder",vote)?
+        }
+        .Cancelled => {
+            t.who = site_principal("buyer")
+            let _ = scoped_call(mut t,"CancelSiteOrder",storefront_cancel(old)?)?
+        }
+        .Duplicate | .OtherKey => {
+            t.who = site_principal("buyer")
+            let _ = scoped_call(mut t,write,cmd)?
+            if s.attempt == .Duplicate { cmd.number("quantity",4) } else { cmd.set("idempotency_key","fresh-key") }
+        }
+        .SameEdition => cmd.number("expected_offering_version",1)
+        .WrongVersion => cmd.number("expected_version",2)
+        .WrongOffer => cmd.number("expected_offering_version",3)
+        .WrongSite => { cmd.set("site_id",shop.outside); status = 403 }
+        .NoToken => { cmd.remove("review_token"); status = 400 }
+        .ChangedQuantity => cmd.number("quantity",5)
+        .ChangedMode => cmd.set("value_mode","explicit")
+        .ChangedReason => cmd.set("reason","An altered reason")
+        .ChangedValue => {
+            let values = cmd.child("values")
+            values.put("connectivity",field("office","Trondheim"))
+            cmd.put("values",values)
+        }
+        .Injected => { cmd.set("offering_id",offer.text("id")); status = 400 }
+        .Incomplete => { cmd.put("values",Doc {}); status = 400 }
+        .EmptyReason => { cmd.set("reason"," "); status = 400 }
+        .Visibility => {
+            if s.prices { let _ = site_revoke(mut t,permission)? }
+            else { let _ = commerce_grant(mut t,"buyer",shop.site,["VIEW","SUBSCRIPTIONS"])? }
+        }
+        .SiteRenamed => rename_publication_site(mut t,shop.site)?
+        .NoChange | .Approved => return false
+    }
+    t.who = site_principal("buyer")
+    if !t.all("work_item").is_empty() || !t.all("commercial_subscription").is_empty() { return false }
+    if !(s.attempt is .Ready | .Unrelated) { return commerce_rejection(mut t,write,cmd,status) }
+    let result = scoped_call(mut t,write,cmd)?
+    if result.child("order").text("status") != "PENDING_APPROVAL" || t.all("site_order").len() != 2 { return false }
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved) ?? return false
+    scoped_call(mut t,write,cmd)?.ordered() == result.ordered() && saved == std.json.encode(t.data)
+}
+
+impl verify.Model<SiteOrderRevisionState,SiteOrderRevisionStep> for SiteOrderRevisionModel {
+    fn init(_m: Self,mut out: Vec<SiteOrderRevisionState>) { out.push(SiteOrderRevisionState {}) }
+    fn actions(_m: Self,_s: SiteOrderRevisionState,mut out: Vec<SiteOrderRevisionStep>) {
+        out.push(.TogglePrices)
+        for value in SiteOrderRevisionCase.values() { out.push(.SetAttempt(value)) }
+    }
+    fn step(_m: Self,s: SiteOrderRevisionState,a: SiteOrderRevisionStep) -> Option<SiteOrderRevisionState> {
+        let next = s
+        match a {
+            .TogglePrices => next.prices = !s.prices
+            .SetAttempt(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SiteOrderRevisionState,mut broken: Vec<verify.FailureId>) {
+        let ok = site_order_revision_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("SiteOrderRevision",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a replacement needs one current buyer review of an available offer and leaves no partial effects" {
+    let spec = verify.spec<SiteOrderRevisionModel,SiteOrderRevisionState,SiteOrderRevisionStep>(SiteOrderRevisionModel {})
+    let run = spec.try_explore(.{ name:"SiteOrderRevision",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 52 && run.space.generated_edges() == 1404
+}
