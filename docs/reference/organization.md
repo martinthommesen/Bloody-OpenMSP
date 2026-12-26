@@ -219,3 +219,15 @@ Read current service health, open cases, replies, unread notices and pending rev
 Read · Access `owner` · Scope `tenant` · Retry `read_only`
 
 Select one active company by `tenant_id`. Supply optional `window_seconds` from 1 to 604800 for upcoming customer and supplier deadlines. Defaults to 3600. The [service operations report](../provider-operations.md) returns `operations` with totals and an `as_of` time. Access requires the current company’s elevation if configured.
+
+## ListProviderStructure
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Browse company groups and companies in the provider directory. Omit `anchor_id` to start at the provider or give a company group ID. Filter by `kind` of `COMPANY_GROUP` or `COMPANY`. The [structure query](../administration.md#query-the-structure) returns labels and direct reporting links for the matching page. It never opens company partitions.
+
+## ListCompanyStructure
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Browse departments, teams and sites in one company. Use a department as `anchor_id` for reporting lines. Filter by `kind` of `DEPARTMENT`, `TEAM` or `SITE`. To see direct presence, choose `DEPARTMENTS_AT_SITE` with a site ID or `SITES_FOR_DEPARTMENT` with a department ID. See the [structure query](../administration.md#query-the-structure) for paging, search and exclusions.
