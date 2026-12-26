@@ -1,0 +1,85 @@
+namespace openmsp
+
+/// Produce only local fixtures. The server never receives the poll lease.
+priv layer InventoryFeed: http.App needs { std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/equipment/cooler",1)?
+        b.add(.Get,"/equipment/carrier",2)?
+        b.add(.Get,"/equipment/fabric",3)?
+        b.add(.Get,"/equipment/refuse",4)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.header("authorization") != .Some("Bearer $PROVIDER_TEST_KEY") ||
+            req.header("x-openmsp-revision") != .Some("1") || req.header("cache-control") != .Some("no-cache") ||
+            req.header("x-openmsp-monitor").is_some() || req.header("x-openmsp-lease").is_some() ||
+            !req.body_bytes().is_empty() { return http.Response.status(400) }
+        if req.route_id == 4 { return http.Response.status(403) }
+        let id = req.header("x-openmsp-inventory-source") ?? return http.Response.status(400)
+        let site = req.header("x-openmsp-site") ?? return http.Response.status(400)
+        let reply = equipment_envelope(id,site,wall_seconds())
+        if req.route_id == 2 {
+            reply.set("snapshot_json",r#"{"ietf-hardware:hardware":{"component":[{"name":"rack","class":"iana-hardware:chassis","mfg-name":"Fjord","model-name":"Edge 4","serial-num":"N-102"}]}}"#)
+        }
+        if req.route_id == 3 {
+            reply.set("snapshot_json",r#"{"openconfig-platform:components":{"component":[{"name":"rack","state":{"type":"openconfig-platform-types:CHASSIS","mfg-name":"Fjord","model-name":"Edge 4","serial-no":"N-103"}}]}}"#)
+        }
+        http.Response.json(200,reply)
+    }
+}
+
+priv fn secured_inventory_cycle(w: Worker) -> bool needs {
+    std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Net,std.sys.Poll,openmsp.transport.NativeTls
+} {
+    provide { TestWorkerKeys,SecureChannel } {
+        let cycle = run_cycle(w) ?? return false
+        cycle.inventory_collected == 3 && cycle.inventory_poll_failures == 2 && cycle.unavailable_inventory_sources == 0 &&
+            cycle.collected == 0 && cycle.poll_failures == 0
+    }
+}
+
+test "three real post-quantum inventory reads succeed while a refused response and wrong certificate identity supply no evidence" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks,std.sys.Host,openmsp.transport.NativeTls,InventoryFeed } {
+        let dir = std.r#test.TempDir.with_prefix("equipment")?
+        defer dir.close_quiet()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?,std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let client = openmsp.transport.receiver_client(dir.path(),std.sys.Net.local_port(listener)?)?
+        let server = transport_fixture(dir.join("equipment.db")?)?
+        let w = inventory_worker(server,client)?
+        for code in ["carrier","fabric","refuse","mismatch"] {
+            let format = match code { "carrier" => "IETF_HARDWARE", "fabric" => "OPEN_CONFIG", _ => "DECLARED" }
+            let endpoint = client.clone()
+            if code == "mismatch" { endpoint.identity.peer_name = "other.test" }
+            let supplier = inventory_worker(server,endpoint,code,format)?
+            w.profile.peers.push(supplier.profile.peers[0].clone())
+        }
+        w.profile.max_per_cycle = 5
+        let ok = scope {
+            let task = fork { secured_inventory_cycle(w) }
+            let received = (try openmsp.transport.accept_for_test(dir.path(),listener,4)).is_ok()
+            let refused = try openmsp.transport.accept_for_test(dir.path(),listener,1)
+            let rejected = refused is .Err(e) && e != .Timeout
+            match std.tasks.Task.join<bool,std.tasks.NoError>(move task) {
+                .Ok(result) => result && received && rejected
+                .Err { .. } => false
+            }
+        }
+        assert ok
+        for i in 0..w.profile.peers.len() {
+            let q = field("source_id",w.profile.peers[i].id)
+            let result = test_owner(server,.GetInventorySource,q)?.child("source").child("poll")
+            let history = test_owner(server,.ListInventoryHistory,q)?.items("snapshots")
+            if i < 3 {
+                assert result.text("outcome") == "COLLECTED" && history.len() == 1
+                q.number("sequence",1)
+                let snapshot = test_owner(server,.GetInventorySnapshot,q)?.child("snapshot")
+                assert snapshot.items("equipment")[0].text("serial") == "N-10${i+1}"
+            } else {
+                let failure = if i == 3 { "REFUSED" } else { "TRANSPORT" }
+                assert result.text("failure") == failure && !result.has("last_sample_at") && history.is_empty()
+            }
+        }
+        assert !stored_text(server.path,"acme")?.contains(PROVIDER_TEST_KEY)
+        assert test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+    }
+}

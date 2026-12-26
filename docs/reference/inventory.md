@@ -8,25 +8,25 @@ Use the [inventory workflow](../inventory.md) to map a physical installation to 
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stale_after_secs` (1–2,592,000) and `profile` with [format](../discovery-formats.md) and optional `skip_unserialized_logical`. Returns the enabled `source`. The site and code stay fixed.
+Set `site_id`, unique `code`, `name`, exact worker account `source_actor`, `stale_after_secs` (1–2,592,000) and `profile` with [format](../discovery-formats.md) and optional `skip_unserialized_logical`. Returns the enabled `source`. The site and code stay fixed. Set `poll_interval_secs` from 1 through one less than `stale_after_secs` for [scheduled inventory](../inventory-worker.md). Omission or 0 selects direct submission.
 
 ## UpdateInventorySource
 
 Write · Access `admin` · Scope `tenant` · Retry `require_key`
 
-Send `source_id`, `expected_version`, `reason` and changes to `name`, `enabled`, `source_actor`, `stale_after_secs` or `profile`. Returns the new `source`. Every change requires a new observation before verification. Resolve open reviews before disabling a source.
+Send `source_id`, `expected_version`, `reason` and changes to `name`, `enabled`, `source_actor`, `stale_after_secs`, `poll_interval_secs` or `profile`. Omit the interval to leave it unchanged or set 0 to stop polling and accept direct submissions. Returns the new `source`. Every change requires a new observation before verification. Resolve open reviews before disabling a source.
 
 ## GetInventorySource
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `source_id`. Returns `source` with its current profile, plus `manifest` when one exists.
+Supply `source_id`. Returns `source` with its current profile, plus `manifest` when one exists. Scheduled sources include `source.poll` with their current lease outcome and schedule. Only a successful observation advances `last_sample_at`.
 
 ## ListInventorySources
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Optionally filter by `site_id`. Returns an authorized page of `sources`, including paused ones.
+Optionally filter by `site_id`. Returns an authorized page of `sources`, including paused ones. Scheduled sources have the same `poll` summary as `GetInventorySource`.
 
 ## SetExpectedInventory
 
@@ -38,7 +38,19 @@ Supply `source_id`, the source's `expected_version`, `expected_manifest_version`
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Only the bound worker can send `source_id`, `expected_version`, `observed_at` (Unix seconds) and the original UTF-8 string in `snapshot_json`. Omit idempotency keys. Returns `sequence`, `equipment_count`, `skipped_logical` and `duplicate`. A byte-identical, still fresh repeat of the newest observation has no effect. All other reports must advance acquisition time.
+For a direct submission source only, the bound worker sends `source_id`, `expected_version`, `observed_at` (Unix seconds) and the original UTF-8 string in `snapshot_json`. Omit idempotency keys. Returns `sequence`, `equipment_count`, `skipped_logical` and `duplicate`. A byte-identical, still fresh repeat of the newest observation has no effect. All other reports must advance acquisition time.
+
+## ClaimInventoryPoll
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Supply `sources` with 1–128 unique `{id,version}` entries matching the local deployment. Omit an idempotency key. Only the bound worker actor may claim an enabled, scheduled source at an active site. Returns `unavailable` and `idle`. A due claim also returns `tenant_id`, `source_actor`, `source_id`, `site_id`, `expected_version`, a single-use `lease` and `expires_at` in Unix seconds. Keep the lease local.
+
+## ReportInventoryPoll
+
+Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
+
+Before expiry send `source_id`, `expected_version` and the exact `lease` as the same worker. Include either `observed_at` with `snapshot_json` as for direct submission, or `failure` set to `TRANSPORT`, `REFUSED`, `CREDENTIAL` or `UNREADABLE`. Omit an idempotency key. Returns `outcome` (`COLLECTED`, `DUPLICATE` or `FAILED`), `next_poll_at`, `consecutive_failures` and the snapshot receipt or failure category. A rejected payload leaves the lease unchanged. If still valid the worker reports its failure separately.
 
 ## ListInventoryHistory
 

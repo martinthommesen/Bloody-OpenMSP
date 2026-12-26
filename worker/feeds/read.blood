@@ -1,0 +1,59 @@
+namespace openmsp
+
+priv fn feed_text(reply: http.Reply,limit: u64) -> str fails { FeedFailure } {
+    if reply.status != 200 { fail FeedFailure.Refused }
+    if reply.body.len() > limit { fail FeedFailure.Unreadable }
+    std.text.from_utf8_slice(reply.body) ?? fail FeedFailure.Unreadable
+}
+
+priv fn read_feed(p: WorkerProfile,route: PollContract,task: Doc) -> Doc
+    needs { WorkerCredentials,WorkerChannel,std.sys.Clock } fails { FeedFailure } {
+    let id = task.text(route.id)
+    let peer = p.find_peer(feed_peer_kind(route.kind),id) ?? fail FeedFailure.Credential
+    if !safe_segment(id) || peer.version != task.num("expected_version") || p.tenant_id != task.text("tenant_id") ||
+        p.actor != task.text("source_actor") { fail FeedFailure.Credential }
+    let target = match route.kind {
+        .Monitor => "X-OpenMSP-Monitor: $id\r\n"
+        .Inventory => {
+            let site = task.text("site_id")
+            if !safe_segment(site) { fail FeedFailure.Credential }
+            "X-OpenMSP-Inventory-Source: $id\r\nX-OpenMSP-Site: $site\r\n"
+        }
+    }
+    let token = WorkerCredentials.read(peer.credential_env) ?? fail FeedFailure.Credential
+    defer std.text.zeroize(mut token)
+    if !valid_bearer(token) { fail FeedFailure.Credential }
+    let headers = "Accept: application/json\r\nCache-Control: no-cache\r\nAuthorization: Bearer $token\r\nX-OpenMSP-Revision: ${peer.version}\r\n$target"
+    defer std.text.zeroize(mut headers)
+    let deadline = wall_seconds() + (peer.client.timeout_ms + 999) / 1000
+    if deadline >= task.num("expires_at") { fail FeedFailure.Transport }
+    let reply = WorkerChannel.submit(peer,.Get,headers,"") ?? fail FeedFailure.Transport
+    match route.kind {
+        .Monitor => decode_monitor_feed(task,reply)?
+        .Inventory => decode_inventory_feed(task,reply)?
+    }
+}
+
+/// A rejected observation aborts its entire transaction. Complete only
+/// that lease with a coarse error, never with partial evidence.
+priv fn complete_feed(worker: Worker,route: PollContract,task: Doc)
+    -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerChannel,WorkerCredentials } fails { Fault } {
+    let request = task.only("${route.id} expected_version lease")
+    let evidence = try read_feed(worker.profile,route,task)
+    match evidence {
+        .Err(reason) => request.put("failure",reason)
+        .Ok(sample) => {
+            let record = request.clone()
+            record.merge(sample,route.samples)
+            let saved = try worker_call(worker,route.report,record)
+            match saved {
+                .Ok(result) => return result
+                .Err(e) => {
+                    if e.status != 400 && e.status != 409 { fail e }
+                    request.put("failure",FeedFailure.Unreadable)
+                }
+            }
+        }
+    }
+    worker_call(worker,route.report,request)?
+}

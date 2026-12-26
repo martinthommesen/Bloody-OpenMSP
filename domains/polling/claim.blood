@@ -1,0 +1,68 @@
+namespace openmsp
+
+priv struct PollTarget {
+    priv source: Doc
+    priv interval_secs: u64
+}
+
+priv fn current_poll_binding(t: Tx,route: PollContract,selector: PollBinding) -> Option<PollTarget> fails { Fault } {
+    let row = t.get(route.source,selector.id) ?? return .None
+    if row.text("source_actor") != t.who.actor || row.read<u64>("version")? != selector.version ||
+        !row.read<bool>("enabled")? { return .None }
+    let interval = match route.kind {
+        .Monitor => {
+            let p = row.read<MonitorProfile>("profile")?
+            if p.channel != .Poll || !active_monitor_site(t,row)? { return .None }
+            p.interval_secs
+        }
+        .Inventory => {
+            if !inventory_active(t,row)? { return .None }
+            inventory_interval(row)?
+        }
+    }
+    if interval == 0 { return .None }
+    .Some(PollTarget { source:move row,interval_secs:interval })
+}
+
+/// Compare deadlines across the full approved set. A repeatedly failing
+/// early entry in the deployment file must not starve later feeds.
+priv fn claim_poll(mut t: Tx,route: PollContract,q: Doc) -> Doc fails { Fault } {
+    service_input(q,route.bindings)?
+    let bindings = q.read<Vec<PollBinding>>(route.bindings)?
+    if bindings.is_empty() || bindings.len() > 128 { fail invalid("supply one to 128 ${route.bindings}") }
+    let selected = Doc {}
+    let unavailable: u64 = 0
+    let earliest = t.now
+    let seen = Set.new<str>()
+    for entry in bindings {
+        if !safe_segment(entry.id) || entry.version == 0 || !seen.insert(entry.id.clone()) { fail invalid("invalid feed binding") }
+        let .Some(target) = current_poll_binding(t,route,entry)? else { unavailable += 1; continue }
+        let state = poll_state(t,route,target.source)?
+        let due = if state.expires_at > 0 { state.expires_at } else { state.next_poll_at }
+        if due > earliest || (due == earliest && selected.has("id")) { continue }
+        earliest = due
+        selected = target.source.clone()
+    }
+    let result = field("unavailable",unavailable)
+    result.toggle("idle",!selected.has("id"))
+    if !selected.has("id") { return result }
+    let id = selected.require("id")?
+    let state = poll_state(t,route,selected)?
+    if state.expires_at != 0 { state.consecutive_failures += 1 }
+    let scope = encode_parts([t.tenant.clone(),poll_key(selected),t.who.actor.clone(),"${state.site_version}",t.head()])
+    let token = t.sign("${route.records}-lease",scope)
+    state.lease_hash = digest(token)
+    state.claimed_at = t.now
+    state.expires_at = t.now + 45
+    let _ = t.save(route.records,poll_key(selected),field("state",state))
+    let context = match route.kind {
+        .Monitor => "tenant_id resource_uri source_actor"
+        .Inventory => "tenant_id site_id source_actor"
+    }
+    result.merge(selected,context)
+    result.set(route.id,id)
+    result.number("expected_version",selected.read<u64>("version")?)
+    result.number("expires_at",state.expires_at)
+    result.set("lease",token)
+    result
+}

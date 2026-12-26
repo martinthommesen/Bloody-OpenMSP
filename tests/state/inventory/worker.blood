@@ -1,0 +1,120 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct InventoryFeedModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryFault {
+    Fresh, Repeat, WrongTenant, WrongSite, WrongId, WrongRevision, MissingTime, DuplicateKey,
+    UnknownField, Malformed, Old, Future, Refused, Offline, MissingKey, StalePin, AnotherActor
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct InventoryFeedCase {
+    priv fault: InventoryFault = .Fresh
+    priv prior: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum InventoryFeedStep { Prior, Set(InventoryFault) }
+
+impl verify.Named<InventoryFeedStep> for InventoryFeedModel {
+    fn action_name(_m: Self,a: InventoryFeedStep) -> str { std.text.show(a) }
+}
+
+priv fn test_inventory_reply(sample: Doc,fault: InventoryFault) -> http.Reply fails { Fault } {
+    let q = sample.clone()
+    match fault {
+        .Fresh => {}
+        .Repeat => q.number("observed_at",300)
+        .WrongTenant => q.set("tenant_id","other")
+        .WrongSite => q.set("site_id","elsewhere")
+        .WrongId => q.set("source_id","other")
+        .WrongRevision => q.number("source_version",2)
+        .MissingTime => q.remove("observed_at")
+        .DuplicateKey => {
+            let raw = q.ordered().replace(r#""tenant_id":"acme""#,r#""tenant_id":"acme","tenant_id":"acme""#)
+            return http.Reply { status:200,headers:"",body:std.bytes.of_str(raw) }
+        }
+        .UnknownField => q.set("url","https://invalid.example")
+        .Malformed => q.set("snapshot_json",r#"{"equipment":[]}"#)
+        .Old => q.number("observed_at",5)
+        .Future => q.number("observed_at",306)
+        .Refused => return http.Reply { status:302,headers:"",body:[] }
+        .Offline => fail denied()
+        .MissingKey | .StalePin | .AnotherActor => fail conflict("unapproved feed reached the channel")
+    }
+    http.Reply { status:200,headers:"",body:std.bytes.of_str(q.ordered()) }
+}
+
+/// Simulate the external peer only. The real worker uses its encrypted
+/// transactions, clock, request headers and evidence parser in each state.
+priv fn inventory_feed_case(s: InventoryFeedCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,WorkerCredentials } fails { Fault } {
+    let server = transport_fixture("/inventory/recovery.db")?
+    let w = inventory_worker(server,worker_endpoint())?
+    let q = field("source_id",w.profile.peers[0].id)
+    if s.prior {
+        std.sim.ClockCtrl.set_wall_base(300_000_000_000)
+        let cycle = provide { InventoryFixture(.Fresh) } { run_cycle(w)? }
+        if cycle.inventory_collected != 1 { return false }
+    }
+    let trial = w.clone()
+    match s.fault {
+        .MissingKey => trial.profile.peers[0].credential_env = "OPENMSP_WORKER_KEY_MISSING"
+        .StalePin => trial.profile.peers[0].version = 2
+        .AnotherActor => trial.profile.actor = "unknown-worker"
+        _ => {}
+    }
+    std.sim.ClockCtrl.set_wall_base(305_000_000_000)
+    let result = provide { InventoryFixture(s.fault) } { run_cycle(trial)? }
+    let duplicate = s.fault == .Repeat && s.prior
+    let fresh = s.fault == .Fresh || (s.fault == .Repeat && !s.prior)
+    let skipped = s.fault is .StalePin | .AnotherActor
+    let missing = s.fault == .MissingKey
+    let failed = !duplicate && !fresh && !skipped && !missing
+    if (result.inventory_collected == 1) != fresh || (result.inventory_duplicates == 1) != duplicate ||
+        (result.inventory_poll_failures == 1) != failed || (result.missing_credentials == 1) != missing ||
+        (result.unavailable_inventory_sources == 1) != skipped { return false }
+    let poll = test_owner(server,.GetInventorySource,q)?.child("source").child("poll")
+    let count = (if s.prior { 1u64 } else { 0 }) + (if fresh { 1u64 } else { 0 })
+    if test_owner(server,.ListInventoryHistory,q)?.items("snapshots").len() != count { return false }
+    if failed {
+        let reason = match s.fault { .Refused => "REFUSED", .Offline => "TRANSPORT", _ => "UNREADABLE" }
+        if poll.text("failure") != reason || poll.num("next_poll_at") != 310 { return false }
+    }
+    if poll.has("last_sample_at") != (count > 0) { return false }
+    if count > 0 && poll.num("last_sample_at") != (if s.fault == .Fresh { 305u64 } else { 300 }) { return false }
+    std.sim.ClockCtrl.set_wall_base(310_000_000_000)
+    let recovered = provide { InventoryFixture(.Fresh) } { run_cycle(w)? }
+    let view = test_owner(server,.GetInventorySource,q)?.child("source").child("poll")
+    let history = test_owner(server,.ListInventoryHistory,q)?.items("snapshots")
+    recovered.inventory_collected == 1 && view.text("outcome") == "COLLECTED" && !view.has("failure") &&
+        history.len() == count+1 && view.num("last_sample_at") == 310 && test_owner(server,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+}
+
+impl verify.Model<InventoryFeedCase,InventoryFeedStep> for InventoryFeedModel {
+    fn init(_m: Self,mut out: Vec<InventoryFeedCase>) { out.push(InventoryFeedCase {}) }
+    fn actions(_m: Self,_s: InventoryFeedCase,mut out: Vec<InventoryFeedStep>) {
+        out.push(.Prior)
+        for fault in InventoryFault.values() { out.push(.Set(fault)) }
+    }
+    fn step(_m: Self,s: InventoryFeedCase,a: InventoryFeedStep) -> Option<InventoryFeedCase> {
+        let next = s
+        match a { .Prior => next.prior = !s.prior, .Set(value) => next.fault = value }
+        .Some(next)
+    }
+    fn check(_m: Self,s: InventoryFeedCase,mut failures: Vec<verify.FailureId>) {
+        let ok = provide {
+            std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys
+        } { inventory_feed_case(s) ?? false }
+        if !ok { failures.push(verify.FailureId.invariant("inventory peer and retry",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an enrolled feed can recover without accepting misdirected or malformed equipment evidence" {
+    let spec = verify.spec<InventoryFeedModel,InventoryFeedCase,InventoryFeedStep>(InventoryFeedModel {})
+    let run = spec.try_explore(.{ name:"InventoryFeed",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 34 && run.space.generated_edges() == 612
+}
