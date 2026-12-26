@@ -1,0 +1,99 @@
+namespace openmsp
+
+priv fn order_reviewer(actor: str,role: Role = .Admin) -> Principal {
+    Principal { actor:actor.clone(),role,tenant:if role == .Owner { "*" } else { "acme" } }
+}
+
+priv fn read_order_queue(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    scoped_call(mut t,"ListOrderReviews",q)?
+}
+
+test "an expired dispatch needs a worker check before review and a different actor must make the decision" {
+    let t = trial_tx()
+    let id = ordered_fixture(mut t,true,1)?.require("id")?
+    let job = reserve_next(mut t,id)?
+    let sender = t.who.actor.clone()
+    t.who = order_reviewer("reader")
+    let saved = std.json.encode(t.data)
+    t.now += ORDER_DEADLINE-1
+    assert read_order_queue(mut t,Doc {})?.items("orders").is_empty()
+    t.now += 1
+    let due = read_order_queue(mut t,Doc {})?
+    assert due.child("counts").num("expired") == 1 && due.items("orders").len() == 1
+    let waiting = due.items("orders")[0]
+    assert waiting.text("state") == "EXPIRED" && waiting.text("since") == stamp(t.now)
+    assert waiting.text("order_work_item_id") == id && !due.ordered().contains(job.require("lease")?)
+    assert std.json.encode(t.data) == saved
+    t.who = order_reviewer(sender)
+    let frozen = reserve_next(mut t,id)?
+    assert frozen.text("action") == "review" && !frozen.has("payload")
+    t.who = order_reviewer(sender)
+    let self = read_order_queue(mut t,Doc {})?
+    assert self.child("counts").num("needs_peer") == 1 && self.items("orders")[0].text("state") == "NEEDS_PEER"
+    assert read_order_queue(mut t,field("state","ELIGIBLE"))?.items("orders").is_empty()
+    t.who = order_reviewer("reviewer",.Owner)
+    let available = read_order_queue(mut t,field("state","ELIGIBLE"))?
+    assert available.child("counts").num("eligible") == 1 && available.items("orders")[0].text("direction") == "apply"
+    let overview = scoped_call(mut t,"GetCompanyOperations",Doc {})?.child("operations")
+    assert overview.child("fulfillment").ordered() == available.child("counts").ordered()
+    assert !overview.ordered().contains(job.require("operation_id")?)
+    assert read_order_queue(mut t,field("state","EXPIRED"))?.items("orders").is_empty()
+}
+
+test "a site purchase under review is visible once to administrators and never exposes provider or requester fields" {
+    let t = trial_tx()
+    let sale = provider_sale(mut t)?
+    let task = provider_site_claim(mut t,sale)?
+    let _ = scoped_call(mut t,"ReportOrderStep",provider_report(task,"unknown"))?
+    let site = sale.order.require("site_id")?
+    let before = std.json.encode(t.data)
+    for role in [Role.Requester,Role.Client,Role.Operator,Role.Worker,Role.Auditor] {
+        t.who = order_reviewer("subscriber",role)
+        assert unchanged_map_error(mut t,"ListOrderReviews",Doc {},403)
+    }
+    t.who = order_reviewer("reviewer")
+    let output = read_order_queue(mut t,field("site_id",site))?
+    assert output.items("orders").len() == 1 && output.items("orders")[0].text("site_id") == site
+    assert output.items("orders")[0].text("order_work_item_id") == sale.id
+    for hidden in ["lease","receipt","resources","requester_pseudonym_id","actor","connector_binding_id",
+        "operation_id","provider_reference","service_characteristics_json","Bergen","openbao://"] {
+        assert !output.ordered().contains(hidden)
+    }
+    for q in [field("state","ELIGIBLE "),field("state","ALL"),field("search"," "),field("phase","review"),field("site_id",3u64)] {
+        assert unchanged_map_error(mut t,"ListOrderReviews",q,400)
+    }
+    assert unchanged_map_error(mut t,"ListOrderReviews",field("site_id","absent"),403)
+    assert std.json.encode(t.data) == before
+}
+
+test "read-only review pages keep work with equal wait times in stable order and scope counts to the text filter" {
+    let t = trial_tx()
+    prepare_order_fixture(mut t,true)?
+    let keys: Vec<str> = []
+    for i in 0..23 {
+        t.who = order_reviewer("staff")
+        let q = order_request([request_line("access.vpn","access")])
+        q.set("title",if i < 20 { "Distribution" } else { "South clinic" })
+        let id = order_call(mut t,"CreateWorkItem",q)?.child("work_item").require("id")?
+        let grant = reserve_next(mut t,id)?
+        let _ = order_call(mut t,"ReportOrderStep",provider_report(grant,"unknown"))?
+        keys.push(id)
+    }
+    keys.sort()
+    t.who = order_reviewer("reviewer")
+    let before = t.seq()
+    let page1 = read_order_queue(mut t,field("page",field("page_size",20u64)))?
+    let cursor = page1.child("page").require("next_page_token")?
+    let page2 = read_order_queue(mut t,field("page",field("page_token",cursor)))?
+    let seen: Vec<str> = []
+    for result in [page1,page2] {
+        assert result.child("counts").num("eligible") == 23
+        for row in result.items("orders") { seen.push(row.require("order_work_item_id")?) }
+    }
+    assert seen == keys
+    let clinics = read_order_queue(mut t,field("search","CLINIC"))?
+    assert clinics.child("counts").num("eligible") == 3 && clinics.items("orders").len() == 3
+    let last = read_order_queue(mut t,field("search","ord-23"))?
+    assert last.items("orders").len() == 1 && last.items("orders")[0].text("display_key") == "ORD-23"
+    assert t.seq() == before
+}
