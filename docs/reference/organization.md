@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md)
 
-A tenant isolates one company. [Sites](../sites.md) belong directly to that company. A team groups responders. A sub-unit groups work. [Administration](../administration.md) describes the workspace. [Directory provisioning](directory.md) owns synchronized membership. Membership, profiles and party roles do not by themselves create login credentials.
+A tenant isolates one company. [Sites](../sites.md) belong directly to that company. A team groups responders. A department groups work. [Administration](../administration.md) describes the workspace. [Directory provisioning](directory.md) owns synchronized membership. Membership, profiles and party roles do not by themselves create login credentials.
 
 ## GetProvider
 
@@ -70,23 +70,23 @@ Write · Access `admin` · Scope `tenant` · Retry `replay`
 
 Supply a local `team_id` and `expected_version`. Optional `confirmation` must match the current slug. Work or on-call references block removal.
 
-## UpsertSubUnit
+## UpsertDepartment
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Otherwise, without `sub_unit_id` a matching slug selects the existing row. To rename safely pass `sub_unit_id` and `expected_version`. Returns `sub_unit`.
+Supply `slug` and `name` with an optional `unit_kind`. Set `create_only` to reject a duplicate slug. Otherwise, without `department_id` a matching slug selects the existing row. To rename safely pass `department_id` and `expected_version`. Returns `department`.
 
-## ListSubUnits
+## ListDepartments
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `sub_units`. Use a saved ID and version when changing or removing one.
+Returns a page of `departments`. Use a saved ID and version when changing or removing one.
 
-## DeleteSubUnit
+## DeleteDepartment
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `sub_unit_id`. Include `expected_version` and `confirmation` with the current slug to guard the removal. A reference from work prevents it.
+Supply `department_id`. Include `expected_version` and `confirmation` with the current slug to guard the removal. A reference from work prevents it.
 
 ## UpsertSubject
 
@@ -177,3 +177,33 @@ Read a page of `grants`, optionally by `site_id`. Administrators can see issued 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 Supply `grant_id`, `expected_version` and `reason`. Returns the revoked `grant`. Child grants immediately lose effect.
+
+## CreateCompanyGroup
+
+Write · Access `owner` · Scope `directory` · Retry `require_key`
+
+Provide a unique `slug` and a `name`. Set `parent_group_id` for a reporting subgroup. Returns `group`. Use the provider directory without a tenant selector.
+
+## ListCompanyGroups
+
+Read · Access `owner` · Scope `directory` · Retry `read_only`
+
+Read a page of `groups` with their direct `company_count`. Limit to one `parent_group_id` or pass an empty string for top-level groups.
+
+## UpdateCompanyGroup
+
+Write · Access `owner` · Scope `directory` · Retry `require_key`
+
+Pass `group_id`, `expected_version` and a new `name` or `parent_group_id`. An empty parent moves the group to the top level. Cyclic links fail. Returns `group`.
+
+## DeleteCompanyGroup
+
+Write · Access `owner` · Scope `directory` · Retry `require_key`
+
+Pass `group_id` and `expected_version`. Move all companies and child groups out first. Optional `confirmation` must match the current slug. Returns `deleted`.
+
+## AssignTeamDepartment
+
+Write · Access `admin` · Scope `tenant` · Retry `require_key`
+
+Pass `team_id`, `expected_version` and `department_id` or the empty string for a company-wide team. Returns the updated `team`. This command can move a SCIM-managed team without modifying its name or roster.
