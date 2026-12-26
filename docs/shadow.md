@@ -95,6 +95,52 @@ For `REPORTED` only, the reference worker sends [RecordShadowEvidence](reference
 
 The first observation owns its slot. A fresh submission with identical content marks a duplicate slot. Different evidence marks a conflict. Neither changes the original reading or receipt time. Each flag can be added once. A further redundant reference command with a new key fails. At most two cells per scheduled entity interval are stored and each cell changes at most twice after creation. Timestamps outside the run, future observations and receipts at or after `close_at` are rejected for the reference stream. Native observations outside the window continue normal monitoring without contributing evidence.
 
+## Submit a complete interval
+
+Use [RecordShadowFrame](reference/shadow.md#recordshadowframe) when an independent observer can send every reported condition it owns in one command. Use [RecordShadowEvidence](reference/shadow.md#recordshadowevidence) for individual observations that arrive separately. The native worker still collects its own evidence.
+
+Send one comparison and site, a new idempotency key and 1–32 samples. Include each `REPORTED` entity assigned to this worker exactly once. Omit entities assigned to other workers and all `ENROLLED` references. Echo each resource and binding from the plan. Use the actual observation times. All must belong to the same scheduled interval. For an observer assigned both inputs, the request looks like this.
+
+```json
+{
+  "idempotency_key": "warehouse-interval-12",
+  "comparison_id": "trial-id",
+  "site_id": "warehouse",
+  "samples": [
+    {
+      "entity_key": "primary",
+      "resource_uri": "urn:asset:primary",
+      "feed_id": "external-1",
+      "revision": 2,
+      "metric_key": "online",
+      "reading": {"observed_at": 1900000000, "signal": "IMPAIRED", "notice": "RAISED"}
+    },
+    {
+      "entity_key": "backup",
+      "resource_uri": "urn:asset:backup",
+      "feed_id": "external-2",
+      "revision": 1,
+      "metric_key": "online",
+      "reading": {"observed_at": 1900000001, "signal": "HEALTHY"}
+    }
+  ]
+}
+```
+
+The reply lists the zero-based `interval_index` and each entity’s duplicate and conflict flags in submission order. The server records a single receipt time. An invalid or unassigned reading, a changed source, an exhausted duplicate or a missing member rejects the entire frame. Nothing from it survives a rejection. Retry a lost reply with the exact original body, key and order. A new key can add flags to previously recorded evidence but never replaces a reading. Inspect each returned flag before continuing.
+
+### Measure the cost of submission
+
+In a synthetic loopback trial, a single observer reported 32 conditions over five eight-second intervals. We measured the total time spent submitting the reference readings, excluding the wait for each interval. Each completed trial had 160 timely pairs and 838 audit records after review and restart.
+
+| Submission method | Reference writes | Time across five intervals |
+| --- | ---: | ---: |
+| One command per reading | 160 | 20.725 s |
+| One complete interval per command | 5 | 0.773 s |
+| Repeat with a fresh store | 5 | 0.711 s |
+
+An earlier run with individual writes missed the six-second receipt deadline under load. Repeat both methods with the same interval, delay limit and signal schedule on a fresh store. Include one impairment and recovery per condition. Check the sealed report for missing or late evidence before comparing times. These development timings depend on host load and store size.
+
 ## Seal and investigate
 
 At `close_at = ends_at + max_receipt_delay_secs` a staff member can [seal the comparison](reference/shadow.md#sealshadowcomparison). Use the returned ID and version. The server rereads every scheduled slot and verifies the active site epoch and monitor revision. An absent slot stays missing. The immutable report includes a separate assessment for each entity with its reference mode. [GetShadowComparison](reference/shadow.md#getshadowcomparison) with `entity_key` pages the evidence, including empty intervals.
@@ -143,6 +189,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | MonitoringCriteria | Eight criteria forms across two roles and two pages. Reject unexpected filters, preserve valid time windows and enforce staff access. | 32 | 320 |
 | ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
+| ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
 | ShadowCapture | Five prior slot states, seven submissions. The initial reading survives every retry. | 35 | 420 |
 | ShadowPatterns | All pairs of four-interval binary traces. Quiet, disagreement and exercised agreement stay distinct. | 256 | 8,192 |
 | ShadowEvidence | Twelve changes in each of five slots on both sides. Bad evidence cannot pass. | 120 | 2,160 |

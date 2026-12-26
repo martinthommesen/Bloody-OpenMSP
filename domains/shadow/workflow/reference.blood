@@ -1,14 +1,60 @@
 namespace openmsp
 
-priv struct ReferenceScope {
-    priv id: str
-    priv entity: u64
-    priv bounds: openmsp.shadow.Schedule
-    priv status: ComparisonStatus
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ReferenceSample {
+    priv entity_key: str
+    priv resource_uri: str
+    priv feed_id: str
+    priv revision: u64
+    priv metric_key: str
+    priv reading: openmsp.shadow.Reading
 }
 
-/// The request echoes the approved route. Only the authenticated worker
-/// identity and the original plan can authorize this reference lane.
+priv struct BoundReading {
+    priv index: u64
+    priv key: str
+    priv reading: openmsp.shadow.Reading
+}
+
+priv struct ReferenceScope {
+    priv id: str
+    priv bounds: openmsp.shadow.Schedule
+    priv status: ComparisonStatus
+    priv members: Vec<BoundReading> = []
+    priv interval: u64 = 0
+}
+
+priv fn reference_samples(q: Doc,frame: bool) -> Vec<ReferenceSample> fails { Fault } {
+    if frame {
+        service_input(q,"comparison_id site_id samples")?
+        let members = q.read<Vec<ReferenceSample>>("samples")?
+        if members.is_empty() || members.len() > openmsp.shadow.MAX_ENTITIES {
+            fail invalid("Include 1 to 32 reference samples.")
+        }
+        return members
+    }
+    let names = "entity_key resource_uri feed_id revision metric_key reading"
+    service_input(q,"comparison_id site_id $names")?
+    let sample = std.json.decode<ReferenceSample>(q.only(names).ordered()) ?? fail invalid("Check the reference sample.")
+    [sample]
+}
+
+/// A worker owns only its reported conditions. A frame covers that
+/// complete assignment, even if another observer shares the comparison.
+priv fn assigned_references(plan: openmsp.shadow.Plan,actor: str) -> Map<str,u64> {
+    let assigned = Map.new<str,u64>()
+    for i in 0..plan.entities.len() {
+        let scope = plan.entities[i]
+        if scope.reference_mode == .Reported && scope.reference.source_actor == actor {
+            assigned.insert(scope.key.clone(),i)
+        }
+    }
+    assigned
+}
+
+/// Recheck each live binding even on a receipt replay. Reading times
+/// can differ within one interval. Never round them to a common instant.
 priv fn reference_scope(t: Tx,q: Doc) -> ReferenceScope fails { Fault } {
     if t.who.role != .Worker { fail denied() }
     let id = q.text("comparison_id")
@@ -16,31 +62,28 @@ priv fn reference_scope(t: Tx,q: Doc) -> ReferenceScope fails { Fault } {
     let plan = row.read<openmsp.shadow.Plan>("plan")?
     if q.text("site_id") != plan.site_id { fail denied() }
     let bounds = openmsp.shadow.schedule(plan) catch { e => fail shadow_fault(e) }
-    for i in 0..plan.entities.len() {
-        let scope = plan.entities[i]
-        if scope.key != q.text("entity_key") { continue }
-        if scope.reference_mode != .Reported { fail denied() }
-        let ref = scope.reference
-        if ref.source_actor != t.who.actor || scope.resource_uri != q.text("resource_uri") ||
-            ref.feed_id != q.text("feed_id") || ref.metric_key != q.text("metric_key") ||
-            ref.revision != q.read<u64>("revision")? { fail denied() }
-        let site = t.get("site",plan.site_id) ?? fail denied()
-        if shadow_eligibility(t,site,row.read<u64>("collection_epoch")?,scope,plan.policy.interval_secs)? != .Current {
-            fail denied()
+    let site = t.get("site",plan.site_id) ?? fail denied()
+    let epoch = row.read<u64>("collection_epoch")?
+    let assigned = assigned_references(plan,t.who.actor)
+    let frame = t.op == .RecordShadowFrame
+    let samples = reference_samples(q,frame)?
+    let scope = ReferenceScope { id,bounds,status:row.read<ComparisonStatus>("status")? }
+    let seen = Set.new<u64>()
+    for sample in samples {
+        let index = assigned.get(sample.entity_key) ?? fail denied()
+        if !seen.insert(index) { fail invalid("Include each condition only once.") }
+        let entity = plan.entities[index]
+        let ref = entity.reference
+        if entity.resource_uri != sample.resource_uri || ref.feed_id != sample.feed_id ||
+            ref.metric_key != sample.metric_key || ref.revision != sample.revision { fail denied() }
+        if shadow_eligibility(t,site,epoch,entity,plan.policy.interval_secs)? != .Current { fail denied() }
+        let interval = openmsp.shadow.slot(bounds,sample.reading.observed_at) catch { e => fail shadow_fault(e) }
+        if !scope.members.is_empty() && interval != scope.interval {
+            fail invalid("Use one scheduled interval per reference frame.")
         }
-        return ReferenceScope { id,entity:i,bounds,status:row.read<ComparisonStatus>("status")? }
+        scope.interval = interval
+        scope.members.push(BoundReading { index,key:entity.key.clone(),reading:sample.reading })
     }
-    fail denied()
-}
-
-priv fn record_reference(mut t: Tx,q: Doc) -> Doc fails { Fault } {
-    service_input(q,"comparison_id entity_key site_id resource_uri feed_id revision metric_key reading")?
-    let scope = reference_scope(t,q)?
-    if scope.status != .Collecting { fail conflict("comparison closed") }
-    let reading = q.read<openmsp.shadow.Reading>("reading")?
-    let cell = save_shadow_cell(mut t,scope.id,scope.bounds,scope.entity,.Reported,reading)?
-    let result = field("comparison_id",scope.id)
-    result.toggle("duplicate",cell.duplicate)
-    result.toggle("conflict",cell.conflict)
-    result
+    if frame && scope.members.len() != assigned.len() { fail invalid("Include all assigned conditions for this interval.") }
+    scope
 }
