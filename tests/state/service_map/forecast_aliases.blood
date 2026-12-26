@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SupplyForecastModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyBinding { Separate, Shared, Reassigned, Removed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LossTarget { First, Second, Both, Auxiliary, Node }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SupplyForecastCase {
+    priv binding: SupplyBinding = .Separate
+    priv target: LossTarget = .First
+    priv suspended: bool = false
+    priv restored: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SupplyForecastStep { Bind(SupplyBinding), Lose(LossTarget), Suspend, Restore }
+
+impl verify.Named<SupplyForecastStep> for SupplyForecastModel {
+    fn action_name(_m: Self,a: SupplyForecastStep) -> str { std.text.show(a) }
+}
+
+priv fn change_supply_binding(mut t: Tx,binding: SupplyBinding) fails { Fault } {
+    if binding == .Separate { return }
+    let revision = map_standby_supply(mut t,PRIMARY_SUPPLY)?
+    if binding == .Reassigned { let _ = map_standby_supply(mut t,AUXILIARY_SUPPLY,revision)? }
+    if binding == .Removed {
+        let q = field("alias_uri",STANDBY_SUPPLY)
+        q.set("expected_revision",revision)
+        let _ = scoped_call(mut t,"DeleteEntityAlias",q)?
+    }
+}
+
+priv fn supply_selection(target: LossTarget,pair: SupplyPair) -> Doc fails { Fault } {
+    match target {
+        .First => forecast_targets([PRIMARY_SUPPLY],"resource_uris")
+        .Second => forecast_targets([STANDBY_SUPPLY],"resource_uris")
+        .Both => forecast_targets([PRIMARY_SUPPLY,STANDBY_SUPPLY],"resource_uris")
+        .Auxiliary => forecast_targets([AUXILIARY_SUPPLY],"resource_uris")
+        .Node => forecast_targets([pair.primary.require("id")?])
+    }
+}
+
+/// Derive expected membership from the selected physical supplies alone.
+/// Node selection always isolates the explicit delivery path.
+priv fn supply_targets(s: SupplyForecastCase,pair: SupplyPair) -> Vec<str> fails { Fault } {
+    let ids: Vec<str> = []
+    let shared = s.binding == .Shared
+    let primary = s.target is .First | .Both | .Node
+    if primary || (shared && s.target == .Second) { ids.push(pair.primary.require("id")?) }
+    let secondary = s.target is .Second | .Both
+    let redirected = s.binding == .Reassigned && s.target == .Auxiliary
+    if !s.suspended && (secondary || redirected || (shared && s.target == .First)) {
+        ids.push(pair.standby.require("id")?)
+    }
+    ids.sort()
+    ids
+}
+
+priv fn unmatched_supplies(s: SupplyForecastCase) -> Vec<str> {
+    if s.target == .Auxiliary && (s.binding != .Reassigned || s.suspended) { return [AUXILIARY_SUPPLY] }
+    if (s.target is .Both | .Second) && s.suspended && s.binding != .Shared { return [STANDBY_SUPPLY] }
+    []
+}
+
+priv fn supply_forecast_case(s: SupplyForecastCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let pair = parallel_supplies(mut t)?
+    change_supply_binding(mut t,s.binding)?
+    if s.suspended { map_suspend(mut t,pair.standby.require("site_id")?,true)? }
+    if s.restored { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let q = supply_selection(s.target,pair)?
+    if s.binding == .Shared && s.target == .Both { return unchanged_map_error(mut t,"ForecastServiceImpact",q,400) }
+    let result = loss_forecast(mut t,q)?
+    let expected = supply_targets(s,pair)?
+    let ids: Vec<str> = []
+    for row in result.items("targets") { ids.push(row.require("id")?) }
+    if expected != ids || result.strings("unmapped") != unmatched_supplies(s) { return false }
+    let impacted = result.items("deliveries")
+    if ids.is_empty() { return impacted.is_empty() }
+    if impacted.len() != 1 || impacted[0].text("id") != pair.delivery.text("id") { return false }
+    if s.suspended { return !result.ordered().contains(pair.standby.require("id")?) }
+    let after = if ids.len() == 2 { "FAILED" } else { "REDUNDANCY_LOST" }
+    impacted[0].child("after").text("status") == after && impacted[0].child("before").text("status") == "UNAFFECTED"
+}
+
+impl verify.Model<SupplyForecastCase,SupplyForecastStep> for SupplyForecastModel {
+    fn init(_m: Self,mut out: Vec<SupplyForecastCase>) { out.push(SupplyForecastCase {}) }
+    fn actions(_m: Self,_s: SupplyForecastCase,mut out: Vec<SupplyForecastStep>) {
+        for binding in SupplyBinding.values() { out.push(.Bind(binding)) }
+        for target in LossTarget.values() { out.push(.Lose(target)) }
+        out.push(.Suspend)
+        out.push(.Restore)
+    }
+    fn step(_m: Self,s: SupplyForecastCase,a: SupplyForecastStep) -> Option<SupplyForecastCase> {
+        let next = s
+        match a {
+            .Bind(value) => next.binding = value
+            .Lose(value) => next.target = value
+            .Suspend => next.suspended = !s.suspended
+            .Restore => next.restored = !s.restored
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SupplyForecastCase,mut errors: Vec<verify.FailureId>) {
+        if !(supply_forecast_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("SupplyForecast",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a physical resource loss follows the current alias graph and selects only active supply paths" {
+    let spec = verify.spec<SupplyForecastModel,SupplyForecastCase,SupplyForecastStep>(SupplyForecastModel {})
+    let run = spec.try_explore(.{name:"SupplyForecast",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 80 && run.space.generated_edges() == 880
+}
