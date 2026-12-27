@@ -27,11 +27,26 @@ mkdir "$root/inputs"
   cd "$root/inputs"
   archive="blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
   fetch=(curl --disable --fail --silent --show-error --location --proto '=https'
-    --connect-timeout 20 --max-time 240 --retry 2 --retry-delay 2 --retry-max-time 300)
-  (ulimit -f 64; "${fetch[@]}" --max-filesize 65536 --output install.sh \
-    https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh)
+    --connect-timeout 20 --max-time 240 --retry-delay 2 --retry-max-time 300)
+  (
+    ulimit -f 64
+    revision=f3fc22cb0beab5bef698feaf274a7d472deb61af
+    installer=("${fetch[@]}" --max-filesize 65536 --output install.sh)
+    if status=$("${installer[@]}" --retry 1 --write-out '%{response_code}' \
+      "https://raw.githubusercontent.com/anomalyco/blood/$revision/tools/install/install.sh"); then
+      test "$status" = 200
+    else
+      failure=$?
+      case "$failure:$status" in
+        22:502|22:503|22:504) ;;
+        *) exit 1 ;;
+      esac
+      "${installer[@]}" --header 'Accept: application/vnd.github.raw+json' \
+        "https://api.github.com/repos/anomalyco/blood/contents/tools/install/install.sh?ref=$revision"
+    fi
+  )
   echo 'efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh' | sha256sum --check
-  (ulimit -f 163840; "${fetch[@]}" --max-filesize 167772160 --output "$archive" \
+  (ulimit -f 163840; "${fetch[@]}" --retry 2 --max-filesize 167772160 --output "$archive" \
     "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive")
   echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  $archive" > SHA256SUMS.txt
   test "$(wc -c < SHA256SUMS.txt)" -le 256
@@ -83,7 +98,9 @@ The application and agent tool locks pin [the installer revision](https://github
 | Expanded tar | 288 MiB | Count up to one byte past the limit before extraction |
 | Installed tree | 288 MiB | Apparent size including directories, checked before selection |
 
-Each download allows two retries. The pinned archive is 134,322,005 bytes. Its tar stream is 256,972,800 bytes. Staging includes the archive, a private installer copy, the tar and the extracted tree. The per-file limit supplements the preflight. The final tree check is not a filesystem quota. Use a quota when a hard total disk ceiling is required.
+The installer and release archive each allow up to three transfer attempts. The raw file request gets one retry. If curl then reports an HTTP failure with status 502, 503 or 504, the last attempt uses GitHub’s Contents API at the same commit. Both paths use the same size limit and digest. A different final HTTP error, an incomplete transfer or a checksum mismatch stops setup. Start again in a fresh directory after the service recovers. Keep the pins unchanged.
+
+The pinned archive is 134,322,005 bytes. Its tar stream is 256,972,800 bytes. Staging includes the archive, a private installer copy, the tar and the extracted tree. The per-file limit supplements the preflight. The final tree check is not a filesystem quota. Use a quota when a hard total disk ceiling is required.
 
 ### Ownership and recovery
 
@@ -103,5 +120,5 @@ Test only in disposable roots with an isolated home. Use two local archives and 
 
 1. Install into separate roots with `--no-default`. Complete the two jobs in both orders. Repeat each installation. Check each selected binary's absolute path and version after each run. Neither root should have a default launcher.
 2. Repeat with one serialized shared root and default selection enabled. Verify both installation orders and repeat the last selection. Switching to the smaller archive must leave no old optional launcher.
-3. Check the exact archive and expanded sizes against the proposed limits. In an isolated copy, lower each limit below a known input, vary one checksum or mode, and interrupt setup before selection. Check cleanup and retry. Confirm the previous launchers still run. The [layout model](../tests/state/toolchain.blood) runs only the reviewed local check. After reviewing changes to that check, update its digest and rerun the model.
+3. Check the exact archive and expanded sizes against the proposed limits. In an isolated copy, lower each limit below a known input, vary one checksum or mode, and interrupt setup before selection. Check cleanup and retry. Confirm the previous launchers still run. The [source model](../tests/state/installer_source.blood) checks the decision to try a second endpoint. The [layout model](../tests/state/toolchain.blood) checks the installed tree. Both run only reviewed local rules. After changing a rule, review both copies, update the corresponding digest and rerun its model.
 4. If changing the installer, pin its full revision and checksum together here and in CI. Keep the release aligned with both package manifests and lockfiles. Run [all verification gates](verification.md) and the [skill package gates](../AGENTS.md#change-and-verify) before switching.
