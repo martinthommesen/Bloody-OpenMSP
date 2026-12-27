@@ -20,6 +20,8 @@ Use the system sans family for work and tabular figures for counts and time. Res
 
 Use a single navigation tree and real links. Keep native forms, labels and disclosures in reading order. A disclosure must leave the next focused item visible. Use one copy of a record at every width. Let long names wrap and preserve headings, status, assignee and deadline when a table stacks.
 
+Give standalone links at least 24 CSS pixels in each direction. Aim for 44 on touch screens, including landscape tablets. Keep the visual size of an icon independent of the size of its button. Test a short site name as well as a long one.
+
 ## Check a change
 
 Start with the [synthetic journeys](docs/workspace.md#compare-two-companies). Compare a full queue, a scoped customer view and a new company. Try keyboard navigation in both directions, narrow and wide windows, enlarged text, dark mode and compact density. Read the accessibility tree. Include a stale submission and a permission change. Verify the [Blood checks](docs/development.md#build-and-test) before handoff.
