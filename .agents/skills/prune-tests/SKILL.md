@@ -32,4 +32,11 @@ Rerun the affected suite and any relevant build or type checks after changes. Co
 
 ## Examples
 
-Run [the Blood examples](examples.blood) with `blood test prune-tests --engine native` from `.agents/skills`. Both examples reach the last step. Only a declined optional update allows success. Preserve the uncertain result because removing that case would let a change report an unverified write as complete. Prefer these two small scenarios over a second copy of the counter implementation in tests.
+Run [the Blood examples](examples.blood) from the checkout root.
+
+```sh
+cd .agents/skills
+blood test prune-tests --engine native
+```
+
+Both examples reach the last step. Only a declined optional update allows success. Preserve the uncertain result because removing that case would let a change report an unverified write as complete. Prefer these two small scenarios over a second copy of the counter implementation in tests.
