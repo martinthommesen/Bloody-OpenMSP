@@ -40,6 +40,8 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Provide `site_id` with active `VIEW` access. Returns current `readiness` including the status, `ready` flag and customer handover version. A submitted proposal also carries `recorded_status` so a blocked site can distinguish an acceptance from an outstanding decision. Check the summary, coverage counts, exceptions and blockers. An independent customer signatory receives a `review_token` on a pending proposal. Staff can also see `onboarding_status`, the linked decision, team, internal runbook, technical evidence and any applied `replacement_id`. Customer accounts cannot read an onboarding draft or private evidence.
 
+For staff, `evidence.bindings.units` records each installed asset ID and its installation version. Starting and completing maintenance advance the asset’s custody history while preserving its installation version. Use the current [asset version](assets.md#getasset) for movement and replacement commands.
+
 ## DecideSiteReadiness
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`

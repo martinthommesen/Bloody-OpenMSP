@@ -2,7 +2,7 @@
 
 A matching report from a cold room controller is provisional. The designated onboarding lead must approve the installed equipment, signals and response plan. An independent customer signatory then accepts the handover before the site becomes ready for support.
 
-Use a [fresh store and key](store-formats.md) for format v24. Earlier stores lack the lead decision and equipment evidence revision. Preserve the original file, build and key together.
+Use a [fresh store and key](store-formats.md) for format v24. Earlier stores lack the lead decision and equipment evidence revision. Preserve the original database and its matching build. Keep the original key separate from the database.
 
 Use the [handover workspace](handover-workspace.md) to complete these steps in the browser.
 
@@ -100,7 +100,9 @@ Once the handover is ready, use [service activation](service-activation.md) to r
 
 The lead appointment must remain valid through customer acceptance. If it ends or changes before then, prepare a new scope for the current lead. A later shift change does not withdraw a signed handover. Identical equipment polls extend freshness. Changes to normalized evidence advance the [installation evidence revision](inventory.md#read-the-result), even if a later report restores the original values.
 
-An [approved exact substitution](replacements.md) can revise the accepted equipment manifest when a fresh report confirms it. All other manifest changes require a new decision.
+Routine maintenance leaves a signed handover in force when the unit stays in place. A fresh matching report keeps the same installation approval. A new handover must wait for the unit to return to service. Moving a unit during maintenance requires fresh approval, even if it moves back.
+
+An [approved exact substitution](replacements.md) can revise the accepted equipment manifest when a fresh report confirms it. All other manifest changes require a new decision. Replacement plans still require the exact asset versions the customer approved.
 
 `MISSING_SHARED_RESOURCE` means a selected connection is unavailable at this site. Check that both companies are active and the offer is still accepted. `SHARED_RESOURCE_UNVERIFIED` means a selected connection lacks a fresh healthy reading for a new handover. After sign-off a failed or late reading still needs the support team. Revocation, expiry or a replacement offer invalidate the old signature, even if a new connection uses the same resource. Staff can check `evidence.supplies` for the local resource, signal and observation times.
 
