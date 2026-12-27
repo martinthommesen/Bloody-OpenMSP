@@ -38,7 +38,9 @@ When the month ends and every correction is decided, review the first open month
 
 ## Compare and transfer
 
-In **Bills**, select the issued period. OpenMSP checks the statement digest, independently adds the signed lines, then rates the original month again from contract revisions and posted evidence. **Compare an external total** also checks a supplied signed total and line count. Comparison reads leave the statement intact and do not store the external balance.
+In **Bills**, select the issued period. OpenMSP checks the statement digest, independently adds the signed lines, then rates the original month again from contract revisions and posted evidence. **Compare an external total** also checks a supplied signed total and line count. OpenMSP does not store the external balance.
+
+For example, suppose the statement for USD 29.21 matches its original records. An accounting file reports three lines for USD 29.20. The comparison returns `total_matches: false`, `count_matches: true` and `reconciled: false`. The issued statement stays intact. The discrepancy leaves its credit history visible and the bill eligible for transfer. Investigate the difference before preparing a file.
 
 The archive lists the newest months first. Currencies within a month follow alphabetical order. Use **CSV copy** for a spreadsheet report or **JSON copy** for the complete statement. These customer copies remain available after delivery. They do not reserve a transfer or create a receipt. A provider importing a bill must use **Accounting** and send only the reserved file.
 
