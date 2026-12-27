@@ -200,7 +200,7 @@ The application check runs [a disposable store exercise](../.agents/skills/guide
 blood run .agents/skills/guide-setup/try_store.blood
 ```
 
-Each command starts a new copy of the local executable. The exercise creates a random key, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
+Each command starts a new copy of the local executable. The exercise creates a random key, initializes a new store, checks readiness, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
 
 The child processes use a fresh working directory and a database name containing spaces and Unicode characters. They receive their own environment. They never use your existing database or application credentials. The check removes the directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
 
@@ -214,6 +214,10 @@ $PSNativeCommandUseErrorActionPreference = $true
 $store = [IO.Directory]::CreateTempSubdirectory('openmsp-store-')
 $env:OPENMSP_SECRET = .\openmsp.exe generate-key
 $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
+.\openmsp.exe init-store
+if ($LASTEXITCODE -ne 0) { throw 'Store initialization failed' }
+.\openmsp.exe status
+if ($LASTEXITCODE -ne 0) { throw 'Store is unavailable' }
 .\openmsp.exe call CreateTenant '{"slug":"acme","display_name":"Acme"}'
 $ticket = '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
 .\openmsp.exe call CreateWorkItem $ticket
@@ -249,7 +253,7 @@ Use a local NTFS directory for disposable stores. The [pinned database library](
 
 ## What CI verifies
 
-macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the seven stages with simulated processes across 28 states and 112 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
+macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the nine stages with simulated processes across 36 states and 144 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
 
 The [host selection model](../tests/state/native_selection.blood) exercises the macOS setup in Bash on Linux and macOS. Five cases cover the architecture and account checks. On Windows it exercises PowerShell against eight synthetic SDK layouts, including a missing custom path and static libraries split across folders. It never runs a fixture executable.
 
