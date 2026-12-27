@@ -1,0 +1,138 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkspaceCommandModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkspaceCommandCase {
+    priv method: Operation
+    priv selected: bool = false
+    priv supplied: bool = false
+    priv intent: BrowserIntent = .Read
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum BrowserIntent { Read, Submit, MissingKey, BlankKey }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommandInput { SelectCompany, SupplyTarget, Intent(BrowserIntent) }
+
+impl verify.Named<CommandInput> for WorkspaceCommandModel {
+    fn action_name(_m: Self,a: CommandInput) -> str { std.text.show(a) }
+}
+
+priv fn form_context(person: Principal,tenant: str,intent: BrowserIntent) -> ViewContext {
+    let query = match intent {
+        .Read | .MissingKey => Doc {}
+        .BlankKey => field("action_key","  ")
+        .Submit => field("action_key","submitted-key")
+    }
+    ViewContext {
+        person:person.clone(),tenant:tenant.clone(),query,organization:"Acme",
+        now:100,csrf:"session",action_key:"next-screen-key",page:.Queue
+    }
+}
+
+priv fn page_input_holds(s: WorkspaceCommandCase) -> bool {
+    let read = s.intent == .Read
+    let tenant = if s.selected { "acme" } else { "*" }
+    let input = field("id","row")
+    if s.supplied { input.set("tenant_id","other") }
+    if !read { input.set("idempotency_key","stale") }
+    let before = input.ordered()
+    let response = if read {
+        try page_query(tenant,s.method,input)
+    } else {
+        let person = Principal { actor:"operator",role:.Owner,tenant:"*" }
+        try page_change(form_context(person,tenant,s.intent),s.method,input)
+    }
+    if input.ordered() != before { return false }
+    if read != (s.method.route().retry == .ReadOnly) || (s.intent is .MissingKey | .BlankKey) {
+        return response is .Err(problem) && problem.status == 400
+    }
+    let expected = field("id","row")
+    if s.selected && s.method != .WithdrawSharedKnowledgeEntry { expected.set("tenant_id","acme") }
+    else if s.supplied { expected.set("tenant_id","other") }
+    if !read { expected.set("idempotency_key","submitted-key") }
+    response is .Ok(q) && q.ordered() == expected.ordered()
+}
+
+impl verify.Model<WorkspaceCommandCase,CommandInput> for WorkspaceCommandModel {
+    fn init(_m: Self,mut out: Vec<WorkspaceCommandCase>) {
+        for method in Operation.values() { out.push(WorkspaceCommandCase { method }) }
+    }
+    fn actions(_m: Self,_s: WorkspaceCommandCase,mut out: Vec<CommandInput>) {
+        out.push(.SelectCompany)
+        out.push(.SupplyTarget)
+        for value in BrowserIntent.values() { out.push(.Intent(value)) }
+    }
+    fn step(_m: Self,s: WorkspaceCommandCase,a: CommandInput) -> Option<WorkspaceCommandCase> {
+        let next = s
+        match a {
+            .SelectCompany => next.selected = !s.selected
+            .SupplyTarget => next.supplied = !s.supplied
+            .Intent(value) => next.intent = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkspaceCommandCase,mut errors: Vec<verify.FailureId>) {
+        if !page_input_holds(s) { errors.push(verify.FailureId.invariant("WorkspaceCommand",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: every workspace command honors the read or write boundary, company and submitted key" {
+    let spec = verify.spec<WorkspaceCommandModel,WorkspaceCommandCase,CommandInput>(WorkspaceCommandModel {})
+    let run = spec.try_explore(.{name:"WorkspaceCommand",deadlock:true})
+    run.verdict.assert_proved()
+    let count = Operation.count()
+    assert count > 0 && run.space.states_len() == count*16 && run.space.generated_edges() == count*96
+}
+
+test "a company comparison uses the same signed-in person for each command" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/workspace/queries.db")?
+        let owner = server.keys.get(TEST_OWNER) ?? fail denied()
+        let requester = server.keys.get(TEST_CLIENT) ?? fail denied()
+        let other = field("slug","other")
+        other.set("display_name","Other")
+        let _ = run_command(server.path,server.secret,owner,.CreateTenant,other)?
+        provide { SessionQueries(server,owner) } {
+            assert WorkspaceQueries.get("other",.GetTenant,Doc {})?.child("tenant").text("display_name") == "Other"
+            let refused = try WorkspaceQueries.get("acme",.CreateTenant,other)
+            assert refused is .Err(problem) && problem.status == 400
+        }
+        provide { SessionQueries(server,requester) } {
+            let refused = try WorkspaceQueries.get("other",.GetTenant,Doc {})
+            assert refused is .Err(problem) && problem.status == 403
+            let selected = WorkspaceQueries.get("acme",.GetTenant,field("tenant_id","other"))?
+            assert selected.child("tenant").text("display_name") == "Acme"
+        }
+    }
+}
+
+test "a form uses its submitted key and signed-in requester across a replay and conflicting edit" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/workspace/submissions.db")?
+        let requester = server.keys.get(TEST_CLIENT) ?? fail denied()
+        let c = form_context(requester,"acme",.Submit)
+        let input = field("title","Projector needs service")
+        input.set("kind","TROUBLE_TICKET")
+        input.set("tenant_id","other")
+        provide { SessionActions(server,c) } {
+            let denied_read = try FormActions.commit(.GetTenant,Doc {})
+            assert denied_read is .Err(problem) && problem.status == 400
+            let first = FormActions.commit(.CreateWorkItem,input)?
+            let item = first.child("work_item")
+            assert item.text("tenant_id") == "acme" && item.text("requester_pseudonym_id") == requester.actor
+            input.set("idempotency_key","not-the-form-key")
+            assert FormActions.commit(.CreateWorkItem,input)?.ordered() == first.ordered()
+            input.set("title","Different request")
+            let edited = try FormActions.commit(.CreateWorkItem,input)
+            assert edited is .Err(e) && e.status == 409
+        }
+        provide { SessionQueries(server,requester) } {
+            let items = WorkspaceQueries.get("acme",.ListWorkItems,Doc {})?.items("work_items")
+            assert items.len() == 1 && items[0].text("title") == "Projector needs service"
+        }
+    }
+}

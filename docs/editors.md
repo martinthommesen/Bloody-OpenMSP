@@ -49,7 +49,7 @@ The [pinned Blood source](https://github.com/anomalyco/blood/tree/v0.0.23/editor
 
 ## Find a definition or caller
 
-Configure your editor to start `blood lsp` over standard input and output. Set its root to the directory with the nearest `package.blood`. Try **Go to Definition** on `field` in [billing_context](../workspace/finance.blood). It should take you to [the document helper](../kernel/document.blood). The first request can take time while the compiler loads the package.
+Configure your editor to start `blood lsp` over standard input and output. Set its root to the directory with the nearest `package.blood`. Try **Go to Definition** on `field` in [billing_context](../workspace/finance.blood). It should take you to [the document helper](../kernel/document.blood). The same function declares `needs { WorkspaceQueries }`. Follow the [session query layer](../workspace/commands.blood) to see which actor can read a bill. The first request can take time while the compiler loads the package.
 
 Blood 0.0.23 supports diagnostics, folding, symbols, definition lookup and hover. Some local variables have no hover result. It has no completion, rename, formatting or find-references request. To inspect a signature or trace calls from the application root, run these commands.
 
