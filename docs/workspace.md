@@ -4,6 +4,8 @@
 
 The demo uses Blood’s simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the same process shares the changes. Press Ctrl+C to discard them.
 
+If you return to the role list after choosing a role, open **Back here after choosing a role?** Check the address and port printed at startup. If the list returns again, try Firefox or Chromium. The browser must accept secure cookies on `127.0.0.1`.
+
 ## Start with your company
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
