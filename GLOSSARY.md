@@ -43,6 +43,7 @@ These terms describe the [service platform plan](docs/service-platform.md). The 
 | **Service activation** | A [customer-approved assignment](docs/service-activation.md) of **site order** items to a **delivery** at the same **site**. It links the **product subscription** to the service and records the support handover. |
 | **Inventory source** | One worker account and profile authorized to report equipment at a specific site. A position key identifies a slot within that source. |
 | **Manifest** | The expected physical positions, parents and asset IDs for one inventory source. An observation cannot authorize its own addition. |
+| **Onboarding lead** | The operator [appointed for one site](docs/sites.md#designate-an-onboarding-lead) to approve the installation and support scope. An independent customer signatory decides the [handover](docs/readiness.md). |
 | **Inventory review** | An open discrepancy between reported equipment and an expected installation. A matching report can restore evidence but cannot decide the review. |
 | **Asset** | Something tracked through acquisition, custody and disposal. A leased device can provide a service even when the customer owns no asset. |
 | **Resource** | A physical or logical dependency of a service. It can support several customers. |

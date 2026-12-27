@@ -50,6 +50,8 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Send `asset_id` and optionally `site_id` to read the `asset`. Clients and requesters must name an authorized site. They see only equipment installed there, in service or under maintenance, with its identity, model, status, company, site and version. For a unit in a [site space](../spaces.md), staff see `asset.space_path` as it was at placement and `current_space_path` with today's labels.
 
+For staff, `asset.installation_version` identifies the installation that [handover](readiness.md#getsitereadiness) tracks across maintenance. When absent, the installation uses `asset.version`. Always use the current `asset.version` for movement or replacement.
+
 ## ListAssets
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`

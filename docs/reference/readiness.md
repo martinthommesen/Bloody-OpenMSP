@@ -2,40 +2,66 @@
 
 [Command reference](../reference.md) · [Access and retries](../commands.md)
 
-Use the [handover guide](../readiness.md) to prepare the support team, runbook, inventory and monitors. Every write requires a unique `idempotency_key`. Read current readiness again before relying on a previous decision.
+Use the [handover guide](../readiness.md) to prepare the team, runbook, inventory and signals. Each write requires a fresh `idempotency_key`. Reuse the original key and unchanged input only to retry that action. A retry rechecks current access and the saved revision. Superseded decisions cannot restore an earlier approval.
 
 ## CheckSiteReadiness
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Preview a proposal with `site_id`, `expected_version` of the current handover (0 for the first), `support_summary` and `config`. Provide `team_id`, `runbook_id`, optional `minimum_responders` (1–256, default 1) and optional lists `monitor_ids` and `shared_resource_ids` (up to 128 distinct IDs each). Shared IDs identify accepted local resources at the same site. `shared_resources` counts those connections. Returns `readiness` with the current evidence and blockers. A preview cannot grant support.
+Preview a proposal with `site_id`, `expected_version` of the current customer handover (0 for the first), `support_summary` and `config`. Provide `team_id`, `runbook_id`, optional `minimum_responders` (1–256, default 1) and optional lists `monitor_ids` and `shared_resource_ids` (up to 128 distinct IDs each). Shared IDs identify accepted local resources at the same site. Returns `readiness` with current evidence, blockers and the current `onboarding_version`. The preview saves nothing.
+
+## PrepareSiteOnboarding
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+Send the checked fields and `onboarding_version` from the preview (0 before the first draft). The customer handover must be absent, rejected or withdrawn. Clear all blockers first. Saves a private `PROVISIONAL` scope and its evidence and returns `onboarding`. Preparing again replaces the previous scope and requires another lead decision.
+
+## GetSiteOnboarding
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply `site_id`. Returns `onboarding` with a separate `version`, current `status` and the available `lead` if appointed. Version 0 means no draft. A saved scope includes `handover_version`, the preparer, terms, evidence, blockers and `recorded_status`. Compare these with the current status (`PROVISIONAL`, `APPROVED`, `REJECTED` or `SUPERSEDED`). Only the [designated operator](organization.md#grantsiteaccess) receives a `review_token` for a provisional draft.
+
+## DecideSiteOnboarding
+
+Write · Access `staff` · Scope `tenant` · Retry `require_key`
+
+As the current site lead, send `site_id`, the draft version as `expected_version`, the lead’s `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. The server checks the actor, role, grant, any provider assignment, exact scope and latest installation observations. Reopen the review after a newer report. Approval requires no blockers. Returns `onboarding` including the recorded `decision`. Only approval can verify matching equipment. The customer still has no proposal to sign.
 
 ## SubmitSiteReadiness
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Send the same fields as `CheckSiteReadiness` with a fresh key. The current proposal must be absent, rejected or withdrawn. Returns the recorded `readiness` awaiting customer sign-off. Resolve every blocker before submission.
+Send `site_id`, the approved `onboarding.version` as `onboarding_version` and its `handover_version` as `expected_version`. The server takes the summary and requirements from the approved scope. Sending edits here fails. The lead appointment, evidence and approval must still be current. Returns `readiness` awaiting customer sign-off.
 
 ## GetSiteReadiness
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Provide `site_id` with active `VIEW` access. Returns current `readiness` including the status, `ready` flag and version. A persisted proposal also carries `recorded_status` so a blocked site can still distinguish a past acceptance from an outstanding decision. For a submitted proposal, check the support summary, counts and blockers. An independent customer signatory receives a `review_token` on a pending proposal. It binds the current actor and role to the terms. The proposer never receives one, even with another role. Staff can also see the current `team_name` and internal `runbook_title` when available, plus the last applied `replacement_id` for the scope. Internal details are limited to staff.
+Provide `site_id` with active `VIEW` access. Returns current `readiness` including the status, `ready` flag and customer handover version. A submitted proposal also carries `recorded_status` so a blocked site can distinguish an acceptance from an outstanding decision. Check the summary, coverage counts, exceptions and blockers. An independent customer signatory receives a `review_token` on a pending proposal. Staff can also see `onboarding_status`, the linked decision, team, internal runbook, technical evidence and any applied `replacement_id`. Customer accounts cannot read an onboarding draft or private evidence.
+
+For staff, `evidence.bindings.units` records each installed asset ID and its installation version. Starting and completing maintenance advance the asset’s custody history while preserving its installation version. Use the current [asset version](assets.md#getasset) for movement and replacement commands.
 
 ## DecideSiteReadiness
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Use `site_id`, `expected_version`, `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. Only a company administrator or a scoped customer with `SIGN_OFF` can decide. The submitter cannot decide. Approval requires current, matching evidence. Returns `readiness`.
+Send `site_id`, `expected_version`, the customer’s `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. Only a company administrator or scoped customer with `SIGN_OFF` can decide. The preparer, lead and submitter cannot decide even under a different role. Approval requires current evidence and a matching lead decision. Returns `readiness`.
 
 ## WithdrawSiteReadiness
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Withdraw a pending proposal or an acceptance with `site_id`, `expected_version` and `reason`. Requires `SIGN_OFF`. Returns the withdrawn `readiness` and preserves earlier evidence. A new proposal needs a fresh decision.
+Withdraw a pending proposal or an acceptance with `site_id`, `expected_version` and `reason`. Requires `SIGN_OFF`. Returns the withdrawn `readiness` and preserves earlier evidence. A new proposal needs fresh onboarding and customer decisions.
+
+## ListOnboardingHistory
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Pass `site_id` and optional `page`. Returns private `events`, newest first. Each includes the actor, role, prepared or decided `record`, evidence at the time and `current_status`. A superseded approval retains its original vote, authority, reason and reference.
 
 ## ListReadinessHistory
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Pass `site_id` and optional `page`. Returns `events` for the site, newest first. Inspect each saved record and the evidence available at that time. A history entry does not establish current readiness.
+Pass `site_id` and optional `page`. Returns `events` for the site, newest first. Each customer handover record links to its lead decision and includes evidence at the time. Use `GetSiteReadiness` to check current support.

@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LeadReviewModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LeadEdit {
+    Exact, Staff, Admin, Owner, Customer, Worker, OtherRole, OtherTenant, OtherSite,
+    Expired, Revoked, Reissued, NewReport, NewScope, DifferentToken
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LeadReviewCase {
+    priv edit: LeadEdit = .Exact
+    priv reject: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LeadReviewStep { Reject, Restart, Edit(LeadEdit) }
+
+impl verify.Named<LeadReviewStep> for LeadReviewModel {
+    fn action_name(_m: Self,a: LeadReviewStep) -> str { std.text.show(a) }
+}
+
+priv fn lead_review_case(s: LeadReviewCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let manager = t.who.clone()
+    let d = inventory_setup(mut t)?
+    let form = handover_form(d.site,handover_profile(mut t)?)
+    let grant = lead_appointment(d.site,t.now)
+    grant.set("ends_at",stamp(t.now+10))
+    let id = scoped_call(mut t,"GrantSiteAccess",grant)?.child("grant").require("id")?
+    let _ = inventory_report(mut t,inventory_sample(t,d.source,[inventory_equipment("N-101")]))?
+    let _ = prepared_scope(mut t,form)?
+    t.who = fixture_lead()
+    let request = handover_consent(onboarding_record(mut t,d.site)?,!s.reject)?
+    request.set("idempotency_key","lead-vote")
+    t.who = manager.clone()
+    let reviewer = fixture_lead()
+    match s.edit {
+        .Exact => {}
+        .Staff => reviewer.actor = "someone-else"
+        .Admin => reviewer = manager.clone()
+        .Owner => reviewer = agreement_owner()
+        .Customer => reviewer = site_principal("lee")
+        .Worker => reviewer.role = .Worker
+        .OtherRole => reviewer.role = .Admin
+        .OtherTenant => reviewer.tenant = "west"
+        .OtherSite => request.set("site_id",site_fixture(mut t,"","other")?)
+        .Expired => t.now += 10
+        .Revoked | .Reissued => {
+            let _ = site_revoke(mut t,id)?
+            if s.edit == .Reissued { let _ = scoped_call(mut t,"GrantSiteAccess",grant)? }
+        }
+        .NewReport => {
+            t.now += 1
+            let _ = inventory_report(mut t,inventory_sample(t,d.source,[inventory_equipment("N-101")]))?
+        }
+        .NewScope => {
+            form.set("support_summary","Another support contact")
+            let _ = prepared_scope(mut t,form)?
+        }
+        .DifferentToken => request.set("review_token","unrelated")
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    t.who = reviewer
+    let before = std.json.encode(t.data)
+    let result = try scoped_call(mut t,"DecideSiteOnboarding",request)
+    if s.edit != .Exact {
+        return result.is_err() && before == std.json.encode(t.data) && t.all("site_readiness").is_empty()
+    }
+    let .Ok(reply) = result else { return false }
+    let committed = std.json.encode(t.data)
+    if s.restart { t.data = std.json.decode<Partition>(committed) ?? return false }
+    let retry = scoped_call(mut t,"DecideSiteOnboarding",request)?
+    if retry.ordered() != reply.ordered() || committed != std.json.encode(t.data) { return false }
+    request.set("decision",if s.reject { "APPROVE" } else { "REJECT" })
+    if !unchanged_map_error(mut t,"DecideSiteOnboarding",request,409) { return false }
+    let approval = reply.child("onboarding")
+    if approval.text("status") != (if s.reject { "REJECTED" } else { "APPROVED" }) { return false }
+    let inventory = inventory_inspect(mut t,d.source)?
+    if inventory.text("status") != (if s.reject { "PROVISIONAL" } else { "VERIFIED" }) { return false }
+    if !t.all("site_readiness").is_empty() || t.all("onboarding_event").len() != 2 { return false }
+    let submit = approved_request(approval)?
+    if s.reject { return unchanged_map_error(mut t,"SubmitSiteReadiness",submit,409) }
+    scoped_call(mut t,"SubmitSiteReadiness",submit)?.child("readiness").text("status") == "AWAITING_SIGN_OFF"
+}
+
+impl verify.Model<LeadReviewCase,LeadReviewStep> for LeadReviewModel {
+    fn init(_m: Self,mut out: Vec<LeadReviewCase>) { out.push(LeadReviewCase {}) }
+    fn actions(_m: Self,_s: LeadReviewCase,mut out: Vec<LeadReviewStep>) {
+        out.push(.Reject)
+        out.push(.Restart)
+        for edit in LeadEdit.values() { out.push(.Edit(edit)) }
+    }
+    fn step(_m: Self,s: LeadReviewCase,a: LeadReviewStep) -> Option<LeadReviewCase> {
+        let next = s
+        match a {
+            .Reject => next.reject = !s.reject
+            .Restart => next.restart = !s.restart
+            .Edit(edit) => next.edit = edit
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LeadReviewCase,mut errors: Vec<verify.FailureId>) {
+        if !(lead_review_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("LeadReview",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the designated lead may decide a prepared revision once" {
+    let spec = verify.spec<LeadReviewModel,LeadReviewCase,LeadReviewStep>(LeadReviewModel {})
+    let run = spec.try_explore(.{ name:"LeadReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 1020
+}

@@ -8,7 +8,7 @@ For [commercial orders](site-orders.md), grant the buyer `VIEW` and `ORDER`. A d
 
 1. Open **Sites**. Search by name, code or address. The count and pages cover only sites you can view.
 2. As an owner or administrator, choose **Add site**. Keep the company selected, give the site a permanent code and choose its time zone. Associate departments if useful. Change those links later in **Settings**. For a long list, search by name or code with **Find options** before editing. Existing departments stay visible and checked outside the results. Save each set of additions before changing the search. Use [Structure](administration.md#explore-a-reporting-line) to see every site a department uses.
-3. Open the site and select **Access**. Choose an account ID and role, permissions and a UTC interval. To let the recipient grant a subset to someone else, include **Delegate site access**. The recipient expands **Delegate from this grant** under their own grant.
+3. Open the site and select **Access**. Use **Grant site access** for a customer account. Choose an account ID and role, permissions and a UTC interval. To let the recipient grant a subset to someone else, include **Delegate site access**. The recipient expands **Delegate from this grant** under their own grant. Use the separate **Designate an onboarding lead** form to appoint the operator who reviews the [installation](readiness.md).
 4. For company-wide access use **Sites → Company access**. Type the exact company ID to confirm. Review the scope on the grant before revoking it. Revoking a company-wide grant affects every site, even when you reach the control through one site.
 
 Open **View assets → Site spaces** to [locate installed units](spaces.md) within the site. Only provider staff and company administrators can see spaces.
@@ -34,7 +34,7 @@ Use `site.id` in other commands. `UpdateSite` requires the current `expected_ver
 
 ## Give a customer access
 
-Select a specific principal by its exact actor and role in the [access key map](runtime.md). The subject must have the requester or client role. Issuing a grant does not create an account. Keep these identities stable and revoke grants before retiring an account. Never reassign an actor ID to a different person.
+Select a specific principal by its exact actor and role in the [access key map](runtime.md). For customer access, the subject must have the requester or client role. Issuing a grant does not create an account. Keep these identities stable and revoke grants before retiring an account. Never reassign an actor ID to a different person.
 
 Send [GrantSiteAccess](reference/organization.md#grantsiteaccess) with the returned site ID and a future end time. Use RFC 3339 whole seconds. Access begins at the start instant and ends just before the end instant.
 
@@ -58,6 +58,12 @@ Every grant includes `VIEW`. The other rights designate separate activities. Cho
 - The recipient sees active grants through `ListSiteAccess`. A delegate sees grants they still manage. A company administrator can inspect revoked grants and reasons. `RevokeSiteAccess` takes the grant ID, expected version, reason and a fresh idempotency key. Revoking the parent immediately disables each dependent grant, including on retries.
 
 Use `SIGN_OFF` to [accept or withdraw a handover](readiness.md). Use `APPROVE` for operational approvals. Neither right confers the other.
+
+## Designate an onboarding lead
+
+As provider owner or company administrator, open the site’s **Access** tab. Under **Designate an onboarding lead**, enter another operator’s exact account ID, role and UTC interval. Choose **Designate lead**. Only one lead can hold the site at a time. Revoke an overlapping appointment or start the next one when it ends.
+
+For [GrantSiteAccess](reference/organization.md#grantsiteaccess), use the same interval fields as above with `site_id`, `subject_role` set to `operator` or `provider_operator` and exactly `["VIEW", "ONBOARDING_LEAD"]`. A provider operator also needs a current [company assignment](administration.md#assign-a-provider-operator). The designation is site-specific and cannot be delegated. Ownership, team leadership and customer permissions alone never authorize [lead approval](readiness.md#obtain-lead-approval).
 
 ## Check effective access
 

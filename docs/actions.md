@@ -1,6 +1,6 @@
 # Authorize an agent action
 
-Use a [fresh database and key](architecture.md#storage-protection) when changing to format v23. Older actions lack the role bindings needed for worker reads. Complete ongoing approvals and reconcile uncertain outcomes on the original build.
+Use a [fresh database and key](architecture.md#storage-protection) when changing [store formats](store-formats.md). Actions recorded before v23 lack the role bindings needed for worker reads. Complete ongoing approvals and reconcile uncertain outcomes on the original build.
 
 For a supervised supplier transition, start with [Change a supplier profile](managed-changes.md).
 

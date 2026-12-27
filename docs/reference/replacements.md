@@ -26,7 +26,7 @@ Supply `site_id` with active `VIEW`, optional `replacement_id` and optional `pag
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Send `site_id`, `replacement_id`, `expected_version`, `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. A different customer reviewer needs both `APPROVE` and `SIGN_OFF` at this site. Returns `replacement`. Approval leaves both units where they are until discovery confirms the swap.
+Send `site_id`, `replacement_id`, `expected_version`, `review_token`, `decision` (`APPROVE` or `REJECT`), `reason` and `evidence_reference`. A different customer reviewer needs both `APPROVE` and `SIGN_OFF` at this site. Returns `replacement`. Approval leaves both units where they are until discovery confirms [only the approved change](../replacements.md#confirm-what-happened).
 
 ## CancelAssetReplacement
 

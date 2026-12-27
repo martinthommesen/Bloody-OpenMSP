@@ -38,7 +38,7 @@ Send `source_id`, `expected_version`, `expected_manifest_version`, a draft `posi
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `source_id`, the source's `expected_version`, `expected_manifest_version` (0 on first setup), `reason` and all `positions`. Each position requires a unique `source_key`, deployed `asset_id`, the asset's `expected_version` and optional `parent_key`. Returns the new `manifest`. A report acquired in a later second must confirm it.
+Supply `source_id`, the source's `expected_version`, `expected_manifest_version` (0 on first setup), `reason` and all `positions`. Each position requires a unique `source_key`, deployed `asset_id`, the asset's `expected_version` and optional `parent_key`. Returns the new `manifest`. A report acquired in a later second must confirm it. A match stays provisional until the [onboarding lead approves](readiness.md#decidesiteonboarding).
 
 ## RecordInventorySnapshot
 
@@ -62,7 +62,7 @@ Before expiry send `source_id`, `expected_version` and the exact `lease` as the 
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Send `source_id` to read a page of `snapshots` in descending sequence. This includes capture and receipt times, equipment counts, source and manifest versions, and the original document digest. The most recent 16 valid snapshots remain available per source.
+Send `source_id` to read a page of `snapshots` in descending sequence. This includes capture and receipt times, equipment counts, source and manifest versions, `evidence_revision` and the original document digest. The most recent 16 valid snapshots remain available per source.
 
 ## GetInventorySnapshot
 
@@ -74,7 +74,7 @@ Specify `source_id` and `sequence` for the retained `snapshot` and its normalize
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Send `source_id` for current `status`, `differences`, referenced `assets` by ID, `open_reviews`, versions and the latest evidence header when present. See the [status guide](../inventory.md#read-the-result).
+Send `source_id` for current `status`, `onboarding_status`, `differences`, referenced `assets` by ID, `open_reviews`, versions and the latest evidence header when present. A fresh match is `PROVISIONAL` until covered by current lead approval, then `VERIFIED`. Closing a review alone cannot confer approval. See the [status guide](../inventory.md#read-the-result).
 
 ## ListInventoryReviews
 

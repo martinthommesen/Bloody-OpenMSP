@@ -1,0 +1,132 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OnboardingStatus { Provisional, Approved, Rejected, Superseded }
+
+@derive(std.Json)
+priv struct OnboardingDecision {
+    priv lead: OnboardingLead
+    priv decision: HandoverVote
+    priv prepared_version: u64
+    priv scope: str
+    priv decided_at: str
+    priv reason: str
+    priv evidence_reference: str
+}
+
+priv fn onboarding_scope(row: Doc) -> str {
+    digest(row.only("site_id handover_version config support_summary binding_stamp prepared_by").ordered())
+}
+
+priv fn onboarding_token(t: Tx,row: Doc,lead: OnboardingLead,evidence: ReadinessEvidence) -> str {
+    let terms = field("scope",onboarding_scope(row))
+    terms.put("lead",lead)
+    terms.number("version",row.num("version"))
+    terms.put("observations",evidence.observations)
+    site_decision_token(t,"site-onboarding",terms)
+}
+
+/// A live handover keeps the decision it used. Only the exact, independently
+/// authorized equipment exchange can renew an accepted installation binding.
+priv fn onboarding_status(t: Tx,site: Doc,row: Doc,handover: Doc,evidence: ReadinessEvidence)
+    -> OnboardingStatus fails { Fault } {
+    let status = row.read<OnboardingStatus>("status")?
+    let linked = handover.has("id") && handover.read<u64>("onboarding_version")? == row.read<u64>("version")?
+    let accepted = linked && handover.read<HandoverStatus>("status")? == .Ready
+    let current = binding_stamp(evidence)
+    if linked {
+        if !accepted && handover.read<HandoverStatus>("status")? != .AwaitingSignOff { return .Superseded }
+        if handover.require("binding_stamp")? != current || support_config(handover)? != support_config(row)? ||
+            handover.require("support_summary")? != row.require("support_summary")? { return .Superseded }
+    } else if row.read<u64>("handover_version")? != handover.num("version") { return .Superseded }
+    if !(accepted && handover.has("replacement_id")) && row.require("binding_stamp")? != current { return .Superseded }
+    if status != .Approved { return status }
+    let vote = row.read<OnboardingDecision>("decision")?
+    if vote.decision != .Approve || vote.scope != onboarding_scope(row) || vote.prepared_version+1 != row.num("version") {
+        return .Superseded
+    }
+    if !accepted && onboarding_lead(t,site)? != .Some(vote.lead.clone()) { return .Superseded }
+    .Approved
+}
+
+priv fn site_onboarding_status(t: Tx,site: Doc) -> OnboardingStatus fails { Fault } {
+    let id = site.require("id")?
+    let row = t.get("site_onboarding",id) ?? return .Provisional
+    let handover = t.get("site_readiness",id) ?? Doc {}
+    let evidence = support_evidence(t,site,support_config(row)?,false)?
+    onboarding_status(t,site,row,handover,evidence)?
+}
+
+priv fn onboarding_view(t: Tx,site: Doc) -> Doc fails { Fault } {
+    let id = site.require("id")?
+    let view = field("site_id",id)
+    view.number("version",0)
+    view.put("status",OnboardingStatus.Provisional)
+    let authority = onboarding_lead(t,site)?
+    if authority is .Some(lead) { view.put("lead",lead) }
+    let row = t.get("site_onboarding",id) ?? return field("onboarding",view)
+    let handover = t.get("site_readiness",id) ?? Doc {}
+    let accepted = handover.has("id") && handover.read<HandoverStatus>("status")? == .Ready
+    let evidence = support_evidence(t,site,support_config(row)?,!accepted)?
+    let status = onboarding_status(t,site,row,handover,evidence)?
+    view.merge(row,"version handover_version prepared_by prepared_at decision support_summary exceptions")
+    view.put("status",status)
+    view.put("recorded_status",row.read<OnboardingStatus>("status")?)
+    describe_coverage(t,row,evidence,mut view)?
+    if t.op == .GetSiteOnboarding && status == .Provisional && authority is .Some(lead) &&
+        t.who.actor == lead.actor && t.who.role == lead.role {
+        view.set("review_token",onboarding_token(t,row,lead,evidence))
+    }
+    field("onboarding",view)
+}
+
+/// Keep the original vote intact when showing why it no longer applies.
+priv fn mark_onboarding_history(t: Tx,site: Doc,mut result: Doc) fails { Fault } {
+    let events = result.read<Vec<Doc>>("events")?
+    if events.is_empty() { return }
+    let current = t.get("site_onboarding",site.require("id")?)?.read<u64>("version")?
+    let status = site_onboarding_status(t,site)?
+    for i in 0..events.len() {
+        let latest = events[i].child("record").read<u64>("version")? == current
+        events[i].put("current_status",if latest { status } else { OnboardingStatus.Superseded })
+    }
+    result.put("events",events)
+}
+
+priv fn save_onboarding(mut t: Tx,site: Doc,row: Doc,evidence: ReadinessEvidence) -> Doc fails { Fault } {
+    let id = site.require("id")?
+    let saved = t.save("site_onboarding",id,row)
+    let event = field("site_id",id)
+    event.set("actor",t.who.actor)
+    event.put("role",t.who.role)
+    event.put("record",saved)
+    event.put("evidence",evidence)
+    let _ = t.add("onboarding_event",event)
+    onboarding_view(t,site)?
+}
+
+priv fn decide_onboarding(mut t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"site_id expected_version review_token decision reason evidence_reference")?
+    let id = q.require("site_id")?
+    let site = require_site(t,id,.OnboardingLead)?
+    let lead = designated_lead(t,site)?
+    let row = t.get("site_onboarding",id)?
+    service_revision(row,q)?
+    let handover = t.get("site_readiness",id) ?? Doc {}
+    let evidence = support_evidence(t,site,support_config(row)?,true)?
+    if onboarding_status(t,site,row,handover,evidence)? != .Provisional ||
+        !std.crypto.ct_eq(q.read<str>("review_token")?,onboarding_token(t,row,lead,evidence)) {
+        fail conflict("review the current onboarding scope and evidence")
+    }
+    let decision = q.read<HandoverVote>("decision")?
+    if decision == .Approve && !evidence.blockers.is_empty() { fail conflict("clear readiness blockers before approving") }
+    let note = asset_note(q)?
+    let vote = OnboardingDecision {
+        lead,decision,prepared_version:row.read<u64>("version")?,scope:onboarding_scope(row),decided_at:stamp(t.now),
+        reason:tokenize(t,note.reason),evidence_reference:note.reference
+    }
+    row.put("decision",vote)
+    row.put("status",if decision == .Approve { OnboardingStatus.Approved } else { OnboardingStatus.Rejected })
+    save_onboarding(mut t,site,row,evidence)?
+}

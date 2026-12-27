@@ -20,7 +20,7 @@ Supply `site_id` and `service_id`. Returns `settings`, including the pinned supp
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Operators, administrators and owners can filter the private `actions` queue by `site_id` and `service_id`. Use `page` to continue. Each result is the most recent decision for one episode. Inspect the `gate` alongside both permission flags and the actual effects.
+Operators, administrators and owners can filter the private `actions` queue by `site_id` and `service_id`. Use `page` to continue. Each result is the most recent decision for one episode. Read `status` for the service finding and `gate` for the policy decision. Both `REDUNDANCY_LOST` (confirmed reduced backup) and `UNCERTAIN` (insufficient evidence) can have `gate: IMPACT_REVIEW`. This gate allows no new case or notice. Check the permission flags and actual effects separately.
 
 ## GetServiceAction
 

@@ -79,7 +79,7 @@ A selection is independent of the stored records. Removing a key can move the la
 
 Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
 
-Choose a [private database and key](../README.md#try-a-private-local-database) for a new installation. Use the same build for all readers, writers and workers. The [current format](../kernel/encryption.blood) is `openmsp/v23/aes-256-gcm`. It records the roles of the proposer and dispatcher on each [agent action](actions.md#worker-contract). An actor name alone cannot establish who can recover the outcome after a lost reply.
+Choose a [private database and key](../README.md#try-a-private-local-database) for a new installation. Use the same build for all readers, writers and workers. The [current format](../kernel/encryption.blood) is `openmsp/v24/aes-256-gcm`. It binds [site handover](readiness.md) to a scoped onboarding decision and the installation evidence revision. Earlier stores lack those decisions.
 
 A restored database needs its original key. [Verify the copy](store-recovery.md) against a trusted checkpoint before resuming work. If the build rejects the format, preserve the file and follow the [store format guide](store-formats.md). There is no migration command.
 

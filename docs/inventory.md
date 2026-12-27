@@ -73,7 +73,10 @@ Use [GetInventoryReconciliation](reference/inventory.md#getinventoryreconciliati
 | `STALE` | Check the source clock and collection process. At the freshness limit the report has already expired. |
 | `DRIFT` | Check each missing or unexpected position, unavailable asset, changed manufacturer and serial identity, model or parent. |
 | `REVIEW` | The latest equipment matches. Resolve earlier changes with a reason and evidence. |
-| `VERIFIED` | All mapped positions match fresh evidence and no reviews are open for the source. Site acceptance remains a separate decision. |
+| `PROVISIONAL` | Fresh evidence matches all mapped positions and no source review remains open. The current installation still needs onboarding approval. |
+| `VERIFIED` | Fresh matches are covered by the current lead-approved scope. Check customer acceptance separately. |
+
+Check `onboarding_status` alongside the comparison. A changed installation can still match every position while the earlier approval is `SUPERSEDED`. [Obtain a fresh lead decision](readiness.md#obtain-lead-approval). The latest header’s `evidence_revision` identifies the first observation of this uninterrupted set of normalized facts. The sequence advances on each newer report. An identical poll keeps the evidence revision. Changes to equipment, skipped logical counts, source or manifest start another revision.
 
 The same reported discrepancy stays in one open review. Even after report rotation, [ListInventoryReviews](reference/inventory.md#listinventoryreviews) retains the initial discrepancy and a reference to the original observation. Inspect the installation. Fix the physical condition or correct recorded expectations through an authorized change. After fresh evidence matches all positions, use [DecideInventoryReview](reference/inventory.md#decideinventoryreview) with the review ID, review version, `expected_sequence` matching the latest observation you inspected, a brief reason and an opaque reference to the inspection. A closure never marks a missing device as disposed.
 

@@ -13,7 +13,7 @@ See [collector progress](monitoring-workspace.md#check-collector-progress) for t
 
 When an interval is invalid, correct it in place. The form retains the source identity and other settings.
 
-Every edit, pause and resume starts another revision. Recheck the deployment pin for scheduled feeds. Resume a suspended site before making changes. Resolve outstanding discrepancies before disabling a source.
+Every edit, pause and resume starts another revision. Recheck the deployment pin for scheduled feeds. While a site is suspended, you can inspect its observation history. Resume the site to open **Onboarding approval** or make changes. Resolve outstanding discrepancies before disabling a source.
 
 ## Establish an installation
 
@@ -34,7 +34,7 @@ When a single discrepancy qualifies for a time-limited exception, follow **Reque
 
 After fresh evidence confirms all positions, check the latest match and enter a reason and an inspection reference. **Resolve review** checks both the review revision and the exact confirming observation. A newer observation, an expired sample or another operator's decision prevents an outdated approval. Reopen the review and inspect the current evidence. An exact repeat of a successful submission reuses its receipt.
 
-**Resolved** records the original discrepancy, reviewer, decision time, inspection reference and confirming sequence. An original discrepancy survives observation rotation. New discrepancies can open further reviews. A verified source alone cannot certify service readiness.
+**Resolved** records the original discrepancy, reviewer, decision time, inspection reference and confirming sequence. An original discrepancy survives observation rotation. New discrepancies can open further reviews. A clean match stays **Provisional** until the lead approves the current installation. Open **Onboarding approval** to inspect [the scope and decision](handover-workspace.md#prepare-support). **Verified** still requires separate customer sign-off before support starts.
 
 ## Verify a change
 
