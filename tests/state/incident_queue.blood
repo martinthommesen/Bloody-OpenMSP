@@ -1,0 +1,128 @@
+namespace openmsp
+
+priv struct QueuePreviewModel { priv fixture: Doc }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QueueSample {
+    Complete, Duplicate, BlankId, Truncated, UnknownGroup, AmbiguousGroup, OtherCompany,
+    OtherQueue, NoHistory, NoFile, UnexpectedId, Malformed, WrongTenant, WrongTotals
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct QueueCase { priv sample: QueueSample, priv operator: bool = false }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum QueueAction { Select(QueueSample), ChangeRole }
+
+impl verify.Named<QueueAction> for QueuePreviewModel {
+    fn action_name(_m: Self,a: QueueAction) -> str { std.text.show(a) }
+}
+
+priv fn queue_sample(original: Doc,sample: QueueSample) -> Doc {
+    let q = original.clone()
+    let csv = q.text("csv")
+    let mapping = q.child("mapping")
+    match sample {
+        .Complete => {}
+        .Duplicate => q.set("csv",csv.replace(",r2,",",r1,"))
+        .BlankId => q.set("csv",csv.replace(",r1,",",,"))
+        .Truncated => q.set("csv",std.text.join(csv.split("\n").slice(0,2),"\n"))
+        .UnknownGroup => q.set("csv",csv.replace(",front,h1",",unmapped,h1"))
+        .AmbiguousGroup => {
+            let groups = mapping.items("groups")
+            groups.push(groups[0].clone())
+            mapping.put("groups",groups)
+        }
+        .OtherCompany => q.set("csv",csv.replace("north,desk,r1","foreign,desk,private"))
+        .OtherQueue => q.set("csv",csv.replace("north,desk,r1","north,other,private"))
+        .NoHistory => q.set("csv",csv.replace("h1|h2","h2"))
+        .NoFile => q.set("csv",csv.replace(",f1",","))
+        .UnexpectedId => q.set("csv",csv.replace(",r1,",",unknown,"))
+        .Malformed => q.set("csv",csv.replace("INC0001","\"INC0001"))
+        .WrongTenant => mapping.set("tenant_id","other")
+        .WrongTotals => {
+            let totals = q.child("control_totals")
+            totals.number("incidents",3)
+            q.put("control_totals",totals)
+        }
+    }
+    q.put("mapping",mapping)
+    q
+}
+
+priv fn queue_matches(s: QueueSample,preview: Doc) -> bool {
+    let (accepted,held,excluded,missing) = match s {
+        .Complete | .WrongTotals => (2u64,0u64,0u64,"")
+        .Duplicate => (0u64,2u64,0u64,"r2")
+        .BlankId | .UnexpectedId => (1u64,1u64,0u64,"r1")
+        .Truncated => (1u64,0u64,0u64,"r2")
+        .UnknownGroup | .NoHistory | .NoFile => (1u64,1u64,0u64,"")
+        .AmbiguousGroup => (0u64,2u64,0u64,"")
+        .OtherCompany | .OtherQueue => (1u64,0u64,1u64,"r1")
+        .Malformed | .WrongTenant => return false
+    }
+    let counts = preview.child("reconciliation")
+    let ids = counts.read<Vec<str>>("missing_source_ids") ?? return false
+    preview.flag("activation_blocked") && preview.flag("reconciled") == (s == .Complete) &&
+        preview.items("accepted").len() == accepted && preview.items("held").len() == held &&
+        preview.num("excluded") == excluded && counts.num("rows_read") == accepted+held+excluded &&
+        std.text.join(ids,",") == missing && !preview.ordered().contains("private")
+}
+
+priv fn check_queue_sample(original: Doc,s: QueueCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let _ = scoped_call(mut t,"UpsertTeam",queue_team())?
+    if s.operator { t.who.role = .Operator }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let q = queue_sample(original,s.sample)
+    let output = ""
+    for attempt in 0..2 {
+        let result = try scoped_call(mut t,"PreviewIncidentQueue",q)
+        if before != std.json.encode(t.data) || directory != std.json.encode(t.directory) { return false }
+        match result {
+            .Err(e) => {
+                if s.operator || s.sample == .WrongTenant {
+                    if e.status != 403 { return false }
+                } else if s.sample != .Malformed || e.status != 400 { return false }
+            }
+            .Ok(report) => {
+                if s.operator || !queue_matches(s.sample,report.child("preview")) { return false }
+                if attempt == 1 && output != report.ordered() { return false }
+                output = report.ordered()
+            }
+        }
+    }
+    true
+}
+
+impl verify.Model<QueueCase,QueueAction> for QueuePreviewModel {
+    fn init(_m: Self,mut out: Vec<QueueCase>) { out.push(QueueCase { sample:.Complete }) }
+    fn actions(_m: Self,_s: QueueCase,mut out: Vec<QueueAction>) {
+        out.push(.ChangeRole)
+        for sample in QueueSample.values() { out.push(.Select(sample)) }
+    }
+    fn step(_m: Self,s: QueueCase,a: QueueAction) -> Option<QueueCase> {
+        let next = s
+        match a {
+            .ChangeRole => next.operator = !s.operator
+            .Select(sample) => next.sample = sample
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: QueueCase,mut broken: Vec<verify.FailureId>) {
+        if !(check_queue_sample(m.fixture,s) ?? false) {
+            broken.push(verify.FailureId.invariant("PreviewIncidentQueue",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: each queue row has one outcome, missing IDs stay visible and retries leave both partitions intact" {
+    provide { std.sys.Host } {
+        let model = QueuePreviewModel { fixture:queue_export()? }
+        let spec = verify.spec<QueuePreviewModel,QueueCase,QueueAction>(model)
+        let run = spec.try_explore(.{ name:"QueuePreview",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 28 && run.space.generated_edges() == 420
+    }
+}
