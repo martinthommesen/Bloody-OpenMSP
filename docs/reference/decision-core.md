@@ -2,7 +2,7 @@
 
 [Command reference](../reference.md) · [Walkthrough](../service-decisions.md) · [Verification](../verification/decision-core.md)
 
-Start with an [accepted service](service-activation.md) at an active site. One review follows a purchased item on one delivery under one effective customer duty. Use the current [period rules](decision-period.md). [Financial decisions](decision-finance.md) have their own authority and evidence.
+Start with an [accepted service](service-activation.md) at an active site. One review follows a purchased item on one delivery under one effective customer duty. Choose a [measurement period](decision-period.md), [change or continuity exercise](decision-transfer.md), [supplier commitment](decision-renewals.md) or [outcome](decision-outcome.md). [Financial decisions](decision-finance.md) have their own authority and evidence.
 
 An owner, company operator or currently assigned provider operator selects the service. Company administrators act on the buyer side of these decisions. The [route access class](../reference.md#read-an-entry) is only the first check. The server checks the current company, site and rights on every read, write, retry and download.
 
@@ -12,6 +12,7 @@ An owner, company operator or currently assigned provider operator selects the s
 | `CHANGE` | `SIGN_OFF` | `ProposeServiceChange` |
 | `RENEWAL` | `SUBSCRIPTIONS` | `ProposeSupplierRenewal` |
 | `EXIT` | `SIGN_OFF` | `PlanServiceExit` |
+| `OUTCOME` | `SIGN_OFF` and `BILLING` | `ProposeServiceOutcome` |
 
 Every actor must remain available. A suspended account cannot read, write or recover a saved reply. A provider operator’s evidence remains tied to the reviewed assignment. A customer needs additional rights for particular decisions. Authority can expire or be withdrawn, including through a parent grant. A replacement grant leaves the earlier approval tied to its original authority.
 
@@ -43,7 +44,7 @@ Each action accepts a typed `input` of at most 32 KiB in canonical form. Ordinar
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Provider staff supply `site_id`. Optional filters are `service_id` and `kind`. Each paged `scopes` entry has a `scope_token` and a `scope` with the acceptance, service graph, activation, order, subscription, effective term, applicable customer clause, quantity and price. Up to 512 combinations are supported per site. No active signed delivery, purchased line or supported customer duty means there is no eligible selection.
+Provider staff supply `site_id`. Optional filters are `service_id` and `kind`. Each paged `scopes` entry has a `scope_token` and a `scope` with the acceptance, service graph, activation, order, subscription, effective term, applicable customer clause, quantity and price. For `kind` set to `OUTCOME`, `outcome_work` gives eligible incident choices. Up to 512 combinations are supported per site. No active signed delivery, purchased line or supported customer duty means there is no eligible selection.
 
 ## ListServiceDecisions
 

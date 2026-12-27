@@ -1,0 +1,139 @@
+namespace openmsp
+
+priv fn outcome_checks(unit: OutcomeUnit) -> Vec<Doc> {
+    let rows: Vec<Doc> = []
+    let current = outcome_latest(unit)
+    for effect in unit.rule.effects {
+        let check = field("effect",effect)
+        check.set("result","MISSING")
+        if current is .Some(attempt) && unit.stage is .Reviewing | .Accepted | .ChargeProposed {
+            for proof in unit.proofs {
+                if proof.execution_revision != attempt.revision || proof.effect != effect { continue }
+                check.put("result",proof.result)
+                check.number("decision_version",proof.revision)
+                check.set("observed_at",stamp(proof.observed_at))
+                check.set("recorded_at",stamp(proof.recorded_at))
+                if proof.observed_at <= 9223372036-unit.rule.freshness_secs {
+                    check.set("expires_at",stamp(proof.observed_at+unit.rule.freshness_secs))
+                }
+            }
+        }
+        rows.push(move check)
+    }
+    rows
+}
+
+/// A local draft only summarizes source-linked facts. No write accepts a
+/// draft, actor, price override or inferred result as proof of completion.
+priv fn outcome_internal(unit: OutcomeUnit,mut view: Doc) fails { Fault } {
+    view.set("work_item_id",unit.rule.work_item_id)
+    view.number("cost_minor",outcome_cost(unit)?)
+    let attempts: Vec<Doc> = []
+    let proofs: Vec<Doc> = []
+    let sources: Vec<Doc> = []
+    for execution in unit.attempts {
+        let row = parse(std.json.encode(execution.attempt))?
+        row.set("actor",execution.actor)
+        row.set("recorded_at",stamp(execution.recorded_at))
+        row.number("decision_version",execution.revision)
+        sources.push(row.only("source_id source_version decision_version"))
+        attempts.push(move row)
+    }
+    for proof in unit.proofs {
+        let row = field("effect",proof.effect)
+        row.put("result",proof.result)
+        row.set("observed_at",stamp(proof.observed_at))
+        row.set("recorded_at",stamp(proof.recorded_at))
+        row.set("source_id",proof.source_id)
+        row.number("source_version",proof.source_version)
+        row.set("actor",proof.actor)
+        row.number("decision_version",proof.revision)
+        row.number("execution_revision",proof.execution_revision)
+        sources.push(row.only("source_id source_version decision_version"))
+        proofs.push(move row)
+    }
+    if !sources.is_empty() {
+        let draft = field("provider","LOCAL_STUB")
+        let label = unit.rule.unit
+        let pending: Vec<str> = []
+        for check in outcome_checks(unit) {
+            if check.text("result") != "VERIFIED" { pending.push(check.require("effect")?) }
+        }
+        let line = if pending.is_empty() { "All effects have positive observations. Check their age and the rework window." }
+            else { "Check the latest findings for ${std.text.join(pending,", ")}." }
+        draft.set("summary","$label has ${attempts.len()} recorded attempts and ${proofs.len()} observations. $line")
+        draft.put("sources",sources)
+        view.put("draft",draft)
+    }
+    view.put("attempts",attempts)
+    view.put("proofs",proofs)
+}
+
+priv fn outcome_offers(unit: OutcomeUnit,current: bool,action: OutcomeAction) -> bool {
+    current && outcome_next(unit.stage,action,unit.assessment).is_some()
+}
+
+priv fn outcome_actions(t: Tx,record: ServiceDecision,unit: OutcomeUnit,audience: DecisionAudience,current: bool) -> Vec<str> {
+    let actions: Vec<str> = []
+    if audience.provider {
+        if (try outcome_provider(t,unit)).is_err() { return actions }
+        if outcome_offers(unit,current,.Attempt(.Manual)) { actions.push("ATTEMPT") }
+        if outcome_offers(unit,current,.Prove) && record.opened_by != t.who.actor && !outcome_performer(t,unit,t.who.actor) {
+            actions.push("PROVE")
+        }
+        if outcome_offers(unit,current,.Propose) { actions.push("PROPOSE") }
+    } else if audience.approval && (try outcome_signer(t,record,unit)).is_ok() {
+        if outcome_offers(unit,current,.Approve) { actions.push("APPROVE") }
+        if outcome_offers(unit,current,.Withhold) { actions.push("WITHHOLD") }
+        if outcome_offers(unit,current,.Accept) { actions.push("ACCEPT") }
+        if outcome_offers(unit,current,.Rework) {
+            if unit.stage == .ChargeProposed {
+                let copy = record.clone()
+                if (try invalidate_outcome_fee(mut copy)).is_err() { return actions }
+            }
+            actions.push("REWORK")
+        }
+    }
+    actions
+}
+
+priv fn outcome_details(t: Tx,record: ServiceDecision,audience: DecisionAudience,current: bool) -> Doc fails { Fault } {
+    let unit = decision_payload<OutcomeUnit>(record.body)?
+    let rule = unit.rule
+    let view = field("unit",rule.unit)
+    view.put("effects",rule.effects)
+    view.number("amount_minor",rule.amount_minor)
+    view.set("currency",record.scope.currency)
+    view.number("finality_secs",rule.finality_secs)
+    view.number("freshness_secs",rule.freshness_secs)
+    if unit.approval is .Some(approval) {
+        view.set("approved_at",stamp(approval.at))
+        view.number("approval_version",approval.revision)
+    }
+    if unit.acceptance is .Some(acceptance) {
+        view.set("accepted_at",stamp(acceptance.at))
+        view.number("acceptance_version",acceptance.revision)
+    }
+    if !unit.reason.is_empty() && (audience.provider || unit.stage != .ChargeProposed) { view.set("reason",unit.reason) }
+    if audience.provider { outcome_internal(unit,mut view)? }
+    if !audience.historical {
+        if (try outcome_work(t,record.scope,rule.work_item_id)).ok() is .Some(work) {
+            unit.assessment = outcome_gate(t,record.scope,unit,work)?
+            if audience.provider {
+                view.number("work_version",work.read<u64>("version")?)
+                view.put("work_state",lifecycle(work)?.state)
+            }
+            view.put("actions",outcome_actions(t,record,unit,audience,current))
+        } else {
+            unit.assessment = .WorkChanged
+            view.put<Vec<str>>("actions",[])
+        }
+    }
+    view.put("assessment",unit.assessment)
+    view.put("checks",outcome_checks(unit))
+    if unit.assessment is .Finality | .Ready && !unit.proofs.is_empty() {
+        let last = unit.proofs[unit.proofs.len()-1].recorded_at
+        view.set("final_at",stamp(last+unit.rule.finality_secs))
+    }
+    view
+}

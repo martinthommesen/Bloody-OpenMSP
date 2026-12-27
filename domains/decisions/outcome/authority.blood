@@ -1,0 +1,107 @@
+namespace openmsp
+
+/// The support grant pins a particular customer clause even when it carries
+/// no clock. Supplier duties may change independently of this binding.
+priv fn outcome_work(t: Tx,scope: DecisionScope,id: str) -> Doc fails { Fault } {
+    let work = t.get("work_item",id)?
+    let binding = t.get("work_agreement",id) ?? fail conflict("Bind the original incident to this service and duty first.")
+    let subject = binding.read<openmsp.terms.Subject>("subject")?
+    if work.text("tenant_id") != t.tenant || binding.text("tenant_id") != t.tenant ||
+        subject.company_id != t.tenant || subject.site_id != scope.site_id || subject.service_id != scope.service_id ||
+        subject.duty != scope.duty || subject.at < scope.starts_at || subject.at > t.now ||
+        work.has("service_case_id") || lifecycle(work)?.kind != .TroubleTicket { fail denied() }
+    for grant in binding.read<Vec<SupportGrant>>("support_grants")? {
+        if grant.agreement_id == scope.agreement_id && grant.agreement_version == scope.agreement_version &&
+            grant.clause_id == scope.clause_id { return work }
+    }
+    fail conflict("The incident belongs to different terms.")
+}
+
+priv fn outcome_resolved(work: Doc) -> bool fails { Fault } {
+    lifecycle(work)?.state is .Resolved | .Closed
+}
+
+priv fn outcome_signer(t: Tx,record: ServiceDecision,unit: OutcomeUnit) -> OutcomeConsent fails { Fault } {
+    if !independent_site_reviewer(t,record.opened_by) || outcome_performer(t,unit,t.who.actor) { fail denied() }
+    for proof in unit.proofs {
+        if proof.actor == t.who.actor { fail denied() }
+    }
+    let authority = decision_consent(t,record.scope.site_id,t.who,[.Approve,.SignOff,.Billing])?
+    let revision = std.u64.checked_add(record.version,1) ?? fail conflict("Decision revision exhausted.")
+    OutcomeConsent { person:t.who.clone(),authority,at:t.now,revision }
+}
+
+priv fn outcome_performer(t: Tx,unit: OutcomeUnit,actor: str) -> bool {
+    for execution in unit.attempts {
+        if execution.actor == actor { return true }
+    }
+    let resolved = false
+    t.data.visit("timeline") { note =>
+        if note.text("work_item_id") == unit.rule.work_item_id && note.text("author_pseudonym_id") == actor &&
+            note.text("to_lifecycle_state") == "RESOLVED" { resolved = true }
+    }
+    resolved
+}
+
+priv fn outcome_approval_live(t: Tx,site: str,consent: Option<OutcomeConsent>) -> bool {
+    let grant = consent ?? return false
+    let current = decision_consent(t,site,grant.person,[.Approve,.SignOff,.Billing]) ?? return false
+    current == grant.authority && t.now >= grant.at
+}
+
+priv fn outcome_gate(t: Tx,scope: DecisionScope,unit: OutcomeUnit,work: Doc) -> OutcomeGate fails { Fault } {
+    if unit.approval is .Some(issued) && outcome_performer(t,unit,issued.person.actor) { return .ApprovalRequired }
+    if !outcome_approval_live(t,scope.site_id,unit.approval) ||
+        ((unit.stage is .Accepted | .ChargeProposed) && !outcome_approval_live(t,scope.site_id,unit.acceptance)) {
+        return .ApprovalRequired
+    }
+    let gate = outcome_proof_gate(unit,work.read<u64>("version")?,outcome_resolved(work)?,t.now)
+    if !(gate is .Ready | .Finality) { return gate }
+    let current = outcome_latest(unit) ?? return .CompletionRequired
+    let witnesses = Set.new<str>()
+    for i in 0..unit.proofs.len() {
+        let proof = unit.proofs[unit.proofs.len()-i-1]
+        if proof.execution_revision != current.revision || !witnesses.insert(proof.effect.clone()) { continue }
+        if !available(t,proof.actor) ||
+            (!proof.assignment_id.is_empty() && (checked_assignment(t,proof.actor) ?? "") != proof.assignment_id) { return .Unknown }
+    }
+    gate
+}
+
+priv fn outcome_provider(t: Tx,unit: OutcomeUnit) fails { Fault } {
+    if !t.who.role.support_actor() { fail denied() }
+    if unit.approval is .Some(grant) && grant.person.actor == t.who.actor { fail denied() }
+    if unit.acceptance is .Some(grant) && grant.person.actor == t.who.actor { fail denied() }
+}
+
+priv fn outcome_exportable(t: Tx,record: ServiceDecision) fails { Fault } {
+    let unit = decision_payload<OutcomeUnit>(record.body)?
+    outcome_provider(t,unit)?
+    let work = outcome_work(t,record.scope,unit.rule.work_item_id)?
+    let gate = outcome_gate(t,record.scope,unit,work)?
+    if !decision_scope_current(t,record.scope)? || outcome_next(unit.stage,.Export,gate).is_none() {
+        fail conflict("Check the work, proof and approvals again before authorizing the charge.")
+    }
+}
+
+priv fn outcome_work_version(t: Tx,record: ServiceDecision) -> u64 fails { Fault } {
+    let unit = decision_payload<OutcomeUnit>(record.body)?
+    let work = outcome_work(t,record.scope,unit.rule.work_item_id) ?? return 0
+    work.read<u64>("version")?
+}
+
+priv fn outcome_work_options(t: Tx,scope: DecisionScope) -> Vec<Doc> fails { Fault } {
+    if !t.who.role.support_actor() { fail denied() }
+    let used = Set.new<str>()
+    for decision in decisions_of_kind(t,.Outcome)? {
+        let _ = used.insert(decision.identity.clone())
+    }
+    let options: Vec<Doc> = []
+    for head in t.all("work_agreement") {
+        let id = head.require("id")?
+        if used.contains(encode_parts([id.clone()])) { continue }
+        let work = outcome_work(t,scope,id) ?? continue
+        if !lifecycle(work)?.state.terminal() { options.push(work.only("id display_key version")) }
+    }
+    options
+}

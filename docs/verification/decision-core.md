@@ -18,6 +18,7 @@ blood run .agents/skills/check.blood
 | Service change | [Transfer scenarios](decision-transfer.md) compare old and incoming lines, exercise support, keep a contingency and present the original charges to a separate reviewer. | Transfer of operational control or credentials |
 | Supplier commitment | [Renewal scenarios](decision-renewals.md) check protected seats, ambiguous feeds, deadlines, acknowledgement, independent observation and read-only service promise replay. | Supplier availability, cancellation or savings |
 | Supplier exit | [Continuity scenarios](decision-transfer.md) reconstruct an authorized packet, record gaps, assign corrective work and retest against the clock. | A live switchover or certification of resilience |
+| Outcome | [Outcome scenarios](decision-outcome.md) keep one obligation across retries and rework. [Adjustments](../../tests/decisions/adjustment.blood) require fresh authority. [Reconciliation](../../tests/decisions/reconciliation.blood) preserves the journal, invoice and original amount. | Independent quality of a real provider, a final invoice or release of funds |
 
 ## Finite bounds
 
