@@ -1,0 +1,183 @@
+namespace openmsp
+
+priv fn queue_export() -> Doc needs { std.sys.Fs } fails { Fault,std.sys.IoError,std.Malformed } {
+    parse(std.sys.Fs.read_text("tests/incidents/queue.json")?)?
+}
+
+priv fn queue_team() -> Doc {
+    let team = field("slug","helpdesk")
+    team.set("display_name","Help desk")
+    team
+}
+
+test "a synthetic queue preview preserves source history without opening a ticket or changing the store" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("queue-preview")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("queue.db")?)?
+        let team = test_owner(s,.UpsertTeam,queue_team())?.child("team")
+        let before = std.sys.Fs.read(s.path)?
+        let q = queue_export()?
+        provide { Web(s.clone()) } {
+            let url = "/rpc/PreviewIncidentQueue"
+            let first = exchange(http.TestReq.post(url).json(q),200).json<Doc>()?
+            let report = first.child("preview")
+            assert report.flag("reconciled") && report.flag("activation_blocked")
+            assert !report.strings("blockers").is_empty() && !report.text("summary").is_empty()
+            let rows = report.items("accepted")
+            assert rows.len() == 2 && report.items("held").is_empty() && report.num("excluded") == 0
+            assert rows[0].text("preview_id") == "preview/acme/lab/north/desk/r1"
+            assert rows[0].text("source_id") == "r1" && rows[0].text("source_number") == "INC0001"
+            assert rows[0].text("source_opened_at") == "2021-06-01T09:00:00+02:00"
+            assert rows[0].text("source_updated_at") == "2021-06-01T08:30:00Z"
+            assert rows[0].text("source_state") == "waiting" && rows[1].text("source_state") == "closed"
+            assert rows[0].num("priority") == 1 && rows[0].text("team_id") == team.require("id")?
+            assert rows[0].text("source_group_id") == "front" && rows[0].text("team_slug") == "helpdesk"
+            for key in ["id","display_key","lifecycle_state","created_at","updated_at","sla_timers","csv"] {
+                assert !rows[0].has(key)
+            }
+            let counts = report.child("reconciliation")
+            assert counts.num("rows_read") == 2 && counts.strings("missing_source_ids").is_empty()
+            for key in ["manifest","control","observed"] {
+                assert counts.child(key).ordered() == q.child("control_totals").ordered()
+            }
+            assert exchange(http.TestReq.post(url).json(q),200).json<Doc>()?.ordered() == first.ordered()
+            let _ = exchange(http.TestReq.post(url).json(q),403,TEST_CLIENT)
+        }
+        assert std.sys.Fs.read(s.path)? == before
+        assert test_owner(s,.ListWorkItems,Doc {})?.items("work_items").is_empty()
+    }
+}
+
+test "independent controls expose records missing from both the manifest and the CSV" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let _ = scoped_call(mut t,"UpsertTeam",queue_team())?
+        let q = queue_export()?
+        let changed = queue_sample(q,.WrongTotals)
+        let report = scoped_call(mut t,"PreviewIncidentQueue",changed)?.child("preview")
+        assert !report.flag("reconciled") && report.flag("activation_blocked")
+        assert report.child("reconciliation").num("unlisted_incidents") == 1
+        assert report.text("summary").contains("1 missing")
+        for pair in [("incidents","incident"),("history","history"),("attachments","attachment")] {
+            let altered = q.clone()
+            let totals = q.child("control_totals")
+            totals.number(pair.0,4)
+            altered.put("control_totals",totals)
+            let gap = scoped_call(mut t,"PreviewIncidentQueue",altered)?.child("preview")
+            assert !gap.flag("reconciled") && gap.flag("activation_blocked")
+            assert std.text.join(gap.strings("blockers")," ").contains("${pair.1} counts")
+        }
+        let csv = q.text("csv")
+        let header = csv.split("\n")[0].clone()
+        q.set("csv",header)
+        let empty = scoped_call(mut t,"PreviewIncidentQueue",q)?.child("preview")
+        assert empty.items("accepted").is_empty() && !empty.flag("reconciled")
+        assert empty.child("reconciliation").strings("missing_source_ids") == ["r1","r2"]
+    }
+}
+
+test "incident numbers use ASCII and repeated numbers or evidence hold every affected row" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let _ = scoped_call(mut t,"UpsertTeam",queue_team())?
+        let q = queue_export()?
+        let csv = q.text("csv")
+        for pair in [("INC0002","K","missing_id",1u64),("INC0002","","missing_id",1u64),
+            ("INC0002","inc0001","duplicate",2u64),("INC0002","INC0001","duplicate",2u64),
+            (",3,front,,",",3,front,h1,","history",2u64),(",3,front,,",",3,front,,f1","attachments",2u64)] {
+            q.set("csv",csv.replace(pair.0,pair.1))
+            let report = scoped_call(mut t,"PreviewIncidentQueue",q)?.child("preview")
+            assert !report.flag("reconciled") && report.flag("activation_blocked")
+            assert report.items("held").len() == pair.3 && report.items("accepted").len() == 2-pair.3
+            for held in report.items("held") { assert held.text("reason") == pair.2 }
+        }
+    }
+}
+
+test "a queue needs explicit scope, format, independent totals and complete per-incident declarations" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let q = queue_export()?
+        let op = operation("PreviewIncidentQueue")?
+        assert op.route() == tenant_route(.Operations,.Admin,.ReadOnly)
+        for key in ["tenant_id","manifest","mapping","control_totals","csv"] {
+            let bad = q.clone()
+            bad.remove(key)
+            assert refused_command(mut t,op,bad,400)
+        }
+        for key in ["company","queue"] {
+            let bad = q.clone()
+            let mapping = q.child("mapping")
+            mapping.set(key,"different")
+            bad.put("mapping",mapping)
+            assert refused_command(mut t,op,bad,400)
+        }
+        for key in ["format","expected_count","history_ids","attachment_ids","source_id","duplicate","extra"] {
+            let bad = q.clone()
+            let manifest = q.child("manifest")
+            let records = manifest.items("records")
+            match key {
+                "format" => manifest.set(key,"unknown")
+                "expected_count" => manifest.number(key,3)
+                "duplicate" => records[1].set("source_id","r1")
+                "extra" => records[1].set("body","excluded")
+                _ => records[1].remove(key)
+            }
+            manifest.put("records",records)
+            bad.put("manifest",manifest)
+            assert refused_command(mut t,op,bad,400)
+        }
+        q.toggle("activate",true)
+        assert refused_command(mut t,op,q,400)
+    }
+}
+
+test "equal counts cannot hide switched evidence or a stale team and correcting the input recovers" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let q = queue_export()?
+        let preview = "PreviewIncidentQueue"
+        let unresolved = scoped_call(mut t,preview,q)?.child("preview")
+        assert unresolved.items("accepted").is_empty() && unresolved.items("held").len() == 2
+        let _ = scoped_call(mut t,"UpsertTeam",queue_team())?
+        let before = std.json.encode(t.data)
+        let original = scoped_call(mut t,preview,q)?.child("preview")
+        let csv = q.text("csv")
+        for pair in [("h1|h2","h3|h2","history"),(",f1",",f2","attachments"),(",1,front",",6,front","priority"),
+            ("08:30:00Z","06:59:59Z","dates"),("08:30:00Z","08:30:00.1Z","dates"),("waiting","other","state")] {
+            q.set("csv",csv.replace(pair.0,pair.1))
+            let report = scoped_call(mut t,preview,q)?.child("preview")
+            let held = report.items("held")
+            assert !report.flag("reconciled") && report.items("accepted").len() == 1 && held.len() == 1
+            assert held[0].num("row") == 1 && held[0].text("reason") == pair.2 && !held[0].text("action").is_empty()
+            assert report.child("reconciliation").child("observed").ordered() == q.child("control_totals").ordered()
+        }
+        let lines = csv.split("\n")
+        q.set("csv","\u{feff}${lines[0]}\r\n${lines[2]}\r\n${lines[1].replace("h1|h2","h2|h1")}")
+        assert scoped_call(mut t,preview,q)?.child("preview").ordered() == original.ordered()
+        assert std.json.encode(t.data) == before
+    }
+}
+
+test "malformed CSV, row and byte limits reject the entire preview, including a valid prefix" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let _ = scoped_call(mut t,"UpsertTeam",queue_team())?
+        let q = queue_export()?
+        let csv = q.text("csv")
+        let op = operation("PreviewIncidentQueue")?
+        let row = "other,desk,r1,INC0001,open,unused,unused,1,front,,\n"
+        let limit = "$csv${std.text.repeat(row,126)}"
+        q.set("csv",limit)
+        let report = commit_test(mut t,op,q)?.child("preview")
+        assert report.num("excluded") == 126 && report.items("accepted").len() == 2
+        assert report.child("reconciliation").num("rows_read") == 128 && !report.flag("reconciled")
+        assert !report.ordered().contains("unused")
+        for invalid_csv in ["",csv.replace("source_id","number"),csv.replace(",closed,",",closed,extra,"),
+            csv.replace("INC0002","short\"quote"),"${csv}partial","$limit$row",std.text.repeat("x",65537)] {
+            q.set("csv",invalid_csv)
+            assert refused_command(mut t,op,q,400)
+        }
+    }
+}

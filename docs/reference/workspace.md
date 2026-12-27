@@ -4,6 +4,12 @@
 
 Use a work item ID or display key such as `INC-1` for a work reference. Assign `visibility` as `PUBLIC_REQUESTER`, `TENANT_INTERNAL` or `MSP_INTERNAL` within your access. The record and its notes and files have separate audience checks. See [work states](../work.md), [the queue](../../domains/queue.blood) and [file transfer limits](../attachments.md).
 
+## PreviewIncidentQueue
+
+Read · Access `admin` · Scope `tenant` · Retry `read_only`
+
+Rehearse [one synthetic incident queue](../incident-queue.md) with an explicit `tenant_id`, source `manifest`, company and team `mapping`, independent `control_totals` and `csv`. The `preview` lists accepted mappings, holds and remedies, the excluded row count, missing source IDs and reconciliation totals. Activation stays blocked. The command creates no tickets, starts no timers and sends no notifications.
+
 ## CreateWorkItem
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
