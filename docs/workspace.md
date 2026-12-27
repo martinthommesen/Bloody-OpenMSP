@@ -1,6 +1,8 @@
 # Use the workspace
 
-Build the binary with [Blood 0.0.23](../README.md#build). Run `./openmsp demo 3000` on a trusted development machine and open [127.0.0.1:3000](http://127.0.0.1:3000/). Use this exact origin. An alias such as localhost will fail the origin check. Stop the process to discard the sample workspace. It uses Blood's simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the demo shares the changes until the process stops.
+[Build OpenMSP](../README.md#build) on a trusted development computer. From the checkout root, run `./openmsp demo 3000` in Bash or Zsh, or `.\openmsp.exe demo 3000` in PowerShell on Windows. Open [127.0.0.1:3000](http://127.0.0.1:3000/). Use this exact origin. An alias such as `localhost` fails the origin check.
+
+The demo uses Blood’s simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the same process shares the changes. Press Ctrl+C to discard them.
 
 ## Start with your company
 
@@ -16,23 +18,38 @@ Use **Respond** for work, help and alerts. **Site services** groups the sites, s
 
 ## Compare two companies
 
-Sign in as one person at a time. Sign out from the account menu to switch. For a side-by-side comparison, use separate browser profiles.
+Sign in as one person at a time. Choose **Sign out** from the account menu to switch. For a side-by-side comparison, use separate browser profiles.
 
-1. **Morgan Lee**, the provider owner, can open either company in Harbour Group. Choose Northstar and open **Sites**. Northstar owns Bergen terminal. Dispatch and Customer support both use the same site. Switch to Frostline Logistics and check its two sites.
-2. **Casey Liu** can see Bergen terminal. Open **Services** from the overview and choose **Resilient internet**. The site has lost redundancy but still has internet access.
-3. **Alex Kim**, the Northstar administrator, can trace that service to two circuits. North Coast fibre is down and the Metro Wireless radio path is working. The [monitoring guide](monitoring.md) explains how readings from different equipment feed the same service assessment.
-4. **Noor Park** can see Harbour cold store at Frostline. Open **Cases and notices**. A sensor measured 11 °C against an 8 °C threshold. A signed handover and repair terms allowed an automatic case and notice. Noor cannot see Hill depot or the Northstar sites.
+### Morgan Lee can see both companies
 
-The demo takes its samples during startup. It has no live feed. The readings expire after an hour and the site grants last a day from their issue. Restart for a fresh exercise. See the [sample setup](../workspace/demo/companies.blood) and [access tests](../tests/demo/company.blood).
+1. In **Organizations**, select **Open queue** for Northstar. Go to **Sites → Bergen terminal**. Under **Site details**, check that **Company** is Northstar.
+2. Open **Settings**. Both Customer support and Dispatch use the site. A department link gives no access by itself. Open **Access** to see Casey Liu’s separate site grant.
+3. Return to **Organizations**. Select **Open queue** for Frostline Logistics, then **Sites**. Morgan can see both Harbour cold store and Hill depot. Both companies belong to Harbour Group.
+
+### Casey Liu and Alex Kim see different levels of detail
+
+1. Sign in as Casey, a Northstar requester. **Overview** shows reduced backup at Bergen terminal. Select **Services**, choose **View services** for Bergen terminal and open **Resilient internet**. Internet access still works. Casey sees **Reduced backup** and a description of what it means.
+2. Sign in as Alex, the Northstar administrator. From **Work queue**, follow the same path through **Services**. Under **Requirements**, one of the two circuits must work. North Coast fibre is **Unavailable**. The Metro Wireless backup radio is **Healthy**. The [monitoring guide](monitoring.md) explains how readings from different devices contribute to one service assessment.
+
+### Noor Park sees one Frostline site and its outage
+
+1. Start on **Overview**. Harbour cold store shows one unavailable service, one open case and one unread notice. Noor cannot see Hill depot or the Northstar sites.
+2. Open **Cases and notices**, then **View inbox** for Harbour cold store. Select **Service outage** for Chilled storage. The case says monitoring opened it. Under **Customer deadlines**, check the 30-minute first response and two-hour resolution targets.
+3. Go back to the inbox and open **Notices**. Find the outage for Chilled storage.
+
+The [sample sensor](../workspace/demo/signals.blood) reports 11 °C against an 8 °C threshold. The [cold store setup](../workspace/demo/cold_storage.blood) includes the signed handover and repair terms that allow an automatic case and notice.
+
+The demo takes readings at startup. They expire an hour after measurement. Site grants last a day from issue. Restart the demo for fresh data. See the [company setup](../workspace/demo/companies.blood) and [access tests](../tests/demo/company.blood).
 
 ## Work an incident from both sides
 
-For a live incident, staff can [investigate the evidence](analysis.md) before proposing a change.
+Start with a fresh demo. For a live incident, staff can [investigate the evidence](analysis.md) before proposing a change.
 
-1. Select Alex Kim. Open shows eight active items, Mine shows three and Unassigned shows two. Select the Oslo incident. Use **Assign to me**, select **In progress**, give a reason and save.
-2. Choose **Write an update**, type a private note and select **Provider staff only**. Write a separate message and choose **Reply to requester**. Use **Internal note · organization staff** for updates meant for staff in the company. Use the account menu to sign out.
-3. Select Casey Liu. Choose **My requests** and open the same incident. Confirm the public reply is visible and the private note is absent. Open **Service catalog** to request the new starter setup. Check that the order appears in **My requests**.
-4. Return as Alex and open **Audit**. Choose **Seal entries**. Under **Sealed batches**, verify the last entry of the new batch. Follow [Review audit history and monthly usage](evidence.md) to check the journal, issue a statement or compare signed revisions.
+1. Sign in as **Alex Kim**. Check the queue counts. **Open** shows eight items, **Mine** three and **Unassigned** two. Open **INC-1**, titled **VPN unavailable in Oslo**. Select **Assign to me**. The state changes to **Acknowledged**.
+2. Select **In progress**. For **Reason for state change**, enter `Checking the backup path`. The requester will see this reason. Choose **Save changes**.
+3. Choose **Write an update**. Enter `Coordinate with the carrier` and choose **Provider staff only**. Write a second update, `We are checking your connection`, and choose **Reply to requester**. For an update intended for staff in the company, use **Internal note · organization staff**. Sign out.
+4. Sign in as **Casey Liu**. In **My requests**, open **INC-1**. Check that the reason and the reply appear and the provider note stays private. Under **Service catalog**, choose **New starter setup → Submit request**. Find the new service request in **My requests**. Sign out.
+5. Return as **Alex**. Open **Audit** and choose **Seal entries**. Under **Sealed batches**, choose the **Verify** link for the last entry in the batch. Look for **Proof verified**. See [Review audit history and monthly usage](evidence.md) to check the journal, issue a statement or compare signed revisions.
 
 Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. If the work has changed, choose **Review draft**. Compare the current owner, priority and state with the draft, then save the values you want to keep. **Open latest version** discards the draft. You need continued access to see either version.
 
@@ -43,7 +60,7 @@ Choose a suggested assignee or confirm the exact ID if it falls outside the list
 You can still open **New request**, **Service catalog** or **Knowledge** directly. To look for guidance first, select **Get help**. With the demo running, sign in as Casey Liu and try both paths.
 
 1. Enter `I need access to analytics` and choose **Find help**. Open **Analytics access guide** in its new tab. Return to the suggested service and choose **Use this service**.
-2. Set **Access level** to **View reports**. Choose **Review request** and check the service revision and selected value. Use **Edit details** to change it. Only **Submit request** creates the order. Your original question stays out of the order.
+2. Set **Access level** to **View reports**. Choose **Review request** and check the service revision and selected value. Choose **Edit details** to change it, then **Review request** again. Only **Submit request** creates the order. Your original question stays out of the order.
 3. Open **Get help** again. Enter `I cannot reach the office gateway`. Read **Connecting from another office** or choose **Draft a ticket**. The description starts with your question. Give the ticket a title, edit the description and select **Submit ticket** to send it.
 
 The workspace uses [knowledge search and catalog recommendations](knowledge.md) within your current organization. It checks visibility and the current catalog revision again when you choose or review a service. A changed recommendation requires a fresh choice. A changed article opens at its latest visible revision with a notice. Review is read-only. Leaving the page, changing preferences or signing out can discard unsent details.
@@ -153,7 +170,7 @@ Under a monitor, choose **Plan a supplier change** to schedule private work. Rev
 
 ## Use a private local store
 
-Follow the [private database setup](../README.md#try-a-private-local-database). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.
+Set up the database in [Bash](../README.md#try-a-private-local-database) or [PowerShell](development.md#try-a-private-store-in-powershell). Open the address printed by `serve`, then enter the key provisioned for your identity. Use a separate random key per principal. Treat the key as a credential with full access to that principal's commands. Keep it out of URLs, screenshots, logs and support cases. The server accepts loopback HTTP for isolated development only. Use a trusted machine without unrelated local services. Cookies are scoped to a host across ports.
 
 [Runtime settings](runtime.md#settings) cover the listener, database key, access bindings, session duration and capacity. The demo ignores private store settings.
 
