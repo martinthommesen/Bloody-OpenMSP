@@ -4,6 +4,8 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 
 Start with the [product guide](PRODUCT.md) and [company overview](docs/overview.md). Use the [runtime guide](docs/runtime.md) to choose a process, [company metrics](docs/operations-metrics.md) to observe service health, [glossary](GLOSSARY.md) to distinguish the main records and [architecture guide](docs/architecture.md) to follow a transaction. Read [AGENTS.md](AGENTS.md) before changing or reviewing the repository.
 
+[Make your first contribution](CONTRIBUTING.md) to follow a change from a new worktree through its Blood checks and review.
+
 ## Build
 
 Start with the [Linux, macOS and Windows contributor guide](docs/development.md). Install [Blood](https://github.com/anomalyco/blood) 0.0.23, Clang 16 or newer and a threaded OpenSSL 3.5+ build in the 3.x series with development libraries and CLI. The [manifest](package.blood) and [lockfile](package.lock) pin the language and Blood packages. On Linux [select a private toolchain](docs/toolchain.md) before building. The host provides OpenSSL for [post-quantum connections](docs/transport.md).

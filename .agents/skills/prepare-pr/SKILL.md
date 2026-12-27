@@ -9,30 +9,9 @@ Check the actual target repository, `main` revision, branch, merge base and publ
 
 ## Write for the reviewer
 
-Follow the [requested PR skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md) and the project vocabulary. Start with a semantic title such as `fix(sync): remove records after access is revoked`. Use this exact section order with a compact diagram and the smallest evidence that demonstrates a change.
+Use the [repository template](../../../.github/pull_request_template.md) for GitHub, CLI and API submissions. It follows the [PR skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md). Start with a semantic title such as `fix(sync): remove records after access is revoked`. Use the [project vocabulary](../../../GLOSSARY.md).
 
-````markdown
-## Summary
-
-```text
-<one call tree, component tree or diff sketch>
-```
-
-## Evidence
-
-- **Before:** <real observation and revision>
-  **After:** <same observation with the result and verification limits>
-
-## Merge Danger
-
-**Door:** <one-way or two-way>
-
-<Recovery or migration, if needed.>
-
-**Blast Radius:** <one word>
-
-<Who can be affected and how.>
-````
+Keep the section order and bold field names. Replace the comments with one short call tree, component tree or diff sketch, comparable observations on the base and proposed revisions, and the consequences of merging. State whether the change is one-way or two-way, how to recover and who could be affected. Name the blast radius in one word.
 
 Prefer accessible screenshots for visual changes. For logic, include a specific Blood test, state invariant and actual result. Identify what the model excludes. Distinguish observed behavior from planned checks. Omit credentials, private notes, machine-local links and mentions that trigger another review.
 
