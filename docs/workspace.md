@@ -4,6 +4,8 @@
 
 The demo uses Blood’s simulated filesystem, a new random key and synthetic identities. It ignores database, authentication and session environment settings. Everyone using the same process shares the changes. Press Ctrl+C to discard them.
 
+If you return to the role list after choosing a role, open **Back here after choosing a role?** Check the address and port printed at startup. If the list returns again, try Firefox or Chromium. The browser must accept secure cookies on `127.0.0.1`.
+
 ## Start with your company
 
 Requesters and client staff start in [Overview](overview.md). Use **My requests** or **Work queue** to follow individual work. Provider staff can open **Overview** from the same navigation after choosing a company.
@@ -12,9 +14,9 @@ Requesters and client staff start in [Overview](overview.md). Use **My requests*
 
 When company policy requires a support ticket, select **Check ticket access**. Local operators opening a protected queue arrive at the same [ticket access screen](actions.md#temporary-support-access). Have the active ticket reference ready. Access can cover your usual role throughout this company. Choose **End access** as soon as the work is done.
 
-Provider owners can [triage active companies](provider-operations.md) from **Organizations → Service operations**. Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
+Provider owners can [set up or find a company](administration.md#choose-the-organization) in **Organizations**. Choose **Service operations** under **Provider** to [triage active companies](provider-operations.md). Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
 
-Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Close it with **Close menu** or Escape. Check the company and work reference above the title before making changes.
+Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Choose **Close menu**, press Escape or tap the shaded area beside the menu when present. Check the company and work reference above the title before making changes.
 
 ## Compare two companies
 
@@ -40,6 +42,12 @@ Sign in as one person at a time. Choose **Sign out** from the account menu to sw
 The [sample sensor](../workspace/demo/signals.blood) reports 11 °C against an 8 °C threshold. The [cold store setup](../workspace/demo/cold_storage.blood) includes the signed handover and repair terms that allow an automatic case and notice.
 
 The demo takes readings at startup. They expire an hour after measurement. Site grants last a day from issue. Restart the demo for fresh data. See the [company setup](../workspace/demo/companies.blood) and [access tests](../tests/demo/company.blood).
+
+## Find work and return to the same view
+
+On the queue, **Search this view** keeps the current tab, sort order and filters and starts on the first page. If you search **Mine** for an unassigned incident, switch to **Open** to look for it. **Clear search** keeps the filters. **Clear filters** keeps the search. On other screens, **Search open work** starts in the current company's open queue.
+
+Open a work item and use **Work queue** or **My requests** above its title to return to the same results and page. If the list has changed and the page is empty, use **First page** to keep your selection. On a phone, each subject is followed by its priority, state, assignee and service deadline.
 
 ## Work an incident from both sides
 

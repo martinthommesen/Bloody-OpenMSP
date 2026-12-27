@@ -8,7 +8,9 @@ The overview answers three questions.
 - **Who is waiting?** Open the site's case list. Provider staff see customer reports awaiting a response. Customers can follow their own reports and shared incidents. A reader with view access alone can open [notices](support.md) without seeing conversation counts.
 - **What needs my decision?** Follow a link to the pending [orders](site-orders.md) or [handover](handover-workspace.md) at the site. Check the current terms and evidence there. The overview never issues an approval token.
 
-Use the name or site code to narrow the list. Select a focus, such as **Unread notices**, and choose **Filter**. A site can qualify for several filters. **Clear filters** returns to every active site you can view. Check the displayed time and refresh before responding to changing conditions.
+Enter a **Site name or code** to narrow the service counts and site list. Choose a **Site activity**, such as **Unread notices**, and select **Filter**. Activity changes the rows below the counts. A site can qualify for several activities. For example, a site with a service outage but no pending reviews disappears from the review list while its unavailable service still counts above.
+
+If no site matches your search, try another name or code. **Clear filters** returns to all active sites you can view. If the current page has emptied, **First page** keeps the search and activity. Check the displayed time and refresh before responding to changing conditions.
 
 ## What the counts mean
 
@@ -32,4 +34,4 @@ Each delivery contributes once to `services` and one health category. A service 
 
 Run `blood test tests/overview tests/state/overview tests/workspace/overview.blood --engine native`. The [access model](../tests/state/overview/access.blood) covers 32 states and 320 edges. [Handover](../tests/state/overview/handover.blood) covers 16 states and 144 edges. [Filter checks](../tests/state/overview/focus.blood) cover 22 states and 264 edges. These finite scopes include recovery, role changes, loss of access, competing signatories, stale evidence and serialized reload. They do not bound query time or guarantee a consistent snapshot across separate requests.
 
-Before any site grants, the overview shows up to three open work items in queue priority order. Use the queue link for the full list. The same audience rules apply to both views.
+Before any site grants, the overview shows up to three open work items in queue priority order. Use the queue link for the full list. The same audience rules apply to both views. Owners and company administrators can choose **Add site** to [register a location](sites.md).

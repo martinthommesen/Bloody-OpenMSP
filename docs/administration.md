@@ -10,7 +10,11 @@ The [preference cookie](../workspace/preferences.blood) lasts up to one year. It
 
 ## Choose the organization
 
-An owner signs in to **Organizations**. Open a queue, select **Settings** for an active tenant or create an organization with a unique, permanent slug. The organization name above the navigation returns owners to the list.
+An owner signs in to **Organizations**. On a new installation, enter the first organization's name and permanent ID. Use up to 64 lowercase letters, numbers or hyphens. Start and end with a letter or number. If the ID is taken, change it and submit again. The original company keeps its name and settings.
+
+Creating an organization opens its work queue. Choose **Add site** to register a [location](sites.md) or **Organization settings** to name the portal. Use the organization name in the navigation to return to the list.
+
+Search by name or ID and choose **Open queue** or **Settings** on the matching row. **Create organization** at the top takes you straight to the form on any page. Open the **Provider** menu for **Service operations**, **Company groups** or **Structure**.
 
 A [provider operator](#assign-a-provider-operator) starts at **Assigned companies** and can open any company with an active shift. Other interactive users have one assigned organization. Trying a different slug fails without selecting a substitute.
 

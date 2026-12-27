@@ -1,5 +1,7 @@
 # Workspace components
 
+See the [workspace design guide](../../DESIGN.md) for visual hierarchy, list scope and recovery patterns.
+
 The [HTTP adapter](../http.blood) selects a screen, checks the session and passes a scoped `ViewContext` to the workspace. Every screen uses the same [document and navigation](layout.blood). Keep page markup here, including views with a single caller. Use the matching feature under [workspace](../) for form parsing and submission. Domain handlers decide what a user may read or change.
 
 ## Find the owner of a change
