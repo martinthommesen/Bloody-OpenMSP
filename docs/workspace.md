@@ -12,7 +12,7 @@ Requesters and client staff start in [Overview](overview.md). Use **My requests*
 
 When company policy requires a support ticket, select **Check ticket access**. Local operators opening a protected queue arrive at the same [ticket access screen](actions.md#temporary-support-access). Have the active ticket reference ready. Access can cover your usual role throughout this company. Choose **End access** as soon as the work is done.
 
-Provider owners can [triage active companies](provider-operations.md) from **Organizations → Service operations**. Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
+Provider owners can [set up or find a company](administration.md#choose-the-organization) in **Organizations**. Choose **Service operations** under **Provider** to [triage active companies](provider-operations.md). Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
 
 Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Close it with **Close menu** or Escape. Check the company and work reference above the title before making changes.
 
