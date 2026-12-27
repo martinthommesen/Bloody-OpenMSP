@@ -2,13 +2,20 @@
 
 [Run the walkthrough](../service-decisions.md) · [Read the contracts](../reference/decision-core.md) · [See the design](../adr/0005-service-decisions.md)
 
-Use [Blood 0.0.23](../toolchain.md) on a disposable checkout. From the repository root, run the decision tests. The first command includes generated examples, so let Blood choose its engine. Require a nonempty exhaustive proof for each native model and check that nothing was skipped or refused.
+Use [Blood 0.0.23](../toolchain.md) on a disposable checkout. From the repository root, run the integrated case first. The second command includes generated examples, so let Blood choose its engine. Require a nonempty exhaustive proof for each native model and check that nothing was skipped or refused.
 
 ```sh
+blood test tests/decisions/integrated --engine native
 blood test tests/decisions
 blood test tests/state/decisions --engine native
 blood run .agents/skills/check.blood
 ```
+
+The [fixture](../../tests/decisions/integrated/fixture.blood) uses the ordinary approval, handover, subscription and agreement commands. The [server test](../../tests/decisions/integrated/server.blood) puts all five reviews in the same encrypted store. It exercises the workspace as two customers, submits a signed challenge, retries the confirmation and rejects a stale form. It checks the RPC list, sync snapshot, deltas, versioned download, two worker cycles, reopened data and journal. The timer assigns a reviewer to the other site without approving its silent period.
+
+The [replacement handover](../../tests/decisions/integrated/onboarding.blood) starts with the approved lead decision. Withdraw the customer handover and try every proposal with its earlier scope. The original takeover remains readable. A new lead vote, independent customer acceptance and delivery activation are all necessary before fresh choices return.
+
+The [authority cases](../../tests/decisions/integrated/authority.blood) withdraw access between decisions, change an operator assignment and inspect a private supplier event from the customer side. The [atomicity case](../../tests/decisions/integrated/rollback.blood) introduces a revision collision in a disposable store. Compare the complete persisted partition before and after rejection. Submit the same receipt twice on an intact store and require exactly one accounting event after reopening.
 
 ## Acceptance matrix
 
