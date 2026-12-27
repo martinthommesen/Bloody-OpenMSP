@@ -273,6 +273,20 @@ The check reads Markdown in the working tree, including unstaged edits. It skips
 
 Inspect unusual heading punctuation and raw HTML in the rendered page. The check uses letters, numbers, spaces, hyphens and underscores to derive anchors. It skips remote destinations and never runs example commands. Verify those separately with disposable inputs. For a command change, also run the [command reference test](../tests/state/reference.blood).
 
+## Manage the build cache
+
+A new worktree starts with a fresh compiler store. Leave several GiB free for the first full build. Blood keeps a store per checkout and shares compiled objects across checkouts. Removing a Git worktree leaves its store on disk.
+
+Use the default [Blood cache](https://github.com/anomalyco/blood/blob/v0.0.23/docs/compiler-workflow.md#the-cache) unless you need a different disk. If Blood reports a cache inside the checkout, clear `BLOOD_CACHE_DIR` or set it to a private absolute path outside your worktrees. The default limit of 10 GiB applies to the shared objects. Separate stores can use more space.
+
+To preview a smaller cache, finish other Blood builds and tests, then run this command from the package you want to inspect.
+
+```sh
+blood cache prune --max-gb 1 --dry-run
+```
+
+The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run` can evict objects shared by other worktrees as well as files from this package’s store. Running a prune during a build can interrupt it. If that happens, wait for the prune to finish, fetch the locked packages again and restart the check.
+
 ## Diagnose setup
 
 - If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.
