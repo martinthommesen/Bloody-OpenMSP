@@ -41,6 +41,12 @@ The [sample sensor](../workspace/demo/signals.blood) reports 11 °C against an 8
 
 The demo takes readings at startup. They expire an hour after measurement. Site grants last a day from issue. Restart the demo for fresh data. See the [company setup](../workspace/demo/companies.blood) and [access tests](../tests/demo/company.blood).
 
+## Find work and return to the same view
+
+On the queue, **Search this view** keeps the current tab, sort order and filters and starts on the first page. If you search **Mine** for an unassigned incident, switch to **Open** to look for it. **Clear search** keeps the filters. **Clear filters** keeps the search. On other screens, **Search open work** starts in the current company's open queue.
+
+Open a work item and use **Work queue** or **My requests** above its title to return to the same results and page. If the list has changed and the page is empty, use **First page** to keep your selection. On a phone, each subject is followed by its priority, state, assignee and service deadline.
+
 ## Work an incident from both sides
 
 Start with a fresh demo. For a live incident, staff can [investigate the evidence](analysis.md) before proposing a change.
