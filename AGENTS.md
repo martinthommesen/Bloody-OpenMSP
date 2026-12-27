@@ -54,7 +54,7 @@ Read [the local execution model](docs/architecture.md) and [security guidance](S
 | --- | --- |
 | How does the request arrive? | [CLI](main.blood), [listener startup](gateway/start.blood), [HTTP routes](gateway/http.blood) and [gateway policy](docs/transport.md) |
 | Who can do this and in which tenant? | [Typed commands](kernel/operation.blood), [routes](kernel/routes.blood), [role checks](kernel/access.blood) and [current authorization](application/authorization.blood) |
-| What commits or replays? | [Command boundary](application/command.blood), [replay checks](application/receipts.blood), [transaction](adapters/database.blood) and [state](kernel/state.blood) |
+| What commits or replays? | [Command boundary](application/command.blood), [replay checks](application/receipts.blood), [transaction](adapters/database/transactions.blood) and [state](kernel/state.blood) |
 | Which fields and state transitions matter? | [Domain handlers](domains/) and [JSON records](kernel/document.blood) |
 | What demonstrates the behavior? | [Scenario tests](tests/) and colocated Blood tests |
 

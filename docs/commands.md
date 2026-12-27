@@ -76,7 +76,7 @@ transact
 ```
 
 1. Locate `CreateWorkItem` in the [route table](../kernel/routes.blood). The [wire name](../kernel/wire_name.blood) comes from the [typed operation](../kernel/operation.blood). The route selects the company's partition, the operations domain and the replay policy. A valid name alone grants no access.
-2. Follow [transact](../adapters/database.blood) into [authorize_command](../application/authorization.blood). It checks the caller against the loaded records and returns an `AuthorizedCommand`. [execute_authorized](../application/command.blood) consumes this plan once. Use the caller list below to find both the database path and the in-memory `execute` entry point.
+2. Follow [transact](../adapters/database/transactions.blood) into [authorize_command](../application/authorization.blood). It checks the caller against the loaded records and returns an `AuthorizedCommand`. [execute_authorized](../application/command.blood) consumes this plan once. Use the caller list below to find both the database path and the in-memory `execute` entry point.
 3. On the first call, [handle](../application/dispatch.blood) dispatches to [operations](../domains/work.blood). Ticket creation, any queued notifications and the saved reply must all commit together. On the retry, a different fingerprint returns a conflict. A matching receipt goes through [check_work_retry](../application/receipts.blood) before it can return the saved reply. Neither retry inserts another ticket.
 
 Run these commands from the checkout root in Bash or PowerShell after [setup](development.md#build-and-test). Use the signature to check ownership and effects, then follow the callers and the domain outline.
