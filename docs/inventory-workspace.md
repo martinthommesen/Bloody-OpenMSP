@@ -13,7 +13,7 @@ See [collector progress](monitoring-workspace.md#check-collector-progress) for t
 
 When an interval is invalid, correct it in place. The form retains the source identity and other settings.
 
-Every edit, pause and resume starts another revision. Recheck the deployment pin for scheduled feeds. Resume a suspended site before making changes. Resolve outstanding discrepancies before disabling a source.
+Every edit, pause and resume starts another revision. Recheck the deployment pin for scheduled feeds. While a site is suspended, you can inspect its observation history. Resume the site to open **Onboarding approval** or make changes. Resolve outstanding discrepancies before disabling a source.
 
 ## Establish an installation
 
