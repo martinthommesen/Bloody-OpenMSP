@@ -1,0 +1,52 @@
+# Workspace and self-service
+
+Verify forms, account changes, attachments, navigation and customer access.
+
+[Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
+
+Check which sessions can submit a browser form. Run this command from the checkout root.
+
+```sh
+blood test tests/state/session.blood --engine native
+```
+
+## Brand the portal and manage sessions
+
+| Model | Finite scope and invariant | Outside this proof |
+| --- | --- | --- |
+| [Portal service labels](../../tests/state/service_listing.blood) | 16 states and 96 edges cross managed and discovered services, a rename and four subscription states. [Reopened command and HTTP reads](../../tests/orders/projection.blood) check eligibility, uniqueness, limited fields and the original order line. | Multiple SIDs and concurrent changes |
+| [Portal authority](../../tests/state/administration/authority.blood) | 112 states and 1,456 edges cover provider and tenant edits, all recovery modes, scoped reads, stale revisions, suspension and replay under four identities. | Concurrent clients and live identity changes |
+| [Appearance](../../tests/state/administration/appearance.blood) | 24 states and 216 edges cover rendering and preference cookies for every theme, density and portal accent. | Browser color, contrast and layout |
+| [Session capacity](../../tests/state/session_capacity.blood) | 56 states and 560 edges cover both admission orders, one or two slots, actor names shared between companies or roles, replayed handles, replacement, sign-out, expiry and retry. [Native requests](../../tests/workspace/device_limits.blood) also compete for the same user allowance. | Browser storage and cross-process coordination |
+| [Server startup](../../tests/state/server_options.blood) | 16 states and 144 transitions cover two ports and eight environment configurations. Check session defaults, custom limits, a single device, malformed values, overcommit and an unknown login field. | Operating system environment encoding and live listener behavior |
+| [Sign-in retries](../../tests/state/login_budget.blood) | 56 states and 560 edges cover known and unidentified clients, success and failure, two wait lengths, threshold, expiry, capacity and restart. [HTTP checks](../../tests/workspace/login_wait.blood) exercise simultaneous failures, origin, round-up and the exact deadline. | Browser cookie retention and coordination across processes |
+| [Browser session](../../tests/state/session.blood) | Login, replacement, sign-out, expiry, machine accounts and rejected form submissions in three states and 21 edges. | Browser cookie implementations |
+
+## Send files and browse records
+
+| Model | Finite scope and invariant | Outside this proof |
+| --- | --- | --- |
+| [File access](../../tests/state/attachments.blood) | 105 states and 1,575 edges cover three audiences, seven callers and five conditions. Checks listing, receipt replay, download grants, expiry, hidden work and deletion. | Concurrent changes and unmodeled identities |
+| [File transfers](../../tests/state/attachment_upload.blood) | 165 states and 4,290 edges compare atomic and staged uploads across eleven formats and fifteen framing, metadata, content and expiry cases. Cases include plain controller logs, bitmaps, binary controls, invalid UTF-8, embedded NULs and active markup. [HTTP tests](../../tests/workspace/attachments.blood) exercise the same commands through browser and bearer routes. | Arbitrary multipart grammar, file safety and external storage |
+| [Browser upload limits](../../tests/state/upload_profiles.blood) | 60 states and 960 edges cross six workflows with 10 inputs. Check binary and UTF-8 handling, missing and extra controls, repeated files, and byte limits for data and form fields. | Parsing the contents of an attachment, CSV file or JSON manifest |
+| [Local browser origins](../../tests/state/browser_origin.blood) | 108 states and 1,404 edges cover both launch modes, three ports, six origin choices and three token states. [Request fixtures](../../tests/workspace.blood) sign in, reject mismatched submissions, create a ticket and sign out using the same origin. | Privileged listener and browser engine |
+| [Workspace reads](../../tests/state/workspace.blood) | 107 states and 1,578 edges. Eleven clock cases across two viewers, 22 filters across two tabs, ten linked article edits across two roles and seven activity sizes across three audiences. [HTTP scenarios](../../tests/workspace.blood) follow actual form redirects, pagination links and saved records. | Concurrent posts between page reads, arbitrary service calendars and browser rendering |
+
+## Guide a request through the workspace
+
+| Model | Finite scope and invariant | Outside this proof |
+| --- | --- | --- |
+| [Guided review](../../tests/state/guided/review.blood) | 80 states and 1,760 edges. Twenty review attempts across two audiences and replay. Checks read-only guidance, visible citations, selection pins, partial inputs, blocked fields, UTF-8 limits, session and tenant checks. | Catalog changes outside the tested revisions and browser rendering |
+| [Demo sign-in](../../tests/state/demo_personas.blood) | 40 states and 320 edges. Four accounts and one unknown persona, both sample companies, demo mode and configured credentials. [Native scenarios](../../tests/demo/company.blood) check service health, role visibility, access expiry, automation and both journals. |
+| [Guided results](../../tests/state/guided/outcome.blood) | 24 states and 192 edges. Six demo paths across two roles and replay. Checks ticket and order submission, no-field services, stale or withdrawn offerings and retry after withdrawal. | Fulfillment by a real provider |
+| [Form decoding](../../tests/state/guided/form.blood) | 50 states and 750 edges. Five routes and ten field sets check encoded duplicate keys, malformed input, Unicode and ordinary, catalog and scheduling limits. | All encodings and arbitrary form bodies |
+| [Workspace](../../tests/state/workspace.blood) | Every declared screen contributes 33 role and scope states with 22 edges. Four queue states and 19 transitions use HTTP and simulated SQLite to cover creation, stale edits, assignment, resolution and replay. | Arbitrary interleavings across processes or new record types |
+| [Status codes and descriptions](../../tests/state/enum_codes.blood) | 753 states and 2,259 transitions cover 251 values in 42 enums. Each uppercase code, lowercase label and human description must agree with the JSON spelling, including underscores and word boundaries. | Page layout, translations and vendor-specific names |
+| [Duration inputs](../../tests/state/form_values/duration.blood) | 72 states and 1,008 transitions cover four units, nine edits and two limits. Reject invalid amounts before multiplication. Display and reopen each accepted value at the same precision. | Fractional durations and locale-specific units |
+| [Pasted lists](../../tests/state/form_values/lines.blood) | 36 states and 216 transitions check every pair of six line shapes with both LF and CRLF. Preserve duplicates, order and internal spaces. | Tabular imports and quoted CSV |
+| [Form choices](../../tests/state/choice_names.blood) | 192 states and 1,536 transitions cover 24 groups of choices and eight input forms. Every name must agree with its JSON spelling and parse back to the same variant. Missing, malformed and unrecognized values must produce a field error. | Which controls a particular user can submit |
+| [Review protocols](../../tests/state/review_protocol.blood) | 144 states and 1,728 transitions pair each of 12 features with every possible recipient. With the same reviewer, purpose and payload, only the originating feature accepts a review. | Individual form layouts and live role changes |
+| [Workspace commands](../../tests/state/workspace_commands.blood) | 6,928 states and 41,568 transitions combine all 433 operations with the selected company, optional input target, reads and three forms of the submitted key. Rejects writes from pages and reads from submissions. Adapter tests exercise two companies, two roles, replay and a conflicting edit. | Complete command payloads and role changes during a session |
+| [Screen responses](../../tests/state/screen_policy.blood) | 280 states and 1,680 transitions check five endpoints and an optional download selector across 28 screens. Only reads can export reports. File actions require the item screen. Verify form sizes and multipart profiles. | Browser rendering and live authorization changes |
+| [Workspace return links](../../tests/state/navigation_context.blood) | 91 states and 63 transitions exercise paging and appearance changes on 28 screens, three target pickers and an audit proof link. Check form and redirect agreement, nested offsets, escaping, tenant selection and excluded fields. | Every combination of filters or browser history |
+| [Operational forms](../../tests/state/demo.blood) | 10 states and 17 edges cover five demo screens before and after submission. Check success, replay, stale copies and incomplete forms on Approvals and Alerts. | External effects and browser layout |

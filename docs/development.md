@@ -269,6 +269,8 @@ blood test tests/guides --engine native
 
 The [reader test](../.agents/skills/tests/guides/checkout.blood) follows local Markdown links from [the README](../README.md). Link a new page under `docs/` from a guide that readers can already find. Recheck links to a renamed file or heading. A path must match the on-disk spelling, even on a case-insensitive volume. A failed JSON check names the page and counts its `json` blocks starting at one.
 
+An `UndocumentedState` finding means a file under `tests/state/` has no link from the [verification guides](verification.md). Add the link where the guide explains the behavior. A link to the immediate suite directory can cover a related group. The [index model](../.agents/skills/tests/guides/proof_index.blood) checks these choices across 28 states and 196 transitions.
+
 The check reads Markdown in the working tree, including unstaged edits. It skips symbolic links, `bin` and hidden directories except the top-level `.agents` and `.github`. It uses [Blood's Markdown parser](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/md) for paragraphs, headings, tables, images and references. The [model](../.agents/skills/tests/guides/model.blood) covers 88 states and 2,112 transitions, including a page that links only to itself.
 
 Inspect unusual heading punctuation and raw HTML in the rendered page. The check uses letters, numbers, spaces, hyphens and underscores to derive anchors. It skips remote destinations and never runs example commands. Verify those separately with disposable inputs. For a command change, also run the [command reference test](../tests/state/reference.blood).
