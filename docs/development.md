@@ -18,12 +18,13 @@ For a new installation, start in a fresh shell. These commands isolate Blood fro
 
 ## macOS
 
-Open a Bash shell. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version`. Keep the Homebrew OpenSSL command and libraries together. The built-in TLS command may point to a different implementation.
+Open a native Bash shell. Check that `uname -sm` prints `Darwin arm64`. If it reports `x86_64` on an Apple Silicon Mac, quit the terminal and reopen it without Rosetta. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version`. Keep the Homebrew OpenSSL command and libraries together. The built-in TLS command may point to a different implementation.
 
 ```bash
 set -euo pipefail
 umask 077
-test "$(uname -sm)" = "Darwin arm64" && test "$(id -u)" != 0
+test "$(uname -sm)" = "Darwin arm64" || { echo 'Use a native arm64 shell on Apple Silicon.' >&2; exit 1; }
+test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use an unprivileged account.' >&2; exit 1; }
 unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
 export BLOOD_TOOLCHAIN_AUTO=0
 temp=${TMPDIR:-/tmp}
@@ -57,7 +58,7 @@ openssl version
 
 ## Windows
 
-Install the **Desktop development with C++** workload, an x64 Windows SDK and LLVM with `clang.exe` and `lld-link.exe` on PATH. Install a full x64 [OpenSSL 3.x development build](https://wiki.openssl.org/index.php/Binaries) at version 3.5 or newer, including the CLI and the static MSVC libraries `libssl_static.lib` and `libcrypto_static.lib` for the dynamic C runtime (MD). Blood isolates the environment of pure tests. Linking OpenSSL statically keeps those tests independent of the host DLL search path. The example recognizes `OpenSSL` and `OpenSSL-Win64` under Program Files. Set `$env:OPENSSL_ROOT_DIR` for a custom installation.
+Install the **Desktop development with C++** workload, an x64 Windows SDK and LLVM with `clang.exe` and `lld-link.exe` on PATH. Install a full x64 [OpenSSL 3.x development build](https://wiki.openssl.org/index.php/Binaries) at version 3.5 or newer, including the CLI and the static MSVC libraries `libssl_static.lib` and `libcrypto_static.lib` for the dynamic C runtime (MD). Blood isolates the environment of pure tests. Linking OpenSSL statically keeps those tests independent of the host DLL search path. The setup looks for the first complete kit in `OpenSSL`, then `OpenSSL-Win64` under Program Files. It prefers the MD directory when both static libraries are present there. For a custom installation, set `$env:OPENSSL_ROOT_DIR` to the folder containing `bin` and `lib`. This selects only that installation. If the path is wrong, correct it or clear the override with `$env:OPENSSL_ROOT_DIR = $null` before retrying.
 
 Use PowerShell 7.4 or newer from the x64 developer environment. Check `clang --version` and `lld-link --version`. The archive includes `bdev.exe` alongside the compiler. Avoid running these steps as Administrator.
 
@@ -96,20 +97,26 @@ try {
 foreach ($part in 'bin\blood.exe','bin\bdev.exe','share\blood\std-store\sysroot.k2') {
   if (!(Test-Path -LiteralPath (Join-Path $tools $part) -PathType Leaf)) { throw "Missing $part" }
 }
-$ssl = $env:OPENSSL_ROOT_DIR ?? "$env:ProgramFiles\OpenSSL"
-if (!(Test-Path -LiteralPath "$ssl\bin\openssl.exe")) { $ssl = "$env:ProgramFiles\OpenSSL-Win64" }
-$lib = "$ssl\lib\VC\x64\MD"
-if (!(Test-Path -LiteralPath "$lib\libssl_static.lib")) { $lib = "$ssl\lib" }
-foreach ($file in "$ssl\bin\openssl.exe","$lib\libcrypto_static.lib","$lib\libssl_static.lib") {
-  if (!(Test-Path -LiteralPath $file -PathType Leaf)) {
-    Get-ChildItem -Recurse "$ssl\lib" -Filter "lib*ssl*.lib" | Select-Object FullName
-    throw "Install the full x64 OpenSSL development kit. Missing $file"
+$ssl = $null
+$roots = if ($env:OPENSSL_ROOT_DIR) { $env:OPENSSL_ROOT_DIR } else { "$env:ProgramFiles\OpenSSL", "$env:ProgramFiles\OpenSSL-Win64" }
+foreach ($root in $roots) {
+  if (!(Test-Path -LiteralPath "$root\bin\openssl.exe" -PathType Leaf)) { continue }
+  $base = (Get-Item -LiteralPath $root).FullName
+  foreach ($dir in 'lib\VC\x64\MD','lib') {
+    $lib = Join-Path $base $dir
+    if ((Test-Path -LiteralPath "$lib\libssl_static.lib" -PathType Leaf) -and
+        (Test-Path -LiteralPath "$lib\libcrypto_static.lib" -PathType Leaf)) {
+      $ssl = $base
+      break
+    }
   }
+  if ($ssl) { break }
 }
+if (!$ssl) { throw "No complete x64 OpenSSL kit in $roots. Set OPENSSL_ROOT_DIR to the directory with bin and lib." }
 $env:LIB = "$lib;$env:LIB"
 $env:PATH = "$tools\bin;$ssl\bin;$env:PATH"
 if ((Get-Command blood.exe).Source -ne "$tools\bin\blood.exe") { throw 'Unexpected Blood executable' }
-if ((Get-Command openssl.exe).Source -ne "$ssl\bin\openssl.exe") { throw 'Unexpected OpenSSL executable' }
+if ((Get-Command openssl.exe).Source -ne (Join-Path $ssl 'bin\openssl.exe')) { throw 'Unexpected OpenSSL executable' }
 blood --version
 openssl version
 ```
@@ -241,6 +248,8 @@ Use a local NTFS directory for disposable stores. The [pinned database library](
 ## What CI verifies
 
 macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the seven stages with simulated processes across 28 states and 112 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
+
+The [host selection model](../tests/state/native_selection.blood) exercises the macOS setup in Bash on Linux and macOS. Five cases cover the architecture and account checks. On Windows it exercises PowerShell against eight synthetic SDK layouts, including a missing custom path and static libraries split across folders. It never runs a fixture executable.
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
