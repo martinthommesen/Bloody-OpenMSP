@@ -10,7 +10,8 @@ The [HTTP adapter](../http.blood) selects a screen, checks the session and passe
 | Text and controls | [Base rules](styles/base.blood), [controls](styles/controls.blood) and [forms](styles/forms.blood) |
 | Company, account menu, search and page navigation | [Shell](layout.blood), [shell styles](styles/shell.blood) and [destinations](../navigation.blood) |
 | Titles, tabs, lists, empty states and pagination | [Elements](elements.blood), [pagination](pagination.blood), [layout](styles/layout.blood), [tabs](styles/navigation.blood) and [records](styles/records.blood) |
-| Buttons, decisions and required confirmations | [Action controls](controls.blood) |
+| Buttons, back links, decisions and required confirmations | [Action controls](controls.blood) |
+| Select menus, checkboxes, UTC inputs and durations | [Field controls](fields.blood) with [values](../forms/fields.blood), [durations](../forms/duration.blood) and [UTC conversion](../time.blood) |
 | Narrow layouts and density | [Responsive rules](styles/responsive.blood) and [appearance](styles/appearance.blood) |
 | One feature, such as work detail | [Work item](work.blood), [edit controls](work/edit.blood) and [work styles](styles/work_detail.blood) |
 
@@ -25,6 +26,10 @@ html"$title $empty"
 ```
 
 Use `action_link` to navigate and `submit_button` inside a form. Set `.Primary` on the main action. A `decision_picker` starts without a selection. Use `confirmation_field` when the user must acknowledge a consequence. Its default form value is `on`. Pass a specific value when the handler requires it. Recheck the choice, permissions and version on submission. Keep each distinct submitter’s name and value when the choice itself determines the action or audience.
+
+Use `duration_field` with `form_duration_seconds` and a limit in seconds. When reopening a draft, `set_form_duration` chooses the largest unit that represents the exact value. A disabled setting displays **Off** and reopens at zero minutes. Use `utc_field` for timestamps in UTC. `parse_utc_input` interprets the entered date and time as UTC regardless of the device time zone.
+
+Use `form_lines` when one nonblank line means one value. It keeps the order and duplicates, trims the edges of each line and accepts both LF and CRLF. [Equipment receipts](../assets/submit.blood) use tabs to separate columns, so they need a parser that preserves leading and trailing tabs.
 
 A page helper that needs data declares `needs { WorkspaceQueries }`. Pass the selected company to [WorkspaceQueries.get](../commands.blood). A comparison page can name a different company for each read. The [session](../http.blood) supplies the same actor for all of them. The command checks access on each call. Keep server settings, keys and host effects outside components. Put changes behind `FormActions.commit` in a submission handler. The [screen handler](../http/screens.blood) makes this service available only to submissions and attachment changes.
 
