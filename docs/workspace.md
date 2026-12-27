@@ -14,7 +14,7 @@ When company policy requires a support ticket, select **Check ticket access**. L
 
 Provider owners can [set up or find a company](administration.md#choose-the-organization) in **Organizations**. Choose **Service operations** under **Provider** to [triage active companies](provider-operations.md). Filter by company group, open a company’s deadlines and check unresolved impacts before assigning work.
 
-Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Close it with **Close menu** or Escape. Check the company and work reference above the title before making changes.
+Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Choose **Close menu**, press Escape or tap the shaded area beside the menu when present. Check the company and work reference above the title before making changes.
 
 ## Compare two companies
 
