@@ -78,7 +78,9 @@ Reopening the encrypted store preserved eight decisions, 145 rows, 230 journal e
 
 On a separate copy, the next routine change refused an obsolete alias with HTTP 409 and kept the store unchanged. A support exercise and customer signature on the latest alias kept the delivery ID. The buyer could read the old decisions and download the replacement record. Both earlier download links returned HTTP 403.
 
-[Provider queue](images/service-decisions.png) · [Customer’s two calculations](images/period-review.png) · [Read-only replay](images/terms-replay.png)
+[Provider queue](images/service-decisions.png) · [Customer’s two calculations](images/period-review.png) · [Read-only replay](images/terms-replay.png) · [Customer outcome on a phone](images/outcome-review.png)
+
+At `21d0731b` a five-column result table split “Finding” and “Verified” across several lines at 390 pixels. The follow-up uses a labeled list for each result, attempt and observation. The [report check](../../tests/decisions/outcome/workspace.blood) and [outcome model](../../tests/state/decisions/outcome/unit.blood) failed on the old layout and passed on the new one. In Chromium, both readers could inspect the results at nine widths from 320 to 1440 pixels without horizontal page overflow. All seven provider links reached the matching sources.
 
 ## Remaining gates
 
