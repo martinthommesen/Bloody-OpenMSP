@@ -2,7 +2,7 @@
 
 A matching report from a cold room controller is provisional. The designated onboarding lead must approve the installed equipment, signals and response plan. An independent customer signatory then accepts the handover before the site becomes ready for support.
 
-Use a [fresh store and key](store-formats.md) for format v24. Earlier stores lack the lead decision and equipment evidence revision. Preserve the original database and its matching build. Keep the original key separate from the database.
+Use a [fresh store and key](store-formats.md) for the current build. Stores from before v24 lack the lead decision and equipment evidence revision. Preserve the original database and its matching build. Keep the original key separate from the database.
 
 Use the [handover workspace](handover-workspace.md) to complete these steps in the browser.
 

@@ -1,0 +1,142 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct PeriodSupplierClaim {
+    priv event_id: str
+    priv occurred_at: str
+    priv evidence_reference: str
+    priv source_version: u64
+    priv amount_minor: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct PeriodRemedyInput {
+    priv kind: DecisionMoneyKind
+    priv claim: Option<PeriodSupplierClaim> = .None
+}
+
+priv fn period_supplier(t: Tx,scope: DecisionScope,permission: ClaimStanding,at: u64) -> str fails { Fault } {
+    let path = AgreementPath { site_id:scope.site_id.clone(),service_id:scope.service_id.clone() }
+    let terms = agreement_decision(t,path,scope.duty,at)?
+    for term in terms.supplier {
+        let clause = term.clause
+        if term.agreement_id == permission.agreement_id && term.version == permission.version &&
+            clause.id == permission.clause_id && clause.party_role == .Supplier && clause.promise == .Supplier &&
+            (clause.responsibility is .Responsible | .Accountable) { return clause.party_id.clone() }
+    }
+    fail conflict("Verify the supplier commitment for this service and date.")
+}
+
+/// A shared event may support several customer findings. The supplier
+/// claim has one identity per tenant, supplier party and upstream event.
+priv fn supplier_claim_permitted(t: Tx,record: ServiceDecision,period: PeriodCase,claim: PeriodSupplierClaim) fails { Fault } {
+    let permission = period.rule.standing ?? fail denied()
+    let at = exact_second(claim.occurred_at)?
+    if at < period.start || at >= period.end || t.now < period.end || t.now >= exact_second(permission.file_before)? {
+        fail conflict("Review the supplier event and filing deadline.")
+    }
+    if !valid_slug(claim.event_id) || claim.source_version == 0 || !evidence_reference(claim.evidence_reference) ||
+        !separate_evidence(claim.evidence_reference,[permission.standing_reference.clone()]) ||
+        claim.amount_minor == 0 || claim.amount_minor > permission.maximum_minor {
+        fail invalid("Check the independent event reference, evidence and supplier limit.")
+    }
+    if !available(t,record.opened_by) || period_supplier(t,record.scope,permission,at)? != period.supplier_party ||
+        period_supplier(t,record.scope,permission,t.now)? != period.supplier_party { fail denied() }
+    for other in decisions_of_kind(t,.Period)? {
+        if other.id == record.id { continue }
+        let prior = decision_payload<PeriodCase>(other.body)?
+        if prior.supplier_party != period.supplier_party { continue }
+        if prior.claim is .Some(previous) && (previous.event_id == claim.event_id ||
+            previous.evidence_reference == claim.evidence_reference) {
+            fail conflict("That supplier event already has a claim.")
+        }
+    }
+}
+
+priv fn approved_service_credit(t: Tx,record: ServiceDecision,period: PeriodCase) -> u64 fails { Fault } {
+    let conclusion = period.resolution ?? fail conflict("Review and resolve the service period first.")
+    let chosen = period.selected ?? fail conflict("Resolve the service period first.")
+    if !reviewed_period(t,record.scope,period) || !period_reviewer(t,record.scope,conclusion.by.actor)? ||
+        (try decision_staff_assignment(t,conclusion.by)).ok() != .Some(conclusion.assignment_id) ||
+        !(conclusion.note.decision is .CountAll | .ApplyExclusion) || chosen.target_met || chosen.proposed_minor == 0 {
+        fail conflict("The reviewed rule has no current credit proposal.")
+    }
+    chosen.proposed_minor
+}
+
+priv fn propose_period_remedy(t: Tx,mut record: ServiceDecision,mut period: PeriodCase,input: Doc) fails { Fault } {
+    let q = decision_payload<PeriodRemedyInput>(input)?
+    match q.kind {
+        .CustomerCredit => {
+            if q.claim.is_some() { fail invalid("Keep supplier and buyer proposals separate.") }
+            let amount = approved_service_credit(t,record,period)?
+            let offer = new_decision_money(t,record,.CustomerCredit,amount,record.id)?
+            offer.source_version = (period.resolution ?? fail missing("resolution")).revision
+            record.finance.push(move offer)
+            advance_period(mut record,.ProposeCredit)?
+        }
+        .SupplierClaim => {
+            if period.claim.is_some() { fail conflict("A claim already exists for this service event.") }
+            let claim = q.claim ?? fail invalid("Identify a supplier event and the independent amount requested.")
+            supplier_claim_permitted(t,record,period,claim)?
+            let offer = new_decision_money(t,record,.SupplierClaim,claim.amount_minor,claim.event_id)?
+            offer.source_version = claim.source_version
+            record.finance.push(move offer)
+            period.claim = .Some(claim.clone())
+        }
+        _ => fail invalid("Propose a service credit or a supplier claim.")
+    }
+}
+
+priv fn period_export_current(t: Tx,record: ServiceDecision,item: DecisionFinance) fails { Fault } {
+    let period = decision_payload<PeriodCase>(record.body)?
+    if item.kind == .SupplierClaim {
+        let claim = period.claim ?? fail missing("supplier claim")
+        if t.who.actor == record.opened_by || item.amount_minor != claim.amount_minor ||
+            item.source != claim.event_id || item.source_version != claim.source_version { fail denied() }
+        return supplier_claim_permitted(t,record,period,claim)?
+    }
+    let conclusion = period.resolution ?? fail conflict("Review the current service resolution.")
+    let buyer = period.approval ?? fail denied()
+    let review = period.review ?? fail denied()
+    if buyer.by.actor == t.who.actor || review.by.actor == t.who.actor || period.rule.witness_actor == t.who.actor ||
+        (period.provider is .Some(report) && report.actor == t.who.actor) ||
+        conclusion.by.actor == t.who.actor || item.source_version != conclusion.revision ||
+        item.amount_minor != approved_service_credit(t,record,period)? { fail denied() }
+}
+
+priv fn period_charge_matches(entry: BillEntry,scope: DecisionScope,period: PeriodCase) -> bool fails { Fault } {
+    entry.kind == .Monthly && entry.subscription_id == scope.subscription_id &&
+        entry.term_index == .Some(scope.term_index) && exact_second(entry.service_start)? <= period.start &&
+        exact_second(entry.service_end)? >= period.end && entry.amount_minor >= minor_value(period.rule.credit_basis_minor)?
+}
+
+/// Match the same prorated term the billing domain could later issue.
+/// This projection creates neither a statement nor a reservation.
+priv fn check_period_credit_basis(t: Tx,scope: DecisionScope,period: PeriodCase) fails { Fault } {
+    if period.rule.credit_bps == 0 { return }
+    let month = usage_month(period.start)
+    if period.end > month.end { fail invalid("Split credit-bearing periods at the UTC billing month boundary.") }
+    let terms = contract_history(site_contract(t,scope.site_id,scope.subscription_id)?)?
+    let lines = BillLines {}
+    rate_subscription(mut lines,scope.subscription_id,terms,month)?
+    for line in lines.lines {
+        if period_charge_matches(line.entry,scope,period)? { return }
+    }
+    fail invalid("Check the credit basis against this term’s prorated monthly amount.")
+}
+
+priv fn check_credit_line(t: Tx,record: ServiceDecision,item: DecisionFinance,reviewed: DecisionBillLine) fails { Fault } {
+    let period = decision_payload<PeriodCase>(record.body)?
+    let source = frozen_line(t,record.scope.site_id,reviewed.bill_id,reviewed.line_number)?
+    let bill = commercial_record(t,"site_bill",record.scope.site_id,reviewed.bill_id)?
+    if source.origin.digest != reviewed.digest || source.currency != item.currency || bill.time("issued_at")? > t.now ||
+        !period_charge_matches(source.origin.entry,record.scope,period)? {
+        fail conflict("Match the original paid service, period, basis and currency.")
+    }
+    let balance = line_balance(t,source)?
+    if balance.remaining != reviewed.remaining_minor || balance.pending != 0 { fail conflict("Review the original line balance and pending corrections.") }
+    let _ = apply_reversal(balance.remaining,item.amount_minor)?
+}

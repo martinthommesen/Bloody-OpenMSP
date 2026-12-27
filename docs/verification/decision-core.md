@@ -1,0 +1,32 @@
+# Verify service decisions
+
+[Run the walkthrough](../service-decisions.md) · [Read the contracts](../reference/decision-core.md) · [See the design](../adr/0005-service-decisions.md)
+
+Use [Blood 0.0.23](../toolchain.md) on a disposable checkout. From the repository root, run the decision tests. The first command includes generated examples, so let Blood choose its engine. Require a nonempty exhaustive proof for each native model and check that nothing was skipped or refused.
+
+```sh
+blood test tests/decisions
+blood test tests/state/decisions --engine native
+blood run .agents/skills/check.blood
+```
+
+## Acceptance matrix
+
+| Capability | Evidence to inspect | What the local check cannot establish |
+| --- | --- | --- |
+| Period review | [Three sites](decision-carrier.md), [quiet and missing reports](../../tests/decisions/period/absences.blood), [two calculations](../../tests/decisions/period/comparison.blood), [term changes and upstream standing](../../tests/decisions/period/boundaries.blood), [historical coverage](../../tests/decisions/period/history.blood), [notice revisions](../../tests/decisions/period/provenance.blood), [reconciliation at the revision limit](../../tests/decisions/period/limits.blood), [reopened work](../../tests/decisions/period/repair.blood) and [frozen line](../../tests/decisions/period/credit.blood) | Actual service performance, legal entitlement or payment |
+
+## Finite bounds
+
+The checks call the production transition or projection rule. Counts are states and generated edges in each finite space. The model scope excludes arbitrary network failures, calendar ranges and organizational policy outside the named inputs.
+
+| Model | Bounds and invariant | Additional exclusions |
+| --- | --- | --- |
+| [Audience](../../tests/state/decisions/authority.blood) | 64 states, 512 edges. Four role groups and four rights bits are checked against every decision kind and registered decision operation. Customer rights never confer an operator action or authority to export. Each operation checks the ordinary and reconciliation boundaries at revisions 511, 512, 703 and 704. | Actual directory validity, assignment times and site grant chains |
+| [Availability evidence](../../tests/state/decisions/period/evidence.blood) | 242 states, 5,566 edges. Eleven report variants on each side and two grids cover a quiet service, different losses, missing samples, gaps, noise, stale data and a denominator mismatch. No unsupported pair yields a determination. | Other interval sets, lengths and evidence provenance |
+| [Source revisions](../../tests/state/decisions/period/provenance.blood) | 54 states, 540 edges. Cross three source roles on each side, three revision orders and a change of window. Only an unchanged notice can repeat a revision. No reference can change roles. | Arbitrary interval lengths and source authenticity |
+| [Period lifecycle](../../tests/state/decisions/period/stages.blood) | 14 states, 196 edges. Fourteen signals cover decisions, corrections and repair. Corrections preserve open repairs. A credit proposal follows a reviewed finding. | Live work records, agreement and amount validation |
+| [Challenge deadline](../../tests/state/decisions/period/deadlines.blood) | 18 states, 126 edges. Pending, approved and declined schedules cross a response bit and three clock positions. Only an approved, unanswered review becomes due. | Worker scheduling, arbitrary clock jumps and delivery of notices |
+| [Finance](../../tests/state/decisions/finance.blood) | 9 states, 72 edges. Eight signals cover approval, refusal, cancellation of a pending proposal, export authority, uncertainty, acknowledgement, rejection and settlement. An uncertain export cannot be reissued or settled. | Exact amounts, invoice identity and external accounting behavior |
+
+The [generated period test](../../tests/decisions/period/generated.blood) checks comparison before display rounding, integer amounts and eligible units. The [workspace guide](workspace.md) covers navigation, return links, roles and form review. The [registry test](../../tests/state/reference.blood) checks every documented command name and route. These checks complement direct use of the CLI, browser and worker.

@@ -1,0 +1,95 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct DecisionExportInput {
+    priv proposal_id: str
+    priv decision: DecisionMoneySignal
+    priv currency: str
+    priv amount_minor: u64
+    priv system_code: str
+    priv reason: str
+    priv line: Option<DecisionBillLine> = .None
+}
+
+/// Receipts can arrive after the service changes. Only a reduction on an
+/// acknowledged customer amount can start a new export on a retired scope.
+priv fn decision_export_current(t: Tx,record: ServiceDecision,item: DecisionFinance,current: bool) fails { Fault } {
+    require_finance(t)?
+    if t.who.actor == item.proposed_by { fail denied() }
+    if item.kind is .CreditReduction { return reviewed_decision_adjustment(t,record,item)? }
+    if !current { fail conflict("Review changed service scope and agreement terms.") }
+    match item.kind {
+        .CustomerCredit | .SupplierClaim => period_export_current(t,record,item)?
+        .CreditReduction => fail denied()
+    }
+}
+
+priv fn authorize_decision_export(t: Tx,record: ServiceDecision,mut item: DecisionFinance,input: Doc) fails { Fault } {
+    require_finance(t)?
+    let q = decision_payload<DecisionExportInput>(input)?
+    if item.proposed_by == t.who.actor { fail denied() }
+    if item.status != .Proposed { fail conflict("Select an open proposal.") }
+    if !(q.decision is .Authorize | .Decline) || !valid_slug(q.system_code) { fail invalid("Choose a system and export decision.") }
+    if item.currency != q.currency || item.amount_minor != q.amount_minor { fail conflict("Review the exact amount and currency.") }
+    let auth = DecisionAuthorization {
+        actor:t.who.actor.clone(),at:t.now,revision:record.version+1,reason:decision_reason(input)?,
+        system_code:q.system_code.clone(),export_reference:""
+    }
+    if q.decision == .Authorize {
+        if (item.kind == .CustomerCredit) != q.line.is_some() { fail invalid("Only a service credit requires a reviewed bill line.") }
+        decision_export_current(t,record,item,decision_scope_current(t,record.scope) ?? false)?
+        if q.line is .Some(source) { check_credit_line(t,record,item,source)? }
+        auth.line = q.line.clone()
+        auth.export_reference = t.sign("approved-decision-export",encode_parts([
+            record.id.clone(),item.id.clone(),std.json.encode(item),std.json.encode(auth)
+        ]))
+    }
+    move_decision_money(mut item,q.decision)?
+    item.authorization = .Some(move auth)
+}
+
+/// Record one synthetic external observation. This and the new decision
+/// revision share a transaction and the ordinary bill receipt namespace.
+priv fn record_decision_accounting(mut t: Tx,mut item: DecisionFinance,site: str,id: str,input: Doc) fails { Fault } {
+    require_finance(t)?
+    let q = decision_payload<DecisionAccountingEvent>(input)?
+    if t.op == .RecordDecisionReceipt && !(q.result is .Uncertain | .Accept | .Reject) {
+        fail invalid("Record the acknowledgement, refusal or uncertainty separately.")
+    }
+    if t.op == .RecordDecisionSettlement && q.result != .Settle { fail invalid("Identify a settlement.") }
+    let prior = item.authorization ?? fail conflict("No authorized export.")
+    if prior.export_reference.is_empty() || !std.crypto.ct_eq(q.export_reference,prior.export_reference) ||
+        q.system_code != prior.system_code || q.amount_minor != item.amount_minor || q.currency != item.currency {
+        fail conflict("Check the authorized export, amount and system.")
+    }
+    if q.source_version == 0 || !evidence_reference(q.external_reference) { fail invalid("Give a versioned receipt reference.") }
+    let at = exact_second(q.occurred_at)?
+    if at < prior.at || at > t.now { fail invalid("Check the receipt time.") }
+    for receipt in item.receipts {
+        if at < exact_second(receipt.occurred_at)? { fail conflict("Check the receipt chronology.") }
+    }
+    move_decision_money(mut item,q.result)?
+    unused_receipt(t,q.system_code,q.external_reference)?
+    let event = input.clone()
+    event.set("site_id",site)
+    event.set("decision_id",id)
+    event.set("recorded_by",t.who.actor)
+    event.set("recorded_at",stamp(t.now))
+    let _ = t.add("decision_accounting_event",event)
+    item.receipts.push(move q)
+}
+
+priv fn decision_finance_edit(mut t: Tx,mut record: ServiceDecision,input: Doc) fails { Fault } {
+    if t.op == .ProposeDecisionAdjustment { return propose_decision_adjustment(t,mut record,input)? }
+    let index = decision_money_index(record,service_id_field(input,"proposal_id")?)?
+    let item = record.finance[index].clone()
+    match t.op {
+        .AuthorizeDecisionExport => authorize_decision_export(t,record,mut item,input)?
+        .DecideDecisionAdjustment => decide_decision_adjustment(t,mut item,record.scope.site_id,input)?
+        .RecordDecisionReceipt | .RecordDecisionSettlement =>
+            record_decision_accounting(mut t,mut item,record.scope.site_id,record.id,input)?
+        _ => fail denied()
+    }
+    record.finance[index] = move item
+}

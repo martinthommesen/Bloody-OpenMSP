@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv struct DecisionFixture {
+    priv site: str
+    priv service: str
+    priv subscription: str
+    priv supplier: str
+    priv agreement: str
+    priv scope: DecisionScope
+    priv activation: ActivationFixture
+    priv reviewer_grant: str
+}
+
+priv fn decision_agreement(mut t: Tx,site: str) -> (str,str) fails { Fault } {
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let supplier = agreement_party_id(mut t,"carrier","SUPPLIER")?
+    let customer = obligation_clause(provider,site,false)
+    let upstream = obligation_clause(supplier,site,true)
+    upstream.set("id","supply")
+    let response = field("metric_kind","first_response")
+    response.number("target_duration_secs",3600)
+    customer.put<Vec<Doc>>("clocks",[response.clone()])
+    response.number("target_duration_secs",7200)
+    upstream.put<Vec<Doc>>("clocks",[response])
+    let offer = repair_offer(customer)
+    offer.put<Vec<Doc>>("clauses",[customer,upstream])
+    let agreement = scoped_call(mut t,"PublishAgreement",offer)?.child("agreement").require("id")?
+    (agreement,supplier)
+}
+
+priv fn decision_fixture(mut t: Tx) -> DecisionFixture fails { Fault } {
+    let office = storefront(mut t)?
+    let input = sale_plan("seats","GBP",2000)
+    input.set("unit","seat")
+    office.plan = apply_reviewed_plan(mut t,input)?.read<Doc>("plan")?
+    office.proposal.set("plan_id",office.plan.require("id")?)
+    office.proposal.number("expected_plan_version",office.plan.read<u64>("version")?)
+    let f = activate_storefront(mut t,move office)?
+    let site = f.office.site.clone()
+    let service = f.delivery.require("id")?
+    let subscription = f.order.require("subscription_id")?
+    let original = t.get("commercial_subscription",subscription)?
+    let change = contract_edit(original,"CHANGE",t.now)
+    change.number("quantity",100)
+    let _ = revised_contract(mut t,change)?
+    f.order = storefront_view(mut t,f.order)?
+    let input = assignment_request(f.order,f.delivery,f.handover)?
+    let pending = scoped_call(mut t,"ProposeServiceActivation",input)?.read<Doc>("activation")?
+    t.who = site_principal("lee")
+    let vote = assignment_consent(assignment_view(mut t,pending)?)?
+    let _ = scoped_call(mut t,"DecideServiceActivation",vote)?
+    t.who = f.authority.clone()
+    let grant = site_permission(t,"reviewer","site_id",site,["VIEW","SIGN_OFF","APPROVE","BILLING","SUBSCRIPTIONS"])
+    grant.set("ends_at",stamp(t.now+86400*180))
+    let reviewer_grant = scoped_call(mut t,"GrantSiteAccess",grant)?.child("grant").require("id")?
+    let (agreement,supplier) = decision_agreement(mut t,site)?
+    let scopes = scoped_call(mut t,"ListServiceDecisionScopes",field("site_id",site))?.read<Vec<Doc>>("scopes")?
+    for row in scopes {
+        let scope = row.read<DecisionScope>("scope")?
+        if scope.item_code == "connectivity" {
+            support_member(mut t,scope.topology.team_id,"alternate")?
+            return DecisionFixture { site,service,subscription,supplier,agreement,scope,activation:f,reviewer_grant }
+        }
+    }
+    fail missing("signed test scope")
+}
+
+priv fn decision_open(mut t: Tx,op: Operation,d: DecisionFixture,input: Doc) -> Doc fails { Fault } {
+    let q = field("site_id",d.site)
+    q.set("tenant_id",t.tenant)
+    let scopes = scoped_call(mut t,"ListServiceDecisionScopes",q)?.read<Vec<Doc>>("scopes")?
+    for row in scopes {
+        if row.read<DecisionScope>("scope")? != d.scope { continue }
+        q.set("scope_token",row.require("scope_token")?)
+        q.put("input",input)
+        q.set("idempotency_key","${op.wire()}-${t.seq()}")
+        return q
+    }
+    fail missing("test decision scope")
+}
+
+priv fn decision_get(mut t: Tx,site: str,id: str) -> Doc fails { Fault } {
+    let read = field("site_id",site)
+    read.set("decision_id",id)
+    scoped_call(mut t,"GetServiceDecision",read)?.read<Doc>("decision")?
+}
+
+priv fn decision_request(mut t: Tx,site: str,id: str,input: Doc) -> Doc fails { Fault } {
+    let view = decision_get(mut t,site,id)?
+    let q = field("site_id",site)
+    q.set("tenant_id",t.tenant)
+    q.set("decision_id",id)
+    q.set("idempotency_key","edit-${t.seq()}")
+    q.number("expected_version",view.read<u64>("version")?)
+    q.set("review_token",view.require("review_token")?)
+    q.put("input",input)
+    q
+}
+
+test "an accepted purchase and effective customer duty determine the selectable scope" {
+    let t = agreement_tx()
+    let d = decision_fixture(mut t)?
+    assert d.scope.quantity == 100 && d.scope.unit == "seat" && d.scope.currency == "GBP"
+    assert d.scope.service_id == d.service && d.scope.agreement_id == d.agreement && d.scope.party_id != d.supplier
+    assert d.scope.monthly_unit_minor == 2000 && d.scope.duty == "repair" && d.scope.clause_id == "restore"
+    assert decision_scope_current(t,d.scope)?
+    let request = decision_open(mut t,.ProposeServicePeriod,d,Doc {})?
+    t.who = site_principal("reviewer")
+    assert commerce_rejection(mut t,"ListServiceDecisionScopes",field("site_id",d.site),403)
+    t.who = Principal { actor:"other",role:.Operator,tenant:"acme" }
+    assert refused_command(mut t,.ProposeServicePeriod,request,409)
+    t.who = agreement_owner()
+    change_activation_subscription(mut t,d.activation,.Resized)?
+    assert !decision_scope_current(t,d.scope)?
+    assert refused_command(mut t,.ProposeServicePeriod,request,409)
+}

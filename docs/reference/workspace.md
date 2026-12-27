@@ -116,4 +116,4 @@ Supply `attachment_id` and, optionally, `work_item_id` as a guard. The uploader 
 
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
-Run one [worker](../worker.md) clock pass for the selected tenant. It processes pending recovery, pages, delivery eligibility and SLA timers. Inspect `changes`, `recoveries`, `recovery_reviews`, `deadline_events` and `journal_changes`. A new tick needs a fresh request.
+Run one [worker](../worker.md) clock pass for the selected tenant. It processes pending recovery, pages, delivery eligibility and SLA timers. Inspect `changes`, `recoveries`, `recovery_reviews`, `deadline_events`, `decision_escalations` and `journal_changes`. A signed [service period](decision-period.md#reviewserviceperiod) without a response at the deadline adds one private assignment. A new tick needs a fresh request.

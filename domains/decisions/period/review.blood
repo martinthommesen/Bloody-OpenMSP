@@ -1,0 +1,142 @@
+namespace openmsp
+
+priv fn period_action(t: Tx,record: ServiceDecision,input: Doc,allowed: Vec<PeriodChoice>) -> PeriodAction fails { Fault } {
+    let note = decision_payload<PeriodNoteInput>(input)?
+    let work = note.decision is .Repair | .Verified
+    if !allowed.contains(note.decision) || note.source_version == 0 || !evidence_reference(note.evidence_reference) ||
+        work != !note.work_item_id.is_empty() || work != (note.work_version > 0) {
+        fail invalid("Check the decision, dated evidence and any corrective work reference.")
+    }
+    note.reason = tokenize(t,decision_reason(input)?,false)
+    let assignment_id = if t.who.role.support_actor() { decision_staff_assignment(t,t.who)? } else { "" }
+    PeriodAction { note,by:t.who.clone(),at:t.now,revision:record.version+1,assignment_id }
+}
+
+priv fn review_period(t: Tx,mut record: ServiceDecision,mut period: PeriodCase,input: Doc) fails { Fault } {
+    if t.now < period.end || period.review.is_some() || record.status == "REPAIR_REQUIRED" {
+        fail conflict("Review the most recent completed period or request a recheck.")
+    }
+    if !independent_site_reviewer(t,record.opened_by,period.rule.resolver) { fail denied() }
+    if period.provider is .Some(report) && report.actor == t.who.actor { fail denied() }
+    let action = period_action(t,record,input,[.Agree,.Challenge,.Unavailable])?
+    if action.note.decision == .Agree && period.comparison != .Matched { fail conflict("Resolve missing or contradictory evidence first.") }
+    action.authority = .Some(decision_consent(t,record.scope.site_id,t.who,[.SignOff])?)
+    advance_period(mut record,if action.note.decision == .Agree { .Agree } else { .Challenge })?
+    period.review = .Some(move action)
+    period.resolution = .None
+}
+
+priv fn reviewed_period(t: Tx,scope: DecisionScope,period: PeriodCase) -> bool {
+    let review = period.review ?? return false
+    if review.note.decision == .Unavailable || period.comparison != .Matched ||
+        !period_repair_current(t,scope,period) || !period_current(t,scope,period) || !period_sources_current(t,scope,period) { return false }
+    let held = decision_consent(t,scope.site_id,review.by,[.SignOff]) ?? return false
+    review.authority == .Some(held)
+}
+
+priv fn period_resolver(t: Tx,record: ServiceDecision,period: PeriodCase) fails { Fault } {
+    let actor = t.who.actor
+    if actor != period.rule.resolver || actor == record.opened_by || !period_reviewer(t,record.scope,actor)? { fail denied() }
+    if period.provider is .Some(source) && source.actor == actor { fail denied() }
+    if period.witness is .Some(witness) && witness.actor == actor { fail denied() }
+    if period.review is .Some(review) && review.by.actor == actor { fail denied() }
+}
+
+/// Corrective work is the existing manual incident or change, bound to the
+/// signed service and duty. A reference or a promise to repair is insufficient.
+priv fn period_work(t: Tx,scope: DecisionScope,note: PeriodNoteInput,finished: bool) fails { Fault } {
+    let work = t.get("work_item",note.work_item_id)?
+    let binding = t.get("work_agreement",note.work_item_id)?
+    let subject = binding.read<openmsp.terms.Subject>("subject")?
+    if work.text("tenant_id") != t.tenant || binding.text("tenant_id") != t.tenant || subject.company_id != t.tenant ||
+        subject.site_id != scope.site_id || subject.service_id != scope.service_id || subject.duty != scope.duty ||
+        subject.at < scope.starts_at || subject.at > t.now { fail denied() }
+    let status = lifecycle(work)?
+    let complete = status.state is .Resolved | .Completed | .Closed
+    if status.kind == .Change && status.state == .Closed {
+        complete = false
+        t.data.visit("timeline") { event =>
+            if event.text("work_item_id") == note.work_item_id && event.text("to_lifecycle_state") == "COMPLETED" {
+                complete = true
+            }
+        }
+    }
+    if !(status.kind is .TroubleTicket | .Change) || (if finished { !complete } else { status.state.terminal() }) ||
+        work.read<u64>("version")? != note.work_version { fail conflict("Check the current corrective work and its lifecycle.") }
+    for grant in binding.read<Vec<SupportGrant>>("support_grants")? {
+        if grant.agreement_id == scope.agreement_id && grant.agreement_version == scope.agreement_version &&
+            grant.clause_id == scope.clause_id { return }
+    }
+    fail conflict("Use the service duty that governs this period.")
+}
+
+priv fn period_repair_current(t: Tx,scope: DecisionScope,period: PeriodCase) -> bool {
+    let prior = period.verified ?? return true
+    (try period_work(t,scope,prior.note,true)).is_ok()
+}
+
+priv fn require_period_repair(mut record: ServiceDecision,mut period: PeriodCase,reopening: bool) fails { Fault } {
+    let phase = period_phase(record)?
+    let closed = phase is .ClosedNoRemedy | .RemedyReview | .CreditProposed
+    let event = if reopening && closed { PeriodTransition.ReopenRepair } else { PeriodTransition.RequestRepair }
+    advance_period(mut record,event)?
+    void_pending_credit(mut record)?
+    period.selected = .None
+    period.verified = .None
+}
+
+priv fn verify_period_repair(t: Tx,mut record: ServiceDecision,mut period: PeriodCase,input: Doc) fails { Fault } {
+    let request = if period_phase(record)? == .RepairRequired {
+        (period.resolution ?? fail conflict("Missing repair request.")).clone()
+    } else {
+        if period_repair_current(t,record.scope,period) { fail conflict("No repair is awaiting verification.") }
+        let previous = (period.verified ?? fail conflict("Missing repair verification.")).clone()
+        require_period_repair(mut record,mut period,true)?
+        move previous
+    }
+    let action = period_action(t,record,input,[.Verified])?
+    if action.note.work_item_id != request.note.work_item_id || action.note.work_version <= request.note.work_version ||
+        !separate_evidence(action.note.evidence_reference,[request.note.evidence_reference.clone()]) {
+        fail conflict("Verify the requested repair with new evidence.")
+    }
+    period_work(t,record.scope,action.note,true)?
+    period.verified = .Some(move action)
+    period.resolution = .None
+    period.review = .None
+    advance_period(mut record,.Verify)?
+}
+
+priv fn resolve_period(t: Tx,mut record: ServiceDecision,mut period: PeriodCase,input: Doc) fails { Fault } {
+    period_resolver(t,record,period)?
+    if t.op == .VerifyPeriodRepair { return verify_period_repair(t,mut record,mut period,input)? }
+    if t.now < period.end || period_phase(record)? == .RepairRequired {
+        fail conflict("Review an open period or record a corrected source.")
+    }
+    let action = period_action(t,record,input,[.CountAll,.ApplyExclusion,.CloseNoRemedy,.Recheck,.Unresolved,.Repair])?
+    let choice = action.note.decision
+    if choice == .Repair {
+        let reopening = !period_repair_current(t,record.scope,period)
+        if reopening && period.verified is .Some(verified) && verified.note.work_item_id != action.note.work_item_id {
+            fail conflict("Recheck the original repair after the work changed.")
+        }
+        period_work(t,record.scope,action.note,false)?
+        require_period_repair(mut record,mut period,reopening)?
+    } else if choice is .Recheck | .Unresolved {
+        period.review = .None
+        advance_period(mut record,if choice == .Recheck { .Recheck } else { .Unresolved })?
+    } else {
+        if !reviewed_period(t,record.scope,period) { fail conflict("Resolve missing, stale or unreviewed evidence before a disposition.") }
+        let review = period.review ?? fail conflict("Obtain an explicit buyer review.")
+        let source = period.provider ?? fail missing("provider report")
+        let witness = period.witness ?? fail missing("independent report")
+        let prior: Vec<str> = [review.note.evidence_reference.clone(),source.report.reference.clone(),witness.report.reference.clone()]
+        if source.report.maintenance is .Some(window) { prior.push(window.reference.clone()) }
+        if !separate_evidence(action.note.evidence_reference,prior) { fail conflict("Record the reviewer’s separate finding.") }
+        let result = if choice == .ApplyExclusion { period.with_exclusion } else { period.count_all }
+        let selected = result ?? fail conflict("The schedule has no such supported calculation.")
+        if choice == .CloseNoRemedy && selected.proposed_minor > 0 { fail conflict("The reviewed calculation calls for a separate credit review.") }
+        advance_period(mut record,if selected.proposed_minor > 0 { .ConsiderCredit } else { .Close })?
+        period.selected = .Some(selected.clone())
+    }
+    period.resolution = .Some(move action)
+}

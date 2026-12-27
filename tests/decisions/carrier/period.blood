@@ -1,0 +1,165 @@
+namespace openmsp
+
+priv fn carrier_findings(mut t: Tx,b: CarrierBranch,lost: u64) -> Doc needs { std.test.Asserts } fails { Fault } {
+    t.who = b.buyer.clone()
+    let review = period_note("AGREE","buyer/april")
+    let stale = decision_request(mut t,b.site,b.period,review)?
+    t.who = agreement_owner()
+    let meter = period_reading(t.now,false,1,lost)
+    meter.set("reference","meter/${b.delivery.text("code")}")
+    let _ = period_request(mut t,b.site,b.period,"RecordPeriodEvidence",meter)?
+    let witness = period_reading(t.now,true,1,lost)
+    witness.set("reference","probe/${b.delivery.text("code")}")
+    t.who = b.witness.clone()
+    let _ = period_request(mut t,b.site,b.period,"SubmitPeriodWitness",witness)?
+    t.who = b.buyer.clone()
+    assert refused_command(mut t,.ReviewServicePeriod,stale,409)
+    let _ = period_request(mut t,b.site,b.period,"ReviewServicePeriod",review)?
+    t.who = period_owner()
+    let finding = period_note(if lost == 0 { "CLOSE_NO_REMEDY" } else { "COUNT_ALL" },"desk/review")
+    period_request(mut t,b.site,b.period,"ResolveServicePeriod",finding)?
+}
+
+priv fn carrier_claim(mut t: Tx,b: CarrierBranch,at: u64,event: str,ref: str) -> Doc fails { Fault } {
+    let claim = field("event_id",event)
+    claim.set("occurred_at",stamp(at))
+    claim.set("evidence_reference",ref)
+    claim.number("source_version",2)
+    claim.number("amount_minor",3500)
+    let input = field("kind","SUPPLIER_CLAIM")
+    input.put("claim",claim)
+    let q = decision_request(mut t,b.site,b.period,input)?
+    q.set("idempotency_key","claim-${b.period}")
+    q
+}
+
+priv fn carrier_visibility(s: Server,b: CarrierBranch,sites: Vec<CarrierBranch>,upstream: str,supplier: str)
+    needs { std.test.Asserts,std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    let q = field("site_id",b.site)
+    let page = run_command(s.path,s.secret,b.buyer,.ListServiceDecisions,q)?
+    let list = page.items("decisions")
+    assert list.len() == 1 && list[0].text("id") == b.period
+    q.set("decision_id",b.period)
+    let view = run_command(s.path,s.secret,b.buyer,.GetServiceDecision,q)?.child("decision")
+    let history = run_command(s.path,s.secret,b.buyer,.ListServiceDecisionHistory,q)?
+    assert view.text("id") == b.period && view.text("site_id") == b.site && view.text("service_id") == b.delivery.text("id")
+    assert history.items("events").len() == view.read<u64>("version")?
+    let money = view.items("finance")
+    if view.text("status") == "CREDIT_PROPOSED" {
+        assert money.len() == 1 && money[0].text("kind") == "CUSTOMER_CREDIT" && money[0].num("amount_minor") == 10000
+    } else { assert money.is_empty() }
+    let visible = "${page.ordered()}${view.ordered()}${history.ordered()}"
+    for hidden in [upstream.clone(),supplier.clone(),"SUPPLIER_CLAIM","carrier-break-14","private/permission","private/fibre"] {
+        assert !visible.contains(hidden)
+    }
+    for other in sites {
+        if other.site == b.site { continue }
+        for hidden in [other.site.clone(),other.period.clone(),other.monitor.clone(),other.delivery.text("id"),other.delivery.text("code")] {
+            assert !visible.contains(hidden)
+        }
+        let forged = q.clone()
+        forged.set("decision_id",other.period)
+        for op in [Operation.GetServiceDecision,.ListServiceDecisionHistory] {
+            let crossed = try run_command(s.path,s.secret,other.buyer,op,q)
+            assert crossed is .Err(e) && e.status == 403
+            let masked = try run_command(s.path,s.secret,b.buyer,op,forged)
+            assert masked is .Err(e) && e.status == 403
+        }
+    }
+}
+
+test "one shared carrier event gives a protected warehouse, an interrupted store and an unverified clinic" {
+    let t = period_base()
+    let base = period_fixture(mut t)?
+    let start = period_april()?
+    let end = start+30*86400
+    let carrier = t.find("service_resource","monitor_id",base.activation.primary)?
+    let rule = carrier_terms(mut t,base,start)?
+    rule.set("boundary","Store internet access")
+    let store = carrier_period(mut t,base.site,base.activation.delivery,base.activation.primary,decision_buyer(),rule,carrier)?
+    let warehouse = carrier_branch(mut t,base,base.activation.office.outside,"warehouse",carrier,rule)?
+    let site = site_fixture(mut t,"","clinic")?
+    let clinic = carrier_branch(mut t,base,site,"clinic",carrier,rule)?
+    let failed = exact_second("2027-04-14T10:00:00Z")?
+    t.now = failed
+    let _ = monitor_sample(mut t,store.monitor,"DECLARED",false)?
+    let _ = monitor_sample(mut t,warehouse.monitor,"DECLARED",true)?
+    let dependencies = map_status(mut t,carrier,start)?.strings("dependent_services")
+    let sites: Vec<CarrierBranch> = [warehouse.clone(),store.clone(),clinic.clone()]
+    for branch in sites { assert dependencies.contains(branch.delivery.text("id")) }
+    assert map_status(mut t,warehouse.delivery,start)?.text("status") == "REDUNDANCY_LOST"
+    assert map_status(mut t,store.delivery,start)?.text("status") == "FAILED"
+    assert map_status(mut t,clinic.delivery,start)?.text("status") == "UNKNOWN"
+    t.now += 3600
+    for branch in sites { let _ = monitor_sample(mut t,branch.monitor,"DECLARED",true)? }
+    for branch in sites { assert map_status(mut t,branch.delivery,failed)?.flag("recovery_ready") }
+
+    t.now = end
+    let protected = carrier_findings(mut t,warehouse,0)?
+    assert protected.text("status") == "CLOSED_NO_REMEDY"
+    assert protected.child("details").child("selected").text("availability") == "100.0000%"
+    let affected = carrier_findings(mut t,store,60)?
+    let result = affected.child("details").child("selected")
+    assert result.num("eligible") == 43200 && result.num("unavailable") == 60 && result.text("availability") == "99.8611%"
+    assert affected.text("status") == "REMEDY_REVIEW" && affected.items("finance").is_empty()
+    t.who = clinic.buyer.clone()
+    let agree = decision_request(mut t,clinic.site,clinic.period,period_note("AGREE"))?
+    assert refused_command(mut t,.ReviewServicePeriod,agree,409)
+    let unavailable = decision_request(mut t,clinic.site,clinic.period,period_note("UNAVAILABLE"))?
+    t.who = warehouse.buyer.clone()
+    assert refused_command(mut t,.ReviewServicePeriod,unavailable,403)
+    t.who = clinic.buyer.clone()
+    let _ = period_request(mut t,clinic.site,clinic.period,"ReviewServicePeriod",period_note("UNAVAILABLE"))?
+    t.who = period_owner()
+    let unknown = period_request(mut t,clinic.site,clinic.period,"ResolveServicePeriod",period_note("UNRESOLVED"))?
+    assert unknown.text("status") == "UNRESOLVED" && unknown.items("finance").is_empty()
+    assert unknown.child("details").text("comparison") == "MISSING_BOTH" && !unknown.child("details").has("selected")
+    t.who = period_owner("alternate")
+    let credit = field("kind","CUSTOMER_CREDIT")
+    for branch in [warehouse.clone(),clinic.clone()] {
+        let unsupported = decision_request(mut t,branch.site,branch.period,credit)?
+        assert refused_command(mut t,.ProposePeriodRemedy,unsupported,409)
+    }
+    let changed = t.clone()
+    changed.who = agreement_owner()
+    change_activation_subscription(mut changed,base.activation,.Resized)?
+    assert !decision_get(mut changed,store.site,store.period)?.flag("current")
+    let stale = decision_request(mut changed,store.site,store.period,credit)?
+    assert refused_command(mut changed,.ProposePeriodRemedy,stale,409)
+    let proposed = period_request(mut t,store.site,store.period,"ProposePeriodRemedy",credit)?.items("finance")
+    assert proposed.len() == 1 && proposed[0].text("kind") == "CUSTOMER_CREDIT" && proposed[0].text("status") == "PROPOSED"
+    assert proposed[0].num("amount_minor") == 10000 && proposed[0].text("currency") == "GBP"
+
+    // The supplier event is independent of the site's loss. Even the
+    // protected site has standing, but the event can only be claimed once.
+    let first = carrier_claim(mut t,warehouse,failed,"carrier-break-14","private/fibre")?
+    let same_event = carrier_claim(mut t,store,failed,"carrier-break-14","another/report")?
+    let same_proof = carrier_claim(mut t,clinic,failed,"renamed","private/fibre")?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("carrier-period")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+            let s = transport_fixture(dir.join("data")?)?
+            flush_segment_fixture(s.path,t.data)?
+            let reply = run_command(s.path,s.secret,t.who,.ProposePeriodRemedy,first)?
+            assert run_command(s.path,s.secret,t.who,.ProposePeriodRemedy,first)?.ordered() == reply.ordered()
+            for duplicate in [same_event,same_proof] {
+                let denied = try run_command(s.path,s.secret,t.who,.ProposePeriodRemedy,duplicate)
+                assert denied is .Err(e) && e.status == 409 && e.message.contains("already has a claim")
+            }
+            let saved = reopen_segment_fixture(s.path,.Complete)?
+            assert saved.sequence() > t.seq() && saved.sequence() == reply.child("consistency").num("jetstream_seq")
+            t.data = saved
+            let upstream = rule.child("standing").require("agreement_id")?
+            let offers = decision_get(mut t,warehouse.site,warehouse.period)?.items("finance")
+            assert offers.len() == 1 && offers[0].text("kind") == "SUPPLIER_CLAIM" && offers[0].num("amount_minor") == 3500
+            assert offers[0].text("status") == "PROPOSED" && offers[0].text("currency") == "GBP"
+            let credits = decision_get(mut t,store.site,store.period)?.items("finance")
+            assert credits.len() == 1 && credits[0].ordered() == proposed[0].ordered()
+            assert decision_get(mut t,clinic.site,clinic.period)?.items("finance").is_empty()
+            for branch in sites { carrier_visibility(s,branch,sites,upstream,base.supplier)? }
+            assert test_owner(s,.VerifyAuditChain,Doc {})?.flag("chain_intact")
+        }
+    }
+}
