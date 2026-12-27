@@ -1,0 +1,68 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RenewalReplay {
+    priv proposed_target_secs: u64
+    @std.Json(omit_empty:true) priv work_item_id: Option<str> = .None
+    @std.Json(omit_empty:true) priv expected_duty_version: Option<u64> = .None
+}
+
+/// Only a completed first response is a fixed sample. Its stored active
+/// duration already accounts for the signed calendar and pause states.
+priv fn renewal_sample(t: Tx,scope: DecisionScope,query: RenewalReplay,target: u64,mut result: Doc) -> Option<u64> fails { Fault } {
+    if query.work_item_id.is_some() != query.expected_duty_version.is_some() {
+        fail invalid("Select the work item and exact customer duty revision together.")
+    }
+    let work = query.work_item_id ?? return .None
+    let head = t.get("work_agreement",work) ?? fail denied()
+    let subject = head.read<openmsp.terms.Subject>("subject")?
+    if head.text("tenant_id") != t.tenant || head.text("id") != work || subject.company_id != t.tenant ||
+        subject.site_id != scope.site_id || subject.service_id != scope.service_id || subject.duty != scope.duty { fail denied() }
+    for id in head.read<Vec<str>>("customer_ids")? {
+        let (row,duty) = read_work_duty(t,work,id,.Customer)?
+        if duty.agreement_id != scope.agreement_id || duty.agreement_version != scope.agreement_version ||
+            duty.clause_id != scope.clause_id || duty.party_id != scope.party_id || duty.subject != subject { continue }
+        let version = row.read<u64>("version")?
+        if query.expected_duty_version != .Some(version) { fail conflict("Customer duty changed. Review the sample again.") }
+        result.set("work_item_id",work)
+        result.set("duty_id",id)
+        result.number("duty_version",version)
+        for clock in duty.clocks {
+            let timer = clock.timer
+            if timer.metric_kind != .FirstResponse { continue }
+            if timer.target_duration_secs != target { fail conflict("The signed target does not match this sample.") }
+            if timer.completed_at.is_empty() || timer.clock_running { return .None }
+            let completed = exact_second(timer.completed_at)?
+            if completed < subject.at || completed > t.now || timer.accumulated_active_secs > completed-subject.at { return .None }
+            result.set("completed_at",timer.completed_at)
+            result.number("elapsed_secs",timer.accumulated_active_secs)
+            return .Some(timer.accumulated_active_secs)
+        }
+        return .None
+    }
+    fail conflict("Select the signed customer duty for this delivery.")
+}
+
+priv fn renewals_replay(t: Tx,record: ServiceDecision,input: Doc) -> Doc fails { Fault } {
+    if !t.who.role.support_actor() || record.kind != .Renewal { fail denied() }
+    let query = decision_payload<RenewalReplay>(input)?
+    if query.proposed_target_secs == 0 || query.proposed_target_secs > 31536000 {
+        fail invalid("Choose a proposed response target of one second to one year.")
+    }
+    let model = decision_payload<SupplierRenewal>(record.body)?
+    let signed = model.binding.signed_target_secs
+    let supplier = model.binding.supplier_target_secs
+    let result = field("decision_id",record.id)
+    result.number("decision_version",record.version)
+    result.set("agreement_id",record.scope.agreement_id)
+    result.number("agreement_version",record.scope.agreement_version)
+    result.set("clause_id",record.scope.clause_id)
+    let elapsed = renewal_sample(t,record.scope,query,signed,mut result)?
+    result.number("proposed_target_secs",query.proposed_target_secs)
+    if signed > 0 { result.number("signed_target_secs",signed) }
+    if supplier > 0 { result.number("supplier_target_secs",supplier) }
+    result.put("signed",renewal_finding(elapsed,signed))
+    result.put("proposed",renewal_finding(elapsed,query.proposed_target_secs))
+    result
+}

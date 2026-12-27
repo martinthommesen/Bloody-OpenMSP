@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv fn renewal_quote(t: Tx,scope: DecisionScope,input: Doc) -> RenewalQuote fails { Fault } {
+    let terms = input.clone()
+    for key in ["approve_before","notice_by","effective_at"] {
+        terms.number(key,exact_second(input.read<str>(key)?)?)
+    }
+    if terms.has("feed") {
+        let feed = terms.read<Doc>("feed")?
+        feed.number("observed_at",exact_second(feed.read<str>("observed_at")?)?)
+        terms.put("feed",feed)
+    }
+    let quote = decision_payload<RenewalQuote>(terms)?
+    if !evidence_reference(quote.commitment_reference) || quote.source_version == 0 ||
+        quote.fresh_for_secs == 0 || quote.fresh_for_secs > 604800 {
+        fail invalid("Supply a versioned commitment and a positive freshness interval of at most seven days.")
+    }
+    if t.now >= quote.approve_before || quote.approve_before > quote.notice_by || quote.notice_by > quote.effective_at {
+        fail invalid("Set a future approval deadline by the notice cutoff and the cutoff by the effective date.")
+    }
+    let _ = renewal_cost(scope.monthly_unit_minor,quote.offer_quantity)?
+    if quote.feed is .Some(feed) {
+        if !feed.permitted { fail denied() }
+        if !evidence_reference(feed.reference) || feed.observed_at > t.now || feed.item_codes.len() > 32 {
+            fail invalid("Supply a dated, permitted feed with up to 32 candidate purchase items.")
+        }
+        let _ = billing_currency(field("currency",feed.currency))?
+        let _ = decision_label(feed.unit)?
+        let _ = extended_price(feed.unit_minor,feed.quantity)?
+        let _ = renewal_requirement(quote.offer_quantity,feed.reserved,feed.spares,feed.minimum)?
+        for code in feed.item_codes {
+            if !evidence_reference(code) { fail invalid("Supply exact purchase item codes.") }
+        }
+    }
+    quote
+}
+
+priv fn renewal_target(clause: openmsp.terms.Clause) -> u64 {
+    for clock in clause.clocks {
+        if clock.metric_kind == .FirstResponse { return clock.target_duration_secs }
+    }
+    0
+}
+
+/// Resolve both promises on this delivery, including replacement terms
+/// scheduled before the proposed effective date. Neither implies the other.
+priv fn renewal_binding(t: Tx,scope: DecisionScope,quote: RenewalQuote) -> RenewalBinding fails { Fault } {
+    let sale = site_contract(t,scope.site_id,scope.subscription_id)?
+    let terms = contract_history(sale)?
+    let index = term_index(terms,quote.effective_at)
+    if index != scope.term_index || contract_status(terms[index],quote.effective_at) != .Active {
+        fail conflict("Review the subscription term in force on the proposed date.")
+    }
+    let book = entitlement_ledger(t,sale,t.now)?
+    let proposed = terms[index].clone()
+    proposed.quantity = quote.offer_quantity
+    if quote.offer_quantity == 0 { proposed.mode = .Cancelled }
+    let fits = (try require_entitlement_compatibility(book,proposed)).is_ok()
+    let path = AgreementPath { site_id:scope.site_id.clone(),service_id:scope.service_id.clone() }
+    let pinned: Option<RenewalBinding> = .None
+    for at in [t.now,quote.effective_at] {
+        let terms_at = agreement_decision(t,path,scope.duty,at)?
+        let customer: Option<u64> = .None
+        for term in terms_at.customer {
+            if term.agreement_id == scope.agreement_id && term.version == scope.agreement_version &&
+                term.clause.id == scope.clause_id && term.clause.party_id == scope.party_id &&
+                term.clause.promise == .Customer && term.clause.support == .Allow {
+                customer = .Some(renewal_target(term.clause))
+            }
+        }
+        if !terms_at.support_eligible || customer.is_none() { fail conflict("Customer terms changed.") }
+        let supplier: Option<RenewalBinding> = .None
+        for term in terms_at.supplier {
+            let clause = term.clause
+            if term.agreement_id != quote.supplier_agreement_id || term.version != quote.supplier_agreement_version ||
+                clause.id != quote.supplier_clause_id || clause.promise != .Supplier || clause.party_role != .Supplier ||
+                !(clause.responsibility is .Accountable | .Responsible) { continue }
+            supplier = .Some(RenewalBinding {
+                supplier_party_id:clause.party_id.clone(),supplier_starts_at:term.starts_at,supplier_ends_at:term.ends_at,
+                supplier_target_secs:renewal_target(clause),signed_target_secs:customer ?? fail conflict("Customer terms changed."),
+                usage_version:book.current,capacity_fits:fits
+            })
+        }
+        if supplier.is_none() || (pinned.is_some() && supplier != pinned) {
+            fail conflict("Select a current supplier promise covering the effective date.")
+        }
+        pinned = supplier
+    }
+    pinned ?? fail conflict("No matching supplier commitment.")
+}
+
+priv fn renewal_authorized(t: Tx,site_id: str,model: SupplierRenewal) -> bool {
+    if model.consent is .Some(approval) {
+        let current = decision_consent(t,site_id,approval.person,[.Approve,.Subscriptions]) ?? return false
+        if approval.reply.decision != .Approve || approval.authority != current { return false }
+    }
+    if model.eligibility is .Some(check) {
+        let current = decision_staff_assignment(t,check.reviewer) ?? return false
+        if check.assignment != current { return false }
+    }
+    true
+}
+
+priv fn renewal_linked(t: Tx,scope: DecisionScope,model: SupplierRenewal) -> bool {
+    let current = decision_scope_current(t,scope) ?? return false
+    if !current { return false }
+    let binding = renewal_binding(t,scope,model.quote) ?? return false
+    binding == model.binding
+}
+
+priv fn renewal_assessment(t: Tx,scope: DecisionScope,model: SupplierRenewal) -> RenewalAssessment {
+    let quote = model.quote
+    if t.now >= quote.approve_before || t.now >= quote.notice_by { return .Expired }
+    if !renewal_linked(t,scope,model) { return .ScopeChanged }
+    if !renewal_authorized(t,scope.site_id,model) { return .AuthorityChanged }
+    let feed = quote.feed ?? return .Missing
+    if !feed.permitted || feed.observed_at < scope.starts_at || feed.observed_at < model.binding.supplier_starts_at ||
+        !renewal_fresh(feed.observed_at,t.now,quote.fresh_for_secs) { return .Stale }
+    if feed.item_codes.len() > 1 { return .Ambiguous }
+    if !feed.item_codes.contains(scope.item_code) { return .Unmapped }
+    if feed.unit != scope.unit || feed.currency != scope.currency { return .Incompatible }
+    if !model.binding.capacity_fits || feed.minimum > feed.quantity { return .CapacityConflict }
+    .Ready
+}
+
+priv fn renewal_available(model: SupplierRenewal,assessment: RenewalAssessment,choice: RenewalOption) -> Option<u64> fails { Fault } {
+    if assessment != .Ready { return .None }
+    let feed = model.quote.feed ?? return .None
+    let minimum = renewal_requirement(model.quote.offer_quantity,feed.reserved,feed.spares,feed.minimum)?
+    renewal_quantity(choice,feed.quantity,minimum)
+}

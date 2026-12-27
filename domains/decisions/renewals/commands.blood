@@ -1,0 +1,121 @@
+namespace openmsp
+
+priv fn renewal_identity(model: SupplierRenewal) -> str {
+    encode_parts([model.binding.supplier_party_id.clone(),model.quote.commitment_reference.clone(),stamp(model.quote.effective_at)])
+}
+
+/// A second site cannot reserve the same supplier commitment under a new
+/// date while the first plan is pending or its effect remains uncertain.
+priv fn renewal_reserve(t: Tx,id: str,model: SupplierRenewal) fails { Fault } {
+    for row in decisions_of_kind(t,.Renewal)? {
+        if row.id == id { continue }
+        let previous = decision_payload<SupplierRenewal>(row.body)?
+        if previous.binding.supplier_party_id != model.binding.supplier_party_id ||
+            previous.quote.commitment_reference != model.quote.commitment_reference { continue }
+        if previous.stage == .Verified {
+            let verified = previous.verification ?? fail conflict("Review the previous supplier result.")
+            if previous.quote.effective_at >= model.quote.effective_at {
+                fail conflict("Select a later effective date for the next renewal.")
+            }
+            if model.quote.feed is .Some(feed) {
+                let state = verified.observation.state ?? fail conflict("Review the previous supplier result.")
+                let at = verified.observation.observed_at
+                if feed.observed_at < at ||
+                    (feed.observed_at == at && (feed.quantity != state.quantity || feed.unit != state.unit)) {
+                    fail conflict("Reconcile the snapshot with the last verified supplier result.")
+                }
+            }
+        } else if previous.receipt.is_some() || previous.stage == .Planned ||
+            (previous.stage != .Declined && previous.quote.notice_by > t.now) {
+            fail conflict("The commitment has another open renewal or an unresolved receipt.")
+        }
+        if previous.quote.source_version >= model.quote.source_version ||
+            (model.quote.feed is .Some(feed) && feed.observed_at < previous.latest_feed_at) {
+            fail conflict("Use a newer commitment version and a current supplier observation.")
+        }
+    }
+}
+
+priv fn renewal_propose(t: Tx,record: ServiceDecision,input: Doc) -> SupplierRenewal fails { Fault } {
+    let quote = renewal_quote(t,record.scope,input)?
+    let binding = renewal_binding(t,record.scope,quote)?
+    let observed_at: Option<u64> = if quote.feed is .Some(feed) { .Some(feed.observed_at) } else { .None }
+    let model = SupplierRenewal { offered_by:t.who.actor.clone(),quote,binding,latest_feed_at:observed_at ?? 0 }
+    if t.op == .RefreshSupplierRenewal {
+        let previous = decision_payload<SupplierRenewal>(record.body)?
+        renewal_operator(t,previous)?
+        model.stage = renewal_stage(previous.stage,.Refresh)?
+        if record.identity != renewal_identity(model) || previous.quote.source_version >= model.quote.source_version {
+            fail conflict("Refresh the same commitment and effective date using a newer source version.")
+        }
+        model.latest_feed_at = renewal_feed_time(previous.latest_feed_at,observed_at)?
+    }
+    renewal_reserve(t,record.id,model)?
+    model
+}
+
+priv fn renewal_decide(t: Tx,record: ServiceDecision,mut model: SupplierRenewal,input: Doc) fails { Fault } {
+    if !independent_site_reviewer(t,record.opened_by,model.offered_by) { fail denied() }
+    let reply = decision_payload<RenewalReply>(input)?
+    if t.now >= model.quote.approve_before { fail conflict("The customer offer has expired.") }
+    let authority = decision_consent(t,record.scope.site_id,t.who,[.Approve,.Subscriptions])?
+    let step = if reply.decision == .Approve { RenewalStep.Approve } else { RenewalStep.Decline }
+    model.stage = renewal_stage(model.stage,step)?
+    reply.reason = tokenize(t,decision_label(reply.reason)?)
+    model.consent = .Some(RenewalConsent { person:t.who.clone(),authority,reply,at:t.now })
+}
+
+priv fn renewal_operator(t: Tx,model: SupplierRenewal) fails { Fault } {
+    if !t.who.role.support_actor() { fail denied() }
+    if model.consent is .Some(approval) && approval.person.actor == t.who.actor { fail denied() }
+}
+
+priv fn renewal_review(t: Tx,scope: DecisionScope,mut model: SupplierRenewal,input: Doc) fails { Fault } {
+    let review = decision_payload<RenewalReview>(input)?
+    review.reason = tokenize(t,decision_label(review.reason)?)
+    if !evidence_reference(review.evidence_reference) { fail invalid("Supply a review reference.") }
+    let assessment = renewal_assessment(t,scope,model)
+    let eligible = renewal_available(model,assessment,review.option)?.is_some()
+    model.stage = renewal_stage(model.stage,if eligible { RenewalStep.Clear } else { RenewalStep.Hold })?
+    model.eligibility = .Some(RenewalEligibility {
+        review,assessment,reviewer:t.who.clone(),assignment:decision_staff_assignment(t,t.who)?
+    })
+}
+
+priv fn renewal_schedule(t: Tx,record: ServiceDecision,mut model: SupplierRenewal,input: Doc) fails { Fault } {
+    let plan = decision_payload<RenewalPlan>(input)?
+    plan.reason = tokenize(t,decision_label(plan.reason)?)
+    let review = model.eligibility ?? fail conflict("Review eligibility first.")
+    renewal_reserve(t,record.id,model)?
+    let quantity = renewal_available(model,renewal_assessment(t,record.scope,model),plan.option)?
+    if plan.option != review.review.option || quantity != .Some(plan.quantity) {
+        fail conflict("Select the reviewed option and protected quantity with current authority and evidence.")
+    }
+    model.stage = renewal_stage(model.stage,.Plan)?
+    model.plan = .Some(plan)
+}
+
+priv fn renewals_edit(mut t: Tx,mut record: ServiceDecision,input: Doc) fails { Fault } {
+    if record.kind != .Renewal { fail denied() }
+    if t.op != .DecideSupplierRenewal && !t.who.role.support_actor() { fail denied() }
+    let model = if t.op is .ProposeSupplierRenewal | .RefreshSupplierRenewal {
+        let offered = renewal_propose(t,record,input)?
+        if t.op == .ProposeSupplierRenewal { record.identity = renewal_identity(offered) }
+        offered
+    } else {
+        let current = decision_payload<SupplierRenewal>(record.body)?
+        if t.op != .DecideSupplierRenewal { renewal_operator(t,current)? }
+        match t.op {
+            .DecideSupplierRenewal => renewal_decide(t,record,mut current,input)?
+            .ReviewSupplierRenewal => renewal_review(t,record.scope,mut current,input)?
+            .PlanSupplierRenewal => renewal_schedule(t,record,mut current,input)?
+            .RecordRenewalReceipt => renewal_receive(t,record,mut current,input)?
+            .VerifySupplierRenewal => renewal_verify(t,record,mut current,input)?
+            _ => fail denied()
+        }
+        current
+    }
+    model.assessment_at_revision = renewal_assessment(t,record.scope,model)
+    record.status = field("status",model.stage).require("status")?
+    record.body = parse(std.json.encode(model))?
+}

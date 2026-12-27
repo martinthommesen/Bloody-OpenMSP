@@ -1,0 +1,108 @@
+namespace openmsp
+
+priv fn renewal_sources(model: SupplierRenewal) -> Vec<str> {
+    let sources: Vec<str> = []
+    if model.quote.feed is .Some(feed) { sources.push(feed.reference.clone()) }
+    if model.eligibility is .Some(check) { sources.push(check.review.evidence_reference.clone()) }
+    if model.receipt is .Some(receipt) { sources.push(receipt.report.evidence_reference.clone()) }
+    sources
+}
+
+/// References identify individual receipt or statement lines within one
+/// supplier. Revisions may correct a line on its original renewal only.
+priv fn renewal_unique_line(t: Tx,id: str,supplier: str,reference: str) fails { Fault } {
+    for other in decisions_of_kind(t,.Renewal)? {
+        if other.id == id { continue }
+        let previous = decision_payload<SupplierRenewal>(other.body)?
+        if previous.binding.supplier_party_id != supplier { continue }
+        if (previous.receipt is .Some(receipt) && receipt.report.evidence_reference == reference) ||
+            (previous.latest_statement is .Some(bill) && bill.reference == reference) {
+            fail conflict("This supplier line already belongs to a renewal.")
+        }
+    }
+}
+
+/// Offline receipt adapter. This records a simulated response or lost reply.
+/// It cannot change the supplier account or the customer's subscription.
+priv fn renewal_receive(t: Tx,record: ServiceDecision,mut model: SupplierRenewal,input: Doc) fails { Fault } {
+    let plan = model.plan ?? fail conflict("Plan the supplier action first.")
+    let report = decision_payload<RenewalReport>(input)?
+    if model.receipt.is_some() { fail conflict("Reconcile the existing receipt.") }
+    if report.source_version == 0 || !evidence_reference(report.evidence_reference) ||
+        !separate_evidence(report.evidence_reference,renewal_sources(model)) {
+        fail invalid("Supply a separate, versioned execution receipt.")
+    }
+    renewal_unique_line(t,record.id,model.binding.supplier_party_id,report.evidence_reference)?
+    let assessment = renewal_assessment(t,record.scope,model)
+    let eligible = (try renewal_reserve(t,record.id,model)).is_ok() &&
+        renewal_available(model,assessment,plan.option)? == .Some(plan.quantity)
+    let step = if eligible && report.result == .Acknowledged { RenewalStep.Acknowledge } else { RenewalStep.Uncertain }
+    model.stage = renewal_stage(model.stage,step)?
+    model.receipt = .Some(RenewalReceipt { report,recorded_by:t.who.actor.clone(),recorded_at:t.now,eligible })
+}
+
+priv fn renewal_observe(t: Tx,model: SupplierRenewal,input: Doc) -> RenewalObservation fails { Fault } {
+    let wire = input.clone()
+    wire.number("observed_at",exact_second(input.read<str>("observed_at")?)?)
+    let seen = decision_payload<RenewalObservation>(wire)?
+    if !seen.permitted { fail denied() }
+    let sources = renewal_sources(model)
+    if !evidence_reference(seen.evidence_reference) || !separate_evidence(seen.evidence_reference,sources) ||
+        seen.source_version == 0 || seen.observed_at > t.now {
+        fail invalid("Supply a dated, independent and versioned observation.")
+    }
+    if seen.state is .Some(state) {
+        if state.commitment_reference != model.quote.commitment_reference { fail denied() }
+        let _ = decision_label(state.unit)?
+    }
+    if seen.first_charge is .Some(charge) {
+        sources.push(seen.evidence_reference.clone())
+        if seen.state.is_none() || !evidence_reference(charge.reference) ||
+            !separate_evidence(charge.reference,sources) || charge.version == 0 {
+            fail invalid("Link the first finalized charge to the observed commitment and a separate statement.")
+        }
+        let _ = minor_value(charge.amount_minor)?
+        let _ = billing_currency(field("currency",charge.currency))?
+    }
+    if model.verification is .Some(previous) {
+        let prior = previous.observation
+        if prior.source_version >= seen.source_version || prior.observed_at > seen.observed_at {
+            fail conflict("Use a newer effective-state observation.")
+        }
+    }
+    // Missing evidence changes the current finding to unknown. It must
+    // never permit a second value for a previously reviewed statement.
+    if model.latest_statement is .Some(before) && seen.first_charge is .Some(after) {
+        if before.reference != after.reference || after.version < before.version ||
+            (after.version == before.version && (before.amount_minor != after.amount_minor || before.currency != after.currency)) {
+            fail conflict("Use the same statement and a newer revision for a corrected charge.")
+        }
+    }
+    seen
+}
+
+priv fn renewal_verify(t: Tx,record: ServiceDecision,mut model: SupplierRenewal,input: Doc) fails { Fault } {
+    let receipt = model.receipt ?? fail conflict("Record the supplier response or uncertainty first.")
+    if receipt.recorded_by == t.who.actor { fail denied() }
+    let plan = model.plan ?? fail conflict("Missing supplier plan.")
+    let feed = model.quote.feed ?? fail conflict("Missing supplier terms.")
+    let observation = renewal_observe(t,model,input)?
+    let state = RenewalComparison.Unknown
+    let charge = RenewalComparison.Unknown
+    let fresh = observation.observed_at >= model.quote.effective_at && observation.observed_at >= receipt.recorded_at &&
+        renewal_fresh(observation.observed_at,t.now,model.quote.fresh_for_secs)
+    if fresh && receipt.eligible && renewal_linked(t,record.scope,model) && renewal_authorized(t,record.scope.site_id,model) {
+        if observation.state is .Some(actual) {
+            state = if actual.quantity == plan.quantity && actual.unit == feed.unit { .Matched } else { .Mismatch }
+        }
+        if observation.first_charge is .Some(bill) {
+            renewal_unique_line(t,record.id,model.binding.supplier_party_id,bill.reference)?
+            let expected = renewal_cost(feed.unit_minor,plan.quantity)?
+            charge = if bill.amount_minor == expected && bill.currency == feed.currency { .Matched } else { .Mismatch }
+            model.latest_statement = .Some(bill.clone())
+        }
+    }
+    let confirmed = state == .Matched && charge == .Matched && receipt.report.result != .Refused
+    model.stage = renewal_stage(model.stage,if confirmed { RenewalStep.Verify } else { RenewalStep.Investigate })?
+    model.verification = .Some(RenewalVerification { observation,effective_state:state,first_charge_state:charge })
+}

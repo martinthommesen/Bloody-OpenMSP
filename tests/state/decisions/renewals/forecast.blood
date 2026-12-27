@@ -1,0 +1,98 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RenewalForecastModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RenewalSupply { Protected, Floor, Exit, Insufficient, Missing, PreviousTerm, Stale, Ambiguous }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RenewalForecastCase {
+    priv supply: RenewalSupply = .Protected
+    priv option: RenewalOption = .Keep
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RenewalForecastStep { Supply(RenewalSupply), Option(RenewalOption) }
+
+impl verify.Named<RenewalForecastStep> for RenewalForecastModel {
+    fn action_name(_m: Self,a: RenewalForecastStep) -> str { std.text.show(a) }
+}
+
+priv fn renewal_forecast_expected(s: RenewalForecastCase) -> Option<u64> {
+    match s.option {
+        .Keep => if s.supply is .Protected | .Floor | .Exit { .Some(100) } else { .None }
+        .Reduce => match s.supply {
+            .Protected => .Some(90)
+            .Floor => .Some(95)
+            _ => .None
+        }
+        .Renegotiate => .None
+        .Exit => if s.supply == .Exit { .Some(0) } else { .None }
+    }
+}
+
+priv fn renewal_forecast_case(s: RenewalForecastCase) -> bool fails { Fault } {
+    let t = agreement_tx()
+    let d = decision_fixture(mut t)?
+    let offer = renewal_offer(t,d)
+    let feed = offer.child("feed")
+    match s.supply {
+        .Protected | .Missing => {}
+        .Floor => feed.number("minimum",95)
+        .Insufficient => offer.number("offer_quantity",91)
+        .PreviousTerm => feed.set("observed_at",stamp(t.now-1))
+        .Stale => offer.number("fresh_for_secs",1)
+        .Ambiguous => feed.put<Vec<str>>("item_codes",[d.scope.item_code.clone(),"other"])
+        .Exit => {
+            offer.number("offer_quantity",0)
+            for key in ["reserved","spares","minimum"] { feed.number(key,0) }
+        }
+    }
+    if s.supply == .Missing { offer.remove("feed") }
+    else { offer.put("feed",feed) }
+    let id = renewal_open(mut t,d,offer)?
+    renewal_approve(mut t,d,id)?
+    if s.supply == .Stale { t.now += 1 }
+    let expected = renewal_forecast_expected(s)
+    let review = renewal_eligibility()
+    review.put("option",s.option)
+    let candidate = renewal_submit(mut t,d,id,"ReviewSupplierRenewal",review)?
+    let plan = renewal_plan_input(expected ?? 100)
+    plan.put("option",s.option)
+    let q = decision_request(mut t,d.site,id,plan)?
+    if expected.is_none() {
+        return candidate.text("status") == "HELD" && commerce_rejection(mut t,"PlanSupplierRenewal",q,409)
+    }
+    if candidate.text("status") != "ELIGIBLE" { return false }
+    let _ = scoped_call(mut t,"PlanSupplierRenewal",q)?
+    let result = decision_get(mut t,d.site,id)?
+    result.text("status") == "PLANNED" && result.child("details").child("plan").ordered() == plan.ordered()
+}
+
+impl verify.Model<RenewalForecastCase,RenewalForecastStep> for RenewalForecastModel {
+    fn init(_m: Self,mut out: Vec<RenewalForecastCase>) { out.push(RenewalForecastCase {}) }
+    fn actions(_m: Self,_s: RenewalForecastCase,mut out: Vec<RenewalForecastStep>) {
+        for value in RenewalSupply.values() { out.push(.Supply(value)) }
+        for option in RenewalOption.values() { out.push(.Option(option)) }
+    }
+    fn step(_m: Self,s: RenewalForecastCase,a: RenewalForecastStep) -> Option<RenewalForecastCase> {
+        let next = s
+        match a {
+            .Supply(value) => next.supply = value
+            .Option(option) => next.option = option
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RenewalForecastCase,mut broken: Vec<verify.FailureId>) {
+        let ok = renewal_forecast_case(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("RenewalForecast",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: eligibility and the planned quantity respect signed terms, freshness, mapping and protected demand" {
+    let spec = verify.spec<RenewalForecastModel,RenewalForecastCase,RenewalForecastStep>(RenewalForecastModel {})
+    let run = spec.try_explore(.{ name:"RenewalForecast",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 384
+}
