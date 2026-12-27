@@ -15,6 +15,8 @@ blood run .agents/skills/check.blood
 | Capability | Evidence to inspect | What the local check cannot establish |
 | --- | --- | --- |
 | Period review | [Three sites](decision-carrier.md), [quiet and missing reports](../../tests/decisions/period/absences.blood), [two calculations](../../tests/decisions/period/comparison.blood), [term changes and upstream standing](../../tests/decisions/period/boundaries.blood), [historical coverage](../../tests/decisions/period/history.blood), [notice revisions](../../tests/decisions/period/provenance.blood), [reconciliation at the revision limit](../../tests/decisions/period/limits.blood), [reopened work](../../tests/decisions/period/repair.blood) and [frozen line](../../tests/decisions/period/credit.blood) | Actual service performance, legal entitlement or payment |
+| Service change | [Transfer scenarios](decision-transfer.md) compare old and incoming lines, exercise support, keep a contingency and present the original charges to a separate reviewer. | Transfer of operational control or credentials |
+| Supplier exit | [Continuity scenarios](decision-transfer.md) reconstruct an authorized packet, record gaps, assign corrective work and retest against the clock. | A live switchover or certification of resilience |
 
 ## Finite bounds
 

@@ -17,6 +17,7 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Assign purchased items to a delivery and obtain customer sign-off | [Service activation](reference/service-activation.md) |
 | Choose an accepted service, inspect decisions or compare revisions | [Service decisions](reference/decision-core.md) |
 | Agree a schedule, challenge a measure or resolve missing evidence | [Period review](reference/decision-period.md) |
+| Authorize a change, compare bills or rehearse an exit | [Service changes and continuity](reference/decision-transfer.md) |
 | Authorize a packet, record settlement or correct an earlier amount | [Decision finance](reference/decision-finance.md) |
 | Price a service, track entitlements, amend subscriptions or issue bills | [Subscriptions and site billing](reference/subscriptions.md) |
 | Close a company month, compare statements and record transfer receipts | [Billing controls and external receipts](reference/finance.md) |

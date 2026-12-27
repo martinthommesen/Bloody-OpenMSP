@@ -1,0 +1,162 @@
+namespace openmsp
+
+/// A line can be part of a larger batch. An accepted successor carries
+/// forward the previous incoming alias. Another pending review cannot
+/// silently replace its predecessor when finally signed.
+priv fn prior_change(t: Tx,record: ServiceDecision,plan: ChangeMapping) -> str fails { Fault } {
+    let latest = ""
+    let at: u64 = 0
+    let predecessor = ""
+    let aliases: Vec<str> = [plan.historical_ref.clone(),plan.incoming_ref.clone()]
+    for other in decisions_of_kind(t,.Change)? {
+        if other.id == record.id || other.scope.site_id != record.scope.site_id { continue }
+        let line = decision_payload<ChangeLine>(other.body)?
+        if line.phase is .Declined | .Contingency { continue }
+        if line.mapping.batch == plan.batch && (aliases.contains(line.mapping.incoming_ref) ||
+            aliases.contains(line.mapping.historical_ref)) { fail conflict("Review duplicate aliases in this batch.") }
+        if line.phase != .Accepted || other.scope.activation_id != record.scope.activation_id ||
+            other.scope.item_code != record.scope.item_code || other.scope.service_id != record.scope.service_id { continue }
+        let when = exact_second(line.mapping.effective_at)?
+        if latest.is_empty() || when > at {
+            at = when
+            latest = other.id.clone()
+            predecessor = line.mapping.incoming_ref.clone()
+        }
+    }
+    if !latest.is_empty() && (plan.historical_ref != predecessor || exact_second(plan.effective_at)? <= at) {
+        fail conflict("Use the most recent accepted reference and a later effective date.")
+    }
+    latest
+}
+
+priv fn propose_change_line(t: Tx,mut record: ServiceDecision,input: Doc) -> ChangeLine fails { Fault } {
+    let plan = decision_payload<ChangeMapping>(input)?
+    for alias in [plan.batch.clone(),plan.historical_ref.clone(),plan.incoming_ref.clone(),plan.supplier_ref.clone(),
+                  plan.escalation_role.clone(),plan.previous_bill.clone(),plan.incoming_bill.clone()] {
+        transfer_reference(alias)?
+    }
+    if !plan.evidence_for.is_empty() { transfer_reference(plan.evidence_for)? }
+    if !plan.incoming_duty.is_empty() { transfer_reference(plan.incoming_duty)? }
+    if !plan.incoming_owner.is_empty() { let _ = inventory_label(plan.incoming_owner)? }
+    if plan.previous_bill == plan.incoming_bill { fail invalid("Compare two distinct bill references.") }
+    for alias in [plan.batch.clone(),plan.historical_ref.clone(),plan.incoming_ref.clone(),plan.escalation_role.clone()] {
+        if alias == plan.supplier_ref || alias == plan.incoming_owner { fail invalid("Use separate customer-facing references.") }
+    }
+    let _ = minor_value(plan.previous_minor)?
+    let _ = minor_value(plan.incoming_minor)?
+    let scope = record.scope
+    let effective = exact_second(plan.effective_at)?
+    if effective < scope.starts_at || (scope.ends_at != 0 && effective >= scope.ends_at) {
+        fail conflict("Use an effective instant inside the approved term.")
+    }
+    let previous_change = prior_change(t,record,plan)?
+    let team = transfer_team(t,scope)?
+    let staffed = transfer_staffed(t,team,plan.incoming_owner)
+    let cases = transfer_cases(t,scope)?
+    let expected_minor = extended_price(scope.monthly_unit_minor,scope.quantity)?
+    let findings = change_findings(plan,scope.duty,staffed,cases.len(),expected_minor)?
+    let mapped = Set.new<str>()
+    for id in plan.case_ids {
+        let _ = inventory_label(id)?
+        if !mapped.insert(id.clone()) { fail invalid("List each carried case once.") }
+    }
+    let matched = mapped.len() == cases.len()
+    for item in cases {
+        if !mapped.contains(item.case_id) { matched = false }
+    }
+    if !matched && !findings.contains(.UnmappedCases) { findings.push(.UnmappedCases) }
+    record.identity = encode_parts([scope.activation_id.clone(),scope.item_code.clone(),plan.batch.clone()])
+    ChangeLine { mapping:plan,team_version:team.read<u64>("version")?,cases,findings,expected_minor,previous_change }
+}
+
+priv fn authorize_change_line(t: Tx,record: ServiceDecision,mut line: ChangeLine,input: Doc) fails { Fault } {
+    let vote = decision_payload<TransferAuthorization>(input)?
+    let consent = transfer_sign(t,record,input,[line.mapping.incoming_owner.clone()],[])?
+    let action: LineAction = if vote.decision == .Authorize { .Authorize } else { .Decline }
+    move_line(mut line,action)?
+    line.authorization = .Some(consent)
+}
+
+priv fn decide_change_line(t: Tx,record: ServiceDecision,mut line: ChangeLine,input: Doc) fails { Fault } {
+    let vote = decision_payload<DecideLine>(input)?
+    let authorization = current_transfer_consent(t,record.scope,line.authorization)?
+    let evidence: Vec<str> = [authorization.reference.clone()]
+    if line.trial is .Some(trial) { evidence.push(trial.reference.clone()) }
+    let consent = transfer_sign(t,record,input,[line.mapping.incoming_owner.clone(),vote.contingency_owner.clone()],evidence)?
+    let team = transfer_team(t,record.scope)?
+    match vote.decision {
+        .Accept => {
+            if !vote.contingency_owner.is_empty() || !vote.review_at.is_empty() { fail invalid("Choose one line decision.") }
+            move_line(mut line,.Accept)?
+            let trial = line.trial ?? fail conflict("Exercise support first.")
+            if trial.at > t.now || t.now < exact_second(line.mapping.effective_at)? ||
+                !transfer_staffed(t,team,trial.actor) { fail conflict("Review the effective date and responder.") }
+            if prior_change(t,record,line.mapping)? != line.previous_change { fail conflict("Review the changed cross-reference.") }
+            line.signed_version = std.u64.checked_add(record.version,1) ?? fail conflict("Revision limit reached.")
+        }
+        .Contingency => {
+            if !transfer_staffed(t,team,vote.contingency_owner) || exact_second(vote.review_at)? <= t.now {
+                fail invalid("Assign an available responder and a future review time.")
+            }
+            move_line(mut line,.Contingency)?
+        }
+    }
+    line.signoff = .Some(consent)
+    line.conclusion = .Some(vote)
+}
+
+priv fn review_change_bill(t: Tx,record: ServiceDecision,mut line: ChangeLine,input: Doc) fails { Fault } {
+    require_finance(t)?
+    if !(line.phase is .Accepted | .Contingency) || line.bill is .Some(_) {
+        fail conflict("Choose an independently signed line awaiting bill review.")
+    }
+    let authorization = current_transfer_consent(t,record.scope,line.authorization)?
+    let signoff = current_transfer_consent(t,record.scope,line.signoff)?
+    if !independent_bill_reviewer(t,record,line) { fail denied() }
+    let review = decision_payload<VerifyChangeBill>(input)?
+    let note = asset_note(input)?
+    let previous: Vec<str> = [line.mapping.previous_bill.clone(),line.mapping.incoming_bill.clone(),
+        authorization.reference.clone(),signoff.reference.clone()]
+    if line.trial is .Some(trial) { previous.push(trial.reference.clone()) }
+    independent_reference(note.reference,previous)?
+    if line.findings.contains(.ChargeMismatch) && review.decision == .Confirm {
+        fail conflict("Investigate the mismatched charges separately.")
+    }
+    line.bill = .Some(review)
+}
+
+priv fn independent_bill_reviewer(t: Tx,record: ServiceDecision,line: ChangeLine) -> bool {
+    let authorization = line.authorization ?? return false
+    let signoff = line.signoff ?? return false
+    let actor = t.who.actor
+    if line.conclusion is .Some(choice) && choice.contingency_owner == actor { return false }
+    actor != record.opened_by && actor != line.mapping.incoming_owner &&
+        actor != authorization.person.actor && actor != signoff.person.actor
+}
+
+priv fn edit_change(t: Tx,mut record: ServiceDecision,input: Doc) fails { Fault } {
+    let line = if record.version == 0 {
+        if t.op != .ProposeServiceChange { fail denied() }
+        propose_change_line(t,mut record,input)?
+    } else {
+        let existing = decision_payload<ChangeLine>(record.body)?
+        if t.op != .ReviewServiceChangeBill { current_mapping(t,record.scope,existing)? }
+        match t.op {
+            .AuthorizeServiceChange => authorize_change_line(t,record,mut existing,input)?
+            .ExerciseServiceChange => {
+                let grant = current_transfer_consent(t,record.scope,existing.authorization)?
+                move_line(mut existing,.Exercise)?
+                let trial = run_support_trial(t,record.scope,existing,input)?
+                independent_reference(trial.reference,[grant.reference.clone(),existing.mapping.supplier_ref.clone(),
+                    existing.mapping.incoming_owner.clone()])?
+                existing.trial = .Some(trial)
+            }
+            .DecideServiceChange => decide_change_line(t,record,mut existing,input)?
+            .ReviewServiceChangeBill => review_change_bill(t,record,mut existing,input)?
+            _ => fail denied()
+        }
+        existing
+    }
+    record.status = upper_name(line.phase)
+    record.body = parse(std.json.encode(line))?
+}
