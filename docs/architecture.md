@@ -16,6 +16,14 @@ When another connection holds the store, the [database adapter](../adapters/data
 
 [Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter reads the clock and the directory. It rejects a missing or expired assignment before opening company data. The [assignment check](../domains/operator_assignments/access.blood) matches that period to the original company approval before loading time zones or retry pages. The same assignment binds the [retry fingerprint](../kernel/receipts.blood). A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
 
+## Workspace commands
+
+The [request handler](../workspace/http.blood) checks the browser session. It binds [WorkspaceQueries](../workspace/commands.blood) to that person and [ReviewSeals](../workspace/form_review.blood) to the server key. The [page renderer](../workspace/layout.blood) can read data and prepare reviews. Each query includes a company. The query layer rejects a write before opening the store. The normal command path still checks the actor, company and current permissions, including on [comparisons across companies](workspace.md#compare-two-companies).
+
+Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. A form chooses the operation and constructs its fields. The [command layer](../workspace/commands.blood) applies the current company and submitted action key and refuses a read. Withdrawal of a shared article goes to the provider. Its company is only the return link.
+
+Run `blood test tests/state/workspace_commands.blood tests/state/review_protocol.blood --engine native` when changing these capabilities.
+
 ## Module boundaries
 
 When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and the [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate a delivery without depending on sockets.
