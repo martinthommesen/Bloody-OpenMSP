@@ -37,7 +37,9 @@ Look for `reconciled: true` first, then `false` with `r2` in `reconciliation.mis
 - **Excluded** counts rows from other companies or queues. Their details stay out of the report. They cannot supply missing IDs or cause duplicate matches.
 - **Reconciliation** compares the manifest inventory, the separate control totals and the distinct nonempty IDs observed in scope. Each counts incidents, history entries and attachments separately. The blockers name each count that differs. Compare `rows_read` with accepted plus held plus excluded. Count missing IDs separately because those records are absent from the export. A held ID can be present even though it has no accepted mapping.
 
-If the independent count exceeds the manifest, `unlisted_incidents` gives the additional number to investigate. The summary includes those and the known IDs missing from the export. Matching totals alone cannot detect swapped or repeated evidence. Review each hold and the blockers even if the CLI exits successfully. Bad CSV structure or an invalid manifest stops the whole request.
+If the independent count exceeds the manifest, `unlisted_incidents` gives the additional number to investigate. The summary includes those and the known IDs missing from the export. Matching totals alone cannot detect swapped or repeated evidence. Review each hold and the blockers even if the CLI exits successfully.
+
+Bad CSV structure or an invalid manifest stops the whole request. For a message about CSV data row 2, check the second incident after the header. For a manifest error, compare the listed fields with the fixture. A record with no history still needs `"history_ids": []`.
 
 ## Prepare another synthetic case
 
