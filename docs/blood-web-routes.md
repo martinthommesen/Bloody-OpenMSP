@@ -26,11 +26,11 @@ The other 20 bindings stay with their existing handlers. Health and specificatio
 
 ## Which screen can this person use?
 
-[Workspace roles](../workspace/sessions.blood) and [access classes](../kernel/access.blood) give the first checks. The screen and command tables use the exact access class names.
+[Workspace roles](../workspace/sessions.blood) and [access classes](../kernel/access.blood) give the first checks. These tables cover the six classes used by workspace commands. The full API also has machine access classes. Workers, edge devices, SCIM and unknown roles cannot start a workspace session.
 
 | Signed-in role | Home under `/app/` | Classes and limits |
 | --- | --- | --- |
-| `owner` | `organizations` | All six. Provider scope `*`. Choose an explicit company for tenant work. |
+| `owner` | `organizations` | Any, Staff, Operations, Admin, Audit, Owner. Provider scope `*`. Choose an explicit company for tenant work. |
 | `provider_operator` | `organizations` | Any, Staff, Operations. Provider scope `_provider`. The special organizations view lists assigned companies. Recheck the assignment for each company. |
 | `admin` | `queue` | Any, Staff, Operations, Admin, Audit within the bound company. |
 | `operator` | `queue` | Any, Staff, Operations within the bound company. |

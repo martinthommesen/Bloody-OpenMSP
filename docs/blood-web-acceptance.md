@@ -17,6 +17,8 @@ For Casey’s **demo only**, open `/app/queue?tenant=northstar&renderer=blood-we
 | **Submit**, then refresh | One POST to `/app/new` creates one incident. A 303 leads to its detail page. Check the literal title, description, P3 and company. Find the same key once in each queue. |
 | Alex → same incident → **Provider staff only**, then **Reply to requester** | Casey sees only the reply. Alex sees both. Check [company and site restrictions](../tests/demo/company.blood) as Morgan and Noor. |
 
+If a browser returns to sign-in, [check its loopback support](workspace.md#retry-a-private-sign-in) at the exact printed origin. Compare the same browser against the base. Record blocked journeys separately. Keep the session cookie policy intact.
+
 ## Check the boundary
 
 Compare candidate behavior with these [HTTP scenarios](../tests/workspace.blood) and [state checks](verification/workspace.md). Run from the checkout root.
@@ -45,5 +47,7 @@ Before changing the default, complete these checks using synthetic data and offl
 | Performance | Match build settings, host, browser, viewport and data. Separate cold and warm runs. Alternate renderers on empty, 25-row and paged queues. Record sample counts, median and p95 time to first byte, largest contentful paint and submit-to-detail time, transferred bytes, requests and peak server memory. Expect zero script or WASM downloads with JavaScript enabled. Resolve repeatable regressions beyond baseline variation. [Monitoring tests](../tests/performance/) measure a different workload. |
 | Install and recovery | Follow [private setup](../README.md#try-a-private-local-database) through company creation. Use separate [requester and admin bindings](runtime.md#bind-an-identity) with `./openmsp serve 3000`. Create the first ticket as requester and reply as admin. Restart, sign in again and check the ticket, reply, readiness and audit chain. Stop writers, record the original checkpoint, [restore separately](store-recovery.md) and run `verify-store --expect` with that ID before any write. Repeat the reads on the copy. |
 | Full coverage | Recheck each migrated workflow against the accepted base. Include the [service journeys](service-platform.md#acceptance-journeys), guided drafts, files, exports, independent approvals, revoked grants and uncertain supplier outcomes. |
+
+For a timing review, compare two matched optimized builds. Alternate which runs first across at least three pairs of batches. Measure 100 warm reads per case and 30 completed form journeys per batch. Compare the spread as well as the median. Proposed review thresholds are a 10% increase in p95 end-to-end or p75 task time, a 15% increase in peak memory or ordinary response size, or a 10% fall in throughput at equal concurrency. These are starting points for review. Investigate noise or inconsistent tails before drawing conclusions.
 
 If evidence is missing or a check fails, remove the selector and reopen the original queue. Verify the same company and ticket before any retry. Never reset the store, restore an earlier snapshot or repeat a write to switch views. Require independent review before expansion.
