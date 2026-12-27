@@ -7,7 +7,9 @@ For [commercial orders](site-orders.md), grant the buyer `VIEW` and `ORDER`. A d
 ## In the workspace
 
 1. Open **Sites**. Search by name, code or address. The count and pages cover only sites you can view.
-2. As an owner or administrator, choose **Add site**. Keep the company selected, give the site a permanent code and choose its time zone. Associate departments if useful. Change those links later in **Settings**. For a long list, search by name or code with **Find options** before editing. Existing departments stay visible and checked outside the results. Save each set of additions before changing the search. Use [Structure](administration.md#explore-a-reporting-line) to see every site a department uses.
+2. As an owner or administrator, choose **Add site**. Check the company name. Choose a permanent site code such as `north-dock`. Use up to 64 lowercase letters, digits or interior hyphens. Enter a time zone such as `Europe/Oslo` or `UTC`. If **Check the time zone** appears, correct the highlighted field and choose **Create site** again.
+
+   Associate departments if useful. Change those links later in **Settings**. For a long list, search by name or code with **Find options** before editing. Existing departments stay visible and checked outside the results. Save each set of additions before changing the search. Use [Structure](administration.md#explore-a-reporting-line) to see every site a department uses.
 3. Open the site and select **Access**. Use **Grant site access** for a customer account. Choose an account ID and role, permissions and a UTC interval. To let the recipient grant a subset to someone else, include **Delegate site access**. The recipient expands **Delegate from this grant** under their own grant. Use the separate **Designate an onboarding lead** form to appoint the operator who reviews the [installation](readiness.md).
 4. For company-wide access use **Sites → Company access**. Type the exact company ID to confirm. Review the scope on the grant before revoking it. Revoking a company-wide grant affects every site, even when you reach the control through one site.
 
