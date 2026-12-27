@@ -27,6 +27,8 @@ Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts]
 
 [Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results cite the exact revision and passage used.
 
+[Rehearse an incident queue migration](docs/incident-queue.md) with a synthetic export. Check one company's mappings, missing records and file coverage without creating tickets or starting a worker.
+
 ## Try a private local database
 
 In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create an encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
