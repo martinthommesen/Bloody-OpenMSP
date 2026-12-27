@@ -4,6 +4,8 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 
 Start with the [product guide](PRODUCT.md) and [company overview](docs/overview.md). Use the [runtime guide](docs/runtime.md) to choose a process, [company metrics](docs/operations-metrics.md) to observe service health, [glossary](GLOSSARY.md) to distinguish the main records and [architecture guide](docs/architecture.md) to follow a transaction. Read [AGENTS.md](AGENTS.md) before changing or reviewing the repository.
 
+[Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
+
 [Make your first contribution](CONTRIBUTING.md) to follow a change from a new worktree through its Blood checks and review.
 
 ## Build
