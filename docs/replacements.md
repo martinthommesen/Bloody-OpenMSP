@@ -58,7 +58,7 @@ Use the site's normal [equipment feed](inventory.md). No report can select a pla
 - The sample was acquired after the approval second and no earlier than the planned start. Both acquisition and receipt precede the end. The source and manifest revisions still match.
 - The prior handover still qualifies, with a fresh matching installation. A new discrepancy since planning prevents automatic recognition even if staff subsequently resolved it.
 - Delegated approval and sign-off rights remain in force. A new delegation cannot revive an old approval.
-- Only the planned position changed. Its reported manufacturer, serial, model and parent match the approved spare and position. All other equipment matches.
+- Only the planned position changed. Its reported manufacturer, serial, model and parent match the approved spare and position. Every other position retains the same normalized evidence, including descriptions. The count of skipped logical components also stays the same. A second change leaves both units in place and opens an inventory review.
 
 On success the server records the paired [asset movements](assets.md), revises the manifest, retains the report, marks the plan `APPLIED` and records the changed support evidence in one transaction. The old unit enters stock or the return process. The installed unit inherits its location and custodian. The original sign-off remains in history. Repeating the report cannot apply the plan again.
 

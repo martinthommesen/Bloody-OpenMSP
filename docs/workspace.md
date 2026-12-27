@@ -124,7 +124,7 @@ For a technical comparison, open **Operations → Inventory checks**. [Compare a
 
 ## Review support at a site
 
-Open **Handover** and choose a site. Staff prepare the support proposal and investigate blockers. A separate company reviewer decides whether to accept the scope and any temporary exceptions. Follow the [handover guide](handover-workspace.md) to review the current status, withdraw a proposal or trace an earlier decision.
+Open **Handover** and choose a site. Staff prepare the support proposal and investigate blockers. The designated onboarding lead approves the equipment and support scope. A separate company reviewer decides whether to accept the handover. Follow the [handover guide](handover-workspace.md) to review the current status, withdraw a proposal or trace an earlier decision.
 
 ## Buy a service at a site
 

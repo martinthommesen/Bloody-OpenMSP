@@ -34,7 +34,7 @@ Use `site.id` in other commands. `UpdateSite` requires the current `expected_ver
 
 ## Give a customer access
 
-Select a specific principal by its exact actor and role in the [access key map](runtime.md). The subject must have the requester or client role. Issuing a grant does not create an account. Keep these identities stable and revoke grants before retiring an account. Never reassign an actor ID to a different person.
+Select a specific principal by its exact actor and role in the [access key map](runtime.md). For customer access, the subject must have the requester or client role. Issuing a grant does not create an account. Keep these identities stable and revoke grants before retiring an account. Never reassign an actor ID to a different person.
 
 Send [GrantSiteAccess](reference/organization.md#grantsiteaccess) with the returned site ID and a future end time. Use RFC 3339 whole seconds. Access begins at the start instant and ends just before the end instant.
 
@@ -58,6 +58,12 @@ Every grant includes `VIEW`. The other rights designate separate activities. Cho
 - The recipient sees active grants through `ListSiteAccess`. A delegate sees grants they still manage. A company administrator can inspect revoked grants and reasons. `RevokeSiteAccess` takes the grant ID, expected version, reason and a fresh idempotency key. Revoking the parent immediately disables each dependent grant, including on retries.
 
 Use `SIGN_OFF` to [accept or withdraw a handover](readiness.md). Use `APPROVE` for operational approvals. Neither right confers the other.
+
+## Designate an onboarding lead
+
+As provider owner or company administrator, open the site’s **Access** tab. Under **Designate an onboarding lead**, enter another operator’s exact account ID, role and UTC interval. Choose **Designate lead**. Only one lead can hold the site at a time. Revoke an overlapping appointment or start the next one when it ends.
+
+For [GrantSiteAccess](reference/organization.md#grantsiteaccess), use the same interval fields as above with `site_id`, `subject_role` set to `operator` or `provider_operator` and exactly `["VIEW", "ONBOARDING_LEAD"]`. A provider operator also needs a current [company assignment](administration.md#assign-a-provider-operator). The designation is site-specific and cannot be delegated. Ownership, team leadership and customer permissions alone never authorize [lead approval](readiness.md#obtain-lead-approval).
 
 ## Check effective access
 

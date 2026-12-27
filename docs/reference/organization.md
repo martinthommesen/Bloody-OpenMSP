@@ -172,7 +172,9 @@ Read a page of visible `sites`. Optionally `search` by a fragment of the name, a
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-Choose `site_id` or `company_wide: true`. Supply an exact `subject`, a `subject_role` of `requester` or `client`, a `rights` array including `VIEW`, and `starts_at` and `ends_at` in RFC 3339. A delegated administrator must give a `parent_grant_id` and one site. Returns the `grant`.
+For customer access choose `site_id` or `company_wide: true`. Supply an exact `subject`, a `subject_role` of `requester` or `client`, a `rights` array including `VIEW`, and `starts_at` and `ends_at` in RFC 3339. A delegated administrator must give a `parent_grant_id` and one site. Returns the `grant`.
+
+For a [site onboarding appointment](../sites.md#designate-an-onboarding-lead), the provider owner or company administrator supplies a single `site_id`, a different `subject`, `subject_role` of `operator` or `provider_operator`, the same interval fields and exactly `VIEW` and `ONBOARDING_LEAD`. Overlapping appointments, company-wide scope, delegation and additional rights fail. The interval includes its start and excludes its end.
 
 ## ListSiteAccess
 
