@@ -25,6 +25,10 @@ The mark establishes a break in continuity. It cannot establish the number of in
 
 Open **Operations → Service impacts**. Search by site, delivery or service code. From a service detail, **Service impacts** opens its own history. The counts reflect your filters before pagination. [ListImpactQueue](reference/impacts.md#listimpactqueue) provides the same view.
 
+Compare **Current health** with **Recorded finding**. The first uses the service map at the displayed check time. The second shows the latest assessment of that impact or the evidence that opened an investigation. If a failed reading expires while timers are stopped, the queue can show **Unknown** beside **Outage**. Reading the queue does not reassess the impact.
+
+If current evidence no longer supports the recorded finding, reviewing it returns a conflict. Resume the timer worker or choose **Reassess company**, then open the latest revision. A missing reading can change the finding to **Uncertain** and open an investigation. Repeating the assessment with the same evidence leaves that investigation open without duplicating it. Fresh healthy readings can restore the service while the investigation remains open.
+
 1. Open an active impact. Inspect the recorded time, service revision and measurements. **Related impacts** finds any recorded impact revision that named the same input at the same version. **Earlier match** tells you the input is absent from the latest assessment. Investigations keep their opening evidence. A possible cause shared by two services can leave one unavailable and the other operating with less backup.
 2. Choose **Record operator review** to document what happened. Check **Review decisions and permissions** to see the cases and notices actually created and the terms used at the time. A **Check response** entry may need new sign-off, a subscription review or resolution of a blocked ticket.
 3. Open **Unclaimed** to claim an investigation or **My reviews** to finish one. Check the original evidence against the current impact. An administrator can take over an assigned review with a reason. Record a conclusion and its supporting reference even after recovery.
@@ -45,7 +49,7 @@ Review an active finding with [ReviewServiceImpact](reference/impacts.md#reviews
 
 **Reduced backup** means the service still runs with less redundancy than planned. **Uncertain** means the evidence cannot establish the service state. Both can show **Impact review required** under **Customer response**. Open **Review decisions and permissions** to see the service state and permissions recorded at each assessment. Neither finding authorizes a new case or notice.
 
-The `review` count includes unreviewed uncertain and reduced-redundancy impacts. The list reports the last recorded transition. Use `EvaluateServiceMap` for the current observation times. An impact by itself grants no right to contact a customer, open a case or run a change.
+The `review` count includes unreviewed uncertain and reduced-redundancy impacts. `investigations` counts only newly opened investigations on that pass. Use `EvaluateServiceMap` for the current observation times. An impact by itself grants no right to contact a customer, open a case or run a change.
 
 ## Follow an investigation to a conclusion
 

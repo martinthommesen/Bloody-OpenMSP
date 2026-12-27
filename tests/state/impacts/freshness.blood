@@ -1,0 +1,101 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ImpactFreshnessModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EvidenceAge { BeforeExpiry, Expiry, Late }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ImpactFreshnessCase {
+    priv age: EvidenceAge = .BeforeExpiry
+    priv failed: bool = false
+    priv restart: bool = false
+    priv hold: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ImpactFreshnessStep { Delay(EvidenceAge), Failure, Restart, Hold }
+
+impl verify.Named<ImpactFreshnessStep> for ImpactFreshnessModel {
+    fn action_name(_m: Self,a: ImpactFreshnessStep) -> str { std.text.show(a) }
+}
+
+priv fn check_impact_freshness(s: ImpactFreshnessCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let _ = enroll_response(mut t,item,if s.hold { 4 } else { 0 })?
+    response_sample(mut t,item,!s.failed)?
+    t.now += match s.age { .BeforeExpiry => 19, .Expiry => 20, .Late => 90 }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let expired = s.age != .BeforeExpiry
+    let prior = std.json.encode(t.data)
+    let queue = operator_queue(mut t,"ACTIVE")?.read<Vec<Doc>>("items")?
+    if queue.len() != (if s.failed { 1 } else { 0 }) { return false }
+    if s.failed {
+        let health: openmsp.topology.Status = if expired { .Unknown } else { .Failed }
+        let row = queue[0]
+        if row.read<ImpactStatus>("status")? != .Outage || row.read<openmsp.topology.Status>("health")? != health ||
+            row.read<u64>("as_of")? != t.now { return false }
+        if expired && !unchanged_map_error(mut t,"ReviewServiceImpact",impact_vote(row),409) { return false }
+    }
+    if prior != std.json.encode(t.data) { return false }
+    let seq = t.seq()
+    let first = run_deadlines(mut t,0)?
+    let report = first.read<AssessmentCounts>("service_impacts")?
+    let n: u64 = if expired { 1 } else { 0 }
+    if report.opened != (if s.failed { 0 } else { n }) || report.changed != (if s.failed { n } else { 0 }) ||
+        report.investigations != n || report.review != n || first.read<u64>("changes")? != n ||
+        first.read<u64>("journal_changes")? != t.seq()-seq { return false }
+    let after = std.json.encode(t.data)
+    let retry = run_deadlines(mut t,0)?
+    let repeated = retry.read<AssessmentCounts>("service_impacts")?
+    if repeated.investigations != 0 || repeated.review != n || retry.num("changes") != 0 ||
+        retry.num("journal_changes") != 0 || std.json.encode(t.data) != after { return false }
+    response_sample(mut t,item,true)?
+    let interrupted = expired || s.failed
+    if s.hold && interrupted {
+        if impact_row(mut t,item)?.read<ImpactStatus>("status")? != .Verifying { return false }
+        response_sample(mut t,item,true)?
+        let recovery = run_deadlines(mut t,2)?
+        if recovery.num("changes") != 1 || recovery.child("service_impacts").num("recovered") != 1 { return false }
+    }
+    let end = operator_queue(mut t,"UNASSIGNED")?
+    let counts = end.child("counts")
+    if counts.num("active") != 0 || counts.num("recovered") != (if interrupted { 1 } else { 0 }) { return false }
+    let reviews = end.read<Vec<Doc>>("items")?
+    reviews.len() == n && (!expired || (reviews[0].read<ImpactStatus>("status")? == .Uncertain &&
+        reviews[0].read<openmsp.topology.Status>("health")? == .Unaffected)) && verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<ImpactFreshnessCase,ImpactFreshnessStep> for ImpactFreshnessModel {
+    fn init(_m: Self,mut out: Vec<ImpactFreshnessCase>) { out.push(ImpactFreshnessCase {}) }
+    fn actions(_m: Self,_s: ImpactFreshnessCase,mut out: Vec<ImpactFreshnessStep>) {
+        for age in EvidenceAge.values() { out.push(.Delay(age)) }
+        out.push(.Failure)
+        out.push(.Restart)
+        out.push(.Hold)
+    }
+    fn step(_m: Self,s: ImpactFreshnessCase,a: ImpactFreshnessStep) -> Option<ImpactFreshnessCase> {
+        let next = s
+        match a {
+            .Delay(age) => next.age = age
+            .Failure => next.failed = !s.failed
+            .Restart => next.restart = !s.restart
+            .Hold => next.hold = !s.hold
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ImpactFreshnessCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_impact_freshness(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ImpactFreshness",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: expiry, resumption and fresh recovery separate queue evidence from timer work" {
+    let spec = verify.spec<ImpactFreshnessModel,ImpactFreshnessCase,ImpactFreshnessStep>(ImpactFreshnessModel {})
+    let run = spec.try_explore(.{ name:"ImpactFreshness",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 144
+}

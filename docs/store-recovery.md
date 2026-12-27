@@ -64,7 +64,7 @@ For a rehearsal with [Acme's first ticket](../README.md#try-a-private-local-data
 )
 ```
 
-Compare the [company lists](reference/organization.md#listauthorizedtenants) and account for any added or missing companies. For each company present in both copies, require `verification.chain_intact` to be `true` on both.
+Compare the [company lists](reference/organization.md#listauthorizedtenants) and account for any added or missing companies. For each company present in both copies, require `verification.chain_intact` to be `true` on both. If either copy denies an audit read, for example because the company is suspended, stop reconciliation and keep both copies unchanged.
 
 1. If the earlier `head_seq` is positive, set both `from_seq` and `to_seq` to that number in [ListAuditEntries](reference/evidence.md#listauditentries) on the later copy. Stop if the entry is missing or its `hash` differs from the earlier copy's last entry.
 2. On the later copy, omit `to_seq` and set `from_seq` to the earlier `head_seq` plus one (1 for an empty history). [Page through](reference.md#common-fields) the changes and compare affected records' IDs, versions and contents.
@@ -75,6 +75,6 @@ Two copies that accepted writes independently can have different tickets with th
 
 Verification establishes record consistency. It cannot tell whether a supplier acted after the backup. Keep delivery and change workers paused while reconciling outstanding order references, leases, acknowledgements, notifications and billing releases against independent records. A restored copy may predate a successful operation and its receipt. Rehearse recovery with synthetic destinations and a separate store. Only reconnect real integrations after an operator has resolved those differences.
 
-After reconciliation, set `OPENMSP_DB` for the service and every local worker to the selected copy's absolute path. Run `verify-store --expect` with that copy's recorded ID before the first write. [Readiness](runtime.md#check-readiness) can return 200 even when the database file is missing. If a client reports `reset required`, [reload its snapshot](sync.md#load-and-resume).
+After reconciliation, set `OPENMSP_DB` for the service and every local worker to the selected copy's absolute path. Run `verify-store --expect` with that copy's recorded ID before the first write. [Readiness](runtime.md#check-readiness) checks the provider record and returns 503 for a missing or unreadable store. If a client reports `reset required`, [reload its snapshot](sync.md#load-and-resume).
 
 For the underlying storage guarantees see [architecture](architecture.md#storage-protection). For checking a single company's history see [audit commands](reference/evidence.md#verifyauditchain).

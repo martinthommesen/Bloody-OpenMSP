@@ -19,10 +19,10 @@ test "a parent file blocks readiness without modifying it and a corrected path r
         assert store_probes(path,STORE_TEST_KEY,false)
         assert std.sys.Fs.read_text(parent)? == "unrelated file"
         std.sys.Fs.remove(parent)?
-        assert store_probes(path,STORE_TEST_KEY,true)
+        assert store_probes(path,STORE_TEST_KEY,false)
         assert !std.sys.Fs.exists(parent)?
         std.sys.Fs.create_dir_mode(parent,448)?
-        assert store_probes(path,STORE_TEST_KEY,true)
+        assert store_probes(path,STORE_TEST_KEY,false)
         assert !std.sys.Fs.exists(path)?
         let _ = transport_fixture(path)?
         let before = stored_text(path,"_provider")?
@@ -69,10 +69,163 @@ test "readiness rejects invalid leaves and follows parent links to an authentica
             std.sys.in_dir(mut junction,dir.path())
             let _ = std.sys.Process.run(junction)?
         } else { std.sys.Fs.symlink(folder,via_dir)? }
-        assert store_probes("$via_dir/msp.db",STORE_TEST_KEY,true)
+        assert store_probes("$via_dir/msp.db",STORE_TEST_KEY,false)
         assert !std.sys.Fs.exists("$folder/msp.db")?
         let _ = transport_fixture("$folder/msp.db")?
         assert store_probes("$via_dir/msp.db",STORE_TEST_KEY,true)
         assert store_probes("$via_dir/msp.db",OTHER_TEST_KEY,false)
+    }
+}
+
+test "a missing store blocks probes and commands until explicit initialization" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp-absent")?
+        defer dir.close_quiet()
+        let path = dir.join("unavailable.db")?
+        let owner = Principal { actor:"tester",tenant:"*",role:.Owner }
+        assert store_probes(path,STORE_TEST_KEY,false)
+        assert (try run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})).is_err()
+        let input = parse(r#"{"slug":"west","display_name":"West"}"#)?
+        assert (try run_command(path,STORE_TEST_KEY,owner,.CreateTenant,input)).is_err()
+        assert !std.sys.Fs.exists(path)?
+        initialize_store(path,STORE_TEST_KEY)?
+        let status = store_status(path,STORE_TEST_KEY)?
+        assert status.ready && status.initialized && status.format == FORMAT
+        assert status.location_fingerprint == digest(std.path.resolve(path)?)
+        assert !std.json.encode(status).contains(path) && !std.json.encode(status).contains(STORE_TEST_KEY)
+        let before = std.sys.Fs.read(path)?
+        assert store_probes(path,STORE_TEST_KEY,true)
+        assert (try store_status(path,OTHER_TEST_KEY)).is_err()
+        assert (try initialize_store(path,STORE_TEST_KEY)).is_err()
+        assert (try initialize_store(path,OTHER_TEST_KEY)).is_err()
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "a provider directory cannot be substituted after loss and recovers from the original snapshot" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp-directory")?
+        defer dir.close_quiet()
+        let path = dir.join("directory.db")?
+        let s = transport_fixture(path)?
+        let original = std.sys.Fs.read(path)?
+        assert store_probes(path,s.secret,true)
+        {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("DELETE FROM tenants WHERE id='_provider'")?
+        }
+        let damaged = std.sys.Fs.read(path)?
+        assert store_probes(path,s.secret,false)
+        let owner = Principal { actor:"tester",tenant:"*",role:.Owner }
+        let input = parse(r#"{"slug":"west","display_name":"West"}"#)?
+        assert (try run_command(path,s.secret,owner,.CreateTenant,input)).is_err()
+        assert std.sys.Fs.read(path)? == damaged
+        std.sys.Fs.write(path,original)?
+        assert store_probes(path,s.secret,true)
+        assert test_owner(s,.GetTenant,Doc {})?.child("tenant").text("id") == "acme"
+    }
+}
+
+test "a running listener observes initialization, file loss and restoration on every request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp-restore")?
+        defer dir.close_quiet()
+        let path = dir.join("service.db")?
+        let original = dir.join("offline.db")?
+        let server = Server { path:path.clone(),secret:STORE_TEST_KEY,keys:Map.new() }
+        provide { Web(move server) } {
+            for _ in 0..2 {
+                let missing = http.call_req(http.TestReq.get("/readyz"))
+                assert missing.status == 503 && missing.header("cache-control") == .Some("no-store")
+                assert !std.sys.Fs.exists(path)?
+            }
+            initialize_store(path,STORE_TEST_KEY)?
+            let ok = http.call_req(http.TestReq.get("/readyz"))
+            assert ok.status == 200 && ok.header("cache-control") == .Some("no-store")
+            let snapshot = inspect_store(path,STORE_TEST_KEY,"")?
+            std.sys.Fs.rename(path,original)?
+            assert http.call_req(http.TestReq.get("/livez")).status == 200
+            assert http.call_req(http.TestReq.get("/readyz")).status == 503
+            assert (try store_status(path,STORE_TEST_KEY)).is_err()
+            assert !std.sys.Fs.exists(path)?
+            std.sys.Fs.rename(original,path)?
+            assert http.call_req(http.TestReq.get("/readyz")).status == 200
+            assert inspect_store(path,STORE_TEST_KEY,snapshot.snapshot_id)? == snapshot
+        }
+    }
+}
+
+test "initialization refuses a missing volume, existing files and leftover sidecars" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("msp-refusal")?
+        defer dir.close_quiet()
+        let parent = dir.join("missing")?
+        assert (try initialize_store("$parent/data.db",STORE_TEST_KEY)).is_err()
+        assert !std.sys.Fs.exists(parent)?
+        let path = dir.join("data.db")?
+        for suffix in ["-wal","-journal","-shm",""] {
+            let file = "$path$suffix"
+            std.sys.write_text(file,"")?
+            assert (try initialize_store(path,STORE_TEST_KEY)).is_err()
+            assert (try store_status(path,STORE_TEST_KEY)).is_err()
+            assert std.sys.Fs.read_text(file)?.is_empty()
+            if !suffix.is_empty() { assert !std.sys.Fs.exists(path)? }
+            std.sys.Fs.remove(file)?
+        }
+        assert (try initialize_store(path,"missing")).is_err()
+        assert !std.sys.Fs.exists(path)?
+    }
+}
+
+priv fn try_initialize(path: str,secret: str) -> bool needs { std.sys.Fs,std.sys.Random } {
+    (try initialize_store(path,secret)).is_ok()
+}
+
+test "only one initializer claims the filename and only that key opens the store" {
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("msp-claim")?
+        defer dir.close_quiet()
+        let path = dir.join("new.db")?
+        let (first,second) = scope {
+            let peer = fork { try_initialize(path,OTHER_TEST_KEY) }
+            let won = try_initialize(path,STORE_TEST_KEY)
+            (won,std.tasks.Task.join_ok<bool>(move peer))
+        }
+        assert first != second
+        let before = std.sys.Fs.read(path)?
+        assert store_probes(path,STORE_TEST_KEY,first) && store_probes(path,OTHER_TEST_KEY,second)
+        assert std.sys.Fs.read(path)? == before
+    }
+}
+
+test "the local store commands require an explicit absolute path and accept no extra arguments" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("msp-command")?
+        defer dir.close_quiet()
+        let path = dir.join("Dépôt 東京.db")?
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("OPENMSP_SECRET",STORE_TEST_KEY)
+            assert (try cli(["status"])).is_err()
+            std.sys.Env.Test.set("OPENMSP_DB","relative.db")
+            assert (try cli(["init-store"])).is_err()
+            std.sys.Env.Test.set("OPENMSP_DB",path)
+            for action in ["status","init-store"] {
+                let result = try cli([action.clone(),"extra"])
+                assert result is .Err(e) && e.status == 400
+            }
+            assert (try cli(["status"])).is_err()
+            assert !std.sys.Fs.exists(path)? && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert cli(["init-store"])? == 0
+            let made = parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert made.flag("initialized") && made.flag("ready") && made.text("format") == FORMAT
+            let before = std.sys.Fs.read(path)?
+            std.sys.Stdio.Capture.clear_stdout()
+            assert (try cli(["init-store"])).is_err()
+            assert cli(["status"])? == 0
+            let check = parse(std.sys.Stdio.Capture.stdout_text()?)?
+            assert check.flag("ready") && check.require("location_fingerprint")? == made.require("location_fingerprint")?
+            assert std.sys.Fs.read(path)? == before
+        }
     }
 }

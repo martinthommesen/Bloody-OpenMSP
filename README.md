@@ -31,7 +31,9 @@ Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts]
 
 ## Try a private local database
 
-In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create an encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
+In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
+
+**Existing installation?** Set `OPENMSP_DB` to the original absolute filename and supply the original `OPENMSP_SECRET` to every process. Run `./openmsp status` to [check readiness](docs/runtime.md#check-readiness). If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
 
 ```sh
 set -e
@@ -40,6 +42,8 @@ store=$(mktemp -d)
 OPENMSP_SECRET=$(./openmsp generate-key)
 export OPENMSP_SECRET
 export OPENMSP_DB="$store/openmsp.db"
+./openmsp init-store
+./openmsp status
 ./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}'
 ticket='{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
 ./openmsp call CreateWorkItem "$ticket"

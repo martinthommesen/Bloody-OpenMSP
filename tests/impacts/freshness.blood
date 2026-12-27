@@ -1,0 +1,122 @@
+namespace openmsp
+
+test "at expiry the impact desk follows current health without rewriting the last outage" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let _ = enroll_response(mut t,item)?
+    response_sample(mut t,item,false)?
+    let recorded = impact_row(mut t,item)?
+    assert recorded.text("status") == "OUTAGE"
+    t.now += 20
+    let before = std.json.encode(t.data)
+    assert map_status(mut t,item.service,0)?.text("status") == "UNKNOWN"
+    assert unchanged_map_error(mut t,"ReviewServiceImpact",impact_vote(recorded),409)
+    let queue = operator_queue(mut t,"ACTIVE")?
+    let rows = queue.read<Vec<Doc>>("items")?
+    assert rows.len() == 1 && rows[0].text("status") == "OUTAGE"
+    assert rows[0].text("health") == "UNKNOWN"
+    assert rows[0].num("as_of") == t.now && queue.num("as_of") == t.now
+    let detail = scoped_call(mut t,"GetServiceImpact",field("impact_id",recorded.text("id")))?
+    assert detail.child("current").text("health") == "UNKNOWN" && detail.child("current").num("as_of") == t.now
+    assert detail.child("impact").ordered() == recorded.ordered() && detail.items("events").len() == 1
+    assert std.json.encode(t.data) == before
+}
+
+test "a resumed timer counts the changed delivery once and keeps the original investigation after recovery" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let _ = enroll_response(mut t,item)?
+    response_sample(mut t,item,false)?
+    let initial = impact_row(mut t,item)?
+    let seq = t.seq()
+    let tick = run_deadlines(mut t,20)?
+    let counts = tick.child("service_impacts")
+    assert counts.num("changed") == 1 && counts.num("review") == 1
+    assert tick.num("journal_changes") == t.seq()-seq && tick.num("journal_changes") == 5
+    assert impact_inbox(mut t)?.len() == 1
+    assert tick.num("changes") == 1
+    assert counts.num("investigations") == 1
+    let snapshot = std.json.encode(t.data)
+    let repeat = run_deadlines(mut t,1)?
+    assert repeat.num("changes") == 0 && repeat.num("journal_changes") == 0
+    assert repeat.child("service_impacts").read<u64>("investigations")? == 0
+    assert repeat.child("service_impacts").num("review") == 1 && std.json.encode(t.data) == snapshot
+    response_sample(mut t,item,true)?
+    let restored = operator_queue(mut t,"RECOVERED")?.items("items")
+    assert restored.len() == 1 && restored[0].text("id") == initial.text("id")
+    assert restored[0].text("health") == "UNAFFECTED" && restored[0].text("status") == "RECOVERED"
+    let open = operator_queue(mut t,"UNASSIGNED")?.items("items")
+    assert open.len() == 1 && open[0].text("status") == "UNCERTAIN" && open[0].text("health") == "UNAFFECTED"
+    let history = scoped_call(mut t,"GetImpactInvestigation",field("investigation_id",open[0].require("id")?))?
+    assert history.child("current").text("health") == "UNAFFECTED" && history.child("current").num("as_of") == t.now
+    assert history.child("finding").child("proof").text("topology") == "UNKNOWN"
+    assert run_deadlines(mut t,0)?.child("service_impacts").num("review") == 0 && verify_journal(t).flag("chain_intact")
+}
+
+test "rerouting and suspension keep the original finding readable after recovery" {
+    let t = trial_tx()
+    let item = response_setup(mut t)?
+    let _ = enroll_response(mut t,item)?
+    let _ = assess_response(mut t)?
+    let original = impact_row(mut t,item)?
+    let review = impact_inbox(mut t)?[0].require("id")?
+    response_sample(mut t,item,true)?
+    let saved = impact_row(mut t,item)?
+    assert saved.text("status") == "RECOVERED"
+    let monitor = map_monitor(mut t,item.site,"alternate")?
+    let resource = map_resource(mut t,item.site,"alternate-link",monitor)?
+    t.now += 1
+    let _ = monitor_sample(mut t,monitor,"DECLARED",false)?
+    let change = map_edit(item.service)?
+    map_links(mut change,[resource],1)?
+    let _ = scoped_call(mut t,"UpdateServiceDelivery",change)?
+    for suspended in [false,true] {
+        if suspended { map_suspend(mut t,item.site,true)? }
+        let before = std.json.encode(t.data)
+        let health = if suspended { "UNKNOWN" } else { "FAILED" }
+        let page = operator_queue(mut t,"RECOVERED")?.items("items")
+        assert page.len() == 1 && page[0].text("health") == health && page[0].text("status") == "RECOVERED"
+        let episode = scoped_call(mut t,"GetServiceImpact",field("impact_id",saved.text("id")))?
+        let detail = scoped_call(mut t,"GetImpactInvestigation",field("investigation_id",review))?
+        assert episode.child("current").text("health") == health && detail.child("current").text("health") == health
+        assert episode.child("impact").ordered() == saved.ordered() && detail.child("finding").ordered() == original.ordered()
+        assert std.json.encode(t.data) == before
+    }
+}
+
+test "the timers-only worker distinguishes new investigations, pending reviews and every journal entry" {
+    for open_case in [false,true] {
+        provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,
+            std.sim.SimTapeStore,std.sim.SimRandom,TestWorkerKeys,SyntheticProvider } {
+            std.sim.TapeCtrl.seed(711)
+            std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+            let s = office_server()?
+            let t = trial_tx()
+            t.secret = s.secret.clone()
+            let d = supported_delivery(mut t)?
+            let configuration = action_configuration(d.item)
+            let policy = configuration.child("policy")
+            policy.toggle("create_cases",open_case)
+            configuration.put("policy",policy)
+            let _ = apply_reviewed_policy(mut t,configuration)?
+            response_sample(mut t,d.item,false)?
+            save_office_company(s,t)?
+            let profile = WorkerProfile { tenant_id:"acme",actor:"timers",orders:false,actions:false,timers:true }
+            let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile }
+            std.sim.ClockCtrl.advance(20000000000)
+            let first = parse(std.json.encode(run_cycle(worker)?))?
+            let open = test_owner(s,.ListImpactInvestigations,field("state","OPEN"))?
+            assert open.items("investigations").len() == 1
+            let entries = open.child("consistency").read<u64>("jetstream_seq")?-t.seq()
+            // An active case can also advance its independent contractual clocks.
+            assert if open_case { entries > 7 } else { entries == 7 }
+            let retry = parse(std.json.encode(run_cycle(worker)?))?
+            assert test_owner(s,.ListImpactInvestigations,field("state","OPEN"))?.ordered() == open.ordered()
+            assert first.num("timer_changes") == 1 && first.num("impact_changes") == 1
+            assert first.num("impact_investigations") == 1 && first.num("timer_journal_changes") == entries
+            assert first.num("impact_reviews_pending") == 1 && retry.num("impact_reviews_pending") == 1
+            assert retry.read<u64>("timer_changes")? == 0 && retry.read<u64>("impact_investigations")? == 0
+            assert retry.read<u64>("timer_journal_changes")? == 0 && retry.read<u64>("impact_changes")? == 0
+        }
+    }
+}

@@ -17,6 +17,7 @@ This is a local, read-only exercise. Use generated identifiers only. Keep real e
   trap 'rm -f "$OPENMSP_DB" && rmdir "$store"' EXIT
   OPENMSP_SECRET=$(./openmsp generate-key)
   export OPENMSP_SECRET
+  ./openmsp init-store >/dev/null
   ./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}' >/dev/null
   ./openmsp call UpsertTeam '{"tenant_id":"acme","slug":"helpdesk","display_name":"Help desk"}' >/dev/null
 

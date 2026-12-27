@@ -4,7 +4,8 @@ The [current build](../kernel/encryption.blood) reads and writes `openmsp/v24/ae
 
 | What you need | Safe next step |
 | --- | --- |
-| A disposable store for development | Select an unused path and generate a fresh key. Follow the [Bash](../README.md#try-a-private-local-database) or [PowerShell](development.md#try-a-private-store-in-powershell) example. |
+| A disposable store for development | Select an unused absolute filename in a private directory, generate a fresh key and run `init-store` once. Follow the [Bash](../README.md#try-a-private-local-database) or [PowerShell](development.md#try-a-private-store-in-powershell) example. |
+| An existing v24 installation | Supply the original absolute path and key to each process. Run [`status`](runtime.md#check-readiness) before starting work. Skip initialization. |
 | A copy of an existing store | Keep the matching executable and original key. [Check the copy](store-recovery.md) against the snapshot ID recorded at backup. |
 | A store that reports an unsupported format | Stop. Preserve the file, record the build that created it and keep its key separately. Open the preserved copy only with its matching build. Use a separate store for the new build. |
 
