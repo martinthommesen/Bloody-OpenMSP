@@ -128,4 +128,12 @@ The delay is the base multiplied by the square of the attempt number, capped at 
 - A single cycle exits 2 on a skipped destination, failed poll, failed tool or blocked order, 1 on a command or configuration error, otherwise 0. A cycle can succeed while reporting a deferred event or an order or action needing review. Monitor counters as well as exit status.
 - [Opening each worker transaction](architecture.md#from-caller-to-commit) has a separate wait budget. Configure it in [the local worker profile](#wait-for-other-writers). A persistent worker logs `store_busy` and tries the next cycle. With `--once`, that fault returns 1. Before repeating external work, check the last recorded delivery, claim or receipt. Other fatal errors require a restart.
 
-Trace the [loop](../worker/runner.blood), [profile](../worker/profile.blood), [route checks](../domains/destinations.blood), [channel](../worker/channel.blood) and [delivery transitions](../domains/deliveries.blood). The [network test](../tests/worker/network.blood) runs a disposable receiver over the actual mutually authenticated channel.
+## Trace a worker cycle
+
+Start at [run_cycle](../worker/runner.blood). The [profile](../worker/profile.blood) selects the [peers](../worker/peers/bindings.blood). The [route checks](../domains/destinations.blood) decide which configured destinations are eligible.
+
+- **Collect a reading.** The [polling round](../worker/feeds/round.blood) chooses the next queue. A [feed request](../worker/feeds/read.blood) binds the reservation to the configured peer. Follow [parallel reads](../worker/feeds/parallel.blood) for a monitor sweep.
+- **Call a tool.** The [dispatcher](../worker/actions.blood) owns the lease. The [MCP client](../worker/mcp/client.blood) checks the binding and sends the prepared call.
+- **Send an order or event.** The [sender](../worker/delivery.blood) interprets the provider response. The [delivery rules](../domains/deliveries.blood) decide when an event can be retried.
+
+The [channel](../worker/peers/channel.blood) sends requests. Only the coordinator uses [local commands](../worker/local/commands.blood) to claim work or record a result. The [network test](../tests/worker/network.blood) runs a disposable receiver over the mutually authenticated channel.

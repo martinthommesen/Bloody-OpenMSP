@@ -26,6 +26,7 @@ Use the same approach for other changes. Put the decision where both callers can
 | --- | --- |
 | Connect the executable, listeners or browser | [CLI](../main.blood) and [gateway](../gateway/). Adapters never call the workspace or executable. |
 | Call OpenMSP as a user or scheduled worker | [Workspace](../workspace/) and [worker](../worker/) call [adapters](../adapters/). Neither imports the other. |
+| Connect a worker to a peer | The [scheduler](../worker/runner.blood) owns leases and [local commands](../worker/local/commands.blood). [Peer configuration and credentials](../worker/peers/) and the [MCP client](../worker/mcp/) cannot call the scheduler or database directly. |
 | Open a store, load a snapshot or commit | [Database](../adapters/database/transactions.blood) owns [opening and contention](../adapters/database/open.blood) and [partition reads and writes](../adapters/database/partitions.blood). It passes the caller and snapshot to the application for authorization. Keep HTTP resource definitions in the integration code. |
 | Read the wall clock or named time zones | [Clock inputs](../adapters/clock/inputs.blood) supply the snapshot time and calendar data. [Windows](../adapters/clock/portable.blood) reads the packaged archive. |
 | Coordinate several domains or replay a command | [Application](../application/) orchestrates [domains](../domains/) on the transaction supplied by the adapter. Domains use the [kernel](../kernel/) and pure [transport policy](../transport/policy/). |
@@ -40,7 +41,7 @@ blood run .agents/skills/review-architecture/layers.blood
 
 The check reads `blood map --deps --limit 40000 --json`. A failure such as `domains/deliveries -> transport (2)` identifies the caller directory, the dependency and the number of references. Follow the symbols with `blood show --callers`. A new top-level directory needs a layer decision. Nested directories normally inherit their parent's rules. A missing, truncated or unrecognized map fails the check.
 
-The [model](../.agents/skills/review-architecture/layers_model.blood) checks 450 states and 13,950 transitions across 15 caller and target groups, including package dependencies, with both path separators. It rejects upward and cyclic calls between groups. The map cannot tell who owns a JSON field, whether two modules within a group belong together or which implementation an effect will use. Review these separately.
+The [model](../.agents/skills/review-architecture/layers_model.blood) checks 512 states and 16,896 transitions across 16 caller and target groups, including package dependencies, with both path separators. It rejects upward and cyclic calls between groups. The map cannot tell who owns a JSON field, whether two modules within a group belong together or which implementation an effect will use. Review these separately.
 
 ## Which records move together?
 
