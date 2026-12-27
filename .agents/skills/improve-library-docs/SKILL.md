@@ -5,7 +5,7 @@ description: "Write or reorganize technical documentation, runnable examples and
 
 # Improve library documentation
 
-Verify commands in a fresh Blood worktree. Describe the caller-visible contract, effects, errors, state invariants and limits of the local implementation. Use synthetic examples.
+Verify commands in a fresh Blood worktree. Follow [the guide checks](../../../docs/development.md#verify-a-guide) for local links, examples and model references. Describe the caller-visible contract, effects, errors, state invariants and limits of the local implementation. Use synthetic examples.
 
 Help readers get to working code, understand the concepts, perform tasks and look up contracts. Scope the work to the requested library, version, audience and pages. Preserve the site's established structure when it serves these purposes. For an audit, present findings in Codex chat. Modify documentation, automation or publishing settings only within the user's requested scope.
 

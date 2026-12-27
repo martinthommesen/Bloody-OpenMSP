@@ -4,7 +4,7 @@
 
 Every agent must thoroughly understand Blood **before working on this repository or reviewing any change**, including automated PR reviews and security reviews. Start here even if the change looks familiar. Blood is pre-alpha. Verify language and library behavior against the pinned release, especially when reasoning from experience with other languages.
 
-1. Follow [toolchain selection](docs/toolchain.md) for shared machines and CI. Check [package.blood](package.blood), [package.lock](package.lock) and `blood --version`. Read the [Blood skill for v0.0.23](https://github.com/anomalyco/blood/blob/v0.0.23/skills/blood/SKILL.md) and its language, traps and errors references. The installed toolchain also ships them under `share/skill/`.
+1. Select [the toolchain for your host](docs/development.md). For shared Linux machines and CI, follow the [private installation procedure](docs/toolchain.md). Check [package.blood](package.blood), [package.lock](package.lock) and `blood --version`. Read the [Blood skill for v0.0.23](https://github.com/anomalyco/blood/blob/v0.0.23/skills/blood/SKILL.md) and its language, traps and errors references. The installed toolchain also ships them under `share/skill/`.
 2. Study `blood guide language`, `ownership`, `effects`, `traps` and `testing` with `blood guide <topic>`. Read the relevant package source at the locked commit. For changes involving tasks, host access or binary data, also study `concurrency`, `packages`, `ffi` or `bytes` as appropriate.
 3. Before proposing a change or finding, be able to explain which values are owned, borrowed, moved or cloned, which capabilities are provided, and what each failure path drops, rolls back or propagates. Resolve uncertainty with `blood show`, a focused test or a small isolated Blood program. If the compiler is unavailable, use the pinned sources and clearly identify unverified claims.
 
@@ -44,11 +44,11 @@ Use GitHub Issues for this project. Consult the [domain vocabulary](docs/agents/
 
 - Exercise production behavior with Blood `test` blocks. Use `std.Tape` for generated cases and retain replay information for failures. Include rejection and unchanged-state assertions.
 - Cover each change with Blood's [verify](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/verify) library. Model reachable states and legal actions, including rejection, retry and recovery. Check pure functions over a finite input model. For effects, check the typed protocol and exercise the real adapter in native tests. Bind models to production transitions or check implementation conformance.
-- Require a nonempty exhaustive `Proved` result for the declared finite scope. Record bounds and the invariant. `Bounded`, `Sampled` and `Unknown` do not establish that proof. A model covers only its declared state space. Shell, browser and external tests can add evidence but cannot replace the Blood gates.
+- Require a nonempty exhaustive `Proved` result for the declared finite scope. Record the bounds, invariant and exclusions in the [verification guide](docs/verification.md#adding-a-state-check). `Bounded`, `Sampled` and `Unknown` do not establish that proof. A model covers only its declared state space. Shell, browser and external tests can add evidence but cannot replace the Blood gates.
 
 ## Find the behavior
 
-Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command. Use the [command reference](docs/reference.md), [extension guide](docs/commands.md) and `./openmsp methods --json` to find its route and access requirements. When a command changes, update its reference entry and verify the behavior against the handler. The [registry check](tests/state/reference.blood) enforces the names and route metadata.
+Read [the local execution model](docs/architecture.md) and [security guidance](SECURITY.md). Start with a user-visible command. Use the [command reference](docs/reference.md), [extension guide](docs/commands.md) and `./openmsp methods --json` (`.\openmsp.exe methods --json` in PowerShell) to find its route and access requirements. When a command changes, update its reference entry and verify the behavior against the handler. The [registry check](tests/state/reference.blood) enforces the names and route metadata.
 
 | Question | Start here |
 | --- | --- |
@@ -76,17 +76,13 @@ Use `blood map --outline --sig domains/work.blood` and `blood show --callers ope
 
 Keep policy in Blood domain code, effects at adapters and shared invariants in the kernel. Coordinate domain calls in the [application layer](docs/adr/0004-command-orchestration.md). When adding a domain, decide how both new commands and saved replies reach it. Give each rule one owner. Make real variation points extensible through typed interfaces and validated configuration with documented defaults. Keep tenant separation and verification mandatory. Narrow `needs` and `fails` to the effects actually used. Keep contract, callers, tests and operational documentation in the same change. Explain how to select a fresh store after incompatible persistence changes. Never silently reset a store.
 
-Use the [contributor guide](docs/development.md) for Linux, macOS and Windows prerequisites, shell syntax and output paths. Keep LF line endings. Check all three native CI jobs for platform changes. Run the affected tests first, then the complete gates from the package root.
+Use the [contributor guide](docs/development.md) for Linux, macOS and Windows prerequisites, shell syntax and output paths. Keep LF line endings. Check all three native CI jobs for platform changes. Run the affected tests first. From the checkout root, use the [Blood check runner](.agents/skills/check.blood) to verify both packages in Bash, Zsh or PowerShell.
 
 ```sh
-blood check
-blood test tests/state --engine native
-blood test
-blood lint
-blood build --dev -o /tmp/openmsp-check
+blood run .agents/skills/check.blood
 ```
 
-The [skill tools](.agents/skills/package.blood) form a separate Blood package. For any skill code change, run `blood pkg fetch`, `blood check`, `blood lint`, `blood test --engine native` and `blood build --dev -o /tmp/workflows` from `.agents/skills`. Keep every executable skill resource in Blood. Test with synthetic input and offline providers.
+The runner checks types, lints, tests and builds both the application and [skill tools](.agents/skills/package.blood). It runs `tests/state` with the native engine and lets Blood select the engine for the full suite. Use the [shorter selections](docs/development.md#build-and-test) to isolate a failure. Keep every executable skill resource in Blood. Test with synthetic input and offline providers.
 
 After editing Markdown, [verify local links and JSON examples](docs/development.md#verify-a-guide). Check that a reader can reach the new or revised task from the README.
 
