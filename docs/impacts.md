@@ -43,6 +43,8 @@ Operators and administrators can list impacts by site, service or status and use
 
 Review an active finding with [ReviewServiceImpact](reference/impacts.md#reviewserviceimpact). Record the current impact version, disposition, reason and reference to the supporting record. A disposition such as `REPORTED_TO_SUPPLIER` records what the operator did. It sends no message and cannot turn uncertain evidence into a confirmed failure. A changed cause or status clears the active disposition and keeps the original in history. Reassessing identical evidence adds no duplicate event.
 
+**Reduced backup** means the service still runs with less redundancy than planned. **Uncertain** means the evidence cannot establish the service state. Both can show **Impact review required** under **Customer response**. Open **Review decisions and permissions** to see the service state and permissions recorded at each assessment. Neither finding authorizes a new case or notice.
+
 The `review` count includes unreviewed uncertain and reduced-redundancy impacts. The list reports the last recorded transition. Use `EvaluateServiceMap` for the current observation times. An impact by itself grants no right to contact a customer, open a case or run a change.
 
 ## Follow an investigation to a conclusion
