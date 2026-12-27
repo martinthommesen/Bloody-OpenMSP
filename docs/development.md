@@ -176,6 +176,8 @@ On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe de
 
 ## Choose tests while editing
 
+To run a test file from either package, use the [active file task or its terminal command](editors.md#run-tests-for-the-file-youre-editing).
+
 Work from the application root in Bash or PowerShell. After a fresh checkout, run `blood pkg fetch` and `blood check` once. To change [order dispatch](../domains/orders/decision.blood), start with [its state model](../tests/state/orders/decision.blood).
 
 ```sh
