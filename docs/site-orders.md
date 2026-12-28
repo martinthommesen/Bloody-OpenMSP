@@ -53,6 +53,23 @@ Approval checks that the buyer can still order, the offer is available, the pric
 
 Include a [visible explanation](actions.md#reasons-and-independent-evidence) of at most 750 UTF-8 bytes when replacing a request, approving or declining it, or cancelling the order. A rejected explanation leaves the request and its terms unchanged.
 
+## Find orders for one offer edition
+
+Open a saved order with [GetSiteOrder](reference/site-orders.md#getsiteorder). Copy its `site_id`, `offering_id` and `offering_version` into [ListSiteOrders](reference/site-orders.md#listsiteorders). The separate `order.version` tracks changes to the purchase itself.
+
+```json
+{
+  "site_id": "SITE",
+  "offering_id": "OFFER",
+  "offering_version": 1,
+  "page": {"page_size": 1}
+}
+```
+
+Suppose one buyer completed an order for edition 1 and another buyer still awaits approval for that edition. Site staff see two matches. Repeat the request with `page.next_page_token` copied into `page.page_token` to read the second order. A buyer with only `VIEW` and `ORDER` sees one match. Publishing or withdrawing edition 2 leaves both edition 1 purchases and their original terms in place.
+
+For a completed order, send its `site_id` and its `id` as `site_order_id` to [ListServiceActivations](reference/service-activation.md#listserviceactivations). Match each purchased `item_code` to the signed assignment in `accepted.items`. A pending change appears separately in `proposal.items`. Use the signed `service_id` and `site_id` with [GetServiceDelivery](reference/service-map.md#getservicedelivery) to inspect the current delivery.
+
 ## When an offer changes before approval
 
 The original quote stays on the pending order. The reviewer can reject it and the buyer can cancel it without accepting a revised price. As the buyer, read `GetSiteOrder` again and check `recovery`.

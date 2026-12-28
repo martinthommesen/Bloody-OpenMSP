@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EditionQuery { All, First, Second, SameName, Unknown, Incomplete }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct EditionSearch {
+    priv query: EditionQuery = .All
+    priv buyer: bool = false
+    priv pending: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum EditionSearchStep { Reader, Status, Select(EditionQuery) }
+
+priv struct EditionSearchModel {
+    priv snapshot: Tx
+    priv site: str
+    priv offer: str
+    priv other: str
+    priv same_name: str
+    priv peer: str
+    priv cancelled: str
+    priv latest: str
+}
+
+priv fn edition_search_case(m: EditionSearchModel,s: EditionSearch) -> bool fails { Fault } {
+    let t = m.snapshot.clone()
+    t.who = site_principal(if s.buyer { "buyer" } else { "manager" })
+    let q = field("site_id",m.site)
+    if s.pending { q.set("status","PENDING_APPROVAL") }
+    if s.query != .All {
+        q.set("offering_id",if s.query == .SameName { m.other } else { m.offer })
+        if s.query == .Incomplete { return commerce_rejection(mut t,"ListSiteOrders",q,400) }
+        q.number("offering_version",match s.query { .Second => 2, .Unknown => std.u64.MAX, _ => 1 })
+    }
+    let expected: Vec<str> = []
+    if !s.buyer && (s.query is .All | .SameName) { expected.push(m.same_name.clone()) }
+    if s.query is .All | .First {
+        if !s.buyer { expected.push(m.peer.clone()) }
+        if !s.pending { expected.push(m.cancelled.clone()) }
+    }
+    if s.query is .All | .Second { expected.push(m.latest.clone()) }
+    let result = scoped_call(mut t,"ListSiteOrders",q)?
+    let rows = result.read<Vec<Doc>>("orders")?
+    if result.child("page").read<u64>("total_count")? != expected.len() || rows.len() != expected.len() { return false }
+    for i in 0..rows.len() {
+        if rows[i].text("id") != expected[i] || rows[i].has("price") == s.buyer { return false }
+    }
+    std.json.encode(t.data) == std.json.encode(m.snapshot.data) && std.json.encode(t.directory) == std.json.encode(m.snapshot.directory)
+}
+
+impl verify.Named<EditionSearchStep> for EditionSearchModel {
+    fn action_name(_m: Self,a: EditionSearchStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<EditionSearch,EditionSearchStep> for EditionSearchModel {
+    fn init(_m: Self,mut out: Vec<EditionSearch>) { out.push(EditionSearch {}) }
+    fn actions(_m: Self,_s: EditionSearch,mut out: Vec<EditionSearchStep>) {
+        out.push(.Reader)
+        out.push(.Status)
+        for query in EditionQuery.values() { out.push(.Select(query)) }
+    }
+    fn step(_m: Self,s: EditionSearch,a: EditionSearchStep) -> Option<EditionSearch> {
+        let next = s
+        match a {
+            .Reader => next.buyer = !s.buyer
+            .Status => next.pending = !s.pending
+            .Select(query) => next.query = query
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: EditionSearch,mut errors: Vec<verify.FailureId>) {
+        if !(edition_search_case(m,s) ?? false) { errors.push(verify.FailureId.invariant("EditionSearch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: exact offer editions intersect current reader and order status without changing the store" {
+    let t = finance_tx()
+    let owner = t.who.clone()
+    let shop = storefront(mut t)?
+    let first = storefront_publish(mut t,shop)?
+    let twin = shop.proposal.clone()
+    twin.set("code","another-office")
+    let other = apply_reviewed_offering(mut t,twin)?.read<Doc>("offering")?
+    let same_name = scoped_call(mut t,"PlaceSiteOrder",storefront_request(other)?)?.child("order").require("id")?
+    let request = storefront_request(first)?
+    request.set("idempotency_key","peer-purchase")
+    let peer = scoped_call(mut t,"PlaceSiteOrder",request)?.child("order").require("id")?
+    t.who = site_principal("buyer")
+    let order = scoped_call(mut t,"PlaceSiteOrder",storefront_request(first)?)?.child("order")
+    let cancelled = scoped_call(mut t,"CancelSiteOrder",storefront_cancel(order)?)?.child("order").require("id")?
+    t.who = owner
+    let edit = site_offer_edit(first)?
+    edit.set("name","Updated office")
+    let next = apply_reviewed_offering(mut t,edit)?.read<Doc>("offering")?
+    t.who = site_principal("buyer")
+    let revised = storefront_request(next)?
+    revised.set("idempotency_key","latest-purchase")
+    let latest = scoped_call(mut t,"PlaceSiteOrder",revised)?.child("order").require("id")?
+    let model = EditionSearchModel {
+        snapshot:t,site:shop.site,offer:first.require("id")?,other:other.require("id")?,
+        same_name,peer,cancelled,latest
+    }
+    let spec = verify.spec<EditionSearchModel,EditionSearch,EditionSearchStep>(move model)
+    let run = spec.try_explore(.{ name:"EditionSearch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}
