@@ -14,6 +14,8 @@ Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout
 
 If you already set up this computer, [reuse the installation](#use-an-existing-installation) or [choose a focused test](#choose-tests-while-editing).
 
+For the frontend migration, [compare the Blood Web requester views](blood-web.md) on the synthetic demo.
+
 For a new installation, start in a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
 
 ## macOS
