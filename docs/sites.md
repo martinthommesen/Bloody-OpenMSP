@@ -32,7 +32,7 @@ Use an owner or company administrator. Send [RegisterSite](reference/organizatio
 }
 ```
 
-Use `site.id` in other commands. `UpdateSite` requires the current `expected_version`. Replace all associations with `department_ids` containing up to 256 distinct department IDs. Use an empty array to clear the associations. A department cannot be removed until all site links are gone. Site codes and owners are fixed. Suspend a site with `status` set to `SUSPENDED` and a short `reason`. Restore it with `ACTIVE` and another reason.
+For each new [UpdateSite](reference/organization.md#updatesite) request, send `site.id` as `site_id`, the current `site.version` as `expected_version` and a fresh `idempotency_key`. To [retry the same update](commands.md#retry-a-command), reuse the original key and request body. Replace all associations with `department_ids` containing up to 256 distinct department IDs. Use an empty array to clear the associations. A department cannot be removed until all site links are gone. Site codes and owners are fixed. Suspend a site with `status` set to `SUSPENDED` and a short `reason`. Restore it with `ACTIVE` and another reason.
 
 ## Give a customer access
 
