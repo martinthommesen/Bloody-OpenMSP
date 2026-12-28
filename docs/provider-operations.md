@@ -6,7 +6,9 @@ Open **Organizations → Service operations** as a provider owner. Start with fa
 
 Search by name or ID. Select a company group to see its direct members. Select **Independent companies** for companies with no group. A group grants no access. For a long list, enter part of the group name or code and choose **Find options** before setting the filters. An existing selection outside this search stays selected. Each group in [Structure](administration.md#explore-a-reporting-line) also links to its direct members in operations.
 
-The directory selects active companies, applies filters, orders by company ID and returns up to eight at a time. Within that page, companies with service failures come first, followed by breached commitments, unconfirmed actions or unresolved orders. **Next** can contain another urgent case. Use search or check every page before drawing conclusions about the portfolio.
+The directory selects active companies, applies filters, orders by company ID and returns up to eight at a time. Within that page, companies with service failures come first, followed by breached commitments, unconfirmed actions or unresolved orders.
+
+Read the coverage above the filters before triaging the list. **Checked** counts reports available on this page, including reports with unknown service health. **Reports unavailable** counts companies shown without a report. **Outside this page** counts matching companies on both earlier and later pages. With nine matches and one unavailable report on the first page, seven reports are checked and one company is outside the page. The last page shows one company and leaves eight outside. Use **Previous**, **Next** or a narrower filter to check for other urgent work.
 
 Every company has its own observation time and authorization check. A name can remain visible in the directory while a suspension or missing temporary elevation prevents a read. An unavailable row has no operational counts. Refresh after an access change or when a deadline is near.
 
