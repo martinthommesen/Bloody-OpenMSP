@@ -1,0 +1,134 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReviewedEventModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReviewedEventCase {
+    Exact, Later, Changed, Unobserved, Empty, Missing, OtherSite, Duplicate, Foreign,
+    OtherRecord, OtherBinding, BadStamp, ReversedClock, MissingEvidence, Orphan, WrongLiveSite
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReviewedEventState {
+    priv example: ReviewedEventCase = .Exact
+    priv reload: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReviewedEventStep { Choose(ReviewedEventCase), Reload }
+
+impl verify.Named<ReviewedEventStep> for ReviewedEventModel {
+    fn action_name(_m: Self,a: ReviewedEventStep) -> str { std.text.show(a) }
+}
+
+priv fn reviewed_event_sample(count: u64) -> ReadinessEvidence {
+    let bindings = SupportBindings {
+        site_id:"dock",location:"west",team_id:"operations",runbook:ServiceRevision { id:"book",version:1 }
+    }
+    let sample = ReadinessEvidence { bindings,checked_at:100,team_version:1,responders:1 }
+    for i in 0..count {
+        sample.bindings.installations.push(compared_binding("source-$i"))
+        sample.observations.push(compared_sample("source-$i",1,90))
+    }
+    sample
+}
+
+priv fn reviewed_event_record(sample: ReadinessEvidence,version: u64) -> Doc {
+    let row = field("site_id","dock")
+    row.set("tenant_id","acme")
+    row.set("id","dock")
+    row.number("version",version)
+    row.set("updated_at",stamp(sample.checked_at))
+    row.set("binding_stamp",binding_stamp(sample))
+    row
+}
+
+priv fn reviewed_event(row: Doc,sample: ReadinessEvidence) -> Doc {
+    let event = field("record",row)
+    event.set("tenant_id","acme")
+    event.set("site_id","dock")
+    event.number("version",1)
+    event.put("evidence",sample)
+    event
+}
+
+/// An older event always has top-level version 1. It must never substitute
+/// for the requested nested revision 2, including after a partition reload.
+priv fn reviewed_event_agrees(s: ReviewedEventState) -> bool {
+    let data = Partition {}
+    let saved = reviewed_event_sample(if s.example == .Empty { 0 } else { 1 })
+    let live = saved.clone()
+    let row = reviewed_event_record(saved,2)
+    let event = reviewed_event(row,saved)
+    let older = reviewed_event(reviewed_event_record(saved,1),saved)
+    data.rows.insert("onboarding_event/old",older)
+    let expected = "COMPLETE"
+    match s.example {
+        .Exact | .Empty => {}
+        .Later | .Changed => {
+            live.observations[0] = compared_sample("source-0",2,95,NEXT_POLL_CODE)
+            if s.example == .Changed { live.bindings.installations[0].evidence_revision = 2 }
+        }
+        .Unobserved => {
+            live.observations = []
+            live.bindings.installations[0].evidence_revision = 0
+        }
+        .Missing => expected = "UNAVAILABLE"
+        .OtherSite => { event.set("site_id","east"); expected = "UNAVAILABLE" }
+        .Duplicate => { data.rows.insert("onboarding_event/duplicate",event.clone()); expected = "INCONSISTENT" }
+        .Foreign => { event.set("tenant_id","other"); expected = "INCONSISTENT" }
+        .OtherRecord => { row.set("prepared_by","other"); expected = "INCONSISTENT" }
+        .OtherBinding => { saved.bindings.site_id = "east"; event.put("evidence",saved); expected = "INCONSISTENT" }
+        .BadStamp => {
+            saved.bindings.team_id = "changed"
+            event.put("evidence",saved)
+            expected = "INCONSISTENT"
+        }
+        .ReversedClock => { live.checked_at = 99; expected = "CLOCK_CONFLICT" }
+        .MissingEvidence => { event.remove("evidence"); expected = "INCONSISTENT" }
+        .Orphan => { live.observations[0].source_id = "elsewhere"; expected = "INCONSISTENT" }
+        .WrongLiveSite => { live.bindings.site_id = "east"; expected = "INCONSISTENT" }
+    }
+    if s.example != .Missing { data.rows.insert("onboarding_event/current",event) }
+    if s.reload { data = std.json.decode<Partition>(std.json.encode(data)) ?? return false }
+    let before = std.json.encode(data)
+    let response = field("comparison",installation_review(data,"acme","dock",row,live)).child("comparison")
+    if response.text("state") != expected || before != std.json.encode(data) { return false }
+    if expected != "COMPLETE" { return response.fields.len() == 1 }
+    if response.num("recorded_version") != 2 || !response.has("rows") { return false }
+    let rows = response.read<Vec<Doc>>("rows") ?? return false
+    if s.example == .Empty { return rows.is_empty() }
+    if rows.len() != 1 || rows[0].text("source_id") != "source-0" { return false }
+    let binding = if s.example == .Unobserved { "UNRESOLVED" } else if s.example == .Changed { "CHANGED" } else { "SAME" }
+    let poll = if s.example == .Unobserved { "RECORDED_ONLY" } else if s.example == .Exact { "SAME" } else { "LATER" }
+    rows[0].text("binding") == binding && rows[0].text("observation") == poll
+}
+
+impl verify.Model<ReviewedEventState,ReviewedEventStep> for ReviewedEventModel {
+    fn init(_m: Self,mut out: Vec<ReviewedEventState>) { out.push(ReviewedEventState {}) }
+    fn actions(_m: Self,_s: ReviewedEventState,mut out: Vec<ReviewedEventStep>) {
+        for example in ReviewedEventCase.values() { out.push(.Choose(example)) }
+        out.push(.Reload)
+    }
+    fn step(_m: Self,s: ReviewedEventState,a: ReviewedEventStep) -> Option<ReviewedEventState> {
+        let next = s
+        match a {
+            .Choose(example) => next.example = example
+            .Reload => next.reload = !s.reload
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReviewedEventState,mut errors: Vec<verify.FailureId>) {
+        if !reviewed_event_agrees(s) {
+            errors.push(verify.FailureId.invariant("ReviewedEvent",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the exact unambiguous onboarding event can supply an installation comparison" {
+    let spec = verify.spec<ReviewedEventModel,ReviewedEventState,ReviewedEventStep>(ReviewedEventModel {})
+    let run = spec.try_explore(.{name:"ReviewedEvent",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 544
+}
