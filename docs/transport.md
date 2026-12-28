@@ -58,7 +58,9 @@ Create a private gateway profile like `gateway.json`. Bind to an address on your
 }
 ```
 
-Use the [private database setup](../README.md#try-a-private-local-database) to configure `OPENMSP_SECRET`, `OPENMSP_DB`, a tenant and `OPENMSP_KEYS`. Run `./openmsp gateway gateway.json`. A misconfigured local name, key or profile fails before listening. The server name and port establish the exact HTTPS origin used by browser forms. Trust one client DNS identity per gateway. Restart to load new settings or revoke credentials. A restart also invalidates browser sessions.
+Use the [private database setup](../README.md#try-a-private-local-database) to configure `OPENMSP_SECRET`, `OPENMSP_DB`, a tenant and `OPENMSP_KEYS`. Run `./openmsp gateway gateway.json`. The gateway checks the profile, server name and local TLS identity before it listens. The server name and port establish the exact HTTPS origin used by browser forms. Trust one client DNS identity per gateway. Restart to load new settings or revoke credentials. A restart also invalidates browser sessions.
+
+Run `./openmsp status` with the same `OPENMSP_DB` and `OPENMSP_SECRET` as the gateway. Then check [store readiness](runtime.md#check-readiness) with `GET /readyz` over the configured TLS connection. `GET /livez` can succeed even when the database is missing or a well-formed `OPENMSP_SECRET` is wrong for that store.
 
 ## Call from a client
 
@@ -87,7 +89,12 @@ echo '{"kind":"TROUBLE_TICKET","title":"Link down","idempotency_key":"outage-1"}
 ./openmsp request client.json VerifyAuditChain
 ```
 
-A successful command writes JSON to stdout. Failures write a structured error to stderr and exit nonzero. Check the profile paths and permissions for `File`, issuance and validity for `Certificate` or `Handshake`, addresses and capacity for `Socket` or `Timeout`. A 401 after a valid connection means the application did not accept the bearer. A transport error after sending a mutation leaves its outcome uncertain. Reconcile against the record or retry the same command with the same key and payload. Never manufacture a new key to resolve an ambiguous outcome.
+`request` prints the JSON result to stdout. A command fault normally produces a JSON error on stderr and exit status 1. If the command succeeds but writing to stdout fails, `request` can exit 1 without a complete JSON result or a JSON error. Verify the outcome before retrying a write.
+
+- For `400 invalid_argument` with `cannot read connection profile`, check the path and permissions of the JSON file passed to `request`.
+- For `502 transport` with `File`, check the files named by `trust_root`, `certificate` and `private_key` in that profile. Each must be a readable, regular file of 1 to 65,536 bytes. For `Key`, check the [private key format](#provision-identities) and its match to the leaf certificate.
+- For `Certificate` or `Handshake`, check issuance and validity. For `Socket` or `Timeout`, check addresses and capacity. A 401 after a valid connection means the application did not accept the bearer.
+- A transport error after sending a write leaves its outcome uncertain. [Check the result before retrying](runtime.md#read-the-result).
 
 ## Enforced profile and limits
 
@@ -119,7 +126,9 @@ The [scheduler](../transport/admission/schedule.blood) grants a free worker imme
 ### Recover from capacity limits
 
 - A full setup queue closes the new socket before TLS. Wait before reconnecting. A client that already sent a command must still reconcile an uncertain outcome.
-- A full client queue returns 429. A full peer queue or an unavailable identity store returns 503. An admission refusal carries `Retry-After: 1` and confirms the command did not start. Wait at least that long, then submit the same input with the original key.
+- The client and shared queue limits apply only when a request must wait. A full client queue returns 429 even if the shared queue is also full. Otherwise, a full shared queue returns 503. An unavailable identity store can return 503 before scheduling. A plain-text reply beginning `Request not started.` with the header `Retry-After: 1` confirms the gateway did not dispatch the command. Wait at least one second before resubmitting the same input, including the original key if supplied.
+- The `request` CLI reports these plain-text refusals as `409 aborted` with `unexpected gateway response`. Other replies can produce the same error. This message alone cannot tell you whether a write started. Follow the [retry policy](commands.md#retry-a-command) for an uncertain outcome.
+- A structured `503 store_busy` means the database transaction could not complete. Pause before resending the same request with its original key if supplied.
 - While a request waits, the gateway checks for a socket hangup or error at least once per 50 ms of scheduled waiting and checks again before dispatch. A lost network path may remain undetectable until the deadline or a failed write. Closing a client cannot undo a transaction that has started.
 - One [absolute deadline](../transport/policy/deadline.blood) runs from acceptance through setup, both queues and the response. An expired request cannot start. A timeout or missing reply after dispatch leaves the outcome uncertain. On shutdown the gateway stops accepting connections, drops unstarted work and waits for active handlers to finish. It never retries a mutation for the client.
 

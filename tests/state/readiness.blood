@@ -4,7 +4,7 @@ namespace openmsp
 priv struct StoreHealthModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum StorageCondition { Missing, Parent, Blocked, Directory, Dangling, Invalid, Existing, WrongKey }
+priv enum StorageCondition { Missing, Parent, Blocked, Directory, Dangling, Invalid, Empty, NoProvider, Lost, Existing, WrongKey }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct StoreHealthCase {
@@ -20,11 +20,13 @@ impl verify.Named<StoreHealthStep> for StoreHealthModel {
     fn action_name(_m: Self,a: StoreHealthStep) -> str { std.text.show(a) }
 }
 
-priv fn health_scenario(s: StoreHealthCase) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.sys.IoError,std.Malformed } {
+priv fn health_scenario(s: StoreHealthCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.sys.IoError,std.Malformed,bsqlite.Error } {
     let parent = if s.deep { "/data/west" } else { "/data" }
     let path = "$parent/msp.db"
-    let ready = s.change is .Missing | .Parent | .Existing
+    let ready = s.change == .Existing
     let key = if s.change == .WrongKey { OTHER_TEST_KEY } else { STORE_TEST_KEY }
+    let original: Vec<u8> = []
     match s.change {
         .Missing => {}
         .Parent => std.sys.Fs.make_dir_all(parent)?
@@ -34,33 +36,55 @@ priv fn health_scenario(s: StoreHealthCase) -> bool needs { std.sys.Fs,std.sys.C
             std.sys.Fs.make_dir_all(parent)?
             std.sys.Fs.symlink("$parent/absent",path)?
         }
-        .Invalid => {
+        .Invalid | .Empty => {
             std.sys.Fs.make_dir_all(parent)?
-            std.sys.write_text(path,"unrelated data")?
+            std.sys.write_text(path,if s.change == .Empty { "" } else { "unrelated data" })?
         }
-        .Existing | .WrongKey => { let _ = transport_fixture(path)? }
+        .NoProvider => {
+            let db = bsqlite.Database.open_rw(path)?
+            defer bsqlite.Database.close(move db)
+            let _ = db.exec("CREATE TABLE tenants(id TEXT PRIMARY KEY, state TEXT NOT NULL)")?
+        }
+        .Existing | .Lost | .WrongKey => {
+            let _ = transport_fixture(path)?
+            if s.change == .Lost {
+                original = std.sys.Fs.read(path)?
+                std.sys.Fs.remove(path)?
+            }
+        }
     }
+    let file = s.change is .Invalid | .Empty | .NoProvider | .Existing | .WrongKey
+    let before: Vec<u8> = if file { std.sys.Fs.read(path)? } else { [] }
     if !store_probes(path,key,ready) || (s.again && !store_probes(path,key,ready)) { return false }
+    if (try probe_store(path,key)).is_ok() != ready { return false }
+    if file {
+        if (try initialize_store(path,key)).is_ok() || std.sys.Fs.read(path)? != before { return false }
+        return store_probes(path,STORE_TEST_KEY,s.change is .Existing | .WrongKey)
+    }
     match s.change {
         .Blocked => {
             if std.sys.Fs.read_text("/data")? != "keep" { return false }
             std.sys.Fs.remove("/data")?
-            if !store_probes(path,STORE_TEST_KEY,true) { return false }
         }
         .Directory => return std.sys.Fs.stat(path)?.kind == .Dir
         .Dangling => {
             if std.sys.Fs.stat(path)?.kind != .Symlink || std.sys.Fs.exists("$parent/absent")? { return false }
             std.sys.Fs.remove(path)?
-            if !store_probes(path,STORE_TEST_KEY,true) { return false }
         }
-        .Invalid => return std.sys.Fs.read_text(path)? == "unrelated data"
-        .Existing | .WrongKey => return store_probes(path,STORE_TEST_KEY,true)
+        .Lost => {
+            let owner = Principal { tenant:"*",actor:"local",role:.Owner }
+            let q = parse(r#"{"slug":"west","display_name":"West"}"#)?
+            if (try run_command(path,key,owner,.CreateTenant,q)).is_ok() || std.sys.Fs.exists(path)? { return false }
+            std.sys.Fs.write(path,original)?
+            return store_probes(path,key,true)
+        }
         .Missing => if std.sys.Fs.exists(parent)? { return false }
         .Parent => {}
+        .Invalid | .Empty | .NoProvider | .Existing | .WrongKey => return false
     }
-    if std.sys.Fs.exists(path)? { return false }
-    let _ = transport_fixture(path)?
-    store_probes(path,STORE_TEST_KEY,true)
+    if !store_probes(path,key,false) || std.sys.Fs.exists(path)? { return false }
+    initialize_disposable_store(path,key)?
+    store_probes(path,key,true) && (try initialize_store(path,key)).is_err()
 }
 
 priv fn healthy_store(s: StoreHealthCase) -> bool {
@@ -94,5 +118,5 @@ test "model: readiness distinguishes an absent store, a blocked path and an auth
     let spec = verify.spec<StoreHealthModel,StoreHealthCase,StoreHealthStep>(StoreHealthModel {})
     let run = spec.try_explore(.{ name:"StoreHealth",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 32 && run.space.generated_edges() == 320
+    assert run.space.states_len() == 44 && run.space.generated_edges() == 572
 }

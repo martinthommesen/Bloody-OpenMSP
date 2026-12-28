@@ -6,7 +6,7 @@ Use [site orders](site-orders.md) for a purchase that needs an explicit location
 
 ## Run an order without an external account
 
-Use a new private database and key from the [setup guide](../README.md). The example uses the existing local service reference and makes no network calls.
+Follow the [private database setup](../README.md#try-a-private-local-database) through `CreateTenant`. Stay in that shell and skip the sample ticket so this order is the first work item in `acme` (`ORD-1`). This `ADD` assigns a new service reference and runs locally without a connector.
 
 ```sh
 ./openmsp call ApplyBlueprint '{"key":"access.demo","title":"Trial access","json_schema":"{\"type\":\"object\",\"properties\":{}}","fulfillment_workflow_name":"recordInventoryWorkflow"}'

@@ -8,7 +8,7 @@ This workflow uses five owner-only directory commands. The [local CLI](../README
 
 ## Try a release
 
-[Build OpenMSP](../README.md#build) and set `OPENMSP_SECRET` and `OPENMSP_DB` for a fresh, private store. Run the example from the package root. The shell commands use `jq` for previewing and copying response fields. Use synthetic content. A source label, title, schema or description must never contain credentials.
+[Build OpenMSP](../README.md#build) and follow [private setup](../README.md#try-a-private-local-database) through `status` for a fresh catalog. Run the example from the package root. The shell commands use `jq` for previewing and copying response fields. Use synthetic content. A source label, title, schema or description must never contain credentials.
 
 ### Validate and preview
 
@@ -19,7 +19,9 @@ plan=$(./openmsp call PlanBlueprintRelease - < "$spec")
 printf '%s\n' "$plan" | jq '{action,can_publish,source,changes}'
 ```
 
-Validation checks the file without consulting the active catalog. Planning checks any specified owner and reads the existing releases. Both commands work against a new local path without creating a database. A new key should show `CREATE` with `can_publish` true and an inactive source at version zero. Inspect the paths and values in `changes` before continuing.
+Validation checks the file without consulting the active catalog. Planning checks any specified owner and reads the existing releases. With a fresh catalog, a new key should show `CREATE` with `can_publish` true and an inactive source at version zero. Inspect the paths and values in `changes` before continuing.
+
+For an offline preview, set `OPENMSP_SECRET` and leave `OPENMSP_DB` unset or select an unused absolute filename. These two local commands use an empty catalog without creating a file. The plan depends on the key. If you expect existing releases and the store is missing, stop and check the path. Before publishing, select an initialized store and repeat the plan against it.
 
 ### Publish the reviewed input
 

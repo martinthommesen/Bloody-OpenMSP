@@ -20,7 +20,7 @@ Filter `responses` by optional `site_id` and `service_id`. Use `page` to walk th
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Reassess all enabled deliveries in this company using current evidence. Returns `evaluated`, `opened`, `changed`, `recovered` and `review` counts. The last counts pending reviews, including unchanged ones. Use a fresh key for each new evaluation.
+Reassess all enabled deliveries in this company using current evidence. `evaluated` counts deliveries checked. Each impact revision contributes once to `opened`, `changed` or `recovered`. `investigations` counts investigations opened on this pass. `review` counts active findings awaiting operator review, including unchanged ones. Use a fresh key for each new evaluation.
 
 ## ListServiceImpacts
 
@@ -32,13 +32,13 @@ Read the most recent `impacts` first. Filter by `site_id`, `service_id` and `sta
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Provide `impact_id` for an `impact` and a page of its `events` in reverse recording order. Each event names the operation and actor, and snapshots the resulting impact. Supply `page` for earlier evidence. `current` supplies the delivery and site labels. `links` maps recorded inputs to current authorized labels. `action` summarizes the last customer response decision if one exists. Compare `action.impact_version` with `impact.version` before relying on it.
+Provide `impact_id` for an `impact` and a page of its `events` in reverse recording order. Each event names the operation and actor, and snapshots the resulting impact. Supply `page` for earlier evidence. `current` supplies the delivery and site labels, `health` from the service map and the evaluation time `as_of` in Unix seconds. `impact.status` remains the recorded finding. `links` maps recorded inputs to current authorized labels. `action` summarizes the last customer response decision if one exists. Compare `action.impact_version` with `impact.version` before relying on it.
 
 ## ReviewServiceImpact
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
 
-Supply `impact_id`, `expected_version`, `decision`, `reason` and `evidence_reference`. Choose `INVESTIGATING`, `PLANNED_INTERRUPTION`, `REPORTED_TO_SUPPLIER` or `DISPUTED`. The evidence must still agree with the recorded finding. A review records an operator decision and leaves the measured status intact. Returns `impact`.
+Supply `impact_id`, `expected_version`, `decision`, `reason` and `evidence_reference`. Choose `INVESTIGATING`, `PLANNED_INTERRUPTION`, `REPORTED_TO_SUPPLIER` or `DISPUTED`. If the evidence no longer agrees with the recorded finding, the command returns 409 without saving a decision. Reassess the delivery and check the latest finding before submitting again. A review records an operator decision and leaves the measured status intact. Returns `impact`.
 
 ## ListImpactInvestigations
 
@@ -50,7 +50,7 @@ Page through `investigations` in arrival order. Filter by `state` (`OPEN`, `IN_R
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. `current` and `links` describe the directory today. Opening and assignment do not grant customer access to this evidence.
+Supply `investigation_id`. Returns `investigation`, the original `finding` and `events` in reverse order. Use `page` for history. `current` and `links` describe the directory today. Compare `current.health` at `current.as_of` with the opening `finding.status`, even after recovery. Opening and assignment do not grant customer access to this evidence.
 
 ## ClaimImpactInvestigation
 
@@ -69,6 +69,8 @@ As the assigned actor and role, supply `investigation_id`, `expected_version`, `
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Select `bucket` from `ACTIVE`, `ATTENTION`, `UNASSIGNED`, `ASSIGNED`, `MINE`, `CONCLUDED` and `RECOVERED`. Narrow by `site_id`, `service_id`, `impact_id`, `search` or the exact pair `cause_id` and `cause_version`. Use `page` to continue. Returns `items` and pre-pagination `counts` for every bucket. A held action also belongs to its active or recovered group. The assigned queue includes your work. Cause filters match any recorded revision of an impact. The optional `matched_revision` gives the latest matching impact version. Compare it with `version` to distinguish an earlier match. Investigation filters use the original finding. Names and links describe the current directory.
+
+Each item includes `health` from the [service map](service-map.md#evaluateservicemap) and `as_of` in Unix seconds. The page's `as_of` applies to all items in that snapshot. The recorded `status` describes the latest impact revision or an investigation's opening finding. Reading the queue leaves the finding, bucket membership and review history unchanged.
 
 ## PreviewServiceResponse
 

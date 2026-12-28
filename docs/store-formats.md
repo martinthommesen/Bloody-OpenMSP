@@ -4,11 +4,27 @@ The [current build](../kernel/encryption.blood) reads and writes `openmsp/v24/ae
 
 | What you need | Safe next step |
 | --- | --- |
-| A disposable store for development | Select an unused path and generate a fresh key. Follow the [Bash](../README.md#try-a-private-local-database) or [PowerShell](development.md#try-a-private-store-in-powershell) example. |
+| A disposable store for development | Select an unused absolute filename in a private directory, generate a fresh key and run `init-store` once. Follow the [Bash](../README.md#try-a-private-local-database) or [PowerShell](development.md#try-a-private-store-in-powershell) example. |
+| An existing v24 installation | Supply the original absolute path and key to each process. If your build supports it, run [`status`](runtime.md#check-readiness) before starting work. Skip initialization. |
 | A copy of an existing store | Keep the matching executable and original key. [Check the copy](store-recovery.md) against the snapshot ID recorded at backup. |
 | A store that reports an unsupported format | Stop. Preserve the file, record the build that created it and keep its key separately. Open the preserved copy only with its matching build. Use a separate store for the new build. |
 
 The [greenfield policy](adr/0002-greenfield.md) permits breaking changes. OpenMSP rejects an incompatible format. Never edit the format label or replace an unreadable store at the same path.
+
+## Check an existing installation
+
+Early v24 builds predate `status`. If your matching build lacks this command, follow its own recovery instructions.
+
+`status` checks the provider directory. A newly initialized store and a populated one can both report `initialized: true` and `ready: true`. In Bash, use the original `OPENMSP_DB` and `OPENMSP_SECRET` for this read-only check as the local owner. Replace `acme` with the expected company ID and keep the company settings private.
+
+```sh
+./openmsp status &&
+  ./openmsp call GetTenant '{"tenant_id":"acme"}'
+```
+
+A matching `tenant.id` in the [company result](reference/organization.md#gettenant) confirms only that the directory contains the company. A suspended company or one with no sites can still match. If either command fails or the company is missing, stop and check the mount, path and key. Never initialize a replacement to clear the error.
+
+A matching company ID cannot identify a backup. [Verify the restored copy](store-recovery.md#record-a-checkpoint) against the trusted snapshot ID before any writes. Store readiness cannot tell you whether workers are making progress. After [reconciliation](store-recovery.md#before-resuming-work), check [worker cycle counters](worker.md#read-cycle-counters) separately. Running a worker even once can change records and contact configured peers.
 
 ## What changed in each format
 

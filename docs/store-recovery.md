@@ -49,8 +49,32 @@ A successful check returns the [format](store-formats.md), aggregate counts and 
 
 The verifier reads one complete company history and up to one receipt page at a time. Budget memory for the largest company. Isolate large checks from live traffic. A busy database can require a retry. A missing file, incompatible format, wrong key, inconsistent record or failed comparison exits with a fault on standard error. Keep the original copy, stop there and investigate. Do not generate a fresh database at that path.
 
+## Preserve work since the backup
+
+If work continued after the backup, pause new requests and scheduled jobs. Let outstanding commands finish before stopping the service and workers. Leave the original and the backup intact. If the current store is available, [back it up and record its own checkpoint](#record-a-checkpoint). Restore each backup into a separate, unused private directory.
+
+For a rehearsal with [Acme's first ticket](../README.md#try-a-private-local-database), set `RESTORED_DB` and `TRUSTED_ID` for each copy in turn. Keep all follow-up reads inside this Bash subshell or inside the PowerShell `try` block after verification succeeds. Outside either block, a bare `call` uses the previous database selection.
+
+```sh
+(
+  export OPENMSP_DB="${RESTORED_DB:?set the restored path}"
+  ./openmsp verify-store --expect "${TRUSTED_ID:?set the matching snapshot ID}" || exit 1
+  ./openmsp call ListAuditEntries '{"tenant_id":"acme","descending":true,"verify":true,"page":{"page_size":1}}' || exit 1
+  ./openmsp call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'
+)
+```
+
+Compare the [company lists](reference/organization.md#listauthorizedtenants) and account for any added or missing companies. For each company present in both copies, require `verification.chain_intact` to be `true` on both. If either copy denies an audit read, for example because the company is suspended, stop reconciliation and keep both copies unchanged.
+
+1. If the earlier `head_seq` is positive, set both `from_seq` and `to_seq` to that number in [ListAuditEntries](reference/evidence.md#listauditentries) on the later copy. Stop if the entry is missing or its `hash` differs from the earlier copy's last entry.
+2. On the later copy, omit `to_seq` and set `from_seq` to the earlier `head_seq` plus one (1 for an empty history). [Page through](reference.md#common-fields) the changes and compare affected records' IDs, versions and contents.
+
+Two copies that accepted writes independently can have different tickets with the same ID and version. A saved [retry receipt](architecture.md#retry-receipts) can also change the snapshot ID without advancing the journal. Never submit a write to check whether it already ran. Without the receipt, OpenMSP could run it again.
+
 ## Before resuming work
 
 Verification establishes record consistency. It cannot tell whether a supplier acted after the backup. Keep delivery and change workers paused while reconciling outstanding order references, leases, acknowledgements, notifications and billing releases against independent records. A restored copy may predate a successful operation and its receipt. Rehearse recovery with synthetic destinations and a separate store. Only reconnect real integrations after an operator has resolved those differences.
+
+After reconciliation, set `OPENMSP_DB` for the service and every local worker to the selected copy's absolute path. Run `verify-store --expect` with that copy's recorded ID before the first write. [Readiness](runtime.md#check-readiness) checks the provider record and returns 503 for a missing or unreadable store. If a client reports `reset required`, [reload its snapshot](sync.md#load-and-resume).
 
 For the underlying storage guarantees see [architecture](architecture.md#storage-protection). For checking a single company's history see [audit commands](reference/evidence.md#verifyauditchain).

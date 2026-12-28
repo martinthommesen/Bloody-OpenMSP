@@ -2,17 +2,21 @@
 
 Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. Editors with [EditorConfig](../.editorconfig) use UTF-8, four spaces for Blood and two for YAML. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
 
+All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
+
 | Host | Prerequisites | Install Blood 0.0.23 |
 | --- | --- | --- |
-| Linux x86-64 | Clang 16+, OpenSSL 3.5 or later in the 3.x series, CLI and development headers | [Private Linux setup](toolchain.md) |
-| macOS on Apple Silicon | Xcode Command Line Tools with Clang 16+, Homebrew and OpenSSL 3 | [macOS setup](#macos) |
-| Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools and Windows SDK | [Windows setup](#windows) |
+| Linux x86-64 | Clang 16+ and OpenSSL development headers | [Private Linux setup](toolchain.md) |
+| macOS on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
+| Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
 [Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. The releases target Apple Silicon and x86-64 Windows. We have no CI result for Intel Macs or native Windows on Arm.
 
 Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout named `OpenMSP 東京` to exercise spaces and non-ASCII characters. Linux uses the default checkout path.
 
 If you already set up this computer, [reuse the installation](#use-an-existing-installation) or [choose a focused test](#choose-tests-while-editing).
+
+For the frontend migration, [compare the Blood Web requester views](blood-web.md) on the synthetic demo.
 
 For a new installation, start in a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
 
@@ -200,13 +204,13 @@ The application check runs [a disposable store exercise](../.agents/skills/guide
 blood run .agents/skills/guide-setup/try_store.blood
 ```
 
-Each command starts a new copy of the local executable. The exercise creates a random key, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
+Each command starts a new copy of the local executable. The exercise creates a random key, initializes a new store, checks readiness, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
 
 The child processes use a fresh working directory and a database name containing spaces and Unicode characters. They receive their own environment. They never use your existing database or application credentials. The check removes the directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
 
 ## Try a private store in PowerShell
 
-Use PowerShell 7.4 or newer in the checkout root after [setup](#windows). This is the [Bash walkthrough](../README.md#try-a-private-local-database) with native Windows paths and JSON arguments. Work in a fresh shell on a local volume. The example creates its own temporary store. Local `call` has owner authority.
+After [Windows setup](#windows), [build the application](#build-and-test) to create `.\openmsp.exe` in the checkout root. Use PowerShell 7.4 or newer in that directory. This is the [Bash walkthrough](../README.md#try-a-private-local-database) with native Windows paths and JSON arguments. Work in a fresh shell on a local volume. The example creates its own temporary store. Local `call` has owner authority.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -214,6 +218,10 @@ $PSNativeCommandUseErrorActionPreference = $true
 $store = [IO.Directory]::CreateTempSubdirectory('openmsp-store-')
 $env:OPENMSP_SECRET = .\openmsp.exe generate-key
 $env:OPENMSP_DB = Join-Path $store.FullName 'openmsp.db'
+.\openmsp.exe init-store
+if ($LASTEXITCODE -ne 0) { throw 'Store initialization failed' }
+.\openmsp.exe status
+if ($LASTEXITCODE -ne 0) { throw 'Store is unavailable' }
 .\openmsp.exe call CreateTenant '{"slug":"acme","display_name":"Acme"}'
 $ticket = '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
 .\openmsp.exe call CreateWorkItem $ticket
@@ -247,9 +255,34 @@ Run from the checkout root. When packaging a binary separately, copy [resources/
 
 Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
 
+## Check a proposed Windows artifact
+
+From a trusted checkout, run the [layout test](../tests/windows_artifact.ps1) with PowerShell 7.4+ and no compiler. It checks the [clock adapter's pin](../adapters/clock/portable.blood) and the Oslo entry in the source archive, then uses tiny inert files in temporary directories. Only `ready` and `recovered` should be true. A mismatch exits nonzero. The test never runs an executable from the layout.
+
+```powershell
+pwsh -NoProfile -NonInteractive -File tests/windows_artifact.ps1 -SelfTest
+```
+
+The proposed application directory contains `SHA256SUMS` and exactly the four files below. List them in this order in the manifest. Use one lowercase SHA-256 digest, two spaces, the exact path and LF per line. Use UTF-8 without a byte order mark.
+
+| Path | Expected bytes |
+| --- | --- |
+| `INSTALL.md` | [Windows setup and calendar exercise](windows-install.md) |
+| `LICENSE` | [Project license](../LICENSE) |
+| `openmsp.exe` | Windows binary matching an independently trusted build digest |
+| `resources/zoneinfo.zip` | [Pinned archive](../resources/README.md), unchanged |
+
+For a future candidate, use a private local directory and stop any writers. Supply its absolute path as `$stage` and the expected executable digest from the build record as `$sha256`. Use the matching source revision. The check reads the directory without extracting anything or changing files.
+
+```powershell
+pwsh -NoProfile -NonInteractive -File tests/windows_artifact.ps1 -Root $stage -ExecutableSha256 $sha256
+```
+
+This verifies layout and bytes only. Before claiming installation support, verify the archive digest independently and run [the release exercise](windows-install.md) on the exact artifact and named Windows version, build and architecture. The [host model](../tests/state/windows_artifact.blood) pins the fixture script. Review changes before updating its digest.
+
 ## What CI verifies
 
-macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the seven stages with simulated processes across 28 states and 112 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
+macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the nine stages with simulated processes across 36 states and 144 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
 
 The [host selection model](../tests/state/native_selection.blood) exercises the macOS setup in Bash on Linux and macOS. Five cases cover the architecture and account checks. On Windows it exercises PowerShell against eight synthetic SDK layouts, including a missing custom path and static libraries split across folders. It never runs a fixture executable.
 

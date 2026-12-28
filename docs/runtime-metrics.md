@@ -1,6 +1,6 @@
 # Watch the HTTP process
 
-Use the process counters to distinguish unanswered traffic, slow requests and application errors. They describe one running instance across all companies. Only platform operators responsible for that instance should see them. Company users can check service reliability in their [workspace](reliability.md).
+The counters track completed application requests, handler time and response classes for one running instance across all companies. A flat count can mean the process is idle or requests are still in progress. Only platform operators responsible for that instance should see them. Company users can check service reliability in their [workspace](reliability.md).
 
 ## Connect a collector
 
@@ -35,6 +35,8 @@ The default has no metrics listener. To enable one on `serve` or `gateway`, bind
 | --- | --- |
 | `openmsp_http_requests_total` | Completed handler calls by `surface` and `status`. The nine interfaces are `probe`, `rpc`, `workspace`, `scim`, `tmf`, `schema`, `events`, `objects` and `unmatched`. Status is `1xx` through `5xx` or `other`. |
 | `openmsp_http_request_duration_seconds` | Histogram of all handler durations in this process. The 11 finite upper limits range from 5 ms to 10 s. `+Inf` includes every request. The histogram count should equal the sum of all 54 request series in the same scrape. |
+
+To [check store readiness](runtime.md#check-readiness), send `GET /readyz` to the application listener. The `probe` series combines `/healthz`, `/livez` and `/readyz`. A `2xx` can come from a liveness check alone. The runtime metrics listener returns counters without checking the store.
 
 Connection setup, rejected TLS handshakes, requests discarded before reaching the application, response transmission and scrapes are outside the measurement. Startup resets all counters. Compute a rate on each process before combining replicas. Allow for startup and quiet periods when evaluating rates. For example, use this query to count application failures per second by interface.
 

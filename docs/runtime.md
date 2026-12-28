@@ -14,6 +14,9 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `methods [--json]` | Print exact names, one per line. Add `--json` for [access, scope, domain and retry metadata](commands.md). |
 | `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
+| `init-store` | Create and check an encrypted provider directory at an unused filename. Run once for a [new installation](#select-a-database). |
+| `status` | [Check readiness](#check-readiness) and print the store format and a fingerprint of the resolved pathname. |
+| `verify-store [--expect ID]` | [Inspect the complete snapshot](store-recovery.md), optionally comparing it with a trusted checkpoint. |
 | `call METHOD [JSON\|-]` | Run one command locally as the owner named `local`. Specify the tenant for a tenant-scoped command. |
 | `serve [PORT]` | Start the [private workspace](workspace.md#use-a-private-local-store) and HTTP APIs on trusted loopback. Use `/readyz` for readiness. |
 | `metrics COMPANY [SECONDS]` | Print [Prometheus gauges](operations-metrics.md) for one active company. Optional window sets the deadline horizon. |
@@ -31,12 +34,22 @@ printf '%s\n' '{"tenant_id":"acme"}' | ./openmsp call ListWorkItems -
 
 Look under `work_items` for the authorized page. For a single ticket use `GetWorkItem` with `id_or_display_key`. Keep credentials and sensitive content out of process arguments.
 
+## Select a database
+
+Set `OPENMSP_DB` to an absolute filename on a private local volume. For example, use `/srv/openmsp/data/openmsp.db` on Linux or `D:\OpenMSP\data\openmsp.db` on Windows. On Windows include the drive. Use the same path and `OPENMSP_SECRET` for every local service, worker and command. Changing the working directory must leave the selection unchanged.
+
+- **New installation.** Confirm that the intended volume is mounted, prepare the private directory and select an unused filename. Generate a new key and keep it separate from the store. Follow the [private store walkthrough](../README.md#try-a-private-local-database). Run `./openmsp init-store` once before creating the first organization. An existing file, even an empty one, or a leftover SQLite journal, WAL or shared memory file blocks initialization. Check `./openmsp status` after any interrupted attempt.
+- **Existing v24 installation.** Find the file used by the old process. If it used a relative name or the old default `openmsp.db`, resolve that name against its original working directory. Configure the original absolute path and original key before starting or rolling back any process. Run `./openmsp status` directly. Initialization is unnecessary. Keep [older stores](store-formats.md) with their matching build and key.
+- **Missing installation.** Stop traffic and workers. Check the configured path, mounted volume, permissions and key. Never initialize a replacement to pass a probe. If needed, [restore a complete copy](store-recovery.md) and compare it with a trusted snapshot ID before resuming.
+
+For an [offline blueprint preview](blueprint-releases.md), local `call ValidateBlueprintManifest` and `call PlanBlueprintRelease` can use an empty catalog when `OPENMSP_DB` is unset or the selected file is missing. Both still require the key. A selected existing store must authenticate. Previewing creates no files. Publication requires an initialized store.
+
 ## Settings
 
 | Setting | Used by | Contract |
 | --- | --- | --- |
 | Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
-| `OPENMSP_DB` | `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | Private SQLite file. Defaults to `openmsp.db` in the current directory. Use the same absolute path for the service and its worker. |
+| `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. |
 | `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
@@ -70,13 +83,16 @@ Generate separate random keys. The [binding parser](../adapters/remote.blood) ac
 
 ## Check readiness
 
-For the application workspace and gateway, `GET /livez` returns 200 while the process can respond. `GET /readyz` also reads the provider record. Expect 503 if a file blocks a parent directory, a link is dangling, the configured filename is a directory, the store cannot open or the key cannot authenticate that record. Check `OPENMSP_DB`, the key and directory permissions. Correcting the blocked path takes effect on the next probe.
+Run `./openmsp status` with the same settings as the service. A successful check exits zero and reports `ready` and `initialized` as `true`, the format `openmsp/v24/aes-256-gcm` and a `location_fingerprint`. Compare that fingerprint across processes to check the resolved pathname. A replacement at the same location has the same fingerprint. Use [snapshot verification](store-recovery.md) to compare contents. A failed check exits nonzero and writes a fault to standard error.
 
-The pinned SQLite pager requires the database itself to be a regular file. A parent may be a link to a directory. A missing database can serve a fresh installation. A probe returns 200 without creating the file or its parent directories. The first write creates them. Readiness does not reserve disk space, test future write access or verify every tenant.
+For the application workspace and gateway, `GET /livez` returns 200 while the process can respond. Each `GET /readyz` and `status` check opens the selected database and authenticates its current encrypted provider directory. Readiness returns 503 if the directory is missing, the key is wrong, the format is unsupported or the file cannot be read. Only a regular database file is supported. A parent can be a link to a directory.
+
+The probe creates no files or directories. After initialization or recovery the next successful probe returns 200 without a restart. Changing process settings requires a restart. Readiness does not reserve disk space, test future write access or verify every tenant.
 
 ## Read the result
 
-- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A retry after a lost reply needs the [original body and key](commands.md#retry-a-command).
+- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write’s outcome uncertain.
+- After a lost or ambiguous reply, check the command’s [retry policy](commands.md#retry-a-command). For a replayable write sent with an `idempotency_key`, use the same principal, tenant, command, body and key. For an unkeyed write or a `no_receipt` command, check the record, action or lease before acting again. Never generate a new key to resolve an uncertain outcome.
 - `worker` and `edge` repeat until stopped unless `--once` is present. With `--once`, status 2 means the cycle returned a summary with conditions requiring attention. See [worker counters](worker.md) and [edge results](edge.md). A zero exit can still leave pending work. Inspect the counters and the affected record.
 - A session table at capacity refuses new logins with HTTP 503. Expired sessions free space. Restarting the process ends all browser sessions. Restart also reloads static credentials and profile settings.
 

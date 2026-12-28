@@ -53,7 +53,7 @@ Open a work item and use **Work queue** or **My requests** above its title to re
 
 Start with a fresh demo. For a live incident, staff can [investigate the evidence](analysis.md) before proposing a change.
 
-1. Sign in as **Alex Kim**. Check the queue counts. **Open** shows eight items, **Mine** three and **Unassigned** two. Open **INC-1**, titled **VPN unavailable in Oslo**. Select **Assign to me**. The state changes to **Acknowledged**.
+1. Sign in as **Alex Kim**. Check the queue counts. **Open** shows eight items, **Mine** three and **Unassigned** two. Open **INC-1**, titled **VPN unavailable in Oslo**. Under **Details**, select **Assign to me**. Alex Kim becomes the assignee and the incident stays **Open**. To acknowledge it, select **Acknowledged** under **State** and choose **Save changes**.
 2. Select **In progress**. For **Reason for state change**, enter `Checking the backup path`. The requester will see this reason. Choose **Save changes**.
 3. Choose **Write an update**. Enter `Coordinate with the carrier` and choose **Provider staff only**. Write a second update, `We are checking your connection`, and choose **Reply to requester**. For an update intended for staff in the company, use **Internal note · organization staff**. Sign out.
 4. Sign in as **Casey Liu**. In **My requests**, open **INC-1**. Check that the reason and the reply appear and the provider note stays private. Under **Service catalog**, choose **New starter setup → Submit request**. Find the new service request in **My requests**. Sign out.
