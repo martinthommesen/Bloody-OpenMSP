@@ -68,7 +68,9 @@ Open a saved order with [GetSiteOrder](reference/site-orders.md#getsiteorder). C
 
 Suppose one buyer completed an order for edition 1 and another buyer still awaits approval for that edition. Site staff see two matches. Repeat the request with `page.next_page_token` copied into `page.page_token` to read the second order. A buyer with only `VIEW` and `ORDER` sees one match. Publishing or withdrawing edition 2 leaves both edition 1 purchases and their original terms in place.
 
-For a completed order, send its `site_id` and its `id` as `site_order_id` to [ListServiceActivations](reference/service-activation.md#listserviceactivations). Match each purchased `item_code` to the signed assignment in `accepted.items`. A pending change appears separately in `proposal.items`. Use the signed `service_id` and `site_id` with [GetServiceDelivery](reference/service-map.md#getservicedelivery) to inspect the current delivery.
+A completed order may have no activation. To check, send its `site_id` and its `id` as `site_order_id` to [ListServiceActivations](reference/service-activation.md#listserviceactivations). A pending assignment in `proposal.items` can exist on its own or alongside a signed assignment. Releasing a signed assignment removes `accepted`.
+
+If the activation includes `accepted`, match each purchased `item_code` to its entry in `accepted.items`. Send the activation’s `site_id` and that entry’s `service_id` to [GetServiceDelivery](reference/service-map.md#getservicedelivery). Compare the signed `service_version` with the current `delivery.version`.
 
 ## When an offer changes before approval
 
