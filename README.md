@@ -25,7 +25,7 @@ Run the command from the checkout root in Bash or PowerShell. It checks, tests a
 
 Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts](docs/workspace.md#compare-two-companies). See a branch stay connected on backup radio and a cold store open a case when the temperature rises. The accounts share a disposable workspace that resets on restart. Stop the demo with Ctrl+C.
 
-[Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results cite the exact revision and passage used.
+[Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results in **Knowledge** show article excerpts. **Get help** also shows the version of each article it cites.
 
 [Rehearse an incident queue migration](docs/incident-queue.md) with a synthetic export. Check one company's mappings, missing records and file coverage without creating tickets or starting a worker.
 
@@ -41,6 +41,7 @@ In Bash, start in the checkout root with a fresh shell. On Windows, follow the [
 set -e
 umask 077
 store=$(mktemp -d)
+[[ $store == /* ]] || store="$PWD/$store"
 OPENMSP_SECRET=$(./openmsp generate-key)
 export OPENMSP_SECRET
 export OPENMSP_DB="$store/openmsp.db"
