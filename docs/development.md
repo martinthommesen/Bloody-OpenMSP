@@ -2,11 +2,13 @@
 
 Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. Editors with [EditorConfig](../.editorconfig) use UTF-8, four spaces for Blood and two for YAML. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
 
+All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
+
 | Host | Prerequisites | Install Blood 0.0.23 |
 | --- | --- | --- |
-| Linux x86-64 | Clang 16+, OpenSSL 3.5 or later in the 3.x series, CLI and development headers | [Private Linux setup](toolchain.md) |
-| macOS on Apple Silicon | Xcode Command Line Tools with Clang 16+, Homebrew and OpenSSL 3 | [macOS setup](#macos) |
-| Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools and Windows SDK | [Windows setup](#windows) |
+| Linux x86-64 | Clang 16+ and OpenSSL development headers | [Private Linux setup](toolchain.md) |
+| macOS on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
+| Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
 [Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. The releases target Apple Silicon and x86-64 Windows. We have no CI result for Intel Macs or native Windows on Arm.
 
@@ -208,7 +210,7 @@ The child processes use a fresh working directory and a database name containing
 
 ## Try a private store in PowerShell
 
-Use PowerShell 7.4 or newer in the checkout root after [setup](#windows). This is the [Bash walkthrough](../README.md#try-a-private-local-database) with native Windows paths and JSON arguments. Work in a fresh shell on a local volume. The example creates its own temporary store. Local `call` has owner authority.
+After [Windows setup](#windows), [build the application](#build-and-test) to create `.\openmsp.exe` in the checkout root. Use PowerShell 7.4 or newer in that directory. This is the [Bash walkthrough](../README.md#try-a-private-local-database) with native Windows paths and JSON arguments. Work in a fresh shell on a local volume. The example creates its own temporary store. Local `call` has owner authority.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
