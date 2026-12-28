@@ -1,6 +1,6 @@
 # Try Blood Web on the requester’s queue
 
-The branch `feat/blood-web-workspace` adds a private comparison on the synthetic demo. The ordinary workspace remains the default. Only Casey’s **My requests** list and **New request** form opt in. The rest of the workspace, including work item detail and failed submissions, keeps the existing renderer.
+The original workspace remains the default. Blood Web is an opt-in trial for Casey’s **My requests** list and **New request** form in the synthetic demo. Work item detail and failed submissions still use the original renderer. No wider cutover has been approved.
 
 [Route and command matrix](blood-web-routes.md) · [Design and component map](blood-web-design.md) · [Acceptance and recovery](blood-web-acceptance.md)
 
@@ -16,9 +16,11 @@ blood build --dev -o openmsp
 ```
 
 1. Open `http://127.0.0.1:3000/`. Choose **Casey Liu** and open **My requests**. Keep this original queue for comparison.
-2. In a second tab on that same origin, open `/app/queue?tenant=northstar&renderer=blood-web`. Inspect the work list for `data-renderer="blood-web"`. Compare both records, order, state, assignee and deadline. Search, sort, page and clear filters. The selected view survives each operation.
+2. In a second tab on that same origin, open `/app/queue?tenant=northstar&renderer=blood-web`. Inspect the work list for `data-renderer="blood-web"`. Compare both records, order, state, assignee and deadline. Search for `VPN`, filter to P1 and sort by deadline. Choose **Clear filters**, then **Clear search** to see both requests again. The selected view survives each operation.
 3. Follow **New request**. The form carries the same marker. Check the P3 selection, cancel, then reopen it. Submit a synthetic ticket **once**. The native POST to `/app/new?tenant=northstar` and the 303 to its detail page use the ordinary path. Refresh both lists and find the same new key.
 4. Remove `renderer=blood-web` or follow an ordinary link out of these screens to leave the trial. Detail keeps the seven queue return fields. Appearance changes and detail returns resume the default renderer. No cookie selects Blood Web. No store rollback or resubmission is needed. Stopping the demo discards all sample changes.
+
+The fresh demo shows Casey two requests, so there is no **Next** link. To check paging, use a separate demo with at least 26 requests visible to Casey in the same tab after filtering. The [queue](../workspace/components/queue.blood) shows 25 per page. Follow **Next**, then **Previous**, and check that the selected renderer and filters persist.
 
 The [selector](../workspace/navigation/renderer.blood) takes effect after session, page and tenant checks. It accepts a demo requester’s GET on the ordinary New screen or on Queue with the default, Open or Closed tab. Other roles, private workspaces, special tabs and POSTs keep their normal dispatch. An invalid tenant or duplicate selector still fails at the existing boundary. The selector grants no access.
 

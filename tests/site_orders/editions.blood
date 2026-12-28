@@ -1,0 +1,246 @@
+namespace openmsp
+
+test "a retired offer edition still leads to each purchased line, signed delivery and proposed replacement" {
+    let t = finance_tx()
+    let f = new_activation_fixture(mut t)?
+    let signed = activate_office(mut t,f,0)?
+    let change = assignment_request(f.order,f.alternate,f.handover,signed.read<u64>("version")?)?
+    change.put<Vec<Doc>>("items",[
+        service_mapping("onboarding",f.alternate)?,
+        service_mapping("connectivity",f.delivery)?
+    ])
+    let _ = scoped_call(mut t,"ProposeServiceActivation",change)?
+    let assignments = assignment_view(mut t,signed)?.only("accepted proposal")
+    let _ = commerce_grant(mut t,"peer",f.office.site,["VIEW","ORDER"])?
+    t.who = site_principal("peer")
+    let quote = scoped_call(mut t,"PlaceSiteOrder",storefront_request(f.offer)?)?.child("order")
+    t.who = f.authority.clone()
+    let selection = f.order.only("site_id offering_id offering_version")
+    let before = scoped_call(mut t,"ListSiteOrders",selection)?
+    assert before.child("page").read<u64>("total_count")? == 2
+
+    amend_offer(mut t,f.office,f.offer,.NewEdition)?
+    let current = effective_spec(t,"access.vpn")?
+    assert current.text("id") != f.office.root
+    let lines = f.office.proposal.read<Vec<Doc>>("items")?
+    assert lines.len() == 2
+    let original = lines[0].require("expected_spec_digest")?
+    lines[0].set("blueprint_id",current.require("id")?)
+    lines[0].set("expected_spec_digest",digest(current.ordered()))
+    let edit = site_offer_edit(f.offer)?
+    edit.put("items",lines)
+    let next = apply_reviewed_offering(mut t,edit)?.read<Doc>("offering")?
+    assert next.num("version") == 2 && next.text("id") == selection.text("offering_id")
+    t.who = site_principal("buyer")
+    let stale = storefront_request(f.offer)?
+    stale.set("idempotency_key","old-edition")
+    assert commerce_rejection(mut t,"PlaceSiteOrder",stale,409)
+    let request = storefront_request(next)?
+    let receipt = scoped_call(mut t,"PlaceSiteOrder",request)?
+    let newer = storefront_view(mut t,receipt.child("order"))?
+    let revised = newer.read<Vec<Doc>>("items")?
+    assert newer.num("offering_version") == 2 && revised.len() == 2
+    assert revised[0].text("blueprint_id") == current.text("id") && revised[0].text("expected_spec_digest") != original
+    t.who = f.authority.clone()
+    amend_offer(mut t,f.office,next,.Withdraw)?
+
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved)?
+    let result = scoped_call(mut t,"ListSiteOrders",selection)?
+    assert result.child("page").read<u64>("total_count")? == 2
+    assert result.only("orders").ordered() == before.only("orders").ordered()
+    let orders = result.read<Vec<Doc>>("orders")?
+    assert orders.len() == 2
+    let completed = orders[0]
+    assert completed.text("id") == f.order.text("id") && completed.text("status") == "COMPLETED"
+    assert completed.text("terms_digest") == f.order.text("terms_digest")
+    assert orders[1].text("id") == quote.text("id") && orders[1].text("status") == "PENDING_APPROVAL"
+    for i in 0..orders.len() {
+        let order = orders[i]
+        assert order.only("items values price").ordered() == f.order.only("items values price").ordered()
+        assert order.only("site_id offering_id offering_version").ordered() == selection.ordered()
+    }
+    let items = completed.read<Vec<Doc>>("items")?
+    assert items.len() == 2 && items[0].text("blueprint_id") == f.office.root && items[1].text("blueprint_id") == f.office.dependency
+    assert items[0].text("expected_spec_digest") == original && items[1].ordered() == revised[1].ordered()
+    let links = scoped_call(mut t,"ListServiceActivations",storefront_query(completed)?)?.read<Vec<Doc>>("activations")?
+    assert links.len() == 1 && links[0].text("id") == signed.text("id")
+    let link = assignment_view(mut t,links[0])?
+    assert link.flag("commercial_active") && link.text("site_order_id") == completed.text("id")
+    assert link.only("accepted proposal").ordered() == assignments.ordered()
+    for key in ["accepted","proposal"] {
+        assert link.child(key).read<u64>("order_version")? == completed.read<u64>("version")?
+        assert link.child(key).read<u64>("quantity")? == completed.read<u64>("quantity")?
+    }
+    let accepted = link.child("accepted").read<Vec<AssignedItem>>("items")?
+    let proposed = link.child("proposal").read<Vec<AssignedItem>>("items")?
+    assert accepted.len() == 2 && proposed.len() == 2
+    for i in 0..items.len() {
+        assert accepted[i].item_code == items[i].text("item_code") && proposed[i].item_code == accepted[i].item_code
+        assert accepted[i].title == items[i].text("title") && proposed[i].title == accepted[i].title
+        assert accepted[i].service_id == f.delivery.text("id") && accepted[i].service_version == f.delivery.num("version")
+    }
+    assert proposed[0] == accepted[0] && proposed[1].service_id == f.alternate.text("id")
+    assert proposed[1].service_version == f.alternate.num("version")
+    let lookup = field("site_id",f.office.site)
+    lookup.set("service_id",accepted[0].service_id)
+    let delivery = scoped_call(mut t,"GetServiceDelivery",lookup)?.read<Doc>("delivery")?
+    assert delivery.text("id") == f.delivery.text("id") && delivery.num("version") == accepted[0].service_version
+    t.who = site_principal("buyer")
+    assert scoped_call(mut t,"PlaceSiteOrder",request)?.ordered() == receipt.ordered()
+    request.set("idempotency_key","after-withdrawal")
+    assert commerce_rejection(mut t,"PlaceSiteOrder",request,409)
+    assert saved == std.json.encode(t.data)
+}
+
+test "visible edition pages and keyed purchase receipts survive encrypted reopen and withdrawal" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(2802)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/orders/editions.db")?
+        let draft = cold_room_offer(s)?
+        let offer = test_reviewed_offering(s,draft)?.read<Doc>("offering")?
+        let request = storefront_request(offer)?
+        request.put("values",field("storage",field("temperature","-18")))
+        let placed = order_actor(s,.Requester,"client",.PlaceSiteOrder,request)?
+        let lookup = storefront_query(placed.child("order"))?
+        let review = test_owner(s,.GetSiteOrder,lookup)?.read<Doc>("order")?
+        let vote = storefront_decision(review,true)?
+        let approved = test_owner(s,.DecideSiteOrder,vote)?
+        let work = test_owner(s,.GetSiteOrder,lookup)?.child("order").require("work_item_id")?
+        let _ = claim_saved(s,work)?
+        let done = test_owner(s,.GetSiteOrder,lookup)?.read<Doc>("order")?
+        assert done.text("status") == "COMPLETED" && done.num("offering_version") == 1
+
+        let twin = draft.clone()
+        twin.set("code","other-storage")
+        twin.set("idempotency_key","publish-twin")
+        let other = test_reviewed_offering(s,twin)?.read<Doc>("offering")?
+        let unrelated = request.clone()
+        unrelated.set("offering_id",other.require("id")?)
+        unrelated.set("idempotency_key","twin-request")
+        let middle = test_owner(s,.PlaceSiteOrder,unrelated)?.read<Doc>("order")?
+        let peer = request.clone()
+        peer.set("idempotency_key","staff-request")
+        let waiting = test_owner(s,.PlaceSiteOrder,peer)?.child("order")
+        let site = done.only("site_id")
+        let all = order_actor(s,.Operator,"staff",.ListSiteOrders,site)?.read<Vec<Doc>>("orders")?
+        assert all.len() == 3 && all[0].text("id") == done.text("id") && all[2].text("id") == waiting.text("id")
+        assert all[1].text("id") == middle.require("id")? && all[1].text("name") == done.require("name")?
+        assert all[1].require("offering_id")? != done.require("offering_id")? && all[1].read<u64>("offering_version")? == 1
+
+        let edit = site_offer_edit(offer)?
+        edit.set("name","Cold room plus")
+        edit.set("idempotency_key","revise-offer")
+        let next = test_reviewed_offering(s,edit)?.child("offering")
+        let second = request.clone()
+        second.number("expected_version",next.read<u64>("version")?)
+        second.set("idempotency_key","second-edition")
+        let latest = order_actor(s,.Requester,"client",.PlaceSiteOrder,second)?.child("order")
+
+        for withdrawn in [false,true] {
+            if withdrawn {
+                let retire = site_offer_edit(next)?
+                retire.toggle("available",false)
+                retire.set("idempotency_key","withdraw-offer")
+                let _ = test_reviewed_offering(s,retire)?
+            }
+            let saved = std.json.encode(order_storage(s)?)
+            let q = done.only("site_id offering_id offering_version")
+            let options = field("page_size",1u64)
+            q.put("page",options)
+            let first = order_actor(s,.Operator,"staff",.ListSiteOrders,q)?
+            let rows = first.read<Vec<Doc>>("orders")?
+            assert rows.len() == 1 && rows[0].text("id") == done.text("id")
+            assert rows[0].text("work_item_id") == work && !rows[0].has("price")
+            assert first.child("page").read<u64>("total_count")? == 2
+            options.set("page_token",first.child("page").require("next_page_token")?)
+            q.put("page",options)
+            let last = order_actor(s,.Operator,"staff",.ListSiteOrders,q)?
+            let remaining = last.read<Vec<Doc>>("orders")?
+            assert remaining.len() == 1 && remaining[0].text("id") == waiting.text("id")
+            assert last.child("page").read<u64>("total_count")? == 2 && !last.child("page").has("next_page_token")
+            q.put("page",field("page_size",1u64))
+            let unknown = q.clone()
+            unknown.set("offering_id","00000000-0000-8000-a000-000000000000")
+            let empty = order_actor(s,.Operator,"staff",.ListSiteOrders,unknown)?
+            assert empty.read<Vec<Doc>>("orders")?.is_empty()
+            let page = empty.read<Doc>("page")?
+            assert page.read<u64>("total_count")? == 0 && !page.has("next_page_token")
+            let buyer = order_actor(s,.Requester,"client",.ListSiteOrders,q)?
+            assert buyer.child("page").read<u64>("total_count")? == 1 && !buyer.child("page").has("next_page_token")
+            let own = buyer.read<Vec<Doc>>("orders")?
+            assert own.len() == 1 && own[0].text("id") == done.text("id") && own[0].text("name") == "Cold room"
+            for key in ["price","terms_digest","work_item_id","subscription_id"] { assert !own[0].has(key) }
+            q.number("offering_version",2)
+            let newer = order_actor(s,.Requester,"client",.ListSiteOrders,q)?.read<Vec<Doc>>("orders")?
+            assert newer.len() == 1 && newer[0].text("id") == latest.text("id")
+            assert newer[0].text("recovery") == (if withdrawn { "UNAVAILABLE" } else { "CURRENT" })
+            assert order_actor(s,.Requester,"client",.PlaceSiteOrder,request)?.ordered() == placed.ordered()
+            assert test_owner(s,.DecideSiteOrder,vote)?.ordered() == approved.ordered()
+            assert test_owner(s,.PlaceSiteOrder,peer)?.child("order").ordered() == waiting.ordered()
+            assert order_actor(s,.Requester,"client",.PlaceSiteOrder,second)?.child("order").ordered() == latest.ordered()
+            assert test_owner(s,.GetSiteOrder,lookup)?.child("order").ordered() == done.ordered()
+            assert saved == std.json.encode(order_storage(s)?)
+        }
+    }
+}
+
+test "an incomplete or malformed edition cannot silently widen a site order search" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    let order = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order")
+    let q = storefront_view(mut t,order)?.only("site_id offering_id offering_version")
+    for key in ["offering_id","offering_version"] {
+        let incomplete = q.clone()
+        incomplete.remove(key)
+        assert commerce_rejection(mut t,"ListSiteOrders",incomplete,400)
+    }
+    for value in ["", " ", " padded", "padded "] {
+        let bad = q.clone()
+        bad.set("offering_id",value)
+        assert commerce_rejection(mut t,"ListSiteOrders",bad,400)
+    }
+    let numeric = q.clone()
+    numeric.number("offering_id",1)
+    assert commerce_rejection(mut t,"ListSiteOrders",numeric,400)
+    for value in ["null","true","0","-1","1.5",r#""1""#,"18446744073709551616"] {
+        let bad = q.clone()
+        bad.put("offering_version",std.json.decode<std.json.Value>(value)?)
+        assert commerce_rejection(mut t,"ListSiteOrders",bad,400)
+    }
+    let detail = storefront_query(order)?
+    detail.merge(q,"offering_id offering_version")
+    assert commerce_rejection(mut t,"GetSiteOrder",detail,400)
+    q.set("site_id",shop.outside)
+    let other = scoped_call(mut t,"ListSiteOrders",q)?
+    assert other.child("page").read<u64>("total_count")? == 0 && other.read<Vec<Doc>>("orders")?.is_empty()
+    let owner = t.who.clone()
+    t.who = site_principal("buyer")
+    assert commerce_rejection(mut t,"ListSiteOrders",q,403)
+    q.set("site_id",shop.site)
+    q.set("tenant_id","other")
+    assert commerce_rejection(mut t,"ListSiteOrders",q,403)
+    q.remove("tenant_id")
+    t.who = owner
+    let _ = site_revoke(mut t,shop.buyer_grant)?
+    t.who = site_principal("buyer")
+    assert commerce_rejection(mut t,"ListSiteOrders",q,403)
+}
+
+test "edition selection still verifies the stored purchase terms before filtering" {
+    let t = finance_tx()
+    let shop = storefront(mut t)?
+    let offer = storefront_publish(mut t,shop)?
+    let id = scoped_call(mut t,"PlaceSiteOrder",storefront_request(offer)?)?.child("order").require("id")?
+    let row = t.get("site_order",id)?
+    let terms = row.read<Doc>("terms")?
+    terms.number("offering_version",2)
+    row.put("terms",terms)
+    put_row(mut t.data,"site_order",id,row)
+    let q = field("site_id",shop.site)
+    q.set("offering_id",offer.require("id")?)
+    q.number("offering_version",1)
+    assert commerce_rejection(mut t,"ListSiteOrders",q,409)
+}

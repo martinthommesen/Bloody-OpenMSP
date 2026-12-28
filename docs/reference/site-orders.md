@@ -66,7 +66,9 @@ An order that replaces another has `supersedes`. An order that was replaced has 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Send `site_id` and optional `status`. Returns `orders` visible under the same rules as `GetSiteOrder`. Filtering and visibility checks precede pagination. The list includes buyer `recovery` where applicable. Use `status` set to `SUPERSEDED` for replaced orders and `GetSiteOrder` for individual links.
+Send `site_id` and optional `status` and [page](../reference.md#common-fields). To [find orders for one offer edition](../site-orders.md#find-orders-for-one-offer-edition), also supply `offering_id` and `offering_version` together. Use the exact ID and positive integer version saved on the order. Supplying just one field fails. Omit both to include every edition.
+
+Returns `orders` visible under the same rules as `GetSiteOrder`. The edition and status filters apply together to the saved orders, even after the offer changes or is withdrawn. Only visible matches count toward `page.total_count` and pagination. An edition with no visible matches returns an empty list. The list includes buyer `recovery` where applicable. Use `status` set to `SUPERSEDED` for replaced orders and `GetSiteOrder` for individual links.
 
 ## DecideSiteOrder
 
