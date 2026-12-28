@@ -1,0 +1,250 @@
+namespace openmsp
+
+priv fn decide_fixture_risk(mut t: Tx,f: VarianceFixture,accept: bool = true,until: str = "") -> Doc fails { Fault } {
+    let ask = variance_input(t,f)
+    if !until.is_empty() { ask.set("due_at",until) }
+    let _ = scoped_call(mut t,"RequestInventoryException",ask)?
+    let staff = t.who.clone()
+    t.who = site_principal("kim")
+    let vote = variance_vote(variances(mut t,f.d.site)?[0],accept)?
+    let reply = scoped_call(mut t,"DecideInventoryException",vote)?.child("exception")
+    t.who = staff
+    reply
+}
+
+test "staff see an overdue approved risk at its deadline without granting an extension" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let ask = variance_input(t,f)
+    let observed = observed_inventory(t,f.d.source,1)?
+    let expected = t.get("inventory_manifest",f.d.source)?
+    let accepted = decide_fixture_risk(mut t,f)?
+    assert accepted.flag("active") && !accepted.has("risk_review")
+    let id = accepted.require("id")?
+    let stored = t.get("inventory_exception",id)?
+    let snapshot = t.get("inventory_latest",f.d.source)?
+    let seq = t.seq()
+    t.now += 239
+    let expiring = variances(mut t,f.d.site)?[0]
+    assert expiring.flag("active") && !expiring.child("risk_review").flag("overdue")
+    t.now += 1
+    let row = variances(mut t,f.d.site)?[0]
+    assert row.text("status") == "EXPIRED" && !row.flag("active")
+    assert row.text("owner_id") == ask.text("owner_id")
+    let review = row.child("risk_review")
+    assert review.flag("overdue")
+    assert review.flag("owner_available") && review.text("observation") == "SAME_DISCREPANCY"
+    assert review.read<u64>("sequence")? == row.read<u64>("accepted_sequence")?
+    assert row.text("risk") == ask.text("risk") && row.text("safeguard") == ask.text("safeguard")
+    assert row.text("decided_by") == "kim" && row.text("decision") == "APPROVE"
+    assert row.text("reason") == ask.text("reason") && row.text("decision_reason") == "Checked the handover evidence"
+    assert row.text("evidence_reference") == "inspections/95" && row.text("decision_reference") == "handover/2027"
+    assert !row.has("review_token") && !row.has("can_approve")
+    t.now += 1
+    assert variances(mut t,f.d.site)?[0].ordered() == row.ordered()
+    assert t.seq() == seq && t.get("inventory_exception",id)?.ordered() == stored.ordered()
+    assert t.get("inventory_latest",f.d.source)?.ordered() == snapshot.ordered()
+    assert observed_inventory(t,f.d.source,1)?.ordered() == observed.ordered()
+    assert t.get("inventory_manifest",f.d.source)?.ordered() == expected.ordered()
+    assert t.get("inventory_review",f.review.text("id"))?.ordered() == f.review.ordered()
+}
+
+test "an expired proposal or refusal is never an overdue acceptance" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let declined = decide_fixture_risk(mut t,f,false)?
+    let _ = scoped_call(mut t,"RequestInventoryException",variance_input(t,f))?
+    t.now += 241
+    let rows = variances(mut t,f.d.site)?
+    assert rows.len() == 2 && rows[0].text("status") == "EXPIRED"
+    assert rows[1].text("id") == declined.text("id") && rows[1].text("status") == "REJECTED"
+    for row in rows { assert !row.has("risk_review") && !row.flag("active") }
+}
+
+test "a source revision with no matching observation does not erase the owner's overdue review" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let _ = decide_fixture_risk(mut t,f)?
+    let revision = field("source_id",f.d.source)
+    revision.number("expected_version",1)
+    revision.number("stale_after_secs",600)
+    revision.set("reason","New reporting interval")
+    let _ = scoped_call(mut t,"UpdateInventorySource",revision)?
+    t.now += 241
+    let row = variances(mut t,f.d.site)?[0]
+    let review = row.read<RiskReview>("risk_review")?
+    assert review.overdue && review.observation == .Unobserved && review.sequence.is_none()
+    assert !row.child("risk_review").has("sequence")
+    assert !row.flag("active") && row.text("owner_id") == "pager-1"
+    let seq = t.seq()
+    assert (try scoped_call(mut t,"RequestInventoryException",variance_input(t,f))) is .Err(e) && e.status == 409
+    assert t.seq() == seq && variances(mut t,f.d.site)?[0].ordered() == row.ordered()
+    t.who = site_principal("kim")
+    let limited = variances(mut t,f.d.site)?[0]
+    assert limited.text("status") == "EXPIRED" && !limited.has("risk_review")
+    assert !limited.has("owner_id") && !limited.has("decision_reason") && !limited.has("decision_reference")
+}
+
+test "a stale observation can recover before the deadline without a fresh approval" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let original = decide_fixture_risk(mut t,f,true,stamp(t.now+600))?
+    t.now += 300
+    let stale = variances(mut t,f.d.site)?[0]
+    let review = stale.read<RiskReview>("risk_review")?
+    assert !stale.flag("active") && stale.text("status") == "APPROVED"
+    assert !review.overdue && review.observation == .Stale && review.sequence == .Some(1)
+    let _ = inventory_report(mut t,inventory_sample(t,f.d.source,f.payload))?
+    let current = variances(mut t,f.d.site)?[0]
+    let recovered = current.read<RiskReview>("risk_review")?
+    assert current.flag("active") && !recovered.overdue && recovered.observation == .SameDiscrepancy
+    assert recovered.sequence == .Some(2) && current.num("accepted_sequence") == 1
+    assert current.text("id") == original.text("id") && current.text("due_at") == original.text("due_at")
+    assert current.text("decided_at") == original.text("decided_at")
+}
+
+test "suspension denies the list and resuming requires new observations" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let _ = decide_fixture_risk(mut t,f)?
+    change_site_state(mut t,f.d.site,"SUSPENDED")?
+    t.now += 240
+    let staff = t.who.clone()
+    assert (try variances(mut t,f.d.site)) is .Err(e) && e.status == 403
+    t.who = site_principal("kim")
+    assert (try variances(mut t,f.d.site)) is .Err(e) && e.status == 403
+    t.who = staff
+    change_site_state(mut t,f.d.site,"ACTIVE")?
+    let row = variances(mut t,f.d.site)?[0]
+    let review = row.read<RiskReview>("risk_review")?
+    assert review.overdue && review.observation == .Unobserved && review.sequence.is_none()
+    assert row.text("owner_id") == "pager-1" && !row.flag("active")
+}
+
+test "a different discrepancy changes the evidence without moving the approved deadline" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let accepted = decide_fixture_risk(mut t,f)?
+    t.now += 1
+    let _ = inventory_report(mut t,inventory_sample(t,f.d.source,equipment_pair("other")))?
+    let row = variances(mut t,f.d.site)?[0]
+    let review = row.read<RiskReview>("risk_review")?
+    assert !row.flag("active") && !review.overdue && review.observation == .ChangedDiscrepancy
+    assert review.sequence == .Some(2) && row.num("accepted_sequence") == 1
+    t.now += 240
+    let after = variances(mut t,f.d.site)?[0]
+    assert after.text("due_at") == accepted.text("due_at") && !after.flag("active")
+    assert after.read<RiskReview>("risk_review")?.overdue
+    assert after.read<RiskReview>("risk_review")?.observation == .ChangedDiscrepancy
+    let seq = t.seq()
+    assert (try scoped_call(mut t,"RequestInventoryException",variance_input(t,f))) is .Err(e) && e.status == 409
+    assert t.seq() == seq && variances(mut t,f.d.site)?[0].ordered() == after.ordered()
+}
+
+test "matching equipment alone cannot close an overdue inventory review" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t,"changed")?
+    let _ = decide_fixture_risk(mut t,f)?
+    t.now += 241
+    let _ = inventory_report(mut t,inventory_sample(t,f.d.source,equipment_pair("healthy")))?
+    let row = variances(mut t,f.d.site)?[0]
+    let review = row.read<RiskReview>("risk_review")?
+    assert row.text("kind") == "MODEL" && !row.flag("active")
+    assert review.overdue && review.observation == .NoDifference
+    clear_variance_fixture(mut t,f)?
+    let closed = variances(mut t,f.d.site)?[0]
+    assert closed.text("status") == "RESOLVED" && !closed.has("risk_review") && !closed.flag("active")
+}
+
+test "only a new independent approval replaces the overdue review and preserves its history" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let first = decide_fixture_risk(mut t,f)?
+    let old = t.get("inventory_exception",first.require("id")?)?
+    t.now += 240
+    let _ = inventory_report(mut t,inventory_sample(t,f.d.source,f.payload))?
+    let current = t.get("inventory_latest",f.d.source)?
+    let observed = observed_inventory(t,f.d.source,2)?
+    let ask = variance_input(t,f)
+    ask.set("reason","Still waiting for a visit")
+    ask.set("evidence_reference","inspections/96")
+    let next = scoped_call(mut t,"RequestInventoryException",ask)?.child("exception")
+    assert !next.flag("active") && next.text("id") != first.text("id")
+    let waiting = variances(mut t,f.d.site)?
+    let prior = waiting[1].read<RiskReview>("risk_review")?
+    assert prior.overdue && prior.observation == .SameDiscrepancy && prior.sequence == .Some(2)
+    assert !waiting[0].has("risk_review") && !waiting[1].flag("active")
+    let staff = t.who.clone()
+    t.who = site_principal("kim")
+    let vote = variance_vote(variances(mut t,f.d.site)?[0])?
+    vote.set("reason","Checked the updated inspection")
+    vote.set("evidence_reference","handover/2028")
+    let decision = scoped_call(mut t,"DecideInventoryException",vote)?.child("exception")
+    assert decision.flag("active") && !decision.has("risk_review")
+    t.who = staff
+    let q = field("site_id",f.d.site)
+    let page = field("page_size",1u64)
+    q.put("page",page)
+    let renewed = scoped_call(mut t,"ListInventoryExceptions",q)?.items("exceptions")[0]
+    assert renewed.num("accepted_sequence") == 2 && !renewed.read<RiskReview>("risk_review")?.overdue
+    assert renewed.text("decision_reason") == vote.text("reason") && renewed.text("reason") == ask.text("reason")
+    assert renewed.text("evidence_reference") == ask.text("evidence_reference")
+    assert renewed.text("decision_reference") == vote.text("evidence_reference")
+    page.number("offset",1)
+    q.put("page",page)
+    let prior_page = scoped_call(mut t,"ListInventoryExceptions",q)?.items("exceptions")[0]
+    assert prior_page.text("status") == "EXPIRED" && !prior_page.flag("active")
+    assert prior_page.text("id") == first.text("id") && !prior_page.has("risk_review")
+    assert t.get("inventory_exception",first.text("id"))?.ordered() == old.ordered()
+    assert t.get("inventory_latest",f.d.source)?.ordered() == current.ordered()
+    assert observed_inventory(t,f.d.source,2)?.ordered() == observed.ordered()
+    assert t.get("inventory_review",f.review.text("id"))?.ordered() == f.review.ordered()
+}
+
+test "declining a replacement does not remove the earlier overdue decision" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let first = decide_fixture_risk(mut t,f)?
+    t.now += 241
+    let declined = decide_fixture_risk(mut t,f,false)?
+    let rows = variances(mut t,f.d.site)?
+    assert rows.len() == 2 && rows[0].text("id") == declined.text("id") && !rows[0].has("risk_review")
+    assert rows[1].text("id") == first.text("id") && rows[1].read<RiskReview>("risk_review")?.overdue
+    assert !rows[0].flag("active") && !rows[1].flag("active")
+}
+
+test "an overdue review grants no new vote or access and a replay remains historical" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let _ = scoped_call(mut t,"RequestInventoryException",variance_input(t,f))?
+    let staff = t.who.clone()
+    t.who = site_principal("kim")
+    let vote = variance_vote(variances(mut t,f.d.site)?[0])?
+    vote.set("idempotency_key","first-risk-decision")
+    let accepted = scoped_call(mut t,"DecideInventoryException",vote)?
+    t.now += 241
+    let before = t.seq()
+    assert scoped_call(mut t,"DecideInventoryException",vote)?.ordered() == accepted.ordered()
+    vote.set("idempotency_key","new-risk-decision")
+    assert (try scoped_call(mut t,"DecideInventoryException",vote)) is .Err(e) && e.status == 409
+    t.who = site_principal("unassigned")
+    assert (try variances(mut t,f.d.site)) is .Err(e) && e.status == 403
+    t.who = staff
+    let expired = variances(mut t,f.d.site)?[0]
+    assert !expired.flag("active") && expired.read<RiskReview>("risk_review")?.overdue && t.seq() == before
+}
+
+test "a revoked approval has no review reminder at its old deadline" {
+    let t = trial_tx()
+    let f = variance_fixture(mut t)?
+    let first = decide_fixture_risk(mut t,f)?
+    let q = field("site_id",f.d.site)
+    q.set("exception_id",first.require("id")?)
+    q.number("expected_version",first.read<u64>("version")?)
+    q.set("reason","The fallback desk closed")
+    let _ = scoped_call(mut t,"RevokeInventoryException",q)?
+    t.now += 240
+    let row = variances(mut t,f.d.site)?[0]
+    assert row.text("status") == "REVOKED" && !row.flag("active") && !row.has("risk_review")
+    assert row.text("revocation_reason") == q.text("reason") && row.text("decision") == "APPROVE"
+}

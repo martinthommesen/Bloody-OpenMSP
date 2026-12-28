@@ -1,7 +1,53 @@
 namespace openmsp
 
-priv fn variance_view(t: Tx,site: Doc,row: Doc) -> Doc fails { Fault } {
-    let view = if site_staff(t) { row.clone() } else {
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum VarianceObservation { SameDiscrepancy, ChangedDiscrepancy, NoDifference, Stale, Unobserved, Unmapped, Paused }
+
+@derive(Copy,std.Json)
+priv struct RiskReview {
+    priv overdue: bool
+    priv owner_available: bool
+    priv observation: VarianceObservation
+    @std.Json(omit_empty:true) priv sequence: Option<u64> = .None
+}
+
+/// The exception link follows the newest request, even before a vote.
+/// Only a later approval for this review retires the earlier reminder.
+/// Consider all site rows, including decisions outside the current page.
+priv fn variance_approvals(rows: Vec<Doc>) -> Map<str,u64> fails { Fault } {
+    let approvals = Map.new<str,u64>()
+    for row in rows {
+        if !row.has("decision") || row.read<HandoverVote>("decision")? != .Approve { continue }
+        let id = row.require("review_id")?
+        let at = exact_second(row.require("decided_at")?)?
+        if approvals.lookup(id) is .Some(previous) && previous >= at { continue }
+        approvals.insert(id,at)
+    }
+    approvals
+}
+
+/// A new observation can report the original discrepancy again. Use the
+/// inventory review's identity rule even after the approval has expired.
+priv fn variance_observation(t: Tx,row: Doc,current: InventoryAssessment) -> VarianceObservation fails { Fault } {
+    match current.status {
+        .Paused => .Paused
+        .Unmapped => .Unmapped
+        .Unobserved => .Unobserved
+        .Stale => .Stale
+        .Review | .Provisional | .Verified => .NoDifference
+        .Drift => {
+            let latest = t.get("inventory_latest",row.require("source_id")?)?
+            if discrepancy_key(latest,current.differences) == row.require("discrepancy_key")? {
+                .SameDiscrepancy
+            } else { .ChangedDiscrepancy }
+        }
+    }
+}
+
+priv fn variance_view(t: Tx,site: Doc,row: Doc,last_approval: Option<u64> = .None) -> Doc fails { Fault } {
+    let staff = site_staff(t)
+    let view = if staff { row.clone() } else {
         row.only("id version site_id kind owner_team risk safeguard due_at created_at decided_at revoked_at")
     }
     let status = variance_status(t,row)?
@@ -9,14 +55,24 @@ priv fn variance_view(t: Tx,site: Doc,row: Doc) -> Doc fails { Fault } {
         independent_site_reviewer(t,row.require("requested_by")?,row.require("owner_id")?) &&
         site_rights(t,site)?.contains(.Approve)
     let active = false
-    if reviewer || status == .Approved {
+    let show_review = staff && last_approval is .Some(at) && (status is .Approved | .Expired) &&
+        row.read<VarianceStatus>("status")? == .Approved && row.time("decided_at")? == at
+    if reviewer || status == .Approved || show_review {
         let review = t.get("inventory_review",row.require("review_id")?)?
         let source = t.get("inventory_source",row.require("source_id")?)?
-        let supported = variance_supported(t,row,review,assess_inventory(t,source)?)?
+        let current = assess_inventory(t,source)?
+        let supported = variance_supported(t,row,review,current)?
         if reviewer {
             view.set("review_token",variance_token(t,row))
             view.toggle("can_approve",supported)
-        } else { active = supported }
+        } else if status == .Approved { active = supported }
+        if show_review {
+            view.put("risk_review",RiskReview {
+                overdue:status == .Expired,owner_available:risk_owner_available(t,row)?,
+                observation:variance_observation(t,row,current)?,
+                sequence:if current.sequence == 0 { .None } else { .Some(current.sequence) }
+            })
+        }
     }
     view.put("status",status)
     view.toggle("active",active)
