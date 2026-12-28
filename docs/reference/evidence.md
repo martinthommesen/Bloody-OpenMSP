@@ -14,7 +14,7 @@ Returns `methods` with every command's name, domain, access, scope, effect and r
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Choose `subscribed_collections` or accept the allowed defaults. `WORK_ITEMS` and `CFS_HEALTH` are available to interactive roles. `ALARMS` and `APPROVALS` require staff. Keep the returned sets with their `cursors` and `store_epoch_id`.
+Omit `subscribed_collections` or send an empty list to get every collection your [access](../reference.md#read-an-entry) allows. Roles with `any` access can select `WORK_ITEMS` and `CFS_HEALTH`. `ALARMS` requires `operations`. `APPROVALS` requires `staff`. Keep the returned sets with their `cursors` and `store_epoch_id` to [resume the snapshot](../sync.md#load-and-resume).
 
 ## StreamDeltas
 
