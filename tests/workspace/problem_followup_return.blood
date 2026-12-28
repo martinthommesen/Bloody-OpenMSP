@@ -1,0 +1,238 @@
+namespace openmsp
+
+// An operator returns to page two after reviewing a related item. Use the
+// expected public URLs here, independently of the workspace link builders.
+priv const RELAY_REVIEW_QUEUE: str = "/app/queue?tenant=acme&tab=open&q=relay&sort=priority&kind=PROBLEM&state=OPEN"
+
+priv fn relay_review_item(key: str) -> str {
+    "/app/item?tenant=acme&from_tab=open&from_q=relay&from_sort=priority&from_kind=PROBLEM&from_state=OPEN&from_offset=25&id=$key"
+}
+
+priv fn relay_review_page(path: str,cookie: str) -> str needs { http.App } fails { Fault,std.Malformed } {
+    let response = visit(path,cookie)
+    if response.status != 200 { fail conflict("Expected work page, got ${response.status}") }
+    response.body_text()?
+}
+
+// Check the related-item picker itself. Other forms on the detail page
+// carry the same queue fields and cannot establish that this one keeps them.
+priv fn relay_review_picker(page: str,key: str) -> bool {
+    for part in page.split("<form") {
+        let form = part.split("</form>")[0].clone()
+        if !form.contains("name=\"related\"") { continue }
+        return form.contains("name='id' value='$key'") && form.contains("name='from_tab' value='open'") &&
+            form.contains("name='from_q' value='relay'") && form.contains("name='from_sort' value='priority'") &&
+            form.contains("name='from_kind' value='PROBLEM'") && form.contains("name='from_state' value='OPEN'") &&
+            form.contains("name='from_offset' value='25'") && form.contains("Review link")
+    }
+    false
+}
+
+priv fn relay_review_draft(kind: str,title: str,resource: str = "") -> Doc {
+    let q = field("kind",kind)
+    q.set("title",title)
+    q.number("priority",4)
+    if !resource.is_empty() { q.set("primary_resource_uri",resource) }
+    q
+}
+
+priv struct RelayReviewPair {
+    priv problem: Doc
+    priv target: Doc
+    priv relation: str
+}
+
+priv fn relay_review_input(pair: RelayReviewPair) -> Doc fails { Fault } {
+    let q = field("source_work_item_id",pair.problem.require("id")?)
+    q.set("target_work_item_id",pair.target.require("id")?)
+    q.set("link_kind",pair.relation)
+    q.number("expected_problem_version",pair.problem.read<u64>("version")?)
+    q.number("expected_target_version",pair.target.read<u64>("version")?)
+    q
+}
+
+priv fn relay_review_id(rows: Vec<Doc>,pair: RelayReviewPair) -> str fails { Fault } {
+    let source = pair.problem.require("id")?
+    let target = pair.target.require("id")?
+    let id = ""
+    for row in rows {
+        if row.require("source_work_item_id")? != source || row.require("target_work_item_id")? != target { continue }
+        if !id.is_empty() || row.require("link_kind")? != pair.relation { fail conflict("Duplicate or wrong relationship") }
+        if row.require("source_display_key")? != pair.problem.require("display_key")? ||
+            row.require("target_display_key")? != pair.target.require("display_key")? { fail conflict("Wrong related work keys") }
+        id = row.require("id")?
+    }
+    if id.is_empty() { fail missing("reviewed relationship") }
+    id
+}
+
+test "reviewed problem links survive a filtered queue round trip and exact form replay" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let server = transport_fixture("/workspace/problem-followup-return.db")?
+        // Exactly 25 higher-priority matches. Equal creation times cannot
+        // move either candidate onto page one. A nonmatch tests the search.
+        for i in 0..25 {
+            let q = relay_review_draft("PROBLEM","Relay inspection $i")
+            q.number("priority",2)
+            let _ = test_owner(server,.CreateWorkItem,q)?
+        }
+        let _ = test_owner(server,.CreateWorkItem,relay_review_draft("PROBLEM","Printer reset"))?
+        let scope = "sid:lab:relay:7"
+        let first = test_owner(server,.CreateWorkItem,relay_review_draft("PROBLEM","Relay optics",scope))?.read<Doc>("work_item")?
+        let second = test_owner(server,.CreateWorkItem,relay_review_draft("PROBLEM","Relay routing"))?.read<Doc>("work_item")?
+        let incident = test_owner(server,.CreateWorkItem,relay_review_draft("TROUBLE_TICKET","Relay loss"))?.read<Doc>("work_item")?
+        let change = test_owner(server,.CreateWorkItem,relay_review_draft("CHANGE","Replace relay optic","sid:lab:relay:70"))?.read<Doc>("work_item")?
+        let a = first.require("display_key")?
+        let b = second.require("display_key")?
+        let ticket = incident.require("display_key")?
+        let fix = change.require("display_key")?
+        assert a != b && first.require("primary_resource_uri")? == scope
+        assert change.require("primary_resource_uri")? == "sid:lab:relay:70"
+        let return_to = "$RELAY_REVIEW_QUEUE&offset=25"
+        let ids: Vec<str> = []
+        let pairs: Vec<RelayReviewPair> = []
+
+        provide { Web(server.clone()) } {
+            let cookie = evidence_login(TEST_OWNER)?
+            let page_one = html.decode_entities(relay_review_page(RELAY_REVIEW_QUEUE,cookie)?)
+            assert page_one.contains("27 items") && page_one.contains("Relay inspection")
+            assert !page_one.contains("Relay optics") && !page_one.contains("Relay routing")
+            let next = "/app/queue?tenant=acme&q=relay&kind=PROBLEM&tab=open&sort=priority&state=OPEN&offset=25"
+            assert page_one.contains("href='$next' rel='next'")
+            let page_two = html.decode_entities(relay_review_page(next,cookie)?)
+            assert page_two.contains("rel='prev'") && !page_two.contains("rel='next'")
+            assert !page_two.contains("Relay inspection") && !page_two.contains("Printer reset")
+            // Change only the target on the first review, only the source
+            // on the second. Each old form must fail for its own stale side.
+            for key in [a.clone(),b.clone()] {
+                assert page_two.contains(relay_review_item(key))
+                let item = relay_review_page(relay_review_item(key),cookie)?
+                assert item.contains("Link an incident or change") && relay_review_picker(item,key)
+                let old = relay_review_page("${relay_review_item(key)}&related=$ticket",cookie)?
+                let revision = incident.read<u64>("version")?
+                assert old.contains("Link $key (v1)") && old.contains(">$ticket</a> (v$revision)")
+                let previous = help_payload(old,"link_problem")?
+                let subject = if key == a { incident.clone() } else { second.clone() }
+                let edit = field("work_item_id",subject.require("id")?)
+                edit.number("expected_version",subject.read<u64>("version")?)
+                edit.set("title",if key == a { "Relay loss confirmed" } else { "Relay routing review" })
+                let edited = test_owner(server,.UpdateWorkItem,edit)?.read<Doc>("work_item")?
+                assert edited.read<u64>("version")? == 2 && edited.require("id")? == subject.require("id")?
+                assert edited.require("display_key")? == subject.require("display_key")?
+                assert edited.require("title")? == edit.require("title")?
+                if key == a { incident = edited.clone() } else { second = edited.clone() }
+                let stale = http.call_req(form_request("/app/item",previous,cookie))
+                assert stale.status == 409
+                assert stale.body_text()?.contains("Work changed. Review both work items again.")
+                let query = field("work_item_id",key)
+                assert test_owner(server,.ListWorkItemLinks,query)?.read<Vec<Doc>>("links")?.is_empty()
+            }
+
+            // A common prefix is insufficient. The GET explains the mismatch,
+            // and the versioned command must also reject the uncorrected pair.
+            let wrong = relay_review_page("${relay_review_item(a)}&related=$fix",cookie)?
+            assert wrong.contains("Select a change for the problem resource.")
+            assert !wrong.contains("Link corrective change")
+            let mismatch = RelayReviewPair { problem:first.clone(),target:change.clone(),relation:"mitigated_by" }
+            let request = relay_review_input(mismatch)?
+            let result = try test_owner(server,.LinkWorkItems,request)
+            match move result {
+                .Ok(_) => fail conflict("A different relay was accepted")
+                .Err(e) => { assert e.status == 400 && e.message == "Select a change for the problem resource." }
+            }
+            for key in [a.clone(),b.clone(),ticket.clone(),fix.clone()] {
+                let q = field("work_item_id",key)
+                assert test_owner(server,.ListWorkItemLinks,q)?.read<Vec<Doc>>("links")?.is_empty()
+            }
+            let correct = field("work_item_id",change.require("id")?)
+            correct.number("expected_version",change.read<u64>("version")?)
+            correct.set("primary_resource_uri",scope)
+            change = test_owner(server,.UpdateWorkItem,correct)?.read<Doc>("work_item")?
+            assert change.read<u64>("version")? == 2 && change.require("display_key")? == fix
+            assert change.require("id")? == correct.require("work_item_id")?
+            assert change.require("primary_resource_uri")? == scope
+
+            pairs.push(RelayReviewPair { problem:first.clone(),target:incident.clone(),relation:"suspected_cause_of" })
+            pairs.push(RelayReviewPair { problem:second.clone(),target:incident.clone(),relation:"suspected_cause_of" })
+            pairs.push(RelayReviewPair { problem:first.clone(),target:change.clone(),relation:"mitigated_by" })
+            for pair in pairs {
+                let key = pair.problem.require("display_key")?
+                let other = pair.target.require("display_key")?
+                let destination = relay_review_item(key)
+                let page = relay_review_page("$destination&related=$other",cookie)?
+                let revision = pair.problem.read<u64>("version")?
+                assert page.contains("Link $key (v$revision)") && page.contains(">$other</a> (v2)")
+                assert page.contains(pair.target.require("title")?)
+                if other == fix { assert page.contains("Link corrective change") && page.contains("Resource · $scope") }
+                else { assert page.contains("Record hypothesis") }
+                let body = help_payload(page,"link_problem")?
+                let query = field("work_item_id",key)
+                let expected_count: u64 = if other == fix { 2 } else { 1 }
+                let original_id = ""
+                for attempt in 0..2 {
+                    let saved = http.call_req(form_request("/app/item",body,cookie))
+                    assert saved.status == 303
+                    let location = saved.header("Location") ?? fail missing("problem redirect")
+                    assert location == destination
+                    let links = test_owner(server,.ListWorkItemLinks,query)?.read<Vec<Doc>>("links")?
+                    assert links.len() == expected_count
+                    let id = relay_review_id(links,pair)?
+                    if attempt == 0 {
+                        assert !ids.contains(id)
+                        original_id = id.clone()
+                    } else { assert id == original_id }
+                }
+                // A fresh command for the same relationship must also return its original ID.
+                let same = test_owner(server,.LinkWorkItems,relay_review_input(pair)?)?.read<Doc>("link")?
+                assert same.require("id")? == original_id
+                ids.push(move original_id)
+            }
+        }
+
+        // Fresh workspace, same simulated store. Check both ends without
+        // depending on relationship iteration order or the first session.
+        assert pairs.len() == 3 && ids.len() == 3
+        provide { Web(server.clone()) } {
+            let cookie = evidence_login(TEST_OWNER)?
+            for saved in [first.clone(),second.clone(),incident.clone(),change.clone()] {
+                let key = saved.require("display_key")?
+                let item = test_owner(server,.GetWorkItem,field("id_or_display_key",key))?.read<Doc>("work_item")?
+                for name in ["id","display_key","title","kind","lifecycle_state"] {
+                    assert item.require(name)? == saved.require(name)?
+                }
+                assert item.read<u64>("version")? == saved.read<u64>("version")?
+                assert item.text("primary_resource_uri") == saved.text("primary_resource_uri")
+                let links = test_owner(server,.ListWorkItemLinks,field("work_item_id",key))?.read<Vec<Doc>>("links")?
+                let detail = html.decode_entities(relay_review_page(relay_review_item(key),cookie)?)
+                assert detail.contains("href='$return_to'") && detail.contains("Write an update")
+                if key == ticket { assert detail.contains("Agreement deadlines") }
+                if key == a || key == b {
+                    let version = saved.read<u64>("version")?
+                    assert detail.contains("Problem follow-up") && detail.contains("Revision $version")
+                }
+                let expected: u64 = if key == a || key == ticket { 2 } else { 1 }
+                assert links.len() == expected
+                if key == b { assert !detail.contains("Mitigation ·") }
+                for i in 0..pairs.len() {
+                    let source = pairs[i].problem.require("display_key")?
+                    let target = pairs[i].target.require("display_key")?
+                    if key != source && key != target { continue }
+                    assert relay_review_id(links,pairs[i])? == ids[i]
+                    let outgoing = key == source
+                    let other = if outgoing { target.clone() } else { source.clone() }
+                    let label = if target == fix {
+                        if outgoing { "Mitigation" } else { "Mitigation for" }
+                    } else {
+                        if outgoing { "May explain" } else { "Suspected cause" }
+                    }
+                    let url = relay_review_item(other)
+                    assert detail.split("$label · <a href='$url'>$other</a>").len() == 2
+                }
+            }
+            let back = html.decode_entities(relay_review_page(return_to,cookie)?)
+            assert back.contains(relay_review_item(a)) && back.contains(relay_review_item(b))
+            assert back.contains("27 items") && !back.contains("Relay inspection")
+        }
+    }
+}
