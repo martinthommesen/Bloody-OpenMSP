@@ -114,6 +114,13 @@ function Write-FixtureManifest([string]$Folder) {
     [IO.File]::WriteAllText("$Folder/SHA256SUMS", ($rows -join "`n") + "`n")
 }
 
+# Flip one bit after writing the manifest. Only the payload digest changes.
+function Edit-FixtureByte([string]$Path) {
+    $bytes = [IO.File]::ReadAllBytes($Path)
+    $bytes[0] = $bytes[0] -bxor 1
+    [IO.File]::WriteAllBytes($Path,$bytes)
+}
+
 $cases = [ordered]@{
     ready = {}
     missing_exe = { [IO.File]::Delete($exe) }
@@ -129,6 +136,10 @@ $cases = [ordered]@{
     duplicate = { [IO.File]::AppendAllText($sums,$lines[0]) }
     bad_digest = { [IO.File]::WriteAllText($sums,($lines -join '').Replace($zoneDigest,('0' * 64))) }
     extra = { [IO.File]::WriteAllText("$dir/unexpected",'extra') }
+    corrupt_guide = { Edit-FixtureByte $install }
+    corrupt_license = { Edit-FixtureByte "$dir/LICENSE" }
+    corrupt_exe = { Edit-FixtureByte $exe }
+    corrupt_zones = { Edit-FixtureByte $archive }
 }
 $results = [ordered]@{}
 $temp = [IO.Directory]::CreateTempSubdirectory('OpenMSP [東京] ')
