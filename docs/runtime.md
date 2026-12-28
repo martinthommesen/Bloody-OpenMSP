@@ -91,7 +91,8 @@ The probe creates no files or directories. After initialization or recovery the 
 
 ## Read the result
 
-- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A retry after a lost reply needs the [original body and key](commands.md#retry-a-command).
+- `call` and `request` print a JSON object on success. A command fault normally exits with status 1 and writes a JSON error to standard error. Inspect `code` and `message`. A version conflict needs a fresh read before editing. A [gateway error](transport.md#recover-from-capacity-limits) with `unexpected gateway response` can leave a write’s outcome uncertain.
+- After a lost or ambiguous reply, check the command’s [retry policy](commands.md#retry-a-command). For a replayable write sent with an `idempotency_key`, use the same principal, tenant, command, body and key. For an unkeyed write or a `no_receipt` command, check the record, action or lease before acting again. Never generate a new key to resolve an uncertain outcome.
 - `worker` and `edge` repeat until stopped unless `--once` is present. With `--once`, status 2 means the cycle returned a summary with conditions requiring attention. See [worker counters](worker.md) and [edge results](edge.md). A zero exit can still leave pending work. Inspect the counters and the affected record.
 - A session table at capacity refuses new logins with HTTP 503. Expired sessions free space. Restarting the process ends all browser sessions. Restart also reloads static credentials and profile settings.
 
