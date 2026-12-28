@@ -4,18 +4,30 @@ Use one cache per authenticated principal and tenant. Keep rows and cursors in m
 
 ## Load and resume
 
-1. Call `BootstrapSyncSnapshot` with the selected `tenant_id` and a list in `subscribed_collections`. If the list is absent or empty, requesters get `WORK_ITEMS` and `CFS_HEALTH`. Client staff also get `APPROVALS`. Operators, administrators and owners additionally get `ALARMS`. When updating a client cache that included raw alarms, discard that cache and bootstrap the currently authorized collections. Repeating a collection keeps its first position. Unsupported names or malformed selections fail with 400. An unavailable collection fails with 403.
+1. Call [`BootstrapSyncSnapshot`](reference/evidence.md#bootstrapsyncsnapshot) with the selected `tenant_id` and a list in `subscribed_collections`. An absent or empty list selects `WORK_ITEMS` and `CFS_HEALTH`, then `ALARMS` for callers with `operations` access and `APPROVALS` for callers with `staff` access. Repeating a collection keeps its first position. Unsupported names or malformed selections fail with 400. Requesting a collection outside your [access class](reference.md#read-an-entry) fails with 403. For example, a `client` can subscribe to approvals but cannot request alarms. Discard any old client cache that included raw alarms and bootstrap again.
 2. Replace the cache with the returned collection arrays and save `store_epoch_id` and `cursors` together. Each cursor covers one collection in the tenant's journal. Treat the complete cursor as opaque. Keep its exact field values and numeric precision.
-3. Call `StreamDeltas` with the same selection, `expected_store_epoch_id` set to that epoch, `resume_snapshot` set to `true` and the saved `cursors` array. This command returns a finite batch. Apply one request at a time.
+3. Call [`StreamDeltas`](reference/evidence.md#streamdeltas) with the same selection, `expected_store_epoch_id` set to that epoch, `resume_snapshot` set to `true` and the saved `cursors` array. This command returns a finite batch. Apply one request at a time.
 4. Apply the batch and save `updated_cursors` atomically. Use that complete array as `cursors` for the next call. Retry an interrupted batch with the last fully applied array. Bootstrap again to change the selected collections.
 
-For a [private local store](../README.md#try-a-private-local-database) with tenant `acme`, a request for work and health looks like this.
+Try one poll as the local owner of the [private example store](../README.md#try-a-private-local-database) with tenant `acme`. This Bash example uses Python 3 to preserve integer precision. It prints the first batch and discards the snapshot rows.
 
-```sh
-./openmsp call BootstrapSyncSnapshot '{"tenant_id":"acme","subscribed_collections":["WORK_ITEMS","CFS_HEALTH"]}'
+```bash
+(
+  set -euo pipefail
+  query='{"tenant_id":"acme","subscribed_collections":["WORK_ITEMS","CFS_HEALTH"]}'
+  resume=$(./openmsp call BootstrapSyncSnapshot "$query" | python3 -c '
+import json, sys
+request = json.loads(sys.argv[1])
+snapshot = json.load(sys.stdin)
+request.update(expected_store_epoch_id=snapshot["store_epoch_id"],
+               resume_snapshot=True, cursors=snapshot["cursors"])
+json.dump(request, sys.stdout)
+' "$query")
+  printf '%s\n' "$resume" | ./openmsp call StreamDeltas -
+)
 ```
 
-Expect two cursors, `work_items` and `cfs_health`. To resume, run `./openmsp call StreamDeltas -` and supply the request from step 3 as JSON on standard input. With no intervening writes, expect two `updated_cursors`, empty `deltas`, a health replacement and the current timer updates. The [reconnection test](../tests/boundaries.blood) shows the complete sequence.
+The snapshot arrays are `work_items` and `cfs_health`. The two cursors have `collection` values `WORK_ITEMS` and `CFS_HEALTH`, in that order. With no intervening writes, expect two entries in `updated_cursors` and an empty `deltas` array. The batch also includes a complete `cfs_health` replacement and `work_timer_updates`. Either array can be empty. The [reconnection test](../tests/boundaries.blood) shows repeated polls.
 
 Access checks take precedence over cursor checks. An authorized resume needs one valid cursor per selected collection. A missing, repeated, extra or altered cursor, a different actor or role, a changed epoch or a different journal prefix requires a reset (409). Discard the cache and reload. Without `resume_snapshot` a missing cursor starts its collection at sequence zero. Use that mode only to build an empty cache. Clear local data on logout, loss of access, expiry of a browser lease or a change of principal.
 

@@ -4,7 +4,7 @@ The worker advances clocks, processes approved [order steps](orders.md) and [age
 
 ## Try a single cycle
 
-Start with a private `acme` tenant from the [setup guide](../README.md#try-a-private-local-database). Follow the first two commands in the [local order example](orders.md#run-an-order-without-an-external-account) to create a pending order. Save the following as a private file called `worker.json`.
+Start with a fresh `acme` tenant. Stop after `CreateTenant` in the [setup guide](../README.md#try-a-private-local-database). In the same shell, run only `ApplyBlueprint` and `CreateWorkItem` from the [local order example](orders.md#run-an-order-without-an-external-account), once each. Leave `ClaimOrderStep` to the worker. Save the following as a private file called `worker.json`.
 
 ```json
 {"tenant_id":"acme","actor":"dispatcher"}
