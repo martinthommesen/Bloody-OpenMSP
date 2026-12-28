@@ -22,6 +22,16 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id`. Returns `onboarding` with a separate `version`, current `status` and the available `lead` if appointed. Version 0 means no draft. A saved scope includes `handover_version`, the preparer, terms, evidence, blockers and `recorded_status`. Compare these with the current status (`PROVISIONAL`, `APPROVED`, `REJECTED` or `SUPERSEDED`). Only the [designated operator](organization.md#grantsiteaccess) receives a `review_token` for a provisional draft.
 
+A saved draft also returns `onboarding.installation_comparison`. It pairs the evidence retained for this exact onboarding revision with the current assessment in the same authorized read. The additional field is absent at version 0, in write replies and retries, in history and in customer readiness.
+
+When `state` is `COMPLETE`, compare `recorded_version`, `recorded_checked_at` and `current_checked_at`. Times are UTC seconds. The `rows` array lists the union of sources in ascending `source_id` order. A site with no installations returns an empty array.
+
+- Each row has a `binding` of `SAME`, `CHANGED`, `ADDED`, `REMOVED` or `UNRESOLVED`. A known source or manifest revision change remains visible even without a reading. With the same source and manifest, a missing reading leaves the match unresolved. Added and removed describe membership in the assessment.
+- The `observation` is `SAME`, `LATER`, `RECORDED_ONLY`, `CURRENT_ONLY` or `NEITHER`. For example, `SAME` binding and `LATER` observation means a new poll confirmed the same installation. Reopen a pending review before voting. The existing status and blockers determine whether approval applies.
+- Each present side, `recorded` or `current`, has `source_version`, `manifest_version` and `evidence_revision`. A reading adds `sequence` and `observed_at`. Without one, the evidence revision is 0 and both reading fields are absent. A later return to an earlier equipment value still has a new revision.
+
+Otherwise the comparison contains only `state`. `UNAVAILABLE` means no exact event was found. `INCONSISTENT` covers ambiguous or contradictory evidence. `CLOCK_CONFLICT` covers a check preceding its reading or a live assessment preceding the saved check. `OVER_LIMIT` means a side exceeded 128 sources or observations. There is no partial list. These results leave the current determination and review token rules unchanged. The comparison provides no independent assurance of freshness or authorization.
+
 ## DecideSiteOnboarding
 
 Write · Access `staff` · Scope `tenant` · Retry `require_key`
