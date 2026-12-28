@@ -255,6 +255,31 @@ Run from the checkout root. When packaging a binary separately, copy [resources/
 
 Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
 
+## Check a proposed Windows artifact
+
+From a trusted checkout, run the [layout test](../tests/windows_artifact.ps1) with PowerShell 7.4+ and no compiler. It checks the [clock adapter's pin](../adapters/clock/portable.blood) and the Oslo entry in the source archive, then uses tiny inert files in temporary directories. Only `ready` and `recovered` should be true. A mismatch exits nonzero. The test never runs an executable from the layout.
+
+```powershell
+pwsh -NoProfile -NonInteractive -File tests/windows_artifact.ps1 -SelfTest
+```
+
+The proposed application directory contains `SHA256SUMS` and exactly the four files below. List them in this order in the manifest. Use one lowercase SHA-256 digest, two spaces, the exact path and LF per line. Use UTF-8 without a byte order mark.
+
+| Path | Expected bytes |
+| --- | --- |
+| `INSTALL.md` | [Windows setup and calendar exercise](windows-install.md) |
+| `LICENSE` | [Project license](../LICENSE) |
+| `openmsp.exe` | Windows binary matching an independently trusted build digest |
+| `resources/zoneinfo.zip` | [Pinned archive](../resources/README.md), unchanged |
+
+For a future candidate, use a private local directory and stop any writers. Supply its absolute path as `$stage` and the expected executable digest from the build record as `$sha256`. Use the matching source revision. The check reads the directory without extracting anything or changing files.
+
+```powershell
+pwsh -NoProfile -NonInteractive -File tests/windows_artifact.ps1 -Root $stage -ExecutableSha256 $sha256
+```
+
+This verifies layout and bytes only. Before claiming installation support, verify the archive digest independently and run [the release exercise](windows-install.md) on the exact artifact and named Windows version, build and architecture. The [host model](../tests/state/windows_artifact.blood) pins the fixture script. Review changes before updating its digest.
+
 ## What CI verifies
 
 macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the nine stages with simulated processes across 36 states and 144 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
