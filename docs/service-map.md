@@ -126,7 +126,7 @@ printf '%s\n' "$query" | ./openmsp call EvaluateServiceMap - |
   jq -e '.nodes[0] | .status == "UNAFFECTED" and .recovery_ready'
 ```
 
-Expect three `true` results. The first confirms the delivery lacks evidence. The second verifies that one measurement arrived. The last confirms fresh healthy evidence. Run the final command again at least 120 seconds after collection. It prints `false` because the sample expired. Inspect `.nodes[0]` to see `UNKNOWN`.
+Expect three `true` results. The first confirms the delivery lacks evidence. The second verifies that one measurement arrived. The last confirms fresh healthy evidence. The sample expires 120 seconds after `observed_at`. Once it expires, repeat the final `EvaluateServiceMap` pipeline with `jq -e '.nodes[0]'` as the last line. With no newer reading, expect `status` to be `UNKNOWN` and `recovery_ready` to be `false`.
 
 ## Change a definition
 
