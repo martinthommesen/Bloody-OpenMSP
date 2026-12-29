@@ -125,7 +125,7 @@ The models call the production commands, require exhaustive `Proved` verdicts an
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
 | [ArticleBoundary](../tests/state/knowledge/access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
-| [ArticlePublication](../tests/state/knowledge/publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
+| [ArticlePublication](../tests/state/knowledge/publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility. Only the owner can publish a current, reviewed copy. The tenant records the source revision and the provider records the shared copy. Each journal names the publisher once. | 28 | 252 |
 | [Withdrawal](../tests/state/knowledge/withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |
 | [RunbookReview](../tests/state/knowledge/review.blood) | Two workspace actions × six review variants. Only complete, explicit owner confirmation at the current revision changes the provider library. | 12 | 84 |
 | [ArticleRanking](../tests/state/knowledge/ranking.blood) | Five passages × four weight choices × spelling × script × result limit. Search and intent quote the same UTF-8 span without double-counting repeated triples. | 160 | 1,760 |
