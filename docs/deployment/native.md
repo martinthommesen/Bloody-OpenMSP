@@ -58,9 +58,21 @@ Compare the source revision and library list with the intended deployment. Stop 
 
 ## Rehearse a closed-store restore
 
-Stay in the verified release directory. Use only a new private directory on local storage with SQLite locking. This disposable example keeps a temporary key in the current shell. Closing the shell loses access to the copies. For any retained store arrange independent key custody before initialization. Keep tracing off.
+Can you tell which backup includes the last acknowledged work? All three copies in this exercise should report ready. One lacks a reply. Another has the reply and its audit history but lacks a later retry receipt.
+
+Stay in the verified release directory. To rehearse from a checkout instead, use its root and the same tested executable throughout. Use one fresh, private Bash shell, local storage with SQLite locking and synthetic data only. Keep listeners, scheduled jobs and workers off. The commands run as the local owner and close the store between calls.
+
+### Set up the trial
+
+This example keeps a temporary key and checkpoints in the shell. Exiting loses access to the copies. For any retained store, protect the original key and the trusted checkpoints independently of the backups. Use a private host because the checkpoint passed to `--expect` can be visible to other local processes.
 
 ```bash
+set +x
+set +a
+set -euo pipefail
+umask 077
+unset key OPENMSP_DB OPENMSP_SECRET OPENMSP_KEYS
+shopt -s dotglob nullglob
 lab=$(mktemp -d "$HOME/openmsp-check.XXXXXXXX")
 lab=$(realpath "$lab")
 mkdir "$lab/live" "$lab/backup" "$lab/restored"
@@ -69,37 +81,122 @@ db="$lab/live/openmsp.db"
 local_openmsp() {
   OPENMSP_SECRET="$key" OPENMSP_DB="$db" ./openmsp "$@"
 }
+save_cutoff() {
+  pin=$(local_openmsp verify-store | jq -er '.snapshot_id | select(test("^[0-9a-f]{64}$"))')
+  local files=("$lab/live/"*)
+  test "${#files[@]}" = 1
+  test "${files[0]}" = "$db"
+  test -f "$db"
+  test ! -L "$db"
+  test ! -e "$lab/backup/$1.db"
+  test ! -L "$lab/backup/$1.db"
+  cp -- "$db" "$lab/backup/$1.db"
+}
 local_openmsp init-store | jq -e '.initialized and .ready'
 local_openmsp status | jq -e '.ready'
-local_openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}'
-local_openmsp call UpsertBusinessCalendar '{"tenant_id":"acme","name":"Oslo","iana_timezone":"Europe/Oslo"}'
+local_openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}' >/dev/null
+local_openmsp call CreateTenant '{"slug":"west","display_name":"West"}' >/dev/null
+local_openmsp call CreateTenant '{"slug":"north","display_name":"North"}' >/dev/null
+local_openmsp call UpsertBusinessCalendar '{"tenant_id":"acme","name":"Oslo","iana_timezone":"Europe/Oslo"}' >/dev/null
 local_openmsp call ListBusinessCalendars '{"tenant_id":"acme"}' | jq -e '.calendars | length == 1 and .[0].iana_timezone == "Europe/Oslo"'
-checkpoint=$(local_openmsp verify-store | jq -er '.snapshot_id | select(test("^[0-9a-f]{64}$"))')
-live_files=("$lab/live/"*)
-test "${#live_files[@]}" = 1
-cp -- "$db" "$lab/backup/openmsp.db"
-db="$lab/restored/openmsp.db"
-cp -- "$lab/backup/openmsp.db" "$db"
-local_openmsp verify-store --expect "$checkpoint"
-local_openmsp status | jq -e '.ready'
-local_openmsp call ListBusinessCalendars '{"tenant_id":"acme"}' | jq -e '.calendars | length == 1 and .[0].iana_timezone == "Europe/Oslo"'
-unset key
-unset -f local_openmsp
 ```
 
-The commands reopen the store between calls. Expect the restored snapshot ID and one Oslo calendar. Only this single-user exercise copies a closed, standalone database. For an occupied installation, stop all writers and workers, account for sidecars and follow [store recovery](../store-recovery.md). Preserve the original database, matching build, original key and trusted pre-copy checkpoint. Never initialize a replacement after a failed start or missing mount. Stage upgrades separately and remove only verified, unused program directories.
+### Save three checkpoints
 
-## Check the stager
+Acme gets a ticket and a public reply. West has no pending audit entries to seal. Its two different keys save separate receipts even though the second call leaves the journal unchanged. North stays in the directory without a separate partition. Keep the returned ticket and reply for comparison.
 
-From the checkout root run the [native examples and finite model](../../.agents/skills/guide-setup/native_stage_model.blood).
+```bash
+created=$(local_openmsp call CreateWorkItem '{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"ticket-1"}')
+local_openmsp call SealMerkleAnchor '{"tenant_id":"west","idempotency_key":"seal-0"}' | jq -e '.no_unanchored_entries'
+save_cutoff ticket
+ticket_pin=$pin
+
+posted=$(local_openmsp call AppendTimelineEntry '{"tenant_id":"acme","work_item_id":"INC-1","body_md":"We are checking your connection.","visibility":"PUBLIC_REQUESTER","idempotency_key":"reply-1"}')
+save_cutoff reply
+reply_pin=$pin
+
+local_openmsp call SealMerkleAnchor '{"tenant_id":"west","idempotency_key":"seal-1"}' | jq -e '.no_unanchored_entries'
+save_cutoff latest
+latest_pin=$pin
+test "$ticket_pin" != "$reply_pin"
+```
+
+### Check each restored file
+
+The function selects the copy only for the duration of the check. It first tries the latest checkpoint on both earlier copies. Require the specific snapshot mismatch. A missing file, a busy store or a wrong key would also fail. Before reading any customer records, verify the copy against its own original checkpoint.
+
+```bash
+check_cutoff() {
+  local db="$lab/restored/$1.db" status=0 expected actual
+  test ! -e "$db"
+  test ! -L "$db"
+  cp -- "$lab/backup/$1.db" "$db"
+  local_openmsp status | jq -e '.ready'
+  if [[ $1 != latest ]]; then
+    local_openmsp verify-store --expect "$latest_pin" >"$lab/out" 2>"$lab/error" || status=$?
+    test "$status" = 1
+    test ! -s "$lab/out"
+    jq -se 'length == 1 and (.[0] | .status == 409 and .code == "aborted" and
+      .message == "store does not match the expected snapshot")' "$lab/error"
+  fi
+  local_openmsp verify-store --expect "$2" |
+    jq -e --arg pin "$2" --argjson count "$3" '.snapshot_id == $pin and .partitions == 3 and .receipts == $count'
+  local_openmsp call ListAuthorizedTenants '{}' | jq -e '[.tenants[].id] == ["acme","north","west"]'
+  local_openmsp call ListAuditEntries '{"tenant_id":"west","verify":true}' |
+    jq -e '.verification.chain_intact == true and .head_seq == 0 and .entries == []'
+  local_openmsp call ListBusinessCalendars '{"tenant_id":"acme"}' |
+    jq -e '.calendars | length == 1 and .[0].iana_timezone == "Europe/Oslo"'
+  {
+    printf '%s\n' "$created" "$posted"
+    local_openmsp call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'
+    local_openmsp call ListTimelineEntries '{"tenant_id":"acme","work_item_id":"INC-1"}'
+    local_openmsp call ListAuditEntries '{"tenant_id":"acme","verify":true}'
+  } | jq -se --arg stage "$1" '
+    def recorded($reply; $operation; $id):
+      .entries[$reply.audit_seal.tenant_seq - 1] as $row |
+      $row.hash == $reply.audit_seal.entry_hash_sha256 and
+      $row.seal.operation == $operation and $row.seal.entity_id == $id;
+    . as [$created,$posted,$work,$timeline,$audit] |
+    ($stage != "ticket") as $answered |
+    length == 5 and ($created.work_item.id | length) > 0 and ($posted.entry.id | length) > 0 and
+    $work.work_item.id == $created.work_item.id and $work.work_item.display_key == "INC-1" and
+    $posted.entry.work_item_id == $created.work_item.id and
+    $posted.entry.visibility == "PUBLIC_REQUESTER" and
+    $posted.entry.body_tokenized_md == "We are checking your connection." and
+    $timeline.entries == (if $answered then [$posted.entry] else [] end) and
+    $audit.verification.chain_intact == true and ($audit.entries | length) == $audit.head_seq and
+    $audit.head_seq == (if $answered then $posted else $created end).audit_seal.tenant_seq and
+    ($audit | recorded($created; "CreateWorkItem"; $created.work_item.id)) and
+    ($audit | recorded($posted; "AppendTimelineEntry"; $posted.entry.id)) == $answered'
+  expected=$(sha256sum < "$lab/backup/$1.db")
+  actual=$(sha256sum < "$db")
+  test "$actual" = "$expected"
+  printf 'Checked %s with %s receipts.\n' "$1" "$3"
+}
+check_cutoff ticket "$ticket_pin" 2
+check_cutoff reply "$reply_pin" 3
+check_cutoff latest "$latest_pin" 4
+unset key pin ticket_pin reply_pin latest_pin created posted
+unset -f local_openmsp save_cutoff check_cutoff
+```
+
+Require three `Checked` lines with receipt counts 2, 3 and 4. The first copy needs reconciliation of the reply and final receipt. The second lacks only the final receipt in this controlled trial. The third matches the chosen cutoff. The owner can verify the recorded audience and reply. Confirming that the requester actually received it requires independent evidence. On success the shell discards the temporary key. Remove only the disposable `$lab` directory when you finish.
+
+Stop on any unexpected result and preserve the files. Never retry a write to discover whether it happened. No check here authorizes starting workers or switching stores. For an occupied installation, stop all writers, close connections, account for SQLite sidecars and follow [store recovery](../store-recovery.md). Preserve the original store, matching build, key and trusted checkpoints. Never initialize a replacement after a failed start or missing mount. Stage upgrades separately and remove only verified, unused program directories.
+
+## Check the restore and the stager
+
+From the checkout root, run the [restore tests](../verification/core.md#retry-recover-and-verify-the-store) and [stager checks](../../.agents/skills/guide-setup/native_stage_model.blood).
 
 ```sh
+blood test tests/store_audit/acknowledgements.blood tests/state/store_acknowledgements.blood --engine native
 cd .agents/skills
 blood test guide-setup/native_stage_model.blood --engine native
 ```
 
-Require exhaustive `Proved` for both models on Linux.
+Require exhaustive `Proved` for all three models on Linux.
 
+* The restore model checks each copy against all three checkpoints in nine states and 27 edges. A mismatched checkpoint must fail, leave the copy unchanged and allow another verification.
 * The image model covers nine sample images and three digest choices, with 27 states and 324 edges. Only matching, approved ELF64 little-endian x86-64 executable and PIE headers pass the admission check.
 * The path model covers unused, partial and issued directories, with three states and 12 edges. It checks installation, failed startup, timeout and retry at another location against temporary files. A child marked as timed out must fail staging even if it reports exit code zero and prints the expected registry. Attempts at an occupied destination must leave the old executable and manifest status intact.
 
