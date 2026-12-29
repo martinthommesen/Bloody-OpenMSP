@@ -25,7 +25,7 @@ Read `valid`, `unchanged` and the four `matched` flags before interpreting times
 
 All three batch phases must have positive duration. The coordinator treats a zero start reading as missing. Frozen or reversed clock readings invalidate the batch. Each job may start exactly at `open_ns` and must finish by `total_ns - close_ns`. Check the offset first, then compare its positive elapsed time with the remaining interval. This avoids adding untrusted durations. The middle interval includes task scheduling, waiting and joining. Serial replies and state checks fall outside the batch. The report omits database process IDs, bodies, credentials and record keys.
 
-`cross_company_overlap` records whether West’s transaction interval overlapped any Acme interval for positive time. After validating the intervals, compare the later start with the earlier end. Equal endpoints do not overlap. A small pool can run the jobs serially and still pass. Overlapping client intervals can include waiting or preemption. A single batch cannot establish simultaneous execution inside PostgreSQL, fairness, throughput or tail latency.
+`cross_company_overlap` records whether West’s transaction interval overlapped any Acme interval for positive time. After validating the intervals, compare the later start with the earlier end. Equal endpoints do not overlap. A frozen or reversed interval invalidates the batch and contributes no overlap to its failure report. A small pool can run the jobs serially and still pass. Overlapping client intervals can include waiting or preemption. A single batch cannot establish simultaneous execution inside PostgreSQL, fairness, throughput or tail latency.
 
 ## Inspect a failed comparison
 
