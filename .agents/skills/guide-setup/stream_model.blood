@@ -1,0 +1,270 @@
+namespace pgcheck
+
+priv const STREAM_SQL_FIXTURE: str = "/checkout/tests/postgres/return_inventory.sql"
+
+priv fn stream_trial() -> Trial {
+    let t = trial()
+    t.stream = true
+    t.owner_sql = STREAM_SQL_FIXTURE
+    t
+}
+
+priv fn stream_example(phase: Phase,evidence: StreamReceipt) -> str {
+    let name = if phase == .Fresh { "stream qualification needs a fresh profile and resumes only verified owners" }
+        else { "stream readback checks the restored companies without staging a source" }
+    let label = if phase == .Fresh { "recovery" } else { "readback" }
+    let raw = "query-v2 test scope=reaching\nopenmsp.$name (depth 0, Direct) native\n  pass cases=1\n"
+    raw.push("PostgreSQL return inventory ${evidence.owner}\nPostgreSQL return records ${evidence.content}\n")
+    raw.push("PostgreSQL stream $label verified.\n\n")
+    raw.push(SUCCESS.replace("=2","=1"))
+    raw
+}
+
+test "stream receipts need the selected direct native test, both fingerprints and exactly one uncached pass" {
+    let evidence = StreamReceipt {owner:FIRST_TRANSFER,content:OTHER_TRANSFER}
+    for phase in Phase.values() {
+        let raw = stream_example(phase,evidence)
+        assert stream_receipt(raw,phase) == .Some(evidence.clone())
+        assert stream_receipt("$raw\n",phase) == .Some(evidence.clone())
+        let inventory = "PostgreSQL return inventory $FIRST_TRANSFER\n"
+        let records = "PostgreSQL return records $OTHER_TRANSFER\n"
+        for bad in [
+            raw.replace("scope=reaching","scope=all"),raw.replace("openmsp.","other."),
+            raw.replace("depth 0, Direct","depth 1, Reached"),raw.replace("native","vm"),
+            raw.replace("cases=1","cases=2"),raw.replace(inventory,""),raw.replace(records,""),
+            raw.replace(inventory,"$inventory$inventory"),raw.replace(records,"$records$records"),
+            raw.replace("$inventory$records","$records$inventory"),raw.replace("verified.","pending."),
+            raw.replace("\n\nok ","\nok "),raw.replace("listed=0","listed=1"),
+            raw.replace("picked=1","picked=2"),raw.replace("executed=1","executed=0"),
+            raw.replace("passed=1","passed=0"),raw.replace("failed=0","failed=1"),
+            raw.replace("skipped=0","skipped=1"),raw.replace("refused=0","refused=1"),
+            SUCCESS.replace("=2","=1"),"$raw cached=1","$raw\nunexpected","$raw\n$raw","\n$raw","$raw\n\n"
+        ] {
+            assert bad != raw && stream_receipt(bad,phase).is_none()
+        }
+        for value in [FIRST_TRANSFER,OTHER_TRANSFER] {
+            for altered in ["",std.text.repeat("a",63),std.text.repeat("a",65),std.text.repeat("A",64),std.text.repeat("g",64)] {
+                assert stream_receipt(raw.replace(value,altered),phase).is_none()
+            }
+        }
+    }
+}
+
+priv fn stream_exit(progress: Progress,observed: Option<u64>,source: bool,target: bool,success: bool) -> bool {
+    provide { std.sys.Stdio.Capture } {
+        let status = comparison_result(stream_trial(),progress,observed,source,target)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? return false
+        let log = std.sys.Stdio.Capture.stderr_text() ?? return false
+        if !out.is_empty() { return false }
+        if success {
+            return status == 0 && log == "PostgreSQL stream comparison passed. Fresh, reopened and restored native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0\n"
+        }
+        if progress.stream is .Some(evidence) && (log.contains(evidence.owner) || log.contains(evidence.content)) {
+            return false
+        }
+        status != 0 && !log.contains("passed")
+    }
+}
+
+test "stream success requires confirmed shutdown, both cleanups and a single verified result" {
+    let progress = Progress {stream:.Some(StreamReceipt {owner:FIRST_TRANSFER,content:OTHER_TRANSFER})}
+    for source in [false,true] {
+        for target in [false,true] {
+            assert stream_exit(progress,.Some(1),source,target,source && target)
+        }
+    }
+    assert stream_exit(progress,.None,true,true,false)
+    assert stream_exit(progress,.Some(0),true,true,false)
+    assert stream_exit(progress,.Some(2),true,true,false)
+    assert stream_exit(Progress {},.Some(1),true,true,false)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StreamAnswer {
+    Match, OwnerChanged, ContentChanged, WrongBaseline, WrongOwner, WrongClient, WrongTest, NativeExit,
+    NativeTimeout, FirstDenied, SecondDenied, MissingRow, ExtraRow, SqlExit, SqlTimeout
+}
+
+// Delegate the shared cluster stages to the alarm fixture. The new native
+// and owner probes must occur in their usual positions in the same run.
+priv layer StreamProcess(phase: Phase,answer: StreamAnswer,evidence: StreamReceipt,calls: std.sync.Atomic<u64>): std.sys.Process
+    needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let stage = expected_stages(phase).get(calls.load(.Relaxed)) ?? fail std.sys.io(.Invalid,cmd.program)
+        let env = cmd.env ?? fail std.sys.io(.Invalid,cmd.program)
+        let root = if phase == .Restored { "/tmp/new" } else { "/tmp/test" }
+        let settings = 0u64
+        for item in env {
+            assert !item.starts_with("PG")
+            if item.starts_with("BLOOD_") { assert stage == .Live }
+            if item.starts_with("OPENMSP_") {
+                settings += 1
+                assert stage == .Live && (item == "OPENMSP_TEST_SOCKET=$root" ||
+                    item == "OPENMSP_TEST_USER=qa-user" || item == "OPENMSP_TEST_STREAM=1")
+            }
+        }
+        if !(stage is .Live | .Records) { return std.sys.Process.run_status(cmd)? }
+        let _ = calls.fetch_add(1,.Relaxed)
+        let libs = if phase == .Restored { "/target/lib:/build/lib" } else { "/build/lib" }
+        assert cmd.timeout_ns > 0 && env.contains("LD_LIBRARY_PATH=$libs") && cmd.stderr is .MergeStdout
+        let result = std.sys.Output {status:.Code {code:0},stdout:"1\n1\n",stderr:""}
+        if stage == .Live {
+            let file = if phase == .Fresh { "tests/postgres/stage_resume.blood" } else { "tests/postgres/stage_readback.blood" }
+            assert cmd.program == "/selected/blood" && settings == 3
+            assert cmd.args == ["test",file,"--engine","native","--show-output"]
+            for required in ["OPENMSP_TEST_STREAM=1","OPENMSP_TEST_SOCKET=$root","OPENMSP_TEST_USER=qa-user",
+                "BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0","BLOOD_CACHE_DIR=/private/build",
+                "BLOOD_PKG_CACHE=/private/packages","LIBRARY_PATH=$libs"] {
+                assert env.contains(required)
+            }
+            let other = if phase == .Fresh { Phase.Reopen } else { Phase.Fresh }
+            result.stdout = stream_example(if answer == .WrongTest { other } else { phase },evidence)
+            result.stdout.push("\n")
+            if answer == .NativeExit { result.status = .Code {code:1} }
+            result.timed_out = answer == .NativeTimeout
+        } else {
+            let bin = if phase == .Restored { "/target/bin" } else { "/approved/bin" }
+            let db = "dbname=qualification require_auth=none requirepeer=qa-user passfile=$root/unused connect_timeout=5"
+            assert cmd.program == "$bin/psql" && cmd.cwd == root
+            assert cmd.args == ["-w","-h",root,"-p","57543","-U","qa-user","-d",db,
+                "-X","-qAt","-v","ON_ERROR_STOP=1","-v","expected=${evidence.owner}","-f",STREAM_SQL_FIXTURE]
+            match answer {
+                .FirstDenied => result.stdout = "0\n1"
+                .SecondDenied => result.stdout = "1\n0"
+                .MissingRow => result.stdout = "1"
+                .ExtraRow => result.stdout = "1\n1\n1"
+                .SqlExit => result.status = .Code {code:1}
+                .SqlTimeout => result.timed_out = true
+                _ => {}
+            }
+        }
+        result
+    }
+    ..
+}
+
+// A fresh run may establish any of the three fixtures. A readback must
+// match that particular pair even when only one fingerprint changes.
+@derive(Copy,Eq,Hash,Show)
+priv enum StreamAnchor { Original, NewOwner, NewContent }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StreamState { Fresh, Reopen(StreamAnchor), Restored(StreamAnchor), Stopped, Complete, Broken(Phase,StreamAnswer) }
+
+priv fn anchor_receipt(anchor: StreamAnchor) -> StreamReceipt {
+    StreamReceipt {
+        owner:if anchor == .NewOwner { std.text.repeat("a",64) } else { FIRST_TRANSFER.clone() }
+        content:if anchor == .NewContent { std.text.repeat("b",64) } else { OTHER_TRANSFER.clone() }
+    }
+}
+
+priv fn stream_stop(phase: Phase,answer: StreamAnswer) -> Option<Stage> {
+    match answer {
+        .Match => .None
+        .OwnerChanged | .ContentChanged => if phase == .Fresh { .None } else { .Some(.Live) }
+        .WrongOwner => .Some(.Inspect)
+        .WrongClient => .Some(.Client)
+        .WrongBaseline | .WrongTest | .NativeExit | .NativeTimeout => .Some(.Live)
+        .FirstDenied | .SecondDenied | .MissingRow | .ExtraRow | .SqlExit | .SqlTimeout => .Some(.Records)
+    }
+}
+
+priv fn stream_transition(phase: Phase,anchor: StreamAnchor,answer: StreamAnswer) -> StreamState {
+    let broken = StreamState.Broken(phase,answer)
+    let progress = Progress {}
+    let prior = if phase == .Fresh { answer == .WrongBaseline } else { answer != .WrongBaseline }
+    if prior { progress.stream = .Some(anchor_receipt(anchor)) }
+    let before = progress.stream.clone()
+    let evidence = anchor_receipt(anchor)
+    if answer == .OwnerChanged {
+        let changed: StreamAnchor = if anchor == .NewOwner { .Original } else { .NewOwner }
+        evidence.owner = anchor_receipt(changed).owner
+    }
+    if answer == .ContentChanged {
+        let changed: StreamAnchor = if anchor == .NewContent { .Original } else { .NewContent }
+        evidence.content = anchor_receipt(changed).content
+    }
+    let attempt = Attempt {phase,stage:.Inspect,answer:.Good,measure:.Off}
+    if answer is .WrongOwner | .WrongClient { attempt.answer = .Wrong }
+    if answer == .WrongClient { attempt.stage = .Client }
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let result: Result<u64,Stage> = provide {
+        std.sys.Process.Test,FakePostgres(attempt,calls,.None),StreamProcess(phase,answer,evidence,calls),std.sys.Env.Test
+    } {
+        std.sys.Env.Test.set("LD_LIBRARY_PATH","/build/lib")
+        std.sys.Env.Test.set("LIBRARY_PATH","/build/lib")
+        std.sys.Env.Test.set("BLOOD_CACHE_DIR","/private/build")
+        std.sys.Env.Test.set("BLOOD_PKG_CACHE","/private/packages")
+        for key in ["PGSERVICE","OPENMSP_SECRET","OPENMSP_TEST_RECOVERY","OPENMSP_TEST_STREAM",
+            "OPENMSP_TEST_MEASURE","OPENMSP_TEST_CYCLES"] {
+            std.sys.Env.Test.set(key,"ambient")
+        }
+        try qualification(stream_trial(),phase,mut progress)
+    }
+    let stop = stream_stop(phase,answer)
+    let expected = 0u64
+    for stage in expected_stages(phase) {
+        if stage == .Live && answer == .WrongBaseline { break }
+        expected += 1
+        if stop == .Some(stage) { break }
+    }
+    if calls.load(.Relaxed) != expected || progress.baseline.is_some() || !progress.report.is_empty() { return broken }
+    if stop is .Some(stage) {
+        if !(result is .Err(at) && at == stage) || progress.stream != before ||
+            !stream_exit(progress,.Some(0),true,true,false) { return broken }
+        return .Stopped
+    }
+    if !(result is .Ok(1)) || progress.stream != .Some(evidence) { return broken }
+    match phase {
+        .Fresh => {
+            let first: StreamAnchor = match answer {
+                .OwnerChanged => StreamAnchor.NewOwner
+                .ContentChanged => .NewContent
+                _ => .Original
+            }
+            .Reopen(first)
+        }
+        .Reopen => .Restored(anchor)
+        .Restored => if stream_exit(progress,.Some(1),true,true,true) { .Complete } else { broken }
+    }
+}
+
+@derive(Copy)
+priv struct StreamModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StreamEdit { Run(StreamAnswer), Restart }
+
+impl verify.Named<StreamEdit> for StreamModel {
+    fn action_name(_m: Self,a: StreamEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<StreamState,StreamEdit> for StreamModel {
+    fn init(_m: Self,mut out: Vec<StreamState>) { out.push(.Fresh) }
+    fn actions(_m: Self,s: StreamState,mut out: Vec<StreamEdit>) {
+        if s is .Stopped | .Complete { out.push(.Restart); return }
+        for answer in StreamAnswer.values() { out.push(.Run(answer)) }
+    }
+    fn step(_m: Self,s: StreamState,a: StreamEdit) -> Option<StreamState> {
+        let .Run(answer) = a else { return .Some(.Fresh) }
+        match s {
+            .Fresh => .Some(stream_transition(.Fresh,.Original,answer))
+            .Reopen(first) => .Some(stream_transition(.Reopen,first,answer))
+            .Restored(first) => .Some(stream_transition(.Restored,first,answer))
+            .Stopped | .Complete | .Broken(_,_) => .None
+        }
+    }
+    fn check(_m: Self,s: StreamState,mut errors: Vec<verify.FailureId>) {
+        if s is .Broken(_,_) {
+            errors.push(verify.FailureId.invariant("PostgresStream",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: the owner and records must agree before each recovery step and the final success" {
+    let spec = verify.spec<StreamModel,StreamState,StreamEdit>(StreamModel {})
+    let run = spec.try_explore(.{name:"PostgresStream",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 9 && run.space.generated_edges() == 107
+}
