@@ -40,4 +40,30 @@ The [live test](../../tests/postgres/stage_resume.blood) rejects an unsupported 
 
 The same exercise checks [read-only comparison](verify-stage-protocol.md) on the empty target and after one, two, four and five confirmed scopes. Only the complete target with the correct source and trusted checkpoint may pass. Compare both successful receipts to the digest computed independently from all six progress rows. A later saved reply must block comparison even if the journal and transfer fingerprint stay the same. Check that each comparison leaves the target inventory and source unchanged.
 
+## Check a return after new writes
+
+Use the same [live exercise](#live-interruption-exercise). It performs the following steps inside a temporary directory. Do not point a running service at either copy.
+
+| Acme generation | Committed outcome in PostgreSQL | Check |
+| --- | --- | --- |
+| 1 | Original alarm and a subscription registered after ingestion | The staged source still matches its trusted checkpoint. |
+| 2 | A saved reply for the existing acknowledgement state | The audit head stays fixed. Another import must fail. |
+| 3 | Acknowledgement, two audit entries, a pending delivery and another reply | Rebuild a [new encrypted store](../../tests/postgres/stage_resume/rebuild.blood) and reopen it. Leave the original frozen. |
+| 4 | A late request saves another reply without changing the alarm | Reject the first copy. Reconcile that reply, take a fresh copy at an unused path and compare it with a new read-only transaction. |
+
+The [replay exercise](../../tests/postgres/stage_resume/replay.blood) checks all three saved replies, conflicting requests and current access on the second copy. Another operator and the same actor in an administrator role must each get a stale version error when they reuse the original claim key. Releasing the acknowledgement moves the alarm from revision 2 to 3 exactly once there. Both new journal entries must name the releasing operator and the acknowledgement command. Both delivery jobs stay pending without an attempt or lease. The fixture checks up to 200 records and 200 selection entries per scope. One company exists only in the directory and must still be empty.
+
+[Check the final inventory as the database owner](return-inventory.md) before stopping the target. The initial owner query must still reject a target with later writes. Neither a successful comparison nor a quiet session proves that the next writer is fenced. In a real handoff, a missing reply, unconfirmed commit, unexplained difference or possible late write means **stop**. Keep the original and candidate separate. See the [cutover requirements](../adr/0006-record-storage.md).
+
+To check the safeguards without a server, leave the profile settings unset and run these selections from the checkout root.
+
+```sh
+blood test tests/postgres/stage_resume/inventory.blood tests/postgres/stage_resume/rebuild.blood tests/postgres/stage_resume/replay.blood --engine native
+blood test tests/state/return_generation.blood tests/state/return_owner.blood --engine native
+```
+
+Require nonempty exhaustive `Proved` verdicts. The [generation model](../../tests/state/return_generation.blood) crosses 15 nondecreasing pairs of generations 1 through 5 with 27 checks. Its 405 states and 11,610 edges cover a new write, recapture and repeated inspection. Only identical, complete [observations](../../tests/postgres/stage_resume/acceptance.blood) at generation 3 or 4 qualify. A separate property checks 48 generated substitutions with seed 26104. If it fails, retain the token and follow the [replay steps](../verification.md). The [owner model](return-inventory.md#verify-the-comparison) checks the final fingerprint.
+
+The models assume authenticated observations. They exclude storage failures, concurrent writers, physical crash recovery, external effects and comparison of arbitrary company histories. The live exercise uses five synthetic scopes on one host.
+
 This trial leaves the target populated. [Stop it](stage-lab.md#stop-the-cluster) and preserve evidence of any failure. Use a separate cluster for the [restart and restore comparison](postgres-runner.md).

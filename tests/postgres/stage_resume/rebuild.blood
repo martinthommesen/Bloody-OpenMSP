@@ -1,0 +1,186 @@
+namespace openmsp
+
+// Both candidates live beside the pinned fixture in its private TempDir.
+// A failed attempt consumes that pathname, even if only creation committed.
+priv fn return_location(source: str,path: str,generation: u64) fails { Fault } {
+    let flavor = std.path.host_flavor()
+    let parent = std.path.parent_in(flavor,source) ?? fail conflict("missing return directory")
+    if parent.is_empty() || source == path || (generation != 3 && generation != 4) ||
+        path != std.path.join_in(flavor,parent,"return-$generation.db") {
+        fail conflict("unexpected return destination")
+    }
+}
+
+priv fn return_writer(source: str,path: str,secret: str,generation: u64)
+    -> bsqlite.Database needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    return_location(source,path,generation)?
+    initialize_store(path,secret)?
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let writer = open_partition_access(path,key,true) ?? fail conflict("could not open return store")
+    move writer
+}
+
+priv fn write_return_owner(mut writer: bsqlite.Database,secret: str,owner: str,mut data: Partition)
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    if owner == "north" {
+        if !same_alarm_partition(data,Partition {},true) { fail conflict("directory-only company has content") }
+        return
+    }
+    commit_partition(mut writer,secret,owner,mut data,0) catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail conflict("could not stage a returned partition")
+    }
+}
+
+priv fn finish_return(mut writer: bsqlite.Database,read: Result<(),openmsp.postgres.Error>)
+    needs { std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    if read is .Err(e) { fail e }
+    let _ = writer.exec("COMMIT") ?? fail Fault {
+        status:503,code:"commit_unknown",message:"Return store commit unconfirmed. Discard this candidate."
+    }
+}
+
+// The original pin fixes the transfer and the unchanged owners. Acme's
+// acknowledged changes are bound separately by the frozen SQL inventory.
+priv fn return_snapshot(mut db: openmsp.postgres.Session,s: Server,source: StoreInspection,frozen: ResumeTarget)
+    -> StageInventory needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let plan = stage_inventory(s.path,s.secret,source.snapshot_id)?
+    if plan.header.source != source || plan.header.owners != ["3pl","_provider","acme","west"] ||
+        plan.scopes != ["3pl","north","_provider","acme","west"] || plan.digests.len() != 5 ||
+        frozen.contents.len() != 5 || frozen.progress.len() != 5 {
+        fail conflict("unexpected return inventory")
+    }
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let snapshot = stage_snapshot(mut db,s.secret,plan.header)?
+    let budget = comparison_budget(snapshot)?
+    if budget.scopes != plan.scopes.len() || snapshot.prefix.token != frozen.token {
+        fail conflict("return transfer does not match the frozen target")
+    }
+    for i in 0..plan.scopes.len() {
+        verify_transfer_progress(mut db,s.secret,frozen.token,i+1,plan.scopes[i])?
+    }
+    let receipt = compare_progress(mut db,source.snapshot_id,frozen.token,budget,plan.scopes.len())?
+    if receipt.transfer_fingerprint != frozen.transfer_fingerprint { fail conflict("return progress changed") }
+    move plan
+}
+
+priv fn return_partition(mut db: openmsp.postgres.Session,secret: str,plan: StageInventory,frozen: ResumeTarget,i: u64)
+    -> Partition needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let owner = plan.scopes[i]
+    selected_company(mut db,secret,owner)?
+    let contents = resume_contents(mut db,record_scope(secret,owner),owner,true)?
+    if contents != frozen.contents[i] { fail conflict("return records changed") }
+    let position = record_position(mut db,secret,owner,false)?
+    if owner == "acme" {
+        if position.generation != frozen.acme_generation || position.sequence != frozen.acme_sequence ||
+            position.receipts != frozen.acme_replies { fail conflict("return checkpoint changed") }
+    } else if position.generation != 1 { fail conflict("unexpected write in a different company") }
+    let data = restore_record_partition(mut db,secret,owner)?
+    if owner != "acme" && transfer_content(data) != plan.digests[i] { fail conflict("unchanged owner differs from source") }
+    move data
+}
+
+priv fn rebuild_return(stores: AlarmSessions,source: StoreInspection,frozen: ResumeTarget,path: str)
+    -> StoreInspection needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    {
+        let db = openmsp.postgres.connect(stores.config)?
+        defer openmsp.postgres.close(move db)?
+        let plan = return_snapshot(mut db,stores.local,source,frozen)?
+        let writer = return_writer(stores.local.path,path,secret,frozen.acme_generation)?
+        defer bsqlite.Database.close(move writer)
+        for i in 0..plan.scopes.len() {
+            let data = return_partition(mut db,secret,plan,frozen,i)?
+            write_return_owner(mut writer,secret,plan.scopes[i],mut data)?
+        }
+        let read = try openmsp.postgres.commit(mut db)
+        finish_return(mut writer,read)?
+    }
+    let copy = inspect_store(path,secret,"")?
+    if copy.snapshot_id == source.snapshot_id || copy.partitions != source.partitions {
+        fail conflict("expected a newly sealed return store")
+    }
+    copy
+}
+
+priv fn compare_return(stores: AlarmSessions,source: StoreInspection,frozen: ResumeTarget,path: str,copy: StoreInspection)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    return_location(stores.local.path,path,frozen.acme_generation)?
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    let plan = return_snapshot(mut db,stores.local,source,frozen)?
+    let candidate = open_verified_source(path,secret,copy.snapshot_id)?
+    defer close_verified_source(move candidate)
+    if candidate.report != copy || candidate.owners != plan.header.owners { fail conflict("return owner set changed") }
+    let walk = StageWalk {}
+    for i in 0..plan.scopes.len() {
+        let item = next_stage_owner(mut candidate,mut walk)? ?? fail conflict("missing return owner")
+        let current = return_partition(mut db,secret,plan,frozen,i)?
+        // Repacked v25 pages preserve receipt keys and values but may
+        // visit different pages than the SQL append order.
+        if item.owner != plan.scopes[i] || !same_alarm_partition(item.data,current,false) {
+            fail conflict("return owner differs from the frozen target")
+        }
+    }
+    if next_stage_owner(mut candidate,mut walk)?.is_some() { fail conflict("unexpected return owner") }
+    check_stage_end(candidate,walk,plan.scopes.len())?
+    openmsp.postgres.commit(mut db)?
+}
+
+test "an uncertain return leaves no restored owner and a fresh copy preserves receipt-only data" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("return-owners")?
+        defer dir.close_quiet()
+        let s = cutover_fixture(dir.join("source.db")?)?
+        let _ = test_owner(s,.SealMerkleAnchor,field("idempotency_key","idle"))?
+        let _ = cutover_ticket(s)?
+        let pin = inspect_store(s.path,s.secret,"")?
+        let inventory = stage_inventory(s.path,s.secret,pin.snapshot_id)?
+        assert inventory.scopes == ["north","_provider","acme","west"]
+        assert pin.partitions == 3 && pin.receipts == 2
+        let stale = dir.join("return-3.db")?
+        let fresh = dir.join("return-4.db")?
+        assert (try return_location(s.path,s.path,3)) is .Err(e) && e.status == 409
+        assert (try return_location(s.path,stale,4)) is .Err(e) && e.status == 409
+        assert (try return_location(s.path,fresh,2)) is .Err(e) && e.status == 409
+        for generation in [3u64,4u64] {
+            let path = dir.join("return-$generation.db")?
+            let initial = {
+                let writer = return_writer(s.path,path,s.secret,generation)?
+                defer bsqlite.Database.close(move writer)
+                let empty = inspect_snapshot(mut writer,s.secret)?
+                let source = open_verified_source(s.path,s.secret,pin.snapshot_id)?
+                defer close_verified_source(move source)
+                let walk = StageWalk {}
+                for i in 0..inventory.scopes.len() {
+                    let StageOwner { owner,data } = planned_stage_owner(mut source,mut walk,inventory,i)?
+                    write_return_owner(mut writer,s.secret,owner,mut data)?
+                }
+                if generation == 3 {
+                    let refused = try {
+                        finish_return(mut writer,.Err(.Uncertain))?
+                        false
+                    } catch {
+                        openmsp.postgres.Error.Uncertain => true
+                        _ => ?
+                    }
+                    assert refused
+                } else { finish_return(mut writer,.Ok(()))? }
+                empty
+            }
+            let copy = inspect_store(path,s.secret,"")?
+            if generation == 3 { assert copy == initial }
+            else {
+                let reopened = stage_inventory(path,s.secret,copy.snapshot_id)?
+                assert copy.snapshot_id != pin.snapshot_id && copy.partitions == 3 && copy.receipts == 2
+                assert reopened.scopes == inventory.scopes && reopened.digests == inventory.digests
+            }
+            assert (try require_unused_store(path)) is .Err(e) && e.status == 409
+            assert inspect_store(s.path,s.secret,pin.snapshot_id)? == pin
+        }
+    }
+}
