@@ -10,13 +10,15 @@ Check which commands permit or require an idempotency key. Run this command from
 blood test tests/state/receipt_modes.blood --engine native
 ```
 
+For scenarios, [the command helpers](../../tests/commands.blood) run authorization and commit a trial transaction only on success. Use `scoped_call` for the usual owner tenant and retry key defaults. Use `commit_test` to send the exact input, including an omitted key. Their rejection checks (`refused_scoped_call` and `refused_command`) require the expected status and unchanged tenant and directory data.
+
 ## Decide who can run a command
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Command reference](../../tests/state/reference.blood) | Checks that every operation has one [entry](../reference.md) with current mode, access, scope and retry policy. The [role matrix](../../tests/state/reference_roles.blood) compares all published capabilities with every role before record and assignment checks. The [model](../../tests/state/reference_examples.blood) checks 16 cases and 144 edges covering read and write examples and seven malformed variants. | Meaning of the contract text, external links and runtime examples |
 | [Command scope](../../tests/state/access.blood) | Each registered command, every declared role and five scope situations. Checks the real resolver against a capability matrix including missing actors, wildcard bindings, tenant disagreement and conflicting selectors. The test requires 55 states and 44 transitions per command. | Per-record visibility, token expiry, JIT requirements and correctness of the route's declared access class |
-| [Command retry keys](../../tests/state/receipt_modes.blood) | Eight states and seven transitions per operation check key omission, one byte, 200 and 201 UTF-8 bytes, surrounding whitespace, a control character, the empty string and a number. Compare the declared policy with admission and receipt identity creation. | Business choice of retry policy, authorization and replay of a persisted result |
+| [Command retry keys](../../tests/state/receipt_modes.blood) | Eight states and seven transitions per operation check key omission, one byte, 200 and 201 UTF-8 bytes, surrounding whitespace, a control character, the empty string and a number. Check admission and receipt identity against the declared policy. The scenario helper must preserve explicit inputs and add a valid key only for writes that accept one. | Business choice of retry policy, authorization and replay of a persisted result |
 
 ## Retry, recover and verify the store
 

@@ -4,7 +4,7 @@ Check collection schedules, evidence quality and condition lifecycles.
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
-Check which technical details stay private when companies share work and the store reopens. Run this command from the checkout root.
+Check which alarm details stay private on shared tickets before and after reloading the tenant partition in memory. Run this command from the checkout root.
 
 ```sh
 blood test tests/state/alert_audience.blood --engine native
@@ -14,7 +14,7 @@ blood test tests/state/alert_audience.blood --engine native
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
-| [Alarm audience](../../tests/alarms/audience.blood) | [64 states and 704 edges](../../tests/state/alert_audience.blood) compare customer and operator access across command, page, snapshot and delta reads, including linked shared work and restart. | Administrators must restrict event destinations to trusted provider integrations. |
+| [Alarm audience](../../tests/alarms/audience.blood) | [72 states and 864 edges](../../tests/state/alert_audience.blood) compare customer and operator access to alarms, pages, snapshots, deltas and linked tickets, with and without a partition reload. Customers can read shared tickets without seeing alarm IDs or sensor details. Provider-only tickets return 404 for customers. | Database restarts and event delivery. Administrators must restrict event destinations to trusted provider integrations. |
 | [Alarm acknowledgement](../../tests/state/alarm_acknowledgement.blood) | 60 states and 600 edges cover two responders, three starting conditions, current or stale versions and five inputs. Check ownership on claim, repeat and release. Stale and cleared alarms reject before decoding a missing, null or text choice. Rejection preserves both partitions. [Command tests](../../tests/alarms/acknowledgement.blood) check replay after reopening and one queued update for a new claim. | Concurrent writes, external delivery and incident page acknowledgement |
 | [Classification filters](../../tests/state/classification_filters.blood) | 36 states and 396 edges combine nine input shapes, two viewers and a second filter across three fields. | Free-text search ranking |
 | [Alarm list index](alarm-index.md) | [132 states and 2,112 edges](../../tests/state/alarm_index.blood) check that work, resource aliases and state selections return exactly the alarms whose addresses match. | Index maintenance, concurrent edits and query cost |
