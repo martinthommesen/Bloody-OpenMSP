@@ -35,7 +35,7 @@ Look for `reconciled: true` first, then `false` with `r2` in `reconciliation.mis
 ## Read the report
 
 - **Accepted** lists provisional mappings in source ID order. For example, `preview/acme/lab/north/desk/r1` identifies the same source record even if you reorder the CSV. Check its original number, dates, state, priority and proposed team. A preview ID is never a ticket key. Source dates do not set native creation times or deadlines.
-- **Held** gives the data row number, starting at 1 after the header, and the first problem to correct. No copy of a repeated ID or incident number wins. An unmapped group or multiple matches require a decision. Fix the synthetic input and repeat the command.
+- **Held** gives the first problem (`reason`) and the fix (`action`). Match each hold to the inventory by `source_id`, even after the rows move. If the ID is blank, malformed or absent from the manifest, the report omits it. Use `row` to locate the record in this CSV, counting from 1 after the header. A `missing_id` hold with a known ID means the incident number needs attention.
 - **Excluded** counts rows from other companies or queues. Their details stay out of the report. They cannot supply missing IDs or cause duplicate matches.
 - **Reconciliation** compares the manifest inventory, the separate control totals and the distinct nonempty IDs observed in scope. Each counts incidents, history entries and attachments separately. The blockers name each count that differs. Compare `rows_read` with accepted plus held plus excluded. Count missing IDs separately because those records are absent from the export. A held ID can be present even though it has no accepted mapping.
 
@@ -62,4 +62,8 @@ north,desk,r2,INC0002,closed,2020-12-31T23:00:00Z,2021-01-01T00:00:00Z,3,front,,
 
 Use 1–64 lowercase ASCII letters, digits or internal hyphens for codes and IDs. Incident numbers also allow uppercase ASCII letters. The preview preserves their spelling and treats `INC0001` and `inc0001` as duplicates. Use `open`, `waiting`, `resolved` or `closed`, priority 1–5 and whole-second RFC 3339 timestamps from 1970 onward. The update cannot precede opening. Separate evidence IDs with `|` and leave a cell empty for none. Only IDs are compared. The report cannot verify the original messages, file bytes or the accuracy of the source inventory.
 
-Try replacing `r2` with `r1` **only in the CSV**. Both rows should be held and `r2` should still be missing. Restore the original CSV and retry to recover the two mappings. For more examples, run `blood test tests/incidents/queue.blood tests/state/incident_queue.blood --engine native` and see the [verification limits](verification/service-desk.md#investigate-incidents-and-page-responders).
+In a copy of the fixture, change the priority of `r2` from `3` to `9`. Preview it and look for `source_id` `r2` and `reason` `priority` in `preview.held`. Move that record immediately below the header and repeat. Its row changes from 2 to 1. Its ID and remedy stay the same.
+
+Restore the fixture and replace `r2` with `r1` **only in the CSV**. Both holds identify `r1`. Use the row numbers to find both copies. No copy of a repeated ID or incident number wins, and `r2` is still missing. Restore the original CSV and retry to recover the two mappings.
+
+For more examples, run `blood test tests/incidents/held_sources.blood tests/state/incidents/held_sources.blood tests/incidents/queue.blood tests/state/incident_queue.blood --engine native` and see the [verification limits](verification/service-desk.md#investigate-incidents-and-page-responders).
