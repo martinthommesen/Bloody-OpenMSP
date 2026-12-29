@@ -6,12 +6,17 @@ The [serial comparison](../../tests/postgres/read_cycles.blood) asks how much co
 
 Use a disposable Linux x86-64 cluster with the [private exercise settings](postgres-runner.md#exercise-the-private-database). Install the [schema](../../adapters/database/postgres/schema.sql) in an empty `qualification` database. The [live test](../../tests/postgres/live.blood) imports synthetic data and commits other qualification work outside the timing intervals. Give each run a fresh cluster and leave existing stores intact.
 
-Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables, `OPENMSP_TEST_MEASURE` or `OPENMSP_TEST_RECOVERY`. From the checkout root run the native selection directly with a deadline.
+Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables.
+
+From the checkout root, clear the other exercise modes and run the native test in a subshell. Even an empty `OPENMSP_TEST_STREAM` makes the direct test reject read cycles before it connects to PostgreSQL.
 
 ```sh
-BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 \
-OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)" OPENMSP_TEST_CYCLES=1 \
-timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+(
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_STREAM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)" OPENMSP_TEST_CYCLES=1
+    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
+    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+)
 ```
 
 Require one executed, passing test with no skips, refusals or cached verdicts. Look for one `OPENMSP_READ_CYCLES=` line. The ordinary runner's `OPENMSP_MEASURE` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
