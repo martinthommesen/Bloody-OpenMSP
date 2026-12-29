@@ -24,13 +24,13 @@ CREATE TABLE work.records (
     PRIMARY KEY (tenant, family, row_id)
 );
 
--- An acknowledgement does not change membership or order in any alarm list.
--- Store ordinal positions so an offset near the end is still an index range.
+-- Acknowledgements preserve alarm order. Detail selections keep ticket
+-- references, subject candidates and grant histories in source order.
 CREATE TABLE work.members (
     tenant text NOT NULL,
     selection text NOT NULL CHECK (selection ~ '^[0-9a-f]{64}$'),
     position bigint NOT NULL CHECK (position >= 0),
-    family text NOT NULL CHECK (family IN ('alarm', 'subscription')),
+    family text NOT NULL CHECK (family IN ('alarm', 'subscription', 'work_item', 'node', 'assertion', 'site_grant')),
     row_id text NOT NULL,
     binding text NOT NULL CHECK (binding ~ '^[0-9a-f]{64}$'),
     PRIMARY KEY (tenant, selection, position),

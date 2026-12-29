@@ -1,0 +1,281 @@
+namespace openmsp
+
+priv struct RecordAssetFixture {
+    priv mounted: Doc
+    priv stock: Doc
+    priv elsewhere: str
+    priv parent: str
+    priv root: str
+}
+
+priv fn record_asset_fixture(mut t: Tx) -> RecordAssetFixture fails { Fault } {
+    let site = site_fixture(mut t,"","studio")?
+    let elsewhere = site_fixture(mut t,"","annex")?
+    let floor = add_room(mut t,site,"first")?
+    let booth = add_room(mut t,site,"booth",floor)?
+    let units = stock_pair(mut t,site)?
+    let mounted = scoped_call(mut t,"TransitionAsset",mount_unit(units[0],booth)?)?.read<Doc>("asset")?
+    let rename = revise_room(floor)?
+    rename.set("name","Ground floor")
+    let _ = scoped_call(mut t,"UpdateSiteSpace",rename)?
+
+    let _ = site_delegate(mut t,"viewer",elsewhere)?
+    let _ = site_delegate(mut t,"regional","")?
+    let buyer = site_permission(t,"buyer","site_id",site,["VIEW"])
+    buyer.set("subject_role","client")
+    let _ = scoped_call(mut t,"GrantSiteAccess",buyer)?
+    let parent = site_delegate(mut t,"sponsor",site)?
+    let admin = t.who.clone()
+    t.who = site_principal("sponsor")
+    let child = site_permission(t,"viewer","site_id",site,["VIEW"])
+    child.set("parent_grant_id",parent)
+    let _ = scoped_call(mut t,"GrantSiteAccess",child)?
+    t.who = admin
+    RecordAssetFixture { mounted,stock:units[1].clone(),elsewhere,parent,root:floor.child("space").require("id")? }
+}
+
+priv enum RecordAssetView { Installed, Stock, Summary, Rejected(u64) }
+
+priv fn asset_reference_read(s: Server,p: Principal,q: Doc,expected: RecordAssetView) -> ServiceRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let read = observed_service(s,p,.GetAsset,q)
+    if expected is .Rejected(status) {
+        assert read.answer is .Err(e) && e.status == status
+        return read
+    }
+    let .Ok(reply) = read.answer else { fail conflict("missing reference asset") }
+    let row = reply.read<Doc>("asset")?
+    assert row.require("id")? == q.require("asset_id")? && reply.has("consistency")
+    match expected {
+        .Installed => {
+            let installed = row.read<Vec<SpaceStep>>("space_path")?
+            let current = reply.read<Vec<SpaceStep>>("current_space_path")?
+            assert installed.len() == 2 && current.len() == 2
+            assert installed[0].name == "Room first" && current[0].name == "Ground floor"
+            assert current[1].id == row.require("space_id")?
+        }
+        .Stock => { assert row.has("purchase_id") && !reply.has("current_space_path") }
+        .Summary => {
+            assert !reply.has("current_space_path") && row.has("serial")
+            assert row.only("id site_id tenant_id version manufacturer serial model status").ordered() == row.ordered()
+        }
+        .Rejected(_) => fail conflict("expected an asset refusal")
+    }
+    read
+}
+
+priv struct RecordAssetSource {
+    priv original: Tx
+    priv checkpoint: str
+    priv reads: Vec<ServiceRead>
+}
+
+priv fn record_asset_source(path: str) -> RecordAssetSource
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let t = trial_tx()
+    t.directory = order_storage(s,"_provider")?
+    t.secret = s.secret.clone()
+    t.now = wall_seconds()
+    let sample = record_asset_fixture(mut t)?
+    save_office_company(s,t) ?? fail conflict("could not store the asset fixture")
+    let reviewer = Principal { tenant:"acme",actor:"company",role:.Admin }
+    let vote = shift_vote(s,reviewer)?
+    let _ = run_command(path,s.secret,reviewer,.DecideOperatorAssignment,vote)?
+    let checkpoint = inspect_store(path,s.secret,"")?.snapshot_id
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let viewer = site_principal("viewer")
+    let client = Principal { tenant:"acme",actor:"viewer",role:.Client }
+    let buyer = Principal { tenant:"acme",actor:"buyer",role:.Client }
+    let foreign = Principal { tenant:"west",actor:"viewer",role:.Requester }
+    let q = asset_selector(sample.mounted)?
+    let stock = asset_selector(sample.stock)?
+    let missing_id = q.clone()
+    missing_id.set("asset_id","missing")
+    let no_site = field("asset_id",q.require("asset_id")?)
+    let blank_site = q.clone()
+    blank_site.set("site_id"," ")
+    let no_asset = field("site_id",q.require("site_id")?)
+    let other = q.clone()
+    other.set("site_id",sample.elsewhere)
+    let padded = field("site_id"," ${q.text("site_id")} ")
+    padded.set("asset_id"," ${q.text("asset_id")} ")
+    let invalid_input = q.clone()
+    invalid_input.toggle("details",true)
+    let stale = q.clone()
+    stale.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    let previous = q.clone()
+    previous.put("consistency",field("expected_store_epoch_id","replaced"))
+    let reads: Vec<ServiceRead> = [
+        asset_reference_read(s,staff,no_site,.Installed)?,
+        asset_reference_read(s,assigned_responder(),q,.Installed)?,
+        asset_reference_read(s,assigned_responder("off-shift"),q,.Rejected(403))?,
+        asset_reference_read(s,reviewer,stock,.Stock)?,
+        asset_reference_read(s,viewer,padded,.Summary)?,
+        asset_reference_read(s,site_principal("regional"),q,.Summary)?,
+        asset_reference_read(s,buyer,q,.Summary)?,
+        asset_reference_read(s,client,q,.Rejected(403))?,
+        asset_reference_read(s,foreign,q,.Rejected(403))?,
+        asset_reference_read(s,viewer,no_site,.Rejected(403))?,
+        asset_reference_read(s,viewer,blank_site,.Rejected(400))?,
+        asset_reference_read(s,viewer,no_asset,.Rejected(400))?,
+        asset_reference_read(s,viewer,stock,.Rejected(403))?,
+        asset_reference_read(s,viewer,other,.Rejected(403))?,
+        asset_reference_read(s,staff,other,.Rejected(403))?,
+        asset_reference_read(s,viewer,missing_id,.Rejected(403))?,
+        asset_reference_read(s,staff,missing_id,.Rejected(404))?,
+        asset_reference_read(s,viewer,invalid_input,.Rejected(400))?,
+        asset_reference_read(s,client,invalid_input,.Rejected(403))?,
+        asset_reference_read(s,staff,stale,.Rejected(409))?,
+        asset_reference_read(s,viewer,previous,.Rejected(409))?
+    ]
+    let source = open_verified_source(path,s.secret,checkpoint)?
+    defer close_verified_source(move source)
+    let .Some(provider) = next_source_partition(mut source)? else { fail missing("provider") }
+    let .Some(company) = next_source_partition(mut source)? else { fail missing("company") }
+    assert provider.owner == "_provider" && company.owner == "acme" && next_source_partition(mut source)?.is_none()
+    let SourcePartition { data:directory,.. } = move provider
+    let SourcePartition { data,.. } = move company
+    let original = Tx { who:staff,op:.GetAsset,tenant:"acme",secret:s.secret.clone(),now:wall_seconds(),data,directory }
+    RecordAssetSource { original,checkpoint,reads }
+}
+
+priv fn copy_asset_trial_row(mut t: Tx,source: Tx,family: str,id: str) {
+    if source.data.lookup(family,id) is .Some(row) { put_row(mut t.data,family,id,row) }
+}
+
+// Substitute a frozen source only at the two storage primitives. Exercise
+// the actual read plan, authorization, handler and consistency checkpoint.
+priv fn projected_asset_answer(source: Tx,p: Principal,q: Doc) -> Result<Doc,Fault> fails { Fault } {
+    let t = Tx { tenant:source.tenant.clone(),who:p.clone(),op:.GetAsset,secret:source.secret.clone(),
+        now:source.now,directory:source.directory.clone() }
+    t.data.archived = JournalPrefix { count:source.seq(),first:source.data.first_hash(),head:source.head() }
+    if p.role == .ProviderOperator {
+        if assigned_period(t.directory,t.tenant,p.actor,t.now)? is .Some(period) {
+            copy_asset_trial_row(mut t,source,"operator_assignment",period.assignment_id)
+        }
+    }
+    let plan = try authorize_command(t,q)
+    let authorized = match plan { .Ok(value) => value.clone(), .Err(e) => return .Err(e.clone()) }
+    let step = first_asset_detail(t,q)?
+    let count = 0u64
+    loop {
+        match step {
+            .Site(id) => {
+                copy_asset_trial_row(mut t,source,"site",id)
+                if t.data.has("site",id) {
+                    let key = asset_grant_key(t.who)
+                    let rows = source.select("site_grant") { row =>
+                        record_detail_key("site_grant",row)? is .Some(value) && value == key
+                    }?
+                    for parent in stage_asset_grants(mut t,id,rows)? {
+                        copy_asset_trial_row(mut t,source,"site_grant",parent)
+                    }
+                }
+            }
+            .Asset(id,_) => copy_asset_trial_row(mut t,source,"asset",id)
+            .Space(id,_,_) => {
+                if !site_staff(t) { fail conflict("site viewers must not load space paths") }
+                copy_asset_trial_row(mut t,source,"site_space",id)
+            }
+            .Done => { break }
+        }
+        count += 1
+        if count > SPACE_DEPTH_LIMIT + 1 { fail conflict("asset read exceeded the path bound") }
+        step = next_asset_detail(t,q,step)
+    }
+    let before = t.data.clone()
+    let answer = try execute_authorized(mut t,q,move authorized)
+    if !same_alarm_partition(before,t.data,true) || !same_alarm_partition(source.directory,t.directory,true) {
+        fail conflict("asset detail changed stored records")
+    }
+    answer
+}
+
+test "indexed asset detail matches v25 rights, custody history, current locations and read failures" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = record_asset_source("/asset-detail/source.db")?
+        assert sample.reads.len() == 21
+        for read in sample.reads {
+            assert same_service_answer(read,projected_asset_answer(sample.original,read.who,read.input)?)
+        }
+    }
+}
+
+// Run on a fresh schema before installing the baseline. Session close rolls
+// the entire transfer back, including on any failed assertion.
+priv fn compare_record_asset_detail(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let sample = record_asset_source(path)?
+    let secret = sample.original.secret
+    let source = open_verified_source(path,secret,sample.checkpoint)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    selected_company(mut db,secret,"acme")?
+    let before = alarm_record_digest(mut db)?
+    for read in sample.reads {
+        let same = try {
+            let reply = process_record_command(mut db,secret,"acme",read.who,.GetAsset,read.input)?
+            same_service_answer(read,.Ok(reply))
+        } catch {
+            Fault { status,code,message } => same_service_answer(read,.Err(Fault { status,code,message }))
+            _ => false
+        }
+        assert same
+    }
+    assert alarm_record_digest(mut db)? == before
+}
+
+priv fn asset_grant_batch(count: u64,repeat: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    t.who = site_principal("viewer")
+    let site = field("id","studio")
+    put_row(mut t.data,"site","studio",site)
+    let rows: Vec<Doc> = []
+    for i in 0..count {
+        let grant = site_permission(t,t.who.actor,"site_id","studio",["VIEW"])
+        grant.set("id","grant/$i")
+        grant.set("tenant_id",t.tenant)
+        grant.set("parent_grant_id",if repeat { "shared" } else { "parent/$i" })
+        rows.push(grant)
+    }
+    let result = try stage_asset_grants(mut t,"studio",rows)
+    if count > MAX_RECORD_SITE_GRANTS {
+        return result is .Err(e) && e.status == 409 && t.all("site_grant").is_empty()
+    }
+    let .Ok(parents) = result else { return false }
+    let expected = if repeat && count != 0 { 1u64 } else { count }
+    parents.len() == expected && t.all("site_grant").len() == count
+}
+
+test "asset preparation bounds delegated grant batches and rejects mismatched members" {
+    for count in [0u64,1,64,65] { assert asset_grant_batch(count,false)? }
+    verify.property(.{ name:"RecordAssetParents",seed:7641,trials:32 }) { mut tape =>
+        asset_grant_batch(tape.pick(70),tape.pick(2) == 1) ?? false
+    }
+    let t = trial_tx()
+    assert (try first_asset_detail(t,Doc {})) is .Err(e) && e.status == 400
+    t.who = site_principal("viewer")
+    put_row(mut t.data,"site","studio",field("id","studio"))
+    let grant = site_permission(t,"viewer","site_id","studio",["VIEW"])
+    grant.set("id","grant")
+    grant.set("tenant_id","acme")
+    for key in ["subject","subject_role","tenant_id","id"] {
+        let changed = grant.clone()
+        if key != "id" {
+            changed.set("id","second")
+            changed.set(key,"other")
+        }
+        let trial = t.clone()
+        let rows: Vec<Doc> = [grant.clone(),changed]
+        assert (try stage_asset_grants(mut trial,"studio",rows)) is .Err(e) && e.status == 409
+        assert trial.all("site_grant").is_empty()
+    }
+}

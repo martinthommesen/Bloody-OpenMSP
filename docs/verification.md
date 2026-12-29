@@ -48,6 +48,11 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Private PostgreSQL exercise](verification/postgres-runner.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore. |
 | [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
+| [Record commands](verification/record-commands.md) | Check which commands can start, the selected company and the write lock requirement. |
+| [Detail selections](verification/record-detail-index.md) | Check the counts and order of display keys, site grants and topology facts. |
+| [Ticket detail](verification/record-work-detail.md) | Compare visibility, support access and timer projection for ID and display key reads. |
+| [Asset detail](verification/record-asset-detail.md) | Verify the asset, its site hierarchy and the reader’s current grants. |
+| [Topology detail](verification/record-node-detail.md) | Resolve one SID, its aliases and its current facts. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
 | [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
