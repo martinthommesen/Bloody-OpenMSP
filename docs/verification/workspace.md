@@ -37,6 +37,12 @@ blood test tests/state/session.blood --engine native
 
 ## Guide a request through the workspace
 
+Guided results and operational forms each build their own demo once. They copy
+the closed database to a fresh simulated disk for each scenario and restore
+the clock. Operational forms also restore the random tape from just before
+sign-in. These checks cover the submitted requests and the resulting pages.
+They exclude crash recovery and host file metadata.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Guided review](../../tests/state/guided/review.blood) | 80 states and 1,760 edges. Twenty review attempts across two audiences and replay. Checks read-only guidance, visible citations, selection pins, partial inputs, blocked fields, UTF-8 limits, session and tenant checks. | Catalog changes outside the tested revisions and browser rendering |
