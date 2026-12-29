@@ -1,0 +1,76 @@
+namespace openmsp
+
+priv struct RecordAssertionInputs {
+    priv count: u64
+    priv aliases: Vec<str>
+}
+
+priv fn record_assertion_inputs(t: Tx,q: Doc,position: RecordPosition,keyed: bool) -> RecordAssertionInputs fails { Fault } {
+    if t.op != .IngestAssertions || !t.data.journal.is_empty() || t.data.archived.count != position.sequence {
+        fail conflict("unexpected assertion checkpoint")
+    }
+    let batch = assertion_batch(t,q)?
+    let count = batch.assertions.len()
+    let seen = Set.new<str>()
+    let aliases: Vec<str> = []
+    for input in batch.assertions {
+        let row = assertion_observation(t,input)?
+        for key in ["subject_uri","object_uri"] {
+            if !row.has(key) { continue }
+            let uri = row.text(key)
+            if seen.insert(uri.clone()) { aliases.push(uri) }
+        }
+    }
+    if count > std.u64.MAX-position.sequence { fail conflict("journal exhausted") }
+    let _ = next_generation(position,count,if keyed { 1 } else { 0 })?
+    RecordAssertionInputs { count,aliases }
+}
+
+// Import and readback admit only active TMF642 subscriptions. No TMF638
+// or TMF639 event can enqueue a delivery in this projection.
+priv fn check_assertion_effects(t: Tx,count: u64,reply: Doc) fails { Fault } {
+    let seal = reply.child("audit_seal")
+    if t.op != .IngestAssertions || count == 0 || t.data.journal.len() != count ||
+        count > std.u64.MAX-t.data.archived.count || (reply.read<u64>("accepted_count") ?? 0) != count ||
+        (reply.read<u64>("latest_jetstream_seq") ?? 0) != t.seq() ||
+        reply.child("consistency").ordered() != current_position(t).ordered() ||
+        (seal.read<u64>("tenant_seq") ?? 0) != t.seq() || seal.text("entry_hash_sha256") != t.head() {
+        fail conflict("inconsistent assertion reply")
+    }
+    let seen = Set.new<str>()
+    for i in 0..count {
+        let change = t.data.journal[i].change
+        if change.deleted || change.collection != "assertion" || change.operation != t.op.wire() ||
+            change.tenant_seq != t.data.archived.count+i+1 ||
+            change.actor != t.who.actor || change.entity_id.is_empty() || !seen.insert(change.entity_id.clone()) {
+            fail conflict("unexpected assertion effect")
+        }
+        let row = t.data.lookup("assertion",change.entity_id) ?? fail conflict("missing assertion effect")
+        if !matches_recorded_change(t.tenant,change,row) || (row.read<u64>("version") ?? 0) != 1 ||
+            (row.read<u64>("assertion_id") ?? 0) != change.tenant_seq {
+            fail conflict("inconsistent assertion effect")
+        }
+    }
+}
+
+priv fn process_record_assertions(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,move plan: AuthorizedCommand,
+    position: RecordPosition,next: Option<str>) -> Doc needs { openmsp.postgres.Pg,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    let id = q.text("connector_binding_id")
+    if !id.is_empty() { load_document(mut db,t.secret,t.tenant,mut t.data,"binding",id)? }
+    let batch = record_assertion_inputs(t,q,position,next.is_some())?
+    for uri in batch.aliases { load_document(mut db,t.secret,t.tenant,mut t.data,"alias",uri)? }
+    let reply = execute_authorized(mut t,q,move plan)?
+    check_assertion_effects(t,batch.count,reply)?
+    let receipts = stage_record_reply(mut db,t,position,next)?
+    save_prefix(mut db,t.secret,t.tenant,position,t.data.journal,batch.count,receipts)?
+    for i in 0..batch.count {
+        let key = t.data.journal[i].change.entity_id
+        let row = t.data.lookup("assertion",key) ?? fail conflict("missing assertion effect")
+        let address = record_location(t.secret,t.tenant,RecordKey { family:"assertion",id:key.clone() })
+        append_row_key(mut db,t.secret,t.tenant,position.rows+i,"assertion/$key")?
+        store_record(mut db,t.secret,t.tenant,address,1,row)?
+    }
+    append_record_facts(mut db,t)?
+    reply
+}
