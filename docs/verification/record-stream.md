@@ -29,7 +29,7 @@ If no attempt produced an intact receipt, retry with `--begin`. Otherwise use `-
 
 ## Live interruption exercise
 
-Use the steps below to inspect a private database yourself. For a separate run that also restarts PostgreSQL and restores a logical backup, use the [stream runner](stream-runner.md). Each run needs its own empty target.
+Use the steps below to inspect a private database yourself. For a separate run that also restarts PostgreSQL and restores a logical backup, use the [stream runner](stream-runner.md). For a [physical standby](record-standby.md), prepare the second server before this exercise. Each run needs its own empty target.
 
 [Start a fresh private cluster](stage-lab.md) on Linux x86-64. Use a new, empty qualification database for this test alone. Stay in that shell with the matching PostgreSQL library. Do not supply a store key. Run only the named test with its three settings.
 
