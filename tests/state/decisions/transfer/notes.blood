@@ -1,0 +1,143 @@
+namespace openmsp
+
+priv struct TransferNoteModel {
+    priv initial: Tx
+    priv delivery: DecisionFixture
+    priv change: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TransferNotePath { AuthorizeChange, SignOff, Bill, AuthorizeExit, Review, Correction }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TransferNoteSample { Minimum, Limit, Missing, Padded, Oversize, Uppercase, HiddenReason, LongReason }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TransferNoteCase {
+    priv path: TransferNotePath = .AuthorizeChange
+    priv sample: TransferNoteSample = .Minimum
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TransferNoteStep { Path(TransferNotePath), Input(TransferNoteSample) }
+
+impl verify.Named<TransferNoteStep> for TransferNoteModel {
+    fn action_name(_m: Self,a: TransferNoteStep) -> str { std.text.show(a) }
+}
+
+priv fn transfer_note_command(mut t: Tx,d: DecisionFixture,change: str,path: TransferNotePath)
+    -> (Operation,Doc) fails { Fault } {
+    t.who = site_principal("reviewer")
+    let approval = transfer_vote("AUTHORIZE","scope-approval")
+    if path == .AuthorizeChange { return (Operation.AuthorizeServiceChange,decision_request(mut t,d.site,change,approval)?) }
+    let _ = transfer_step(mut t,d,change,"AuthorizeServiceChange",approval)?
+    t.who = transfer_operator("pager-1")
+    let _ = transfer_step(mut t,d,change,"ExerciseServiceChange",trial_input(d))?
+    t.who = site_principal("reviewer")
+    let vote = transfer_vote("ACCEPT","line-check")
+    if path == .SignOff { return (Operation.DecideServiceChange,decision_request(mut t,d.site,change,vote)?) }
+    let _ = transfer_step(mut t,d,change,"DecideServiceChange",vote)?
+    if path == .Bill {
+        t.who = Principal { actor:"finance",role:.Owner,tenant:"*" }
+        let bill = transfer_vote("CONFIRM","bill-check")
+        return (Operation.ReviewServiceChangeBill,decision_request(mut t,d.site,change,bill)?)
+    }
+    let id = planned_exit(mut t,d,change)?
+    t.who = site_principal("reviewer")
+    let permit = transfer_vote("AUTHORIZE","exit-permit")
+    if path == .AuthorizeExit { return (Operation.AuthorizeServiceExit,decision_request(mut t,d.site,id,permit)?) }
+    let _ = transfer_step(mut t,d,id,"AuthorizeServiceExit",permit)?
+    submit_transfer_gap(mut t,d,id)?
+    let review = gap_review_input(t,"gap-review")
+    if path == .Review { return (Operation.ReviewServiceExit,decision_request(mut t,d.site,id,review)?) }
+    let _ = transfer_step(mut t,d,id,"ReviewServiceExit",review)?
+    t.who = transfer_operator("pager-1")
+    (Operation.RetestServiceExit,decision_request(mut t,d.site,id,field("reason","Completed the work"))?)
+}
+
+priv fn stored_transfer_note(path: TransferNotePath,body: Doc,reference: str,reason: str) -> bool {
+    let key = match path {
+        .AuthorizeChange | .AuthorizeExit => "authorization"
+        .SignOff => "conclusion"
+        .Bill => "bill"
+        .Review => "review"
+        .Correction => "correction"
+    }
+    let note = body.child(key)
+    let field_name = if key == "authorization" { "reference" } else { "evidence_reference" }
+    if note.text(field_name) != reference || note.text("reason") != reason { return false }
+    match path {
+        .SignOff => body.child("signoff").text("reference") == reference && body.child("signoff").text("reason") == reason
+        .Review => note.text("corrective_action") == "Reconcile the desk log" && body.strings("references").contains(reference)
+        .AuthorizeExit | .Correction => body.strings("references").contains(reference)
+        .AuthorizeChange | .Bill => true
+    }
+}
+
+priv fn transfer_note_case(m: TransferNoteModel,s: TransferNoteCase) -> bool fails { Fault } {
+    let t = m.initial.clone()
+    let (op,q) = transfer_note_command(mut t,m.delivery,m.change,s.path)?
+    let id = q.require("decision_id")?
+    let good = q.read<Doc>("input")?
+    let reference = if s.sample == .Minimum { "7" } else { std.text.repeat("k",64) }
+    let reason = if s.sample == .Minimum { "x" } else { std.text.repeat("é",128) }
+    good.set("evidence_reference",reference)
+    good.set("reason","  $reason  ")
+    let sample = good.clone()
+    match s.sample {
+        .Minimum | .Limit => {}
+        .Missing => sample.remove("evidence_reference")
+        .Padded => sample.set("evidence_reference"," $reference ")
+        .Oversize => sample.set("evidence_reference","${reference}0")
+        .Uppercase => sample.set("evidence_reference","Record")
+        .HiddenReason => sample.set("reason","\u{200b}")
+        .LongReason => sample.set("reason","${reason}!")
+    }
+    if !(s.sample is .Minimum | .Limit) {
+        q.put("input",sample)
+        if !refused_command(mut t,op,q,400) { return false }
+    }
+    q.put("input",good)
+    let result = commit_test(mut t,op,q)?
+    let current = service_decision(t,m.delivery.site,id)?
+    let event = service_decision_at(t,m.delivery.site,id,current.version)?
+    if current.version != q.num("expected_version")+1 || current.body.ordered() != event.body.ordered() ||
+        !stored_transfer_note(s.path,event.body,reference,reason) { return false }
+    let snapshot = std.json.encode(t.data)
+    transfer_restart(mut t)?
+    let replay = commit_test(mut t,op,q)?
+    if replay.ordered() != result.ordered() || std.json.encode(t.data) != snapshot { return false }
+    good.set("reason",reason)
+    q.put("input",good)
+    refused_command(mut t,op,q,409)
+}
+
+impl verify.Model<TransferNoteCase,TransferNoteStep> for TransferNoteModel {
+    fn init(_m: Self,mut out: Vec<TransferNoteCase>) { out.push(TransferNoteCase {}) }
+    fn actions(_m: Self,_s: TransferNoteCase,mut out: Vec<TransferNoteStep>) {
+        for path in TransferNotePath.values() { out.push(.Path(path)) }
+        for sample in TransferNoteSample.values() { out.push(.Input(sample)) }
+    }
+    fn step(_m: Self,s: TransferNoteCase,a: TransferNoteStep) -> Option<TransferNoteCase> {
+        let next = s
+        match a {
+            .Path(path) => next.path = path
+            .Input(sample) => next.sample = sample
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: TransferNoteCase,mut errors: Vec<verify.FailureId>) {
+        if !(transfer_note_case(m,s) ?? false) { errors.push(verify.FailureId.invariant("TransferNote",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: transfer notes reject malformed evidence, persist checked fields and replay only the original input" {
+    let t = agreement_tx()
+    let d = transfer_fixture(mut t)?
+    let change = transfer_proposal(mut t,d,test_mapping(t))?
+    let model = TransferNoteModel { initial:t,delivery:d,change }
+    let spec = verify.spec<TransferNoteModel,TransferNoteCase,TransferNoteStep>(move model)
+    let run = spec.try_explore(.{ name:"TransferNote",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

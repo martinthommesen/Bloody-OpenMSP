@@ -2,7 +2,9 @@
 
 [Command reference](../reference.md) · [Activation](service-activation.md) · [Signed handover](readiness.md) · [Verification](../verification/decision-transfer.md)
 
-These commands record decisions on existing services. They never migrate credentials, change an assignment or contract, send a page, create a live case, alter an invoice or move money. Use synthetic data and opaque evidence references. A reference uses 1–64 lowercase letters, digits or internal hyphens. Keep reasons to one line of at most 128 characters. Dates are whole-second RFC 3339 timestamps.
+These commands record decisions on existing services. They never migrate credentials, change an assignment or contract, send a page, create a live case, alter an invoice or move money. Use synthetic data and opaque evidence references. Dates are whole-second RFC 3339 timestamps.
+
+Use 1–64 lowercase ASCII letters, digits or internal hyphens for each reference. The command rejects surrounding spaces in an approval, sign-off, review or correction reference (400). For `reason` and `corrective_action`, supply visible text on one line. The service strips surrounding ASCII spaces and saves up to 128 Unicode scalar values. Longer text is rejected. When retrying a saved request, preserve the original input. Changing even the spaces around a reason conflicts with the saved key (409).
 
 Use the [shared request fields and tenant selector](decision-core.md#submit-a-decision). A proposal or exit plan starts a decision with a `scope_token`. Each requires a signed handover, an accepted purchase and an active customer duty on the same delivery. Call `GetServiceDecision` for the current status and a fresh `review_token` before each later action. A retry of the same request returns the original acknowledgement with current access.
 
