@@ -1,0 +1,72 @@
+# Compare fresh and reused PostgreSQL reads
+
+The [serial comparison](../../tests/postgres/read_cycles.blood) asks how much connection setup and cleanup cost for four authorized reads on one fixed fixture. Both modes execute the same read-only commands against the private PostgreSQL store. A separate v25 read supplies the expected reply for each job.
+
+## Run on a fresh fixture
+
+Use a disposable Linux x86-64 cluster with the [private exercise settings](postgres-runner.md#exercise-the-private-database). Install the [schema](../../adapters/database/postgres/schema.sql) in an empty `qualification` database. The [live test](../../tests/postgres/live.blood) imports synthetic data and commits other qualification work outside the timing intervals. Give each run a fresh cluster and leave existing stores intact.
+
+Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables, `OPENMSP_TEST_MEASURE` or `OPENMSP_TEST_RECOVERY`. From the checkout root run the native selection directly with a deadline.
+
+```sh
+BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 \
+OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)" OPENMSP_TEST_CYCLES=1 \
+timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+```
+
+Require one executed, passing test with no skips, refusals or cached verdicts. Look for one `OPENMSP_READ_CYCLES=` line. The ordinary runner's `OPENMSP_MEASURE` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
+
+## Check each read starts clean
+
+Run the [generated checks](../../tests/postgres/renewal.blood) separately from the native proof. Blood uses the VM to vary the process ID.
+
+```sh
+blood test tests/postgres/renewal.blood
+blood test tests/state/record_read_admission.blood --engine native
+```
+
+The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 35 states and 1,225 transitions. In 27 cases each of the three exercise settings is absent, enabled or invalid. An ordinary fresh run has no options. Reopen, paired measurement and read cycles are mutually exclusive. The other eight cases cross read-only mode with cleared company and directory settings. Only a read-only transaction with both scopes clear may [select the next company](../../adapters/database/postgres/read_cycle.blood). Each check can follow any other, including after rejection.
+
+The model excludes native calls, the environment and physical connection reuse. The live cycle run sets synthetic session markers that survive a commit and requires both to disappear on the same backend. It also refuses renewal for a writing transaction and after a failed statement. An ordinary commit always ends the session's useful life. Close on any error and check the [client protocol](postgres.md) before retrying.
+
+## Read the pairs
+
+Use `calls` in order. Each round visits the same four [jobs](record-competition.md).
+
+| Slot | Command and expected result |
+| --- | --- |
+| 1 | The assigned provider operator reads Acme’s `INC-1`. |
+| 2 | West’s operator uses a ticket-backed elevation to read a different `INC-1`. |
+| 3 | The provider operator reads Acme’s `INC-2`. |
+| 4 | The operator lists Acme’s first two alarms with total three and continuation token `2`. |
+
+Round 0 warms both modes, fresh first. Rounds 1 through 6 each contribute four measured pairs. Reuse goes first in odd rounds and fresh goes first in even rounds. A complete report contains 56 calls, including eight warmup calls. Keep the warmup observations separate when comparing the 24 measured pairs.
+
+Each attempt starts a serializable, read-only transaction, checks for residual tenant and directory settings and invokes [current authorization](../../adapters/database/postgres/transactions.blood). Business time stays fixed. The reused connection must retain one positive backend ID distinct from each fresh connection. Each full reply must equal its v25 reference, including consistency and array order.
+
+The host monotonic clock measures nanoseconds. Request preparation, result comparison and store checks fall outside these intervals.
+
+| Field | What it measures |
+| --- | --- |
+| `calls[].open_ns` and `calls[].close_ns` | Opening and closing a fresh connection. Both are zero for a reused call. |
+| `calls[].elapsed_ns` | The client’s scope check through confirmed commit, including the check for inherited settings. Reuse also includes `DISCARD ALL` and renewed identity checks before the next call. |
+| Top-level `open_ns` and `close_ns` | Opening the single shared connection before warmup and closing it after the last attempt. |
+
+For a fresh call, add its three intervals. Compare that cost with the corresponding reused call’s `elapsed_ns`. Report the shared connection costs separately and add them once when totaling the entire reused session, including warmup. These sums exclude idle gaps between calls. No speed threshold applies.
+
+## Reject invalid evidence
+
+Require `valid` and `unchanged`, `failure` equal to `None`, and status 200 with `matched` on every call. Every measured interval must advance. The first detected failure stops further reads. The collector retains the accepted prefix and any failing call in its expected slot, then closes the session. A database error during a command yields status 503. A close failure can invalidate a matched reply. The report omits bodies, diagnostics, credentials, record keys and backend IDs. Its line is limited to 16,384 bytes before the line feed.
+
+The comparison checks the v25 snapshot and [visible sealed records](../../tests/postgres/progress.blood) in all three company scopes before and after the run. The [scope exercise](record-scope.md) checks membership separately. This small serial comparison cannot establish throughput, tail latency, pooling safety or performance under contention.
+
+## Check the collector without PostgreSQL
+
+```sh
+blood test tests/postgres/read_cycles.blood --engine native
+blood test tests/state/record_read_cycles.blood --engine native
+```
+
+The native controls use a simulated v25 store, substitute Acme’s ticket for West’s and check redaction, refusal retention, changed state, excess calls and invalid shared connection intervals.
+
+Require an exhaustive `Proved` verdict for the [model](../../tests/state/record_read_cycles.blood) with 840 states and 13,440 generated edges. Each of 56 positions can advance to the next position or select one of 15 cases. Cases cover valid clocks through maximum `u64`, missing or misattributed calls, wrong replies, refusals, missing or substituted backends, invalid timing boundaries and cleanup failure. Each case runs the collector against synthetic data and can return to a valid input. The model excludes combined defects, server execution, live clock behavior and actual session cleanup.

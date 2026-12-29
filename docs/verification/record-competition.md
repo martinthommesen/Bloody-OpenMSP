@@ -20,8 +20,8 @@ Read `valid`, `unchanged` and the four `matched` flags before interpreting times
 | `total_ns` | From before opening the first session through closing the last |
 | `open_ns` | From batch start through opening and preparing all four sessions in sequence |
 | `close_ns` | From after the tasks join through cleanup of all four sessions |
-| `jobs[].offset_ns` | From batch start until just before that job begins its transaction |
-| `jobs[].elapsed_ns` | From `BEGIN` through `COMMIT`, including the backend and read-only checks |
+| `jobs[].offset_ns` | From batch start to the job’s client-side scope check |
+| `jobs[].elapsed_ns` | From the client’s scope check through `COMMIT`, including `BEGIN`, the backend ID, read-only status and cleared scope checks |
 
 All three batch phases must have positive duration. The coordinator treats a zero start reading as missing. Frozen or reversed clock readings invalidate the batch. Each job may start exactly at `open_ns` and must finish by `total_ns - close_ns`. Check the offset first, then compare its positive elapsed time with the remaining interval. This avoids adding untrusted durations. The middle interval includes task scheduling, waiting and joining. Serial replies and state checks fall outside the batch. The report omits database process IDs, bodies, credentials and record keys.
 

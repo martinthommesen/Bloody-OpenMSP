@@ -74,6 +74,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
 | [Paired command measurements](verification/record-measure.md) | Time seven alarm, ticket and delivery requests in both orders and keep refusal evidence. |
 | [Independent company reads](verification/record-competition.md) | Compare four read transactions with their local results and check which company intervals overlapped. |
+| [Read session reuse](verification/record-read-cycles.md) | Check current authorization and cleared scopes on fresh and reused connections. |
 | [Membership query plans](verification/record-plan.md) | Inspect the work needed to return 25 members near the end of a large selection. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |

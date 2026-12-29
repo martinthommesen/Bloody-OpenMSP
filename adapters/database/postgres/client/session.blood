@@ -1,35 +1,42 @@
 namespace openmsp.postgres
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum Phase { Fresh, Open, Rejected, CommitSent }
+priv enum Phase { Fresh, Open, ReadOnly, Rejected, CommitSent }
 
 pub linear struct Session {
     priv native: Connection
     priv phase: Phase
+    priv config: Config
 }
 
-// Mark failure before any fallible work. A rejected request must not leave
-// earlier statements available to commit. A sent commit is always terminal.
-priv fn reserve(mut phase: Phase,op: Operation) fails { Error } {
+// Leave the failure state in place until the entire reply has been checked.
+// Even a failed read must never reach a later commit or session reset.
+priv fn reserve(mut phase: Phase,op: Operation) -> Phase fails { Error } {
     if phase == .CommitSent { fail Error.Failed }
     let previous = phase
     phase = .Rejected
     match op {
-        .Begin => if previous != .Fresh { fail Error.Failed }
-        .Query | .Commit => {
-            if previous != .Open { fail Error.Failed }
-            if op == .Commit { phase = .CommitSent }
+        .Begin | .BeginRead => {
+            if previous != .Fresh { fail Error.Failed }
+            if op == .BeginRead { Phase.ReadOnly } else { Phase.Open }
         }
-        .Identity | .Rollback => fail Error.Failed
+        .Query | .Commit | .FinishRead => {
+            if !(previous is .Open | .ReadOnly) { fail Error.Failed }
+            if op == .FinishRead && previous != .ReadOnly { fail Error.Failed }
+            if op == .Query { return previous }
+            phase = .CommitSent
+            phase
+        }
+        .Identity | .Rollback | .Discard => fail Error.Failed
     }
 }
 
 priv fn submit(mut s: Session,op: Operation,sql: std.ffi.CStr,params: [str],columns: u64,max_rows: u64)
     -> Vec<Vec<str>> needs { Pg } fails { Error } {
     if std.os.target() is .Linux {
-        reserve(mut s.phase,op)?
+        let next = reserve(mut s.phase,op)?
         let rows = response(s.native,op,sql,params,columns,max_rows)?
-        if op != .Commit { s.phase = .Open }
+        s.phase = next
         return move rows
     }
     fail Error.Failed
@@ -41,7 +48,8 @@ priv fn begin_statement(read_only: bool) -> std.ffi.CStr {
 }
 
 pub fn start(mut s: Session,read_only: bool = false) needs { Pg } fails { Error } {
-    let _ = submit(mut s,.Begin,begin_statement(read_only),[],0,0)?
+    let op = if read_only { Operation.BeginRead } else { Operation.Begin }
+    let _ = submit(mut s,op,begin_statement(read_only),[],0,0)?
 }
 
 /// Call only with a fixed adapter statement. Bind every variable and project
@@ -55,13 +63,26 @@ pub fn commit(mut s: Session) needs { Pg } fails { Error } {
     let _ = submit(mut s,.Commit,c"COMMIT",[],0,0)?
 }
 
+/// End one serializable read for the same caller. Keep the session terminal
+/// until the idle connection has been reset and its identity checked again.
+pub fn finish_read(mut s: Session) needs { Pg } fails { Error } {
+    if std.os.target() is .Linux {
+        let _ = submit(mut s,.FinishRead,c"COMMIT",[],0,0)?
+        let _ = response(s.native,.Discard,c"DISCARD ALL",[],0,0)?
+        verify_identity(s.native,s.config,Pg.version())?
+        s.phase = .Fresh
+        return
+    }
+    fail Error.Failed
+}
+
 pub fn close(move s: Session) needs { Pg } fails { Error } {
-    let Session { native,phase } = s
+    let Session { native,phase,.. } = move s
     if std.os.target() is .Linux {
         defer Pg.finish(native)
         // Discard even after failed cleanup. Never follow an uncertain commit
         // with another command or reuse its connection to resolve a receipt.
-        if phase is .Open | .Rejected {
+        if phase is .Open | .ReadOnly | .Rejected {
             let _ = response(native,.Rollback,c"ROLLBACK",[],0,0)?
         }
     }

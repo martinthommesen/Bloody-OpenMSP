@@ -1,0 +1,289 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+priv enum ReadCycleFailure { None, Schedule, Clock, Open, Command, Close, Reply, Backend, Store }
+
+@derive(Copy,std.Json)
+priv struct ReadCycleReading {
+    priv round: u64
+    priv slot: u64
+    priv reuse: bool
+    priv open_ns: u64
+    priv elapsed_ns: u64
+    priv close_ns: u64
+    priv status: u64
+    priv matched: bool
+}
+
+@derive(std.Json)
+priv struct ReadCycleReport {
+    priv open_ns: u64 = 0
+    priv close_ns: u64 = 0
+    priv calls: Vec<ReadCycleReading> = []
+    priv unchanged: bool = false
+    priv failure: ReadCycleFailure = .None
+    priv valid: bool = false
+}
+
+// Only the report crosses the output boundary. The collector keeps the
+// reused backend and the preceding fresh backend to check their separation.
+priv struct ReadCycleRun {
+    priv report: ReadCycleReport = ReadCycleReport {}
+    priv last: u64 = 0
+    priv shared: u64 = 0
+    priv fresh: u64 = 0
+}
+
+priv struct ReadCycleSample {
+    priv round: u64
+    priv job: CompetitionJob
+    priv reuse: bool
+    priv clock: CompetitionClock
+    priv answer: CompetitionReply
+    priv connected: bool = true
+    priv closed: bool = true
+}
+
+priv fn new_read_cycles(started: u64,opened: u64) -> ReadCycleRun {
+    let run = ReadCycleRun { last:opened }
+    run.report.open_ns = competition_ns(started,opened)
+    if started == 0 || opened <= started { run.report.failure = .Clock }
+    run
+}
+
+priv fn record_cycle_sample(mut run: ReadCycleRun,expected: Vec<Doc>,s: ReadCycleSample) {
+    if run.report.failure != .None { return }
+    let i = run.report.calls.len()
+    let jobs = CompetitionJob.values()
+    let slot = (i/2)%4
+    if i >= 56 || jobs.len() != 4 || expected.len() != 4 || jobs[slot] != s.job ||
+        s.round != i/8 || s.reuse != ((i+i/8)%2 == 1) {
+        run.report.failure = .Schedule
+        return
+    }
+    let (backend,status,matched) = match s.answer {
+        .Read { backend,body } => (backend,200u64,body.ordered() == expected[slot].ordered())
+        .Refused(code) => (0u64,code,false)
+    }
+    let c = s.clock
+    let open_ns = competition_ns(c.started,c.opened)
+    let elapsed_ns = competition_ns(c.opened,c.closing)
+    let close_ns = competition_ns(c.closing,c.finished)
+    run.report.calls.push(ReadCycleReading { round:s.round,slot:slot+1,reuse:s.reuse,open_ns,elapsed_ns,close_ns,status,matched })
+    let boundaries = if s.reuse { c.started == c.opened && c.closing == c.finished }
+        else { open_ns > 0 && close_ns > 0 }
+    let correct_backend = if s.reuse { backend != run.fresh && (run.shared == 0 || backend == run.shared) }
+        else { backend != run.shared }
+    if !s.connected { run.report.failure = .Open }
+    else if s.answer is .Refused(_) { run.report.failure = .Command }
+    else if !s.closed { run.report.failure = .Close }
+    else if !matched { run.report.failure = .Reply }
+    else if backend == 0 || !correct_backend { run.report.failure = .Backend }
+    else if c.started < run.last || !boundaries || elapsed_ns == 0 { run.report.failure = .Clock }
+    run.last = c.finished
+    if s.reuse { run.shared = backend } else { run.fresh = backend }
+}
+
+priv fn close_read_cycles(mut run: ReadCycleRun,closing: u64,finished: u64,closed: bool) {
+    run.report.close_ns = competition_ns(closing,finished)
+    if run.report.failure != .None { return }
+    if !closed { run.report.failure = .Close }
+    else if closing < run.last || finished <= closing { run.report.failure = .Clock }
+}
+
+priv fn finish_read_cycles(move run: ReadCycleRun,unchanged: bool) -> ReadCycleReport {
+    let ReadCycleRun { report,.. } = move run
+    report.unchanged = unchanged
+    if report.failure == .None {
+        if !unchanged { report.failure = .Store }
+        else if report.calls.len() != 56 { report.failure = .Schedule }
+        else if report.open_ns == 0 || report.close_ns == 0 { report.failure = .Clock }
+    }
+    report.valid = report.failure == .None
+    report
+}
+
+priv fn cycle_reply(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc,reuse: bool)
+    -> CompetitionReply needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random } {
+    let (backend,body) = record_read_cycle(mut db,secret,who,op,q,reuse) catch {
+        Fault { status,.. } => return CompetitionReply.Refused(status)
+        _ => return CompetitionReply.Refused(503)
+    }
+    .Read { backend,body }
+}
+
+priv fn timed_read_cycle(mut shared: openmsp.postgres.Session,stores: AlarmSessions,round: u64,job: CompetitionJob,reuse: bool)
+    -> ReadCycleSample needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random } {
+    let (who,op,q) = competition_request(job)
+    let started = std.perf.now_ns()
+    if reuse {
+        let answer = cycle_reply(mut shared,stores.local.secret,who,op,q,true)
+        let finished = std.perf.now_ns()
+        let clock = CompetitionClock { started,opened:started,closing:finished,finished }
+        return ReadCycleSample { round,job,reuse,clock,answer }
+    }
+    let db = openmsp.postgres.connect(stores.config) catch {
+        _ => {
+            let opened = std.perf.now_ns()
+            let clock = CompetitionClock { started,opened,closing:opened,finished:opened }
+            return ReadCycleSample { round,job,reuse,clock,answer:.Refused(503),connected:false }
+        }
+    }
+    let opened = std.perf.now_ns()
+    let answer = cycle_reply(mut db,stores.local.secret,who,op,q,false)
+    let closing = std.perf.now_ns()
+    let closed = (try openmsp.postgres.close(move db)).is_ok()
+    let clock = CompetitionClock { started,opened,closing,finished:std.perf.now_ns() }
+    ReadCycleSample { round,job,reuse,clock,answer,closed }
+}
+
+priv fn collect_read_cycles(mut run: ReadCycleRun,stores: AlarmSessions,expected: Vec<Doc>)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random } {
+    let started = std.perf.now_ns()
+    let db = openmsp.postgres.connect(stores.config) catch {
+        _ => {
+            run.report.open_ns = competition_ns(started,std.perf.now_ns())
+            run.report.failure = .Open
+            return
+        }
+    }
+    run = new_read_cycles(started,std.perf.now_ns())
+    for round in 0..7 {
+        for job in CompetitionJob.values() {
+            let reuse_first = round%2 == 1
+            for reuse in [reuse_first,!reuse_first] {
+                if run.report.failure != .None { break }
+                let sample = timed_read_cycle(mut db,stores,round,job,reuse)
+                record_cycle_sample(mut run,expected,sample)
+            }
+        }
+    }
+    let closing = std.perf.now_ns()
+    let closed = (try openmsp.postgres.close(move db)).is_ok()
+    close_read_cycles(mut run,closing,std.perf.now_ns(),closed)
+}
+
+priv fn compare_record_cycles(stores: AlarmSessions)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio }
+    fails { Fault } {
+    let run = ReadCycleRun {}
+    let s = stores.local
+    let unchanged = try {
+        let snapshot = inspect_store(s.path,s.secret,"")?.snapshot_id
+        let before = progress_records(stores)?
+        let expected = competition_oracle(s)?
+        collect_read_cycles(mut run,stores,expected)
+        let _ = inspect_store(s.path,s.secret,snapshot)?
+        progress_records(stores)? == before
+    } catch { _ => false }
+    let report = finish_read_cycles(move run,unchanged)
+    let line = "OPENMSP_READ_CYCLES=${std.json.encode(report)}"
+    if line.len() > 16384 || output(line) != 0 { fail conflict("could not report read cycles") }
+    if !report.valid { fail conflict("read cycle comparison failed") }
+}
+
+// Supply known intervals and answers to the same collector as the live run.
+priv fn cycle_controls() -> Vec<Doc> {
+    [field("slot",1u64),field("slot",2u64),field("slot",3u64),field("slot",4u64)]
+}
+
+priv fn cycle_example(i: u64,expected: Vec<Doc>,base: u64 = 0) -> ReadCycleSample {
+    let jobs: Vec<CompetitionJob> = [.AcmeFirst,.WestFirst,.AcmeSecond,.AcmePage]
+    let round = i/8
+    let slot = (i/2)%4
+    let reuse = (i%2 == 0) == (round%2 == 1)
+    let start = base+10+10*i
+    let clock = CompetitionClock {
+        started:start,opened:if reuse { start } else { start+2 },
+        closing:start+5,finished:if reuse { start+5 } else { start+8 }
+    }
+    let backend = if reuse { 8234567u64 } else { 9012345+i }
+    ReadCycleSample { round,job:jobs[slot],reuse,clock,answer:.Read { backend,body:expected[slot].clone() } }
+}
+
+test "read cycles keep warmup and separate connection costs without publishing records or backend identifiers" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/cycles/source.db")?
+        let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+        for (uri,key) in [("sid:array","disk-a"),("sid:remote","remote"),("sid:array","disk-b")] {
+            let _ = test_owner(s,.IngestAlarm,disk_issue(uri,key))?
+        }
+        setup_record_shift(s)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let expected = competition_oracle(s)?
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        let run = new_read_cycles(2,8)
+        for i in 0..56 { record_cycle_sample(mut run,expected,cycle_example(i,expected)) }
+        close_read_cycles(mut run,570,574,true)
+        let report = finish_read_cycles(move run,true)
+        assert report.valid && report.unchanged && report.calls.len() == 56
+        assert report.open_ns == 6 && report.close_ns == 4
+        let raw = std.json.encode(report)
+        assert raw.len() < 16384 && !raw.contains("8234567") && !raw.contains("9012345")
+        assert !raw.contains("INC-1") && !raw.contains("West") && !raw.contains("backend")
+        assert !raw.contains(expected[1].child("work_item").require("id")?)
+        assert raw.contains(r#"{"round":0,"slot":1,"reuse":false,"open_ns":2,"elapsed_ns":3,"close_ns":3,"status":200,"matched":true}"#)
+        for round in 0..7 {
+            for j in 0..4 {
+                let a = report.calls[8*round+2*j]
+                let b = report.calls[8*round+2*j+1]
+                assert a.round == round && b.round == round && a.slot == j+1 && b.slot == j+1
+                assert a.reuse == (round%2 == 1) && b.reuse != a.reuse
+                let shared = if a.reuse { a } else { b }
+                assert shared.open_ns == 0 && shared.elapsed_ns == 5 && shared.close_ns == 0
+            }
+        }
+
+        let bad = new_read_cycles(2,8)
+        for i in 0..4 {
+            let sample = cycle_example(i,expected)
+            if i == 3 { sample.answer = .Read { backend:8234567,body:expected[0].clone() } }
+            record_cycle_sample(mut bad,expected,sample)
+        }
+        close_read_cycles(mut bad,50,54,true)
+        let failed = finish_read_cycles(move bad,true)
+        assert !failed.valid && failed.failure == .Reply && failed.calls.len() == 4
+        assert failed.calls[3].status == 200 && !failed.calls[3].matched
+    }
+}
+
+test "a read cycle stops on the first refusal and rejects missing or reversed connection timings" {
+    let expected = cycle_controls()
+    let run = new_read_cycles(2,8)
+    record_cycle_sample(mut run,expected,cycle_example(0,expected))
+    let sample = cycle_example(1,expected)
+    sample.answer = .Refused(403)
+    record_cycle_sample(mut run,expected,sample)
+    record_cycle_sample(mut run,expected,cycle_example(2,expected))
+    close_read_cycles(mut run,50,54,true)
+    let failed = finish_read_cycles(move run,true)
+    assert !failed.valid && failed.failure == .Command && failed.calls.len() == 2
+    assert failed.calls[1].status == 403 && failed.calls[1].elapsed_ns == 5 && !failed.calls[1].matched
+    let rejected = new_read_cycles(2,8)
+    let opening = cycle_example(0,expected)
+    opening.connected = false
+    opening.answer = .Refused(503)
+    opening.clock.closing = opening.clock.opened
+    opening.clock.finished = opening.clock.opened
+    record_cycle_sample(mut rejected,expected,opening)
+    close_read_cycles(mut rejected,50,54,true)
+    let refused = finish_read_cycles(move rejected,true)
+    assert !refused.valid && refused.failure == .Open && refused.calls.len() == 1
+    assert refused.calls[0].open_ns == 2 && refused.calls[0].elapsed_ns == 0 && refused.calls[0].close_ns == 0
+    for probe in 0..8 {
+        let trace = new_read_cycles(if probe == 0 { 0 } else { 2 },if probe == 1 { 2 } else { 8 })
+        for i in 0..56 { record_cycle_sample(mut trace,expected,cycle_example(i,expected)) }
+        if probe == 2 { record_cycle_sample(mut trace,expected,cycle_example(0,expected)) }
+        let end = match probe { 3 => 570u64, 4 => 569u64, _ => 574u64 }
+        close_read_cycles(mut trace,if probe == 5 { 550 } else { 570 },end,probe != 6)
+        let result = finish_read_cycles(move trace,probe != 7)
+        let issue = match probe {
+            2 => ReadCycleFailure.Schedule
+            6 => ReadCycleFailure.Close
+            7 => ReadCycleFailure.Store
+            _ => ReadCycleFailure.Clock
+        }
+        assert !result.valid && result.failure == issue && result.calls.len() <= 56
+    }
+}
