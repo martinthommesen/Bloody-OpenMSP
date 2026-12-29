@@ -4,6 +4,10 @@
 
 Use a business calendar for service time, an SLA policy for targets and an escalation policy for routing. See [service deadlines](../deadlines.md) and [on-call response](../on-call.md) for examples. Review the saved revision before changing or deleting a record.
 
+To create a calendar, SLA policy, schedule or escalation policy, omit both its record ID and `expected_version`. To edit, copy the saved ID exactly into the field named below and send the current `version` as a JSON integer in `expected_version`.
+
+Supplying only one field returns 400. IDs must be nonempty, single-line strings without control characters or surrounding whitespace, including nonbreaking spaces. A malformed ID returns 400 and an unknown ID returns 404. For an existing record, a quoted or zero version returns 400 and a stale version returns 409.
+
 ## UpsertBusinessCalendar
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
