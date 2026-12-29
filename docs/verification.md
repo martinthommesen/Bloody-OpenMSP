@@ -36,7 +36,7 @@ Pass a directory or an explicit filename to Blood. The same command works in eit
 
 ## What the proofs cover
 
-Use the table to find a behavior, the production rule under test and the limits of the evidence. Each guide starts with one focused test and links to the native models. You can also run [a file from your editor](editors.md#run-tests-for-the-file-youre-editing). A count describes one finite model or a named group. Some groups include a model also discussed separately. Avoid adding totals across rows. The checks establish only the listed properties within the declared bounds.
+Use the table to find a behavior, the production rule under test and the limits of the evidence. Model guides link to the Blood checks and their bounds. Operational guides name the required host, tools and fixtures. You can also run [a file from your editor](editors.md#run-tests-for-the-file-youre-editing). A count describes one finite model or a named group. Some groups include a model also discussed separately. Avoid adding totals across rows. The checks establish only the listed properties within the declared bounds.
 
 | When changing | Start with |
 | --- | --- |
