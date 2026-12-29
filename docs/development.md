@@ -2,15 +2,17 @@
 
 Use a personal checkout, a private scratch directory and synthetic data. Keep the repository on a local disk. Git applies [LF line endings](../.gitattributes) on every platform. Editors with [EditorConfig](../.editorconfig) use UTF-8, four spaces for Blood and two for YAML. The [CI jobs](../.github/workflows/blood.yml) use the same compiler and run the same application and skill suites.
 
-All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
+Put Git on `PATH` so the contributor tests can create temporary checkouts. Check `git --version` in your build shell. All three hosts require a [threaded build](transport.md#dependencies) of OpenSSL 3.5 or later in the 3.x series. Use the default provider, CLI and matching development libraries.
 
 | Host | Prerequisites | Install Blood 0.0.23 |
 | --- | --- | --- |
-| Linux x86-64 | Clang 16+ and OpenSSL development headers | [Private Linux setup](toolchain.md) |
-| macOS on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
+| Linux x86-64 | x86-64-v3 CPU, glibc 2.27+, Clang 16+ and OpenSSL development headers | [Private Linux setup](toolchain.md) |
+| [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md) on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
 | Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
-[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. The releases target Apple Silicon and x86-64 Windows. We have no CI result for Intel Macs or native Windows on Arm.
+On Linux and macOS, the [native archive test](../tests/state/native_archives.blood) runs `shasum`. The macOS setup also uses it to verify the download.
+
+[Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. Windows builds and tests [target x86-64-v3 by default](https://github.com/anomalyco/blood/blob/v0.0.23/docs/blood-defaults.md#cpu). We have no CI result for Intel Macs or native Windows on Arm.
 
 Quote paths you pass to a shell. On macOS and Windows, CI builds from a checkout named `OpenMSP 東京` to exercise spaces and non-ASCII characters. Linux uses the default checkout path.
 
@@ -62,7 +64,11 @@ openssl version
 
 ## Windows
 
-Install the **Desktop development with C++** workload, an x64 Windows SDK and LLVM with `clang.exe` and `lld-link.exe` on PATH. Install a full x64 [OpenSSL 3.x development build](https://wiki.openssl.org/index.php/Binaries) at version 3.5 or newer, including the CLI and the static MSVC libraries `libssl_static.lib` and `libcrypto_static.lib` for the dynamic C runtime (MD). Blood isolates the environment of pure tests. Linking OpenSSL statically keeps those tests independent of the host DLL search path. The setup looks for the first complete kit in `OpenSSL`, then `OpenSSL-Win64` under Program Files. It prefers the MD directory when both static libraries are present there. For a custom installation, set `$env:OPENSSL_ROOT_DIR` to the folder containing `bin` and `lib`. This selects only that installation. If the path is wrong, correct it or clear the override with `$env:OPENSSL_ROOT_DIR = $null` before retrying.
+Install Git for Windows, the **Desktop development with C++** workload, an x64 Windows SDK and LLVM. Put `git.exe`, `clang.exe` and `lld-link.exe` on `PATH`.
+
+Install a full x64 OpenSSL development kit at version 3.5 or newer in the 3.x series. The [OpenSSL wiki lists Windows distributions](https://github.com/openssl/openssl/wiki/Binaries). Check for `bin\openssl.exe` and both static MSVC libraries, `libssl_static.lib` and `libcrypto_static.lib`, built for the dynamic C runtime (MD). Blood isolates the environment of pure tests. Linking OpenSSL statically keeps those tests independent of the host DLL search path.
+
+The setup looks for the first complete kit in `OpenSSL`, then `OpenSSL-Win64` under Program Files. It checks `lib\VC\x64\MD`, then `lib`, for both libraries together. For a custom installation, set `$env:OPENSSL_ROOT_DIR` to the folder containing `bin` and `lib`. This selects only that installation. If the path is wrong, correct it or clear the override with `$env:OPENSSL_ROOT_DIR = $null` before retrying.
 
 Use PowerShell 7.4 or newer from the x64 developer environment. Check `clang --version` and `lld-link --version`. The archive includes `bdev.exe` alongside the compiler. Avoid running these steps as Administrator.
 
@@ -286,7 +292,7 @@ This verifies layout and bytes only. Before claiming installation support, verif
 
 macOS and Windows run each selection above. Linux checks each package directly with the pinned compiler. The [contributor model](../.agents/skills/guide-setup/check_model.blood) checks both executable suffixes, all four selections, a clean run and every possible failed step across 64 states and 644 transitions. Simulated process failures test when the sequence stops. The [store model](../.agents/skills/guide-setup/store_model.blood) runs the nine stages with simulated processes across 36 states and 144 transitions. At each step it checks success, empty output, a wrong result and a failed command. All three CI jobs exercise real processes after the build.
 
-The [host selection model](../tests/state/native_selection.blood) exercises the macOS setup in Bash on Linux and macOS. Five cases cover the architecture and account checks. On Windows it exercises PowerShell against eight synthetic SDK layouts, including a missing custom path and static libraries split across folders. It never runs a fixture executable.
+The [host selection model](../tests/state/native_selection.blood) exercises the macOS setup in Bash on Linux and macOS. Five cases cover the architecture and account checks. On Windows it exercises PowerShell against eight synthetic OpenSSL layouts, including a missing custom path and static libraries split across folders. It never runs a fixture executable.
 
 The [release model](../tests/state/native_archives.blood) runs the reviewed archive checks with a disposable tar file on macOS and Linux and a ZIP file on Windows. Seven states and 49 transitions cover the accepted tree, a wrong digest, excessive expansion, a missing tool or store and a directory in place of the compiler. The [Linux model](../tests/state/toolchain.blood) also checks twelve ownership and mode scenarios over 144 transitions. Both models require a nonempty exhaustive result. The real release and the ABI are exercised separately by each build job.
 
