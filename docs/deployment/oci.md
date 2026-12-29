@@ -58,4 +58,11 @@ For the [optional Kubernetes exercise](kubernetes.md), record and preload the **
 
 ## Check the runner
 
-From `.agents/skills`, run `blood test guide-setup/container_model.blood --engine native`. The [model](../../.agents/skills/guide-setup/container_model.blood) requires an exhaustive `Proved` result over 27 states and 243 transitions. It varies three steps and nine process outcomes, checks that failures prevent the next step or a success receipt, and permits a fresh attempt. The native cases also check the arguments and image configuration. These simulated outcomes do not establish daemon access, image provenance or host resource enforcement.
+From the checkout root, enter the contributor package and run the checks.
+
+```sh
+cd .agents/skills
+blood test guide-setup/container_model.blood --engine native
+```
+
+The [model](../../.agents/skills/guide-setup/container_model.blood) requires an exhaustive `Proved` result over 27 states and 243 transitions. It varies three steps and nine process outcomes, checks that failures prevent the next step or a success receipt, and permits a fresh attempt. The native cases also check the arguments and image configuration. These simulated outcomes do not establish daemon access, image provenance or host resource enforcement.
