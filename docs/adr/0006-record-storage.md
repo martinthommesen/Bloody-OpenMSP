@@ -32,7 +32,7 @@ The [note transaction](../verification/record-note.md) resolves one visible tick
 
 Use a fresh disposable cluster for `record-qualification/5`. The email-hash selection changes the record schema. Keep any prior fixture intact and import from the verified source again. The comparison does not modify the v25 store format.
 
-The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
+The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Check the [alarm and delivery byte limits](../verification/record-capacity.md#which-fixtures-qualify) even when the queue is empty. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
 
 ## Protect records
 
