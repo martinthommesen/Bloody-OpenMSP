@@ -23,7 +23,7 @@ The [workspace form](../../workspace/components/cases/report.blood) asks for a c
 
 ## Finite scope
 
-`ReportAvailability` expects **9 states and 24 transitions**. Each action starts from a serialized tenant partition and runs the production command through its authorization and receipt checks. One requester, one directly supported delivery, one duty and one request key are fixed at a single instant.
+`ReportAvailability` expects **9 states and 24 transitions per run**. The first run uses `repair`. The second publishes an additional duty and selects `Repair HVAC`. Each action starts from a serialized tenant partition and runs the production command through its authorization and receipt checks. One requester, one directly supported delivery, one selected duty and one request key are fixed at a single instant.
 
 - Check or submit at any point. From the signed state, withdraw sign-off or revoke the grant. After withdrawal, restore sign-off through a fresh review and approval.
 - A read leaves the partition unchanged. A new submission without sign-off fails without adding work, a binding, a page, a conversation or a receipt. A successful submission, including one after recovery, creates one private report, one message, one linked internal incident, one binding and one receipt.
