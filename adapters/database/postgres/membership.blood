@@ -3,9 +3,20 @@ namespace openmsp
 priv const ALARM_HUBS: str = "TMF642 deliveries"
 priv const MAX_ALARM_HUBS: u64 = 128
 
+// Select the count family from the member's collection. Selection text
+// alone never grants a mutable count.
+priv fn member_count_family(family: str) -> str {
+    if family == "assertion" { "fact_count" } else { "selection" }
+}
+
+priv fn member_location(secret: str,tenant: str,family: str,selection: str) -> RecordLocation {
+    record_location(secret,tenant,RecordKey { family:member_count_family(family),id:selection.clone() })
+}
+
 priv fn add_member(mut db: openmsp.postgres.Session,secret: str,tenant: str,mut sizes: Map<str,u64>,
     selection: str,row: RecordLocation) needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
-    let index = record_location(secret,tenant,RecordKey { family:"selection",id:selection.clone() })
+    let index = member_location(secret,tenant,row.family,selection)
+    if row.scope != index.scope { fail denied() }
     let position = sizes.get(selection) ?? 0
     if position >= 9223372036854775807 || (selection == ALARM_HUBS && position >= MAX_ALARM_HUBS) {
         fail conflict("selection exceeds qualification bounds")
@@ -18,16 +29,40 @@ priv fn add_member(mut db: openmsp.postgres.Session,secret: str,tenant: str,mut 
     sizes.insert(selection.clone(),position+1)
 }
 
+priv fn member_count_revision(family: str,count: u64,previous: Option<u64>) -> u64 fails { Fault } {
+    if family == "selection" && previous.is_none() && count <= 9223372036854775807 { return 0 }
+    if family != "fact_count" { fail conflict("invalid immutable selection count") }
+    if count <= node_detail_length(previous)? { fail conflict("fact count did not advance") }
+    check_detail_position("assertion",count-1)?
+    count
+}
+
+priv fn open_member_count(secret: str,tenant: str,index: RecordLocation,record: SealedRecord) -> u64 fails { Fault } {
+    let count = decrypt<u64>(secret,tenant,record_binding(index,record.revision),record.box)?
+    if member_count_revision(index.family,count,.None)? != record.revision { fail conflict("invalid selection length") }
+    count
+}
+
 priv fn member_count(mut db: openmsp.postgres.Session,secret: str,tenant: str,index: RecordLocation)
     -> Option<u64> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
-    let .Some(record) = lookup_record(mut db,index)? else { return .None }
-    let count = decrypt<u64>(secret,tenant,record_binding(index,0),record.box)?
-    if record.revision != 0 || count > 9223372036854775807 { fail conflict("invalid selection length") }
-    .Some(count)
+    if index.scope != record_scope(secret,tenant) { fail denied() }
+    let count: Option<u64> = if lookup_record(mut db,index)? is .Some(record) {
+        .Some(open_member_count(secret,tenant,index,record)?)
+    } else { .None }
+    if index.family == "fact_count" {
+        // Include a possible surplus row, even for a missing count. An old
+        // sealed count must never hide a later retirement or a new fact.
+        let rows = openmsp.postgres.query(mut db,
+            c"SELECT m.position::text,m.family,m.row_id,m.binding FROM work.members m WHERE m.tenant=$1 AND m.selection=$2 ORDER BY m.position LIMIT 501",
+            [index.scope.clone(),index.id.clone()],4,501)?
+        verify_fact_prefix(secret,index,count,rows)?
+    } else if index.family != "selection" { fail conflict("unexpected count family") }
+    count
 }
 
 priv fn read_members(mut db: openmsp.postgres.Session,secret: str,tenant: str,index: RecordLocation,
     family: str,lo: u64,hi: u64) -> Vec<Doc> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    if index.scope != record_scope(secret,tenant) || index.family != member_count_family(family) { fail denied() }
     if lo > hi || hi > 9223372036854775807 || hi-lo > 500 { fail conflict("invalid record range") }
     if lo == hi { return [] }
     // Bind all three key columns per member. Without the correlated limit,
