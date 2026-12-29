@@ -6,10 +6,11 @@ Tickets keep the reached service IDs in discovery order. Action policy sorts the
 
 ## Run the checks
 
-Run the [scenarios](../../tests/service_impact.blood) and [models](../../tests/state/service_impact.blood) from the checkout root.
+Run the [scenarios](../../tests/service_impact.blood), [store checks](../../tests/service_impact_storage.blood) and [models](../../tests/state/service_impact.blood) from the checkout root.
 
 ```sh
 blood test tests/service_impact.blood --engine native
+blood test tests/service_impact_storage.blood --engine native
 blood test tests/state/service_impact.blood --engine native
 ```
 
@@ -18,13 +19,28 @@ Require exhaustive `Proved` results for both models.
 | Model | States | Generated edges | Scope |
 | --- | ---: | ---: | --- |
 | `ServiceWalk` | 64 | 512 | Four choices of targets crossed with root expiry, branch expiry, reversed recording order and damaged evidence |
-| `ServiceDepth` | 5 | 25 | A service property containing a number wrapped in 0, 124, 125, 126 or 127 arrays |
+| `ServiceDepth` | 8 | 64 | A number with no surrounding array or with 121 through 127 nested arrays in a service property |
 
-`ServiceWalk` uses a cycle and two equally short paths to one production service. Try a resource, a service, a repeated missing target or a mix of an alias, its canonical target and repeated missing input. Compare the actual ticket IDs, graph evidence, production quorum and review reasons. A malformed assertion must stop all three paths without changing the source. Each switch can be reversed.
+`ServiceWalk` uses a cycle and two equally short paths to one production service. Try a resource, a service, a repeated missing target or a mix of an alias, its canonical target and repeated missing input. Compare the ticket's service IDs, graph evidence, production quorum and review reasons. Local discovery must retain the same graph as the staff read. A malformed assertion must fail every path without changing the source. Each switch can be reversed.
 
-`ServiceDepth` checks the projected property before using it. The graph adds four levels around the property through its node list, node and properties object. The action also adds four through the policy, service list and service. At a total depth of 128, both must keep the full evidence. Beyond that, both graph reads and [pinning the decision](../../domains/actions/authorization.blood) must fail with 400. The action stays unchanged. In every case the ticket still receives the service ID and policy still requires client sign-off.
+`ServiceDepth` checks the projected property before using it. It decodes the enclosing records and compares the property in both node lists, the returned service and the saved policy with an independently constructed array. If a record would exceed 128 levels, both graph reads and [pinning the decision](../../domains/actions/authorization.blood) must fail with 400. The action stays unchanged. In every case the ticket still receives the service ID and policy still requires client sign-off. The model also checks whether the complete graph fits inside a stored discovery action.
 
-The scenarios exercise proposal, amendment and local claim failures, compare the unchanged tenant and directory, then retry after a shallower observation. A deeply nested note can block a graph even if the authorized service fields still match. The checks cover the graph and action records themselves. Outer envelopes such as the [sealed partition](../../tests/state/record_depth.blood) have their own depth checks.
+## Check the storage boundary
+
+The first two rows apply to isolated records. The last two include the outer `Partition` and `rows` objects in the [v25 store](../../adapters/database/partitions.blood).
+
+| Value enclosing the number | Levels outside its arrays | Most arrays that fit | First rejection |
+| --- | ---: | ---: | ---: |
+| Graph, nodes, node, properties | 4 | 124 | 125 |
+| Action, policy, services, service | 4 | 124 | 125 |
+| Stored action or approval with that policy | 6 | 122 | 123 |
+| Stored action with the full graph | 7 | 121 | 122 |
+
+The store checks use a simulated filesystem with real [command transactions](../../adapters/database/transactions.blood) and [partition sealing](../../kernel/encryption.blood). At both storage boundaries the staff graph remains readable. A targeted discovery claim with an oversized note must return 400 and leave the action ready. A worker proposal with oversized policy evidence must fail at sealing. Compare both file bytes and the [verified snapshot](../../adapters/database/verification.blood) after each refusal.
+
+Reduce the nesting by one level and repeat the claim or keyed proposal. Reopen the action and check the complete graph or both copies of the policy. A second claim must find no work. Replaying the proposal must preserve the single receipt and the snapshot. The separate in-memory scenarios also check an amendment refusal and retry.
+
+These bounds apply to these record shapes and the worker's limited proposal receipt. Other response wrappers, delivery payloads and different storage layouts need their own checks. The scenarios exclude host disk failures, concurrent writers and remote dispatch.
 
 ## Interpret the allocation checks
 
