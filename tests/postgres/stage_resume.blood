@@ -1,0 +1,194 @@
+namespace openmsp
+
+// This run leaves a committed stream and a later company write behind.
+// Give it an empty qualification database separate from the atomic trial.
+priv fn resume_profile() -> Option<openmsp.postgres.Config> needs { std.sys.Env } fails { Fault } {
+    let flag = std.sys.Env.var_bytes("OPENMSP_TEST_STREAM") ?? return .None
+    if (flag.to_str() ?? "") != "1" { fail invalid("Set OPENMSP_TEST_STREAM=1 for the stream trial.") }
+    let profile = alarm_test_profile()? ?? fail invalid("Set both the stream test socket and user.")
+    if profile.mode != .Initial { fail invalid("Run the stream trial alone on a fresh database.") }
+    .Some(profile.config)
+}
+
+test "stream qualification needs a fresh profile and resumes only verified owners" {
+    provide { std.sys.Env.Test } {
+        assert resume_profile()?.is_none()
+        for flag in ["","0","true"," 1"] {
+            std.sys.Env.Test.set("OPENMSP_TEST_STREAM",flag)
+            assert (try resume_profile()) is .Err(e) && e.status == 400
+        }
+        std.sys.Env.Test.set_bytes("OPENMSP_TEST_STREAM",b"\xff")?
+        assert (try resume_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_STREAM","1")
+        assert (try resume_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/test")
+        assert (try resume_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        assert resume_profile()? is .Some(c) && c.directory == "/private/test" && c.port == 57543 &&
+            c.server == "agent" && c.client == "agent"
+        for (name,value) in [("OPENMSP_TEST_MEASURE","1"),("OPENMSP_TEST_CYCLES","1"),("OPENMSP_TEST_RECOVERY","reopen")] {
+            std.sys.Env.Test.set(name,value)
+            assert (try resume_profile()) is .Err(e) && e.status == 400
+            std.sys.Env.Test.unset(name)
+        }
+        std.sys.Env.Test.unset("OPENMSP_TEST_STREAM")
+        assert resume_profile()?.is_none()
+    }
+    provide { std.sys.Host } {
+        if resume_profile()? is .Some(config) {
+            if !(std.os.target() is .Linux) { fail invalid("Stream qualification requires Linux.") }
+            let dir = std.r#test.TempDir.with_prefix("stream-install")?
+            defer dir.close_quiet()
+            provide { openmsp.postgres.Pg,std.sim.SimClockStore,std.sim.SimClock } {
+                std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                exercise_stage_resume(config,dir.join("unsupported.db")?,dir.join("source.db")?)?
+            }
+        }
+    }
+}
+
+priv fn resume_fixture(config: openmsp.postgres.Config,path: str,unsupported: bool)
+    -> (AlarmSessions,StoreInspection,Doc) needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let s = cutover_fixture(path)?
+    let owner = Principal { actor:"operator",tenant:"*",role:.Owner }
+    let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"3pl","display_name":"Depot"}"#)?)?
+    let idle = field("tenant_id","3pl")
+    idle.set("idempotency_key","idle")
+    let _ = run_command(path,s.secret,owner,.SealMerkleAnchor,idle)?
+    let alarm = test_owner(s,.IngestAlarm,disk_issue("sid:array","drive"))?.child("alarm")
+    let ack = alarm_ack(alarm.require("id")?,1,false)
+    ack.set("tenant_id","acme")
+    ack.set("idempotency_key","after-install")
+    let _ = cutover_ticket(s)?
+    if unsupported {
+        let hub = hub_input("TMF621")
+        hub.set("tenant_id","west")
+        let _ = run_command(path,s.secret,owner,.RegisterHubSubscription,hub)?
+    }
+    let report = inspect_store(path,s.secret,"")?
+    (AlarmSessions { local:move s,config:config.clone() },report,ack)
+}
+
+// Capture every attempt, even the receipt the caller could not retain.
+priv layer ResumeWriter(log: std.sync.Mutex<Vec<StageProgress>>,stop: u64): ProgressWriter {
+    fn emit(progress: StageProgress) -> bool {
+        std.sync.Mutex.with<Vec<StageProgress>,bool>(log,|mut sent: Vec<StageProgress>| {
+            sent.push(progress.clone())
+            progress.ordinal != stop
+        })
+    }
+}
+
+priv enum ResumeOutcome { Stop(u64), Refuse(str), Complete }
+
+priv fn observe_stream(stores: AlarmSessions,pin: str,intent: StageIntent,expect: ResumeOutcome)
+    -> Vec<StageProgress> needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts } {
+    let log = std.sync.Mutex.new<Vec<StageProgress>>([])
+    let stop = if expect is .Stop(n) { n } else { 0u64 }
+    let result = provide { ResumeWriter(log,stop) } {
+        try stage_stream(stores.config,stores.local.path,stores.local.secret,pin,intent)
+    }
+    let sent = std.sync.Mutex.into_inner(move log)
+    match expect {
+        .Stop(_) => assert result is .Err(e) && e.status == 409 && e.code == "aborted" &&
+            e.message == "could not publish confirmed stage progress"
+        .Refuse(reason) => {
+            assert sent.is_empty()
+            assert result is .Err(e) && e.status == 409 && e.code == "aborted" && e.message == reason
+        }
+        .Complete => assert result.is_ok()
+    }
+    sent
+}
+
+priv fn after_progress(p: StageProgress) -> StageIntent {
+    .After { ordinal:p.ordinal,binding:p.binding.clone() }
+}
+
+priv fn reject_wrong_resume(stores: AlarmSessions,source: StoreInspection,prefix: ResumeTarget)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let wrong = StageIntent.After { ordinal:3,binding:prefix.progress[1].binding.clone() }
+    let ahead = StageIntent.After { ordinal:5,binding:transfer_progress_binding(stores.local.secret,prefix.token,5,"west")? }
+    for intent in [StageIntent.Begin,after_progress(prefix.progress[0]),wrong,ahead] {
+        let _ = observe_stream(stores,source.snapshot_id,intent,.Refuse("transfer receipt does not match the staged prefix"))
+        assert resume_target(stores,source,4)? == prefix
+    }
+    // The atomic installer cannot fill a partial stream or declare it done.
+    let atomic = try stage_records(stores.config,stores.local.path,stores.local.secret,source.snapshot_id)
+    assert atomic is .Err(e) && e.status == 409 && e.message == "missing or invalid transfer completion"
+    assert resume_target(stores,source,4)? == prefix
+}
+
+priv fn exercise_stage_resume(config: openmsp.postgres.Config,rejected: str,accepted: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    // The unsupported hub belongs to the last stored company. The four
+    // earlier imports must all be trials, including the directory-only one.
+    let (bad,other,_) = resume_fixture(config,rejected,true)?
+    let empty = resume_target(bad,other,0)?
+    let _ = observe_stream(bad,other.snapshot_id,.Begin,.Refuse("only active TMF642 hubs are supported"))
+    assert resume_target(bad,other,0)? == empty
+
+    let (stores,source,ack) = resume_fixture(config,accepted,false)?
+    let pin = source.snapshot_id
+    assert pin != other.snapshot_id && source.partitions == 4
+    let lost = observe_stream(stores,pin,.Begin,.Stop(1))
+    let first = resume_target(stores,source,1)?
+    assert lost == first.progress
+    let _ = observe_stream(stores,other.snapshot_id,.Begin,.Refuse("source does not match the trusted snapshot"))
+    assert resume_target(stores,source,1)? == first
+    let _ = observe_stream(bad,other.snapshot_id,.Begin,.Refuse("database already contains another source snapshot"))
+    assert resume_target(stores,source,1)? == first
+    assert inspect_store(bad.local.path,bad.local.secret,other.snapshot_id)? == other
+
+    // Begin recovers the first lost response. At the second interruption
+    // the caller retained receipt two despite the failed output operation.
+    let resumed = observe_stream(stores,pin,.Begin,.Stop(2))
+    let second = resume_target(stores,source,2)?
+    assert kept_stage_prefix(first,second) && resumed == second.progress
+    let more = observe_stream(stores,pin,after_progress(resumed[1]),.Stop(4))
+    let prefix = resume_target(stores,source,4)?
+    assert kept_stage_prefix(second,prefix) && more == [prefix.progress[2].clone(),prefix.progress[3].clone()]
+    reject_wrong_resume(stores,source,prefix)?
+
+    // Both the authority and the alarm are present. The missing terminal
+    // must still prevent the read and the otherwise valid receipt-only write.
+    let actor = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
+    let read = ack.only("tenant_id alarm_id")
+    for (op,q) in [(Operation.GetAlarm,read.clone()),(Operation.AcknowledgeAlarm,ack.clone())] {
+        let result = try run_record_command(config,stores.local.secret,actor,op,q)
+        assert result is .Err(e) && e.status == 409 && e.message == "missing or invalid transfer completion"
+        assert resume_target(stores,source,4)? == prefix
+    }
+
+    // A second failure on the same lost receipt must not commit West.
+    let third = after_progress(more[0])
+    let repeated = observe_stream(stores,pin,third,.Stop(4))
+    assert repeated == [more[1].clone()] && resume_target(stores,source,4)? == prefix
+    let last = observe_stream(stores,pin,third,.Stop(5))
+    let full = resume_target(stores,source,5)?
+    assert kept_stage_prefix(prefix,full) && last == [more[1].clone(),full.progress[4].clone()]
+    let terminal = after_progress(last[1])
+    for intent in [after_progress(last[0]),terminal.clone()] {
+        assert observe_stream(stores,pin,intent,.Complete) == [last[1].clone()]
+        assert resume_target(stores,source,5)? == full
+    }
+    compare_alarm_readback(stores,pin,true)?
+    let atomic = stage_records(config,stores.local.path,stores.local.secret,pin)?
+    assert atomic.reconciled && atomic.snapshot_id == pin && atomic.verified_scopes == 5
+    assert resume_target(stores,source,5)? == full
+
+    let current = paired_alarm(stores,actor,.GetAlarm,read)?
+    assert resume_target(stores,source,5)? == full
+    let saved = run_record_command(config,stores.local.secret,actor,.AcknowledgeAlarm,ack)?
+    assert saved.ordered() == current.ordered() && !saved.has("audit_seal")
+    let advanced = resume_target(stores,source,5,true)?
+    assert advanced.acme_sequence == full.acme_sequence && advanced.progress == full.progress
+    assert advanced.acme_replies == full.acme_replies+1
+    for i in 0..5 { assert (advanced.contents[i] != full.contents[i]) == (i == 3) }
+    let _ = observe_stream(stores,pin,terminal,.Refuse("target changed after import"))
+    assert resume_target(stores,source,5,true)? == advanced
+    assert run_record_command(config,stores.local.secret,actor,.AcknowledgeAlarm,ack)?.ordered() == saved.ordered()
+    assert resume_target(stores,source,5,true)? == advanced
+}
