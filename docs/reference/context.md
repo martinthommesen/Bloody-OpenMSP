@@ -28,12 +28,14 @@ Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
 Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. Customer-facing services can set [one of five environment labels](../actions.md#service-environments) in `attributes_json`. An invalid label rejects the batch.
 
-Choose one source for the whole request.
+Choose one source for the whole request. A retirement withdraws only that source's observation.
 
 - For connector evidence, send the enabled binding's exact, nonempty `connector_binding_id` string and current `connector_binding_version` as an unsigned JSON integer. Spaces in the ID matter. A quoted number such as `"1"` fails. Workers must use this path.
 - For manual evidence, omit **both** fields. Only owners, administrators and company operators may submit manually. An empty ID, a null value or a version alone cannot select manual priority.
 
-Returns `accepted_count` and `latest_jetstream_seq`. See [source checks and retries](../verification/record-assertion-writes.md) and [validity and freshness](../protocols.md#interpret-assertion-history).
+For callers allowed to report manually, an empty or non-string ID or a version without an ID returns 400. Workers without a nonempty string ID receive 403. A supplied version of the wrong type returns 400. An unknown ID returns 404, including when extra spaces change it. A disabled binding or an omitted or stale version on a known binding returns 409.
+
+Check `accepted_count` and `latest_jetstream_seq` on success. If validation rejects a new batch, no observations are saved and you can correct it under the same `idempotency_key`. After acceptance, retry with the original key and body. Changing the body under that key returns 409. See [source checks and retries](../verification/record-assertion-writes.md) and [validity and freshness](../protocols.md#interpret-assertion-history).
 
 An `attributes_json` object can fit on its own and exceed the JSON nesting limit inside a graph or action policy. If an impact check fails for this reason, submit a shallower observation from the same source and retry the check. See [service impact checks](../verification/service-impact.md).
 

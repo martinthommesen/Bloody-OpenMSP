@@ -1,0 +1,144 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssertionCaller { Owner, Admin, Operator, Worker, EdgeOwner, Collector }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceInput {
+    Omitted, VersionOnly, NullId, NumericId, EmptyId, PaddedId, IdOnly, NullVersion,
+    Quoted, Negative, Fraction, Overflow, Zero, Stale, Maximum, Unknown, Disabled, Control, West, East
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssertionSourceCase {
+    priv caller: AssertionCaller
+    priv input: SourceInput = .Omitted
+}
+
+@derive(Copy)
+priv struct AssertionSourceModel {}
+
+impl verify.Named<SourceInput> for AssertionSourceModel {
+    fn action_name(_m: Self,a: SourceInput) -> str { std.text.show(a) }
+}
+
+priv fn source_binding(mut t: Tx,zone: str,enabled: bool = true) -> Doc fails { Fault } {
+    let setup = field("name","Monitor")
+    setup.toggle("enabled",enabled)
+    if zone.is_empty() {
+        setup.set("connector_type","topology")
+        setup.set("execution_plane","CONTROL_PLANE")
+    } else {
+        setup.set("connector_type","meter")
+        setup.set("execution_plane","EDGE_MTLS")
+        setup.set("edge_zone",zone)
+    }
+    commit_test(mut t,.RegisterConnectorBinding,setup)?.read<Doc>("binding")?
+}
+
+priv fn source_status(s: AssertionSourceCase) -> u64 {
+    let restricted = s.caller is .Worker | .Collector
+    match s.input {
+        .Omitted => if restricted { 403 } else { 200 }
+        .VersionOnly | .NullId | .NumericId | .EmptyId => if restricted { 403 } else { 400 }
+        .NullVersion | .Quoted | .Negative | .Fraction | .Overflow => 400
+        .PaddedId | .Unknown => 404
+        .IdOnly | .Zero | .Stale | .Maximum | .Disabled => 409
+        .Control | .East => if s.caller == .Collector { 403 } else { 200 }
+        .West => 200
+    }
+}
+
+priv fn assertion_source_case(s: AssertionSourceCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let west = source_binding(mut t,"west")?
+    let binding = match s.input {
+        .Control => source_binding(mut t,"")?
+        .East => source_binding(mut t,"east")?
+        .Disabled => source_binding(mut t,"west",false)?
+        _ => west.clone()
+    }
+    let role = match s.caller {
+        .Owner | .EdgeOwner => Role.Owner
+        .Admin => Role.Admin
+        .Operator => Role.Operator
+        .Worker => Role.Worker
+        .Collector => Role.Edge
+    }
+    t.who = Principal { role,actor:"west",tenant:if role == .Owner { "*" } else { "acme" } }
+    let q = field("tenant_id","acme")
+    let op = if s.caller is .Collector | .EdgeOwner {
+        q.set("zone","west")
+        q.number("chunk_index",7)
+        Operation.StreamEdgeAssertions
+    } else { Operation.IngestAssertions }
+    q.set("idempotency_key","observation")
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:pump","RESOURCE")])
+    let id = binding.require("id")?
+    q.set("connector_binding_id",id)
+    q.number("connector_binding_version",1)
+    match s.input {
+        .Omitted => { q.remove("connector_binding_id"); q.remove("connector_binding_version") }
+        .VersionOnly => q.remove("connector_binding_id")
+        .NullId => q.fields.insert("connector_binding_id",.Null)
+        .NumericId => q.number("connector_binding_id",1)
+        .EmptyId => q.set("connector_binding_id","")
+        .PaddedId => q.set("connector_binding_id"," $id")
+        .IdOnly => q.remove("connector_binding_version")
+        .NullVersion => q.fields.insert("connector_binding_version",.Null)
+        .Quoted => q.set("connector_binding_version","1")
+        .Negative => q.put<i64>("connector_binding_version",-1)
+        .Fraction => q.put<f64>("connector_binding_version",1.5)
+        .Overflow => q.merge(parse(r#"{"connector_binding_version":18446744073709551616}"#)?,"connector_binding_version")
+        .Zero => q.number("connector_binding_version",0)
+        .Stale => q.number("connector_binding_version",2)
+        .Maximum => q.number("connector_binding_version",std.u64.MAX)
+        .Unknown => q.set("connector_binding_id","missing")
+        .Disabled | .Control | .West | .East => {}
+    }
+
+    let seq = t.seq()
+    let status = source_status(s)
+    if status != 200 {
+        if !refused_command(mut t,op,q,status) { return false }
+        q.set("connector_binding_id",west.require("id")?)
+        q.number("connector_binding_version",1)
+    }
+    let ack = commit_test(mut t,op,q)?
+    if ack.read<u64>("accepted_count")? != 1 || t.seq() != seq+1 || t.data.receipts.len() != 1 { return false }
+    let saved = std.json.encode(t.data)
+    if commit_test(mut t,op,q)?.ordered() != ack.ordered() || std.json.encode(t.data) != saved { return false }
+    t.who = admin
+    let history = commit_test(mut t,.ListNodeAssertions,field("subject_uri","sid:pump"))?.read<Vec<Doc>>("assertions")?
+    if history.len() != 1 { return false }
+    let row = history[0]
+    let manual = s.input == .Omitted && status == 200
+    let connector = if manual { "manual" } else if s.input == .Control && status == 200 { "topology" } else { "meter" }
+    row.read<str>("source_binding_id")? == q.text("connector_binding_id") &&
+        row.require("source_connector")? == connector && row.read<u64>("source_priority")? == (if manual { 70 } else { 50 })
+}
+
+impl verify.Model<AssertionSourceCase,SourceInput> for AssertionSourceModel {
+    fn init(_m: Self,mut out: Vec<AssertionSourceCase>) {
+        for caller in AssertionCaller.values() { out.push(AssertionSourceCase { caller }) }
+    }
+    fn actions(_m: Self,_s: AssertionSourceCase,mut out: Vec<SourceInput>) {
+        for input in SourceInput.values() { out.push(input) }
+    }
+    fn step(_m: Self,s: AssertionSourceCase,input: SourceInput) -> Option<AssertionSourceCase> {
+        .Some(AssertionSourceCase { caller:s.caller,input })
+    }
+    fn check(_m: Self,s: AssertionSourceCase,mut errors: Vec<verify.FailureId>) {
+        if !(assertion_source_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("AssertionSource",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: each assertion batch has one authorized source through rejection, correction and retry" {
+    let spec = verify.spec<AssertionSourceModel,AssertionSourceCase,SourceInput>(AssertionSourceModel {})
+    let run = spec.try_explore(.{ name:"AssertionSource",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 2400
+}
