@@ -13,6 +13,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `help`, `-h` or `--help` | Print usage. With no arguments the CLI prints the same help. |
 | `methods [--json]` | Print exact names, one per line. Add `--json` for [access, scope, domain and retry metadata](commands.md). |
 | `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
+| `verify-runtime` | [Check the installed runtime](deployment/verify-runtime.md) with a disposable encrypted store and the Oslo time zone. This leaves your selected store unopened. |
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
 | `init-store` | Create and check an encrypted provider directory at an unused filename. Run once for a [new installation](#select-a-database). |
 | `status` | [Check readiness](#check-readiness) and print the store format and a fingerprint of the resolved pathname. |

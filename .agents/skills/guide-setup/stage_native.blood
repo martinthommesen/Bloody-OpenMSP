@@ -1,0 +1,190 @@
+namespace native_stage
+
+@derive(Copy,Eq,Show)
+priv enum Stop { Host, Checkout, Image, Libraries, Destination, Write, Smoke, Verify }
+
+@derive(std.Json)
+priv struct Release {
+    priv target: str
+    priv source_commit: str
+    priv libraries: Vec<str>
+}
+
+@derive(std.Json)
+priv struct Method { priv name: str, priv write: bool }
+
+priv fn digest(bytes: [u8]) -> str { std.enc.hex_32(std.crypto.sha256(bytes)) }
+
+// ELF64, little-endian, current identification version, ET_EXEC or ET_DYN,
+// EM_X86_64. The staged methods call must still succeed with the host loader.
+priv fn trusted_image(bytes: [u8],expected: str) -> bool {
+    bytes.len() >= 64 && bytes[0] == 127 && bytes[1] == 'E' && bytes[2] == 'L' && bytes[3] == 'F' &&
+        bytes[4] == 2 && bytes[5] == 1 && bytes[6] == 1 && (bytes[16] == 2 || bytes[16] == 3) &&
+        bytes[17] == 0 && bytes[18] == 62 && bytes[19] == 0 && digest(bytes) == expected
+}
+
+priv fn run(root: str,program: str,move args: Vec<str>,problem: Stop) -> str
+    needs { std.sys.Process } fails { Stop } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = root.clone()
+    cmd.args = move args
+    cmd.env = .Some([])
+    if program == "/usr/bin/git" {
+        cmd.env = .Some(["PATH=/usr/bin:/bin","GIT_CONFIG_GLOBAL=/dev/null","GIT_CONFIG_NOSYSTEM=1","GIT_OPTIONAL_LOCKS=0"])
+    }
+    cmd.timeout_ns = 30000000000
+    let result = std.sys.Process.run(cmd) ?? fail problem
+    if result.timed_out { fail problem }
+    result.stdout.trim()
+}
+
+priv fn check_host(root: str,zones: str) needs { std.sys.Process,std.sys.Fs } fails { Stop } {
+    if std.os.target() != .Linux || run(root,"/usr/bin/uname",["-m"],.Host)? != "x86_64" { fail .Host }
+    let uid = run(root,"/usr/bin/id",["-u"],.Host)?
+    if (std.num.parse_u64(uid) ?? 0) == 0 { fail .Host }
+    // Like time.load_system, allow a zone alias only inside the resolved tree.
+    let tree = std.sys.Fs.resolve(zones) ?? fail Stop.Host
+    let zone = std.sys.Fs.resolve("$zones/Europe/Oslo") ?? fail Stop.Host
+    if !zone.starts_with("$tree/") { fail .Host }
+    let tz = std.sys.Fs.read_regular_bounded_nofollow(zone,1048576) ?? fail Stop.Host
+    let raw = tz.view_of()
+    if raw.len() < 4 || raw[0] != 'T' || raw[1] != 'Z' || raw[2] != 'i' || raw[3] != 'f' { fail .Host }
+}
+
+priv fn revision(root: str) -> str needs { std.sys.Process } fails { Stop } {
+    let git = "/usr/bin/git"
+    if run(root,git,["rev-parse","--show-toplevel"],.Checkout)? != root ||
+        !run(root,git,["status","--porcelain=v1","--untracked-files=normal"],.Checkout)?.is_empty() { fail .Checkout }
+    let commit = run(root,git,["rev-parse","--verify","HEAD"],.Checkout)?
+    if commit.len() != 40 && commit.len() != 64 { fail .Checkout }
+    for i in 0..commit.len() {
+        let b = commit.byte(i)
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { fail .Checkout }
+    }
+    commit
+}
+
+priv fn dependencies(root: str) -> Vec<str> needs { std.sys.Process } fails { Stop } {
+    let dynamic = run(root,"/usr/bin/readelf",["--wide","--dynamic","./openmsp"],.Libraries)?
+    let names: Vec<str> = []
+    for line in dynamic.split("\n") {
+        if line.contains("(RPATH)") || line.contains("(RUNPATH)") { fail .Libraries }
+        if !line.contains("(NEEDED)") { continue }
+        let entry = std.text.split_once(line.trim(),"Shared library: [") ?? fail Stop.Libraries
+        if entry.after.len() < 2 || !entry.after.ends_with("]") { fail .Libraries }
+        let name = entry.after[0..entry.after.len()-1]
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if !(c >= '0' && c <= '9') && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z') &&
+                c != '.' && c != '_' && c != '+' && c != '-' { fail .Libraries }
+        }
+        names.push(name.clone())
+    }
+    if names.is_empty() { fail .Libraries }
+    names
+}
+
+priv fn private_dir(path: str) -> bool needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return false
+    info.kind == .Dir && (info.mode & 4095u16) == 448 && (std.sys.Fs.resolve(path) ?? "") == path
+}
+
+priv fn reserve(out: str) needs { std.sys.Fs } fails { Stop } {
+    let path = std.path.OsPath.from_str(out)
+    if !path.is_absolute() || path.has_nul() || std.path.normalize(out) != out { fail .Destination }
+    let parent = std.path.parent(out) ?? fail Stop.Destination
+    if !private_dir(parent) { fail .Destination }
+    std.sys.Fs.create_dir_mode(out,448) ?? fail Stop.Destination
+    if !private_dir(out) { fail .Destination }
+}
+
+priv fn source(path: str,limit: u64,problem: Stop) -> std.bytes.Bytes needs { std.sys.Fs } fails { Stop } {
+    let info = std.sys.Fs.stat(path) ?? fail problem
+    if info.kind != .File || info.len == 0 || info.nlink != 1 || (std.sys.Fs.resolve(path) ?? "") != path { fail problem }
+    std.sys.Fs.read_regular_bounded_nofollow(path,limit) ?? fail problem
+}
+
+priv fn install(out: str,name: str,data: [u8]) -> str needs { std.sys.Fs } fails { Stop } {
+    let path = "$out/$name"
+    let mode: u32 = if name == "openmsp" { 448 } else { 384 }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,mode) ?? fail Stop.Write
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd,data) ?? fail Stop.Write
+    std.sys.Fs.sync(fd,.Stable) ?? fail Stop.Write
+    let stored = std.sys.Fs.stat(path) ?? fail Stop.Verify
+    let opened = std.sys.Fs.stat_fd(fd) ?? fail Stop.Verify
+    if opened.file_id().is_none() || stored.file_id() != opened.file_id() ||
+        (stored.mode & 4095u16).to_u32() != mode { fail .Verify }
+    let copy = source(path,data.len(),.Verify)?
+    let expected = digest(data)
+    if digest(copy.view_of()) != expected { fail .Verify }
+    expected
+}
+
+priv fn smoke(out: str) needs { std.sys.Process } fails { Stop } {
+    let raw = run(out,"$out/openmsp",["methods","--json"],.Smoke)?
+    let methods = std.json.decode<Vec<Method>>(raw) ?? fail Stop.Smoke
+    let tenant = false
+    let calendar = false
+    for method in methods {
+        if method.name == "CreateTenant" && method.write { tenant = true }
+        if method.name == "UpsertBusinessCalendar" && method.write { calendar = true }
+    }
+    if !tenant || !calendar { fail .Smoke }
+}
+
+priv struct StagePaths { priv checkout: str, priv destination: str, priv zones: str }
+
+priv fn stage(paths: StagePaths,pin: str) -> str needs { std.sys.Fs,std.sys.Process } fails { Stop } {
+    let root = paths.checkout
+    let out = paths.destination
+    check_host(root,paths.zones)?
+    let commit = revision(root)?
+    let image = source("$root/openmsp",268435456,.Image)?
+    if !trusted_image(image.view_of(),pin) { fail .Image }
+    let release = Release { target:"linux-x86_64",source_commit:commit,libraries:dependencies(root)? }
+    reserve(out)?
+    let binary = install(out,"openmsp",image.view_of())?
+    let sums = "$binary  openmsp\n"
+    for name in ["LICENSE","package.blood","package.lock","INSTALL.md"] {
+        let path = if name == "INSTALL.md" { "$root/docs/deployment/native.md" } else { "$root/$name" }
+        let data = source(path,1048576,.Checkout)?
+        let hash = install(out,name,data.view_of())?
+        sums.push("$hash  $name\n")
+    }
+    let metadata = install(out,"RELEASE.json",std.json.encode(release))?
+    sums.push("$metadata  RELEASE.json\n")
+    smoke(out)?
+    let entries = std.sys.Fs.list(out) ?? fail Stop.Verify
+    if entries.len() != 6 { fail .Verify }
+    // Only issue a receipt after every file and the staged executable passed.
+    install(out,"SHA256SUMS",sums)?
+}
+
+priv fn explain(problem: Stop) -> str {
+    match problem {
+        .Host => "Use an unprivileged x86-64 Linux account with coreutils and system tzdata for Europe/Oslo."
+        .Checkout => "Run from the root of a trusted clean OpenMSP Git checkout with all release files."
+        .Image => "Check the local openmsp ELF file and the independently approved SHA-256."
+        .Libraries => "Check GNU readelf and the executable's direct library names and search paths."
+        .Destination => "Choose an unused absolute path under a canonical private directory with mode 0700."
+        .Write => "Check permissions and free space. Leave the partial directory and stage at a new path."
+        .Smoke => "The staged command failed. Check runtime libraries and execution permissions before staging elsewhere."
+        .Verify => "Staged files did not verify. Preserve this directory and use a new path for a fresh attempt."
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("Usage: blood run .agents/skills/guide-setup/stage_native.blood -- ABSOLUTE_OUTPUT APPROVED_SHA256")
+        return 2
+    }
+    let root = std.sys.Fs.resolve(".") ?? return 1
+    let paths = StagePaths { checkout:root,destination:args[0].clone(),zones:"/usr/share/zoneinfo" }
+    let receipt = stage(paths,args[1]) catch {
+        e => { std.sys.Stdio.eprintln(explain(e)); return 1 }
+    }
+    std.sys.Stdio.write_out("$receipt\n") ?? return 1
+    0
+}
