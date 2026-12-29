@@ -63,7 +63,11 @@ Start with a fresh demo. For a live incident, staff can [investigate the evidenc
 
 Try the same work in two tabs. Assign an unassigned item in one and submit an edit from the older tab. If the work has changed, choose **Review draft**. Compare the current owner, priority and state with the draft, then save the values you want to keep. **Open latest version** discards the draft. You need continued access to see either version.
 
-Choose a suggested assignee or confirm the exact ID if it falls outside the list. If you enter a reason, also choose a new state. Check who can read the reason before saving. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
+Choose a suggested assignee or confirm the exact ID if it falls outside the list. If you enter a reason, also choose a new state. A retry of the identical successful form returns its original result. Changing inputs while reusing that form's action key produces a conflict.
+
+To [reopen an incident or problem](work.md#complete-and-reopen-an-incident), choose **Open** and explain why in **Reason for state change**. Check who can read the reason before saving. If you leave it blank, choose **Review draft**, add visible text and save again. The form keeps your assignee, priority and selected state.
+
+On the internal ticket for a [service case](support.md), only provider staff can read the reason. Staff can close a resolved ticket. If the problem returns, the customer can open a follow-up to a private report or report a related problem on a monitored incident.
 
 ## Ask for help before submitting
 
