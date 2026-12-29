@@ -180,7 +180,11 @@ Use the original authenticated edge zone and the [delayed receipt fields](#recor
 
 Write · Access `edge` · Scope `tenant` · Retry `replay`
 
-As an edge principal, send a chunk of `assertions` with the exact `connector_binding_id`, its current `connector_binding_version` as an unsigned JSON integer and `chunk_index`. The enabled binding must use `EDGE_MTLS` in the authenticated edge zone. Edge principals cannot submit manually. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
+As an edge principal, send 1–1,000 [assertions](context.md#ingestassertions) with the exact `connector_binding_id` and its current `connector_binding_version` as an unsigned JSON integer. The enabled binding must use `EDGE_MTLS` in the authenticated edge zone. Edge principals cannot submit manually.
+
+Supply `chunk_index` as an unsigned 64-bit JSON integer. Zero is valid. A new chunk with a missing or invalid index, including a quoted number, returns 400 without saving any assertions.
+
+`last_acked_chunk_index` echoes the submitted index. `total_accepted` counts assertions in this chunk. To recover a lost acknowledgement, send an `idempotency_key` with the first request and retry with the same key and body. A different chunk under that key returns 409.
 
 ## ListSupplierOptions
 
