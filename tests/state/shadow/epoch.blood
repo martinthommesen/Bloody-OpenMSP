@@ -1,0 +1,109 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ShadowEpochModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ShadowSiteEdit { Rename, Suspend, ResumeSameSecond, ResumeLater }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ShadowEpochCase {
+    priv edit: ShadowSiteEdit = .Rename
+    priv enrolled: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ShadowEpochStep { Edit(ShadowSiteEdit), Enroll, Restart }
+
+impl verify.Named<ShadowEpochStep> for ShadowEpochModel {
+    fn action_name(_m: Self,a: ShadowEpochStep) -> str { std.text.show(a) }
+}
+
+priv fn shadow_epoch_case(s: ShadowEpochCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let pair = enrolled_pair(mut t)?
+    resume_shadow_site(mut t,pair.site)?
+    let start = t.now+2
+    let request = if s.enrolled { enrolled_comparison_input(start,pair.site,pair.candidate,pair.reference) }
+        else { shadow_plan_input(start,pair.site,pair.candidate) }
+    request.set("idempotency_key","first")
+    let saved = commit_test(mut t,.StartShadowComparison,request)?
+    let original = saved.read<Doc>("comparison")?
+    let expected: openmsp.shadow.Eligibility = match s.edit {
+        .Rename => {
+            let edit = field("site_id",pair.site)
+            edit.number("expected_version",t.get("site",pair.site)?.read<u64>("version")?)
+            edit.set("name","New warehouse")
+            let _ = scoped_call(mut t,"UpdateSite",edit)?
+            .Current
+        }
+        .Suspend => {
+            change_site_state(mut t,pair.site,"SUSPENDED")?
+            .SiteSuspended
+        }
+        .ResumeSameSecond | .ResumeLater => {
+            if s.edit == .ResumeLater { t.now += 1 }
+            resume_shadow_site(mut t,pair.site)?
+            .SiteResumed
+        }
+    }
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let read = commit_test(mut t,.GetShadowComparison,comparison_query(original))?
+    let scope = read.child("progress").read<Vec<openmsp.shadow.Eligibility>>("live_scope")?
+    if scope.len() != 1 || scope[0] != expected { return false }
+    let next = request.clone()
+    next.set("idempotency_key","next")
+    if s.edit == .Rename {
+        let before = std.json.encode(t.data)
+        if commit_test(mut t,.StartShadowComparison,request)?.ordered() != saved.ordered() ||
+            before != std.json.encode(t.data) || !refused_command(mut t,.StartShadowComparison,next,409) { return false }
+        let _ = commit_test(mut t,.CancelShadowComparison,cancel_trial(original))?
+    } else {
+        if !refused_command(mut t,.StartShadowComparison,request,403) { return false }
+        if s.edit == .Suspend {
+            if !refused_command(mut t,.StartShadowComparison,next,403) { return false }
+            change_site_state(mut t,pair.site,"ACTIVE")?
+        }
+    }
+    let fresh = commit_test(mut t,.StartShadowComparison,next)?.read<Doc>("comparison")?
+    if fresh.require("id")? == original.require("id")? { return false }
+    if s.edit != .Rename { let _ = commit_test(mut t,.CancelShadowComparison,cancel_trial(original))? }
+    next.set("idempotency_key","overlap")
+    if !refused_command(mut t,.StartShadowComparison,next,409) { return false }
+    t.now = start
+    let _ = monitor_sample(mut t,pair.candidate,"IETF",true)?
+    if s.enrolled { let _ = observed_sample(mut t,pair.reference,true)? }
+    else { let _ = reference_sample(mut t,reference_input(fresh,0)?)? }
+    let prior = enrolled_intervals(mut t,original)?.get(0) ?? return false
+    let current = enrolled_intervals(mut t,fresh)?.get(0) ?? return false
+    !prior.has("candidate") && !prior.has("reference") && current.has("candidate") && current.has("reference")
+}
+
+impl verify.Model<ShadowEpochCase,ShadowEpochStep> for ShadowEpochModel {
+    fn init(_m: Self,mut out: Vec<ShadowEpochCase>) { out.push(ShadowEpochCase {}) }
+    fn actions(_m: Self,_s: ShadowEpochCase,mut out: Vec<ShadowEpochStep>) {
+        for edit in ShadowSiteEdit.values() { out.push(.Edit(edit)) }
+        out.push(.Enroll)
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: ShadowEpochCase,a: ShadowEpochStep) -> Option<ShadowEpochCase> {
+        let next = s
+        match a {
+            .Edit(edit) => next.edit = edit
+            .Enroll => next.enrolled = !s.enrolled
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ShadowEpochCase,mut errors: Vec<verify.FailureId>) {
+        if !(shadow_epoch_case(s) ?? false) { errors.push(verify.FailureId.invariant("ShadowEpoch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only a current site epoch can retain and replay a comparison reservation" {
+    let spec = verify.spec<ShadowEpochModel,ShadowEpochCase,ShadowEpochStep>(ShadowEpochModel {})
+    let run = spec.try_explore(.{name:"ShadowEpoch",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}
