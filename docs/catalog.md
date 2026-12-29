@@ -31,7 +31,7 @@ Send `cel_guard_extensions` as an object of [rule names and expression strings](
 
 If an edition’s effective schema lacks a field used by a tenant rule, that edition drops out of the catalog. New orders cannot select it until you correct or [remove the override](reference/fulfillment.md#deletetenantblueprintoverride).
 
-Accepted orders keep their original transition rules. A rule for a field added in a later edition does not block automation on earlier orders. Lowering the tenant’s autonomy cap still limits new executions on those orders. Disabling the series blocks those executions.
+Accepted orders keep the schema and transition rules in their pinned edition. Requiring a new field or adding a rule for it affects new orders. Automation on earlier orders still checks the current autonomy cap and whether the series is enabled. Disabling the series blocks new executions and cancels queued actions when a worker tries to claim them.
 
 [Numeric checks](../domains/catalog/numbers.blood) parse the original JSON number with Blood's [decimal package](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/decimal). Comparisons are exact within a 96-bit mantissa and scale 0–28. A comparison that would lose precision fails. A numeric string is a string. Accepted order characteristics retain their original number tokens.
 
