@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv fn second_period_purchase(mut t: Tx,first: DecisionFixture) -> DecisionFixture fails { Fault } {
+    let next = first.clone()
+    let order = fulfill_purchase(mut t,first.activation.offer,"second")?
+    next.subscription = order.require("subscription_id")?
+    t.now += 1
+    let _ = monitor_sample(mut t,first.activation.primary,"DECLARED",true)?
+    // Give both contracts the same local term index, price and quantity.
+    let change = contract_edit(t.get("commercial_subscription",next.subscription)?,"CHANGE",t.now)
+    change.number("quantity",first.scope.quantity)
+    let _ = revised_contract(mut t,change)?
+    next.activation.order = storefront_view(mut t,order)?
+    let input = assignment_request(next.activation.order,next.activation.delivery,next.activation.handover)?
+    let pending = scoped_call(mut t,"ProposeServiceActivation",input)?.read<Doc>("activation")?
+    t.who = site_principal("lee")
+    let vote = assignment_consent(assignment_view(mut t,pending)?)?
+    let _ = scoped_call(mut t,"DecideServiceActivation",vote)?
+    t.who = next.activation.authority.clone()
+    let options = scoped_call(mut t,"ListServiceDecisionScopes",field("site_id",first.site))?
+    for row in options.read<Vec<Doc>>("scopes")? {
+        let scope = row.read<DecisionScope>("scope")?
+        if scope.subscription_id == next.subscription && scope.item_code == first.scope.item_code &&
+            scope.duty == first.scope.duty && scope.service_id == first.service {
+            next.scope = scope
+            return next
+        }
+    }
+    fail missing("second purchase on the same delivery")
+}
+
+test "two purchases can cover the same delivery and duty without duplicating a schedule or a supplier claim" {
+    let t = period_base()
+    let first = period_fixture(mut t)?
+    let second = second_period_purchase(mut t,first)?
+    assert first.subscription != second.subscription && first.scope.term_index == second.scope.term_index
+    assert first.scope.agreement_id == second.scope.agreement_id && first.scope.agreement_version == second.scope.agreement_version
+    let start = period_april()?
+    let rule = period_offer(first,start)
+    let q = decision_open(mut t,.ProposeServicePeriod,first,rule)?
+    let ack = scoped_call(mut t,"ProposeServicePeriod",q)?
+    let id = ack.child("decision").require("id")?
+    let original = std.json.encode(service_decision_at(t,first.site,id,1)?)
+    let duplicate = decision_open(mut t,.ProposeServicePeriod,first,rule)?
+    assert refused_command(mut t,.ProposeServicePeriod,duplicate,409)
+    let other = period_create(mut t,second,rule)?
+    assert id != other && service_decision_at(t,second.site,other,1)?.scope == second.scope
+    t.who = decision_buyer()
+    let _ = period_request(mut t,first.site,id,"DecideMeasurementSchedule",period_note("APPROVE"))?
+    t.who = agreement_owner()
+    let saved = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(saved)?
+    assert scoped_call(mut t,"ProposeServicePeriod",q)?.ordered() == ack.ordered()
+    assert std.json.encode(t.data) == saved && std.json.encode(service_decision_at(t,first.site,id,1)?) == original
+    let unrelated = q.clone()
+    unrelated.set("tenant_id","other")
+    assert refused_command(mut t,.ProposeServicePeriod,unrelated,403)
+    t.now = start+30*86400
+    t.who = period_owner("alternate")
+    let remedy = field("kind","SUPPLIER_CLAIM")
+    remedy.put("claim",PeriodSupplierClaim {
+        event_id:"carrier-outage",occurred_at:stamp(start+86400),evidence_reference:"carrier/one",source_version:1,amount_minor:3500
+    })
+    let _ = period_request(mut t,first.site,id,"ProposePeriodRemedy",remedy)?
+    let repeated = decision_request(mut t,second.site,other,remedy)?
+    assert refused_command(mut t,.ProposePeriodRemedy,repeated,409)
+    assert service_decision(t,second.site,other)?.finance.is_empty() && verify_journal(t).flag("chain_intact")
+}
+
+priv fn schedule_vote_after_revocation(mut t: Tx,d: DecisionFixture,credit: bool,decline: bool,remaining: Vec<str>)
+    -> (Doc,Doc) fails { Fault } {
+    let _ = commerce_grant(mut t,"reviewer",d.site,remaining)?
+    let start = period_april()?
+    let rule = period_offer(d,start,30,false)
+    if !credit {
+        rule.number("credit_basis_minor",0)
+        rule.number("credit_bps",0)
+    }
+    let open = decision_open(mut t,.ProposeServicePeriod,d,rule)?
+    let id = scoped_call(mut t,"ProposeServicePeriod",open)?.child("decision").require("id")?
+    t.who = decision_buyer()
+    let note = period_note(if decline { "DECLINE" } else { "APPROVE" })
+    let vote = decision_request(mut t,d.site,id,note)?
+    let acknowledgement = scoped_call(mut t,"DecideMeasurementSchedule",vote)?
+    t.who = agreement_owner()
+    let _ = site_revoke(mut t,d.reviewer_grant)?
+    t.who = decision_buyer()
+    t.now = start+1
+    (vote,acknowledgement)
+}
+
+test "a signatory retaining only view and sign-off may recover an approval only for a schedule without credit" {
+    let base = period_base()
+    let d = period_fixture(mut base)?
+    for credit in [false,true] {
+        let t = base.clone()
+        let (vote,ack) = schedule_vote_after_revocation(mut t,d,credit,false,["VIEW","SIGN_OFF"])?
+        let saved = std.json.encode(t.data)
+        t.data = std.json.decode<Partition>(saved)?
+        let id = vote.require("decision_id")?
+        let view = decision_get(mut t,d.site,id)?
+        assert view.text("status") == "MEASURING" && !view.has("finance") && !view.child("details").has("credit_bps")
+        assert !view.child("details").read<bool>("approval_current")?
+        let changed = vote.clone()
+        changed.put("input",period_note("DECLINE"))
+        assert refused_command(mut t,.DecideMeasurementSchedule,changed,409)
+        if credit { assert refused_command(mut t,.DecideMeasurementSchedule,vote,403) }
+        else { assert scoped_call(mut t,"DecideMeasurementSchedule",vote)?.ordered() == ack.ordered() }
+        assert !decision_get(mut t,d.site,id)?.child("details").read<bool>("approval_current")?
+        assert std.json.encode(t.data) == saved && verify_journal(t).flag("chain_intact")
+    }
+}
