@@ -44,6 +44,19 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
+| [Sealed records](verification/records.md) | Check identity, revision and tenant binding for individual records. |
+| [Private PostgreSQL exercise](verification/postgres-runner.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore. |
+| [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
+| [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
+| [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
+| [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
+| [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
+| [Projected time zones](verification/record-zones.md) | Require the same calendar and roster time zones for fresh commands and retries. |
+| [Sealed field capacity](verification/record-capacity.md) | Reserve space for alarm acknowledgements, nested payloads and delivery leases. |
+| [Selection reconciliation](verification/record-members.md) | Detect omitted, surplus or misplaced members of an alarm page or active delivery list. |
+| [Delivery leases](verification/record-deliveries.md) | Check the active queue, stale destinations, lease replacement and exact completion retries. |
+| [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
+| [Paired command measurements](verification/record-measure.md) | Time the same six alarm and delivery requests in both orders and keep refusal evidence. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |

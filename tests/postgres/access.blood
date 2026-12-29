@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv fn west_responder() -> Principal {
+    Principal { actor:"west-duty ",tenant:"west",role:.Operator }
+}
+
+priv fn setup_record_shift(s: Server)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let reviewer = Principal { actor:"company",tenant:"acme",role:.Admin }
+    let vote = shift_vote(s,reviewer)?
+    let approved = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?.child("assignment")
+    assert approved.text("status") == "ACTIVE" && approved.time("ends_at")? == wall_seconds()+3600
+
+    // Requiring a ticket is a company policy. Keep Acme's ordinary access
+    // while West requires a live lease backed by its own active work.
+    let owner = s.keys.get(TEST_OWNER) ?? fail missing("test owner")
+    let west = field("tenant_id","west")
+    let ticket = west.clone()
+    ticket.set("kind","TROUBLE_TICKET")
+    ticket.set("title","Missing temperature readings")
+    let opened = run_command(s.path,s.secret,owner,.CreateWorkItem,ticket)?.child("work_item")
+    let policy = west.clone()
+    policy.number("expected_version",office_tenant(s,"west")?.read<u64>("version")?)
+    policy.put("autonomy_governance",Governance {
+        require_jit_for_msp:true,jit_approval_mode:.SelfServiceTicketVerified,max_jit_duration_secs:600
+    })
+    let _ = run_command(s.path,s.secret,owner,.UpdateTenant,policy)?
+    let actor = west_responder()
+    let access = run_command(s.path,s.secret,actor,.GetSupportAccess,west)?
+    assert access.text("state") == "REQUIRED" && !access.flag("may_read")
+    let request = west.clone()
+    request.set("verified_work_item_id",opened.require("id")?)
+    request.set("policy_token",access.require("policy_token")?)
+    request.set("idempotency_key","west-ticket-lease")
+    request.number("duration_seconds",300)
+    request.set("justification","Check the missing readings")
+    let lease = run_command(s.path,s.secret,actor,.RequestJitElevation,request)?
+    assert lease.text("state") == "ACTIVE" && lease.time("expires_at")? == wall_seconds()+300
+}
+
+priv fn verify_directory_preflight(stores: AlarmSessions,operator: Principal,claim: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let pending = process_record_alarm(mut db,stores.local.secret,"acme",operator,.AcknowledgeAlarm,claim)?
+    assert pending.child("alarm").num("version") == 2 && pending.has("audit_seal")
+    // This transaction holds the company head. The other session must
+    // reject an unassigned operator before it attempts to lock that row.
+    rejected_alarm(stores,assigned_responder("unassigned"),.AcknowledgeAlarm,claim,403)?
+    // Close without committing the provisional claim, delivery or receipt.
+}
+
+priv fn verify_record_shift(stores: AlarmSessions,imported: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let operator = assigned_responder()
+    let read = imported.only("tenant_id alarm_id")
+    let before = paired_alarm(stores,operator,.GetAlarm,read)?
+    let idle = imported.clone()
+    idle.set("idempotency_key","rowan-no-change")
+    let claim = idle.clone()
+    claim.toggle("acknowledged",true)
+    verify_directory_preflight(stores,operator,claim)?
+    assert paired_alarm(stores,operator,.GetAlarm,read)?.ordered() == before.ordered()
+    // A different payload under the same key also checks receipt rollback.
+    let saved = paired_alarm(stores,operator,.AcknowledgeAlarm,idle)?
+    assert saved.ordered() == before.ordered() && !saved.has("audit_seal")
+
+    let west = field("tenant_id","west")
+    let actor = west_responder()
+    rejected_alarm(stores,operator,.ListAlarms,west,403)?
+    rejected_alarm(stores,actor,.GetAlarm,read,403)?
+    let missing_lease = Principal { actor:"west-peer",tenant:"west",role:.Operator }
+    rejected_alarm(stores,missing_lease,.ListAlarms,west,403)?
+    let other = Principal { actor:"west-duty",tenant:"west",role:.Operator }
+    rejected_alarm(stores,other,.ListAlarms,west,403)?
+    let visible = paired_alarm(stores,actor,.ListAlarms,west)?
+    assert visible.read<Vec<Doc>>("alarms")?.is_empty() && visible.child("page").read<u64>("total_count")? == 0
+
+    let clock = std.sys.Clock.wall().ns
+    let start = before.child("alarm").time("raised_at")?
+    assert wall_seconds() == start+2
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base((start+299).to_i64()*1000000000)
+        assert paired_alarm(stores,actor,.ListAlarms,west)?.ordered() == visible.ordered()
+        std.sim.ClockCtrl.advance(1000000000)
+        rejected_alarm(stores,actor,.ListAlarms,west,403)?
+        std.sim.ClockCtrl.advance(3299000000000)
+        assert paired_alarm(stores,operator,.AcknowledgeAlarm,idle)?.ordered() == saved.ordered()
+        std.sim.ClockCtrl.advance(1000000000)
+        rejected_alarm(stores,operator,.GetAlarm,read,403)?
+        rejected_alarm(stores,operator,.AcknowledgeAlarm,idle,403)?
+        claim.set("idempotency_key","outside-shift")
+        rejected_alarm(stores,operator,.AcknowledgeAlarm,claim,403)?
+    }
+    assert std.sys.Clock.wall().ns == clock
+    assert paired_alarm(stores,operator,.GetAlarm,read)?.ordered() == before.ordered()
+    assert paired_alarm(stores,operator,.AcknowledgeAlarm,idle)?.ordered() == saved.ordered()
+}

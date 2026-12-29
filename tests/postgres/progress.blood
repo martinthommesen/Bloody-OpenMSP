@@ -1,0 +1,91 @@
+namespace openmsp
+
+// Each session sees one company and the provider. After releasing the
+// locks, check every company, including the one without a source partition.
+priv fn progress_records(stores: AlarmSessions) -> Vec<str>
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let snapshots: Vec<str> = []
+    for company in ["acme","west","north"] {
+        let db = openmsp.postgres.connect(stores.config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        selected_company(mut db,stores.local.secret,company)?
+        snapshots.push(alarm_record_digest(mut db)?)
+        openmsp.postgres.commit(mut db)?
+    }
+    snapshots
+}
+
+priv fn try_held_head(stores: AlarmSessions,held: str,actor: Principal,claim: Doc,before: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let tenant = alarm_record_scope(actor,.AcknowledgeAlarm,claim)?
+    assert tenant == "acme"
+    let holder = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move holder)?
+    openmsp.postgres.start(mut holder)?
+    selected_company(mut holder,secret,held)?
+    let locked = record_position(mut holder,secret,held,true)?
+
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let _ = openmsp.postgres.query(mut db,c"SELECT set_config('lock_timeout','200ms',true)",[],1,1)?
+    let limit = openmsp.postgres.query(mut db,c"SELECT current_setting('lock_timeout')",[],1,1)?
+    assert limit.len() == 1 && limit[0][0] == "200ms"
+
+    let read = claim.only("tenant_id alarm_id")
+    let current = process_record_alarm(mut db,secret,tenant,actor,.GetAlarm,read)?
+    assert current.ordered() == before.ordered()
+    if held == tenant {
+        // The read saw this head. Confirm that another writer cannot take
+        // it before requiring the real acknowledgement to hit the timeout.
+        let head = position_address(secret,tenant)
+        let available = openmsp.postgres.query(mut db,
+            c"SELECT row_id FROM work.records WHERE tenant=$1 AND family=$2 AND row_id=$3 FOR UPDATE SKIP LOCKED",
+            [head.scope.clone(),head.family.clone(),head.id.clone()],1,1)?
+        assert available.is_empty()
+        let blocked = try {
+            let _ = process_record_alarm(mut db,secret,tenant,actor,.AcknowledgeAlarm,claim)?
+            false
+        } catch {
+            openmsp.postgres.Error.Conflict => true
+            _ => ?
+        }
+        assert blocked
+        assert (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+    } else {
+        let accepted = process_record_alarm(mut db,secret,tenant,actor,.AcknowledgeAlarm,claim)?
+        let alarm = accepted.child("alarm")
+        assert alarm.require("id")? == claim.require("alarm_id")? && alarm.require("tenant_id")? == tenant
+        assert alarm.num("version") == 2 && alarm.text("ack_state") == "ACKNOWLEDGED"
+        assert alarm.text("ack_actor_pseudonym_id") == actor.actor
+        let start = before.child("consistency").read<u64>("jetstream_seq")?
+        assert accepted.child("audit_seal").num("tenant_seq") == start+2
+        verify_alarm_entries(mut db,secret,accepted)?
+        let replay = process_record_alarm(mut db,secret,tenant,actor,.AcknowledgeAlarm,claim)?
+        assert replay.ordered() == accepted.ordered()
+        // Discard the provisional acknowledgement, delivery and receipt on close.
+    }
+    let pinned = record_position(mut holder,secret,held,true)?
+    assert std.json.encode(pinned) == std.json.encode(locked)
+}
+
+priv fn verify_tenant_progress(stores: AlarmSessions,responder: Principal,imported: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let read = imported.only("tenant_id alarm_id")
+    let before = paired_alarm(stores,responder,.GetAlarm,read)?
+    assert before.child("alarm").num("version") == 1 && before.child("alarm").text("ack_state") == "UNACKNOWLEDGED"
+    let records = progress_records(stores)?
+    let claim = imported.clone()
+    claim.set("idempotency_key","tenant-progress")
+    claim.toggle("acknowledged",true)
+    for held in ["acme","west"] {
+        try_held_head(stores,held,responder,claim,before)?
+        assert progress_records(stores)? == records
+        assert paired_alarm(stores,responder,.GetAlarm,read)?.ordered() == before.ordered()
+    }
+}

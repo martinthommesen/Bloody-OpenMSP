@@ -1,0 +1,65 @@
+namespace openmsp
+
+// Import the small source first. Only the pending command sees the alarm
+// that import would now refuse. No large value reaches a database query.
+priv fn reject_oversize_reply(mut db: openmsp.postgres.Session,s: Server,actor: Principal,alarm: Doc,q: Doc)
+    -> RecordPosition needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let report = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    selected_company(mut db,s.secret,"acme")?
+    let position = record_position(mut db,s.secret,"acme",true)?
+    assert position.generation == 1 && position.receipts == 0 && position.sequence > 0
+    let before = alarm_record_digest(mut db)?
+    let t = Tx { who:actor.clone(),tenant:"acme",op:.AcknowledgeAlarm,secret:s.secret.clone(),now:wall_seconds() }
+    read_alarm_directory(mut db,mut t)?
+    t.data.archived = record_prefix(position)
+    let projected = alarm.clone()
+    projected.set("probable_cause","")
+    let fixed = std.json.encode(projected).len()
+    assert fixed < 3145580
+    projected.set("probable_cause",std.text.repeat("x",3145580-fixed))
+    put_row(mut t.data,"alarm",q.require("alarm_id")?,projected)
+    let _ = execute(mut t,q)?
+    let identity = request_identity(t,q,"")? ?? fail missing("request identity")
+    assert t.data.journal.is_empty() && t.data.receipts.contains(identity.key)
+    let refused = try {
+        save_alarm_effects(mut db,t,position,.Some(identity.key.clone()))?
+        false
+    } catch {
+        Fault { status,code,message } if status == 409 && code == "aborted" &&
+            message == "Sealed value exceeds 4 MiB. Reduce the synthetic fixture before retrying." => true
+        _ => ?
+    }
+    assert refused
+    assert std.json.encode(record_position(mut db,s.secret,"acme",false)?) == std.json.encode(position)
+    assert alarm_record_digest(mut db)? == before
+    position
+}
+
+priv fn compare_reply_capacity(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = transport_fixture(path)?
+    let alarm = test_owner(s,.IngestAlarm,disk_issue("sid:array","reply-size"))?.child("alarm")
+    let q = alarm_ack(alarm.require("id")?,1,false)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","repeat-decision")
+    let owner = s.keys.get(TEST_OWNER) ?? fail missing("test owner")
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    let before = reject_oversize_reply(mut db,s,owner,alarm,q)?
+    let reply = paired_provisional_command(mut db,s,owner,.AcknowledgeAlarm,q)?
+    assert !reply.has("audit_seal") && reply.child("alarm").ordered() == alarm.ordered()
+    let after = record_position(mut db,s.secret,"acme",false)?
+    assert after.generation == before.generation+1 && after.receipts == before.receipts+1
+    assert after.sequence == before.sequence && after.head == before.head && after.rows == before.rows
+    let saved = alarm_record_digest(mut db)?
+    let replay = paired_provisional_command(mut db,s,owner,.AcknowledgeAlarm,q)?
+    assert replay.ordered() == reply.ordered() && alarm_record_digest(mut db)? == saved
+}

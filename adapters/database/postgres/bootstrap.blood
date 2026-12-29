@@ -1,0 +1,154 @@
+namespace openmsp
+
+// The alarm workflow needs the next sequence, previous hash and provider
+// epoch. Keep the immutable entries separate, including those before import.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct RecordPosition {
+    priv sequence: u64
+    priv first: str
+    priv head: str
+    // A receipt-only write changes the stored snapshot without appending a
+    // journal entry. Never use the journal sequence as the write generation.
+    priv generation: u64 = 0
+    priv rows: u64 = 0
+    priv receipts: u64 = 0
+    priv jobs: Vec<DeliverySlot> = []
+    priv zone_names: Vec<str> = []
+}
+
+priv fn next_generation(previous: RecordPosition,rows: u64,receipts: u64) -> RecordPosition fails { Fault } {
+    if previous.generation == std.u64.MAX || rows > std.u64.MAX-previous.rows ||
+        receipts > std.u64.MAX-previous.receipts { fail conflict("record inventory exhausted") }
+    let next = previous.clone()
+    next.generation += 1
+    next.rows += rows
+    next.receipts += receipts
+    next
+}
+
+priv fn position_address(secret: str,tenant: str) -> RecordLocation {
+    record_location(secret,tenant,RecordKey { family:"position",id:"journal" })
+}
+
+priv fn save_prefix(mut db: openmsp.postgres.Session,secret: str,tenant: str,
+    previous: RecordPosition,entries: Vec<Entry>,rows: u64,receipts: u64)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    if entries.len() > std.u64.MAX-previous.sequence { fail conflict("journal exhausted") }
+    let position = next_generation(previous,rows,receipts)?
+    for entry in entries {
+        let next = position.sequence+1
+        if !valid_journal_link(entry,tenant,next,position.head) { fail conflict("broken record journal") }
+        let address = record_location(secret,tenant,RecordKey { family:"audit",id:"$next" })
+        store_record(mut db,secret,tenant,address,next,entry)?
+        if next == 1 { position.first = entry.hash.clone() }
+        position.head = entry.hash.clone()
+        position.sequence = next
+    }
+    let prior: Option<u64> = if previous.generation == 0 { .None } else { .Some(previous.generation) }
+    store_record(mut db,secret,tenant,position_address(secret,tenant),position.generation,position,prior)?
+}
+
+priv fn append_reply(mut db: openmsp.postgres.Session,secret: str,tenant: str,ordinal: u64,key: str,receipt: Receipt)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    if !digest_text(key) || !digest_text(receipt.fingerprint) { fail conflict("invalid saved reply") }
+    store_record(mut db,secret,tenant,record_location(secret,tenant,RecordKey { family:"reply",id:key.clone() }),0,receipt)?
+    let slot = record_location(secret,tenant,RecordKey { family:"receipt_order",id:"$ordinal" })
+    store_record(mut db,secret,tenant,slot,0,key)?
+}
+
+// A receipt-only command has no journal changes. Stage its actual sealed
+// reply under the company lock before advancing the generation.
+priv fn stage_record_reply(mut db: openmsp.postgres.Session,t: Tx,position: RecordPosition,key: Option<str>)
+    -> u64 needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let .Some(id) = key else { return 0 }
+    let receipt = t.data.receipts.get_view(id) ?? fail conflict("missing saved reply")
+    append_reply(mut db,t.secret,t.tenant,position.receipts,id,receipt)?
+    1
+}
+
+priv fn append_row_key(mut db: openmsp.postgres.Session,secret: str,tenant: str,ordinal: u64,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    store_record(mut db,secret,tenant,record_location(secret,tenant,RecordKey { family:"row_order",id:"$ordinal" }),0,path)?
+}
+
+priv fn alarm_hub(row: Doc) -> bool {
+    active_hub(row,event_topic(.Alarms))
+}
+
+priv fn import_alarm_partition(mut db: openmsp.postgres.Session,secret: str,tenant: str,move partition: Partition)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    if partition.archived.count != 0 || !partition.receipt_pages.is_empty() {
+        fail conflict("qualification requires the complete journal and all receipt pages")
+    }
+    // A valid chain alone cannot establish that every subscription, alarm
+    // and approval is still present at the revision recorded in the chain.
+    let verifier = Principal { actor:"local",tenant:"*",role:.Owner }
+    let source = Tx { who:verifier,op:.VerifyAuditChain,now:0,secret:secret.clone(),
+        tenant:tenant.clone(),data:move partition }
+    let _ = inspect_partition(source)?
+    let Tx { data,.. } = move source
+    selected_company(mut db,secret,tenant)?
+    let start = RecordPosition {
+        sequence:0,first:"",head:"",jobs:delivery_index(data)?,zone_names:record_zone_names(data)?
+    }
+    save_prefix(mut db,secret,tenant,start,data.journal,data.rows.len(),data.receipts.len())?
+    let replies = data.receipts.keys_view()
+    for i in 0..replies.len() {
+        let key = replies[i]
+        let receipt = data.receipts.get_view(key) ?? fail conflict("missing receipt")
+        append_reply(mut db,secret,tenant,i,key,receipt)?
+    }
+    let groups = Map.new<str,u64>()
+    // A missing hub count must abort the write. A sealed zero explicitly
+    // authorizes committing an acknowledgement without a delivery.
+    groups.insert(ALARM_HUBS.clone(),0)
+    let keys = data.rows.keys_view()
+    let values = data.rows.values_view()
+    for i in 0..keys.len() {
+        let path = keys[i]
+        let key = ordered_record_key(path)?
+        let row = values[i]
+        if row.read<str>("id")? != key.id || row.read<str>("tenant_id")? != tenant {
+            fail conflict("invalid source identity")
+        }
+        let revision = row.read<u64>("version")?
+        if revision == 0 { fail conflict("invalid source revision") }
+        let address = record_location(secret,tenant,key)
+        append_row_key(mut db,secret,tenant,i,path)?
+        store_record(mut db,secret,tenant,address,revision,row)?
+        if key.family == "alarm" {
+            for group in alarm_memberships(row)? { add_member(mut db,secret,tenant,mut groups,group,address)? }
+        }
+        if key.family == "subscription" && alarm_hub(row) {
+            add_member(mut db,secret,tenant,mut groups,ALARM_HUBS,address)?
+        }
+    }
+    for selection in groups.keys_view() {
+        let count = groups.get(selection) ?? fail conflict("missing selection")
+        let address = record_location(secret,tenant,RecordKey { family:"selection",id:selection.clone() })
+        store_record(mut db,secret,tenant,address,0,count)?
+    }
+}
+
+// Stage every owner in one transaction. A retry can inspect an unchanged
+// installation of this source, but cannot overwrite later commands.
+priv fn seed_alarm_records(config: openmsp.postgres.Config,path: str,secret: str,expected: str)
+    -> TransferPlan needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env } fails { Fault } {
+    let source = open_verified_source(path,secret,expected)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    defer close_record_session(move db)?
+    openmsp.postgres.start(mut db) catch { e => fail record_problem(e) }
+    try {
+        let plan = begin_transfer(mut db,secret,source.report,source.owners)?
+        transfer_source(mut db,mut source,plan)?
+        openmsp.postgres.commit(mut db)?
+        plan
+    } catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Conflict => fail record_problem(.Conflict)
+        openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+        openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+    }
+}

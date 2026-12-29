@@ -1,0 +1,99 @@
+namespace openmsp
+
+test "record readback derives every matching alarm selection and keeps a sealed empty hub list" {
+    let t = fixture()
+    let alarm = field("alarm_state","UPDATED")
+    alarm.set("work_item_id","INC/2")
+    alarm.set("affected_resource_uri","sid:disk")
+    let _ = t.save("alarm","rack/2",alarm)
+    let _ = t.save("delivery","unrelated",Doc {})
+    let _ = t.save("alarm","rack/1",alarm)
+    let before = std.json.encode(t.data)
+    let groups = expected_record_members(t.tenant,t.data)?
+    assert groups.len() == 17 && groups.get(ALARM_HUBS)?.is_empty()
+    let choices: Vec<Vec<str>> = [["UPDATED"],["UPDATED","CLEARED"],["RAISED","UPDATED"],["RAISED","UPDATED","CLEARED"]]
+    for work in [true,false] {
+        for resource in [true,false] {
+            let q = Doc {}
+            if work { q.set("work_item_id","INC/2") }
+            if resource { q.set("affected_resource_uri","sid:disk") }
+            for states in choices {
+                q.put("states",states)
+                assert groups.get(alarm_filter(t,q)?.address())? == [0u64,2u64]
+            }
+        }
+    }
+    assert (try expected_record_members("west",t.data)).is_err()
+    let stock = MemberInventory { selections:1,members:0 }
+    assert (try account_selection(mut stock,0,.None)).is_err()
+    assert stock.selections == 1 && stock.members == 0
+    account_selection(mut stock,0,.Some(0))?
+    require_complete_members(stock)?
+    assert before == std.json.encode(t.data)
+}
+
+test "record readback preserves only active alarm hubs in source order and rejects excess fanout" {
+    let t = fixture()
+    let hub = alarm_subscription()
+    hub.toggle("active",true)
+    let _ = t.save("subscription","z",hub)
+    for field_name in ["inactive","topic","paging_team_id","notice_scope"] {
+        let skipped = hub.clone()
+        if field_name == "inactive" { skipped.toggle("active",false) }
+        else if field_name == "topic" { skipped.set("tmf_api_code","TMF621") }
+        else { skipped.set(field_name,"private") }
+        let _ = t.save("subscription",field_name,skipped)
+    }
+    let _ = t.save("subscription","a",hub)
+    let groups = expected_record_members(t.tenant,t.data)?
+    assert groups.len() == 1 && groups.get(ALARM_HUBS)? == [0u64,5u64]
+    for i in 2..MAX_ALARM_HUBS { let _ = t.save("subscription","s/$i",hub) }
+    assert expected_record_members(t.tenant,t.data)?.get(ALARM_HUBS)?.len() == MAX_ALARM_HUBS
+    let _ = t.save("subscription","too-many",hub)
+    let before = std.json.encode(t.data)
+    assert (try expected_record_members(t.tenant,t.data)) is .Err(e) && e.status == 409
+    assert before == std.json.encode(t.data)
+}
+
+test "selection readback checks the tail against its original source ordinal" {
+    let t = fixture()
+    for i in 0..501 { let _ = t.save("alarm","alarm/$i",field("alarm_state","CLEARED")) }
+    let key = alarm_filter(t,Doc {})?.address()
+    let ordinals = expected_record_members(t.tenant,t.data)?.get(key)?
+    let rows = t.all("alarm")
+    assert ordinals.len() == 501 && rows.len() == 501
+    check_member_page(t.data,ordinals.slice(0,500),rows.slice(0,500))?
+    let tail = ordinals.slice(500,501)
+    check_member_page(t.data,tail,rows.slice(500,501))?
+    assert (try check_member_page(t.data,tail,rows.slice(0,1))).is_err()
+    assert (try check_member_page(t.data,[std.u64.MAX],rows.slice(500,501))).is_err()
+}
+
+// The application role can add a fully bound member but cannot delete it.
+// Abandon this transaction and prove that the next connection sees no surplus.
+priv fn refuse_surplus_member(stores: AlarmSessions)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    for inject in [true,false] {
+        let db = openmsp.postgres.connect(stores.config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        let data = restore_record_partition(mut db,secret,"acme")?
+        if inject {
+            let alarms = data.all("alarm")
+            assert !alarms.is_empty()
+            let row = record_location(secret,"acme",RecordKey { family:"alarm",id:alarms[0].require("id")? })
+            let sizes = Map.new<str,u64>()
+            add_member(mut db,secret,"acme",mut sizes,"surplus in rollback trial",row)?
+            let rejected = try {
+                verify_record_members(mut db,secret,"acme",data)?
+                false
+            } catch {
+                Fault { status,message,.. } if status == 409 && message == "unexpected selection records" => true
+                _ => ?
+            }
+            assert rejected
+        } else { openmsp.postgres.commit(mut db)? }
+    }
+}

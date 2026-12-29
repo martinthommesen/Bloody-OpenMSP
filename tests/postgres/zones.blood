@@ -1,0 +1,148 @@
+namespace openmsp
+
+priv const ALARM_ZONE: str = "Europe/Oslo"
+
+priv struct ZoneCommand {
+    priv op: Operation
+    priv input: Doc
+}
+
+priv fn alarm_zone_bytes() -> Vec<u8> needs { std.sys.Fs } fails { Fault,std.sys.IoError,zip.Error } {
+    if std.os.windows() { return std.sys.Fs.read(ZONE_ARCHIVE)? }
+    read_zone_archive(ZONE_ARCHIVE)?.bytes(ALARM_ZONE,zip.Options.default())?
+}
+
+priv fn alarm_zone_commands(s: Server) -> Vec<ZoneCommand>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let first = test_owner(s,.IngestAlarm,disk_issue("sid:clock","alarm"))?.child("alarm")
+    let id = first.require("id")?
+    let retry = alarm_ack(id,1,false)
+    retry.set("tenant_id","acme")
+    retry.set("idempotency_key","prior")
+    let prior = test_owner(s,.AcknowledgeAlarm,retry)?
+    let hours = field("name","Coverage")
+    hours.set("iana_timezone",ALARM_ZONE)
+    let calendar = test_owner(s,.UpsertBusinessCalendar,hours)?.child("calendar")
+    if calendar.text("iana_timezone") != ALARM_ZONE { fail conflict("missing calendar zone") }
+    if test_owner(s,.AcknowledgeAlarm,retry)?.ordered() != prior.ordered() { fail conflict("expected the saved reply") }
+    let fresh = retry.clone()
+    fresh.toggle("acknowledged",true)
+    fresh.set("idempotency_key","new")
+    let scope = field("tenant_id","acme")
+    let read = scope.clone()
+    read.set("alarm_id",id)
+    [
+        ZoneCommand { op:.AcknowledgeAlarm,input:fresh },
+        ZoneCommand { op:.AcknowledgeAlarm,input:retry },
+        ZoneCommand { op:.GetAlarm,input:read },
+        ZoneCommand { op:.ListAlarms,input:scope.clone() },
+        ZoneCommand { op:.ClaimDelivery,input:scope.clone() },
+        ZoneCommand { op:.CompleteDelivery,input:scope }
+    ]
+}
+
+priv fn alarm_zone_refusal(s: Server,commands: Vec<ZoneCommand>) -> Fault
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let files = ZoneFiles { portable:std.os.windows() }
+    let .Err(expected) = try named_zone(mut files,ALARM_ZONE) else { fail conflict("time zone still available") }
+    let before = std.json.encode(order_storage(s)?)
+    for command in commands {
+        let result = try test_owner(s,command.op,command.input)
+        assert result is .Err(e) && e.status == expected.status && e.code == expected.code && e.message == expected.message
+    }
+    let client = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let unauthorized = try run_command(s.path,s.secret,client,.ListAlarms,field("tenant_id","acme"))
+    assert unauthorized is .Err(e) && e.status == 403
+    assert std.json.encode(order_storage(s)?) == before
+    expected
+}
+
+// Both the zone file and the v25 source live on the same simulated disk.
+priv fn unavailable_alarm_zone(path: str,bytes: Vec<u8>) -> (Server,Vec<ZoneCommand>,Fault)
+    needs { std.sim.Disk,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    provide { std.sys.SimFs } {
+        let file = if std.os.windows() { ZONE_ARCHIVE } else { "${time.DEFAULT_ZONEINFO_DIR}/$ALARM_ZONE" }
+        let parent = std.path.parent_in(std.path.host_flavor(),file) ?? fail conflict("missing zone directory")
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(file,bytes)?
+        let s = transport_fixture(path)?
+        let commands = alarm_zone_commands(s)?
+        std.sys.Fs.remove(file)?
+        let expected = alarm_zone_refusal(s,commands)?
+        (s,commands,expected)
+    }
+}
+
+test "a stored calendar blocks fresh alarm commands and saved replies when its zone is unavailable" {
+    let bytes = provide { std.sys.Host } { alarm_zone_bytes()? }
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.Random.Fixed } {
+        let _ = unavailable_alarm_zone("/zones/source.db",bytes)?
+    }
+}
+
+test "record time zone bounds count distinct raw names and reject oversized or duplicate metadata" {
+    let data = Partition {}
+    for i in 0..128 { put_row(mut data,"calendar","c/$i",field("iana_timezone","Area/$i")) }
+    put_row(mut data,"schedule","s",field("iana_timezone","Area/0"))
+    let names = record_zone_names(data)?
+    assert names.len() == 128 && names[0] == "Area/0" && names[127] == "Area/127"
+    put_row(mut data,"schedule","s",field("iana_timezone","Area/128"))
+    let before = std.json.encode(data)
+    assert (try record_zone_names(data)) is .Err(e) && e.status == 409
+    assert std.json.encode(data) == before
+    assert (try check_record_zone_names(["UTC","UTC"])).is_err()
+    check_record_zone_names([std.text.repeat("a",255)])?
+    assert (try check_record_zone_names([std.text.repeat("a",256)])).is_err()
+}
+
+// Run before the normal comparison. Discard the entire staged source,
+// including its transfer header, on both success and failure.
+priv fn compare_record_zone_failure(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,std.sys.IoError,zip.Error } {
+    let bytes = alarm_zone_bytes()?
+    provide { std.sim.SimDisk } {
+        let (s,commands,expected) = unavailable_alarm_zone(path,bytes)?
+        // The socket check needs the host filesystem. Reopen the synthetic
+        // source on the same simulated disk after authenticating the peer.
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        provide { std.sys.SimFs } { check_record_zone_failure(mut db,s,commands,expected)? }
+    }
+}
+
+priv fn check_record_zone_failure(mut db: openmsp.postgres.Session,s: Server,commands: Vec<ZoneCommand>,expected: Fault)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let report = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    selected_company(mut db,s.secret,"acme")?
+    let before = alarm_record_digest(mut db)?
+    let owner = Principal { tenant:"*",actor:"operator",role:.Owner }
+    for command in commands {
+        let same = try {
+            let _ = process_record_alarm(mut db,s.secret,"acme",owner,command.op,command.input)?
+            false
+        } catch {
+            Fault { status,code,message } if status == expected.status && code == expected.code &&
+                message == expected.message => true
+            _ => ?
+        }
+        assert same
+    }
+    let client = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let refused = try {
+        let _ = process_record_alarm(mut db,s.secret,"acme",client,.ListAlarms,field("tenant_id","acme"))?
+        false
+    } catch {
+        Fault { status,.. } if status == 403 => true
+        _ => ?
+    }
+    assert refused
+    assert alarm_record_digest(mut db)? == before
+}

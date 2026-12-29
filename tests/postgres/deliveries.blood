@@ -1,0 +1,230 @@
+namespace openmsp
+
+priv fn record_worker(actor: str) -> Principal {
+    Principal { tenant:"acme",actor:actor.clone(),role:.Worker }
+}
+
+priv fn alarm_destinations(route: Doc,stale: bool = false) -> Doc fails { Fault } {
+    let peer = ApprovedPeer {
+        id:route.require("id")?,version:if stale { 0 } else { route.read<u64>("version")? },
+        url:route.require("callback_url")?,secret_ref_uri:route.text("hmac_secret_ref_uri")
+    }
+    field<Vec<ApprovedPeer>>("destinations",[peer])
+}
+
+priv fn queued_alarms(count: u64,attempts: u64 = 5) -> Tx fails { Fault } {
+    let t = trial_tx()
+    let sub = alarm_subscription()
+    sub.put("delivery_policy",DeliveryPolicy { max_attempts:attempts })
+    let _ = commit_test(mut t,.RegisterHubSubscription,sub)?
+    for i in 0..count {
+        let _ = commit_test(mut t,.IngestAlarm,disk_issue("sid:array","disk-$i"))?
+    }
+    let groups = expected_record_members(t.tenant,t.data)?
+    if count > 0 {
+        let filter = alarm_filter(t,field<Vec<str>>("states",["RAISED"]))?
+        let raised = groups.get_view(filter.address()) ?? fail conflict("missing raised alarms")
+        if raised.len() != count { fail conflict("incomplete alarm membership") }
+        check_member_page(t.data,raised,t.all("alarm"))?
+    }
+    t.who = record_worker("day")
+    t
+}
+
+priv fn worker_checkpoint(t: Tx) -> RecordPosition fails { Fault } {
+    RecordPosition { sequence:t.seq(),first:t.data.first_hash(),head:t.head(),rows:t.data.rows.len(),
+        receipts:t.data.receipts.len(),jobs:delivery_index(t.data)?,generation:1 }
+}
+
+test "the record worker admits at most sixteen active deliveries and checks the entire queue" {
+    let t = queued_alarms(16)?
+    let p = worker_checkpoint(t)?
+    check_restored_partition(t,p)?
+    let jobs = t.all("delivery")
+    assert jobs.len() == 16 && p.jobs.len() == 16
+    let keys = t.data.rows.keys_view()
+    for i in 0..16 {
+        let id = jobs[i].require("id")?
+        let ordinal = p.jobs[i].ordinal
+        assert p.jobs[i].id == id && ordinal < keys.len() && keys[ordinal] == "delivery/$id"
+    }
+    let crowded = queued_alarms(17)?
+    assert (try delivery_index(crowded.data)) is .Err(e) && e.status == 409
+    let route = t.all("subscription")[0]
+    let ask = alarm_destinations(route)?
+    t.op = .ClaimDelivery
+    let ids = delivery_candidates(t,p,ask)?
+    assert ids.len() == 16
+    validate_delivery_rows(t,p,ids)?
+    let before = std.json.encode(t.data)
+    let damaged = p.clone()
+    damaged.jobs[15].revision += 1
+    assert (try validate_delivery_rows(t,damaged,ids)).is_err()
+    damaged = p.clone()
+    damaged.jobs[15].ordinal = damaged.jobs[14].ordinal
+    assert (try delivery_candidates(t,damaged,ask)).is_err()
+    assert std.json.encode(t.data) == before
+    drop_row(mut t.data,"delivery",ids[15])
+    assert (try validate_delivery_rows(t,p,ids)).is_err()
+}
+
+test "a new alarm effect can fill the last slot but cannot replace an existing delivery" {
+    for count in [15u64,16u64] {
+        let t = queued_alarms(count)?
+        let p = worker_checkpoint(t)?
+        let before = std.json.encode(p)
+        t.who.role = .Operator
+        t.data.journal = []
+        t.data.archived = record_prefix(p)
+        let id = t.all("alarm")[0].require("id")?
+        let _ = commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true))?
+        assert t.data.journal.len() == 2
+        if count == 15 {
+            refresh_delivery_index(mut p,t)?
+            assert p.jobs.len() == 16 && p.jobs == delivery_index(t.data)?
+        } else {
+            assert (try refresh_delivery_index(mut p,t)) is .Err(e) && e.status == 409
+            assert std.json.encode(p) == before
+        }
+    }
+}
+
+test "the qualified queue refuses mixed origins, stale hub authority and unpinned claims" {
+    let t = queued_alarms(2)?
+    let p = worker_checkpoint(t)?
+    t.op = .ClaimDelivery
+    let route = t.all("subscription")[0]
+    let sub = route.require("id")?
+    let direct = field<Vec<str>>("subscription_ids",[sub.clone()])
+    assert (try delivery_candidates(t,p,direct)).is_err()
+    for key in ["notice_id","page_id"] {
+        let data = t.data.clone()
+        let row = data.get("delivery",p.jobs[1].id)?
+        row.set(key,"another origin")
+        put_row(mut data,"delivery",p.jobs[1].id,row)
+        assert (try delivery_index(data)).is_err()
+    }
+    for key in ["notice_scope","paging_team_id","tmf_api_code","active"] {
+        let data = t.data.clone()
+        let row = route.clone()
+        if key == "active" { row.toggle(key,false) } else { row.set(key,"other") }
+        put_row(mut data,"subscription",sub,row)
+        assert (try delivery_index(data)).is_err()
+    }
+    let stale = alarm_destinations(route,true)?
+    let before = std.json.encode(t.data)
+    let reply = compare_worker_projection(mut t,.ClaimDelivery,stale)?
+    assert reply.flag("idle") && reply.num("unavailable") == 1 && std.json.encode(t.data) == before
+}
+
+test "a claim retires an exhausted prefix before granting the next eligible delivery" {
+    let t = queued_alarms(2,1)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let original = t.all("delivery")
+    let first = compare_worker_projection(mut t,.ClaimDelivery,ask)?.child("delivery")
+    assert first.require("id")? == original[0].require("id")?
+    t.now = first.read<u64>("next_attempt_at")?
+    let next = compare_worker_projection(mut t,.ClaimDelivery,ask)?
+    assert next.num("expired_deliveries") == 1 && next.child("delivery").require("id")? == original[1].require("id")?
+    assert t.get("delivery",first.require("id")?)?.read<DeliveryStatus>("status")? == .DeadLetter
+    assert delivery_index(t.data)?.len() == 1
+}
+
+// Only the disposable local fixture advances permanently. Compare the
+// provisional PostgreSQL writes in one transaction, then close to roll back.
+priv fn paired_provisional_command(mut db: openmsp.postgres.Session,s: Server,worker: Principal,op: Operation,q: Doc)
+    -> Doc needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let expected = run_command(s.path,s.secret,worker,op,q)?
+    let tenant = alarm_record_scope(worker,op,q)?
+    let actual = process_record_alarm(mut db,s.secret,tenant,worker,op,q)?
+    let same = actual.ordered() == expected.ordered()
+    assert same
+    actual
+}
+
+priv fn refuse_delivery(mut db: openmsp.postgres.Session,s: Server,who: Principal,q: Doc,status: u64)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = alarm_record_digest(mut db)?
+    let local = try run_command(s.path,s.secret,who,.CompleteDelivery,q)
+    assert local is .Err(e) && e.status == status
+    let tenant = alarm_record_scope(who,.CompleteDelivery,q)?
+    let refused = try {
+        let _ = process_record_alarm(mut db,s.secret,tenant,who,.CompleteDelivery,q)?
+        false
+    } catch {
+        Fault { status:actual,.. } if actual == status => true
+        _ => ?
+    }
+    assert refused && alarm_record_digest(mut db)? == before
+}
+
+priv fn provisional_deliveries(stores: AlarmSessions,first: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let data = restore_record_partition(mut db,s.secret,"acme")?
+    let queued = data.all("delivery")
+    let hubs = data.all("subscription")
+    assert queued.len() == 2 && hubs.len() == 1
+    let day = record_worker("day")
+    let night = record_worker("night")
+    let ask = alarm_destinations(hubs[0])?
+    let stale = paired_provisional_command(mut db,s,day,.ClaimDelivery,alarm_destinations(hubs[0],true)?)?
+    assert stale.flag("idle") && stale.num("unavailable") == 1
+    assert first.require("id")? == queued[0].require("id")? && first.num("attempt_count") == 1
+    let deferred = delivery_report(first,0)
+    deferred.set("idempotency_key","deferred")
+    refuse_delivery(mut db,s,night,deferred,403)?
+    let pending = paired_provisional_command(mut db,s,day,.CompleteDelivery,deferred)?
+    assert pending.read<DeliveryStatus>("status")? == .Pending
+    let conflict = deferred.clone()
+    conflict.number("http_status",204)
+    refuse_delivery(mut db,s,day,conflict,409)?
+    let other = paired_provisional_command(mut db,s,night,.ClaimDelivery,ask)?.child("delivery")
+    assert other.require("id")? == queued[1].require("id")?
+    let delivered = paired_provisional_command(mut db,s,night,.CompleteDelivery,delivery_report(other,204))?
+    assert delivered.read<DeliveryStatus>("status")? == .Delivered
+    std.sim.ClockCtrl.advance(5000000000)
+    let retry = paired_provisional_command(mut db,s,day,.ClaimDelivery,ask)?.child("delivery")
+    assert retry.require("id")? == first.require("id")? && retry.num("attempt_count") == 2
+    std.sim.ClockCtrl.advance(60000000000)
+    assert wall_seconds() == retry.read<u64>("next_attempt_at")?
+    let late = delivery_report(retry,204)
+    refuse_delivery(mut db,s,day,late,403)?
+    let replacement = paired_provisional_command(mut db,s,night,.ClaimDelivery,ask)?.child("delivery")
+    assert replacement.require("id")? == first.require("id")? && replacement.num("attempt_count") == 3
+    refuse_delivery(mut db,s,night,late,403)?
+    let final = paired_provisional_command(mut db,s,night,.CompleteDelivery,delivery_report(replacement,204))?
+    assert final.read<DeliveryStatus>("status")? == .Delivered
+    let before = alarm_record_digest(mut db)?
+    let replay = paired_provisional_command(mut db,s,day,.CompleteDelivery,deferred)?
+    assert replay.ordered() == pending.ordered()
+    assert paired_provisional_command(mut db,s,day,.ClaimDelivery,ask)?.flag("idle")
+    assert alarm_record_digest(mut db)? == before
+    let restored = restore_record_partition(mut db,s.secret,"acme")?
+    let updated = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,updated.snapshot_id)?
+    defer close_verified_source(move source)
+    let checked = false
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        if item.owner == "acme" {
+            assert same_alarm_partition(item.data,restored,false)
+            checked = true
+        }
+    }
+    assert checked
+}
+
+priv fn verify_record_deliveries(stores: AlarmSessions,first: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = progress_records(stores)?
+    provisional_deliveries(stores,first)?
+    assert progress_records(stores)? == before
+}
