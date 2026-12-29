@@ -1,0 +1,110 @@
+namespace openmsp
+
+priv struct ClosedBackup {
+    priv report: StoreInspection
+    priv bytes: Vec<u8>
+}
+
+priv struct ReplyHistory {
+    priv created: Doc
+    priv posted: Doc
+    priv backups: Vec<ClosedBackup>
+}
+
+// Commands close their handles before returning. Copy only a standalone
+// database in the fixture's private directory.
+priv fn closed_backup(s: Server) -> ClosedBackup
+    needs { std.sys.Fs,std.sys.Random } fails { Fault,std.sys.IoError } {
+    let report = inspect_store(s.path,s.secret,"")?
+    let parent = std.path.parent_in(std.path.host_flavor(),s.path) ?? fail conflict("missing store directory")
+    if std.sys.Fs.list(parent)?.len() != 1 { fail conflict("expected one closed database") }
+    ClosedBackup { report,bytes:std.sys.Fs.read(s.path)? }
+}
+
+// Acme has a ticket, West stores only retry receipts and North exists
+// only in the directory. Nothing writes to the copies during comparison.
+priv fn reply_history(path: str) -> ReplyHistory
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let s = cutover_fixture(path)?
+    let ticket = repeated_ticket("ticket-1")
+    ticket.set("tenant_id","acme")
+    let created = local_call(path,s.secret,.CreateWorkItem,ticket)?
+    let seal = field("tenant_id","west")
+    seal.set("idempotency_key","seal-0")
+    assert local_call(path,s.secret,.SealMerkleAnchor,seal)?.read<bool>("no_unanchored_entries")?
+    let first = closed_backup(s)?
+    let note = field("tenant_id","acme")
+    note.set("work_item_id","INC-1")
+    note.set("idempotency_key","reply-1")
+    note.set("visibility","PUBLIC_REQUESTER")
+    note.set("body_md","We are checking your connection.")
+    let posted = local_call(path,s.secret,.AppendTimelineEntry,note)?
+    let second = closed_backup(s)?
+    seal.set("idempotency_key","seal-1")
+    assert local_call(path,s.secret,.SealMerkleAnchor,seal)?.read<bool>("no_unanchored_entries")?
+    let last = closed_backup(s)?
+    ReplyHistory { created,posted,backups:[move first,move second,move last] }
+}
+
+priv fn check_restored_reply(path: str,history: ReplyHistory,has_reply: bool)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let q = field("tenant_id","acme")
+    q.set("id_or_display_key","INC-1")
+    let ticket = local_call(path,STORE_TEST_KEY,.GetWorkItem,q)?.read<Doc>("work_item")?
+    let id = history.created.child("work_item").require("id")?
+    assert ticket.require("id")? == id && ticket.require("tenant_id")? == "acme"
+    let audit = field("tenant_id","acme")
+    audit.toggle("verify",true)
+    let page = local_call(path,STORE_TEST_KEY,.ListAuditEntries,audit)?
+    assert page.child("verification").read<bool>("chain_intact")?
+    let changes = page.read<Vec<Doc>>("entries")?
+    let expected = if has_reply { 2u64 } else { 1u64 }
+    assert changes.len() == expected && page.read<u64>("head_seq")? == expected
+    assert changes[0].require("hash")? == history.created.child("audit_seal").require("entry_hash_sha256")?
+    let view = field("tenant_id","acme")
+    view.set("work_item_id",id)
+    let entries = local_call(path,STORE_TEST_KEY,.ListTimelineEntries,view)?.read<Vec<Doc>>("entries")?
+    if !has_reply {
+        assert entries.is_empty()
+        return
+    }
+    assert entries.len() == 1 && entries[0].ordered() == history.posted.child("entry").ordered()
+    assert entries[0].require("work_item_id")? == id && entries[0].require("visibility")? == "PUBLIC_REQUESTER"
+    assert entries[0].require("body_tokenized_md")? == "We are checking your connection."
+    assert changes[1].require("hash")? == history.posted.child("audit_seal").require("entry_hash_sha256")?
+    assert changes[1].child("seal").require("operation")? == "AppendTimelineEntry"
+    assert changes[1].child("seal").require("entity_id")? == entries[0].require("id")?
+}
+
+priv fn checkpoint_mismatch(e: Fault) -> bool {
+    e.status == 409 && e.code == "aborted" && e.message == "store does not match the expected snapshot"
+}
+
+test "a ready backup can have the right ticket but lack an acknowledged reply or a later receipt" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("reply-restore")?
+        defer dir.close_quiet()
+        let live = dir.join("live.db")?
+        let history = reply_history(live)?
+        assert history.backups.len() == 3
+        let latest = history.backups[2].report
+        let replied = history.backups[1].report
+        assert latest.rows == replied.rows && latest.journal_entries == replied.journal_entries
+        for i in 0..history.backups.len() {
+            let path = dir.join("restore-$i.db")?
+            let saved = history.backups[i]
+            assert saved.report.partitions == 3 && saved.report.receipts == 2+i
+            require_unused_store(path)?
+            std.sys.Fs.write(path,saved.bytes)?
+            assert store_status(path,STORE_TEST_KEY)?.ready
+            if i < 2 {
+                let wrong = try inspect_store(path,STORE_TEST_KEY,latest.snapshot_id)
+                assert wrong is .Err(e) && checkpoint_mismatch(e)
+            }
+            assert inspect_store(path,STORE_TEST_KEY,saved.report.snapshot_id)? == saved.report
+            check_restored_reply(path,history,i > 0)?
+            assert std.sys.Fs.read(path)? == saved.bytes
+        }
+        assert std.sys.Fs.read(live)? == history.backups[2].bytes
+    }
+}
