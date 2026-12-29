@@ -1,0 +1,160 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EmptyPageModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PagedList { Active, Cleared, Incidents, Purchases, Units, Decisions }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ListVisit { Empty, First, Last, End, Past, Removed, Maximum, Denied }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PageSelection {
+    priv list: PagedList
+    priv visit: ListVisit = .First
+}
+
+priv layer PagedListReads(s: PageSelection): WorkspaceQueries {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        if tenant != "acme" { fail invalid("company") }
+        if s.list == .Incidents && method == .ResolveCurrentOnCall {
+            if input.text("at_time") != "2027-01-15T08:00:00Z" { fail invalid("preview") }
+            return Doc {}
+        }
+        if s.list == .Incidents && method == .ListEscalationPolicies { return page("policies",[],input)? }
+        if s.list == .Decisions && method == .GetServiceDelivery {
+            if input.text("site_id") != "dock" || input.text("service_id") != "office" { fail invalid("delivery") }
+            return field("delivery",field("name","Office"))
+        }
+        let (collection,label) = match s.list {
+            .Active | .Cleared => {
+                let states = input.strings("states")
+                if method != .ListAlarms || states.contains("CLEARED") != (s.list == .Cleared) ||
+                    states.contains("RAISED") != (s.list == .Active) { fail invalid("alarm selection") }
+                ("alarms","specific_problem")
+            }
+            .Incidents => {
+                if method != .ListIncidentPages { fail invalid("incident list") }
+                ("pages","summary")
+            }
+            .Purchases => {
+                if method != .ListAssetPurchases || input.text("site_id") != "dock" ||
+                    input.text("source") != "Supply & Co" || input.text("purchase_ref") != "A+1" {
+                    fail invalid("purchase filters")
+                }
+                ("purchases","supplier")
+            }
+            .Units => {
+                if method != .ListAssets || input.text("site_id") != "dock" { fail invalid("installation assets") }
+                ("assets","serial")
+            }
+            .Decisions => {
+                if method != .ListServiceDecisions || input.text("site_id") != "dock" ||
+                    input.text("service_id") != "office" { fail invalid("decision filters") }
+                ("decisions","service_name")
+            }
+        }
+        if s.visit == .Denied { fail denied() }
+        let size = if s.list is .Units | .Decisions { 20u64 } else { 25u64 }
+        let total: u64 = match s.visit { .Empty | .Removed => 0, .First | .Last => size+1, .End => size, _ => 1 }
+        let rows: Vec<Doc> = []
+        for i in 0..total {
+            let row = field("id","sample-$i")
+            row.set(label,"Record $i")
+            if s.list == .Units { row.number("version",1) }
+            if s.list == .Decisions {
+                row.set("site_id","dock")
+                row.put("kind",DecisionKind.Period)
+                row.set("boundary","Office link")
+                row.set("status","MEASURING")
+                row.number("version",1)
+                row.set("item_code","link")
+                row.set("activation_id","activation-$i")
+                row.number("activation_version",1)
+            }
+            rows.push(row)
+        }
+        page(collection,rows,input)?
+    }
+}
+
+priv fn paged_list_result(s: PageSelection) -> bool fails { Fault } {
+    let units = s.list == .Units
+    let size = if s.list is .Units | .Decisions { 20u64 } else { 25u64 }
+    let maximum = if units { std.u64.MAX-size } else { std.u64.MAX }
+    let offset = match s.visit { .Empty | .First => 0u64, .Maximum => maximum, _ => size }
+    let (screen,filter,label) = match s.list {
+        .Units => (Screen.Inventory,"&id=source&tab=expected","No matching units")
+        .Decisions => (Screen.ServiceDecisions,"&site=dock&service=office","No decisions to show")
+        .Active => (Screen.Alerts,"","No active alerts")
+        .Cleared => (Screen.Alerts,"&tab=cleared","No cleared alerts")
+        .Incidents => (Screen.OnCall,"&at=2027-01-15T08%3A00","No incident pages")
+        .Purchases => (Screen.Assets,"&tab=purchases&site=dock&source=Supply%20%26%20Co&purchase_ref=A%2B1","No matching purchases")
+    }
+    let query = query_params("tenant=acme$filter&offset=$offset&unknown=private")?
+    if units { query.remove("offset") }
+    let c = ViewContext { person:agreement_owner(),tenant:"acme",organization:"Acme",page:screen,
+        query,now:0,csrf:"form",action_key:"key" }
+    provide { PagedListReads(s) } {
+        let result = match s.list {
+            .Units => {
+                let draft = InstallationDraft { id:"source",revision:1,manifest:1,positions:[],candidates:offset }
+                try available_units(c,field("site_id","dock"),draft)
+            }
+            .Incidents => try on_call_page(c)
+            .Decisions => try decision_index(c,"dock","Dock")
+            .Active | .Cleared => try alert_page(c)
+            .Purchases => {
+                let site = field("id","dock")
+                site.set("name","Dock")
+                try purchase_directory(c,site)
+            }
+        }
+        if s.visit == .Denied { return result is .Err(e) && e.status == 403 }
+        let .Ok(rendered) = result else { return false }
+        let body = rendered.into_str()
+        let stale = s.visit is .End | .Past | .Removed | .Maximum
+        if body.contains(label) != (s.visit == .Empty) || body.contains("First page") != (stale && !units) ||
+            body.contains("Record 0") != (s.visit == .First) || body.contains("Record $size") != (s.visit == .Last) {
+            return false
+        }
+        if units {
+            return body.contains("No units on this page") == stale &&
+                body.contains("Find units") && body.contains("value=\"filter\"")
+        }
+        if !stale { return true }
+        let first = first_page_link(body)?
+        let parts = std.text.split_once(first,"?") ?? return false
+        parts.before == "/app/${destination(screen).path}" &&
+            query_params(parts.after)?.ordered() == query_params("tenant=acme$filter")?.ordered()
+    }
+}
+
+impl verify.Named<ListVisit> for EmptyPageModel {
+    fn action_name(_m: Self,a: ListVisit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PageSelection,ListVisit> for EmptyPageModel {
+    fn init(_m: Self,mut out: Vec<PageSelection>) {
+        for list in PagedList.values() { out.push(PageSelection { list }) }
+    }
+    fn actions(_m: Self,_s: PageSelection,mut out: Vec<ListVisit>) {
+        for visit in ListVisit.values() { out.push(visit) }
+    }
+    fn step(_m: Self,s: PageSelection,a: ListVisit) -> Option<PageSelection> {
+        .Some(PageSelection { list:s.list,visit:a })
+    }
+    fn check(_m: Self,s: PageSelection,mut errors: Vec<verify.FailureId>) {
+        if !(paged_list_result(s) ?? false) {
+            errors.push(verify.FailureId.invariant("empty page recovery",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: empty later pages preserve list filters and installation selections" {
+    let spec = verify.spec<EmptyPageModel,PageSelection,ListVisit>(EmptyPageModel {})
+    let run = spec.try_explore(.{ name:"Empty page recovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 384
+}

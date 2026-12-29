@@ -23,9 +23,11 @@ Use one `page_heading` per document. Use `heading` to place the title and its ac
 
 ```blood
 let title = heading(page_title(c,.Queue),create_link(c))
-let empty = empty_state("No matching work","Change a filter or try another search.")
+let empty = empty_list(c,"No matching work","Change a filter or try another search.")
 html"$title $empty"
 ```
+
+Use [`empty_list`](pagination.blood) when a list reads the screen’s `offset`. On the first page it shows the supplied guidance. On an empty later page it offers **First page** with the screen’s [retained filters](../navigation/context.blood). Use `empty_state` for unpaged results. If a picker lives in a POST form, [reset the picker inside the form](inventory/installation/editor.blood) to keep the draft.
 
 Use `action_link` to navigate and `submit_button` inside a form. Set `.Primary` on the main action. A `decision_picker` starts without a selection. Use `confirmation_field` when the user must acknowledge a consequence. Its default form value is `on`. Pass a specific value when the handler requires it. Recheck the choice, permissions and version on submission. Keep each distinct submitter’s name and value when the choice itself determines the action or audience.
 

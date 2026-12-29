@@ -26,7 +26,7 @@ Supply `agent_execution_id` to read `execution`. The underlying work must still 
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of visible `executions`. Filter by `work_item_id` (ID or display key) or `status` (`RUNNING`, `CANCELLED` or `COMPLETED`).
+Returns a page of visible `executions`. Filter by `work_item_id` (ID or display key), `status` or both. A missing or hidden work item returns 404. Use `RUNNING`, `CANCELLED` or `COMPLETED` exactly. Omit `status` to include every state. Any other value, including an empty string or `null`, returns 400.
 
 ## CancelAgentExecution
 
@@ -68,7 +68,9 @@ For `service.changeProfile` see [permitted inputs and approval](../managed-chang
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of visible `items`. Filter by `work_item_id` (ID or display key), `agent_execution_id`, `subject_kind` or `status`. Eligibility and expiry can change while a form is open. A pending action with missing or inconsistent records has `preview_blocked` set to true. Withhold decisions and request a new proposal.
+Read a page of visible `items`. Use `work_item_id` to select a ticket by ID or display key. A missing or hidden ticket returns 404. You can combine this with `agent_execution_id`, `subject_kind` and `status`. These three filters take exact text. Empty, padded or non-string values return 400. Valid values with no matches return an empty page.
+
+Use `subject_kind` to distinguish an `ACTION` from a `JIT` access request. Filter by the current status, including `EXPIRED` once a pending request reaches its deadline. Eligibility and expiry can change while a form is open. A pending action with missing or inconsistent records has `preview_blocked` set to true. Withhold decisions and request a new proposal.
 
 ## GetApprovalRequest
 
@@ -88,7 +90,7 @@ If the revised policy exceeds the JSON nesting limit, the amendment returns 400.
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions`. Supply exact nonempty strings for the filters you want. Omit the rest. A malformed filter returns 400 even on an empty collection. A valid unmatched ID gives zero matches. Visibility and all filters apply before counting and pagination.
+Read a page of `actions`. Omit unused filters. A malformed filter returns 400 even on an empty collection. A missing or hidden work item returns 404. An unknown action or execution ID returns an empty page. Visibility and all filters apply before counting and pagination.
 
 | Filter | Accepted values |
 | --- | --- |
@@ -178,7 +180,11 @@ Use the original authenticated edge zone and the [delayed receipt fields](#recor
 
 Write · Access `edge` · Scope `tenant` · Retry `replay`
 
-As an edge principal, send a chunk of `assertions` with the exact `connector_binding_id`, its current `connector_binding_version` as an unsigned JSON integer and `chunk_index`. The enabled binding must use `EDGE_MTLS` in the authenticated edge zone. Edge principals cannot submit manually. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
+As an edge principal, send 1–1,000 [assertions](context.md#ingestassertions) with the exact `connector_binding_id` and its current `connector_binding_version` as an unsigned JSON integer. The enabled binding must use `EDGE_MTLS` in the authenticated edge zone. Edge principals cannot submit manually.
+
+Supply `chunk_index` as an unsigned 64-bit JSON integer. Zero is valid. A new chunk with a missing or invalid index, including a quoted number, returns 400 without saving any assertions.
+
+`last_acked_chunk_index` echoes the submitted index. `total_accepted` counts assertions in this chunk. To recover a lost acknowledgement, send an `idempotency_key` with the first request and retry with the same key and body. A different chunk under that key returns 409.
 
 ## ListSupplierOptions
 
