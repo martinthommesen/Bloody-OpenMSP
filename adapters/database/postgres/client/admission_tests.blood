@@ -1,0 +1,198 @@
+namespace openmsp.postgres
+
+test "the socket budget follows the decimal port while preflight keeps its fixed port" {
+    let directory = "/${std.text.repeat("d",95)}"
+    let config = Config { directory:directory.clone(),port:9,server:"postgres",client:"agent" }
+    assert valid_config(config)
+    config.port = 10
+    assert !valid_config(config)
+    assert preflight_target([directory,"postgres","agent"]).is_none()
+    config.port = 9
+    assert valid_config(config)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TargetInput {
+    Local, LastPath, LongPath, Relative, Parent, EmptyPart, OtherHost,
+    LastServer, LongServer, LastClient, LongClient, Missing, Extra
+}
+
+priv fn target_holds(input: TargetInput) -> bool {
+    let args: Vec<str> = ["/run/pg-1","server_user","client.user"]
+    match input {
+        .Local => {}
+        .LastPath => args[0] = "/${std.text.repeat("d",91)}"
+        .LongPath => args[0] = "/${std.text.repeat("d",92)}"
+        .Relative => args[0] = "run/pg"
+        .Parent => args[0] = "/run/../pg"
+        .EmptyPart => args[0] = "/run//pg"
+        .OtherHost => args[0] = "/run/pg,localhost"
+        .LastServer => args[1] = std.text.repeat("s",63)
+        .LongServer => args[1] = std.text.repeat("s",64)
+        .LastClient => args[2] = std.text.repeat("c",63)
+        .LongClient => args[2] = std.text.repeat("c",64)
+        .Missing => args.truncate(2)
+        .Extra => args.push("5432")
+    }
+    let expected = input is .Local | .LastPath | .LastServer | .LastClient
+    let .Some(config) = preflight_target(args) else { return !expected }
+    expected && config.port == 57543 && config.directory == args[0] &&
+        config.server == args[1] && config.client == args[2] && valid_config(config)
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Admission {
+    User, Root, UnknownUser, UnknownArch, Arm, Target(TargetInput),
+    Port { number: u16,allow: bool },
+    Leaf { mode: u16,allow: bool }, Ancestor { mode: u16,allow: bool },
+    Tmp { mode: u16,leaf: bool,allow: bool },
+    Shape { columns: u64,rows: u64,allow: bool }, Bindings { count: u64,nul: bool,allow: bool }
+}
+
+priv fn admission_holds(input: Admission) -> bool {
+    match input {
+        .User => preflight_account(.Some(.X86_64),.Some(1))
+        .Root => !preflight_account(.Some(.X86_64),.Some(0))
+        .UnknownUser => !preflight_account(.Some(.X86_64),.None)
+        .UnknownArch => !preflight_account(.None,.Some(1))
+        .Arm => !preflight_account(.Some(.Aarch64),.Some(1))
+        .Target(value) => target_holds(value)
+        .Port { number,allow } => {
+            let config = Config { directory:"/run/pg",port:number,server:"postgres",client:"agent" }
+            valid_config(config) == allow
+        }
+        .Leaf { mode,allow } => safe_mode("/run/pg",mode,true) == allow
+        .Ancestor { mode,allow } => safe_mode("/run",mode,false) == allow
+        .Tmp { mode,leaf,allow } => safe_mode("/tmp",mode,leaf) == allow
+        .Shape { columns,rows,allow } => valid_shape(columns,rows) == allow
+        .Bindings { count,nul,allow } => {
+            let values: Vec<str> = []
+            for i in 0..count {
+                values.push(if nul && i+1 == count { "a\x00b" } else { "Ω" })
+            }
+            let result = try check_bindings(values.view_of())
+            if allow { result is .Ok(_) } else { result is .Err(.Failed) }
+        }
+    }
+}
+
+@derive(Copy)
+priv struct AdmissionModel {}
+
+impl verify.Named<Admission> for AdmissionModel {
+    fn action_name(_m: Self,input: Admission) -> str { std.text.show(input) }
+}
+
+impl verify.Model<Admission,Admission> for AdmissionModel {
+    fn init(_m: Self,mut out: Vec<Admission>) { out.push(.User) }
+    fn actions(_m: Self,s: Admission,mut out: Vec<Admission>) {
+        // Vary one independent decision per trial and return to a valid account.
+        if s != .User {
+            out.push(.User)
+            return
+        }
+        for user in [Admission.Root,.UnknownUser,.UnknownArch,.Arm] { out.push(user) }
+        for target in TargetInput.values() { out.push(.Target(target)) }
+        out.push(.Port { number:0,allow:false })
+        out.push(.Port { number:1,allow:true })
+        out.push(.Port { number:65535,allow:true })
+        for (mode,allow) in [(0o700u16,true),(0o750,true),(0o710,false),(0o755,false),(0o770,false)] {
+            out.push(.Leaf { mode,allow })
+        }
+        for (mode,allow) in [(0o755u16,true),(0o775,false),(0o757,false),(0o1777,false)] {
+            out.push(.Ancestor { mode,allow })
+        }
+        out.push(.Tmp { mode:0o1777,leaf:false,allow:true })
+        out.push(.Tmp { mode:0o777,leaf:false,allow:false })
+        out.push(.Tmp { mode:0o1777,leaf:true,allow:false })
+        out.push(.Shape { columns:1,rows:1,allow:true })
+        out.push(.Shape { columns:10,rows:501,allow:true })
+        out.push(.Shape { columns:0,rows:1,allow:false })
+        out.push(.Shape { columns:11,rows:1,allow:false })
+        out.push(.Shape { columns:1,rows:0,allow:false })
+        out.push(.Shape { columns:1,rows:502,allow:false })
+        out.push(.Bindings { count:0,nul:false,allow:true })
+        out.push(.Bindings { count:32,nul:false,allow:true })
+        out.push(.Bindings { count:33,nul:false,allow:false })
+        out.push(.Bindings { count:32,nul:true,allow:false })
+    }
+    fn step(_m: Self,_s: Admission,input: Admission) -> Option<Admission> { .Some(input) }
+    fn check(_m: Self,s: Admission,mut errors: Vec<verify.FailureId>) {
+        if !admission_holds(s) {
+            errors.push(verify.FailureId.invariant("PostgresAdmission",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: local preflight, directory permissions and query inputs meet their independent limits" {
+    let spec = verify.spec<AdmissionModel,Admission,Admission>(AdmissionModel {})
+    let run = spec.try_explore(.{ name:"PostgresAdmission",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 43 && run.space.generated_edges() == 84
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct BatchBytes {
+    priv used: u64 = 0
+    priv correct: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BatchAction { Field { size: u64,after: Option<u64> }, Restart }
+
+@derive(Copy)
+priv struct BatchModel {}
+
+impl verify.Named<BatchAction> for BatchModel {
+    fn action_name(_m: Self,a: BatchAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<BatchBytes,BatchAction> for BatchModel {
+    fn init(_m: Self,mut out: Vec<BatchBytes>) { out.push(BatchBytes {}) }
+    fn actions(_m: Self,s: BatchBytes,mut out: Vec<BatchAction>) {
+        if s.used != 0 { out.push(.Restart) }
+        match s.used {
+            0 => {
+                out.push(.Field { size:0,after:.Some(0) })
+                out.push(.Field { size:4194304,after:.Some(4194304) })
+                out.push(.Field { size:4194305,after:.None })
+                out.push(.Field { size:std.u64.MAX,after:.None })
+            }
+            4194304 => {
+                out.push(.Field { size:1,after:.Some(4194305) })
+                out.push(.Field { size:4194304,after:.Some(8388608) })
+            }
+            4194305 => {
+                out.push(.Field { size:4194304,after:.None })
+                out.push(.Field { size:4194303,after:.Some(8388608) })
+            }
+            8388608 => {
+                out.push(.Field { size:0,after:.Some(8388608) })
+                out.push(.Field { size:1,after:.None })
+            }
+            _ => {}
+        }
+    }
+    fn step(_m: Self,s: BatchBytes,a: BatchAction) -> Option<BatchBytes> {
+        let .Field { size,after } = a else { return .Some(BatchBytes {}) }
+        let used = s.used
+        let result = try charge(mut used,size)
+        let correct = match after {
+            .Some(expected) => result is .Ok(_) && used == expected
+            .None => result is .Err(.Failed) && used == s.used
+        }
+        .Some(BatchBytes { used,correct })
+    }
+    fn check(_m: Self,s: BatchBytes,mut errors: Vec<verify.FailureId>) {
+        if !s.correct {
+            errors.push(verify.FailureId.invariant("PostgresBatchBytes",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: refused PostgreSQL fields leave the remaining batch budget available" {
+    let spec = verify.spec<BatchModel,BatchBytes,BatchAction>(BatchModel {})
+    let run = spec.try_explore(.{ name:"PostgresBatchBytes",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 13
+}

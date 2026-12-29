@@ -1,0 +1,150 @@
+namespace openmsp.postgres
+
+test "the PostgreSQL preflight takes exactly a local directory and two OS accounts" {
+    let config = preflight_target(["/run/private","postgres","agent"]) ?? fail Error.Failed
+    assert config.directory == "/run/private" && config.port == 57543
+    assert config.server == "postgres" && config.client == "agent"
+    assert preflight_target([]).is_none()
+    assert preflight_target(["/run/private","postgres"]).is_none()
+    assert preflight_target(["/run/private","postgres","agent","5432"]).is_none()
+    assert preflight_target(["localhost","postgres","agent"]).is_none()
+    assert preflight_target(["/run/private","postgres ","agent"]).is_none()
+    assert preflight_target(["/run/private","postgres",""]).is_none()
+    assert preflight_account(.Some(.X86_64),.Some(1000))
+    assert !preflight_account(.Some(.Aarch64),.Some(1000))
+    assert !preflight_account(.Some(.X86_64),.Some(0))
+    assert !preflight_account(.Some(.X86_64),.None)
+    assert !preflight_account(.None,.Some(1000))
+}
+
+@target(os: "linux")
+test "no session success is reported on a missing argument or an ambient PostgreSQL option" {
+    provide { std.sys.Host,Pg } {
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.set("PGSERVICE","synthetic")
+            assert preflight([]) == 2
+            assert std.sys.Stdio.Capture.stderr_text()? == "Supply the socket directory, server OS account and client OS account.\n"
+            std.sys.Stdio.Capture.clear_stderr()
+            assert preflight(["/run/private","postgres","agent"]) == 1
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()? == "PostgreSQL session verification failed.\n"
+        }
+    }
+}
+
+@target(os: "linux")
+test "a missing socket leaves the private directory empty and keeps host details private" {
+    provide { std.sys.Host,Pg } {
+        let dir = std.r#test.TempDir.new_in("/tmp","openmsp-probe")?
+        defer dir.close_quiet()
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            assert preflight([dir.path(),"postgres","agent"]) == 1
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()? == "PostgreSQL session verification failed.\n"
+        }
+        assert std.sys.Fs.list(dir.path())?.is_empty()
+    }
+}
+
+test "read-only preflight and ordinary transactions keep the serializable BEGIN contract" {
+    assert begin_statement(false).to_str()? == "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    assert begin_statement(true).to_str()? == "BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY"
+    check_reply(.Begin,.InTransaction,1,"BEGIN","")?
+    assert (try check_reply(.Begin,.Idle,1,"BEGIN","")) is .Err(.Failed)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SessionEvidence {
+    Exact, Isolation, Writable, RowSecurity, Listener, Tenant, Directory, Missing, Duplicate, Short, Long, Padded
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LoginEvidence {
+    Exact, Privileged, Membership, Create, Temporary, Missing, Duplicate, Short, Long, Malformed
+}
+
+priv fn session_evidence(report: SessionEvidence) -> Vec<Vec<str>> {
+    let row: Vec<str> = ["serializable","on","on","true","true","true"]
+    match report {
+        .Exact => {}
+        .Isolation => row[0] = "repeatable read"
+        .Writable => row[1] = "off"
+        .RowSecurity => row[2] = "off"
+        .Listener => row[3] = "false"
+        .Tenant => row[4] = "false"
+        .Directory => row[5] = "false"
+        .Missing => return []
+        .Duplicate => return [row.clone(),move row]
+        .Short => row.truncate(5)
+        .Long => row.push("true")
+        .Padded => row[1] = "on "
+    }
+    [move row]
+}
+
+priv fn login_evidence(report: LoginEvidence) -> Vec<Vec<str>> {
+    let row: Vec<str> = ["true","true","true","true"]
+    match report {
+        .Exact => {}
+        .Privileged => row[0] = "false"
+        .Membership => row[1] = "false"
+        .Create => row[2] = "false"
+        .Temporary => row[3] = "false"
+        .Missing => return []
+        .Duplicate => return [row.clone(),move row]
+        .Short => row.truncate(3)
+        .Long => row.push("true")
+        .Malformed => row[0] = "1"
+    }
+    [move row]
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct Probe {
+    priv session: SessionEvidence = .Exact
+    priv login: LoginEvidence = .Exact
+    priv read_only: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ProbeEdit { Session(SessionEvidence), Login(LoginEvidence), SwitchMode }
+
+@derive(Copy)
+priv struct PreflightModel {}
+
+impl verify.Named<ProbeEdit> for PreflightModel {
+    fn action_name(_m: Self,a: ProbeEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Probe,ProbeEdit> for PreflightModel {
+    fn init(_m: Self,mut out: Vec<Probe>) { out.push(Probe {}) }
+    fn actions(_m: Self,_s: Probe,mut out: Vec<ProbeEdit>) {
+        for session in SessionEvidence.values() { out.push(.Session(session)) }
+        for login in LoginEvidence.values() { out.push(.Login(login)) }
+        out.push(.SwitchMode)
+    }
+    fn step(_m: Self,s: Probe,a: ProbeEdit) -> Option<Probe> {
+        let next = s
+        match a {
+            .Session(report) => next.session = report
+            .Login(report) => next.login = report
+            .SwitchMode => next.read_only = !s.read_only
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: Probe,mut errors: Vec<verify.FailureId>) {
+        let sql = begin_statement(s.read_only).to_str() ?? ""
+        if !sql.contains("ISOLATION LEVEL SERIALIZABLE") || sql.contains("READ ONLY") != s.read_only ||
+            preflight_session(session_evidence(s.session)) != (s.session == .Exact) ||
+            preflight_login(login_evidence(s.login)) != (s.login == .Exact) {
+            errors.push(verify.FailureId.invariant("PostgresPreflight",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: PostgreSQL preflight requires exact transaction posture and a restricted login" {
+    let spec = verify.spec<PreflightModel,Probe,ProbeEdit>(PreflightModel {})
+    let run = spec.try_explore(.{ name:"PostgresPreflight",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 240 && run.space.generated_edges() == 5520
+}

@@ -1,0 +1,95 @@
+namespace openmsp.postgres
+
+pub const FIELD_BYTES: u64 = 4194304
+priv const MESSAGE_BYTES: u64 = 8388608
+
+priv fn charge(mut total: u64,n: u64) fails { Error } {
+    if n > FIELD_BYTES || total > MESSAGE_BYTES-n { fail Error.Failed }
+    total += n
+}
+
+priv fn valid_shape(columns: u64,max_rows: u64) -> bool {
+    columns >= 1 && columns <= 10 && max_rows >= 1 && max_rows <= 501
+}
+
+priv fn check_bindings(params: [str]) fails { Error } {
+    if params.len > 32 { fail Error.Failed }
+    let total = 0u64
+    for value in params {
+        charge(mut total,value.len())?
+        if value.contains("\x00") { fail Error.Failed }
+    }
+}
+
+priv fn execute(c: Connection,sql: std.ffi.CStr,params: [str]) -> Option<ResultPtr> needs { Pg } {
+    provide { std.mem.Arena } {
+        let values: Vec<u64> = []
+        for value in params {
+            let word = std.ffi.CStr.from_str(value) ?? return .None
+            values.push(word.as_ptr())
+        }
+        Pg.execute(c,sql,values.len().to_i32(),.None,values.view_of(),.None,.None,0)
+    }
+}
+
+priv fn decode(r: ResultPtr,columns: u64,max_rows: u64) -> Vec<Vec<str>> needs { Pg } fails { Error } {
+    let n = Pg.rows(r)
+    if n < 0 || n.to_u64() > max_rows || Pg.columns(r) != columns.to_i32() { fail Error.Failed }
+    for col in 0..columns {
+        // PostgreSQL's text OID is 25. Reject binary or implicitly converted fields.
+        if Pg.type_id(r,col.to_i32()) != 25 || Pg.format(r,col.to_i32()) != 0 { fail Error.Failed }
+    }
+    let total = 0u64
+    let rows: Vec<Vec<str>> = []
+    for row in 0..n.to_u64() {
+        let fields: Vec<str> = []
+        for col in 0..columns {
+            let i = row.to_i32()
+            let j = col.to_i32()
+            if Pg.is_null(r,i,j) != 0 { fail Error.Failed }
+            let len = Pg.length(r,i,j)
+            if len < 0 { fail Error.Failed }
+            charge(mut total,len.to_u64())?
+            let value = Pg.value(r,i,j) ?? fail Error.Failed
+            let text = value.to_str() ?? fail Error.Failed
+            if text.len() != len.to_u64() { fail Error.Failed }
+            fields.push(move text)
+        }
+        rows.push(move fields)
+    }
+    move rows
+}
+
+priv fn wire(c: Connection) -> Wire needs { Pg } {
+    if Pg.status(c) != 0 { return .Lost }
+    match Pg.transaction(c) {
+        0 => .Idle
+        1 => .Active
+        2 => .InTransaction
+        3 => .InError
+        _ => .Lost
+    }
+}
+
+priv fn response(c: Connection,op: Operation,sql: std.ffi.CStr,params: [str],columns: u64,max_rows: u64)
+    -> Vec<Vec<str>> needs { Pg } fails { Error } {
+    if !may_send(op,wire(c)) { fail Error.Failed }
+    if op is .Identity | .Query {
+        if !valid_shape(columns,max_rows) { fail Error.Failed }
+        check_bindings(params)?
+    }
+    let .Some(result) = execute(c,sql,params) else {
+        if op == .Commit { fail Error.Uncertain }
+        fail Error.Failed
+    }
+    defer Pg.clear(result)
+    let status = Pg.result_status(result)
+    let tag = ""
+    let code = ""
+    if status == 1 && Pg.tag(result) is .Some(raw) { tag = raw.to_str() ?? "" }
+    // PG_DIAG_SQLSTATE. Do not expose server text or parameters to callers.
+    if status == 7 && Pg.diagnostic(result,67) is .Some(raw) { code = raw.to_str() ?? "" }
+    check_reply(op,wire(c),status,tag,code)?
+    if op is .Identity | .Query { return decode(result,columns,max_rows)? }
+    []
+}
