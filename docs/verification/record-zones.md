@@ -17,7 +17,7 @@ After authorization and before replay, the [clock adapter](../../adapters/clock/
 
 The [model](../../tests/state/record_zones.blood) requires `Proved` across 64 states and 832 edges. It combines eight stored arrangements, four request shapes and two installation states. The rows cover an empty owner, UTC, a calendar, a schedule, both, a padded name, a shared name and a historical revision. Requests omit the zone or supply a named, blank or invalid zone. Actions change the rows or request, or remove and restore the simulated files.
 
-The projected and complete transactions must agree on success or on the exact error. The model checks raw name order and unchanged logical data. On success both zone maps must be empty or contain only the required Oslo zone. Neither spelling of UTC may appear. The model uses the [bundled zone data](../../resources/zoneinfo.zip) on an isolated simulated filesystem. It excludes PostgreSQL, authorization, live changes during a command and time zone data outside the fixture.
+The projected and complete transactions must agree on success or on the exact error. The model checks raw name order and unchanged logical data. The projection loads Oslo only for a current or requested name. The complete transaction also loads an installed Oslo zone for a historical agreement. Missing historical data alone cannot block a read. Neither map may contain UTC under either spelling. The model uses the [bundled zone data](../../resources/zoneinfo.zip) on an isolated simulated filesystem. It excludes PostgreSQL, authorization, live changes during a command and time zone data outside the fixture.
 
 ## Check the private database
 
