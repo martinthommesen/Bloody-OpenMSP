@@ -15,7 +15,7 @@ Require a nonempty exhaustive `Proved` verdict for each model.
 
 | Model | Bounds | Required result |
 | --- | --- | --- |
-| [RecordPrefix](../../tests/state/record_prefix.blood) | 24 states, 192 edges. One to four scopes and eight actions. | The [admission check](../../adapters/database/postgres/stage_prefix.blood) accepts only a matching receipt at the current position or one behind. Reject residual records or memberships. Either commit outcome after a lost reply requires fresh evidence. |
+| [RecordPrefix](../../tests/state/record_prefix.blood) | 34 states, 272 edges. One to four scopes and eight actions. | The [admission check](../../adapters/database/postgres/stage_prefix.blood) accepts only a matching receipt at the current position or one behind. Reject residual records or memberships. After either uncertain outcome the model blocks further writes until recovery checks the target, even when the two counts match. |
 | [RecordStream](../../tests/state/record_stream.blood) | 24 states, 144 edges. One to four scopes and six incidents. | Stop on failed output. Allow at most one confirmed owner without a receipt. Reissue the missing or terminal receipt. Never finish on an incomplete or failed source read. |
 | [StageStreamCli](../../tests/state/stage_stream_cli.blood) | 53 states, 2,809 edges. Begin, ten ordinal forms crossed with four binding forms, seven output cases and five failures. | The [parser and writer](../../adapters/stage_stream_cli.blood) accept canonical arguments, match the trusted checkpoint and report failures without private details. |
 
