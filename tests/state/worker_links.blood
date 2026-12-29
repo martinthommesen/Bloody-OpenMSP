@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LinkCaptureModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkCapture {
+    Current, Previous, Next, Missing, Zero, Text, Null, Duplicate, Extra,
+    MissingClaim, ZeroClaim, TextClaim, Direct, Cached
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LinkCaptureCase {
+    priv change: LinkCapture = .Current
+    priv renamed: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkCaptureStep { Rename, Set(LinkCapture) }
+
+impl verify.Named<LinkCaptureStep> for LinkCaptureModel {
+    fn action_name(_m: Self,a: LinkCaptureStep) -> str { std.text.show(a) }
+}
+
+priv const LINK_CAPTURE_TEXT: str = " {\"openconfig-lldp:lldp\":{}} "
+
+priv layer CapturePeer(move sample: LinkCaptureCase): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if method != .Get || peer.kind != .Link || !body.is_empty() || headers.contains("private-lease") ||
+            !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") { fail denied() }
+        if sample.change is .Direct | .Cached {
+            if headers.contains("X-OpenMSP-") || !headers.contains("Accept: application/yang-data+json\r\n") { fail denied() }
+            let media = "Content-Type: application/yang-data+json\r\nDate: Fri, 15 Jan 2027 08:00:00 GMT\r\n"
+            if sample.change == .Cached { media.push("Age: 1\r\n") }
+            return http.Reply { status:200,headers:media,body:std.bytes.of_str(LINK_CAPTURE_TEXT) }
+        }
+        let version = if sample.renamed { 7u64 } else { 2u64 }
+        if !headers.contains("X-OpenMSP-Site-Revision: $version\r\n") ||
+            !headers.contains("X-OpenMSP-Revision: 1\r\n") || !headers.contains("X-OpenMSP-Site: north\r\n") {
+            fail denied()
+        }
+        let packet = equipment_envelope(peer.id,"north",1800000000)
+        packet.set("snapshot_json",LINK_CAPTURE_TEXT)
+        packet.number("site_version",version)
+        match sample.change {
+            .Current | .Duplicate => {}
+            .Previous => packet.number("site_version",version-1)
+            .Next => packet.number("site_version",version+1)
+            .Missing => packet.remove("site_version")
+            .Zero => packet.number("site_version",0)
+            .Text => packet.set("site_version","$version")
+            .Null => packet.fields.insert("site_version",.Null)
+            .Extra => packet.number("another_version",version)
+            .MissingClaim | .ZeroClaim | .TextClaim | .Direct | .Cached => fail denied()
+        }
+        let raw = packet.ordered()
+        if sample.change == .Duplicate {
+            let pair = "\"site_version\":$version"
+            raw = raw.replace(pair,"$pair,$pair")
+        }
+        http.Reply { status:200,headers:"",body:std.bytes.of_str(raw) }
+    }
+}
+
+priv fn link_capture_case(s: LinkCaptureCase) -> bool needs { WorkerCredentials,std.sys.Clock } {
+    let version = if s.renamed { 7u64 } else { 2u64 }
+    let peer = provider_peer()
+    peer.kind = .Link
+    peer.path = "/neighbours"
+    if s.change is .Direct | .Cached {
+        peer.path = "/restconf/data/openconfig-lldp:lldp"
+        peer.restconf = .Some(RestconfBinding { resource:.OpenConfigLldp,site_id:"north" })
+    }
+    let task = field("tenant_id","acme")
+    task.set("site_id","north")
+    task.set("source_id",peer.id)
+    task.set("source_actor","observer")
+    task.set("lease","private-lease")
+    task.set("format","OPEN_CONFIG_LLDP")
+    task.number("expected_version",1)
+    task.number("expires_at",1800000045)
+    match s.change {
+        .MissingClaim => {}
+        .ZeroClaim => task.number("site_version",0)
+        .TextClaim => task.set("site_version","$version")
+        _ => task.number("site_version",version)
+    }
+    let profile = WorkerProfile { tenant_id:"acme",actor:"observer",peers:[peer] }
+    let route = poll_contract(.Link)
+    let result = provide { CapturePeer(s) } { try read_feed(profile,route,task) }
+    if s.change is .MissingClaim | .ZeroClaim | .TextClaim { return result is .Err(.Credential) }
+    if !(s.change is .Current | .Direct) { return result is .Err(.Unreadable) }
+    let .Ok(sample) = result else { return false }
+    let report = task.only("source_id expected_version lease")
+    report.merge(sample,route.samples)
+    sample.fields.len() == 3 && (report.read<u64>("site_version") ?? 0) == version &&
+        (report.read<u64>("observed_at") ?? 0) == 1800000000 && report.text("snapshot_json") == LINK_CAPTURE_TEXT
+}
+
+impl verify.Model<LinkCaptureCase,LinkCaptureStep> for LinkCaptureModel {
+    fn init(_m: Self,mut out: Vec<LinkCaptureCase>) { out.push(LinkCaptureCase {}) }
+    fn actions(_m: Self,_s: LinkCaptureCase,mut out: Vec<LinkCaptureStep>) {
+        out.push(.Rename)
+        for change in LinkCapture.values() { out.push(.Set(change)) }
+    }
+    fn step(_m: Self,s: LinkCaptureCase,a: LinkCaptureStep) -> Option<LinkCaptureCase> {
+        let next = s
+        match a { .Rename => next.renamed = !s.renamed, .Set(value) => next.change = value }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LinkCaptureCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,TestWorkerKeys } {
+            std.sim.ClockCtrl.set_wall_base(1_800_000_000_000_000_000)
+            link_capture_case(s)
+        }
+        if !ok { errors.push(verify.FailureId.invariant("LinkCapture",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a link worker reports the observed site revision only from a matching capture or live read" {
+    let spec = verify.spec<LinkCaptureModel,LinkCaptureCase,LinkCaptureStep>(LinkCaptureModel {})
+    let run = spec.try_explore(.{name:"LinkCapture",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 420
+}

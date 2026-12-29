@@ -14,7 +14,9 @@ Use a fresh `acme` tenant from the [private setup](../README.md#try-a-private-lo
 ./openmsp call GetWorkItem '{"tenant_id":"acme","id_or_display_key":"INC-1"}'
 ```
 
-Creation starts a 15-minute response target and an hour for resolution. Both clocks pause on hold. Starting work completes the response and resumes the remaining resolution time. Inspect `work_item.sla_timers` and the projected breach timestamp. Run a [timers worker](worker.md) to record crossings during quiet periods.
+Creation starts a 15-minute response target and an hour for resolution. Both clocks pause on hold. Starting work completes the response and resumes the remaining resolution time.
+
+Inspect `work_item.sla_timers` in the last two replies. [GetWorkItem](reference/workspace.md#getworkitem) projects the running clock at read time. In this example, `accumulated_active_secs` can advance while `projected_breach_at` and the ticket version stay the same. Run a [timers worker](worker.md) to record crossings during quiet periods.
 
 ## Set the service agreement
 
@@ -40,7 +42,9 @@ Omit a calendar for continuous coverage. To restrict coverage, create a calendar
 
 Monday is 1 and Sunday is 7. Windows include the start and exclude the end. Use `24:00` only for an end. Overnight shifts continue into the next local day. Overlaps count once. A holiday suppresses its local date, including any portion after midnight. A repeated hour counts twice and a skipped hour contributes zero. An empty window array covers all hours outside holidays. The host supplies IANA time zone data. The forecast looks ahead ten years. A missing projection can mean a pause, completion or insufficient scheduled time within that horizon.
 
-A calendar or pause edit closes running intervals using the previous schedule before projecting under the new one. Affected open work changes revision in the same transaction. Refresh forms with stale versions. The operation scans affected tenant work, so large edits can hold the writer. Keep host clocks accurate. Backward adjustments cannot move a saved timer cursor backward.
+When you change a policy's calendar or pause rules, the service charges elapsed time under the old schedule before projecting deadlines under the new one. The same applies when you edit the calendar's zone, working hours or holiday list. Affected open work changes revision in the same transaction. Refresh forms with stale versions. The operation scans tenant work, so large edits can hold the writer. Renaming a calendar in the editor leaves open tickets untouched.
+
+Keep host clocks accurate. Backward adjustments cannot move a saved timer cursor backward.
 
 ## Escalate a missed target
 
