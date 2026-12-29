@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv fn refused_assertion_origins(trial: AssertionTrial) -> Vec<ServiceRead>
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = trial.local
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let client = Principal { tenant:"acme",actor:"desk",role:.Client }
+    let foreign = Principal { tenant:"west",actor:"desk",role:.Operator }
+    let worker = trial.seed.who
+    let rows = [named_observation(SERVICE_LABEL,"CUSTOMER_FACING_SERVICE","Unconfirmed")]
+    let malformed = observation_request(trial.binding,"confirmed",rows)
+    malformed.number("connector_binding_id",7)
+    let orphan = malformed.clone()
+    orphan.remove("connector_binding_id")
+    let empty = malformed.clone()
+    empty.set("connector_binding_id","")
+    let quoted = observation_request(trial.binding,"batch",rows)
+    quoted.set("connector_binding_version","1")
+    let changed = trial.seed.input.clone()
+    changed.set("connector_binding_version","1")
+    let ahead = malformed.clone()
+    ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    let calls = [
+        refused_observation(s,staff,.IngestAssertions,malformed,400),
+        refused_observation(s,staff,.IngestAssertions,empty,400),
+        refused_observation(s,staff,.IngestAssertions,orphan,400),
+        refused_observation(s,worker,.IngestAssertions,quoted,400),
+        refused_observation(s,worker,.IngestAssertions,malformed,403),
+        refused_observation(s,client,.IngestAssertions,malformed,403),
+        refused_observation(s,foreign,.IngestAssertions,malformed,403),
+        refused_observation(s,staff,.IngestAssertions,ahead,409),
+        refused_observation(s,worker,.IngestAssertions,changed,409)
+    ]
+    let _ = inspect_store(s.path,s.secret,trial.checkpoint)?
+    calls
+}
+
+priv fn compare_assertion_origins(mut db: openmsp.postgres.Session,trial: AssertionTrial)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let calls = refused_assertion_origins(trial)?
+    selected_company(mut db,trial.local.secret,"acme")?
+    let image = assertion_trial_image(mut db)?
+    for call in calls {
+        compare_observation_call(mut db,call)?
+        assert assertion_trial_image(mut db)? == image
+    }
+}
+
+test "an invalid source cannot claim manual priority or reserve a corrected batch key" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = assertion_trial("/origins/facts.db")?
+        assert refused_assertion_origins(trial)?.len() == 9
+        let s = trial.local
+        let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+        let _ = observed_projection(s,staff,SERVICE_LABEL,"Original",50)?
+        let row = named_observation(SERVICE_LABEL,"CUSTOMER_FACING_SERVICE","Updated")
+        let q = observation_request(trial.binding,"batch",[row.clone()])
+        let accepted = observed_service(s,trial.seed.who,.IngestAssertions,q)
+        let start = observation_sequence(trial.seed,1)?
+        assert observation_sequence(accepted,1)? == start+1
+        let _ = observed_projection(s,staff,SERVICE_LABEL,"Updated",50)?
+        row.set("attributes_json",field("display_name","Confirmed").ordered())
+        let manual = observation_request(Doc {},"confirmed",[row])
+        let confirmed = observed_service(s,staff,.IngestAssertions,manual)
+        assert observation_sequence(confirmed,1)? == start+2
+        let _ = observed_projection(s,staff,SERVICE_LABEL,"Confirmed",70)?
+    }
+}
+
+test "a saved result for an earlier empty source still replays without another assertion" {
+    let sample = assertion_write_fixture()?
+    let t = sample.source.clone()
+    let q = assertion_write_input(sample,false,false)
+    let reply = commit_test(mut t,.IngestAssertions,q)?
+    // The earlier reader accepted an empty ID as manual. Rebuild its
+    // receipt fingerprint over that exact input and retain the saved result.
+    q.set("connector_binding_id","")
+    let identity = request_identity(t,q,"")? ?? fail missing("receipt identity")
+    t.data.receipts.insert(identity.key.clone(),Receipt { fingerprint:identity.fingerprint.clone(),result:reply.clone() })
+    let before = std.json.encode(t.data)
+    let projected = t.clone()
+    projected.data = Partition {}
+    assert projected_assertions(mut projected,t,q)?.ordered() == reply.ordered()
+    assert projected.data.rows.is_empty() && projected.data.journal.is_empty()
+    assert commit_test(mut t,.IngestAssertions,q)?.ordered() == reply.ordered()
+    assert std.json.encode(t.data) == before
+    q.set("idempotency_key","fresh")
+    assert refused_command(mut t,.IngestAssertions,q,400)
+}
+
+test "an edge principal needs its own binding with an integer version for each new chunk" {
+    let t = trial_tx()
+    let id = assertion_connector(mut t,true)?
+    t.who = Principal { tenant:"acme",actor:"west",role:.Edge }
+    let q = field<Vec<Doc>>("assertions",[evidence_node("sid:rack","RESOURCE")])
+    q.number("chunk_index",3)
+    q.set("idempotency_key","west-3")
+    assert refused_command(mut t,.StreamEdgeAssertions,q,403)
+    q.set("connector_binding_id",id)
+    q.set("connector_binding_version","1")
+    q.set("zone","east")
+    assert refused_command(mut t,.StreamEdgeAssertions,q,403)
+    q.set("zone","west")
+    assert refused_command(mut t,.StreamEdgeAssertions,q,400)
+    q.number("connector_binding_version",1)
+    let accepted = commit_test(mut t,.StreamEdgeAssertions,q)?
+    assert accepted.read<u64>("total_accepted")? == 1 && accepted.read<u64>("last_acked_chunk_index")? == 3
+    let rows = t.all("assertion")
+    assert rows.len() == 1 && rows[0].text("source_binding_id") == id && rows[0].read<u64>("source_priority")? == 50
+}
