@@ -2,7 +2,7 @@
 
 Build an image that checks its own runtime without a compiler, database mount, credentials, listener or external connection. The [Dockerfile](../../deploy/oci/Dockerfile) installs one [staged Linux release](native.md) and the time-zone data for the [runtime check](verify-runtime.md). The default process exits after that check. Running a service, attaching a persistent volume and enabling remote access require separate qualification.
 
-Use a trusted Linux x86-64-v3 host, a local Docker Engine with BuildKit and Buildx, Bash, GNU coreutils and an unprivileged account. Access to a Docker socket grants control over that daemon. Use a dedicated builder. Keep the host, daemon and build context under your control throughout.
+Use a trusted Linux x86-64-v3 host, a local Docker Engine with BuildKit, Buildx and delegated cgroup v2 controllers for CPU, memory and process limits, Bash, GNU coreutils and an unprivileged account. Access to a Docker socket grants control over that daemon. Use a dedicated builder. Keep the host, daemon and build context under your control throughout.
 
 ## Prepare the inputs
 
@@ -50,7 +50,15 @@ With the same shell and local daemon, use the [Blood runner](../../.agents/skill
 blood run .agents/skills/guide-setup/try_container.blood -- "$docker_bin" "$socket" "$image"
 ```
 
-Require exit zero and just the expected ID on standard output. The runner inspects the image identity, OS, architecture, user, entry point and default arguments. It runs two fresh containers. The default command must report readiness. An extra argument must produce a usage error without a success report. Both containers have no external network, no Linux capabilities, a read-only root filesystem and a 64 MiB temporary filesystem at `/tmp`. The runner requests one CPU, 512 MiB of memory and at most 128 processes. Verify cgroup enforcement separately on each host.
+Require exit zero and just the expected ID on standard output. The runner checks the image identity, OS, architecture, user, entry point and default arguments. It checks the Docker driver and controllers before starting any containers. A [rootless daemon](https://docs.docker.com/engine/security/rootless/tips/#limiting-resources) with no cgroup driver can accept resource flags and ignore them. If the engine check fails, inspect `docker info` on the same daemon and confirm that it has all three controllers.
+
+The runner uses three fresh containers. Each has a private cgroup namespace, no external network, no Linux capabilities, a read-only root filesystem and a 64 MiB temporary filesystem at `/tmp`.
+
+1. Read [the cgroup v2 limits](https://docs.kernel.org/admin-guide/cgroup-v2.html) inside the first container with `/usr/bin/cat`. Require `100000 100000` in `cpu.max` for one CPU with the [default Docker period](https://docs.docker.com/engine/containers/resource_constraints/#cpu), `536870912` bytes in `memory.max` and `128` tasks in `pids.max`. A missing file, different value or daemon warning stops the check.
+2. Run the default command and require readiness.
+3. Add an extra argument and require a usage error without a success report.
+
+The readback checks the first container’s configuration. Verify actual enforcement and application behavior under load separately on each host.
 
 For a refusal, check the named step and inspect the daemon locally. Check the runtime libraries and time-zone package first if the default command fails. A warning on a child process's error stream can invalidate the observed result. A 240-second client timeout can leave a container running. Identify it by its exact image ID and start time before stopping it. Remove only the disposable context and image from this exercise once no longer needed. Keep the verified release and evidence.
 
@@ -65,4 +73,4 @@ cd .agents/skills
 blood test guide-setup/container_model.blood --engine native
 ```
 
-The [model](../../.agents/skills/guide-setup/container_model.blood) requires an exhaustive `Proved` result over 27 states and 243 transitions. It varies three steps and nine process outcomes, checks that failures prevent the next step or a success receipt, and permits a fresh attempt. The native cases also check the arguments and image configuration. These simulated outcomes do not establish daemon access, image provenance or host resource enforcement.
+The [model](../../.agents/skills/guide-setup/container_model.blood) requires an exhaustive `Proved` result over 45 states and 405 transitions. It varies five steps and nine process outcomes, checks that failures prevent the next step or a success receipt, and permits a fresh attempt. The native cases also check the arguments and image configuration. These simulated outcomes do not establish daemon access, image provenance or host resource enforcement.
