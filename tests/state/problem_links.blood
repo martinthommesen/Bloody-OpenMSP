@@ -1,0 +1,115 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ProblemLinkModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProblemReview {
+    Current, MissingProblem, MissingTarget, Zero, Text, StaleProblem, StaleTarget,
+    Reversed, SelfLink, WrongKind, NoScope, DifferentScope,
+    HiddenProblem, HiddenTarget, OtherTenant, Requester
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ProblemLinkCase {
+    priv review: ProblemReview = .Current
+    priv change: bool = false
+    priv alias: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ProblemLinkStep { Change, Alias, Review(ProblemReview) }
+
+impl verify.Named<ProblemLinkStep> for ProblemLinkModel {
+    fn action_name(_m: Self,a: ProblemLinkStep) -> str { std.text.show(a) }
+}
+
+/// Retry the corrected input with the same key after each rejection.
+/// Each successful pair must survive reload without a second write.
+priv fn reviewed_pair(s: ProblemLinkCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = investigation_item(.Problem,"Suspected cause")
+    let target = investigation_item(if s.change { WorkKind.Change } else { WorkKind.TroubleTicket },"Target")
+    if s.review != .HiddenProblem { work.set("visibility","TENANT_INTERNAL") }
+    if s.review != .HiddenTarget { target.set("visibility","TENANT_INTERNAL") }
+    let a = commit_test(mut t,.CreateWorkItem,work)?.child("work_item")
+    let b = commit_test(mut t,.CreateWorkItem,target)?.child("work_item")
+    let ref = if s.alias { "display_key" } else { "id" }
+    let kind = if s.change { "mitigated_by" } else { "suspected_cause_of" }
+    let pair = problem_pair(a.require(ref)?,b.require(ref)?,kind)
+    pair.set("idempotency_key","review")
+    let attempted = pair.clone()
+    let status: u64 = match s.review {
+        .Current => 0
+        .MissingProblem => { attempted.remove("expected_problem_version"); 400 }
+        .MissingTarget => { attempted.remove("expected_target_version"); 400 }
+        .Zero => { attempted.number("expected_target_version",0); 400 }
+        .Text => { attempted.set("expected_problem_version","1"); 400 }
+        .StaleProblem => { attempted.number("expected_problem_version",2); 409 }
+        .StaleTarget => { attempted.number("expected_target_version",2); 409 }
+        .Reversed => {
+            attempted.set("source_work_item_id",b.require(ref)?)
+            attempted.set("target_work_item_id",a.require(ref)?)
+            400
+        }
+        .SelfLink => { attempted.set("target_work_item_id",a.require(ref)?); 400 }
+        .WrongKind => { attempted.set("link_kind","caused_by"); 400 }
+        .NoScope | .DifferentScope => {
+            if s.review == .NoScope { target.remove("primary_resource_uri") }
+            else { target.set("primary_resource_uri","sid:lab:east") }
+            let other = commit_test(mut t,.CreateWorkItem,target)?.child("work_item")
+            attempted.set("target_work_item_id",other.require(ref)?)
+            if s.change { 400 } else { 0 }
+        }
+        .HiddenProblem | .HiddenTarget => { t.who.role = .Client; 404 }
+        .OtherTenant => { attempted.set("tenant_id","other"); 403 }
+        .Requester => { t.who.role = .Requester; 403 }
+    }
+    if status != 0 {
+        if !refused_command(mut t,.LinkWorkItems,attempted,status) { return false }
+        t.who.role = .Admin
+        attempted = pair
+    }
+    let expected = work_by_ref(t,attempted.require("target_work_item_id")?)?
+    let link = commit_test(mut t,.LinkWorkItems,attempted)?.child("link")
+    if link.text("link_kind") != kind || link.text("source_work_item_id") != a.text("id") ||
+        link.text("target_work_item_id") != expected.text("id") { return false }
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot) ?? return false
+    let replay = commit_test(mut t,.LinkWorkItems,attempted)?.child("link")
+    // A different reference spelling is valid by itself, but changes the
+    // request fingerprint under the same receipt key.
+    attempted.set("source_work_item_id",a.require(if s.alias { "id" } else { "display_key" })?)
+    refused_command(mut t,.LinkWorkItems,attempted,409) && link.ordered() == replay.ordered() &&
+        t.all("link").len() == 1 && snapshot == std.json.encode(t.data) &&
+        work_by_ref(t,a.require("id")?)?.ordered() == a.ordered() &&
+        work_by_ref(t,expected.require("id")?)?.ordered() == expected.ordered() && verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<ProblemLinkCase,ProblemLinkStep> for ProblemLinkModel {
+    fn init(_m: Self,mut out: Vec<ProblemLinkCase>) { out.push(ProblemLinkCase {}) }
+    fn actions(_m: Self,_s: ProblemLinkCase,mut out: Vec<ProblemLinkStep>) {
+        out.push(.Change)
+        out.push(.Alias)
+        for review in ProblemReview.values() { out.push(.Review(review)) }
+    }
+    fn step(_m: Self,s: ProblemLinkCase,a: ProblemLinkStep) -> Option<ProblemLinkCase> {
+        let next = s
+        match a {
+            .Change => next.change = !s.change
+            .Alias => next.alias = !s.alias
+            .Review(value) => next.review = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ProblemLinkCase,mut errors: Vec<verify.FailureId>) {
+        if !(reviewed_pair(s) ?? false) { errors.push(verify.FailureId.invariant("ProblemLinks",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a reviewed problem link respects both work revisions, scope and visibility on retry" {
+    let spec = verify.spec<ProblemLinkModel,ProblemLinkCase,ProblemLinkStep>(ProblemLinkModel {})
+    let run = spec.try_explore(.{ name:"ProblemLinks",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 1152
+}

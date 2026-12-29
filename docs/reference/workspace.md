@@ -56,7 +56,14 @@ Pass `work_item_id` for a page of visible `entries`, newest first. The service f
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Supply distinct `source_work_item_id` and `target_work_item_id` with `link_kind` set to `caused_by`, `mitigated_by`, `duplicate_of`, `known_error_for` or `blocks`. Returns the directed `link`. A repeated relationship returns the existing link.
+Supply distinct, visible `source_work_item_id` and `target_work_item_id` in one tenant. Each accepts an ID or display key. The directed `link` stores stable IDs and display keys. Repeating a valid relationship returns the existing link.
+
+For [problem follow-up](../work.md#trace-a-suspected-cause), supply both `expected_problem_version` and `expected_target_version` as positive integers. A stale revision returns 409. A missing or invalid revision, incorrect work type or mismatched change resource returns 400.
+
+- `suspected_cause_of` requires both revisions. The source is a problem and the target is an incident. A hypothesis can span resources.
+- `mitigated_by` with either revision supplied requires both. The source is a problem and the target is a change with a nonblank `primary_resource_uri`. If the problem names a primary resource, the values must match at review time.
+
+General links without these revision fields accept `caused_by`, `mitigated_by`, `duplicate_of`, `known_error_for` or `blocks`. Linking leaves work versions and states unchanged. It neither confirms causation nor approves a change.
 
 ## ListWorkItemLinks
 
