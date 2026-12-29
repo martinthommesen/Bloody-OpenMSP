@@ -26,7 +26,7 @@ Compare replies and read back committed records from both stores.
 
 The company checkpoint preserves journal order. It also serializes writers for a hot company. [Two-session checks](../verification/progress.md) distinguish that contention from an unrelated company's lock. They cannot establish throughput or fairness.
 
-The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
+The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Check the [alarm and delivery byte limits](../verification/record-capacity.md#which-fixtures-qualify) even when the queue is empty. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
 
 ## Protect records
 
