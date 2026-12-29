@@ -33,19 +33,20 @@ umask 077
 unset OPENMSP_DB OPENMSP_SECRET OPENMSP_KEYS key
 test ! -L "${release:?select the release directory}"
 cd -- "$release"
-test "$(id -u)" != 0
+test "$EUID" -ne 0
 test -O .
-test "$(stat -c %a .)" = 700
+directory_mode=$(stat -c %a .)
+test "$directory_mode" = 700
 shopt -s dotglob nullglob
 files=(*)
 test "${#files[@]}" = 7
 for name in openmsp INSTALL.md LICENSE package.blood package.lock RELEASE.json SHA256SUMS; do
   test -f "$name" && test ! -L "$name" || exit 1
   test -O "$name"
-  test "$(stat -c %h "$name")" = 1
+  metadata=$(stat -c %h:%a -- "$name")
   mode=600
   if test "$name" = openmsp; then mode=700; fi
-  test "$(stat -c %a "$name")" = "$mode"
+  test "$metadata" = "1:$mode"
 done
 [[ ${MANIFEST_SHA256:?use the trusted manifest digest} =~ ^[0-9a-f]{64}$ ]]
 printf '%s  SHA256SUMS\n' "$MANIFEST_SHA256" | sha256sum --check --strict -
