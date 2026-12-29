@@ -64,6 +64,8 @@ Write · Access `admin` · Scope `tenant` · Retry `replay`
 
 Select `blueprint_key` and `compatible_major_version`. Set `enabled`, `schema_subtype_patch_json`, `cel_guard_extensions` or `autonomy_cap` to restrict a published series. `enabled` accepts a boolean and defaults to true on each write. Supply the current `expected_override_id` and `expected_override_version` on replacement. Send the complete desired settings. Returns `override`.
 
+Supply [tenant rules](../catalog.md#restrict-tenant-inputs) as a JSON object of expression strings. An unknown rule, invalid type or invalid expression returns 400 before saving the override or its receipt. You can correct the request and retry with the same key.
+
 ## GetTenantBlueprintOverride
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
@@ -80,7 +82,7 @@ Returns a page of `overrides` for the selected organization, including disabled 
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `blueprint_key`, `compatible_major_version`, `expected_override_id` and `expected_override_version`. Removes the restriction for future selections. Review the resulting offering before accepting new orders.
+Supply `blueprint_key`, `compatible_major_version`, `expected_override_id` and `expected_override_version`. Removal restores the provider settings for future selections. Existing orders keep their pinned transition rules. Recreating the override assigns a new ID. Replaying the original keyed deletion returns the original reply and leaves the new override in place. A fresh deletion with the old ID returns 409.
 
 ## ClaimOrderStep
 

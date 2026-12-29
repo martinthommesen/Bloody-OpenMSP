@@ -1,0 +1,148 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TenantGuardModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GuardPolicy { Visible, Hidden, Disabled }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InvalidExtension { Null, Encoded, Boolean, Unknown, Presentation, Transition, Routing, Priority, Length, Disabled }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TenantGuardState {
+    priv policy: Option<GuardPolicy> = .None
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TenantGuardEdit { Save(GuardPolicy), Reject(InvalidExtension), Remove, Stale }
+
+impl verify.Named<TenantGuardEdit> for TenantGuardModel {
+    fn action_name(_m: Self,a: TenantGuardEdit) -> str { std.text.show(a) }
+}
+
+priv fn guard_settings(policy: GuardPolicy) -> Doc {
+    let q = override_series()
+    match policy {
+        .Visible | .Hidden => {
+            let rule = if policy == .Visible { "true" } else { "false" }
+            let rules = field("ui_visibility_expr",rule)
+            rules.set("transition_guard_expr",r#"!fields["cooling"]"#)
+            q.put("cel_guard_extensions",rules)
+            if policy == .Hidden { q.put("autonomy_cap",AutonomyTier.Observe) }
+        }
+        .Disabled => q.toggle("enabled",false)
+    }
+    q
+}
+
+priv fn malformed_extension(mut q: Doc,issue: InvalidExtension) {
+    let rules = match issue {
+        .Null => { q.fields.insert("cel_guard_extensions",.Null); return }
+        .Encoded => { q.set("cel_guard_extensions","{}"); return }
+        .Boolean => field("transition_guard_expr",false)
+        .Unknown => field("transition_guard","false")
+        .Presentation => field("ui_visibility_expr",r#"fields["desk"] == "blue""#)
+        .Transition => field("transition_guard_expr",r#"true || fields["unknown"] == 2"#)
+        .Routing => field("team_routing_expr","priority > 2")
+        .Priority => field("priority_calc_expr","true ? 1 : 6")
+        .Length => field("ui_visibility_expr","true${std.text.repeat(" ",2045)}")
+        .Disabled => { q.toggle("enabled",false); field("transition_guard_expr","priority") }
+    }
+    q.put("cel_guard_extensions",rules)
+}
+
+// Each edge starts from a published series and its current tenant policy.
+// The scenario on disk also carries identities across removal and recreation.
+priv fn tenant_guard_step(s: TenantGuardState,a: TenantGuardEdit) -> TenantGuardState fails { Fault } {
+    let t = trial_tx()
+    let accepted = order_before_cooling(mut t)?
+    let directory = std.json.encode(t.directory)
+    let q = override_series()
+    if s.policy is .Some(current) {
+        let old = commit_test(mut t,.ApplyTenantBlueprintOverride,guard_settings(current))?.read<Doc>("override")?
+        q.set("expected_override_id",old.require("id")?)
+        q.number("expected_override_version",old.read<u64>("override_version")?)
+    }
+    q.set("idempotency_key","change")
+    let op = Operation.ApplyTenantBlueprintOverride
+    let next = s
+    let status: u64 = match a {
+        .Save(policy) => {
+            q.merge(guard_settings(policy),"enabled cel_guard_extensions autonomy_cap")
+            next.policy = .Some(policy)
+            200
+        }
+        .Reject(issue) => { malformed_extension(mut q,issue); 400 }
+        .Remove => { op = .DeleteTenantBlueprintOverride; next.policy = .None; 200 }
+        .Stale => {
+            op = .DeleteTenantBlueprintOverride
+            q.set("expected_override_id","removed")
+            q.number("expected_override_version",1)
+            409
+        }
+    }
+    if status != 200 {
+        if !refused_command(mut t,op,q,status) { fail conflict("invalid override changed the catalog") }
+        return s
+    }
+    let saved = commit_test(mut t,op,q)?
+    let before = std.json.encode(t.data)
+    if commit_test(mut t,op,q)?.ordered() != saved.ordered() || before != std.json.encode(t.data) {
+        fail conflict("retry repeated the edit")
+    }
+    let rows = commit_test(mut t,.ListTenantBlueprintOverrides,Doc {})?.read<Vec<Doc>>("overrides")?
+    if next.policy is .Some(policy) {
+        let live = commit_test(mut t,.GetTenantBlueprintOverride,override_series())?.read<Doc>("override")?
+        if rows.len() != 1 || rows[0].ordered() != live.ordered() || live.ordered() != saved.read<Doc>("override")?.ordered() ||
+            (s.policy.is_some() && live.require("id")? != q.require("expected_override_id")?) ||
+            live.read<u64>("override_version")? != (if s.policy.is_some() { 2 } else { 1 }) ||
+            live.read<bool>("enabled")? != (policy != .Disabled) ||
+            live.only("cel_guard_extensions").ordered() != q.only("cel_guard_extensions").ordered() {
+            fail conflict("unexpected saved guard")
+        }
+    } else if !rows.is_empty() || !refused_command(mut t,.GetTenantBlueprintOverride,override_series(),404) {
+        fail conflict("a removed override still resolves")
+    }
+    let offers = commit_test(mut t,.ResolveEffectiveCatalog,Doc {})?.read<Vec<Doc>>("effective_catalog_specs")?
+    let visible = next.policy.is_none() || next.policy == .Some(.Visible)
+    if offers.len() != (if visible { 1 } else { 0 }) { fail conflict("unexpected offering") }
+    let order = order_request([request_line("access.desk","desk")])
+    let start = field("work_item_id",accepted.require("id")?)
+    if next.policy == .Some(.Disabled) {
+        if !refused_command(mut t,.CreateWorkItem,order,409) { fail conflict("disabled series accepted an order") }
+        if !refused_command(mut t,.CreateAgentExecution,start,409) { fail conflict("disabled series permitted automation") }
+    } else {
+        let _ = commit_test(mut t,.CreateWorkItem,order)?
+        let execution = commit_test(mut t,.CreateAgentExecution,start)?.read<Doc>("execution")?
+        let expected = if next.policy == .Some(.Hidden) { AutonomyTier.Observe } else { AutonomyTier.Catalog }
+        if execution.read<AutonomyTier>("effective_tier")? != expected { fail conflict("wrong live autonomy cap") }
+    }
+    next.broken = std.json.encode(t.directory) != directory ||
+        t.get("work_item",accepted.require("id")?)?.ordered() != accepted.ordered()
+    next
+}
+
+impl verify.Model<TenantGuardState,TenantGuardEdit> for TenantGuardModel {
+    fn init(_m: Self,mut out: Vec<TenantGuardState>) { out.push(TenantGuardState {}) }
+    fn actions(_m: Self,s: TenantGuardState,mut out: Vec<TenantGuardEdit>) {
+        for policy in GuardPolicy.values() { out.push(.Save(policy)) }
+        for issue in InvalidExtension.values() { out.push(.Reject(issue)) }
+        out.push(.Stale)
+        if s.policy.is_some() { out.push(.Remove) }
+    }
+    fn step(_m: Self,s: TenantGuardState,a: TenantGuardEdit) -> Option<TenantGuardState> {
+        .Some(tenant_guard_step(s,a) ?? TenantGuardState { broken:true })
+    }
+    fn check(_m: Self,s: TenantGuardState,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("TenantGuards",.Custom("invalid tenant policy or order"))) }
+    }
+}
+
+test "model: only typed tenant rules change visibility, order intake or the saved override" {
+    let spec = verify.spec<TenantGuardModel,TenantGuardState,TenantGuardEdit>(TenantGuardModel {})
+    let run = spec.try_explore(.{ name:"TenantGuards",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 59
+}

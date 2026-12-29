@@ -27,6 +27,12 @@ Use a JSON object schema. Properties can be strings, numbers, integers or boolea
 
 Send the patch as JSON text. A `required` array adds to the provider’s requirements. Omitting the keyword preserves those requirements. A scalar, `null`, a mixed array or an unknown name fails the entire write. A failed replacement leaves the prior version in force.
 
+Send `cel_guard_extensions` as an object of [rule names and expression strings](blueprint-releases.md#write-a-manifest). For example, `{"transition_guard_expr":"to_state != \"HELD\""}` prevents placing an order on hold. A JSON boolean in place of the expression string fails validation. The service checks every branch against the schema after applying the patch, even when `enabled` is false. You can refer to a field the same patch declares. Include that declaration again on replacement if the rule still uses it.
+
+If an edition’s effective schema lacks a field used by a tenant rule, that edition drops out of the catalog. New orders cannot select it until you correct or [remove the override](reference/fulfillment.md#deletetenantblueprintoverride).
+
+Accepted orders keep their original transition rules. A rule for a field added in a later edition does not block automation on earlier orders. Lowering the tenant’s autonomy cap still limits new executions on those orders. Disabling the series blocks those executions.
+
 [Numeric checks](../domains/catalog/numbers.blood) parse the original JSON number with Blood's [decimal package](https://github.com/anomalyco/blood/tree/v0.0.23/pkg/decimal). Comparisons are exact within a 96-bit mantissa and scale 0–28. A comparison that would lose precision fails. A numeric string is a string. Accepted order characteristics retain their original number tokens.
 
 A time-boxed role grant accepts exactly 1 through 24 whole hours. `2`, `2.0` and `2e0` yield the same expiry, 7,200 seconds after the worker claims the step. [Intake and dispatch](../domains/orders/intake.blood) enforce this limit even if the offering has a more permissive schema.

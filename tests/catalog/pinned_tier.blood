@@ -1,0 +1,87 @@
+namespace openmsp
+
+priv fn order_before_cooling(mut t: Tx) -> Doc fails { Fault } {
+    let settings = t.settings()?
+    settings.put("default_autonomy_tier",AutonomyTier.Autonomous)
+    t.directory.rows.insert("tenant/acme",settings)
+    let original = item_spec(r#"{"type":"object","properties":{}}"#)
+    original.put("max_autonomy_tier",AutonomyTier.Catalog)
+    let first = install_desk(mut t,original)?
+    let accepted = desk_order(mut t,"{}")?
+    if accepted.read<Doc>("pinned_spec")?.require("id")? != first.require("id")? { fail conflict("wrong pinned edition") }
+    let update = item_spec(r#"{"type":"object","properties":{"cooling":{"type":"boolean"},"desk":{"type":"string"}}}"#)
+    update.number("minor_version",1)
+    update.put("max_autonomy_tier",AutonomyTier.Catalog)
+    let _ = install_desk(mut t,update)?
+    accepted
+}
+
+priv fn cooling_guard() -> Doc {
+    let q = override_series()
+    q.put("cel_guard_extensions",field("transition_guard_expr",r#"!fields["cooling"]"#))
+    q
+}
+
+test "a later guard can target a new field without blocking automation on an accepted order" {
+    let t = trial_tx()
+    let accepted = order_before_cooling(mut t)?
+    let q = cooling_guard()
+    replace_override(mut t,mut q)?
+    let original = accepted.read<Doc>("pinned_spec")?.require("id")?
+    let order = order_request([request_line(original,"desk")])
+    assert refused_command(mut t,.CreateWorkItem,order,400)
+    let start = field("work_item_id",accepted.require("id")?)
+    let allowed = commit_test(mut t,.CreateAgentExecution,start)?.child("execution")
+    assert allowed.read<AutonomyTier>("effective_tier")? == .Catalog
+    q.put("autonomy_cap",AutonomyTier.Observe)
+    replace_override(mut t,mut q)?
+    let limited = commit_test(mut t,.CreateAgentExecution,start)?.child("execution")
+    assert limited.read<AutonomyTier>("effective_tier")? == .Observe
+    q.toggle("enabled",false)
+    replace_override(mut t,mut q)?
+    assert refused_command(mut t,.CreateAgentExecution,start,409)
+    assert t.get("work_item",accepted.require("id")?)?.ordered() == accepted.ordered()
+}
+
+test "a worker completes queued discovery across a new tenant rule unless the series is disabled" {
+    for enabled in [true,false] {
+        let t = agent_fixture()?
+        let admin = t.who.clone()
+        let accepted = order_before_cooling(mut t)?
+        let start = field("work_item_id",accepted.require("id")?)
+        let ex = commit_test(mut t,.CreateAgentExecution,start)?.read<Doc>("execution")?
+        t.who = Principal { tenant:"acme",actor:"planner",role:.Worker }
+        let q = field("agent_execution_id",ex.require("id")?)
+        q.set("idempotency_key","impact")
+        q.put("mcp_tool_name",AgentTool.Discover)
+        q.put("tool_input",ActionInput { target_uris:["sid:db"] })
+        let queued = commit_test(mut t,.EvaluateAgentAction,q)?
+        assert queued.read<ActionStatus>("status")? == .Ready
+        let id = queued.require("agent_action_id")?
+
+        t.who = admin
+        let rule = cooling_guard()
+        rule.toggle("enabled",enabled)
+        let _ = commit_test(mut t,.ApplyTenantBlueprintOverride,rule)?
+        assert t.get("action",id)?.read<ActionStatus>("status")? == .Ready
+
+        t.who = Principal { tenant:"acme",actor:"dispatcher",role:.Worker }
+        let claim = field("agent_action_id",id)
+        let result = commit_test(mut t,.ClaimAgentAction,claim)?
+        assert result.read<bool>("has_action")? == enabled && !result.has("lease")
+        let stored = t.get("action",id)?
+        assert stored.require("work_item_id")? == accepted.require("id")?
+        if enabled {
+            let action = result.read<WorkerActionView>("action")?
+            assert action.id == id && action.status == .Succeeded && action.execution_plane == .Local
+            assert stored.read<ActionStatus>("status")? == .Succeeded && stored.require("worker")? == "dispatcher"
+            assert stored.child("impact").items("authorized_impacted_services").len() == 1
+        } else {
+            assert !result.has("action") && stored.read<ActionStatus>("status")? == .Cancelled
+            assert !stored.has("impact") && !stored.has("worker")
+        }
+        let before = std.json.encode(t.data)
+        assert !commit_test(mut t,.ClaimAgentAction,claim)?.read<bool>("has_action")?
+        assert std.json.encode(t.data) == before
+    }
+}

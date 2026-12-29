@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv fn override_series() -> Doc {
+    let q = field("blueprint_key","access.desk")
+    q.number("compatible_major_version",1)
+    q
+}
+
+priv fn rejected_catalog_change(s: Server,op: Operation,q: Doc,status: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,bsqlite.Error } {
+    let before = stored_text(s.path,"acme")?
+    let directory = stored_text(s.path,"_provider")?
+    let attempt = try order_actor(s,.Admin,"manager",op,q)
+    assert attempt is .Err(e) && e.status == status
+    assert stored_text(s.path,"acme")? == before && stored_text(s.path,"_provider")? == directory
+}
+
+test "removing a corrected tenant guard lifts the hold restriction only on new orders" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("catalog-guards")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let spec = item_spec(r#"{"type":"object","properties":{}}"#)
+        spec.put("cel_rules",field("transition_guard_expr",r#"to_state != "PENDING""#))
+        let base = test_owner(s,.ApplyBlueprint,spec)?.read<Doc>("blueprint")?
+        let directory = stored_text(s.path,"_provider")?
+        let q = override_series()
+        q.set("idempotency_key","guard")
+        q.put("cel_guard_extensions",field("transition_guard_expr",false))
+        rejected_catalog_change(s,.ApplyTenantBlueprintOverride,q,400)?
+        let guard = field("transition_guard_expr",r#"to_state != "HELD""#)
+        q.put("cel_guard_extensions",guard)
+        let saved = order_actor(s,.Admin,"manager",.ApplyTenantBlueprintOverride,q)?.read<Doc>("override")?
+        assert saved.read<Doc>("cel_guard_extensions")?.ordered() == guard.ordered()
+        let id = saved.require("id")?
+        let order = order_request([request_line("access.desk","desk")])
+        let accepted = test_owner(s,.CreateWorkItem,order)?.read<Doc>("work_item")?
+        let lines = accepted.read<Vec<OrderLine>>("order_items")?
+        assert lines.len() == 1 && lines[0].plan.pinned_override_id == id && lines[0].plan.pinned_override_version == 1
+        assert lines[0].plan.spec_digest == digest(accepted.read<Doc>("pinned_spec")?.ordered())
+
+        let remove = override_series()
+        remove.set("idempotency_key","remove")
+        remove.set("expected_override_id",id)
+        remove.number("expected_override_version",2)
+        rejected_catalog_change(s,.DeleteTenantBlueprintOverride,remove,409)?
+        remove.number("expected_override_version",1)
+        let deleted = order_actor(s,.Admin,"manager",.DeleteTenantBlueprintOverride,remove)?
+        rejected_catalog_change(s,.GetTenantBlueprintOverride,override_series(),404)?
+        assert test_owner(s,.ListTenantBlueprintOverrides,Doc {})?.read<Vec<Doc>>("overrides")?.is_empty()
+        let catalog = test_owner(s,.ResolveEffectiveCatalog,Doc {})?.read<Vec<Doc>>("effective_catalog_specs")?
+        assert catalog.len() == 1 && catalog[0].ordered() == base.ordered()
+
+        let next = test_owner(s,.CreateWorkItem,order)?.read<Doc>("work_item")?
+        assert !next.has("pinned_override_id")
+        let pending = investigation_move(next.require("id")?,next.num("version"),.Pending)
+        rejected_catalog_change(s,.TransitionWorkItem,pending,409)?
+        let hold = investigation_move(next.require("id")?,next.num("version"),.Held)
+        let _ = test_owner(s,.TransitionWorkItem,hold)?
+
+        q.set("idempotency_key","recreate")
+        q.put("cel_guard_extensions",field("ui_visibility_expr","true"))
+        let fresh = order_actor(s,.Admin,"manager",.ApplyTenantBlueprintOverride,q)?.read<Doc>("override")?
+        assert fresh.require("id")? != id && fresh.read<u64>("override_version")? == 1
+        let before = stored_text(s.path,"acme")?
+        let replay = order_actor(s,.Admin,"manager",.DeleteTenantBlueprintOverride,remove)?
+        assert replay.ordered() == deleted.ordered() && stored_text(s.path,"acme")? == before
+        remove.set("idempotency_key","stale")
+        rejected_catalog_change(s,.DeleteTenantBlueprintOverride,remove,409)?
+        let live = test_owner(s,.GetTenantBlueprintOverride,override_series())?.read<Doc>("override")?
+        assert live.ordered() == fresh.ordered()
+        let old = investigation_move(accepted.require("id")?,accepted.num("version"),.Held)
+        rejected_catalog_change(s,.TransitionWorkItem,old,409)?
+        let retained = order_storage(s)?.get("work_item",accepted.require("id")?)?
+        assert retained.ordered() == accepted.ordered() && stored_text(s.path,"_provider")? == directory
+    }
+}
+
+test "tenant work rules see their added fields and cannot override provider visibility" {
+    let t = trial_tx()
+    let provider = catalog_provider()
+    let edition = reviewed_release(mut provider,service_manifest()?)?.read<Doc>("blueprint")?
+    put_row(mut t.directory,"blueprint",edition.require("id")?,edition)
+    let team = commit_test(mut t,.UpsertTeam,routing_team("cold"))?.child("team").require("id")?
+    let q = override_series()
+    q.set("schema_subtype_patch_json",r#"{"properties":{"cooling":{"type":"boolean"}}}"#)
+    let rules = field("ui_visibility_expr",r#"tenant_id == "acme""#)
+    rules.set("priority_calc_expr",r#"fields["cooling"] ? 2 : 4"#)
+    rules.set("team_routing_expr",r#"priority == 2 ? "cold" : """#)
+    rules.set("transition_guard_expr",r#"!fields["cooling"] || to_state != "HELD""#)
+    q.put("cel_guard_extensions",rules)
+    replace_override(mut t,mut q)?
+    q.remove("schema_subtype_patch_json")
+    assert refused_command(mut t,.ApplyTenantBlueprintOverride,q,400)
+    t.who.role = .Client
+    assert commit_test(mut t,.ResolveEffectiveCatalog,Doc {})?.read<Vec<Doc>>("effective_catalog_specs")?.is_empty()
+    t.who.role = .Requester
+    let offers = commit_test(mut t,.ResolveEffectiveCatalog,Doc {})?.read<Vec<Doc>>("effective_catalog_specs")?
+    assert offers.len() == 1 && offers[0].read<Doc>("cel_guard_extensions")?.ordered() == rules.ordered()
+    let w = desk_order(mut t,r#"{"environment":"staging","cooling":true}"#)?
+    assert w.read<u64>("priority")? == 2 && w.require("assigned_team_id")? == team
+    t.who.role = .Operator
+    let hold = investigation_move(w.require("id")?,w.num("version"),.Held)
+    assert refused_command(mut t,.TransitionWorkItem,hold,409)
+}
+
+test "a new edition missing a tenant rule field waits for correction while accepted work keeps its guard" {
+    let t = trial_tx()
+    let original = item_spec(r#"{"type":"object","properties":{"cooling":{"type":"boolean"}}}"#)
+    let _ = install_desk(mut t,original)?
+    let q = override_series()
+    q.put("cel_guard_extensions",field("transition_guard_expr",r#"!fields["cooling"]"#))
+    replace_override(mut t,mut q)?
+    let accepted = desk_order(mut t,r#"{"cooling":true}"#)?
+    let update = item_spec(r#"{"type":"object","properties":{}}"#)
+    update.number("minor_version",1)
+    let latest = install_desk(mut t,update)?
+    let request = order_request([request_line(latest.require("id")?,"desk")])
+    assert refused_command(mut t,.CreateWorkItem,request,400)
+    assert commit_test(mut t,.ResolveEffectiveCatalog,Doc {})?.read<Vec<Doc>>("effective_catalog_specs")?.is_empty()
+    let current = commit_test(mut t,.GetTenantBlueprintOverride,override_series())?.read<Doc>("override")?
+    assert current.require("id")? == q.require("expected_override_id")? && current.num("override_version") == 1
+
+    q.put("cel_guard_extensions",field("transition_guard_expr","true"))
+    replace_override(mut t,mut q)?
+    let selected = commit_test(mut t,.CreateWorkItem,request)?.read<Doc>("work_item")?
+    assert selected.text("blueprint_id") == latest.text("id") && selected.read<u64>("pinned_override_version")? == 2
+    let hold = investigation_move(accepted.require("id")?,accepted.num("version"),.Held)
+    assert refused_command(mut t,.TransitionWorkItem,hold,409)
+    assert t.get("work_item",accepted.require("id")?)?.ordered() == accepted.ordered()
+}
