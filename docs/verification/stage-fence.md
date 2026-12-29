@@ -34,8 +34,8 @@ test "${#files[@]}" = 1
 exec {reader}< "$db"
 lsof -t -a -p "$$" -- "$db" | grep -Fx "$$"
 exec {reader}<&-
-if lsof -t -- "$db" >"$lab/holders"; then exit 1; else test "$?" = 1; fi
-test ! -s "$lab/holders"
+if holders=$(lsof -t -- "$db" 2>&1); then exit 1; else test "$?" = 1; fi
+test -z "$holders"
 backup="$lab/backup/latest.db"
 copy="$lab/restored/latest.db"
 test ! -e "$copy"
