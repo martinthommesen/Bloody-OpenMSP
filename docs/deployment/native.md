@@ -52,10 +52,15 @@ done
 printf '%s  SHA256SUMS\n' "$MANIFEST_SHA256" | sha256sum --check --strict -
 sha256sum --check --strict SHA256SUMS
 cat RELEASE.json
+```
+
+Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, check the command registry in the same shell.
+
+```bash
 env -i ./openmsp methods --json | jq -e 'any(.[]; .name == "CreateTenant" and .write)'
 ```
 
-Compare the source revision and library list with the intended deployment. Stop on a mismatch. A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. The stager checks the build host's Oslo time zone header. The calendar exercise below checks that the receiving host can actually load it.
+A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. The stager checks the build host's Oslo time zone header. The calendar exercise below checks that the receiving host can actually load it.
 
 ## Rehearse a closed-store restore
 
