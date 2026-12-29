@@ -13,6 +13,7 @@ This is a local, read-only exercise. Use generated identifiers only. Keep real e
   set -euo pipefail
   umask 077
   store=$(mktemp -d)
+  [[ $store == /* ]] || store="$PWD/$store"
   export OPENMSP_DB="$store/queue.db"
   trap 'rm -f "$OPENMSP_DB" && rmdir "$store"' EXIT
   OPENMSP_SECRET=$(./openmsp generate-key)

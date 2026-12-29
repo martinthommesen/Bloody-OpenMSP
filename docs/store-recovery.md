@@ -8,7 +8,7 @@ Use the [private local database](../README.md#try-a-private-local-database) for 
 
 1. Stop writers, including scheduled workers. Take a consistent SQLite backup using your backup tool. A file copy is safe only after all connections close and all journal files have been accounted for.
 2. While writers remain stopped, run `./openmsp verify-store` against the original. Require exit status zero. Retain the `snapshot_id` from the JSON result with a trusted off-host record of the backup, time and executable version. Protect that record against modification and deletion independently of the database.
-3. Check the restored copy in a separate private directory. Set `RESTORED_DB` to its path and `TRUSTED_ID` to the separately recorded snapshot ID. Use all 64 lowercase hexadecimal characters. Keep the original `OPENMSP_SECRET` in this shell. The examples below select the restored copy for this check only.
+3. Check the restored copy in a separate private directory. Set `RESTORED_DB` to the restored file's [absolute path](runtime.md#select-a-database) and `TRUSTED_ID` to the separately recorded snapshot ID. Use all 64 lowercase hexadecimal characters. Keep the original `OPENMSP_SECRET` in this shell. The examples below select the restored copy for this check only.
 
 In Bash, use a temporary environment assignment.
 
