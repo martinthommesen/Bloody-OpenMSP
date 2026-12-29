@@ -1,0 +1,91 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct OffboardingModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OffboardingAttempt { Omitted, Keep, Shred, QuotedTrue, QuotedFalse, Number, Null, Array, Object, Stale, LocalAdmin }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OffboardingState {
+    priv suspended: bool
+    priv accepted: Option<OffboardingAttempt> = .None
+    priv failed: Option<OffboardingAttempt> = .None
+}
+
+impl verify.Named<OffboardingAttempt> for OffboardingModel {
+    fn action_name(_m: Self,a: OffboardingAttempt) -> str { std.text.show(a) }
+}
+
+priv fn offboarding_input(a: OffboardingAttempt) -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("idempotency_key","leave")
+    q.number("expected_version",if a == .Stale { 2 } else { 1 })
+    let key = "shred_openbao_transit_kek"
+    match a {
+        .Omitted | .Stale | .LocalAdmin => {}
+        .Keep | .Shred => q.toggle(key,a == .Shred)
+        .QuotedTrue => q.set(key,"true")
+        .QuotedFalse => q.set(key,"false")
+        .Number => q.number(key,1)
+        .Null => q.fields.insert(key,.Null)
+        .Array => q.put<Vec<str>>(key,[])
+        .Object => q.put(key,Doc {})
+    }
+    q
+}
+
+priv fn offboarding_step(s: OffboardingState,a: OffboardingAttempt) -> OffboardingState fails { Fault } {
+    let t = provider_hierarchy()
+    let company = field("slug","acme")
+    company.set("display_name","Acme")
+    if s.suspended { company.set("status","SUSPENDED") }
+    let _ = commit_test(mut t,.CreateTenant,company)?
+    let west = parse(r#"{"slug":"west","display_name":"West"}"#)?
+    let other = commit_test(mut t,.CreateTenant,west)?.child("tenant")
+    let op = Operation.InitiateTenantOffboarding
+    let prior = if s.accepted is .Some(original) { commit_test(mut t,op,offboarding_input(original))? } else { Doc {} }
+    if a == .LocalAdmin { t.who = portal_identity(.Local) }
+    let expected: u64 = if a == .LocalAdmin { 403 }
+        else if s.accepted is .Some(original) { if a == original { 200 } else { 409 } }
+        else { match a { .Omitted | .Keep => 200, .Shred | .Stale => 409, _ => 400 } }
+    let q = offboarding_input(a)
+    if expected != 200 {
+        if !refused_command(mut t,op,q,expected) { fail conflict("offboarding rejection changed") }
+        return s
+    }
+    let before = std.json.encode(t.data)
+    let reply = commit_test(mut t,op,q)?
+    if s.accepted.is_some() && (prior.ordered() != reply.ordered() || before != std.json.encode(t.data)) {
+        fail conflict("offboarding replay changed")
+    }
+    let row = t.get("tenant","acme")?
+    if reply.text("status") != "OFFBOARDING" || row.text("status") != "OFFBOARDING" || row.num("version") != 2 ||
+        t.seq() != 3 || t.data.receipts.len() != 1 || other.ordered() != t.get("tenant","west")?.ordered() {
+        fail conflict("unexpected offboarding change")
+    }
+    OffboardingState { suspended:s.suspended,accepted:.Some(a) }
+}
+
+impl verify.Model<OffboardingState,OffboardingAttempt> for OffboardingModel {
+    fn init(_m: Self,mut out: Vec<OffboardingState>) {
+        out.push(OffboardingState { suspended:false })
+        out.push(OffboardingState { suspended:true })
+    }
+    fn actions(_m: Self,_s: OffboardingState,mut out: Vec<OffboardingAttempt>) {
+        for a in OffboardingAttempt.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: OffboardingState,a: OffboardingAttempt) -> Option<OffboardingState> {
+        .Some(offboarding_step(s,a) ?? OffboardingState { suspended:s.suspended,accepted:s.accepted,failed:.Some(a) })
+    }
+    fn check(_m: Self,s: OffboardingState,mut errors: Vec<verify.FailureId>) {
+        if s.failed.is_some() { errors.push(verify.FailureId.invariant("Offboarding",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: offboarding requires owner authority, a current version and a supported shredding choice" {
+    let spec = verify.spec<OffboardingModel,OffboardingState,OffboardingAttempt>(OffboardingModel {})
+    let run = spec.try_explore(.{ name:"Offboarding",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 6 && run.space.generated_edges() == 66
+}
