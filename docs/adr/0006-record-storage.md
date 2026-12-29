@@ -4,7 +4,7 @@ A responder can list a page of alarms for one incident, inspect one alarm and ac
 
 ## Decision
 
-Use the [same application rules](0004-command-orchestration.md) to assess a record-level PostgreSQL adapter against a frozen local fixture. Keep [v25](../architecture.md#storage-protection) as the store for the CLI, listener and workers until a successor meets the cutover criteria below. The [Linux exercise](../verification/postgres-runner.md#exercise-the-private-database) creates a private cluster. It accepts no production database or input store.
+Use the [same application rules](0004-command-orchestration.md) to assess a record-level PostgreSQL adapter against a frozen local fixture. Keep [v25](../architecture.md#storage-protection) as the store for application commands, the listener and workers until a successor meets the cutover criteria below. The [Linux exercise](../verification/postgres-runner.md#exercise-the-private-database) creates a private cluster. It accepts no production database or input store.
 
 The [comparison](../../tests/postgres/comparison.blood) passes equivalent authenticated principals, effective times and inputs to both paths. It checks replies, rejection status, journal positions, retries and [restored data](../verification/record-order.md). It starts at the command transaction. HTTP parsing, login and rendering retain their own tests.
 
@@ -47,6 +47,12 @@ The [schema](../../adapters/database/postgres/schema.sql) separates records from
 [Authenticated envelopes](../verification/records.md) bind content to a tenant, schema, family, record key and revision. The adapter derives opaque addresses and verifies a keyed binding for each selection member. A database operator can still observe collection names, equality of repeated identifiers, counts, positions, revisions, encoded lengths and access patterns. Keep credentials, private values and query parameters out of logs. An independent trusted checkpoint is necessary to detect rollback of an entire valid snapshot.
 
 Use the [local libpq client](../verification/postgres.md) on a trusted Linux host. It checks server identity on a private Unix socket, peer authentication, database, effective role, versions and transaction status. The [pinned Blood PostgreSQL package](https://github.com/anomalyco/blood/tree/f3fc22cb0beab5bef698feaf274a7d472deb61af/pkg/pg) has a wider SQL interface. This comparison uses libpq to enforce the server account during connection setup and to distinguish native command status from a lost commit. The server and client must use matching supported major versions. Remote connections remain closed under the [transport policy](../../SECURITY.md).
+
+## Stage a synthetic copy
+
+The [staging command](../verification/stage-cli.md) imports one frozen synthetic copy into an inactive test database. It takes the trusted source checkpoint separately. All owners, including companies known only to the directory, must pass readback in the same transaction. After a lost response, repeat the transfer with the same inputs. A saved header alone cannot confirm that the target still matches the source.
+
+Keep the application role subject to row security. It can verify every expected owner but cannot establish the absence of an unrelated tenant. After an unchanged replay, the [database owner checks the complete scope count](../verification/stage-owner.md) while both stores remain offline to writers. This separation avoids granting the application a way to enumerate all tenants.
 
 ## Conditions for cutover
 

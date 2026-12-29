@@ -48,6 +48,8 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Private PostgreSQL exercise](verification/postgres-runner.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore. |
 | [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
+| [Stage a test copy](verification/stage-cli.md) | Run the command against a private cluster and verify its inputs. |
+| [Staging receipt](verification/record-stage.md) | Check the result after a retry or lost response and [confirm the scope count as the owner](verification/stage-owner.md). |
 | [Record commands](verification/record-commands.md) | Check which commands can start, the selected company and the write lock requirement. |
 | [Detail selections](verification/record-detail-index.md) | Check the counts and order of display keys, site grants and topology facts. |
 | [Ticket detail](verification/record-work-detail.md) | Compare visibility, support access and timer projection for ID and display key reads. |

@@ -182,7 +182,7 @@ See [editor setup and debugging](editors.md) for optional VS Code tasks, languag
 
 The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
 
-The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable. The demo, CLI, listener and workers still use the local encrypted store.
+The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable. The demo, application commands, listener and workers use the local encrypted store. Only [`stage-records`](verification/stage-cli.md) copies a frozen synthetic store into a separate, inactive test database.
 
 To check the [record adapter](adr/0006-record-storage.md), also run the [private PostgreSQL exercise](verification/postgres-runner.md#exercise-the-private-database) on Linux. CI runs it separately. The default suite exercises the client protocol and builds the local fixture without starting the database server.
 

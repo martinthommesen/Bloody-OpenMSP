@@ -1,0 +1,107 @@
+namespace openmsp
+
+test "stage scope counts require a complete directory and cannot wrap" {
+    assert verified_transfer_scopes(1,1,.Some(0))? == 1
+    assert verified_transfer_scopes(3,3,.Some(1))? == 4
+    assert (try verified_transfer_scopes(0,0,.Some(0))) is .Err(e) && e.status == 409
+    assert (try verified_transfer_scopes(1,1,.None)) is .Err(e) && e.status == 409
+    assert (try verified_transfer_scopes(1,1,.Some(std.u64.MAX))) is .Err(e) && e.status == 409
+}
+
+@derive(Copy)
+priv struct RecordStageModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordStageCase {
+    priv stored: bool
+    priv listed: bool
+    priv installed: bool = false
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordStageAction {
+    Confirm, Conflict, Refuse, LostBeforeCommit, LostAfterCommit, MissingOwner, SurplusOwner, MissingDirectory
+}
+
+// The driver can report an uncertain outcome both with and without a
+// durable install. A retry observes the target independently.
+priv fn stage_case(s: RecordStageCase,a: RecordStageAction) -> RecordStageCase fails { Fault } {
+    let directory = fixture()
+    directory.tenant = "_provider"
+    let owners: Vec<str> = ["_provider"]
+    if s.stored {
+        let _ = directory.save("tenant","0",Doc {})
+        owners = ["0","_provider"]
+    }
+    if s.listed { let _ = directory.save("tenant","north",Doc {}) }
+    let empty = directory_only_companies(directory.data,owners)?
+    let expected = TransferHeader {
+        schema:RECORD_SCHEMA,owners:owners.clone(),
+        source:StoreInspection { format:FORMAT,snapshot_id:digest("stage"),partitions:owners.len() }
+    }
+    let previous: Option<TransferHeader> = if s.installed { .Some(expected.clone()) } else { .None }
+    let plan = transfer_plan(expected,previous)
+    let read = owners.len()
+    if a == .MissingOwner { read -= 1 }
+    if a == .SurplusOwner { read += 1 }
+    let extra: Option<u64> = if a == .MissingDirectory { .None } else { .Some(empty.len()) }
+    let count = try verified_transfer_scopes(owners.len(),read,extra)
+    let broken = RecordStageCase { stored:s.stored,listed:s.listed,broken:true }
+    if a is .MissingOwner | .SurplusOwner | .MissingDirectory {
+        if count is .Err(e) && e.status == 409 { return s }
+        return broken
+    }
+    let .Ok(scopes) = count else { return broken }
+    let outcome: Result<(),openmsp.postgres.Error> = match a {
+        .Confirm => .Ok(())
+        .Conflict => .Err(.Conflict)
+        .Refuse => .Err(.Failed)
+        .LostBeforeCommit | .LostAfterCommit => .Err(.Uncertain)
+        .MissingOwner | .SurplusOwner | .MissingDirectory => return broken
+    }
+    let answer = try confirmed_record_stage(expected.source.snapshot_id,plan,scopes,outcome)
+    let next = s
+    if a == .Confirm {
+        let .Ok(report) = answer else { return broken }
+        let total = owners.len() + (if s.listed { 1 } else { 0 })
+        if report.snapshot_id != expected.source.snapshot_id || report.reconciled != s.installed ||
+            report.verified_scopes != total { return broken }
+        next.installed = true
+    } else {
+        let .Err(e) = answer else { return broken }
+        if e.status != 503 { return broken }
+        let code = if a == .Conflict { "store_busy" } else if a == .Refuse { "store_unavailable" } else { "commit_unknown" }
+        if e.code != code { return broken }
+        if a == .LostAfterCommit { next.installed = true }
+    }
+    next
+}
+
+impl verify.Named<RecordStageAction> for RecordStageModel {
+    fn action_name(_m: Self,a: RecordStageAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordStageCase,RecordStageAction> for RecordStageModel {
+    fn init(_m: Self,mut out: Vec<RecordStageCase>) {
+        for stored in [false,true] {
+            for listed in [false,true] { out.push(RecordStageCase { stored,listed }) }
+        }
+    }
+    fn actions(_m: Self,_s: RecordStageCase,mut out: Vec<RecordStageAction>) {
+        for a in RecordStageAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: RecordStageCase,a: RecordStageAction) -> Option<RecordStageCase> {
+        .Some(stage_case(s,a) ?? RecordStageCase { stored:s.stored,listed:s.listed,broken:true })
+    }
+    fn check(_m: Self,s: RecordStageCase,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("RecordStage",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: staging reports verified scopes only after confirmed commit and reconciles an unchanged retry" {
+    let spec = verify.spec<RecordStageModel,RecordStageCase,RecordStageAction>(RecordStageModel {})
+    let run = spec.try_explore(.{ name:"RecordStage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 64
+}

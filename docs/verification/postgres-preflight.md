@@ -1,6 +1,6 @@
 # Check a local PostgreSQL session
 
-Use the [standalone check](../../adapters/database/postgres/client/preflight.blood) before loading synthetic data into a private qualification cluster. It verifies the peer, login and transaction on one connection. It leaves application tables, business records and service configuration untouched. The ordinary OpenMSP executable still uses the [local store](../architecture.md#storage-protection).
+Use the [standalone check](../../adapters/database/postgres/client/preflight.blood) before loading synthetic data into a private qualification cluster. It verifies the peer, login and transaction on one connection. It leaves application tables, business records and service configuration untouched. The OpenMSP service still uses the [local store](../architecture.md#storage-protection).
 
 ## Prepare the connection
 
@@ -20,7 +20,7 @@ timeout 60s ./bin/postgres-preflight /run/qualification postgres "$(id -un)"
 
 Accept only exit 0 and `PostgreSQL peer and read-only transaction verified.` Exit 2 indicates unsupported host, account or arguments. Exit 1 indicates a failed check or output error. Treat a timeout as unverified. The check prints no supplied values or server diagnostics.
 
-After the [client identity checks](postgres.md), the [session](../../adapters/database/postgres/client/session.blood) starts a serializable, read-only transaction. Two fixed queries each require exactly one row. They check the transaction mode, row security, listener, absence of tenant and directory scopes, and database role restrictions. The check reports success only after commit and close. A failed check discards the connection. A pass leaves schema readiness, emptiness and storage behavior unverified. Keep a successful connection separate from any decision to load data or switch stores.
+After the [client identity checks](postgres.md), the [session](../../adapters/database/postgres/client/session.blood) starts a serializable, read-only transaction. Two fixed queries each require exactly one row. They check the transaction mode, row security, listener, absence of tenant and directory scopes, and database role restrictions. The check reports success only after commit and close. A failed check discards the connection. A pass leaves schema readiness, emptiness and storage behavior unverified. A successful check confers no authority on a later connection. The [synthetic staging command](stage-cli.md) repeats the checks in the actual write transaction before selecting a scope. It requires read-only mode to be off.
 
 ## Verify the controls
 
@@ -31,4 +31,4 @@ blood test adapters/database/postgres/client/preflight_tests.blood --engine nati
 blood test adapters/database/postgres/client --engine native
 ```
 
-Require a nonempty exhaustive `Proved` verdict for `PostgresPreflight`. Twelve session replies, ten login replies and two transaction modes give 240 states and 5,520 transitions. The model checks that both modes retain serializable isolation, only the requested mode adds read-only access and only exact session and login rows pass. Linux tests also check missing sockets, an ambient PostgreSQL variable and fixed failure output. The model excludes OS account discovery, native execution, server behavior, durability and concurrency.
+Require a nonempty exhaustive `Proved` verdict for `PostgresPreflight`. Twelve session replies, ten login replies and two transaction modes give 240 states and 5,520 transitions. The model checks the serializable BEGIN for both modes. It requires exact session and login rows, including read-only mode on for inspection and off for staging. Linux tests also check missing sockets, an ambient PostgreSQL variable and fixed failure output. The model excludes OS account discovery, native execution, server behavior, durability and concurrency.
