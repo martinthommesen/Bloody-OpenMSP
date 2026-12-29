@@ -18,7 +18,7 @@ The [selector](../../domains/alarms/filter.blood), the alarm's index addresses a
 
 Four sets contain any one condition among `RAISED`, `UPDATED` and `CLEARED`. A missing or empty state list selects all three. Repeated and unknown names add no matches. A nonempty list of unknown names selects none.
 
-Each present link doubles the address count because the query can omit the link or name it exactly. An alarm therefore has four, eight or sixteen distinct addresses. Each address groups work, canonical resource and the selected state set before the adapter binds it to the tenant and index purpose.
+Each present link doubles the address count because the query can omit the link or name it exactly. An alarm therefore has four, eight or sixteen distinct addresses. Each address groups work, canonical resource and the selected state set. A storage adapter must also bind the address to the tenant and index purpose.
 
 The [command tests](../../tests/alarms/index.blood) also check validation order, paging across multiple alarms and refusal of unreadable stored conditions. [Generated cases](../../tests/alarms/index_text.blood) check separation of text containing delimiters and canonical ordering of state sets.
 
