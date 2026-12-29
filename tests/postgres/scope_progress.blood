@@ -1,11 +1,43 @@
 namespace openmsp
 
+priv fn trial_progress_rows(mut db: openmsp.postgres.Session) -> Vec<Vec<str>>
+    needs { openmsp.postgres.Pg } fails { openmsp.postgres.Error } {
+    openmsp.postgres.query(mut db,
+        c"SELECT ordinal::text,token,binding FROM work.transfer_progress ORDER BY ordinal LIMIT 6",[],3,6)?
+}
+
+// Check the actual ciphertext token and the exact scope order, including
+// the company that has no partition in the source.
+priv fn trial_progress_digest(stores: AlarmSessions) -> str
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    let header = openmsp.postgres.query(mut db,c"SELECT token,sealed FROM work.source_snapshot",[],2,1)?
+    assert header.len() == 1 && header[0][0] == digest(header[0][1])
+    let token = header[0][0]
+    let owners = ["","north","_provider","acme","west"]
+    let marks = trial_progress_rows(mut db)?
+    assert marks.len() == owners.len()
+    for i in 0..owners.len() {
+        let binding = transfer_progress_binding(stores.local.secret,token,i,owners[i])?
+        assert marks[i] == ["$i",token.clone(),binding]
+    }
+    digest(std.json.encode(marks))
+}
+
 // The first company's alarm and saved reply are present. Even valid
 // commands must wait for the entire source, including the last owner.
 priv fn refuse_partial_commands(mut db: openmsp.postgres.Session,secret: str,who: Principal,imported: Doc)
     needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,secret,"acme")?
     let before = alarm_record_digest(mut db)?
+    // Refusal must also precede changing the transaction's selected company.
+    selected_company(mut db,secret,"north")?
+    let original = alarm_record_digest(mut db)?
+    assert original != before
     let read = imported.only("tenant_id alarm_id")
     let claim = imported.clone()
     claim.toggle("acknowledged",true)
@@ -18,11 +50,16 @@ priv fn refuse_partial_commands(mut db: openmsp.postgres.Session,secret: str,who
             Fault { status,message,.. } if status == 409 && message == "missing or invalid transfer completion" => true
             _ => ?
         }
-        assert refused && alarm_record_digest(mut db)? == before
+        assert refused && alarm_record_digest(mut db)? == original
     }
+    selected_company(mut db,secret,"acme")?
+    assert alarm_record_digest(mut db)? == before
 }
 
-priv fn partial_transfer_trial(stores: AlarmSessions,expected: str,who: Principal,imported: Doc)
+@derive(Copy)
+priv enum TransferStop { BeforeWest, InvalidEnd }
+
+priv fn partial_transfer_trial(stores: AlarmSessions,expected: str,who: Principal,imported: Doc,stop: TransferStop)
     needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
     let secret = stores.local.secret
@@ -33,13 +70,103 @@ priv fn partial_transfer_trial(stores: AlarmSessions,expected: str,who: Principa
     openmsp.postgres.start(mut db)?
     let plan = begin_transfer(mut db,secret,source.report,source.owners)?
     assert plan == .Install && source.owners == ["_provider","acme","west"]
-    transfer_owner(mut db,secret,plan,"north",Partition {})?
-    for id in ["_provider","acme"] {
-        let item = next_source_partition(mut source)? ?? fail missing(id)
-        let SourcePartition { owner,data,.. } = move item
-        assert owner == id
-        transfer_owner(mut db,secret,plan,owner,move data)?
+    let count = match stop {
+        .BeforeWest => {
+            let token = read_transfer_token(mut db)?
+            transfer_owner(mut db,secret,plan,"north",Partition {})?
+            append_transfer_progress(mut db,secret,token,1,"north")?
+            for (ordinal,id) in [(2u64,"_provider"),(3u64,"acme")] {
+                let item = next_source_partition(mut source)? ?? fail missing(id)
+                let SourcePartition { owner,data,.. } = move item
+                assert owner == id
+                transfer_owner(mut db,secret,plan,owner,move data)?
+                append_transfer_progress(mut db,secret,token,ordinal,owner)?
+            }
+            3u64
+        }
+        .InvalidEnd => {
+            // Change only the running digest input. Every owner still passes
+            // its readback before the verified reader refuses its final seal.
+            source.parts[0] = "different format"
+            let rejected = try {
+                let _ = transfer_source(mut db,mut source,plan)?
+                false
+            } catch {
+                Fault { status,message,.. } if status == 409 && message == "source changed during the verified read" => true
+                _ => ?
+            }
+            assert rejected
+            4u64
+        }
     }
-    refuse_partial_commands(mut db,secret,who,imported)?
+    for copied in [false,true] {
+        if copied {
+            // A genuine company binding at zero cannot stand in for EOF.
+            let rows = openmsp.postgres.query(mut db,
+                c"INSERT INTO work.transfer_progress (ordinal,token,binding) SELECT 0,token,binding FROM work.transfer_progress WHERE ordinal=3 RETURNING ordinal::text",
+                [],1,1)?
+            assert rows.len() == 1 && rows[0][0] == "0"
+        }
+        let before = trial_progress_rows(mut db)?
+        assert before.len() == count + (if copied { 1u64 } else { 0u64 })
+        refuse_partial_commands(mut db,secret,who,imported)?
+        let refused = try {
+            let _ = begin_transfer(mut db,secret,source.report,source.owners)?
+            false
+        } catch {
+            Fault { status,message,.. } if status == 409 && message == "missing or invalid transfer completion" => true
+            _ => ?
+        }
+        assert refused && trial_progress_rows(mut db)? == before
+    }
     // Closing the transaction must leave the next trial an empty database.
+}
+
+@derive(Copy,Eq,std.Enum)
+priv enum ProgressProbe { Negative, Duplicate, WrongToken, BadBinding, Surplus }
+
+// Each failed statement poisons its transaction. The final insert is
+// legal SQL but must fail reconciliation against the frozen source.
+priv fn refuse_invalid_progress(stores: AlarmSessions,expected: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let before = trial_progress_digest(stores)?
+    for probe in ProgressProbe.values() {
+        let db = openmsp.postgres.connect(stores.config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        let token = read_transfer_token(mut db)?
+        let binding = transfer_progress_binding(secret,token,5,"extra")?
+        let args: Vec<str> = match probe {
+            .Negative => ["-1",token,binding]
+            .Duplicate => ["0",token,binding]
+            .WrongToken => ["5",digest("other source"),binding]
+            .BadBinding => ["5",token,std.text.repeat("A",64)]
+            .Surplus => ["5",token,binding]
+        }
+        let inserted = try openmsp.postgres.query(mut db,
+            c"INSERT INTO work.transfer_progress (ordinal,token,binding) VALUES ($1::bigint,$2,$3) RETURNING ordinal::text",
+            args.view_of(),1,1)
+        if probe != .Surplus {
+            assert inserted is .Err(.Failed)
+            continue
+        }
+        assert inserted is .Ok(rows) && rows.len() == 1 && rows[0][0] == "5"
+        let source = open_verified_source(stores.local.path,secret,expected)?
+        defer close_verified_source(move source)
+        let plan = begin_transfer(mut db,secret,source.report,source.owners)?
+        assert plan == .Reconcile
+        let provisional = trial_progress_rows(mut db)?
+        assert provisional.len() == 6
+        let refused = try {
+            let _ = transfer_source(mut db,mut source,plan)?
+            false
+        } catch {
+            Fault { status,message,.. } if status == 409 && message == "unexpected transfer progress count" => true
+            _ => ?
+        }
+        assert refused && trial_progress_rows(mut db)? == provisional
+    }
+    assert trial_progress_digest(stores)? == before
 }
