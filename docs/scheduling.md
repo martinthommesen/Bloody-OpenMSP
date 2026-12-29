@@ -19,6 +19,7 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 
 | Area | Behavior |
 | --- | --- |
+| Time zone | Rotations and calendars accept `UTC` or an available IANA name such as `Europe/Oslo`. Saving removes surrounding ASCII whitespace. |
 | Rotation | Enter one responder ID per line in shift order. Additional layers provide parallel coverage. Handoff hours use the rotation's IANA zone. Daily boundaries follow local clock changes. One-off date and time fields use UTC. |
 | Override | An override starts at the selected instant and excludes the end. The latest applicable entry wins. The schedule revision changes on addition or removal. |
 | Escalation | The first remaining step runs immediately. Later steps wait up to a day. Choose a named responder, the team lead or a rotation on the same team. Active pages pin the policy they used. |

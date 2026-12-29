@@ -1,0 +1,152 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkProjectionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WorkVisit { List, Snapshot, Open, Mine, Unassigned, Closed, PriorityOne, InvalidSort }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkProjectionCase {
+    priv role: Role
+    priv visit: WorkVisit = .List
+}
+
+priv fn work_view_fixture(role: Role) -> Tx {
+    let t = trial_tx()
+    // Deliberately different from both ID and priority order.
+    for id in ["g","a","d","f","c","e","b"] {
+        let row = field("kind","TROUBLE_TICKET")
+        row.set("lifecycle_state",if id == "d" { "RESOLVED" } else { "OPEN" })
+        row.set("requester_pseudonym_id",if id == "e" { "ben" } else { "ada" })
+        row.set("visibility",if id == "g" { "MSP_INTERNAL" } else if id == "f" { "TENANT_INTERNAL" } else { "PUBLIC_REQUESTER" })
+        if id != "b" && id != "e" { row.set("assignee_pseudonym_id",if id == "c" || id == "g" { "ben" } else { "ada" }) }
+        row.number("priority",if id == "a" || id == "f" { 2 } else { 1 })
+        let _ = t.save("work_item",id,row)
+    }
+    let _ = t.save("work_item_link","a",field("source","a"))
+    t.who.role = role
+    t
+}
+
+priv fn check_work_set(mut t: Tx,snapshot: bool) -> bool fails { Fault } {
+    let allowed: Vec<str> = match t.who.role {
+        .Admin => ["a","b","c","d","e","f","g"]
+        .Client => ["a","b","c","d","e","f"]
+        .Requester => ["a","b","c","d"]
+        _ => return false
+    }
+    let ids: Vec<str> = []
+    for key in t.data.rows.keys_view() {
+        let id = key.strip_prefix("work_item/") ?? continue
+        if allowed.contains(id) { ids.push(id.clone()) }
+    }
+    let result = if snapshot {
+        commit_test(mut t,.BootstrapSyncSnapshot,field<Vec<str>>("subscribed_collections",["WORK_ITEMS"]))?
+    } else { commit_test(mut t,.ListWorkItems,Doc {})? }
+    let rows = result.read<Vec<Doc>>("work_items")?
+    if result.has("totals") || ids.len() != allowed.len() || rows.len() != ids.len() { return false }
+    for i in 0..rows.len() {
+        if rows[i].ordered() != t.get("work_item",ids[i])?.ordered() { return false }
+    }
+    if !snapshot { return result.child("page").read<u64>("total_count")? == ids.len() }
+    let cursors = result.read<Vec<SyncCursor>>("cursors")?
+    if cursors.len() != 1 || cursors[0].collection != .WorkItems { return false }
+    if t.who.role == .Admin { cursors[0].visible_work_ids.is_empty() }
+    else { cursors[0].visible_work_ids == ids }
+}
+
+priv fn check_work_tab(mut t: Tx,visit: WorkVisit) -> bool fails { Fault } {
+    let open: Vec<str> = ["b","c"]
+    let mine: Vec<str> = []
+    let unassigned: Vec<str> = ["b"]
+    let closed: Vec<str> = ["d"]
+    if t.who.role != .Requester { open.push("e"); unassigned.push("e") }
+    if t.who.role == .Admin { open.push("g") }
+    if visit != .PriorityOne {
+        open.push("a")
+        mine.push("a")
+        if t.who.role != .Requester { open.push("f"); mine.push("f") }
+    }
+    let (tab,expected) = match visit {
+        .Open | .PriorityOne => ("open",open.clone())
+        .Mine => ("mine",mine.clone())
+        .Unassigned => ("unassigned",unassigned.clone())
+        .Closed => ("closed",closed)
+        _ => return false
+    }
+    let q = field("queue",tab)
+    if visit == .PriorityOne { q.number("priority",1) }
+    let size = if visit == .Open { 2u64 } else { 25u64 }
+    let page_request = field("page_size",size)
+    let offset = 0u64
+    while true {
+        q.put("page",page_request)
+        let result = commit_test(mut t,.ListWorkItems,q)?
+        let totals = result.read<Totals>("totals")?
+        if totals.open != open.len() || totals.mine != mine.len() || totals.unassigned != unassigned.len() ||
+            totals.closed != 1 { return false }
+        let page = result.read<Doc>("page")?
+        if page.read<u64>("total_count")? != expected.len() { return false }
+        let rows = result.read<Vec<Doc>>("work_items")?
+        let ids = rows.map { row => row.text("id") }
+        let end = std.num.min(offset+size,expected.len())
+        if ids != expected.slice(offset,end) { return false }
+        if end < expected.len() {
+            let next = page.require("next_page_token")?
+            if next != "$end" { return false }
+            page_request.set("page_token",next)
+        } else {
+            if page.has("next_page_token") { return false }
+            if visit != .Open || offset == end { break }
+            page_request.remove("page_token")
+            page_request.number("offset",end)
+        }
+        offset = end
+    }
+    true
+}
+
+priv fn check_work_view(s: WorkProjectionCase) -> bool fails { Fault } {
+    let t = work_view_fixture(s.role)
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let valid = match s.visit {
+        .List | .Snapshot => check_work_set(mut t,s.visit == .Snapshot)?
+        .InvalidSort => {
+            let q = field("queue","open")
+            q.set("sort","unknown")
+            refused_command(mut t,.ListWorkItems,q,400) && check_work_set(mut t,false)?
+        }
+        _ => check_work_tab(mut t,s.visit)?
+    }
+    valid && before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+impl verify.Named<WorkVisit> for WorkProjectionModel {
+    fn action_name(_m: Self,a: WorkVisit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<WorkProjectionCase,WorkVisit> for WorkProjectionModel {
+    fn init(_m: Self,mut out: Vec<WorkProjectionCase>) {
+        for role in [Role.Admin,.Client,.Requester] { out.push(WorkProjectionCase { role }) }
+    }
+    fn actions(_m: Self,_s: WorkProjectionCase,mut out: Vec<WorkVisit>) {
+        for visit in WorkVisit.values() { out.push(visit) }
+    }
+    fn step(_m: Self,s: WorkProjectionCase,a: WorkVisit) -> Option<WorkProjectionCase> {
+        .Some(WorkProjectionCase { role:s.role,visit:a })
+    }
+    fn check(_m: Self,s: WorkProjectionCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_work_view(s) ?? false) {
+            errors.push(verify.FailureId.invariant("Work visibility and order",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: work lists, queues and snapshots preserve visibility, ordering and read-only state" {
+    let spec = verify.spec<WorkProjectionModel,WorkProjectionCase,WorkVisit>(WorkProjectionModel {})
+    let run = spec.try_explore(.{ name:"Work projections",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}
