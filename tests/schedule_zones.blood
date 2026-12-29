@@ -1,0 +1,222 @@
+namespace openmsp
+
+priv fn zone_schedule(team: str) -> Doc fails { Fault } {
+    let q = parse(r#"{"name":"Desk","layers":[{"participant_pseudonym_ids":["lee"],"rotation_interval_hours":24,"effective_from":"2026-01-01T00:00:00Z"}]}"#)?
+    q.set("team_id",team)
+    q
+}
+
+test "a calendar saved with padding can be reopened, retried and edited without resupplying its zone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("calendar-zone")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let q = field("name","Desk")
+        q.set("iana_timezone","\tUTC ")
+        q.set("idempotency_key","hours")
+        let result = test_owner(s,.UpsertBusinessCalendar,q)?
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        assert test_owner(reopened,.UpsertBusinessCalendar,q)?.ordered() == result.ordered()
+        let row = result.child("calendar")
+        assert row.text("iana_timezone") == "UTC"
+        q.set("iana_timezone","UTC")
+        assert (try test_owner(reopened,.UpsertBusinessCalendar,q)) is .Err(err) && err.status == 409
+        let edit = field("calendar_id",row.require("id")?)
+        edit.number("expected_version",1)
+        edit.set("name","New desk")
+        let renamed = test_owner(reopened,.UpsertBusinessCalendar,edit)?.child("calendar")
+        assert renamed.text("iana_timezone") == "UTC" && renamed.num("version") == 2
+    }
+}
+
+// Reproduce a stored spelling without passing it through the current write handler.
+priv fn stored_utc_calendar(mut t: Tx) -> Doc {
+    t.op = .UpsertBusinessCalendar
+    let row = field("name","Desk")
+    row.set("iana_timezone"," UTC\t")
+    t.add("calendar",row)
+}
+
+priv fn check_calendar_rename(repeat_zone: bool) needs { std.test.Asserts } fails { Fault } {
+    let t = trial_tx()
+    let original = stored_utc_calendar(mut t)
+    let id = original.require("id")?
+    let target = service_target(mut t,"Desk",60,id)?
+    let ticket = service_ticket(mut t,target.require("id")?)?
+    let work = t.get("work_item",ticket.require("id")?)?
+    let timers = work.items("sla_timers")
+    assert timers.len() == 1 && timers[0].flag("clock_running")
+    let timeline = t.all("timeline").len()
+    let start = t.data.journal.len()
+    let directory = std.json.encode(t.directory)
+    let edit = field("calendar_id",id)
+    edit.number("expected_version",original.read<u64>("version")?)
+    edit.set("name","Renamed")
+    edit.set("idempotency_key","rename")
+    if repeat_zone { edit.set("iana_timezone",original.text("iana_timezone")) }
+    let result = commit_test(mut t,.UpsertBusinessCalendar,edit)?.child("calendar")
+    assert result.text("name") == "Renamed" && result.num("version") == 2
+    assert result.text("iana_timezone") == "UTC" && result.ordered() == t.get("calendar",id)?.ordered()
+    let after = t.get("work_item",ticket.require("id")?)?
+    assert after.num("version") == work.num("version") && after.ordered() == work.ordered()
+    assert t.all("timeline").len() == timeline && std.json.encode(t.directory) == directory
+    assert t.data.journal.len() == start+1
+    let change = t.data.journal[start].change
+    assert change.collection == "calendar" && change.entity_id == id && !change.deleted
+}
+
+test "repeating a stored padded zone on rename leaves the running ticket untouched" {
+    check_calendar_rename(true)?
+}
+
+test "omitting a stored padded zone on rename saves its validated name" {
+    check_calendar_rename(false)?
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CalendarEdit { ImplicitHours, Reformat, RepeatedDay, Start, Holiday, Zone }
+
+priv fn calendar_rename_form(mut t: Tx,edit: CalendarEdit) -> (Doc,Doc) fails { Fault } {
+    monday(mut t)?
+    let q = field("name","Desk")
+    q.set("iana_timezone","UTC")
+    if edit != .ImplicitHours {
+        let hours = if edit == .RepeatedDay {
+            r#"[{"days":[1,1,2],"start":"08:00","end":"09:00"},{"days":[1],"start":"08:30","end":"09:30"}]"#
+        } else { r#"[ { "days": [2, 1], "end": "09:00", "start": "08:00" } ]"# }
+        q.set("weekly_windows_json",hours)
+        q.put<Vec<str>>("holiday_iso_dates",[])
+    }
+    let original = commit_test(mut t,.UpsertBusinessCalendar,q)?.child("calendar")
+    let target = service_target(mut t,"Desk",60,original.require("id")?)?
+    let ticket = service_ticket(mut t,target.require("id")?)?
+    let form = plan_fields(.Calendars,original)?
+    form.set("action","save_calendar")
+    form.set("name","Renamed")
+    (form,t.get("work_item",ticket.require("id")?)?)
+}
+
+priv fn check_editor_rename(change: CalendarEdit) needs { std.test.Asserts } fails { Fault } {
+    let t = trial_tx()
+    let (form,work) = calendar_rename_form(mut t,change)?
+    let edit = plan_command(t.who,form)?
+    let id = edit.input.require("calendar_id")?
+    let old = t.get("calendar",id)?
+    assert edit.operation == .UpsertBusinessCalendar
+    assert old.text("weekly_windows_json") != edit.input.text("weekly_windows_json")
+    assert edit.input.read<Vec<str>>("holiday_iso_dates")?.is_empty()
+    let start = t.data.journal.len()
+    let events = t.all("timeline").len()
+    t.now += 60
+    let result = commit_test(mut t,edit.operation,edit.input)?.child("calendar")
+    assert result.text("name") == "Renamed" && result.num("version") == 2
+    let after = t.get("work_item",work.require("id")?)?
+    assert after.num("version") == work.num("version") && after.ordered() == work.ordered()
+    assert t.all("timeline").len() == events && t.data.journal.len() == start+1
+    assert t.data.journal[start].change.collection == "calendar" && t.data.journal[start].change.entity_id == id
+    if change == .RepeatedDay {
+        let from = t.now-60
+        for row in [old,result] {
+            let counted = elapsed(calendar(t,row)?,from,from+7200,5400)
+            assert counted.used == 5400 && counted.until == from+5400
+        }
+    }
+}
+
+test "renaming an API calendar in the editor preserves a running ticket when all hours are implicit" {
+    check_editor_rename(.ImplicitHours)?
+}
+
+test "renaming a calendar in the editor preserves a running ticket when it reformats weekly hours" {
+    check_editor_rename(.Reformat)?
+}
+
+test "weekday checkboxes collapse a repeated day without revising the ticket or losing overlapping hours" {
+    check_editor_rename(.RepeatedDay)?
+}
+
+test "a named rotation survives reopen and a rejected time zone change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rotation-zone")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team")
+        let q = zone_schedule(team.require("id")?)?
+        q.set("iana_timezone"," Europe/Oslo\t")
+        q.set("idempotency_key","rotation")
+        let result = test_owner(s,.UpsertOnCallSchedule,q)?
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        assert test_owner(reopened,.UpsertOnCallSchedule,q)?.ordered() == result.ordered()
+        let row = result.child("schedule")
+        assert row.text("iana_timezone") == "Europe/Oslo"
+        q.set("schedule_id",row.require("id")?)
+        q.number("expected_version",1)
+        q.set("iana_timezone","Missing/Zone")
+        q.set("idempotency_key","edit")
+        q.set("tenant_id","acme")
+        for caller in [scheduling_actor(.Operator),scheduling_actor(.Foreign)] {
+            let refused = try run_command(reopened.path,reopened.secret,caller,.UpsertOnCallSchedule,q)
+            assert refused is .Err(err) && err.status == 403
+        }
+        assert (try test_owner(reopened,.UpsertOnCallSchedule,q)) is .Err(err) && err.status == 400
+        let rows = test_owner(reopened,.ListOnCallSchedules,Doc {})?.items("schedules")
+        assert rows.len() == 1 && rows[0].ordered() == row.ordered()
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        let current = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert current.len() == 1 && current[0].text("primary_responder_pseudonym_id") == "lee"
+        assert current[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        q.set("iana_timezone","UTC")
+        let edited = test_owner(reopened,.UpsertOnCallSchedule,q)?.child("schedule")
+        assert edited.text("iana_timezone") == "UTC" && edited.num("version") == 2
+    }
+}
+
+test "stored local, peer and historical clocks use the validated names without changing the records" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let schedule = zone_schedule("team")?
+        schedule.set("iana_timezone"," UTC\t")
+        let _ = t.add("schedule",schedule)
+        let _ = t.add("calendar",field("iana_timezone","\tEurope/Oslo"))
+        let peer = trial_tx()
+        peer.tenant = "child"
+        let _ = peer.add("calendar",field("iana_timezone","America/New_York\t"))
+        let clocks = field("original",field("iana_timezone","\tAntarctica/Troll "))
+        clocks.put("unavailable",field("iana_timezone","Missing/Zone"))
+        let _ = peer.add("agreement_revision",field("calendars",clocks))
+        t.peers.insert("child",peer.data)
+        let local = std.json.encode(t.data)
+        let peers = std.json.encode(t.peers)
+        load_zones(mut t,Doc {})?
+        assert t.zones.contains("Europe/Oslo") && t.zones.contains("America/New_York") && t.zones.contains("Antarctica/Troll")
+        assert !t.zones.contains("Missing/Zone")
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        let pinned = calendar(t,clocks.read<Doc>("original")?)?
+        assert pinned.zone.offset_at(query.time("at_time")?.to_i64()).offset_secs == 7200
+        let unavailable = clocks.read<Doc>("unavailable")?
+        assert (try calendar(t,unavailable)) is .Err(err) && err.status == 400
+        let current = commit_test(mut t,.ResolveCurrentOnCall,query)?.items("responders")
+        assert current.len() == 1 && current[0].time("shift_ends_at")? == query.time("at_time")? + 12*3600
+        assert std.json.encode(t.data) == local && std.json.encode(t.peers) == peers
+        let _ = t.add("calendar",field("iana_timezone"," \t"))
+        assert (try load_zones(mut t,Doc {})) is .Err(err) && err.status == 400
+    }
+}
+
+test "loading zones borrows schedule details and unrelated peer records" {
+    provide { std.sys.MemFs } {
+        let t = trial_tx()
+        let text = std.text.repeat("x",65536)
+        let schedule = field("iana_timezone","UTC")
+        schedule.set("name",text)
+        t.data.rows.insert("schedule/desk",schedule)
+        let peer = Partition {}
+        peer.rows.insert("work_item/issue",field("description_tokenized_md",text))
+        t.peers.insert("child",peer)
+        let start = std.perf.heap_bytes()
+        load_zones(mut t,Doc {})?
+        assert std.perf.heap_bytes() - start < text.len()
+    }
+}
