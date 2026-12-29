@@ -1,6 +1,8 @@
 # Check detail selections after a PostgreSQL transfer
 
-Use a fresh, empty [qualification schema](../../adapters/database/postgres/schema.sql) and a verified synthetic v25 source. Keep earlier databases intact. The membership constraint accepts the following five detail families in addition to alarms and subscriptions. It leaves the application role, row policies and update privileges unchanged.
+Use a fresh, empty [qualification schema](../../adapters/database/postgres/schema.sql) and a verified synthetic v25 source. Keep earlier databases intact. The `work.members` table accepts eight families. Alarms, subscriptions and assets account for three. The five detail families below give six kinds of selection because assertions have separate groups for node observations and outgoing relationships.
+
+The `openmsp` role can read and insert memberships only for the selected tenant. It can update only the `revision` and `sealed` columns on that tenant’s `alarm`, `position`, `delivery` and `fact_count` rows in `work.records`.
 
 ## Compare candidates with the source
 
@@ -11,7 +13,7 @@ blood test tests/postgres/detail_index.blood --engine native
 blood test tests/state/record_detail_index.blood --engine native
 ```
 
-The [index](../../adapters/database/postgres/detail_index.blood) groups rows within one owner. Each selection uses an encoded pair of family and key. Alarm filters use three fields and the hub list uses a fixed name. The database sees an opaque selection ID, the member family and the position. It can observe group sizes.
+The [index](../../adapters/database/postgres/detail_index.blood) groups rows within one owner. Each detail selection uses an encoded pair of family and key. Alarm filters use three fields, [site asset selections](../../adapters/database/postgres/asset_selection.blood) use four and the hub list uses a fixed name. The database sees an opaque selection ID, the member family and the position. It can observe group sizes.
 
 | Family | Key | Limit per owner and key |
 | --- | --- | --- |
@@ -26,9 +28,9 @@ Keep the [v25 lookup rules](../../kernel/indexed_reads.blood). Resolve an exact 
 
 ## Verify and recover
 
-Run the [private database comparison](postgres-runner.md#exercise-the-private-database) to exercise [import](../../adapters/database/postgres/bootstrap.blood) and [readback](record-order.md). Import seals a count for each populated detail selection and binds every position to its owner, selection and row. A key with no candidates has no detail selection. The [hub count](record-members.md) remains mandatory even when zero.
+Run the [private database comparison](postgres-runner.md#exercise-the-private-database) to exercise [import](../../adapters/database/postgres/bootstrap.blood) and [readback](record-order.md). Import seals a count for each populated detail selection and binds every position to its owner, selection and row. A key with no candidates has no detail selection. The [hub count](record-members.md) and [both asset counts for each site](record-asset-selection.md) remain mandatory even when zero.
 
-The [verifier](../../adapters/database/postgres/verify_members.blood) derives the selections again from the restored rows. Require exact physical totals, authenticated counts and complete documents in source order. On a missing, substituted or surplus member, an invalid key or a list over its limit, abandon the transaction. Correct the synthetic source or use a fresh target and repeat the complete transfer. Never truncate a selection to qualify it.
+The [verifier](../../adapters/database/postgres/verify_members.blood) derives the selections again from the restored rows. Require exact physical totals, authenticated counts and complete documents. Check detail candidates in source order and site assets in asset ID order. On a missing, substituted or surplus member, an invalid key or a list over its limit, abandon the transaction. Correct the synthetic source or use a fresh target and repeat the complete transfer. Never truncate a selection to qualify it.
 
 The [model](../../tests/state/record_detail_index.blood) requires a nonempty exhaustive `Proved` result over 48 states and 384 transitions. Each of the six selections starts with one candidate and an unrelated row. Every state can retry with one candidate, a repeated or different key, a missing, blank, padded or non-text field, or a foreign owner. The production grouping must preserve the exact ordinals on success, reject invalid or ambiguous input and leave the partition unchanged.
 
