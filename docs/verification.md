@@ -72,6 +72,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Assertion history](verification/record-assertion-history.md) | Check node and outgoing observations in the original journal order before reversing and paging. |
 | [Assertion counts](verification/record-fact-counts.md) | Advance ordered subject histories without changing unrelated selections. |
 | [Observation trial](verification/record-assertion-ingest.md) | Compare projections, retries and rollback after a late refusal. |
+| [Inventory recovery](verification/inventory-recovery.md) | Install 3,000 resources and 6,000 dependencies, then check every node and history after restart and restore. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
 | [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |

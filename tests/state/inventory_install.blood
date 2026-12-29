@@ -1,0 +1,114 @@
+namespace openmsp
+
+priv struct InventoryInstallModel {
+    priv seed: InventoryWitness
+    priv saved: InventoryWitness
+    priv written: Doc
+    priv repeated: Doc
+    priv rejected: Fault
+}
+
+// Capture the command and receipt independently before perturbing either.
+priv fn inventory_example() -> InventoryInstallModel needs { std.test.Asserts } fails { Fault } {
+    let t = trial_tx()
+    let binding = field("connector_binding_id",assertion_connector(mut t,false)?)
+    binding.number("connector_binding_version",1)
+    t.who = record_worker("collector")
+    let original = observation_request(binding,"initial",[evidence_node("sid:seed","RESOURCE")])
+    let first = commit_test(mut t,.IngestAssertions,original)?
+    let seed = InventoryWitness { position:inventory_source_position(t,1),reply:first }
+    let request = inventory_request(binding,0)?
+    let written = commit_test(mut t,.IngestAssertions,request)?
+    let identity = request_identity(t,request,"")? ?? fail missing("batch key")
+    let receipt = checked_receipt(t,identity)? ?? fail missing("batch receipt")
+    let saved = InventoryWitness { position:inventory_source_position(t,2),reply:receipt.result.clone() }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let repeated = commit_test(mut t,.IngestAssertions,request)?
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    let changed = inventory_conflict(original,request)?
+    let .Err(rejected) = try commit_test(mut t,.IngestAssertions,changed) else { fail conflict("expected key conflict") }
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    assert verify_journal(t).flag("chain_intact")
+    InventoryInstallModel { seed,saved,written,repeated,rejected }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryEvidenceEdit {
+    Exact, Sequence, Rows, Generation, Receipts, Head, First, Accepted, Latest, Epoch, Consistency, Seal, OldReply, OtherConflict
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct InventoryInstallCase {
+    priv attempt: InventoryAttempt = .Commit
+    priv edit: InventoryEvidenceEdit = .Exact
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum InventoryInstallAction { Attempt(InventoryAttempt), Edit(InventoryEvidenceEdit) }
+
+priv fn inventory_model_accepts(m: InventoryInstallModel,s: InventoryInstallCase) -> bool fails { Fault } {
+    let prior = if s.attempt == .Commit { m.seed.clone() } else { m.saved.clone() }
+    let after = m.saved.clone()
+    let result: Result<Doc,Fault> = match s.attempt {
+        .Commit => .Ok(m.written.clone())
+        .Replay => .Ok(m.repeated.clone())
+        .Changed => .Err(m.rejected.clone())
+    }
+    match s.edit {
+        .Exact => {}
+        .Sequence => after.position.sequence -= 1
+        .Rows => after.position.rows -= 1
+        .Generation => after.position.generation += 1
+        .Receipts => after.position.receipts += 1
+        .Head => after.position.head = m.seed.position.head.clone()
+        .First => after.position.first = digest("unrelated first entry")
+        .Accepted => after.reply.number("accepted_count",299)
+        .Latest => after.reply.number("latest_jetstream_seq",m.seed.position.sequence)
+        .Epoch | .Consistency => {
+            let place = after.reply.read<Doc>("consistency")?
+            if s.edit == .Epoch { place.set("store_epoch_id",digest("other")) }
+            else { place.number("jetstream_seq",m.seed.position.sequence) }
+            after.reply.put("consistency",place)
+        }
+        .Seal => after.reply.remove("audit_seal")
+        .OldReply => result = .Ok(m.seed.reply.clone())
+        .OtherConflict => result = .Err(conflict("unrelated conflict"))
+    }
+    if s.attempt == .Commit && (s.edit is .Accepted | .Latest | .Epoch | .Consistency | .Seal) {
+        result = .Ok(after.reply.clone())
+    }
+    inventory_step_matches(prior,after,s.attempt,result)
+}
+
+impl verify.Named<InventoryInstallAction> for InventoryInstallModel {
+    fn action_name(_m: Self,a: InventoryInstallAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<InventoryInstallCase,InventoryInstallAction> for InventoryInstallModel {
+    fn init(_m: Self,mut out: Vec<InventoryInstallCase>) { out.push(InventoryInstallCase {}) }
+    fn actions(_m: Self,_s: InventoryInstallCase,mut out: Vec<InventoryInstallAction>) {
+        for attempt in InventoryAttempt.values() { out.push(.Attempt(attempt)) }
+        for edit in InventoryEvidenceEdit.values() { out.push(.Edit(edit)) }
+    }
+    fn step(_m: Self,s: InventoryInstallCase,a: InventoryInstallAction) -> Option<InventoryInstallCase> {
+        .Some(match a {
+            .Attempt(attempt) => InventoryInstallCase { attempt,..s }
+            .Edit(edit) => InventoryInstallCase { edit,..s }
+        })
+    }
+    fn check(m: Self,s: InventoryInstallCase,mut errors: Vec<verify.FailureId>) {
+        let result = try inventory_model_accepts(m,s)
+        if !(result is .Ok(accepted) && accepted == (s.edit == .Exact)) {
+            errors.push(verify.FailureId.invariant("InventoryInstall",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: inventory batches advance once and both kinds of retry keep the exact checkpoint" {
+    let model = inventory_example()?
+    let spec = verify.spec<InventoryInstallModel,InventoryInstallCase,InventoryInstallAction>(move model)
+    let run = spec.try_explore(.{ name:"InventoryInstall",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 42 && run.space.generated_edges() == 714
+}

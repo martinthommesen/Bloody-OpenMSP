@@ -1,0 +1,135 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct InventoryPercentiles {
+    priv p50: u64
+    priv p95: u64
+    priv p99: u64
+    priv slowest: u64
+}
+
+@derive(std.Json)
+priv struct InventoryReadout {
+    priv fingerprint: str
+    priv node_ns: InventoryPercentiles
+    priv history_ns: InventoryPercentiles
+}
+
+priv fn inventory_percentiles(times: Vec<u64>) -> InventoryPercentiles fails { Fault } {
+    if times.len() != 3000 { fail conflict("expected 3000 inventory timings") }
+    let sorted = times.clone()
+    sorted.sort()
+    if sorted[0] == 0 { fail conflict("invalid inventory clock") }
+    InventoryPercentiles { p50:sorted[1499],p95:sorted[2849],p99:sorted[2969],slowest:sorted[2999] }
+}
+
+// The source already has one keyed observation. A later restore has
+// no local source, so compare the entire checkpoint and both replies
+// per item with the original fingerprint outside the database.
+priv fn inventory_origin(p: RecordPosition) -> u64 fails { Fault } {
+    if p.generation != 31 || p.receipts != 31 || p.sequence <= 9000 || p.rows <= 9000 {
+        fail conflict("incomplete inventory checkpoint")
+    }
+    p.sequence-9000
+}
+
+priv fn inventory_read_position(config: openmsp.postgres.Config) -> (RecordPosition,str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    require_transfer_completion(mut db,STORE_TEST_KEY)?
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    let p = record_position(mut db,STORE_TEST_KEY,"acme",false)?
+    let directory = record_position(mut db,STORE_TEST_KEY,"_provider",false)?
+    openmsp.postgres.commit(mut db)?
+    let company = fixture()
+    company.directory.archived = record_prefix(directory)
+    (p,company.epoch())
+}
+
+priv fn bind_inventory_read(previous: str,node: Doc,history: Doc) -> str {
+    digest(encode_parts([previous.clone(),node.ordered(),history.ordered()]))
+}
+
+priv fn inventory_reads(config: openmsp.postgres.Config,position: RecordPosition,epoch: str) -> InventoryReadout
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let base = inventory_origin(position)?
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let backend = 0u64
+    let fingerprint = digest(std.json.encode(position))
+    let nodes: Vec<u64> = []
+    let histories: Vec<u64> = []
+    for i in 0..INVENTORY_ITEMS {
+        let subject = inventory_subject(i)
+        let lookup = field("sid_uri",subject)
+        let page = observation_page(subject,3)
+        let start = std.perf.now_ns()
+        let (first,node) = record_read_cycle(mut db,STORE_TEST_KEY,staff,.GetNode,lookup,true)?
+        let between = std.perf.now_ns()
+        let (second,history) = record_read_cycle(mut db,STORE_TEST_KEY,staff,.ListNodeAssertions,page,true)?
+        let end = std.perf.now_ns()
+        if i == 0 { backend = first }
+        assert first > 0 && first == backend && second == backend
+        assert start > 0 && between > start && end > between
+        assert inventory_answers(i,base,epoch,node,history)
+        nodes.push(between-start)
+        histories.push(end-between)
+        fingerprint = bind_inventory_read(fingerprint,node,history)
+    }
+    InventoryReadout { fingerprint,node_ns:inventory_percentiles(nodes)?,history_ns:inventory_percentiles(histories)? }
+}
+
+priv fn run_inventory_exercise(profile: RecordTrial) -> InventoryReadout
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let config = profile.config
+    let installed: Option<(u64,str)> = match profile.mode {
+        .InventoryInstall => {
+            let dir = std.r#test.TempDir.with_prefix("inventory-install")?
+            defer dir.close_quiet()
+            let source = assertion_trial(dir.join("baseline.db")?)?
+            .Some(inventory_install(config,source)?)
+        }
+        .InventoryRead => .None
+        _ => fail invalid("expected an inventory exercise")
+    }
+    let (checkpoint,epoch) = inventory_read_position(config)?
+    if installed is .Some(seed) {
+        let (base,source_epoch) = seed
+        assert inventory_origin(checkpoint)? == base && epoch == source_epoch
+    }
+    let report = inventory_reads(config,checkpoint,epoch)?
+    let (after,current) = inventory_read_position(config)?
+    assert current == epoch && std.json.encode(after) == std.json.encode(checkpoint)
+    report
+}
+
+test "a fresh or restored private inventory returns every node and both relationships" {
+    let start = digest("checkpoint")
+    let first = field("id","first")
+    let second = field("id","second")
+    let a = bind_inventory_read(start,first,second)
+    assert a != bind_inventory_read(start,second,first)
+    assert a != bind_inventory_read(digest("replacement"),first,second)
+    assert a != bind_inventory_read(start,first,first)
+    assert a != bind_inventory_read(a,first,second)
+    provide { std.sys.Host } {
+        if record_test_profile(.Inventory)? is .Some(profile) {
+            if std.os.target() is .Linux {
+                if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+                    fail invalid("Use an unprivileged Linux x86-64 account for inventory qualification.")
+                }
+            } else { fail invalid("Inventory qualification requires Linux.") }
+            let report = provide { std.sim.SimClockStore,std.sim.SimClock,openmsp.postgres.Pg } {
+                std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                run_inventory_exercise(profile)?
+            }
+            assert output("OPENMSP_INVENTORY=${std.json.encode(report)}") == 0
+        }
+    }
+}

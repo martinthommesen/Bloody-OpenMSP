@@ -1,0 +1,159 @@
+namespace openmsp
+
+priv struct InventoryAnswerCase {
+    priv index: u64
+    priv base: u64
+    priv node: Doc
+    priv history: Doc
+}
+
+// Obtain both reply shapes through the command boundary. Shift only their
+// journal positions to stand in for the other units in the full import.
+priv fn inventory_case(index: u64,local: u64,remote: u64,base: u64,last: u64) -> InventoryAnswerCase fails { Fault } {
+    let t = trial_tx()
+    let binding = field("connector_binding_id",assertion_connector(mut t,false)?)
+    binding.number("connector_binding_version",1)
+    let rows = recovery_observations(index,local,remote)
+    let _ = commit_test(mut t,.IngestAssertions,observation_request(binding,"one-unit",rows))?
+    let node = commit_test(mut t,.GetNode,field("sid_uri","sid:unit:item-$index"))?
+    let history = commit_test(mut t,.ListNodeAssertions,field("subject_uri","sid:unit:item-$index"))?
+    let position = node.read<Doc>("consistency")?
+    position.number("jetstream_seq",base+9000)
+    node.put("consistency",position)
+    history.put("consistency",position)
+    let facts = history.read<Vec<Doc>>("assertions")?
+    if facts.len() != 3 { fail conflict("incomplete unit history") }
+    for j in 0..3 { facts[j].number("assertion_id",base+last-j) }
+    history.put("assertions",facts)
+    InventoryAnswerCase { index,base,node,history }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryAnswerEdit {
+    Exact, BeyondEnd, HugeIndex, Overflow, OtherUnit, MissingNode, WrongName, WrongProperties,
+    ForeignNode, Stale, MissingFreshness, WrongDeadline, NoHistory, Truncated, Duplicate, Reordered,
+    ExchangedTargets, WrongTarget, MissingPredicate, WrongKind, ForeignFact, WrongSubject, WrongBinding,
+    WrongLabel, WrongPosition, QuotedPosition, SameIdentity, InvalidIdentity, MissingPage, MorePages, QuotedTotal,
+    Behind, QuotedHead, DifferentEpoch, ReplacedEpoch, ShortEpoch, MissingEpoch
+}
+
+priv fn inventory_edit_agrees(c: InventoryAnswerCase,edit: InventoryAnswerEdit) -> bool fails { Fault } {
+    let index = c.index
+    let base = c.base
+    let node = c.node.clone()
+    let history = c.history.clone()
+    let detail = node.read<Doc>("node")?
+    let rows = history.read<Vec<Doc>>("assertions")?
+    let position = history.read<Doc>("consistency")?
+    let original_epoch = position.require("store_epoch_id")?
+    if rows.len() != 3 { return false }
+    match edit {
+        .Exact => {}
+        .BeyondEnd => index = 3000
+        .HugeIndex => index = std.u64.MAX
+        .Overflow => base = std.u64.MAX-8999
+        .OtherUnit => index = (index+1)%3000
+        .MissingNode => node.remove("node")
+        .WrongName => detail.set("display_name","Other")
+        .WrongProperties => detail.put("properties",field("display_name","Other"))
+        .ForeignNode => detail.set("tenant_id","west")
+        .Stale => detail.toggle("is_stale",true)
+        .MissingFreshness => detail.remove("is_stale")
+        .WrongDeadline => detail.number("stale_after",1800000601)
+        .NoHistory => history.remove("assertions")
+        .Truncated => { let _ = rows.pop() ?? return false }
+        .Duplicate => rows.push(rows[1].clone())
+        .Reordered => rows.swap(0,1)
+        .ExchangedTargets => {
+            let first = rows[0].read<str>("object_uri")?
+            let second = rows[1].read<str>("object_uri")?
+            rows[0].set("object_uri",second)
+            rows[1].set("object_uri",first)
+        }
+        .WrongTarget => rows[1].set("object_uri","sid:unit:item-42")
+        .MissingPredicate => rows[0].remove("predicate")
+        .WrongKind => rows[2].set("assertion_kind","NODE_RETIRE")
+        .ForeignFact => rows[0].set("tenant_id","west")
+        .WrongSubject => rows[1].set("subject_uri","sid:unit:item-42")
+        .WrongBinding => {
+            let other = rows[0].read<str>("id")?
+            for j in 0..3 { rows[j].set("source_binding_id",other) }
+        }
+        .WrongLabel => rows[2].set("attributes_json",r#"{"display_name":"Other"}"#)
+        .WrongPosition => rows[1].number("assertion_id",1)
+        .QuotedPosition => {
+            let id = rows[2].read<u64>("assertion_id")?
+            rows[2].set("assertion_id","$id")
+        }
+        .SameIdentity => {
+            let id = rows[1].read<str>("id")?
+            rows[0].set("id",id)
+        }
+        .InvalidIdentity => rows[0].set("id","not-an-assertion")
+        .MissingPage => history.remove("page")
+        .MorePages => history.put("page",parse(r#"{"total_count":3,"next_page_token":"3"}"#)?)
+        .QuotedTotal => history.put("page",field("total_count","3"))
+        .Behind => {
+            position.number("jetstream_seq",base+8999)
+            node.put("consistency",position)
+        }
+        .QuotedHead => {
+            let seq = base+9000
+            position.set("jetstream_seq","$seq")
+            node.put("consistency",position)
+        }
+        .DifferentEpoch => position.set("store_epoch_id",digest("elsewhere"))
+        .ReplacedEpoch => {
+            position.set("store_epoch_id",digest("elsewhere"))
+            node.put("consistency",position)
+        }
+        .ShortEpoch => {
+            position.set("store_epoch_id","abcd")
+            node.put("consistency",position)
+        }
+        .MissingEpoch => {
+            position.remove("store_epoch_id")
+            node.put("consistency",position)
+        }
+    }
+    if edit != .MissingNode { node.put("node",detail) }
+    if edit != .NoHistory { history.put("assertions",rows) }
+    history.put("consistency",position)
+    inventory_answers(index,base,original_epoch,node,history) == (edit == .Exact)
+}
+
+priv struct InventoryAnswerModel { priv samples: Vec<InventoryAnswerCase> }
+
+impl verify.Named<InventoryAnswerEdit> for InventoryAnswerModel {
+    fn action_name(_m: Self,a: InventoryAnswerEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<InventoryAnswerEdit,InventoryAnswerEdit> for InventoryAnswerModel {
+    fn init(_m: Self,mut out: Vec<InventoryAnswerEdit>) { out.push(.Exact) }
+    fn actions(_m: Self,_s: InventoryAnswerEdit,mut out: Vec<InventoryAnswerEdit>) {
+        for e in InventoryAnswerEdit.values() { out.push(e) }
+    }
+    fn step(_m: Self,_s: InventoryAnswerEdit,a: InventoryAnswerEdit) -> Option<InventoryAnswerEdit> { .Some(a) }
+    fn check(m: Self,s: InventoryAnswerEdit,mut errors: Vec<verify.FailureId>) {
+        for c in m.samples {
+            if !(inventory_edit_agrees(c,s) ?? false) {
+                errors.push(verify.FailureId.invariant("InventoryAnswers",.Custom("unit ${c.index} ${std.text.show(s)}")))
+            }
+        }
+    }
+}
+
+test "model: recovery requires the exact inventory projection and every history fact at one position" {
+    let samples: Vec<InventoryAnswerCase> = [
+        inventory_case(0,1,100,4,3)?,
+        inventory_case(99,0,101,4,300)?,
+        inventory_case(100,101,200,9007199254740993,303)?,
+        inventory_case(2998,2999,0,4,8997)?,
+        inventory_case(2999,2900,1,std.u64.MAX-9000,9000)?
+    ]
+    let model = InventoryAnswerModel { samples }
+    let spec = verify.spec<InventoryAnswerModel,InventoryAnswerEdit,InventoryAnswerEdit>(model)
+    let run = spec.try_explore(.{name:"InventoryAnswers",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 37 && run.space.generated_edges() == 1369
+}

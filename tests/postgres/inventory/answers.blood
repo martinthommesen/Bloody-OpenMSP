@@ -1,0 +1,123 @@
+namespace openmsp
+
+priv fn inventory_answers(i: u64,base: u64,epoch: str,node: Doc,history: Doc) -> bool {
+    node.child("consistency").text("store_epoch_id") == epoch && inventory_window(i,base,3000,node,history)
+}
+
+// A small v25 sample has the same shapes and order but an earlier head.
+// Only the complete check above can qualify a restored inventory.
+priv fn inventory_window(i: u64,base: u64,units: u64,node: Doc,history: Doc) -> bool {
+    if units > 3000 || i >= units || base == 0 || base > std.u64.MAX-3*units { return false }
+    let position = node.read<Doc>("consistency") ?? return false
+    let epoch = position.read<str>("store_epoch_id") ?? return false
+    let head = position.read<u64>("jetstream_seq") ?? return false
+    if node.fields.len() != 2 || history.fields.len() != 3 || position.fields.len() != 2 ||
+        !digest_text(epoch) || head != base+3*units ||
+        history.child("consistency").ordered() != position.ordered() ||
+        history.child("page").ordered() != field("total_count",3u64).ordered() { return false }
+
+    let subject = "sid:unit:item-$i"
+    let label = "Unit $i"
+    let properties = field("display_name",label)
+    let detail = field("sid_uri",subject)
+    detail.set("tenant_id","acme")
+    detail.set("sid_layer","RESOURCE")
+    detail.set("subtype","")
+    detail.set("display_name",label)
+    detail.put("properties",properties)
+    detail.set("properties_json",std.json.encode(properties))
+    detail.number("source_priority",50)
+    detail.number("stale_after",1800000600)
+    detail.toggle("is_stale",false)
+    if node.child("node").ordered() != detail.ordered() { return false }
+
+    let facts = history.read<Vec<Doc>>("assertions") ?? return false
+    if facts.len() != 3 { return false }
+    let ids = Set.new<str>()
+    let when = stamp(1800000000)
+    // The connector is the first Acme write. Later row IDs depend on
+    // earlier journal heads and are compared across runs by the caller.
+    let binding = fixture().id("binding")
+    for slot in 0..3 {
+        let id = facts[slot].read<str>("id") ?? return false
+        if id == binding || !inventory_fact_id(id) || !ids.insert(id.clone()) { return false }
+        let expected = field("id",id)
+        expected.set("tenant_id","acme")
+        expected.number("version",1)
+        expected.set("created_at",when)
+        expected.set("updated_at",when)
+        expected.set("valid_from",when)
+        expected.number("ttl_seconds",600)
+        expected.number("stale_after",1800000600)
+        expected.set("source_binding_id",binding)
+        expected.set("source_connector","topology")
+        expected.number("source_priority",50)
+        expected.number("assertion_id",base+3*i+3-slot)
+        expected.set("subject_uri",subject)
+        expected.set("subject_layer","RESOURCE")
+        if slot == 2 {
+            expected.set("assertion_kind","NODE_UPSERT")
+            expected.set("attributes_json",std.json.encode(properties))
+        } else {
+            let target = if slot == 0 { (i/100+1)*100%3000+i%2 }
+                else if i%100 == 99 { i-99 } else { i+1 }
+            expected.set("assertion_kind","EDGE_UPSERT")
+            expected.set("predicate","DEPENDS_ON")
+            expected.set("object_layer","RESOURCE")
+            expected.set("object_uri","sid:unit:item-$target")
+        }
+        if facts[slot].ordered() != expected.ordered() { return false }
+    }
+    true
+}
+
+priv fn inventory_fact_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    let parts = id.split("-")
+    if parts.len() != 5 || parts[0].len() != 8 || parts[1].len() != 4 || parts[2].len() != 4 ||
+        parts[3].len() != 4 || parts[4].len() != 12 || !parts[2].starts_with("8") || !parts[3].starts_with("a") { return false }
+    for part in parts { if !std.enc.is_lower_hex(part) { return false } }
+    true
+}
+
+// These examples spell out the two destinations independently of the
+// bulk installer. The second relationship is the first history row.
+priv fn recovery_observations(i: u64,local: u64,remote: u64) -> Vec<Doc> {
+    let unit = named_observation("sid:unit:item-$i","RESOURCE","Unit $i")
+    let near = evidence_node("sid:unit:item-$local","RESOURCE")
+    let far = evidence_node("sid:unit:item-$remote","RESOURCE")
+    let first = evidence_edge(unit,"DEPENDS_ON",near)
+    let second = evidence_edge(unit,"DEPENDS_ON",far)
+    [unit,first,second]
+}
+
+test "a v25 inventory answer needs the whole history in reverse order and the final position" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = assertion_trial("/inventory/answers.db")?
+        let s = trial.local
+        let base = observation_sequence(trial.seed,1)?
+        let q = observation_request(trial.binding,"first-unit",recovery_observations(0,1,100))
+        let write = observed_service(s,trial.seed.who,.IngestAssertions,q)
+        assert observation_sequence(write,3)? == base+3
+        let before = inspect_store(s.path,s.secret,"")?
+        let staff = Principal { actor:"desk",tenant:"acme",role:.Operator }
+        let node = run_command(s.path,s.secret,staff,.GetNode,field("sid_uri","sid:unit:item-0"))?
+        let history = run_command(s.path,s.secret,staff,.ListNodeAssertions,field("subject_uri","sid:unit:item-0"))?
+        assert inspect_store(s.path,s.secret,"")? == before
+        assert inventory_window(0,base,1,node,history)
+        assert !inventory_answers(0,base,node.child("consistency").require("store_epoch_id")?,node,history)
+        let rows = history.read<Vec<Doc>>("assertions")?
+        assert rows.len() == 3
+        for a in 0..3 {
+            for b in 0..3 {
+                if a == b { continue }
+                let order: Vec<Doc> = [rows[a].clone(),rows[b].clone(),rows[3-a-b].clone()]
+                let changed = history.clone()
+                changed.put("assertions",order)
+                assert inventory_window(0,base,1,node,changed) == (a == 0 && b == 1)
+            }
+        }
+        assert inventory_window(0,base,1,node,history)
+    }
+}

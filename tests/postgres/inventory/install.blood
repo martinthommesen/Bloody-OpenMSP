@@ -1,0 +1,126 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum InventoryAttempt { Commit, Replay, Changed }
+
+priv struct InventoryWitness {
+    priv position: RecordPosition
+    priv reply: Doc
+}
+
+priv fn inventory_source_position(t: Tx,generation: u64) -> RecordPosition {
+    RecordPosition { sequence:t.seq(),first:t.data.first_hash(),head:t.head(),generation,
+        rows:t.data.rows.len(),receipts:t.data.receipts.len() }
+}
+
+// The seed is a valid, different observation from the same collector.
+priv fn inventory_conflict(seed: Doc,request: Doc) -> Doc fails { Fault } {
+    let changed = seed.clone()
+    changed.set("idempotency_key",request.require("idempotency_key")?)
+    changed
+}
+
+priv fn inventory_advanced(before: InventoryWitness,after: InventoryWitness) -> bool {
+    let expected = before.position.clone()
+    expected.sequence = expected.sequence.checked_add(300) ?? return false
+    expected.rows = expected.rows.checked_add(300) ?? return false
+    expected.receipts = expected.receipts.checked_add(1) ?? return false
+    expected.generation = expected.generation.checked_add(1) ?? return false
+    expected.head = after.position.head.clone()
+    if !digest_text(expected.head) || expected.head == before.position.head ||
+        std.json.encode(expected) != std.json.encode(after.position) { return false }
+
+    let epoch = before.reply.child("consistency").text("store_epoch_id")
+    if !digest_text(epoch) { return false }
+    let place = field("store_epoch_id",epoch)
+    place.number("jetstream_seq",expected.sequence)
+    let seal = field("tenant_seq",expected.sequence)
+    seal.set("entry_hash_sha256",expected.head)
+    let reply = field("accepted_count",300u64)
+    reply.number("latest_jetstream_seq",expected.sequence)
+    reply.put("consistency",place)
+    reply.put("audit_seal",seal)
+    reply.ordered() == after.reply.ordered()
+}
+
+priv fn inventory_step_matches(before: InventoryWitness,after: InventoryWitness,attempt: InventoryAttempt,
+    result: Result<Doc,Fault>) -> bool {
+    if attempt != .Commit && (std.json.encode(before.position) != std.json.encode(after.position) ||
+        before.reply.ordered() != after.reply.ordered()) { return false }
+    match attempt {
+        .Commit => result is .Ok(reply) && reply.ordered() == after.reply.ordered() && inventory_advanced(before,after)
+        .Replay => result is .Ok(reply) && reply.ordered() == before.reply.ordered()
+        .Changed => result is .Err(e) && e.status == 409 && e.code == "aborted" &&
+            e.message == "idempotency key reused with different input"
+    }
+}
+
+priv fn install_inventory_source(config: openmsp.postgres.Config,trial: AssertionTrial)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    install_assertion_trial(mut db,trial)?
+    openmsp.postgres.commit(mut db)?
+}
+
+// A new snapshot establishes visibility after the command's session closed.
+// Even after a conflict the last ordinal must still name the original body.
+priv fn inventory_receipt_snapshot(config: openmsp.postgres.Config,trial: AssertionTrial,request: Doc) -> InventoryWitness
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let secret = trial.local.secret
+    require_transfer_completion(mut db,secret)?
+    selected_company(mut db,secret,"acme")?
+    let position = record_position(mut db,secret,"acme",false)?
+    if position.receipts == 0 { fail conflict("missing inventory receipt") }
+    let t = Tx { tenant:"acme",secret:secret.clone(),who:trial.seed.who.clone(),op:.IngestAssertions,now:0 }
+    let identity = request_identity(t,request,"")? ?? fail missing("inventory key")
+    let key = ordered_value<str>(mut db,secret,"acme","receipt_order",position.receipts-1,0)?
+    if key != identity.key || !read_record_retry(mut db,mut t,key)? { fail conflict("wrong inventory receipt") }
+    let receipt = checked_receipt(t,identity)? ?? fail missing("inventory receipt")
+    let reply = receipt.result.clone()
+    openmsp.postgres.commit(mut db)?
+    InventoryWitness { position,reply }
+}
+
+priv fn inventory_install(config: openmsp.postgres.Config,trial: AssertionTrial) -> (u64,str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let base = observation_sequence(trial.seed,1)?
+    let end = base.checked_add(9000) ?? fail conflict("inventory sequence exhausted")
+    let .Ok(initial) = trial.seed.answer else { fail missing("inventory seed") }
+    assert trial.seed.who == record_worker("collector") && trial.seed.op == .IngestAssertions
+    let seed = Tx { tenant:"acme",secret:trial.local.secret.clone(),who:trial.seed.who.clone(),
+        op:.IngestAssertions,now:0,data:recorded_observations(trial)? }
+    let expected = inventory_source_position(seed,1)
+    assert expected.sequence == base && expected.receipts == 1
+    assert expected.head == initial.child("audit_seal").require("entry_hash_sha256")?
+    install_inventory_source(config,trial)?
+    let current = inventory_receipt_snapshot(config,trial,trial.seed.input)?
+    assert std.json.encode(current.position) == std.json.encode(expected) && current.reply.ordered() == initial.ordered()
+    for batch in 0..INVENTORY_BATCHES {
+        let request = inventory_request(trial.binding,batch)?
+        let changed = inventory_conflict(trial.seed.input,request)?
+        for attempt in [InventoryAttempt.Commit,.Replay,.Changed] {
+            let result = if attempt == .Changed {
+                try run_record_command(config,trial.local.secret,trial.seed.who,.IngestAssertions,changed)
+            } else {
+                try run_record_command(config,trial.local.secret,trial.seed.who,.IngestAssertions,request)
+            }
+            if result is .Err(e) && (attempt != .Changed || e.status != 409) { fail e.clone() }
+            let after = inventory_receipt_snapshot(config,trial,request)?
+            if !inventory_step_matches(current,after,attempt,result) {
+                fail conflict("inventory batch $batch mismatch on ${std.text.show(attempt)}")
+            }
+            current = after
+        }
+    }
+    assert current.position.sequence == end && current.position.generation == 31 && current.position.receipts == 31
+    (base,initial.child("consistency").require("store_epoch_id")?)
+}
