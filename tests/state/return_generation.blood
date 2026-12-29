@@ -1,0 +1,165 @@
+namespace openmsp
+
+priv struct ReturnGenerationModel {
+    priv source: StoreInspection
+    priv targets: Vec<ResumeTarget> = []
+}
+
+// Model the ordered observations from resume_target. Only the third
+// generation appends history. Each later fresh key changes the inventory.
+priv fn return_generation_fixture() -> ReturnGenerationModel fails { Fault } {
+    let source = StoreInspection { format:FORMAT,snapshot_id:digest("v25"),partitions:4,rows:8,journal_entries:8,receipts:3 }
+    let model = ReturnGenerationModel { source }
+    let target = ResumeTarget { token:digest("installed") }
+    let pairs = target.token.clone()
+    pairs.push(transfer_progress_binding(STORE_TEST_KEY,target.token,0,"")?)
+    for owner in ["3pl","north","_provider","acme","west"] {
+        let ordinal = target.progress.len()+1
+        let binding = transfer_progress_binding(STORE_TEST_KEY,target.token,ordinal,owner)?
+        pairs.push(target.token)
+        pairs.push(binding)
+        target.progress.push(StageProgress {
+            snapshot_id:model.source.snapshot_id.clone(),ordinal,binding,complete:ordinal == 5
+        })
+        target.contents.push(digest(owner))
+    }
+    target.transfer_fingerprint = digest(pairs)
+    let position = RecordPosition { sequence:3,first:digest("first"),head:digest("imported") }
+    for generation in 1..=5 {
+        position = next_generation(position,if generation == 1 { 3 } else if generation == 3 { 1 } else { 0 },1)?
+        if generation == 3 {
+            position.sequence += 2
+            position.head = digest("alarm and delivery")
+        }
+        target.acme_sequence = position.sequence
+        target.acme_replies = position.receipts
+        target.acme_generation = position.generation
+        target.contents[3] = digest(std.json.encode(position))
+        model.targets.push(target.clone())
+    }
+    model
+}
+
+priv fn return_generation_matches(source: StoreInspection,frozen: ResumeTarget,current: ResumeTarget,allowed: bool) -> bool {
+    let pin = source.clone()
+    let original = frozen.clone()
+    let observed = current.clone()
+    let result = try accept_return_generation(source,frozen,current)
+    if source != pin || frozen != original || current != observed { return false }
+    if allowed { return result.is_ok() }
+    result is .Err(e) && e.status == 409 && e.code == "aborted"
+}
+
+test "a late keyed receipt invalidates the first return even at the same journal position" {
+    let m = return_generation_fixture()?
+    let first = m.targets[2]
+    let late = m.targets[3]
+    assert first.progress == late.progress && first.transfer_fingerprint == late.transfer_fingerprint
+    assert first.acme_sequence == late.acme_sequence && first.acme_replies+1 == late.acme_replies
+    assert return_generation_matches(m.source,first,first,true)
+    assert return_generation_matches(m.source,first,late,false)
+    assert return_generation_matches(m.source,late,late,true)
+    verify.property(.{ name:"ReturnWitness",seed:26104,trials:48 }) { mut tape =>
+        let index = tape.pick(5)
+        let other = late.clone()
+        let substitute = digest("changed ${tape.pick(100000)}")
+        if tape.pick(2) == 0 { other.contents[index] = substitute }
+        else { other.progress[index].binding = substitute }
+        return_generation_matches(m.source,late,other,false)
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReturnGenerationProbe {
+    Exact, Format, Source, Partitions, MissingPin, Token, Fingerprint, ShortProgress,
+    WrongOrdinal, ForeignMark, Early, Unfinished, Binding, RepeatedBinding, ShortInventory,
+    ExtraOwner, Content, RepeatedContent, NoHistory, NoReplies, ChangedToken, ChangedFingerprint,
+    ChangedGeneration, ChangedHistory, ChangedReplies, ChangedOwner, ChangedBinding
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReturnGenerationCase {
+    priv frozen: u64 = 1
+    priv current: u64 = 1
+    priv probe: ReturnGenerationProbe = .Exact
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReturnGenerationStep { Write, Recapture, Inspect(ReturnGenerationProbe) }
+
+priv fn return_generation_case(m: ReturnGenerationModel,s: ReturnGenerationCase) -> bool {
+    let source = m.source.clone()
+    let prior = m.targets[s.frozen-1].clone()
+    let current = m.targets[s.current-1].clone()
+    // A matching pair alone cannot establish that either side is complete.
+    match s.probe {
+        .Exact => {}
+        .Format => source.format = "other"
+        .Source => source.snapshot_id = digest("different")
+        .Partitions => source.partitions = 5
+        .MissingPin => {
+            source.snapshot_id = ""
+            for i in 0..5 { prior.progress[i].snapshot_id = "" }
+        }
+        .Token => prior.token = ""
+        .Fingerprint => prior.transfer_fingerprint = ""
+        .ShortProgress => { let _ = prior.progress.pop() ?? return false }
+        .WrongOrdinal => prior.progress[3].ordinal = 3
+        .ForeignMark => prior.progress[3].snapshot_id = digest("different")
+        .Early => prior.progress[1].complete = true
+        .Unfinished => prior.progress[4].complete = false
+        .Binding => prior.progress[1].binding = ""
+        .RepeatedBinding => prior.progress[1].binding = prior.progress[0].binding.clone()
+        .ShortInventory => { let _ = prior.contents.pop() ?? return false }
+        .ExtraOwner => prior.contents.push(digest("extra"))
+        .Content => prior.contents[2] = ""
+        .RepeatedContent => prior.contents[1] = prior.contents[0].clone()
+        .NoHistory => prior.acme_sequence = 0
+        .NoReplies => prior.acme_replies = 0
+        .ChangedToken => current.token = digest("other token")
+        .ChangedFingerprint => current.transfer_fingerprint = digest("other transfer")
+        .ChangedGeneration => current.acme_generation += 1
+        .ChangedHistory => current.acme_sequence += 1
+        .ChangedReplies => current.acme_replies += 1
+        .ChangedOwner => current.contents[4] = digest("other west")
+        .ChangedBinding => current.progress[1].binding = digest("other north")
+    }
+    let allowed = s.probe == .Exact && s.current == s.frozen && (s.frozen == 3 || s.frozen == 4)
+    // Repeat structural faults on both sides of an otherwise exact retry.
+    if s.current == s.frozen && prior != m.targets[s.frozen-1] { current = prior.clone() }
+    return_generation_matches(source,prior,current,allowed)
+}
+
+impl verify.Named<ReturnGenerationStep> for ReturnGenerationModel {
+    fn action_name(_m: Self,a: ReturnGenerationStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ReturnGenerationCase,ReturnGenerationStep> for ReturnGenerationModel {
+    fn init(_m: Self,mut out: Vec<ReturnGenerationCase>) { out.push(ReturnGenerationCase {}) }
+    fn actions(_m: Self,s: ReturnGenerationCase,mut out: Vec<ReturnGenerationStep>) {
+        if s.current < 5 { out.push(.Write) }
+        out.push(.Recapture)
+        for probe in ReturnGenerationProbe.values() { out.push(.Inspect(probe)) }
+    }
+    fn step(_m: Self,s: ReturnGenerationCase,a: ReturnGenerationStep) -> Option<ReturnGenerationCase> {
+        let next = ReturnGenerationCase { probe:.Exact,..s }
+        match a {
+            .Write => next.current += 1
+            .Recapture => next.frozen = s.current
+            .Inspect(probe) => next.probe = probe
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: ReturnGenerationCase,mut errors: Vec<verify.FailureId>) {
+        if !return_generation_case(m,s) {
+            errors.push(verify.FailureId.invariant("ReturnGeneration",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a return requires complete evidence of the same frozen and observed generation" {
+    let spec = verify.spec<ReturnGenerationModel,ReturnGenerationCase,ReturnGenerationStep>(return_generation_fixture()?)
+    let run = spec.try_explore(.{ name:"ReturnGeneration",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 405 && run.space.generated_edges() == 11610
+}
