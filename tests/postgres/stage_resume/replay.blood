@@ -1,0 +1,165 @@
+namespace openmsp
+
+// The last request still matches the current alarm. Running it without
+// its receipt would silently recreate the evidence we want to check.
+priv fn require_return_receipts(path: str,secret: str,copy: StoreInspection,actor: Principal,requests: Vec<Doc>,replies: Vec<Doc>)
+    -> Partition needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    if actor.tenant != "acme" || actor.role != .Operator || actor.actor != "night-watch" ||
+        requests.len() != 3 || replies.len() != 3 { fail conflict("incomplete return evidence") }
+    let source = open_verified_source(path,secret,copy.snapshot_id)?
+    defer close_verified_source(move source)
+    if source.report != copy { fail conflict("changed return inventory") }
+    let company: Option<Partition> = .None
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        if item.owner != actor.tenant { continue }
+        let SourcePartition { owner,data,.. } = move item
+        let t = Tx { tenant:owner,who:actor.clone(),op:.AcknowledgeAlarm,now:0,secret:secret.clone(),data:move data }
+        let id = requests[0].require("alarm_id")?
+        let keys = ["after-install","after-claim","after-late"]
+        for i in 0..keys.len() {
+            let expected = alarm_ack(id,if i == 2 { 2u64 } else { 1 },i != 0)
+            expected.set("tenant_id",actor.tenant)
+            expected.set("idempotency_key",keys[i])
+            if expected.ordered() != requests[i].ordered() { fail conflict("changed return request") }
+            let identity = request_identity(t,expected,"")? ?? fail conflict("missing return key")
+            let saved = checked_receipt(t,identity)? ?? fail conflict("missing return receipt")
+            if saved.result.ordered() != replies[i].ordered() { fail conflict("changed return reply") }
+        }
+        let Tx { data:verified,.. } = move t
+        company = .Some(move verified)
+    }
+    company ?? fail conflict("missing return company")
+}
+
+priv fn replay_return_ack(path: str,secret: str,copy: StoreInspection,actor: Principal,q: Doc,expected: Doc)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let replay = run_command(path,secret,actor,.AcknowledgeAlarm,q)?
+    let same = replay.ordered() == expected.ordered()
+    assert same
+    assert inspect_store(path,secret,copy.snapshot_id)? == copy
+}
+
+priv fn replay_return(path: str,secret: str,copy: StoreInspection,actor: Principal,requests: Vec<Doc>,replies: Vec<Doc>)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let before = require_return_receipts(path,secret,copy,actor,requests,replies)?
+    let read = requests[0].only("tenant_id alarm_id")
+    let current = run_command(path,secret,actor,.GetAlarm,read)?
+    let first = replies[0].read<Doc>("alarm")?
+    let claimed = current.read<Doc>("alarm")?
+    let head = before.journal.len()
+    if head < 2 { fail conflict("missing acknowledgement history") }
+    assert first.read<u64>("version")? == 1 && first.text("ack_state") == "UNACKNOWLEDGED"
+    assert !first.has("ack_actor_pseudonym_id") && !first.has("ack_at")
+    assert claimed.read<u64>("version")? == 2 && claimed.text("ack_state") == "ACKNOWLEDGED"
+    assert claimed.text("ack_actor_pseudonym_id") == actor.actor && claimed.require("ack_at")? == claimed.require("updated_at")?
+    assert first.require("id")? == read.require("alarm_id")? && first.text("id") == claimed.text("id")
+    assert !replies[0].has("audit_seal") && !replies[2].has("audit_seal")
+    assert replies[0].child("consistency").read<u64>("jetstream_seq")? == head-2
+    assert replies[1].child("audit_seal").read<u64>("tenant_seq")? == head
+    assert replies[1].child("audit_seal").require("entry_hash_sha256")? == before.journal[head-1].hash
+    let matches = current.ordered() == replies[2].ordered() && claimed.ordered() == replies[1].child("alarm").ordered()
+    assert matches
+    for i in 0..requests.len() { replay_return_ack(path,secret,copy,actor,requests[i],replies[i])? }
+
+    // The changed body would be a valid release under a fresh key.
+    let changed = requests[2].clone()
+    changed.toggle("acknowledged",false)
+    let stale = requests[0].clone()
+    stale.set("idempotency_key","obsolete-release")
+    let colleague = Principal { tenant:"acme",role:.Operator,actor:"day-watch" }
+    let admin = Principal { tenant:"acme",role:.Admin,actor:actor.actor.clone() }
+    let foreign = Principal { tenant:"west",role:.Operator,actor:actor.actor.clone() }
+    let requester = Principal { tenant:"acme",role:.Requester,actor:actor.actor.clone() }
+    for (who,q,status,reason) in [
+        (actor.clone(),changed,409u64,"idempotency key reused with different input"),
+        (actor.clone(),stale,409,"stale version"),
+        (colleague,requests[1].clone(),409,"stale version"),
+        (admin,requests[1].clone(),409,"stale version"),
+        (foreign,requests[1].clone(),403,"access denied"),
+        (requester,requests[1].clone(),403,"access denied")
+    ] {
+        let rejected = try run_command(path,secret,who,.AcknowledgeAlarm,q)
+        assert rejected is .Err(e) && e.status == status && e.message == reason
+        assert inspect_store(path,secret,copy.snapshot_id)? == copy
+    }
+
+    let release = release_after_claim(requests[1])
+    let answer = run_command(path,secret,actor,.AcknowledgeAlarm,release)?
+    let updated = inspect_store(path,secret,"")?
+    assert updated.snapshot_id != copy.snapshot_id && updated.partitions == copy.partitions
+    assert updated.rows == copy.rows+1 && updated.journal_entries == copy.journal_entries+2 && updated.receipts == copy.receipts+1
+    let after = require_return_receipts(path,secret,updated,actor,requests,replies)?
+    let latest = run_command(path,secret,actor,.GetAlarm,read)?
+    let expected = first.clone()
+    expected.number("version",3)
+    expected.set("updated_at",stamp(wall_seconds()))
+    let released = answer.child("alarm").ordered() == expected.ordered() && latest.child("alarm").ordered() == expected.ordered()
+    if after.journal.len() != head+2 { fail conflict("missing release history") }
+    assert released && after.receipts.len() == before.receipts.len()+1
+    for i in 0..head {
+        assert std.json.encode(before.journal[i]) == std.json.encode(after.journal[i])
+    }
+    assert after.journal[head].change.previous_hash == before.journal[head-1].hash
+    for i in head..head+2 {
+        let entry = after.journal[i]
+        assert valid_journal_link(entry,actor.tenant,i+1,after.journal[i-1].hash)
+        assert entry.change.actor == actor.actor && entry.change.operation == Operation.AcknowledgeAlarm.wire()
+    }
+    assert matches_recorded_change("acme",after.journal[head].change,answer.read<Doc>("alarm")?)
+    assert answer.child("audit_seal").read<u64>("tenant_seq")? == head+2
+    assert answer.child("audit_seal").require("entry_hash_sha256")? == after.journal[head+1].hash
+    let original = before.all("delivery")
+    let jobs = after.all("delivery")
+    if original.len() != 1 || jobs.len() != 2 { fail conflict("unexpected return delivery count") }
+    let preserved = original[0].ordered() == jobs[0].ordered()
+    assert preserved && matches_recorded_change("acme",after.journal[head+1].change,jobs[1])
+    for job in jobs {
+        assert job.read<DeliveryStatus>("status")? == .Pending && job.read<u64>("attempt_count")? == 0
+        assert !job.has("lease") && !job.has("lease_hash") && !job.has("lease_actor")
+    }
+    assert jobs[1].require("subscription_id")? == jobs[0].require("subscription_id")?
+    assert jobs[1].read<u64>("jetstream_seq")? == head+1
+    let event = parse(jobs[1].require("payload")?)?
+    let recorded = event.text("eventId") == after.journal[head].hash && event.child("event").ordered() == expected.ordered()
+    assert recorded
+    replay_return_ack(path,secret,updated,actor,release,answer)?
+    for i in 0..requests.len() { replay_return_ack(path,secret,updated,actor,requests[i],replies[i])? }
+}
+
+test "a returned alarm needs the late receipt even when its reply matches a fresh read" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let config = openmsp.postgres.Config { directory:"/unused",port:57543,server:"fixture",client:"fixture" }
+        let (stores,_,idle) = resume_fixture(config,"/return/candidate.db",false)?
+        let s = stores.local
+        let actor = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
+        let claim = idle.clone()
+        claim.set("idempotency_key","after-claim")
+        claim.toggle("acknowledged",true)
+        let late = claim.clone()
+        late.set("idempotency_key","after-late")
+        late.number("expected_version",2)
+        let requests: Vec<Doc> = [idle.clone(),claim.clone(),late.clone()]
+        let first = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,idle)?
+        let second = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,claim)?
+        let current = run_command(s.path,s.secret,actor,.GetAlarm,idle.only("tenant_id alarm_id"))?
+        let replies: Vec<Doc> = [first,second,current]
+        let before = inspect_store(s.path,s.secret,"")?
+        let absent = try require_return_receipts(s.path,s.secret,before,actor,requests,replies)
+        assert absent is .Err(e) && e.status == 409 && e.message == "missing return receipt"
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+
+        let saved = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,late)?
+        let same = saved.ordered() == replies[2].ordered()
+        assert same
+        let copy = inspect_store(s.path,s.secret,"")?
+        assert copy.journal_entries == before.journal_entries && copy.receipts == before.receipts+1
+        let wrong = replies.clone()
+        wrong[2] = replies[1].clone()
+        let changed = try require_return_receipts(s.path,s.secret,copy,actor,requests,wrong)
+        assert changed is .Err(e) && e.status == 409 && e.message == "changed return reply"
+        assert inspect_store(s.path,s.secret,copy.snapshot_id)? == copy
+        replay_return(s.path,s.secret,copy,actor,requests,replies)?
+    }
+}
