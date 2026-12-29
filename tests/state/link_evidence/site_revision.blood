@@ -1,0 +1,104 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LinkSiteModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkSiteChange { Registration, Rename, Resume }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkSampleTime { Before, SameSecond, After }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LinkSiteCase {
+    priv change: LinkSiteChange = .Registration
+    priv sample: LinkSampleTime = .SameSecond
+    priv polled: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkSiteStep { Change(LinkSiteChange), Sample(LinkSampleTime), Poll, Restart }
+
+impl verify.Named<LinkSiteStep> for LinkSiteModel {
+    fn action_name(_m: Self,a: LinkSiteStep) -> str { std.text.show(a) }
+}
+
+priv fn link_site_window(s: LinkSiteCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let source = if s.polled { poll_links(mut t,site)? } else { link_observer(mut t,site,"north")? }
+    let version: u64 = match s.change {
+        .Registration => 1
+        .Rename => {
+            t.now += 2
+            let edit = field("site_id",site)
+            edit.number("expected_version",1)
+            edit.set("name","New warehouse")
+            let _ = scoped_call(mut t,"UpdateSite",edit)?
+            2
+        }
+        .Resume => {
+            t.now += 1
+            map_suspend(mut t,site,true)?
+            t.now += 1
+            map_suspend(mut t,site,false)?
+            3
+        }
+    }
+    let q = link_document(source,"south")?
+    t.who = Principal { role:.Worker,actor:source.require("source_actor")?,tenant:"acme" }
+    let op = if s.polled {
+        let binding = PollBinding { id:source.require("id")?,version:source.read<u64>("version")? }
+        let claim = commit_test(mut t,.ClaimLinkPoll,field<Vec<PollBinding>>("sources",[binding]))?
+        q.set("lease",claim.require("lease")?)
+        Operation.ReportLinkPoll
+    } else { Operation.RecordLinkSnapshot }
+    let at = match s.sample { .Before => t.now-1, .SameSecond => t.now, .After => t.now+1 }
+    q.number("observed_at",at)
+    t.now += 1
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let accepted = s.sample == .After || (s.change == .Registration && s.sample == .SameSecond)
+    if !accepted {
+        if !refused_command(mut t,op,q,409) || !refused_command(mut t,op,q,409) { return false }
+        q.number("observed_at",t.now)
+    }
+    let reply = commit_test(mut t,op,q)?
+    let snapshot = reply.child("snapshot")
+    if reply.flag("duplicate") || snapshot.num("site_version") != version || snapshot.num("sequence") != 1 ||
+        snapshot.num("observed_at") != (if accepted { at } else { t.now }) { return false }
+    if s.polled { return reply.text("outcome") == "COLLECTED" && refused_command(mut t,op,q,403) }
+    let before = std.json.encode(t.data)
+    let repeat = commit_test(mut t,op,q)?
+    repeat.flag("duplicate") && repeat.child("snapshot").ordered() == snapshot.ordered() && before == std.json.encode(t.data)
+}
+
+impl verify.Model<LinkSiteCase,LinkSiteStep> for LinkSiteModel {
+    fn init(_m: Self,mut out: Vec<LinkSiteCase>) { out.push(LinkSiteCase {}) }
+    fn actions(_m: Self,_s: LinkSiteCase,mut out: Vec<LinkSiteStep>) {
+        for edit in LinkSiteChange.values() { out.push(.Change(edit)) }
+        for time in LinkSampleTime.values() { out.push(.Sample(time)) }
+        out.push(.Poll)
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: LinkSiteCase,a: LinkSiteStep) -> Option<LinkSiteCase> {
+        let next = s
+        match a {
+            .Change(edit) => next.change = edit
+            .Sample(time) => next.sample = time
+            .Poll => next.polled = !s.polled
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LinkSiteCase,mut errors: Vec<verify.FailureId>) {
+        if !(link_site_window(s) ?? false) { errors.push(verify.FailureId.invariant("link site revision",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: direct and polled link reports belong to the current site revision" {
+    let spec = verify.spec<LinkSiteModel,LinkSiteCase,LinkSiteStep>(LinkSiteModel {})
+    let run = spec.try_explore(.{ name:"link site revision",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 288
+}
