@@ -1,0 +1,162 @@
+namespace pgcheck
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TimingOption { Absent, One, Empty, Other }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TimingOptions {
+    priv paired: TimingOption = .Absent
+    priv cycles: TimingOption = .Absent
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TimingEdit { Paired(TimingOption), Cycles(TimingOption) }
+
+priv fn option_holds(s: TimingOptions) -> bool {
+    let paired = s.paired == .One && s.cycles == .Absent
+    let cycles = s.paired == .Absent && s.cycles == .One
+    let plain = s.paired == .Absent && s.cycles == .Absent
+    provide { std.sys.Env.Test } {
+        for (name,setting) in [("OPENMSP_TEST_MEASURE",s.paired),("OPENMSP_TEST_CYCLES",s.cycles)] {
+            match setting {
+                .Absent => {}
+                .One => std.sys.Env.Test.set(name,"1")
+                .Empty => std.sys.Env.Test.set(name,"")
+                .Other => std.sys.Env.Test.set(name,"01")
+            }
+        }
+        let .Some(mode) = requested_measurement() else { return !paired && !cycles && !plain }
+        if !paired && !cycles && !plain { return false }
+        let t = trial()
+        t.measure = mode
+        for phase in Phase.values() {
+            for stage in expected_stages(phase) {
+                let cmd = stage_command(t,phase,stage)
+                let env = cmd.env ?? return false
+                let first = phase == .Fresh && stage == .Live
+                if env.contains("OPENMSP_TEST_MEASURE=1") != (first && paired) ||
+                    env.contains("OPENMSP_TEST_CYCLES=1") != (first && cycles) ||
+                    cmd.args.contains("--show-output") != (first && !plain) { return false }
+            }
+        }
+        true
+    }
+}
+
+@derive(Copy)
+priv struct TimingModel {}
+
+impl verify.Named<TimingEdit> for TimingModel {
+    fn action_name(_m: Self,a: TimingEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TimingOptions,TimingEdit> for TimingModel {
+    fn init(_m: Self,mut out: Vec<TimingOptions>) { out.push(TimingOptions {}) }
+    fn actions(_m: Self,_s: TimingOptions,mut out: Vec<TimingEdit>) {
+        for value in TimingOption.values() {
+            out.push(.Paired(value))
+            out.push(.Cycles(value))
+        }
+    }
+    fn step(_m: Self,s: TimingOptions,a: TimingEdit) -> Option<TimingOptions> {
+        let next = s
+        match a {
+            .Paired(value) => next.paired = value
+            .Cycles(value) => next.cycles = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TimingOptions,mut broken: Vec<verify.FailureId>) {
+        if !option_holds(s) {
+            broken.push(verify.FailureId.invariant("PostgresTimingOptions",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only one explicit timing choice can reach the fresh live command" {
+    let spec = verify.spec<TimingModel,TimingOptions,TimingEdit>(TimingModel {})
+    let run = spec.try_explore(.{name:"PostgresTimingOptions",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 128
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CycleCase {
+    Good, Round, Slot, Polarity, Open, Close, Zero, Unmatched, Status, Missing, Extra,
+    LastTick, OneTooMany, Overflow
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CycleProbe {
+    priv index: u64 = 0
+    priv sample: CycleCase = .Good
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CycleEdit { Next, Choose(CycleCase) }
+
+priv struct CycleModel { priv example: CycleReport }
+
+priv fn cycle_holds(example: CycleReport,s: CycleProbe) -> bool {
+    let report = example.clone()
+    let i = s.index
+    let call = report.calls[i]
+    // All the original intervals total 374. Replace only this transaction
+    // and leave tick one available for the start of the shared connection.
+    let last = std.u64.MAX-375+call.elapsed_ns
+    match s.sample {
+        .Good => {}
+        .Round => report.calls[i].round = (call.round+1)%7
+        .Slot => report.calls[i].slot = call.slot%4+1
+        .Polarity => {
+            report.calls[i].reuse = !call.reuse
+            report.calls[i].open_ns = if call.reuse { 2 } else { 0 }
+            report.calls[i].close_ns = if call.reuse { 3 } else { 0 }
+        }
+        .Open => report.calls[i].open_ns = if call.reuse { 1 } else { 0 }
+        .Close => report.calls[i].close_ns = if call.reuse { 1 } else { 0 }
+        .Zero => report.calls[i].elapsed_ns = 0
+        .Unmatched => report.calls[i].matched = false
+        .Status => report.calls[i].status = 201
+        .Missing => { let _ = report.calls.remove(i) ?? return false }
+        .Extra => report.calls.push(call)
+        .LastTick => report.calls[i].elapsed_ns = last
+        .OneTooMany => report.calls[i].elapsed_ns = last+1
+        .Overflow => report.calls[i].elapsed_ns = std.u64.MAX
+    }
+    valid_cycles(report) == (s.sample is .Good | .LastTick)
+}
+
+impl verify.Named<CycleEdit> for CycleModel {
+    fn action_name(_m: Self,a: CycleEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CycleProbe,CycleEdit> for CycleModel {
+    fn init(_m: Self,mut out: Vec<CycleProbe>) { out.push(CycleProbe {}) }
+    fn actions(_m: Self,_s: CycleProbe,mut out: Vec<CycleEdit>) {
+        out.push(.Next)
+        for sample in CycleCase.values() { out.push(.Choose(sample)) }
+    }
+    fn step(_m: Self,s: CycleProbe,a: CycleEdit) -> Option<CycleProbe> {
+        let next = s
+        match a {
+            .Next => next.index = (s.index+1)%56
+            .Choose(value) => next.sample = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: CycleProbe,mut broken: Vec<verify.FailureId>) {
+        if !cycle_holds(m.example,s) {
+            broken.push(verify.FailureId.invariant("PostgresReadCycles",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: each serial read keeps its position, connection times, reply and clock budget" {
+    let example = std.json.decode<CycleReport>(cycle_fixture())?
+    assert example.calls.len() == 56
+    let spec = verify.spec<CycleModel,CycleProbe,CycleEdit>(CycleModel { example })
+    let run = spec.try_explore(.{name:"PostgresReadCycles",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 784 && run.space.generated_edges() == 11760
+}
