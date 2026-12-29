@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScheduleSubject { Calendar, Target, Rotation, Escalation }
+
+priv fn schedule_change_example(mut t: Tx,subject: ScheduleSubject) -> (Operation,str,Doc) fails { Fault } {
+    let (action,wire,kind) = match subject {
+        .Calendar => (PlanAction.SaveCalendar,"UpsertBusinessCalendar","calendar")
+        .Target => (PlanAction.SaveTarget,"UpsertSlaPolicy","sla_policy")
+        .Rotation => (PlanAction.SaveRotation,"UpsertOnCallSchedule","schedule")
+        .Escalation => (PlanAction.SaveEscalation,"UpsertEscalationPolicy","policy")
+    }
+    let form = scheduling_form(mut t,action)?
+    let command = plan_command(t.who,form)?
+    if command.operation != operation(wire)? || command.input.read<u64>("expected_version")? != 1 {
+        fail conflict("expected an edit of the first revision")
+    }
+    let q = command.input.clone()
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","save")
+    (command.operation,kind,q)
+}
+
+test "a numeric calendar ID cannot turn a rename into a second calendar" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("calendar-id")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let op = operation("UpsertBusinessCalendar")?
+        let original = parse(r#"{"name":"Desk","iana_timezone":"UTC"}"#)?
+        let row = test_owner(s,op,original)?.child("calendar")
+        let before = test_owner(s,.ListBusinessCalendars,Doc {})?
+        let q = parse(r#"{"name":"Renamed","iana_timezone":"UTC","calendar_id":42,"expected_version":1,"idempotency_key":"rename"}"#)?
+        assert (try test_owner(s,op,q)) is .Err(err) && err.status == 400
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        assert test_owner(reopened,.ListBusinessCalendars,Doc {})?.ordered() == before.ordered()
+        q.set("calendar_id",row.require("id")?)
+        let saved = test_owner(reopened,op,q)?
+        let edited = saved.child("calendar")
+        assert edited.require("id")? == row.require("id")? && edited.num("version") == 2 && edited.text("name") == "Renamed"
+        assert test_owner(s,op,q)?.ordered() == saved.ordered()
+        let rows = test_owner(s,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert rows.len() == 1 && rows[0].ordered() == edited.ordered()
+    }
+}
+
+test "scheduling edits reject Unicode padding before looking up the saved ID" {
+    for subject in ScheduleSubject.values() {
+        let t = trial_tx()
+        let (op,kind,q) = schedule_change_example(mut t,subject)?
+        let key = "${kind}_id"
+        let id = q.require(key)?
+        for value in ["\u{00a0}$id","$id\u{3000}","\u{3000}"] {
+            q.set(key,value)
+            assert refused_command(mut t,op,q,400)
+        }
+        q.set(key,id)
+        let saved = commit_test(mut t,op,q)?.child(kind)
+        assert saved.require("id")? == id && saved.num("version") == 2 && t.all(kind).len() == 1
+    }
+}
+
+test "a scheduling revision without its ID cannot create until both are omitted" {
+    for subject in ScheduleSubject.values() {
+        let t = trial_tx()
+        let (op,kind,q) = schedule_change_example(mut t,subject)?
+        let key = "${kind}_id"
+        let first = t.get(kind,q.require(key)?)?
+        q.set(key,"missing")
+        assert refused_command(mut t,op,q,404)
+        q.remove(key)
+        let admin = t.who.clone()
+        for caller in [scheduling_actor(.Operator),scheduling_actor(.Foreign)] {
+            t.who = caller.clone()
+            assert refused_command(mut t,op,q,403)
+        }
+        t.who = admin
+        assert refused_command(mut t,op,q,400)
+        q.remove("expected_version")
+        let saved = commit_test(mut t,op,q)?
+        let other = saved.child(kind)
+        assert other.num("version") == 1 && other.require("id")? != first.require("id")?
+        let snapshot = std.json.encode(t.data)
+        assert commit_test(mut t,op,q)?.ordered() == saved.ordered() && snapshot == std.json.encode(t.data)
+        assert t.all(kind).len() == 2 && t.get(kind,first.require("id")?)?.ordered() == first.ordered()
+        assert verify_journal(t).flag("chain_intact")
+    }
+}
+
+test "scheduling edits need the saved numeric version even when the text has the same digits" {
+    for subject in ScheduleSubject.values() {
+        let t = trial_tx()
+        let (op,kind,q) = schedule_change_example(mut t,subject)?
+        q.set("expected_version","1")
+        assert refused_command(mut t,op,q,400)
+        q.number("expected_version",1)
+        let saved = commit_test(mut t,op,q)?.child(kind)
+        assert saved.num("version") == 2 && saved.require("id")? == q.require("${kind}_id")?
+        q.set("name","Another")
+        q.number("expected_version",2)
+        assert refused_command(mut t,op,q,409)
+        q.set("idempotency_key","next")
+        q.number("expected_version",1)
+        assert refused_command(mut t,op,q,409)
+    }
+}

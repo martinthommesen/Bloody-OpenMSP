@@ -1,5 +1,24 @@
 # Compare records after a restart or restore
 
+## Read back a populated trial
+
+Stay in the shell from the [live interruption exercise](record-stream.md#live-interruption-exercise) with the same account, client library and private socket. Keep that cluster running and leave its records unchanged. Save both original `PostgreSQL return` lines before running this command from the checkout root.
+
+```sh
+(
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES
+    export OPENMSP_TEST_STREAM=1 OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
+    export BLOOD_NO_VERDICT_CACHE=1 LD_LIBRARY_PATH="$CLIENT_LIB"
+    timeout 1800s blood test tests/postgres/stage_readback.blood --engine native --show-output
+)
+```
+
+Require exit 0, `PostgreSQL stream readback verified.` and one executed and passed test with no cached result, skip or refusal. Compare the `inventory` and `records` lines byte for byte with the saved pair. A timeout, missing line or mismatch leaves the comparison unconfirmed. The test can pass without contacting PostgreSQL when the profile is unset.
+
+Run the [owner check](return-inventory.md) with the original inventory fingerprint to include scopes the client cannot see. Follow the [shutdown procedure](stage-lab.md#stop-the-cluster) when finished. To exercise a restart and restore automatically, run the [stream runner](stream-runner.md) in a separate lab.
+
+## Check the model offline
+
 Run this offline check from the checkout root with the [pinned toolchain](../toolchain.md). Leave the PostgreSQL test settings unset.
 
 ```sh

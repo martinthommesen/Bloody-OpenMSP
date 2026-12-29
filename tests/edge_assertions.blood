@@ -1,0 +1,56 @@
+namespace openmsp
+
+priv fn edge_assertion_source() -> Doc fails { Fault } {
+    parse(r#"{"name":"Office","connector_type":"topology","execution_plane":"EDGE_MTLS","edge_zone":"west"}"#)?
+}
+
+priv fn edge_assertion_chunk(binding: Doc) -> Doc fails { Fault } {
+    let q = field("connector_binding_id",binding.require("id")?)
+    q.number("connector_binding_version",binding.read<u64>("version")?)
+    q.set("idempotency_key","office-report")
+    q.put<Vec<Doc>>("assertions",[evidence_node("sid:office","RESOURCE")])
+    q
+}
+
+test "an edge collector can correct the chunk index and recover one exact acknowledgement after reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("edge-assertions")?
+        defer dir.close_quiet()
+        let server = transport_fixture(dir.join("assertions.db")?)?
+        zone_gateway(mut server)
+        let binding = test_owner(server,.RegisterConnectorBinding,edge_assertion_source()?)?.read<Doc>("binding")?
+        let query = field("subject_uri","sid:office")
+        let before = inspect_store(server.path,server.secret,"")?
+        let q = edge_assertion_chunk(binding)?
+        let path = "/rpc/StreamEdgeAssertions"
+        provide { Web(server.clone()) } {
+            let absent = http.call_req(http.TestReq.post(path).json(q).bearer(EDGE_TEST_BEARER))
+            assert absent.error.is_none()
+            std.r#test.assert_msg(absent.status == 400,"Expected 400 for a missing chunk_index, got ${absent.status}")
+            q.set("chunk_index","7")
+            let _ = exchange(http.TestReq.post(path).json(q),400,EDGE_TEST_BEARER)
+            q.number("chunk_index",7)
+            q.set("zone","east")
+            let _ = exchange(http.TestReq.post(path).json(q),403,EDGE_TEST_BEARER)
+            q.set("zone","west")
+            let stale = q.clone()
+            stale.number("connector_binding_version",binding.read<u64>("version")?+1)
+            let _ = exchange(http.TestReq.post(path).json(stale),409,EDGE_TEST_BEARER)
+            let broken = q.clone()
+            broken.put<Vec<Doc>>("assertions",[evidence_node("sid:office","RESOURCE"),Doc {}])
+            let _ = exchange(http.TestReq.post(path).json(broken),400,EDGE_TEST_BEARER)
+            assert inspect_store(server.path,server.secret,"")? == before
+            let ack = exchange(http.TestReq.post(path).json(q),200,EDGE_TEST_BEARER).json<Doc>()?
+            assert ack.read<u64>("last_acked_chunk_index")? == 7
+            assert ack.read<u64>("total_accepted")? == 1
+            let saved = inspect_store(server.path,server.secret,"")?
+            assert saved.receipts == before.receipts+1 && saved.journal_entries == before.journal_entries+1
+            let retry = exchange(http.TestReq.post(path).json(q),200,EDGE_TEST_BEARER).json<Doc>()?
+            assert retry.ordered() == ack.ordered()
+            assert inspect_store(server.path,server.secret,"")? == saved
+        }
+        let stored = test_owner(server,.ListNodeAssertions,query)?.read<Vec<Doc>>("assertions")?
+        assert stored.len() == 1
+        assert stored[0].require("source_binding_id")? == binding.require("id")?
+    }
+}
