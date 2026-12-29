@@ -1,0 +1,89 @@
+namespace openmsp
+
+priv fn delivery_candidate_queue(active: bool) -> Tx {
+    let t = trial_tx()
+    let sub = field("active",true)
+    sub.set("tmf_api_code","TMF642")
+    sub.set("callback_url","https://notify.test/events")
+    let _ = t.save("subscription","live",sub)
+    sub.toggle("active",active)
+    let _ = t.save("subscription","other",sub)
+    t.who.role = .Worker
+    t.op = .ClaimDelivery
+    t
+}
+
+priv fn delivery_candidate_row(route: str,status: DeliveryStatus,at: u64,attempts: u64 = 0) -> Doc {
+    let row = field("subscription_id",route)
+    row.put("status",status)
+    row.number("next_attempt_at",at)
+    row.number("attempt_count",attempts)
+    row.set("payload","alarm")
+    if status == .Sending {
+        row.set("lease_actor","earlier worker")
+        row.set("lease_hash",digest("old lease"))
+    }
+    row
+}
+
+priv fn idle_claim_bytes(width: u64) -> u64 fails { Fault } {
+    let t = delivery_candidate_queue(true)
+    let body = std.text.repeat("x",width)
+    for status in [DeliveryStatus.Delivered,.DeadLetter,.Cancelled,.Sending] {
+        let at = if status == .Sending { t.now+1 } else { t.now }
+        let row = delivery_candidate_row("live",status,at,1)
+        row.set("payload",body)
+        let _ = t.add("delivery",row)
+    }
+    let request = field<Vec<str>>("subscription_ids",["live"])
+    let seq = t.seq()
+    let before = std.perf.heap_bytes()
+    let result = execute(mut t,request)?
+    let used = std.perf.heap_bytes() - before
+    if !result.flag("idle") || result.has("delivery") || seq != t.seq() { fail conflict("expected unchanged idle poll") }
+    used
+}
+
+test "idle ClaimDelivery allocation is independent of terminal and unexpired lease body size" {
+    let small = idle_claim_bytes(32)?
+    let large = idle_claim_bytes(16384)?
+    assert small > 0 && large <= small
+}
+
+test "ClaimDelivery reaches an invalid status only after the earlier grant and rolls back retirement" (seed: u64,mut draws: std.Tape) {
+    let t = delivery_candidate_queue(false)
+    let q = field<Vec<str>>("subscription_ids",["live"])
+    let now = t.now
+    let _ = t.save("delivery","first",delivery_candidate_row("live",.Pending,now))
+    let _ = t.save("delivery","withdrawn",delivery_candidate_row("other",.Pending,now+1))
+    let bad = delivery_candidate_row("other",.Sending,now+1,1)
+    match draws.pick(5) {
+        0 => bad.remove("status")
+        1 => bad.fields.insert("status",.Null)
+        2 => bad.number("status",1)
+        3 => bad.set("status","delivered ")
+        _ => bad.set("status","unknown")
+    }
+    let _ = t.save("delivery","bad",bad)
+    let _ = t.save("delivery","last",delivery_candidate_row("live",.Pending,now))
+    let first = commit_test(mut t,.ClaimDelivery,q)?
+    assert first.read<Doc>("delivery")?.text("id") == "first" && first.num("cancelled_deliveries") == 0
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let rejected = try commit_test(mut t,.ClaimDelivery,q)
+    assert rejected is .Err(e) && e.status == 400 && e.message == "invalid status"
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    bad.put("status",DeliveryStatus.Sending)
+    let _ = t.save("delivery","bad",bad)
+    let retry = commit_test(mut t,.ClaimDelivery,q)?
+    assert retry.read<Doc>("delivery")?.text("id") == "last" && retry.num("cancelled_deliveries") == 1
+    assert t.get("delivery","withdrawn")?.read<DeliveryStatus>("status")? == .Cancelled
+}
+
+test "a missing subscription on a future pending row precedes a later invalid delivery status" {
+    let t = delivery_candidate_queue(true)
+    let now = t.now
+    let _ = t.save("delivery","first",delivery_candidate_row("missing",.Pending,now+1))
+    let _ = t.save("delivery","last",Doc {})
+    assert refused_command(mut t,.ClaimDelivery,Doc {},404)
+}

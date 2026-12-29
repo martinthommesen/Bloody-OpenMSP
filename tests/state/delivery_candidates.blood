@@ -1,0 +1,99 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeliveryCandidateModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AttemptTime { Past, Equal, Future }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DeliveryCandidateCase {
+    priv status: DeliveryStatus = .Pending
+    priv at: AttemptTime = .Equal
+    priv active: bool = true
+    priv selected: bool = true
+    priv exhausted: bool = false
+}
+
+impl verify.Named<DeliveryCandidateCase> for DeliveryCandidateModel {
+    fn action_name(_m: Self,a: DeliveryCandidateCase) -> str { std.text.show(a) }
+}
+
+// Put a known grant immediately behind the row under test. Every poll
+// must grant exactly once, after any earlier cancellation or dead letter.
+priv fn candidate_poll_matches(s: DeliveryCandidateCase) -> bool fails { Fault } {
+    let t = delivery_candidate_queue(s.active)
+    let now = t.now
+    let at = match s.at { .Past => now-1, .Equal => now, .Future => now+1 }
+    let attempts = if s.exhausted { 5u64 } else { 1u64 }
+    let first = t.save("delivery","first",delivery_candidate_row("other",s.status,at,attempts))
+    let last = t.save("delivery","last",delivery_candidate_row("live",.Pending,now))
+    let q = if s.selected { field<Vec<str>>("subscription_ids",["live","other"]) }
+        else { field<Vec<str>>("subscription_ids",["live"]) }
+    let start = t.data.journal.len()
+    let result = commit_test(mut t,.ClaimDelivery,q)?
+    let grant = result.read<Doc>("delivery")?
+    let due = s.at != .Future
+    let cancel = !s.active && (s.status == .Pending || (s.status == .Sending && due))
+    let offered = s.active && s.selected && due && (s.status is .Pending | .Sending)
+    let expire = offered && s.exhausted
+    let grant_first = offered && !s.exhausted
+    let id = if grant_first { "first" } else { "last" }
+    let updated = t.get("delivery","first")?
+    let extra = if cancel || expire { 1u64 } else { 0u64 }
+    if result.read<u64>("cancelled_deliveries")? != (if cancel { 1u64 } else { 0u64 }) ||
+        result.read<u64>("expired_deliveries")? != (if expire { 1u64 } else { 0u64 }) ||
+        t.data.journal.len() != start+extra+1 || t.data.journal[start+extra].change.entity_id != id { return false }
+    if cancel || expire {
+        let status = if cancel { DeliveryStatus.Cancelled } else { DeliveryStatus.DeadLetter }
+        if t.data.journal[start].change.entity_id != "first" || updated.read<DeliveryStatus>("status")? != status ||
+            updated.num("version") != 2 || updated.has("lease_hash") || updated.has("lease_actor") { return false }
+    } else if grant_first {
+        if std.json.encode(t.get("delivery","last")?) != std.json.encode(last) { return false }
+    } else if std.json.encode(updated) != std.json.encode(first) { return false }
+    let saved = t.get("delivery",id)?
+    !result.flag("idle") && grant.text("id") == id && grant.read<DeliveryStatus>("status")? == .Sending &&
+        grant.num("version") == 2 && saved.num("version") == 2 && saved.text("lease_actor") == t.who.actor &&
+        grant.num("attempt_count") == (if grant_first { attempts+1 } else { 1u64 }) && grant.num("next_attempt_at") == now+60 &&
+        !grant.has("lease_hash") && saved.require("lease_hash")? == digest(grant.require("lease")?)
+}
+
+impl verify.Model<DeliveryCandidateCase,DeliveryCandidateCase> for DeliveryCandidateModel {
+    fn init(_m: Self,mut out: Vec<DeliveryCandidateCase>) { out.push(DeliveryCandidateCase {}) }
+    fn actions(_m: Self,s: DeliveryCandidateCase,mut out: Vec<DeliveryCandidateCase>) {
+        for status in DeliveryStatus.values() {
+            if status == s.status { continue }
+            let a = s
+            a.status = status
+            out.push(a)
+        }
+        for at in AttemptTime.values() {
+            if at == s.at { continue }
+            let a = s
+            a.at = at
+            out.push(a)
+        }
+        let route = s
+        route.active = !s.active
+        out.push(route)
+        let worker = s
+        worker.selected = !s.selected
+        out.push(worker)
+        let limit = s
+        limit.exhausted = !s.exhausted
+        out.push(limit)
+    }
+    fn step(_m: Self,_s: DeliveryCandidateCase,a: DeliveryCandidateCase) -> Option<DeliveryCandidateCase> { .Some(a) }
+    fn check(_m: Self,s: DeliveryCandidateCase,mut errors: Vec<verify.FailureId>) {
+        if !(candidate_poll_matches(s) ?? false) {
+            errors.push(verify.FailureId.invariant("DeliveryCandidate",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: ClaimDelivery respects the first grant and changes only earlier due or retired work" {
+    let spec = verify.spec<DeliveryCandidateModel,DeliveryCandidateCase,DeliveryCandidateCase>(DeliveryCandidateModel {})
+    let run = spec.try_explore(.{ name:"DeliveryCandidate",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 1080
+}
