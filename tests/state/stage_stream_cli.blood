@@ -1,0 +1,141 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ResumeNumber { First, Last, Zero, LeadingZero, Plus, Negative, Padded, TooLarge, Unsigned, Overflow }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ResumeBinding { Exact, Empty, Uppercase, Nonhex }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PrintedProgress { Partial, Terminal, Zero, TooLarge, OtherSource, InvalidPin, BadBinding }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StreamFailure { Conflict, Failed, Uncertain, OtherStatus, Private }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StreamCliCase {
+    Begin
+    Resume(ResumeNumber,ResumeBinding)
+    Print(PrintedProgress)
+    Failure(StreamFailure)
+}
+
+priv fn stream_resume_agrees(n: ResumeNumber,b: ResumeBinding) -> bool {
+    let number = match n {
+        .First => "1"
+        .Last => "9223372036854775807"
+        .Zero => "0"
+        .LeadingZero => "01"
+        .Plus => "+1"
+        .Negative => "-1"
+        .Padded => " 1"
+        .TooLarge => "9223372036854775808"
+        .Unsigned => "18446744073709551615"
+        .Overflow => "18446744073709551616"
+    }
+    let binding = match b {
+        .Exact => std.text.repeat("9f",32)
+        .Empty => ""
+        .Uppercase => std.text.repeat("A",64)
+        .Nonhex => std.text.repeat("g",64)
+    }
+    let pin = std.text.repeat("0",64)
+    let args = stream_target_args(pin)
+    args.push("--after")
+    args.push(number)
+    args.push(binding.clone())
+    let parsed = stage_stream_request(args)
+    if b != .Exact || !(n is .First | .Last) { return parsed.is_none() }
+    let (target,intent) = parsed ?? return false
+    let ordinal = if n == .First { 1u64 } else { 9223372036854775807u64 }
+    let expected = StageIntent.After { ordinal,binding }
+    target.expected == pin && intent == expected
+}
+
+priv fn printed_progress_agrees(p: PrintedProgress) -> bool {
+    let pin = if p == .InvalidPin { "private" } else { digest("source") }
+    let snapshot_id = if p == .OtherSource { digest("other") } else { pin.clone() }
+    let binding = if p == .BadBinding { "private" } else { digest("binding") }
+    let complete = p == .Terminal
+    let ordinal = match p {
+        .Zero => 0u64
+        .TooLarge => 9223372036854775808u64
+        .Terminal => 9223372036854775807u64
+        _ => 1u64
+    }
+    let receipt = StageProgress { snapshot_id,ordinal,binding:binding.clone(),complete }
+    provide { std.sys.Stdio.Capture } {
+        let written = provide { StageReceiptLines(pin.clone()) } { ProgressWriter.emit(receipt) }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? return false
+        if !std.sys.Stdio.Capture.stderr_bytes().is_empty() { return false }
+        if !(p is .Partial | .Terminal) { return !written && out.is_empty() }
+        written && out == "{\"snapshot_id\":\"$pin\",\"ordinal\":$ordinal,\"binding\":\"$binding\",\"complete\":$complete}\n"
+    }
+}
+
+priv fn stream_error_agrees(kind: StreamFailure) -> bool {
+    let fault = match kind {
+        .Conflict => stage_problem(.Conflict)
+        .Failed => stage_problem(.Failed)
+        .Uncertain => stage_problem(.Uncertain)
+        .OtherStatus => Fault { status:409,code:"commit_unknown",message:"private" }
+        .Private => Fault { status:503,code:"private",message:"private" }
+    }
+    let expected = if kind == .Uncertain {
+        "Stage commit outcome unknown. Keep both stores isolated. Retry the same snapshot and target from your last intact receipt.\n"
+    } else {
+        "Stream staging could not be confirmed. Keep both stores isolated. Discard any partial line and retain your last intact receipt.\n"
+    }
+    provide { std.sys.Stdio.Capture } {
+        let status = stage_stream_result(.Err(fault))
+        let err = std.sys.Stdio.Capture.stderr_text() ?? return false
+        status == 1 && std.sys.Stdio.Capture.stdout_bytes().is_empty() && err == expected
+    }
+}
+
+priv fn stream_cli_agrees(c: StreamCliCase) -> bool {
+    match c {
+        .Begin => {
+            let pin = digest("initial")
+            let args = stream_target_args(pin)
+            args.push("--begin")
+            let (target,intent) = stage_stream_request(args) ?? return false
+            target.expected == pin && intent == .Begin
+        }
+        .Resume(number,binding) => stream_resume_agrees(number,binding)
+        .Print(receipt) => printed_progress_agrees(receipt)
+        .Failure(kind) => stream_error_agrees(kind)
+    }
+}
+
+@derive(Copy)
+priv struct StageStreamCliModel {}
+
+impl verify.Named<StreamCliCase> for StageStreamCliModel {
+    fn action_name(_m: Self,a: StreamCliCase) -> str { std.text.show(a) }
+}
+
+impl verify.Model<StreamCliCase,StreamCliCase> for StageStreamCliModel {
+    fn init(_m: Self,mut out: Vec<StreamCliCase>) { out.push(.Begin) }
+    fn actions(_m: Self,_s: StreamCliCase,mut out: Vec<StreamCliCase>) {
+        out.push(.Begin)
+        for n in ResumeNumber.values() {
+            for b in ResumeBinding.values() { out.push(.Resume(n,b)) }
+        }
+        for p in PrintedProgress.values() { out.push(.Print(p)) }
+        for f in StreamFailure.values() { out.push(.Failure(f)) }
+    }
+    fn step(_m: Self,_s: StreamCliCase,a: StreamCliCase) -> Option<StreamCliCase> { .Some(a) }
+    fn check(_m: Self,s: StreamCliCase,mut errors: Vec<verify.FailureId>) {
+        if !stream_cli_agrees(s) {
+            errors.push(verify.FailureId.invariant("StageStreamCli",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: resume from a canonical receipt and publish only matching progress or a redacted failure" {
+    let spec = verify.spec<StageStreamCliModel,StreamCliCase,StreamCliCase>(StageStreamCliModel {})
+    let run = spec.try_explore(.{ name:"StageStreamCli",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 53 && run.space.generated_edges() == 2809
+}

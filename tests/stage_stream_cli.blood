@@ -1,0 +1,104 @@
+namespace openmsp
+
+priv fn stream_target_args(pin: str) -> Vec<str> {
+    ["stage-stream","--synthetic","/run/private","postgres","agent","--expect",pin.clone()]
+}
+
+test "stream staging preserves the exact target and refuses a changed argument" (seed: u64,mut tape: std.Tape) {
+    let pin = digest("source-$seed")
+    let binding = digest("owner-$seed")
+    let ordinal = 1+tape.pick(1000000)
+    let args = stream_target_args(pin)
+    let intent = if tape.pick(2) == 0 {
+        args.push("--begin")
+        StageIntent.Begin
+    } else {
+        args.push("--after")
+        args.push("$ordinal")
+        args.push(binding.clone())
+        StageIntent.After { ordinal,binding }
+    }
+    assert stage_stream_requested(args) && !stage_requested(args)
+    let (target,mode) = stage_stream_request(args) ?? fail invalid("missing stream request")
+    assert mode == intent && target.expected == pin
+    assert target.config.directory == "/run/private" && target.config.port == 57543
+    assert target.config.server == "postgres" && target.config.client == "agent"
+    let at = tape.pick(args.len())
+    let padded = "${args[at]} "
+    args[at] = padded
+    assert stage_stream_requested(args) == (at != 0)
+    assert stage_stream_request(args).is_none()
+}
+
+test "one explicit stream intent is required and cannot select an atomic stage" {
+    let pin = digest("source")
+    let binding = digest("owner")
+    let endings: Vec<Vec<str>> = [
+        [],["--resume"],["--begin","--begin"],["--after"],["--after","1"],
+        ["--after","1",binding.clone(),"extra"],["--begin","--after","1",binding.clone()],
+        ["--after","1",binding.clone(),"--begin"],["--begin","1",binding.clone()]
+    ]
+    for tail in endings {
+        let args = stream_target_args(pin)
+        for word in tail { args.push(word.clone()) }
+        assert stage_stream_requested(args) && stage_stream_request(args).is_none()
+        assert stage_request(args).is_none()
+    }
+    let atomic = stream_target_args(pin)
+    atomic[0] = "stage-records"
+    assert stage_requested(atomic) && !stage_stream_requested(atomic) && stage_request(atomic).is_some()
+    atomic.push("--begin")
+    assert stage_request(atomic).is_none() && stage_stream_request(atomic).is_none()
+    assert !stage_stream_requested([]) && stage_stream_request([]).is_none()
+    assert HELP.contains("stage-stream --synthetic") && HELP.contains("--begin") && HELP.contains("--after ORDINAL BINDING")
+}
+
+test "a failed output preserves the last intact receipt and a terminal retry adds no summary" {
+    let pin = digest("source")
+    let first = StageProgress { snapshot_id:pin.clone(),ordinal:1,binding:digest("first"),complete:false }
+    let last = StageProgress { snapshot_id:pin.clone(),ordinal:2,binding:digest("last"),complete:true }
+    provide { std.sys.Stdio.Capture } {
+        provide { StageReceiptLines(pin.clone()) } { assert ProgressWriter.emit(first) }
+        provide { std.sys.Stdio.Full } {
+            provide { StageReceiptLines(pin.clone()) } { assert !ProgressWriter.emit(last) }
+        }
+        assert stage_stream_result(.Err(conflict("private output failure"))) == 1
+        assert std.sys.Stdio.Capture.stdout_text()? == "${std.json.encode(first)}\n"
+        let err = std.sys.Stdio.Capture.stderr_text()?
+        assert !err.is_empty() && !err.contains("private")
+        std.sys.Stdio.Capture.clear_stderr()
+        provide { StageReceiptLines(pin.clone()) } { assert ProgressWriter.emit(last) }
+        assert stage_stream_result(.Ok(())) == 0
+        assert std.sys.Stdio.Capture.stdout_text()? == "${std.json.encode(first)}\n${std.json.encode(last)}\n"
+        assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+    }
+}
+
+@target(os: "linux")
+test "stream staging rejects bad usage, a changed pin and a refused target without exposing the source" {
+    provide { std.sys.Host,openmsp.postgres.Pg } {
+        let dir = std.r#test.TempDir.new_in("/tmp","openmsp-stream")?
+        defer dir.close_quiet()
+        let path = dir.join("private.db")?
+        initialize_store(path,STORE_TEST_KEY)?
+        let before = std.sys.Fs.read(path)?
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            // Keep even a valid source away from a native handshake.
+            std.sys.Env.Test.set("PGSERVICE","disabled")
+            std.sys.Env.Test.set("OPENMSP_DB",path)
+            std.sys.Env.Test.set("OPENMSP_SECRET",STORE_TEST_KEY)
+            let args = stream_target_args(digest("old"))
+            args[2] = dir.path().clone()
+            assert stage_stream_cli(args) == 2
+            assert std.sys.Stdio.Capture.stderr_text()?.starts_with("Usage: openmsp stage-stream --synthetic ")
+            std.sys.Stdio.Capture.clear_stderr()
+            args.push("--begin")
+            assert stage_stream_cli(args) == 1
+            args[6] = inspect_store(path,STORE_TEST_KEY,"")?.snapshot_id
+            assert stage_stream_cli(args) == 1
+            let err = std.sys.Stdio.Capture.stderr_text()?
+            assert !err.is_empty() && !err.contains(dir.path()) && !err.contains(STORE_TEST_KEY) && !err.contains(args[6])
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Fs.read(path)? == before
+        }
+    }
+}
