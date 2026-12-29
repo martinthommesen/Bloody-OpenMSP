@@ -11,7 +11,7 @@ blood test tests/state/record_node_detail.blood --engine native
 
 After authorization, the [loader](../../adapters/database/postgres/node_detail.blood) looks up the trimmed SID as an alias ID. It uses the resolved SID to read two ordered selections in the same transaction, one for stored nodes and one for node assertions. The [subject index](../../kernel/lookups.blood) excludes edges. A digest identifies candidates. The [handler](../../domains/topology.blood) checks the exact SID after [projection](../../domains/assertions/projection.blood). At equal effective times the last observation from a source wins.
 
-Each selection has at most 500 rows. A missing count means the selection was empty at import. A stored zero, a larger count, a repeated row or a misplaced member causes a 409 conflict. Discard that transaction. Do not truncate history to fit the qualification limit. An absent current node returns 404.
+Each selection has at most 500 rows. An empty selection has no count. When a subject receives its first node observation, the [writer](record-fact-counts.md) must add the count and the member together. A stored zero, a larger count, a repeated row or a misplaced member causes a 409 conflict. Discard that transaction. Do not truncate history to fit the qualification limit. An absent current node returns 404.
 
 The [membership reader](../../adapters/database/postgres/membership.blood) checks position and identity. It reads sealed values over 16 KiB individually in the same snapshot. The limits on a query and on rows per selection do not bound peak memory to the size of one page.
 
@@ -23,4 +23,4 @@ Let Blood select the engine for the generated tape cases. The scenarios use a re
 
 Run the [private PostgreSQL exercise](postgres-runner.md#exercise-the-private-database) on Linux for SQL and driver coverage. On a fresh database the [live fixture](../../tests/postgres/live.blood) stages a verified source, compares direct and alias reads and checks refusals for missing or invalid input, unauthorized access and an unavailable sequence. It adds a valid stored node to the wrong subject selection and requires a conflict even though a matching observation exists. Closing the transaction discards this entire fixture.
 
-The finite model excludes SQL, concurrent changes, crash recovery and timing. The private comparison qualifies a read against imported data. It does not exercise topology writes in PostgreSQL.
+The finite model excludes SQL, concurrent changes, crash recovery and timing. This fixture compares reads against imported data. A [separate fixture](record-assertion-ingest.md) exercises new observations and checks the updated projection before rolling back.

@@ -61,6 +61,9 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Published work and alarms](verification/record-published-detail.md) | Check the saved work item or alarm selected by a typed detail request. |
 | [Published inventory](verification/record-inventory-detail.md) | Resolve one service or resource and check its current layer under the list permission. |
 | [Topology detail](verification/record-node-detail.md) | Resolve one SID, its aliases and its current facts. |
+| [Observation batches](verification/record-assertion-writes.md) | Authorize the source, resolve aliases and verify journal entries and replies. |
+| [Node fact counts](verification/record-fact-counts.md) | Advance ordered subject histories without changing unrelated selections. |
+| [Observation trial](verification/record-assertion-ingest.md) | Compare projections, retries and rollback after a late refusal. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
 | [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
