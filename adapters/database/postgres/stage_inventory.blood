@@ -1,0 +1,91 @@
+namespace openmsp
+
+// The header retains the original v25 owner list. The two parallel
+// vectors follow the expanded transfer order, including empty companies.
+priv struct StageInventory {
+    priv header: TransferHeader
+    priv scopes: Vec<str> = []
+    priv digests: Vec<str> = []
+}
+
+priv struct StageOwner {
+    priv owner: str
+    priv data: Partition
+}
+
+priv struct StageWalk {
+    priv stored: u64 = 0
+    priv empty: Option<Vec<str>> = .None
+    priv next: u64 = 0
+    priv directory: Option<Partition> = .None
+}
+
+// As in transfer_source, expand the directory at its actual position.
+// Only the provider needs to wait while its empty companies are yielded.
+priv fn next_stage_owner(mut source: VerifiedSource,mut walk: StageWalk)
+    -> Option<StageOwner> needs { std.sys.Fs } fails { Fault } {
+    loop {
+        if walk.empty is .Some(ids) && walk.next < ids.len() {
+            let owner = ids[walk.next].clone()
+            walk.next += 1
+            return .Some(StageOwner { owner,data:Partition {} })
+        }
+        if walk.directory.is_some() {
+            let data = std.mem.replace(mut walk.directory,.None) ?? fail conflict("missing source directory")
+            return .Some(StageOwner { owner:"_provider",data:move data })
+        }
+        let .Some(partition) = next_source_partition(mut source)? else { return .None }
+        let SourcePartition { owner,ordinal,data } = move partition
+        if ordinal != walk.stored || ordinal >= source.report.partitions || ordinal >= source.owners.len() ||
+            source.owners[ordinal] != owner { fail conflict("unexpected source ordinal") }
+        walk.stored = next_transfer_ordinal(walk.stored)?
+        if owner != "_provider" { return .Some(StageOwner { owner,data:move data }) }
+        if walk.empty.is_some() { fail conflict("duplicate source directory") }
+        walk.empty = .Some(directory_only_companies(data,source.owners)?)
+        walk.directory = .Some(move data)
+    }
+}
+
+priv fn check_stage_end(source: VerifiedSource,walk: StageWalk,total: u64) fails { Fault } {
+    let extra: Option<u64> = if walk.empty is .Some(ids) { .Some(ids.len()) } else { .None }
+    let expanded = verified_transfer_scopes(source.report.partitions,walk.stored,extra)?
+    if !(source.cursor is .Finished) || expanded != total || walk.directory.is_some() {
+        fail conflict("incomplete source inventory")
+    }
+}
+
+priv fn stage_inventory(path: str,secret: str,expected: str)
+    -> StageInventory needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let source = open_verified_source(path,secret,expected)?
+    defer close_verified_source(move source)
+    let plan = StageInventory {
+        header:TransferHeader { schema:RECORD_SCHEMA,source:source.report.clone(),owners:source.owners.clone() }
+    }
+    let walk = StageWalk {}
+    let seen = Set.new<str>()
+    loop {
+        let .Some(item) = next_stage_owner(mut source,mut walk)? else { break }
+        let StageOwner { owner,data } = move item
+        if !seen.insert(owner.clone()) { fail conflict("duplicate source owner") }
+        plan.scopes.push(move owner)
+        plan.digests.push(transfer_content(data))
+    }
+    check_stage_end(source,walk,plan.scopes.len())?
+    move plan
+}
+
+priv fn planned_stage_owner(mut source: VerifiedSource,mut walk: StageWalk,plan: StageInventory,index: u64)
+    -> StageOwner needs { std.sys.Fs } fails { Fault } {
+    let item = next_stage_owner(mut source,mut walk)? ?? fail conflict("missing source owner")
+    if index >= plan.scopes.len() || index >= plan.digests.len() || plan.scopes[index] != item.owner ||
+        !std.crypto.ct_eq(plan.digests[index],transfer_content(item.data)) {
+        fail conflict("source owner changed after inventory")
+    }
+    // The final owner cannot enter a transaction until the source has
+    // authenticated the ordered seals and closed its read transaction.
+    if index+1 == plan.scopes.len() {
+        if next_stage_owner(mut source,mut walk)?.is_some() { fail conflict("unexpected source owner") }
+        check_stage_end(source,walk,plan.scopes.len())?
+    }
+    move item
+}

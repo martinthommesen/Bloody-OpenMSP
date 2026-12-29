@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Eq)
+priv enum StageIntent { Begin, After { ordinal: u64,binding: str } }
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct StageProgress {
+    priv snapshot_id: str
+    priv ordinal: u64
+    priv binding: str
+    priv complete: bool
+}
+
+priv service ProgressWriter {
+    fn emit(progress: StageProgress) -> bool
+}
+
+@derive(Eq)
+priv struct StagePrefix {
+    priv count: u64
+    priv token: str
+}
+
+@derive(Copy,Eq)
+priv enum StagePass { Trial, Commit }
+
+@derive(Copy,Eq)
+priv enum StageWork { Trial, Skip, Commit(bool) }
+
+priv fn stage_work(pass: StagePass,confirmed: u64,ordinal: u64,total: u64,cursor: SourceCursor)
+    -> StageWork fails { Fault } {
+    let last = ordinal == total
+    if ordinal == 0 || ordinal > total || confirmed > total || total > MAX_TRANSFER_ORDINAL ||
+        (last && !(cursor is .Finished)) || (!last && !(cursor is .Reading(_))) {
+        fail conflict("incomplete stage pass")
+    }
+    if pass == .Trial { return .Trial }
+    if ordinal <= confirmed { return .Skip }
+    if ordinal != next_transfer_ordinal(confirmed)? { fail conflict("missing stage predecessor") }
+    .Commit(last)
+}
+
+// stage_prefix authenticates the supplied receipt and permits at most
+// one more durable owner. An exact final receipt can be requested again.
+priv fn replay_stage_progress(intent: StageIntent,count: u64,total: u64) -> bool {
+    if count == 0 { return false }
+    if count == total { return true }
+    match intent {
+        .Begin => true
+        .After { ordinal,.. } => ordinal < count
+    }
+}
+
+priv fn publish_stage_progress(secret: str,pin: str,scopes: Vec<str>,prefix: StagePrefix)
+    needs { ProgressWriter } fails { Fault } {
+    let ordinal = prefix.count
+    if ordinal == 0 || ordinal > scopes.len() { fail conflict("invalid stage progress ordinal") }
+    let binding = transfer_progress_binding(secret,prefix.token,ordinal,scopes[ordinal-1])?
+    let receipt = StageProgress { snapshot_id:pin.clone(),ordinal,binding,complete:ordinal==scopes.len() }
+    if !ProgressWriter.emit(receipt) { fail conflict("could not publish confirmed stage progress") }
+}
+
+priv fn run_stage_pass(config: openmsp.postgres.Config,path: str,secret: str,plan: StageInventory,
+    initial: StagePrefix,pass: StagePass)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,ProgressWriter } fails { Fault } {
+    let source = open_verified_source(path,secret,plan.header.source.snapshot_id)?
+    defer close_verified_source(move source)
+    if source.report != plan.header.source || source.owners != plan.header.owners {
+        fail conflict("source inventory changed")
+    }
+    let prefix = initial.clone()
+    let walk = StageWalk {}
+    for i in 0..plan.scopes.len() {
+        let ordinal = next_transfer_ordinal(i)?
+        let item = planned_stage_owner(mut source,mut walk,plan,i)?
+        let StageOwner { owner,data } = move item
+        match stage_work(pass,prefix.count,ordinal,plan.scopes.len(),source.cursor)? {
+            .Trial => trial_stage_scope(config,secret,plan.header,prefix,ordinal,owner,move data)?
+            .Skip => {}
+            .Commit(complete) => {
+                let confirmed = commit_stage_scope(config,secret,plan.header,prefix,ordinal,owner,move data,complete)?
+                if confirmed.count != ordinal || (prefix.count > 0 && !std.crypto.ct_eq(prefix.token,confirmed.token)) {
+                    fail conflict("stage confirmation changed")
+                }
+                publish_stage_progress(secret,source.report.snapshot_id,plan.scopes,confirmed)?
+                prefix = move confirmed
+            }
+        }
+    }
+}
+
+priv fn stage_stream(config: openmsp.postgres.Config,path: str,secret: str,expected: str,intent: StageIntent)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,ProgressWriter } fails { Fault } {
+    let plan = stage_inventory(path,secret,expected)?
+    let prefix = stage_prefix(config,secret,plan.header,intent,plan.scopes)?
+    // Even an already committed owner must survive a complete readback
+    // before any receipt is published or any new transaction may commit.
+    run_stage_pass(config,path,secret,plan,prefix,.Trial)?
+    if replay_stage_progress(intent,prefix.count,plan.scopes.len()) {
+        publish_stage_progress(secret,expected,plan.scopes,prefix)?
+    }
+    if prefix.count < plan.scopes.len() {
+        run_stage_pass(config,path,secret,plan,prefix,.Commit)?
+    }
+}
