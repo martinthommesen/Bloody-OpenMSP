@@ -28,4 +28,4 @@ A final batch contains a service observation followed by sensor observation 501.
 
 Use a [separate transaction](../../tests/postgres/assertion_ingest/capacity.blood) to reach the outgoing limit. Start with one edge, refuse 500 more and confirm rollback. Retry with the same key and 499 edges. Check the count, replay and newest-first page against the source.
 
-See the finite checks for [assertion history](record-assertion-history.md), [assertion writes](record-assertion-writes.md), [fact counts](record-fact-counts.md) and [node detail](record-node-detail.md). This trial covers one synthetic company and its provider. It does not exercise PostgreSQL history listing, subscriber delivery, concurrent writers or recovery of committed assertions after restart.
+See the finite checks for [assertion history](record-assertion-history.md), [assertion writes](record-assertion-writes.md), [fact counts](record-fact-counts.md) and [node detail](record-node-detail.md). This trial covers one synthetic company and its provider. Subscriber delivery, concurrent writers and recovery of committed assertions after restart remain outside this trial.
