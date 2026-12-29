@@ -4,7 +4,9 @@ Use [IngestAssertions](../reference/context.md#ingestassertions) in the [private
 
 The [command boundary](../../adapters/database/postgres/transactions.blood) checks the selected company, current access and consistency before looking up a saved reply. A matching key returns the original result even if the connector has since been disabled. Changed input on the same key conflicts before connector or alias lookup.
 
-For a fresh request the [domain](../../domains/assertions.blood) checks the source before decoding the batch. Owners, admins and company operators may submit manually. Workers must provide an enabled binding at its current version. The lookup uses nonempty text exactly, including any spaces. Omit `connector_binding_id` for manual input. The current source rule also treats empty or non-text values as manual input and applies the same role check. An edge principal can submit through its own zone's edge stream on the full store. The record comparison excludes that stream and denies the edge principal direct ingestion.
+For a fresh request the [domain](../../domains/assertions.blood) checks the source before decoding the batch. Owners, admins and company operators can select manual priority 70 by omitting both `connector_binding_id` and `connector_binding_version`. They receive 400 for an empty or non-string ID or a version without an ID. Workers without a nonempty string ID receive 403. An edge principal needs a binding for its own zone on the full store's [edge stream](../reference/automation.md#streamedgeassertions). The record comparison excludes that stream and denies the edge principal direct ingestion.
+
+For connector priority 50, send the exact ID of an enabled binding and its current version as an unsigned JSON integer. A supplied version of the wrong type returns 400. An unknown ID returns 404, including when extra spaces change the ID. An existing binding with an omitted or stale version or a disabled binding returns 409. A saved reply for an earlier accepted input remains available on exact replay after the usual access and consistency checks.
 
 The batch must contain **1 to 1,000 observations**. The adapter validates them in order before looking up aliases. It reads each distinct trimmed subject or edge object URI once in the selected company, at most 2,000 keys. It reserves room for all sequence and row ordinals, one generation and an optional receipt. The ordinary command then runs with the same time and selected rows.
 
@@ -17,6 +19,8 @@ Commit the reply, checkpoint, rows, journal and membership changes together. On 
 ```sh
 blood test tests/postgres/assertion_writes.blood --engine native
 blood test tests/state/record_assertion_writes.blood --engine native
+blood test tests/postgres/assertion_identity.blood --engine native
+blood test tests/state/assertion_identity.blood --engine native
 ```
 
 The [native examples](../../tests/postgres/assertion_writes.blood) check source and error precedence, edge plane and zone, trimmed aliases, invalid subscriptions, altered effects, batch size and the last available sequence, row, generation and receipt slots.
@@ -24,3 +28,15 @@ The [native examples](../../tests/postgres/assertion_writes.blood) check source 
 The [model](../../tests/state/record_assertion_writes.blood) requires exhaustive `Proved` with **56 states and 672 transitions**. It crosses four authors, direct or aliased URIs and seven trials. Each trial uses a node, an edge and a future retirement. The trials cover keyed and unkeyed success, a late invalid lifetime, a foreign edge, discard then retry, replay and changed input. The worker uses the connector and the other three authors use manual input.
 
 Each case compares full execution with a projection that substitutes frozen owner rows for database reads. Accepted effects must match the reply, receipt, ordered assertions and journal suffix. Errors must agree exactly and leave the source unchanged. Replay must add no rows or history. This model excludes live SQL, the membership update, concurrent transactions, process failure and restart. A discarded in-memory transaction alone cannot demonstrate database rollback.
+
+## Check source identity
+
+The [source tests](../../tests/postgres/assertion_identity.blood) exercise nine refusals against a v25 snapshot, then reuse the failed keys for valid connector and manual submissions. Check the visible service name and priority after each success. A separate test reconstructs a saved receipt for an earlier empty ID and checks both replay paths. A fresh request with that ID must fail. The edge test covers an unbound principal, a mismatched zone, a quoted version and a corrected chunk.
+
+Require exhaustive `Proved` with **288 states and 6,336 transitions** for [AssertionOrigin](../../tests/state/assertion_identity.blood). Each state selects one of four authors, six ID inputs and twelve version inputs. Every action replaces one selection, including its current value.
+
+- The authors are an owner, admin, company operator and worker.
+- The ID is absent, empty, null, numeric, padded or exact.
+- The version is absent, `"1"`, `null`, `true`, `1.0`, `1e0`, `-1`, one above the unsigned 64-bit maximum, `0`, `1`, `2` or the maximum.
+
+Each case starts from the same enabled version-one binding. Full and projected commands must agree on the expected status and exact fault or reply. On success, compare all three assertion rows and the receipt, including checks of source, binding and priority on each row. A refusal must preserve the full state and stage no alias, assertion, receipt or journal entry. This finite check covers fresh keyed submissions in one company. It excludes edge streams, historical receipts, live SQL and arbitrary inputs. The [database trial](record-assertion-ingest.md) checks the refusal cases against real selected records.
