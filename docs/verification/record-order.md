@@ -35,7 +35,7 @@ Every restored owner also has to pass [selection reconciliation](record-members.
 
 The [live comparison](postgres-runner.md#exercise-the-private-database) first removes an active subscription from the incoming records. This must reject the import, including the provider rows already staged. A fresh transaction must still find an empty target.
 
-The [transfer](../../adapters/database/postgres/transfer.blood) writes one encrypted header with the source report and ordered owner list. The [schema](../../adapters/database/postgres/schema.sql) requires this header before a record can exist. The application role cannot replace it. Treat the source snapshot ID as a pin obtained independently from a trusted copy.
+The [transfer](../../adapters/database/postgres/transfer.blood) writes one encrypted header with the source report and ordered owner list. The [schema](../../adapters/database/postgres/schema.sql) requires this header before a record can exist. The application role cannot replace it. The [completion check](record-completion.md) also compares the number of scopes and verifies each owner at its original position. Treat the source snapshot ID as a pin obtained independently from a trusted copy.
 
 - If the transaction aborted, restart the complete read from that snapshot. The comparison stages all owners in one transaction.
 - If the commit reply was lost, retry against the same database. The importer must find the same header, the initial generation for every owner and matching ordered content. It reads the existing records without writing.

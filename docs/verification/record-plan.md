@@ -8,10 +8,11 @@ Use a fresh, disposable Linux cluster for each run. Follow the [private peer req
 
 Never run this against a working store. The fixture inserts synthetic placeholders, uses disk and generates WAL even though the transaction rolls back. Keep personal data and credentials out of the cluster and environment.
 
-As the owner, verify all three counts are zero before and after the trial. Disconnect before starting the fixture. It refuses other sessions.
+As the owner, verify all four counts are zero before and after the trial. Disconnect before starting the fixture. It refuses other sessions.
 
 ```sql
 SELECT (SELECT count(*) FROM work.source_snapshot) AS headers,
+       (SELECT count(*) FROM work.transfer_progress) AS progress,
        (SELECT count(*) FROM work.records) AS records,
        (SELECT count(*) FROM work.members) AS members;
 ```
@@ -32,7 +33,7 @@ env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PREFIX/lib" \
 
 Use a new process each time. A failed guard raises a division error. Any SQL error stops the file and disconnects, abandoning the transaction. To check refusal, substitute `application_name=wrong` on a fresh setup. Require a nonzero exit before the first insert and unchanged counts.
 
-On success require exit 0, `private_peer`, `empty_store`, `one_visible` and `separated` all equal to 1, then `ROLLBACK` and `rolled_back` equal to 1. The unscoped source header anchors both tables through foreign keys. Row security alone can hide an occupied store. After interruption, confirm the session has ended before checking the counts. Discard the trial on any discrepancy.
+On success require exit 0, `private_peer`, `empty_store`, `one_visible` and `separated` all equal to 1, then `ROLLBACK` and `rolled_back` equal to 1. The unscoped source header anchors records and progress through foreign keys. Memberships require a matching record. The fixture uses a placeholder header and never admits application commands. Row security alone can hide an occupied store. After interruption, confirm the session has ended before checking the counts. Discard the trial on any discrepancy.
 
 ## Compare the eight plans
 
