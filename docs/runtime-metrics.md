@@ -25,7 +25,7 @@ The default has no metrics listener. To enable one on `serve` or `gateway`, bind
 }
 ```
 
-2. Set `OPENMSP_RUNTIME_PROFILE` to the profile path. Provision a dedicated value from `openmsp generate-key` as `OPENMSP_RUNTIME_TOKEN` at each end. Pass secrets through the process environment. Use the [normal settings](runtime.md#settings) for the application.
+2. Set `OPENMSP_RUNTIME_PROFILE` to the profile path. Provision a dedicated value from `./openmsp generate-key` as `OPENMSP_RUNTIME_TOKEN` at each end. Pass secrets through the process environment. Use the [normal settings](runtime.md#settings) for the application.
 3. Start the application. A missing token, a malformed profile, reuse of a store or application key, or a shared port stops startup. If either server exits, OpenMSP cancels its sibling and waits for both listeners to return. Check both listeners after a restart.
 4. Have the authenticated collector send `GET /metrics` with `Authorization: Bearer <runtime token>` and the metrics host. Leave the query and body empty. Expect Prometheus text format 0.0.4 with `Cache-Control: no-store`. Missing or invalid authorization returns 401. Fix the client configuration before retrying.
 

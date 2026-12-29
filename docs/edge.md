@@ -64,9 +64,21 @@ A zone worker pulls approved tool calls from the control gateway. The worker nee
 }
 ```
 
-5. Run `openmsp edge edge.json --once`. A successful idle poll has zero calls and zero unavailable tools. Inspect missing credentials, unavailable bindings, failures and reviews on exit code 2. Configuration, control and transport errors return a fault. Omit `--once` for continuous polling. Restart after changing a profile or credential.
+5. Run `./openmsp edge edge.json --once`. A successful idle poll has zero calls and zero unavailable tools. Inspect missing credentials, unavailable bindings, failures and reviews on exit code 2. Configuration, control and transport errors return a fault. Omit `--once` for continuous polling. Restart after changing a profile or credential.
 
 The summary counts events in this cycle. If a claimed tool stops at renewal, `cancelled` increases and the worker sends no tool request. When the action also needs independent verification, `reviewed_later` increases once and `--once` exits 2. A cancellation before claim leaves no review. A later healthy idle poll exits 0 even when a previous cycle left an action in `REVIEW`. Check `ListAgentActions` with `status` set to `REVIEW` for the outstanding work.
+
+## Correct a rejected profile
+
+If the worker rejects `edge.json`, it prints a fault and exits with code 1 before polling. Correct the setting and rerun `./openmsp edge edge.json --once`.
+
+| Setting | What to check |
+| --- | --- |
+| `gateway.address` and `gateway.identity.peer_name` | Use a numeric IP address with a nonzero port and the gateway's exact lowercase DNS name. |
+| `gateway.timeout_ms` | Use `100` to `30000` milliseconds, inclusive. The default is `10000`. |
+| `zone` | Match the gateway principal's actor and the zone in each tool's `secret_ref_uri`. |
+| `gateway_credential_env` | Choose a different variable from each tool's `credential_env`. Each name starts with `OPENMSP_WORKER_KEY_` followed by one or more uppercase ASCII letters, digits or underscores. The whole name can contain up to 128 characters. |
+| `peers` | Include 1 to 128 entries. Set `kind` to `tool` for each entry. |
 
 ## After an interruption
 
