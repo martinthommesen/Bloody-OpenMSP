@@ -3,8 +3,8 @@ namespace workflows
 @derive(Copy)
 priv struct PersistModel {}
 
-@derive(Copy, Eq, Hash, Show)
-priv enum Write { Save, Reset, ForeignLock, Partial, SyncError, Unprotected, Unignored, Changed, Invalid }
+@derive(Copy, Eq, Hash, Show, std.Enum)
+priv enum Write { Save, Reset, ForeignLock, Partial, SyncError, Unprotected, Unignored, Changed, Invalid, Oversize }
 
 @derive(Eq, Hash)
 priv struct FileState {
@@ -15,8 +15,9 @@ priv struct FileState {
 priv const STAGED: str = "/repo/.git/workflows-env.lock"
 priv const VISIBLE: str = "/repo/.env"
 
-/// Only Git is stubbed. On Blood’s simulated disk the lock, file identity, bytes, flush,
-/// publication and cleanup are the same operations used in a real checkout.
+/// This layer simulates Git and Windows access controls. The production writer
+/// checks file identity, writes, syncs, renames and cleans up its lock on
+/// Blood’s simulated disk.
 priv layer SimCheckout(move action: Write, move outside: str): Checkout needs { std.sys.Fs } {
     fn metadata(root: str) -> str fails { SetupError } { "$root/.git" }
 
@@ -45,6 +46,7 @@ priv fn exercise_disk(s: FileState, a: Write) -> FileState needs { std.sys.Fs, s
     let value = match a {
         .Reset => "0"
         .Invalid => "value\nB=bad"
+        .Oversize => std.text.repeat("x", 1_048_576 - "A=".len())
         _ => "1"
     }
     let outside = if s.body == "A=outside\n" { "A=external\n" } else { "A=outside\n" }
@@ -56,18 +58,19 @@ priv fn exercise_disk(s: FileState, a: Write) -> FileState needs { std.sys.Fs, s
         .Changed => outside.clone()
         _ => s.body.clone()
     }
-    let body = if std.sys.Fs.exists(VISIBLE)? { std.sys.Fs.read_text(VISIBLE)? } else { "" }
+    let exists = std.sys.Fs.exists(VISIBLE)?
+    let body = if exists { std.sys.Fs.read_text(VISIBLE)? } else { "" }
     let ok = match a {
         .Save | .Reset => !attempt.is_err()
         .Partial | .SyncError => attempt is .Err(.Storage)
-        .Unprotected => attempt is .Err(.Unsafe)
+        .Unprotected | .Oversize => attempt is .Err(.Unsafe)
         .Unignored => attempt is .Err(.Project)
         .Changed => attempt is .Err(.Changed)
         .Invalid => attempt is .Err(.InvalidValue)
         .ForeignLock => attempt is .Err(.Busy)
     }
     if !ok { return FileState { error: "unexpected result ${std.text.show(a)} ${std.text.show(attempt)}" } }
-    if body != expected { return FileState { error: "changed file" } }
+    if exists != !expected.is_empty() || body != expected { return FileState { error: "changed file" } }
     if std.sys.Fs.exists(STAGED)? != (a == .ForeignLock) { return FileState { error: "lock ownership" } }
     if a == .ForeignLock && std.sys.Fs.read_text(STAGED)? != "busy" { return FileState { error: "overwrote lock" } }
     // A foreign writer releases its own lock before the next attempt.
@@ -81,9 +84,7 @@ impl verify.Named<Write> for PersistModel {
 impl verify.Model<FileState, Write> for PersistModel {
     fn init(_m: Self, mut out: Vec<FileState>) { out.push(FileState {}) }
     fn actions(_m: Self, _s: FileState, mut out: Vec<Write>) {
-        for a in [Write.Save, Write.Reset, Write.ForeignLock, Write.Partial, Write.SyncError, Write.Unprotected, Write.Unignored, Write.Changed, Write.Invalid] {
-            out.push(a)
-        }
+        for a in Write.values() { out.push(a) }
     }
     fn step(_m: Self, s: FileState, a: Write) -> Option<FileState> {
         let next = provide { std.sim.SimDisk, std.sys.SimFs } {
@@ -100,5 +101,35 @@ test "model: the persisted file survives partial writes, contention, concurrent 
     let model = verify.spec<PersistModel, FileState, Write>(PersistModel {})
     let run = model.try_explore(.{ name: "persist", max_states: .Some(8), deadlock: true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 5 && run.space.generated_edges() == 45
+    assert run.space.states_len() == 5 && run.space.generated_edges() == 50
+}
+
+test "a full ignored environment file stays editable after refusing a larger assignment" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("workflow-limit")?
+        defer dir.close_quiet()
+        let root = std.sys.Fs.resolve(dir.path())?
+        let _ = git(root, ["init", "-q"])?
+        std.sys.write_text("$root/.gitignore", ".env\n")?
+        let path = "$root/.env"
+        let tail = " 東京\r\nA=1\r\n"
+        let padding = std.text.repeat("#", 1_048_576 - tail.len())
+        let full = "$padding$tail"
+        let oversized = "$padding 東京\r\nA=22\r\n"
+        std.sys.write_text(path, oversized)?
+        assert (try write_env(root, "A", "1")) is .Err(.Unsafe)
+        assert std.sys.Fs.read_text(path)? == oversized
+        std.sys.write_text(path, "$padding 東京\r\nA=1")?
+        write_env(root, "A", "1")?
+        assert std.sys.Fs.read_text(path)? == full
+        for key in ["A", "B"] {
+            assert (try write_env(root, key, "22")) is .Err(.Unsafe)
+            assert std.sys.Fs.read_text(path)? == full
+            assert !std.sys.Fs.exists("$root/.git/workflows-env.lock")?
+        }
+        for _ in 0..2 {
+            write_env(root, "A", "2")?
+            assert std.sys.Fs.read_text(path)? == "$padding 東京\r\nA=2\r\n"
+        }
+    }
 }
