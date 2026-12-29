@@ -2,7 +2,7 @@
 
 [Verification guide](../verification.md) · [Portal services](../reference/context.md#listportalservices) · [Create an incident](../reference/workspace.md#createworkitem)
 
-On **New request**, choose **Affected service (optional)** before typing a report. The list shows up to 25 services at a time. Compare the service URIs when names match. **Next services** and **Previous services** load another page and clear the form. Leave the choice blank if you are unsure. The form omits this field when the company has no eligible services.
+On **New request**, choose **Affected service (optional)** before typing a report. Both forms should focus that selector when it appears and **Title** when it is absent. Check the same focus order after a rejected submission. The list shows up to 25 services at a time. Compare the service URIs when names match. **Next services** and **Previous services** load another page and clear the form. Leave the choice blank if you are unsure. The form omits this field when the company has no eligible services.
 
 Each [renderer](../../workspace/components/work.blood) uses the [same choices](../../workspace/components/work/request_service.blood). The [Blood Web trial](../../workspace/components/blood_web/request.blood) keeps its renderer selection on page links. Both submit to the [ordinary incident handler](../../workspace/work.blood). A selection supplies one exact URI in `impacted_cfs_uris`. Direct callers of `CreateWorkItem` can still supply several URIs. This action creates an incident and does not open a linked support case.
 

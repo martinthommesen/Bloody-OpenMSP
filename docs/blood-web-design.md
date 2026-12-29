@@ -33,7 +33,7 @@ Search starts at page one. [Clear search and Clear filters](../workspace/compone
 
 ## New request
 
-Keep the [editor](../workspace/components/work.blood) as a native `form` with classes `editor stack`. Preserve the required, autofocused title (`maxlength="250"`) and optional description (`rows="6"`, `maxlength="20000"`). Use `bool_attr("selected", choice.selected)` for the priority options with P3 selected. Keep `aria-describedby="priority-guide"`, the audience explanation, Cancel, catalog and help links. Retain [planning checks](../workspace/suppliers/planning.blood) and separate guided and staff flows.
+Keep the [editor](../workspace/components/work.blood) as a native `form` with classes `editor stack`. Focus **Affected service** first when the selector is present. Paging clears the form, so give the requester a chance to choose a service before entering a title. Otherwise focus **Title**. Keep the required title (`maxlength="250"`) and optional description (`rows="6"`, `maxlength="20000"`). Use `bool_attr("selected", choice.selected)` for the priority options with P3 selected. Keep `aria-describedby="priority-guide"`, the audience explanation, Cancel, catalog and help links. Retain [planning checks](../workspace/suppliers/planning.blood) and separate guided and staff flows.
 
 POST to `/app/new` for the selected company. Keep `tenant`, `csrf`, `action_key`, `action=create`, `kind=TROUBLE_TICKET` and `visibility=PUBLIC_REQUESTER`. The [existing handler](../workspace/work.blood) calls `CreateWorkItem` and redirects to the item. Check [retry and rejection](../tests/workspace.blood) using fields from this form, separate from the account menu.
 
