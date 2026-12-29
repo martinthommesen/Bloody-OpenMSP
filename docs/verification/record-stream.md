@@ -30,11 +30,11 @@ These checks use typed outcomes and simulated output. They exclude server execut
     unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES
     export OPENMSP_TEST_STREAM=1 OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
     export BLOOD_NO_VERDICT_CACHE=1 LD_LIBRARY_PATH="$CLIENT_LIB"
-    blood test tests/postgres/stage_resume.blood --engine native
+    timeout 1800s blood test tests/postgres/stage_resume.blood --engine native --show-output
 )
 ```
 
-Require one executed and passed test with no cached result, skip or refusal. Without `OPENMSP_TEST_STREAM=1`, the ordinary suite checks the configuration parser only. An invalid setting must fail.
+Require exit 0, `PostgreSQL stream recovery verified.` and one executed and passed test with no cached result, skip or refusal. A timeout leaves the trial unconfirmed. Without `OPENMSP_TEST_STREAM=1`, the ordinary suite checks the configuration parser only. An invalid setting must fail. The [admission model](record-read-cycles.md) checks that stream and alarm fixtures cannot both select the same target.
 
 The [live test](../../tests/postgres/stage_resume.blood) rejects an unsupported subscription in the last company before any commit. A second source has five scopes, including a numeric company and a company known only to the directory. A stopped writer simulates lost replies. Fresh sessions [compare the target](../../tests/postgres/stage_resume/inventory.blood) and check that a partial transfer refuses both commands and an atomic retry. A complete transfer must reconcile without changes. A later write that only saves a reply must block another transfer.
 

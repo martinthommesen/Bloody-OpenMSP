@@ -42,7 +42,7 @@ The stream has no summary line. Exit 0 requires a terminal receipt. Exit 2 indic
 ## Recover an interrupted stream
 
 1. Stop competing activity. Confirm the original command has ended. If the shell ended, [recover the same cluster](stage-lab.md#recover-an-interrupted-shell), restore the original copy and checkpoint settings and redefine the helper without running it. Do not recreate the target.
-2. Ignore an incomplete final line. If this was the first attempt and no receipt reached you, use `--begin` again. It allows an empty target or one confirmed owner with a lost reply. Otherwise use the **latest intact receipt across all attempts**. Keep its ordinal in decimal without signs, spaces or leading zeroes. The binding is an opaque identifier visible to local processes through the argument list. Keep the key out of the arguments.
+2. Ignore an incomplete final line. If no attempt has produced an intact receipt, use `--begin` again. It allows an empty target or one confirmed owner with a lost reply. Otherwise use the **latest intact receipt across all attempts**. Keep its ordinal in decimal without signs, spaces or leading zeroes. The binding is an opaque identifier visible to local processes through the argument list. Keep the key out of the arguments.
 3. Use the same frozen copy, key, checkpoint and target. To continue after a receipt, enter its two values at the prompts.
 
 ```sh
