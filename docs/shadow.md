@@ -57,7 +57,11 @@ Send [StartShadowComparison](reference/shadow.md#startshadowcomparison) as the c
 }
 ```
 
-The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. Each enrolled series on either side can have one live reservation through `close_at`. A later site epoch or monitor revision uses a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservations and never issues a verdict.
+The plan is frozen. The returned `comparison.id` identifies the run. Its `version` protects cancellation, sealing and review. Evidence arrivals do not change that version. Each enrolled series on either side can have one live reservation through `close_at`.
+
+Every site resumption starts a new collection epoch, even if two resumptions share a Unix second. Renaming a site leaves the epoch unchanged. After resumption, start a new comparison with a fresh key and a window beginning after the resumption second. You can reserve the same series immediately without waiting for the old deadline. If an existing comparison omits `resume_revision` and its site has resumed, treat that run as historical. Its observations and any sealed report remain available for investigation.
+
+A monitor revision also requires a fresh binding. To correct a policy, collect a new run. Before `ends_at`, an administrator outside both streams can [cancel a mistimed run](reference/shadow.md#cancelshadowcomparison). Cancellation retains all prior observations, their counts, the actor, time and reason. It releases only this run’s reservations and never issues a verdict.
 
 | Setting | Limit |
 | --- | --- |
@@ -258,6 +262,7 @@ Start with [the schedule and assessment engine](../domains/shadow/) and its [tra
 | MonitoringCriteria | Eight criteria forms across two roles and two pages. Reject unexpected filters, preserve valid time windows and enforce staff access. | 32 | 320 |
 | ConditionCoverage | A monitor in 12 review, replacement and time states, with and without a filter and restart. Only current, confirmed evidence counts. | 48 | 672 |
 | ShadowScope | Two lanes, sixteen plan variants. Only distinct and bounded sources can enroll. | 32 | 544 |
+| [ShadowEpoch](../tests/state/shadow/epoch.blood) | Rename, suspension, same-second or later resumption with either reference mode, before and after serialized reload. The site epoch controls start replay and reservation conflicts. Cancelling a superseded run leaves both new lanes intact. | 16 | 96 |
 | GroupedOutcomes | All combinations of four port outcomes. A missing reading on either side makes the run insufficient while a missed alarm stays visible on the affected port. | 256 | 4,096 |
 | ReferenceFrame | Two assigned readings and a second actor. Reject incomplete or mixed intervals, preserve separate times and recheck authority after restart. | 88 | 2,112 |
 | [EvidenceBlocks](../tests/state/shadow/storage.blood) | Six interval positions through slot 4,095, either lane, both anomaly flags, both arrival orders and restart. The first value persists and adjacent gaps stay empty. | 192 | 2,112 |

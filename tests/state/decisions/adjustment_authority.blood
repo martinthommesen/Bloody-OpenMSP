@@ -1,0 +1,114 @@
+namespace openmsp
+
+priv struct ReductionAuthorityModel {
+    priv initial: OutcomeScenario
+    priv approval: Doc
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReductionOwner { Buyer, Proposer, Independent }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReductionAuthorityCase {
+    priv owner: ReductionOwner = .Buyer
+    priv revoked: bool = false
+    priv decline: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReductionAuthorityStep { As(ReductionOwner), ToggleGrant, ToggleChoice }
+
+impl verify.Named<ReductionAuthorityStep> for ReductionAuthorityModel {
+    fn action_name(_m: Self,a: ReductionAuthorityStep) -> str { std.text.show(a) }
+}
+
+priv fn adjustment_review_visible(t: Tx,view: Doc,id: str,c: ReductionAuthorityCase) -> bool fails { Fault } {
+    let decline = c.owner == .Independent && view.read<u64>("version")? < 512
+    let authorize = decline && !c.revoked
+    let item = view.read<Vec<Doc>>("finance")?.get(1) ?? return false
+    if item.require("id")? != id || item.read<bool>("can_authorize")? != authorize ||
+        item.read<bool>("can_decline")? != decline { return false }
+    let found = false
+    let options: Vec<str> = []
+    for step in decision_steps(departure_context(t),view)? {
+        if step.op != .AuthorizeDecisionExport || step.variant != id { continue }
+        if found || !decline { return false }
+        found = true
+        for f in step.fields {
+            if f.key != "decision" { continue }
+            for option in f.options { options.push(option.value.clone()) }
+        }
+    }
+    found == decline && options.contains("DECLINE") == decline && options.contains("AUTHORIZE") == authorize
+}
+
+priv fn check_adjustment_review(m: ReductionAuthorityModel,c: ReductionAuthorityCase) -> bool fails { Fault } {
+    let s = m.initial.clone()
+    if c.revoked { let _ = site_revoke(mut s.t,s.d.reviewer_grant)? }
+    s.t.who.actor = match c.owner {
+        .Buyer => decision_buyer().actor
+        .Proposer => "charges"
+        .Independent => decision_financier().actor
+    }
+    let view = decision_get(mut s.t,s.d.site,s.id)?
+    let id = m.approval.require("proposal_id")?
+    if !adjustment_review_visible(s.t,view,id,c)? { return false }
+    let record = service_decision(s.t,s.d.site,s.id)?
+    let audience = decision_audience(s.t,s.d.site)?
+    for version in [511u64,512u64] {
+        record.version = version
+        let boundary = project_decision(s.t,record,audience)?
+        if boundary.num("version") != version || !adjustment_review_visible(s.t,boundary,id,c)? { return false }
+    }
+    let input = m.approval.clone()
+    if c.decline { input.set("decision","DECLINE") }
+    let q = decision_request(mut s.t,s.d.site,s.id,input)?
+    let op = operation("AuthorizeDecisionExport")?
+    if c.owner != .Independent || (c.revoked && !c.decline) {
+        if !refused_command(mut s.t,op,q,403) { return false }
+        s.t.who = decision_financier()
+        if c.revoked { input.set("decision","DECLINE") }
+        q = decision_request(mut s.t,s.d.site,s.id,input)?
+    }
+    let reply = commit_test(mut s.t,op,q)?
+    let snapshot = std.json.encode(s.t.data)
+    let directory = std.json.encode(s.t.directory)
+    if commit_test(mut s.t,op,q)?.ordered() != reply.ordered() ||
+        std.json.encode(s.t.data) != snapshot || std.json.encode(s.t.directory) != directory { return false }
+    let result = decision_get(mut s.t,s.d.site,s.id)?
+    let item = result.read<Vec<Doc>>("finance")?.get(1) ?? return false
+    let declined = c.decline || c.revoked
+    let status = if declined { "DECLINED" } else { "AUTHORIZED" }
+    result.num("version") == view.num("version")+1 && item.text("status") == status &&
+        item.text("decided_by") == decision_financier().actor && item.has("authorized_export") == !declined
+}
+
+impl verify.Model<ReductionAuthorityCase,ReductionAuthorityStep> for ReductionAuthorityModel {
+    fn init(_m: Self,mut out: Vec<ReductionAuthorityCase>) { out.push(ReductionAuthorityCase {}) }
+    fn actions(_m: Self,_s: ReductionAuthorityCase,mut out: Vec<ReductionAuthorityStep>) {
+        for owner in ReductionOwner.values() { out.push(.As(owner)) }
+        out.push(.ToggleGrant)
+        out.push(.ToggleChoice)
+    }
+    fn step(_m: Self,s: ReductionAuthorityCase,a: ReductionAuthorityStep) -> Option<ReductionAuthorityCase> {
+        .Some(match a {
+            .As(owner) => ReductionAuthorityCase { owner,..s }
+            .ToggleGrant => ReductionAuthorityCase { revoked:!s.revoked,..s }
+            .ToggleChoice => ReductionAuthorityCase { decline:!s.decline,..s }
+        })
+    }
+    fn check(m: Self,s: ReductionAuthorityCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_adjustment_review(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("ReductionAuthority",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only an independent owner can review a reduction and stale approval permits decline alone" {
+    let (initial,approval,_) = buyer_approved_reduction()?
+    let model = ReductionAuthorityModel { initial,approval }
+    let spec = verify.spec<ReductionAuthorityModel,ReductionAuthorityCase,ReductionAuthorityStep>(move model)
+    let run = spec.try_explore(.{ name:"ReductionAuthority",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 60
+}

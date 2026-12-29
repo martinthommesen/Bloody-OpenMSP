@@ -6,14 +6,33 @@ priv struct ResumeTarget {
     priv transfer_fingerprint: str = ""
     priv progress: Vec<StageProgress> = []
     priv contents: Vec<str> = []
+    priv acme_generation: u64 = 0
     priv acme_sequence: u64 = 0
     priv acme_replies: u64 = 0
 }
 
-// Read the actual committed prefix in a separate session. A provider
-// record is also visible from a company, so restrict each digest to its
-// own opaque scope. Include the uncommitted suffix in the emptiness check.
-priv fn resume_target(stores: AlarmSessions,source: StoreInspection,count: u64,advanced: bool = false)
+// A provider record is also visible from a company. Bind each digest to
+// just the selected company's rows and memberships in this transaction.
+priv fn resume_contents(mut db: openmsp.postgres.Session,scope: str,owner: str,installed: bool)
+    -> str needs { openmsp.postgres.Pg,std.test.Asserts } fails { openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT family,row_id,revision::text,sealed FROM work.records WHERE tenant=$1 ORDER BY family,row_id LIMIT 201",
+        [scope.clone()],4,201)?
+    let members = openmsp.postgres.query(mut db,
+        c"SELECT selection,position::text,family,row_id,binding FROM work.members WHERE tenant=$1 ORDER BY selection,position LIMIT 201",
+        [scope.clone()],5,201)?
+    if !installed {
+        assert rows.is_empty() && members.is_empty()
+        return ""
+    }
+    assert !rows.is_empty() && rows.len() <= 200 && members.len() <= 200
+    if owner == "acme" { assert !members.is_empty() }
+    digest(encode_parts([std.json.encode(rows),std.json.encode(members)]))
+}
+
+// Read the committed prefix in a separate session, including an emptiness
+// check for every scope after the last committed one.
+priv fn resume_target(stores: AlarmSessions,source: StoreInspection,count: u64,expected_generation: u64 = 1)
     -> ResumeTarget needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
     let secret = stores.local.secret
@@ -55,27 +74,18 @@ priv fn resume_target(stores: AlarmSessions,source: StoreInspection,count: u64,a
         let owner = owners[i]
         let scope = record_scope(secret,owner)
         selected_company(mut db,secret,owner)?
-        let rows = openmsp.postgres.query(mut db,
-            c"SELECT family,row_id,revision::text,sealed FROM work.records WHERE tenant=$1 ORDER BY family,row_id LIMIT 201",
-            [scope.clone()],4,201)?
-        let members = openmsp.postgres.query(mut db,
-            c"SELECT selection,position::text,family,row_id,binding FROM work.members WHERE tenant=$1 ORDER BY selection,position LIMIT 201",
-            [scope.clone()],5,201)?
-        if i > count {
-            assert rows.is_empty() && members.is_empty()
-            continue
-        }
+        let contents = resume_contents(mut db,scope,owner,i <= count)?
+        if i > count { continue }
         let binding = transfer_progress_binding(secret,target.token,i,owner)?
         assert marks[i-1+offset] == ["$i",target.token.clone(),binding.clone()]
         target.progress.push(StageProgress { snapshot_id:source.snapshot_id.clone(),ordinal:i,binding,complete:i == 5 })
-        assert !rows.is_empty() && rows.len() <= 200 && members.len() <= 200
-        target.contents.push(digest(encode_parts([std.json.encode(rows),std.json.encode(members)])))
+        target.contents.push(move contents)
         let position = record_position(mut db,secret,owner,false)?
         if owner == "acme" {
-            assert !members.is_empty()
+            target.acme_generation = position.generation
             target.acme_sequence = position.sequence
             target.acme_replies = position.receipts
-            assert position.generation == (if advanced { 2u64 } else { 1u64 })
+            assert position.generation == expected_generation
         } else { assert position.generation == 1 }
     }
     openmsp.postgres.commit(mut db)?
@@ -88,4 +98,116 @@ priv fn kept_stage_prefix(before: ResumeTarget,after: ResumeTarget) -> bool {
         if before.progress[i] != after.progress[i] || before.contents[i] != after.contents[i] { return false }
     }
     true
+}
+
+// Only the existing alarm may change. Keep the source's ordered rows,
+// journal prefix and subscription receipt, then check each appended reply.
+priv fn kept_return_records(before: Partition,t: Tx,requests: Vec<Doc>,replies: Vec<Doc>) -> bool fails { Fault } {
+    if requests.len() != replies.len() || requests.is_empty() { return false }
+    let id = requests[0].require("alarm_id")?
+    let prior = before.rows.keys_view()
+    let paths = t.data.rows.keys_view()
+    let n = before.journal.len()
+    if paths.len() != prior.len()+1 || t.data.journal.len() != n+2 ||
+        before.get("alarm",id)?.ordered() != replies[0].child("alarm").ordered() { return false }
+    for i in 0..prior.len() {
+        let path = prior[i]
+        if paths[i] != path { return false }
+        if path == "alarm/$id" { continue }
+        let old = before.rows.get_view(path) ?? return false
+        let row = t.data.rows.get_view(path) ?? return false
+        if std.json.encode(old) != std.json.encode(row) { return false }
+    }
+    for i in 0..n {
+        if std.json.encode(before.journal[i]) != std.json.encode(t.data.journal[i]) { return false }
+    }
+    let alarm = t.data.journal[n].change
+    let delivery = t.data.journal[n+1].change
+    if alarm.entity_id != id || alarm.actor != t.who.actor || delivery.actor != t.who.actor ||
+        paths[prior.len()] != "delivery/${delivery.entity_id}" { return false }
+    let job = t.get("delivery",delivery.entity_id)?
+    let sub = before.get("subscription",job.require("subscription_id")?)?
+    if sub.require("callback_url")? != alarm_subscription().require("callback_url")? ||
+        job.read<u64>("attempt_count")? != 0 || job.num("version") != 1 { return false }
+    let keys = t.data.receipts.keys_view()
+    if before.receipts.len() != 1 || keys.len() != requests.len()+1 { return false }
+    let first = before.receipts.get_view(keys[0]) ?? return false
+    let kept = t.data.receipts.get_view(keys[0]) ?? return false
+    if std.json.encode(first) != std.json.encode(kept) { return false }
+    for i in 0..requests.len() {
+        let identity = request_identity(t,requests[i],"")? ?? return false
+        let receipt = t.data.receipts.get_view(identity.key) ?? return false
+        if keys[i+1] != identity.key || receipt.fingerprint != identity.fingerprint ||
+            receipt.result.ordered() != replies[i].ordered() { return false }
+    }
+    true
+}
+
+test "return inventory detects replaced source evidence despite identical counts" {
+    let t = trial_tx()
+    let alarm = commit_test(mut t,.IngestAlarm,disk_issue("sid:array","drive"))?.child("alarm")
+    let sub = alarm_subscription()
+    sub.set("idempotency_key","before-install")
+    let hub = commit_test(mut t,.RegisterHubSubscription,sub)?.child("subscription")
+    let before = t.data.clone()
+    t.who = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
+    let idle = alarm_ack(alarm.require("id")?,1,false)
+    idle.set("idempotency_key","after-install")
+    let claim = idle.clone()
+    claim.set("idempotency_key","after-claim")
+    claim.toggle("acknowledged",true)
+    let prior = commit_test(mut t,.AcknowledgeAlarm,idle)?
+    let accepted = commit_test(mut t,.AcknowledgeAlarm,claim)?
+    let requests: Vec<Doc> = [idle,claim]
+    let replies: Vec<Doc> = [prior,accepted]
+    assert kept_return_records(before,t,requests,replies)?
+    assert !kept_return_records(before,t,requests,[replies[1].clone(),replies[0].clone()])?
+
+    let altered = before.clone()
+    altered.journal[0].change.actor = "other"
+    assert !kept_return_records(altered,t,requests,replies)?
+    let replaced = before.clone()
+    hub.toggle("active",false)
+    put_row(mut replaced,"subscription",hub.require("id")?,hub)
+    assert !kept_return_records(replaced,t,requests,replies)?
+    let missing_reply = before.clone()
+    for key in before.receipts.keys_view() {
+        let receipt = before.receipts.get(key) ?? fail missing("seed receipt")
+        receipt.result.remove("subscription")
+        missing_reply.receipts.insert(key.clone(),receipt)
+    }
+    assert !kept_return_records(missing_reply,t,requests,replies)?
+}
+
+priv fn return_inventory(stores: AlarmSessions,source: StoreInspection,previous: ResumeTarget,
+    actor: Principal,requests: Vec<Doc>,replies: Vec<Doc>) -> ResumeTarget
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    assert requests.len() == replies.len() && (requests.len() == 2 || requests.len() == 3)
+    let target = resume_target(stores,source,5,requests.len()+1)?
+    assert target.token == previous.token && target.progress == previous.progress
+    assert target.transfer_fingerprint == previous.transfer_fingerprint
+    for i in 0..5 { assert (target.contents[i] != previous.contents[i]) == (i == 3) }
+    let secret = stores.local.secret
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let data = restore_record_partition(mut db,secret,"acme")?
+    assert resume_contents(mut db,record_scope(secret,"acme"),"acme",true)? == target.contents[3]
+    verify_alarm_entries(mut db,secret,replies[1])?
+    openmsp.postgres.commit(mut db)?
+    let t = Tx { tenant:"acme",who:actor.clone(),op:.AcknowledgeAlarm,now:0,secret:secret.clone(),data:move data }
+    let original = open_verified_source(stores.local.path,secret,source.snapshot_id)?
+    defer close_verified_source(move original)
+    let checked = false
+    loop {
+        let .Some(item) = next_source_partition(mut original)? else { break }
+        if item.owner == "acme" {
+            assert !checked && kept_return_records(item.data,t,requests,replies)?
+            checked = true
+        }
+    }
+    assert checked && original.report == source
+    target
 }
