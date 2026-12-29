@@ -1,0 +1,194 @@
+namespace openmsp
+
+priv fn report_check(request: Doc) -> Doc {
+    let q = request.only("site_id service_id service_version duty")
+    q.toggle("check_intake",true)
+    q
+}
+
+priv fn report_available(mut t: Tx,request: Doc) -> bool fails { Fault } {
+    let q = report_check(request)
+    scoped_call(mut t,"GetSupportCoverage",q)?.child("coverage").read<bool>("report_available")?
+}
+
+priv fn publish_repair_duty(mut t: Tx,site: str) fails { Fault } {
+    let other = repair_term(agreement_party_id(mut t,"alternate","PROVIDER")?,site)
+    other.set("duty","Repair HVAC")
+    let _ = scoped_call(mut t,"PublishAgreement",repair_offer(other,"inspection"))?
+}
+
+test "a support report uses the exact published duty and rejects malformed labels without saving" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,false,false)?
+    publish_repair_duty(mut t,d.item.site)?
+    t.who = site_principal("lee")
+    let q = request_for(d)
+    for value in [""," Repair HVAC","Repair HVAC ","Repair\nHVAC"] {
+        q.set("duty",value)
+        assert unchanged_map_error(mut t,"GetSupportCoverage",report_check(q),400)
+        assert unchanged_map_error(mut t,"RequestServiceSupport",q,400)
+    }
+    q.set("duty","repair hvac")
+    assert !report_available(mut t,q)?
+    assert unchanged_map_error(mut t,"RequestServiceSupport",q,403)
+    q.set("duty","Repair HVAC")
+    assert report_available(mut t,q)?
+    let id = scoped_call(mut t,"RequestServiceSupport",q)?.child("case").require("id")?
+    assert t.get("service_case",id)?.text("duty") == "Repair HVAC"
+}
+
+test "only authorized reporters can ask coverage about a specific current delivery" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,false,false)?
+    let _ = commerce_grant(mut t,"viewer",d.item.site,["VIEW"])?
+    let request = request_for(d)
+    let check = report_check(request)
+    let plain = request.only("site_id service_id duty")
+    assert unchanged_map_error(mut t,"GetSupportCoverage",check,403)
+    t.who = site_principal("viewer")
+    let view = scoped_call(mut t,"GetSupportCoverage",plain)?.child("coverage")
+    assert !view.has("report_available")
+    assert unchanged_map_error(mut t,"GetSupportCoverage",check,403)
+    t.who = site_principal("lee")
+    let decision = scoped_call(mut t,"GetSupportCoverage",check)?.child("coverage")
+    assert decision.read<bool>("report_available")?
+    decision.remove("report_available")
+    assert decision.ordered() == view.ordered()
+    for key in ["check_intake","site_id","service_id","service_version","duty"] {
+        let partial = check.clone()
+        partial.remove(key)
+        assert unchanged_map_error(mut t,"GetSupportCoverage",partial,400)
+    }
+    let bad = check.clone()
+    bad.toggle("check_intake",false)
+    assert unchanged_map_error(mut t,"GetSupportCoverage",bad,400)
+    bad.set("check_intake","true")
+    assert unchanged_map_error(mut t,"GetSupportCoverage",bad,400)
+    bad.toggle("check_intake",true)
+    bad.set("service_version","1")
+    assert unchanged_map_error(mut t,"GetSupportCoverage",bad,400)
+    request.set("duty","uncovered")
+    assert !report_available(mut t,request)?
+    assert unchanged_map_error(mut t,"RequestServiceSupport",request,403)
+}
+
+test "a client can check their own delivery and gets the same refusal for a missing or unrelated delivery" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t)?
+    let grant = site_permission(t,"pat","site_id",d.item.site,["VIEW","SUPPORT"])
+    grant.set("subject_role","client")
+    let _ = scoped_call(mut t,"GrantSiteAccess",grant)?
+    let other = site_fixture(mut t,"","shed")?
+    let outside = scoped_call(mut t,"RegisterServiceDelivery",map_input(other,"spare"))?.child("delivery")
+    t.who = Principal { tenant:"acme",actor:"pat",role:.Client }
+    let q = request_for(d)
+    assert report_available(mut t,q)?
+    for id in ["missing",outside.require("id")?] {
+        q.set("service_id",id)
+        assert unchanged_map_error(mut t,"GetSupportCoverage",report_check(q),403)
+        assert unchanged_map_error(mut t,"RequestServiceSupport",q,403)
+    }
+}
+
+test "a reporter cannot check or submit a generated stale delivery revision" (seed: u64,mut draws: std.Tape) {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","wharf")?
+    let service = scoped_call(mut t,"RegisterServiceDelivery",map_input(site,"crane"))?.child("delivery")
+    let _ = commerce_grant(mut t,"lee",site,["VIEW","SUPPORT"])?
+    t.who = site_principal("lee")
+    let q = repair_coverage(site)
+    q.set("service_id",service.require("id")?)
+    q.number("service_version",service.read<u64>("version")?+1+draws.pick(1000000))
+    q.set("subject","Crane")
+    q.set("message","No power")
+    assert unchanged_map_error(mut t,"GetSupportCoverage",report_check(q),409)
+    assert unchanged_map_error(mut t,"RequestServiceSupport",q,409)
+}
+
+test "a declined first assignment leaves direct support intact and a stale acceptance blocks only its own delivery" {
+    for accepted in [false,true] {
+        let t = finance_tx()
+        let f = new_activation_fixture(mut t)?
+        let site = f.office.site
+        let _ = decision_agreement(mut t,site)?
+        let _ = commerce_grant(mut t,"reporter",site,["VIEW","SUPPORT"])?
+        let proposal = assignment_request(f.order,f.delivery,f.handover)?
+        let pending = scoped_call(mut t,"ProposeServiceActivation",proposal)?.child("activation")
+        t.who = site_principal("lee")
+        let vote = assignment_consent(assignment_view(mut t,pending)?,accepted)?
+        let _ = scoped_call(mut t,"DecideServiceActivation",vote)?
+        let q = repair_coverage(site)
+        q.set("subject","Office")
+        q.set("message","Both links are down")
+        q.set("service_id",f.delivery.require("id")?)
+        q.number("service_version",f.delivery.read<u64>("version")?)
+        t.who = site_principal("reporter")
+        assert report_available(mut t,q)?
+        t.who = f.authority.clone()
+        change_activation_evidence(mut t,f,.ReplacedHandover)?
+        t.who = site_principal("reporter")
+        assert report_available(mut t,q)? == !accepted
+        if accepted {
+            assert unchanged_map_error(mut t,"RequestServiceSupport",q,409)
+            q.set("service_id",f.alternate.require("id")?)
+            q.number("service_version",f.alternate.read<u64>("version")?)
+            assert report_available(mut t,q)?
+        }
+        let id = scoped_call(mut t,"RequestServiceSupport",q)?.child("case").require("id")?
+        assert t.get("service_case",id)?.text("service_id") == q.text("service_id")
+    }
+}
+
+test "withdrawing sign-off after a report form opens stops both composition and submission without leaking the draft" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(549)
+        std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+        let s = office_server()?
+        service_desk_users(mut s)
+        let t = trial_tx()
+        t.secret = s.secret.clone()
+        let d = supported_delivery(mut t,false,false)?
+        let site = d.item.site
+        publish_repair_duty(mut t,site)?
+        save_office_company(s,t)?
+        provide { Web(s.clone()) } {
+            let user = office_login("lee")?
+            let path = "$CASES_URL&site=$site&tab=report&service=${d.item.service.text("id")}"
+            let second = visit("$path&duty=Repair%20HVAC",user)
+            assert second.status == 200 && hidden_value(second.body_text()?,"duty")? == "Repair HVAC"
+            let page = visit("$path&duty=repair",user).body_text()?
+            let body = returned_case_form(page,"open_report")?
+            body.push("&subject=Office&message=Private+details&duty=repair")
+            let withdraw = field("site_id",site)
+            withdraw.number("expected_version",t.get("site_readiness",site)?.read<u64>("version")?)
+            withdraw.set("reason","Internal handover notes")
+            withdraw.set("idempotency_key","withdraw-support")
+            let _ = test_owner(s,.WithdrawSiteReadiness,withdraw)?
+            let before = std.json.encode(order_storage(s)?)
+            let blocked = visit("$path&duty=repair",user)
+            let post = office_post(user,body,CASE_ROUTE)
+            assert blocked.status == 200 && post.status == 409
+            assert std.json.encode(order_storage(s)?) == before
+            for result in [blocked.body_text()?,post.body_text()?] {
+                assert result.contains("Contact your provider")
+                for hidden in ["open_report","<textarea","Private details","Internal handover notes","readiness",
+                    d.team.clone(),d.supplier.clone(),d.item.monitor.clone(),d.item.node.text("id")] {
+                    assert !result.contains(hidden)
+                }
+            }
+            let picker = visit(path,user).body_text()?
+            assert picker.contains("repair") && picker.contains("Repair HVAC") && !picker.contains("open_report")
+            assert hidden_value(page,"duty")? == "repair"
+            let revoke = field("grant_id",d.grant)
+            revoke.number("expected_version",1)
+            revoke.set("reason","Assignment ended")
+            revoke.set("idempotency_key","revoke-reporting")
+            let _ = test_owner(s,.RevokeSiteAccess,revoke)?
+            let frozen = std.json.encode(order_storage(s)?)
+            let lost = office_post(user,body,CASE_ROUTE)
+            assert lost.status == 403 && !lost.body_text()?.contains("Private details")
+            assert visit("$path&duty=repair",user).status == 403
+            assert std.json.encode(order_storage(s)?) == frozen
+        }
+    }
+}

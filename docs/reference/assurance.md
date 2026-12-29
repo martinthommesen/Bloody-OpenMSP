@@ -58,6 +58,8 @@ Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site_id`, `service_id`, `service_version`, `duty`, a single-line `subject` and a plain-text `message` (1 to 4,000 bytes after trimming). Optionally include a visible `related_case_id` on this service. Requires current sign-off, eligible support terms and an active purchase if previously linked. Returns a private `case` reference and version.
 
+Use the exact duty from the [coverage check](agreements.md#getsupportcoverage). Submission checks current access and support eligibility again. A missing delivery and one outside the selected site both return 403.
+
 ## PostServiceCaseMessage
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`

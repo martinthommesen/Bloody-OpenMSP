@@ -1,0 +1,125 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ReopenEditor {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReopenAudience { Public, Tenant, Provider }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReopenDraft {
+    priv audience: ReopenAudience = .Public
+    priv problem: bool = false
+    priv closed: bool = false
+    priv invisible: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReopenChoice { ChangeKind, ChangeState, ChangeReason }
+
+impl verify.Named<ReopenChoice> for ReopenEditor {
+    fn action_name(_m: Self,a: ReopenChoice) -> str { std.text.show(a) }
+}
+
+priv fn reopen_server() -> Server needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let s = office_server()?
+    s.keys.insert("tenant-staff",Principal { role:.Client,tenant:"acme",actor:"manager" })
+    move s
+}
+
+priv fn resolved_work(s: Server,problem: bool = false,audience: ReopenAudience = .Public) -> str
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let input = field("kind",if problem { "PROBLEM" } else { "TROUBLE_TICKET" })
+    input.set("title","Missing readings")
+    input.set("requester_pseudonym_id","client")
+    match audience {
+        .Public => {}
+        .Tenant => input.set("visibility","TENANT_INTERNAL")
+        .Provider => {
+            input.set("visibility","MSP_INTERNAL")
+            input.set("assignee_pseudonym_id","Vendor-1")
+        }
+    }
+    let w = test_owner(s,.CreateWorkItem,input)?.child("work_item")
+    let key = w.require("display_key")?
+    let resolve = field("work_item_id",key)
+    resolve.set("target_lifecycle_state","RESOLVED")
+    resolve.number("expected_version",w.num("version"))
+    let _ = test_owner(s,.TransitionWorkItem,resolve)?
+    key
+}
+
+priv fn check_reopen_draft(d: ReopenDraft) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,std.Malformed } {
+    let s = reopen_server()?
+    let key = resolved_work(s,d.problem,d.audience)?
+    let read = field("id_or_display_key",key)
+    let path = "/app/item?tenant=acme&id=$key"
+    provide { Web(s.clone()) } {
+        let staff = desk_login(if d.audience == .Tenant { "tenant-staff" } else { "staff" })?
+        if d.closed {
+            let close = help_payload(visit(path,staff).body_text()?,"edit")?
+            let keep = if d.audience == .Provider { "&assignee=Vendor-1" } else { "" }
+            if office_post(staff,"$close$keep&priority=2&state=CLOSED&reason=","/app/item").status != 303 { return false }
+        }
+        let initial = test_owner(s,.GetWorkItem,read)?.child("work_item")
+        let first = visit(path,staff).body_text()?
+        let edit = help_fragment(first,"edit")?
+        let readers = if d.audience == .Public { "Visible to the requester and staff" }
+            else { "Visible to everyone who can read this item" }
+        if !edit.contains(readers) || !edit.contains("Required when reopening") || edit.contains("confirm_assignee") { return false }
+        let fields = help_payload(first,"edit")?
+        let bad = if d.invisible { "%E2%80%8B" } else { "" }
+        let next = if d.audience == .Public { "dispatcher" } else { "Vendor-1" }
+        let consent = if d.audience == .Tenant { "&confirm_assignee=Vendor-1" } else { "" }
+        let action = "&assignee=$next$consent&priority=3&state=OPEN&reason="
+        let failed = office_post(staff,"$fields$action$bad","/app/item")
+        if failed.status != 400 || test_owner(s,.GetWorkItem,read)?.child("work_item").ordered() != initial.ordered() { return false }
+        let page = failed.body_text()?
+        if !page.contains("Changes were not saved") || !page.contains("visible text") { return false }
+        let form = help_fragment(page,"edit")?
+        if !form.contains(readers) || !form.contains("aria-invalid=\"true\"") { return false }
+        if d.audience == .Tenant {
+            if !form.contains("<input type=\"checkbox\" name=\"confirm_assignee\" value=\"Vendor-1\">") { return false }
+        } else if form.contains("confirm_assignee") { return false }
+        let retry = help_payload(page,"edit")?
+        let fixed = "$retry${action}Still+offline"
+        if office_post(staff,fixed,"/app/item").status != 303 || office_post(staff,fixed,"/app/item").status != 303 { return false }
+        let result = test_owner(s,.GetWorkItem,read)?.child("work_item")
+        result.text("lifecycle_state") == "OPEN" && result.num("version") == initial.num("version")+1 &&
+            result.text("assignee_pseudonym_id") == next && result.num("priority") == 3
+    }
+}
+
+impl verify.Model<ReopenDraft,ReopenChoice> for ReopenEditor {
+    fn init(_m: Self,mut out: Vec<ReopenDraft>) {
+        for audience in ReopenAudience.values() { out.push(ReopenDraft { audience }) }
+    }
+    fn actions(_m: Self,_s: ReopenDraft,mut out: Vec<ReopenChoice>) {
+        for a in ReopenChoice.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: ReopenDraft,a: ReopenChoice) -> Option<ReopenDraft> {
+        let next = s
+        match a {
+            .ChangeKind => next.problem = !s.problem
+            .ChangeState => next.closed = !s.closed
+            .ChangeReason => next.invisible = !s.invisible
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReopenDraft,mut errors: Vec<verify.FailureId>) {
+        let valid = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(278)
+            std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+            check_reopen_draft(s) ?? false
+        }
+        if !valid { errors.push(verify.FailureId.invariant("reopen draft",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: staff can correct a rejected reopening without changing the work twice" {
+    let spec = verify.spec<ReopenEditor,ReopenDraft,ReopenChoice>(ReopenEditor {})
+    let run = spec.try_explore(.{ name:"reopen draft",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 72
+}

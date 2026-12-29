@@ -85,6 +85,8 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |
+| [Affected service](verification/request-service.md) | Select a service across pages, keep a rejected draft and retry a saved request. |
+| [Support availability](verification/support-availability.md) | Check the selected duty before composing a report and recheck it on submission. |
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
 | [Worker queue selection](verification/delivery-candidates.md) | Check lease order, retirement, malformed rows and allocations during an idle poll. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |
