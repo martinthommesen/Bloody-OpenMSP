@@ -1,0 +1,164 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordHistoryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HistoryReader { Operator, Client, Requester, Foreign }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HistorySample { Empty, Node, Edge, Mixed, Timed, Incoming }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HistoryPage { Default, First, Next, Offset, PastEnd, Malformed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordHistoryCase {
+    priv west: bool = false
+    priv alias: bool = false
+    priv reader: HistoryReader = .Operator
+    priv sample: HistorySample = .Empty
+    priv page: HistoryPage = .Default
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordHistoryStep { Company, Alias, Read(HistoryReader), Sample(HistorySample), Page(HistoryPage) }
+
+impl verify.Named<RecordHistoryStep> for RecordHistoryModel {
+    fn action_name(_m: Self,a: RecordHistoryStep) -> str { std.text.show(a) }
+}
+
+// Expected offsets are relative to the journal just before ingestion.
+// Neither current graph visibility nor the two private indexes define them.
+priv fn history_observations(mut t: Tx,sample: HistorySample) -> Vec<u64> fails { Fault } {
+    let node = evidence_node(RECORD_RESOURCE,"RESOURCE")
+    let other = evidence_node("server","RESOURCE")
+    let edge = evidence_edge(node,"DEPENDS_ON",other)
+    let incoming = evidence_edge(other,"DEPENDS_ON",node)
+    match sample {
+        .Empty => []
+        .Node => {
+            record_incident_context(mut t,[node])?
+            [1u64]
+        }
+        .Edge => {
+            record_incident_context(mut t,[edge])?
+            [1u64]
+        }
+        .Mixed => {
+            record_incident_context(mut t,[node.clone(),edge.clone(),other,incoming,node.clone(),edge,node])?
+            [7u64,6,5,2,1]
+        }
+        .Timed => {
+            let retire = node.clone()
+            retire.set("assertion_kind"," NODE_RETIRE ")
+            let withdraw = edge.clone()
+            withdraw.set("assertion_kind","EDGE_RETIRE")
+            node.set("valid_from",stamp(t.now+60))
+            edge.set("valid_from",stamp(t.now-1))
+            edge.set("valid_to",stamp(t.now))
+            record_incident_context(mut t,[node,edge,retire,withdraw])?
+            [4u64,3,2,1]
+        }
+        .Incoming => {
+            record_incident_context(mut t,[incoming])?
+            []
+        }
+    }
+}
+
+priv fn history_request(t: Tx,s: RecordHistoryCase) -> Doc {
+    let q = field("tenant_id",t.tenant)
+    q.set("subject_uri",if s.alias { "  ~room/π " } else { RECORD_RESOURCE.clone() })
+    if s.page == .Default { return q }
+    let page = field("page_size",2u64)
+    match s.page {
+        .Default | .First => {}
+        .Next => {
+            page.set("page_token","2")
+            page.number("offset",99)
+        }
+        .Offset => page.number("offset",1)
+        .PastEnd => page.number("offset",std.u64.MAX)
+        .Malformed => page.set("page_token","wrong")
+    }
+    q.put("page",page)
+    q
+}
+
+priv fn record_history_agrees(s: RecordHistoryCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    if s.west {
+        t.tenant = "west"
+        t.who.tenant = "west"
+        t.directory.rows.insert("tenant/west",field("status","ACTIVE"))
+    }
+    if s.alias {
+        let label = field("alias_uri",SERVICE_LABEL)
+        label.set("canonical_sid_uri",RECORD_RESOURCE)
+        let _ = commit_test(mut t,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[label]))?
+    }
+    let start = t.seq()
+    let expected = history_observations(mut t,s.sample)?
+    t.who.role = match s.reader {
+        .Operator | .Foreign => Role.Operator
+        .Client => Role.Client
+        .Requester => Role.Requester
+    }
+    if s.reader == .Foreign { t.who.tenant = if s.west { "acme" } else { "west" } }
+    let result = checked_assertion_read(t,history_request(t,s))?
+    if s.reader is .Requester | .Foreign { return result is .Err(e) && e.status == 403 }
+    if s.page == .Malformed { return result is .Err(e) && e.status == 400 }
+    let .Ok(reply) = result else { return false }
+    let rows = reply.read<Vec<Doc>>("assertions")?
+    let lo = match s.page {
+        .Next => std.num.min(expected.len(),2)
+        .Offset => std.num.min(expected.len(),1)
+        .PastEnd => expected.len()
+        _ => 0u64
+    }
+    let hi = if s.page == .Default { expected.len() } else { std.num.min(lo+2,expected.len()) }
+    let meta = field("total_count",expected.len())
+    if hi < expected.len() { meta.set("next_page_token","$hi") }
+    if rows.len() != hi-lo || reply.child("page").ordered() != meta.ordered() ||
+        reply.child("consistency").ordered() != current_position(t).ordered() { return false }
+    for i in 0..rows.len() {
+        if rows[i].text("subject_uri") != RECORD_RESOURCE || rows[i].text("tenant_id") != t.tenant ||
+            rows[i].read<u64>("assertion_id")? != start+expected[lo+i] { return false }
+    }
+    true
+}
+
+impl verify.Model<RecordHistoryCase,RecordHistoryStep> for RecordHistoryModel {
+    fn init(_m: Self,mut out: Vec<RecordHistoryCase>) { out.push(RecordHistoryCase {}) }
+    fn actions(_m: Self,_s: RecordHistoryCase,mut out: Vec<RecordHistoryStep>) {
+        out.push(.Company)
+        out.push(.Alias)
+        for reader in HistoryReader.values() { out.push(.Read(reader)) }
+        for sample in HistorySample.values() { out.push(.Sample(sample)) }
+        for page in HistoryPage.values() { out.push(.Page(page)) }
+    }
+    fn step(_m: Self,s: RecordHistoryCase,a: RecordHistoryStep) -> Option<RecordHistoryCase> {
+        let next = s
+        match a {
+            .Company => next.west = !s.west
+            .Alias => next.alias = !s.alias
+            .Read(reader) => next.reader = reader
+            .Sample(sample) => next.sample = sample
+            .Page(page) => next.page = page
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecordHistoryCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_history_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordHistory",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: subject history preserves exact authority, rows and continuations through rejected reads and retries" {
+    let spec = verify.spec<RecordHistoryModel,RecordHistoryCase,RecordHistoryStep>(RecordHistoryModel {})
+    let run = spec.try_explore(.{ name:"RecordHistory",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 576 && run.space.generated_edges() == 10368
+}
