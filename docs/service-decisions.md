@@ -17,6 +17,8 @@ For an interactive review, use a **fresh v25** [private local store](workspace.m
 2. If you start in **Organizations**, choose **Open queue** for the company. Open **Site services → Services** and select the delivery. Follow **Service decisions**, or open **Site services → Service decisions** and select the site. Provider staff can choose **Start a review**. If no line appears, check the activation, signed handover, subscription dates and agreement duty.
 3. Choose the review and purchased item. Confirm the delivery, duty and clause revision. Complete the form, select **Review details**, check the summary and choose **Confirm and save**. Return as the named customer or reviewer for their step. **Review history** preserves each earlier version under the reader’s current permissions.
 
+Two purchases can cover the same service for the same month. For a period review, match the **Activation** ID in the queue to the entry under **Service orders → Activations**. Open **View current activation** to check the signed items. The decision, confirmation and review history show the activation version used when the period was proposed. The current assignment may have changed since then.
+
 The [command reference](reference/decision-core.md) lists rights and request fields for each role. To check the selection from a local owner shell, replace the sample selectors with your company and site. Use an [authenticated client](transport.md#call-from-a-client) for the other identities. Keep tokens out of shared logs.
 
 ```sh
