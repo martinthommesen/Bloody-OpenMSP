@@ -34,7 +34,7 @@ These checks use typed outcomes and simulated output. They exclude server execut
 )
 ```
 
-Require exit 0, `PostgreSQL stream recovery verified.` and one executed and passed test with no cached result, skip or refusal. A timeout leaves the trial unconfirmed. Without `OPENMSP_TEST_STREAM=1`, the ordinary suite checks the configuration parser only. An invalid setting must fail. The [admission model](record-read-cycles.md) checks that stream and alarm fixtures cannot both select the same target.
+Require exit 0, `PostgreSQL stream recovery verified.` and one executed and passed test with no cached result, skip or refusal. A timeout leaves the trial unconfirmed. Without `OPENMSP_TEST_STREAM=1`, the ordinary suite checks the configuration parser only. An invalid setting must fail. The [admission model](record-read-cycles.md) checks which fixture each accepted mode selects. The [environment test](../../tests/postgres/stage_resume.blood) checks that a stream profile excludes the alarm fixture and a fresh alarm profile excludes the stream fixture.
 
 The [live test](../../tests/postgres/stage_resume.blood) rejects an unsupported subscription in the last company before any commit. A second source has five scopes, including a numeric company and a company known only to the directory. A stopped writer simulates lost replies. Fresh sessions [compare the target](../../tests/postgres/stage_resume/inventory.blood) and check that a partial transfer refuses both commands and an atomic retry. A complete transfer must reconcile without changes. A later write that only saves a reply must block another transfer.
 
