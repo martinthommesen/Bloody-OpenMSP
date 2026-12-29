@@ -1,10 +1,10 @@
 # Compare alarms after restart and logical restore
 
-Run the [runner checks](../../.agents/skills/guide-setup/postgres_model.blood), [serial read examples](../../.agents/skills/guide-setup/read_cycles.blood) and [timing models](../../.agents/skills/guide-setup/read_cycles_model.blood) from the checkout root with the [pinned compiler](../toolchain.md). These tests work without a database.
+Run the [runner checks](../../.agents/skills/guide-setup/postgres_model.blood), [completion checks](../../.agents/skills/guide-setup/postgres_completion.blood), [serial read examples](../../.agents/skills/guide-setup/read_cycles.blood) and [timing models](../../.agents/skills/guide-setup/read_cycles_model.blood) from the checkout root with the [pinned compiler](../toolchain.md). These tests work without a database.
 
 ```sh
 cd .agents/skills
-blood test guide-setup/postgres_model.blood guide-setup/read_cycles.blood guide-setup/read_cycles_model.blood --engine native
+blood test guide-setup/postgres_model.blood guide-setup/postgres_completion.blood guide-setup/read_cycles.blood guide-setup/read_cycles_model.blood --engine native
 cd ../..
 ```
 
