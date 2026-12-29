@@ -6,7 +6,11 @@ For Apple Silicon or x64 Windows, follow [native contributor setup](development.
 
 ## Install in a private directory
 
-Use a fresh Bash shell as the unprivileged build account on Linux x86-64. Install the [native prerequisites](transport.md#dependencies), curl 8.4 or newer, GNU coreutils, findutils, gzip and tar. Choose an absolute path on private storage with at least 1 GiB free for staging, plus room for the build cache. Each run creates an independent root. No step changes the default compiler or a previous installation.
+Use a fresh Bash shell as the unprivileged build account on Linux. The [pinned compiler archive](https://github.com/anomalyco/blood/blob/v0.0.23/tools/build-linux-compiler-release.sh#L118-L138) requires an x86-64-v3 CPU and glibc 2.27 or newer. The `uname -sm` check below identifies the architecture but cannot confirm the CPU features.
+
+Install Git, the [native prerequisites](transport.md#dependencies), curl 8.4 or newer, GNU coreutils, findutils, gzip and tar. The installation uses `sha256sum` from GNU coreutils. Keep `shasum` on `PATH` too. The [native archive test](../tests/state/native_archives.blood) runs the macOS checksum step on Linux.
+
+Choose an absolute path on private storage with at least 1 GiB free for staging, plus room for the build cache. Each run creates an independent root. No step changes the default compiler or a previous installation.
 
 The following commands use the same [installation procedure as CI](../.github/workflows/blood.yml). Run them in a disposable shell so a failed check exits before you select a compiler.
 
