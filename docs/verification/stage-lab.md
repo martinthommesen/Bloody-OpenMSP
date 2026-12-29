@@ -105,7 +105,7 @@ printf 'Cluster status %s\n' "$trial_status"
 - **3** means the server is stopped. Verify clean shutdown and that no process owns the data directory. Restore the exit trap and run only the original `pg_ctl` start command.
 - **Any other status** or uncertainty about the server's identity or shutdown requires investigation. Do not start a second server.
 
-Repeat the preflight against the same target. Skip role, database and schema creation. Resume the [same transfer](record-stage.md#handle-an-interruption) only after all checks pass.
+Repeat the preflight against the same target. Skip role, database and schema creation. After all checks pass, follow the interruption procedure for the original [atomic import](record-stage.md#handle-an-interruption) or [stream](stage-stream.md#recover-an-interrupted-stream).
 
 ## Stop the cluster
 
@@ -120,4 +120,4 @@ trap - EXIT
 
 The exit trap attempts a fast stop on ordinary shell exit. An interrupted shell can leave a server running. If that happens, locate the exact private path printed at startup. As the original account, use the same trusted `pg_ctl` with `-D` pointing to its `data` subdirectory. Check `status` and confirm the process and data directory before issuing `-m fast -w stop`. A missing client connection alone cannot establish shutdown.
 
-Preserve the source, target and private logs if a result needs investigation. Never reuse a partial cluster or remove a running server's directory. After confirming shutdown and recording the result, retire only the disposable trial directory according to your local data policy.
+Preserve the source, target and private logs if a result needs investigation. Never reuse an incompletely initialized cluster or remove a running server's directory. After confirming shutdown and recording the result, retire only the disposable trial directory according to your local data policy.

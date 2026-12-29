@@ -6,8 +6,8 @@ CREATE SCHEMA work;
 REVOKE ALL ON SCHEMA work FROM PUBLIC;
 GRANT USAGE ON SCHEMA work TO openmsp;
 
--- The header and every imported owner commit together. A second import
--- cannot create an unrelated set of scopes in the same database.
+-- Commit the header with the first owner. Both atomic and streamed
+-- imports must bind every position to this one source.
 CREATE TABLE work.source_snapshot (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
     token text NOT NULL UNIQUE CHECK (token ~ '^[0-9a-f]{64}$'),

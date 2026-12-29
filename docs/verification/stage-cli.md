@@ -2,6 +2,8 @@
 
 Use `stage-records` for one offline qualification trial on Linux x86-64. The [command](../../adapters/stage_cli.blood) reads a frozen v25 copy and writes to a private PostgreSQL database. It leaves the active store and service configuration unchanged. Keep real customer data out of the trial. By supplying `--synthetic` you confirm the copy contains only test data. The command cannot establish where the data came from.
 
+For one commit per scope and recovery from a saved receipt, use [the stream procedure](stage-stream.md). Decide before loading the target. A partial stream cannot pass an atomic comparison.
+
 ## Prepare both stores
 
 1. [Start a private qualification cluster](stage-lab.md). Compile both executables, verify the login and install the [schema](../../adapters/database/postgres/schema.sql) **before loading a key**. Use the same dedicated Bash shell and keep other sessions disconnected.

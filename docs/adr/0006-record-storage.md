@@ -52,6 +52,8 @@ Use the [local libpq client](../verification/postgres.md) on a trusted Linux hos
 
 The [staging command](../verification/stage-cli.md) imports one frozen synthetic copy into an inactive test database. It takes the trusted source checkpoint separately. All owners, including companies known only to the directory, must pass readback in the same transaction. After a lost response, repeat the transfer with the same inputs. A saved header alone cannot confirm that the target still matches the source.
 
+Use [one commit per scope](../verification/stage-stream.md) when the trial needs resumable progress. First verify the full inventory and run a rollback-only pass across every scope. A late unsupported company must fail before the first durable write. Compare the last externally retained receipt with the stored positions. A difference of one can be a lost reply. Require fresh readback before reporting or advancing it. Keep ordinary commands closed until the completion record commits with the final owner. The stream costs extra reads and connections, and requires a writer fence across transactions.
+
 Keep the application role subject to row security. It can verify every expected owner but cannot establish the absence of an unrelated tenant. After an unchanged replay, the [database owner checks the complete scope count](../verification/stage-owner.md) while both stores remain offline to writers. This separation avoids granting the application a way to enumerate all tenants.
 
 ## Conditions for cutover

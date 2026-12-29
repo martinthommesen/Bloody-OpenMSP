@@ -50,6 +50,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
 | [Stage a test copy](verification/stage-cli.md) | Run the command against a private cluster and verify its inputs. |
 | [Transfer completion](verification/record-completion.md) | Reject commands on an incomplete copy and reconcile each owner before reuse. |
+| [Resume an import](verification/stage-stream.md) | Save each confirmed position, recover after lost output and [test interrupted transfers](verification/record-stream.md). |
 | [Staging receipt](verification/record-stage.md) | Check the result after a retry or lost response and [confirm the scope count as the owner](verification/stage-owner.md). |
 | [Record commands](verification/record-commands.md) | Check which commands can start, the selected company and the write lock requirement. |
 | [Detail selections](verification/record-detail-index.md) | Check the counts and order of display keys, site grants and topology facts. |
