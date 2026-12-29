@@ -42,6 +42,18 @@ Reduce the nesting by one level and repeat the claim or keyed proposal. Reopen t
 
 These bounds apply to these record shapes and the worker's limited proposal receipt. Other response wrappers, delivery payloads and different storage layouts need their own checks. The scenarios exclude host disk failures, concurrent writers and remote dispatch.
 
+## Check progress when one lookup cannot finish
+
+Run both checks from the checkout root.
+
+```sh
+blood test tests/tools/discovery_queue.blood tests/state/discovery_queue.blood --engine native
+```
+
+The [poll model](../../tests/state/discovery_queue.blood) requires a nonempty exhaustive `Proved` result over 12 states and 60 transitions. Vary the depth of two resource observations independently, then request the first action, the second action or the next eligible one. A targeted claim for an unrepresentable graph must fail with 400 and leave the tenant and directory unchanged. A queue poll must report the skipped lookups, preserve each skipped action and complete the first eligible lookup. When both are blocked, the poll must leave the tenant unchanged.
+
+The [worker scenario](../../tests/tools/discovery_queue.blood) runs a single round with a blocked lookup, a second action and a due monitor. Check the saved actions and collection result, poll again while blocked, then correct the observation. Only the outstanding lookup should complete. The test uses a simulated filesystem, clock and provider. These checks exclude concurrent workers, remote delivery and process restarts.
+
 ## Interpret the allocation checks
 
 With two nodes carrying 8,192-byte notes and one dependency, each of ticket enrichment and policy inspection must allocate fewer bytes than building a full impact response. A separate check requires no extra allocations for plain context when its one root changes from a resource-facing service to a customer-facing service with the same length layer name.

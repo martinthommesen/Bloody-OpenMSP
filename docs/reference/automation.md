@@ -114,7 +114,9 @@ Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Supply worker-approved `destinations` or a `bindings` array of ID and version pairs for direct claims. Optionally select `agent_action_id`. Check `has_action`. A remote claim returns `action` and a private `lease`. The grant contains the pinned payload, digest, tool, connector identity and revision, action and tenant IDs, version, status and lease deadline. A local discovery completes during the claim. Workers receive the same limited action fields as a detail read. Reviewers can inspect the service list in [ListAgentActions](#listagentactions).
 
-Local discovery saves the full [impact graph](context.md#getblastradius). If authorization still holds but the graph exceeds the JSON nesting limit, the claim returns 400 and the action stays ready. Correct the observation before retrying. A change to the approved policy instead cancels the pending dispatch and requires a new proposal.
+Local discovery saves the full [impact graph](context.md#getblastradius) in the action. If authorization still holds but the graph would exceed the stored document’s nesting limit, the action stays ready. A claim for that ID returns 400. A poll without an ID skips the blocked lookup and continues to the next eligible action. The reply’s `unavailable` count includes mismatched destination pins and each blocked lookup encountered during this poll, even when `has_action` is true.
+
+Correct the nested observation and retry. A change to the approved policy cancels the pending dispatch and requires a new proposal.
 
 ## HeartbeatAgentAction
 
