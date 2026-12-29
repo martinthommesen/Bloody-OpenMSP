@@ -4,7 +4,7 @@ Verify forms, account changes, attachments, navigation and customer access.
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
-Check which sessions can submit a browser form. Run this command from the checkout root.
+To check the values a person reviewed, follow the [confirmation form tests](confirmation-fields.md). To check which sessions can submit a form, run this command from the checkout root.
 
 ```sh
 blood test tests/state/session.blood --engine native
