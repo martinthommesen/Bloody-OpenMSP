@@ -4,7 +4,7 @@
 
 These commands record decisions on existing services. They never migrate credentials, change an assignment or contract, send a page, create a live case, alter an invoice or move money. Use synthetic data and opaque evidence references. A reference uses 1–64 lowercase letters, digits or internal hyphens. Keep reasons to one line of at most 128 characters. Dates are whole-second RFC 3339 timestamps.
 
-Every command takes `site_id`, a fresh `idempotency_key` and a nested `input`. For a proposal or exit plan, include the current actor's `scope_token` from `ListServiceDecisionScopes`. For later actions, include `decision_id`, `expected_version` and the current actor's `review_token` from `GetServiceDecision`. A retry of the same request returns the original acknowledgement with current access. Read the decision again to see current status and details. Each new decision requires a signed handover, an accepted purchase and an active customer duty on the same delivery.
+Use the [shared request fields and tenant selector](decision-core.md#submit-a-decision). A proposal or exit plan starts a decision with a `scope_token`. Each requires a signed handover, an accepted purchase and an active customer duty on the same delivery. Call `GetServiceDecision` for the current status and a fresh `review_token` before each later action. A retry of the same request returns the original acknowledgement with current access.
 
 ## ProposeServiceChange
 
@@ -69,7 +69,11 @@ A separate finance owner supplies `decision` (`CONFIRM` or `INVESTIGATE`), `reas
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Provider staff supply `plan_ref`, `change_id`, the buyer's `signed_version`, `alternate`, `reviewer`, `objective_secs` and `permission_until`. Select the same service, purchased item and customer duty as the current accepted line. A later bill review does not replace the sign-off version. The alternate must be a different available responder on the signed team. The independent reviewer, alternate and planner must be different people. Choose a positive time objective inside the permission window. The portable service minimum and dependencies come from the signed change.
+Provider staff supply `plan_ref`, `change_id`, the buyer's `signed_version`, `alternate`, `reviewer`, `objective_secs` and `permission_until`. Select the same service, purchased item and customer duty as the current accepted line. Use the sign-off version even after a later bill review. The portable record and dependencies come from the signed change.
+
+Choose three different people as planner, alternate and reviewer. Exclude the incoming responder and the buyer who signed the accepted line from both the alternate and reviewer roles. The alternate must be available on the signed team. The reviewer must also be available.
+
+Set `permission_until` in the future, no later than the end of the service term. At planning time, `objective_secs` must be positive and strictly less than the seconds remaining until permission expires.
 
 ## AuthorizeServiceExit
 

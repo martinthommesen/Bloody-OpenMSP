@@ -4,7 +4,7 @@
 
 Use a disposable company and synthetic data. One agreement-bound incident identifies an outcome through every attempt and reopening. A customer approves its fee and required effects, reviews independent observations, then accepts the outcome or requests rework. Finance handles export, accounting receipts and subsequent adjustments separately. These commands never run a workflow, contact a supplier, edit an invoice or move money.
 
-Every write takes `site_id`, a fresh `idempotency_key` and the command's `input` object. Supply `scope_token` from `ListServiceDecisionScopes` for creation. Set `kind` to `OUTCOME` on that read to include the eligible incident keys and revisions in `outcome_work`. For every later edit, read `GetServiceDecision` as the acting person and supply `decision_id`, `expected_version` and `review_token`. Retry a lost response with the original request and key. A committed response identifies the decision, site, kind and new version. Use `ListServiceDecisionHistory` for immutable revisions.
+Use the [shared request fields and tenant selector](decision-core.md#submit-a-decision). Call `ListServiceDecisionScopes` with `kind` set to `OUTCOME`. Choose a scope with an eligible incident in `outcome_work`. Use that scope's `scope_token` and the incident's ID and revision for the proposal. For later edits, call `GetServiceDecision` as the acting person. Retry a lost response with the original request and key. Use `ListServiceDecisionHistory` for immutable revisions.
 
 Provider operations require an owner, operator or assigned provider operator. Customer readers need `VIEW`, `SIGN_OFF` and `BILLING`. Both customer decisions also require `APPROVE`. The reviewer must be independent of the proposer, performers and witnesses. A replacement grant cannot revive prior consent. Only the provider sees incident identifiers, private costs, source references, attempt records and drafts.
 
@@ -52,7 +52,9 @@ Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 A second operator supplies `effect`, `result`, `source_id`, `source_version`, `observed_at` and `work_version`. The witness cannot have proposed the unit, performed an attempt or resolved the incident. Use independent sources for each effect. The observation must fall between the candidate record and submission, inclusive, at a whole RFC 3339 second. The work revision must still match, even after same-second reopening and resolution.
 
-A `VERIFIED` observation counts while its age is strictly below `freshness_secs`. `UNKNOWN`, missing and expired observations hold the outcome for review. Supply a later observation with a new source or a higher revision of the same source for the same effect. `CONTRADICTED` requires another completion attempt. The rework window starts again when fresh evidence is recorded. A provider operator’s witness assignment must remain current. Request a fresh observation if the assignment ends.
+A `VERIFIED` observation expires exactly `freshness_secs` after `observed_at`. The rework window starts when the server records the latest proof. Acceptance can begin exactly `finality_secs` later if all required observations are still fresh.
+
+`UNKNOWN`, missing and expired observations hold the outcome for review. Supply a later observation with a new source or a higher revision of the same source for the same effect. `CONTRADICTED` requires another completion attempt. A provider operator’s witness assignment must remain current. Request a fresh observation if the assignment ends.
 
 ## DecideServiceOutcome
 

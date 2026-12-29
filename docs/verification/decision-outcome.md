@@ -13,7 +13,7 @@ The model requires a nonempty `Proved` verdict, **600 states and 10,800 generate
 
 Each state also checks whether the current scope permits acceptance. Replacing that scope removes the actions for a new attempt, proof, acceptance and rework. The model treats authority as a current or revoked input. It excludes directory lookup, cryptographic seals, transport, concurrent database writers, unbounded histories and external accounting.
 
-The same 600 states exercise the customer report. It must label both effects and show the recorded decision revisions or a dash for missing evidence. The synthetic witness and private source references must stay out of that report. The model checks the rendered labels. Screen layout needs a browser check.
+The same 600 states exercise the customer report. Handover and assignment return must each appear once, in either order. Each row must show its own decision revision or a dash when that effect lacks evidence. The synthetic witness and private source references must stay out of that report. Screen layout needs a browser check.
 
 Open the [phone view](images/outcome-review.png) and compare it with the provider’s **Service outcome** page. At 390 pixels wide the labels sit beside their values. At 1440 pixels each observation occupies a single row. Follow each link under **Private draft from the local assistant** as a provider. Check that it highlights the matching attempt or observation. Sign in as the customer and confirm the observations remain visible without the private links or costs.
 
