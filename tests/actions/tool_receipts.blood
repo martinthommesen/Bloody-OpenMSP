@@ -1,0 +1,78 @@
+namespace openmsp
+
+test "a worker can correct a rejected tool summary on the same lease without exposing evidence" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        let s = transport_fixture("/worker/receipt.db")?
+        let worker = tool_fixture(s,worker_endpoint(),"")?
+        let cycle = Cycle { tenant_id:"acme" }
+        let grant = worker_call(worker,.ClaimAgentAction,destinations(worker.profile,.Tool,mut cycle)?)?
+        let id = grant.child("action").require("id")?
+        let request = field("agent_action_id",id)
+        request.set("lease",grant.require("lease")?)
+        let summary = "private@${std.text.repeat("é",2044)}"
+        assert summary.len() == 4096
+        let receipt = ToolReceipt { agent_action_id:id,outcome:.Succeeded,evidence_reference:"audit-345",summary:"${summary}!" }
+        request.put("receipt",receipt)
+        let before = inspect_store(s.path,s.secret,"")?
+        let rejected = try worker_call(worker,.ReportAgentAction,request)
+        assert rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+            e.message.contains("summary") && e.message.contains("4,096 UTF-8 bytes") &&
+            !e.message.contains("private") && !e.message.contains("audit-345") && !e.message.contains(grant.require("lease")?)
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        receipt.summary = summary
+        request.put("receipt",receipt)
+        let result = worker_call(worker,.ReportAgentAction,request)?
+        assert result.child("action").text("status") == "SUCCEEDED" && !result.ordered().contains("private")
+        let saved = tool_status(s)?.child("receipt")
+        assert saved.text("summary") == "[redacted]" && saved.text("evidence_reference") == "audit-345"
+        assert !worker_call(worker,.ClaimAgentAction,destinations(worker.profile,.Tool,mut cycle)?)?.flag("has_action")
+    }
+}
+
+test "a delayed report checks the worker, revision and saved observation before receipt limits" {
+    for edge in [false,true] {
+        let t = trial_tx()
+        let dispatch = delayed_dispatch(mut t,edge)?
+        let request = dispatch.request
+        let op = dispatch.delayed
+        let change = request.clone()
+        let receipt = change.read<ToolReceipt>("receipt")?
+        receipt.summary = std.text.repeat("x",4097)
+        change.put("receipt",receipt)
+        t.now = dispatch.grant.child("action").read<u64>("leased_until")?
+        let worker = t.who.clone()
+        t.who.actor = "other"
+        assert refused_command(mut t,op,change,403)
+        t.who = worker
+        let stale = change.clone()
+        stale.number("expected_version",request.num("expected_version")+1)
+        assert refused_command(mut t,op,stale,409)
+        let attempt = try commit_test(mut t,op,change)
+        assert attempt is .Err(e) && e.status == 400 && e.message.contains("summary") && e.message.contains("4,096 UTF-8 bytes")
+        let _ = commit_test(mut t,op,request)?
+        assert refused_command(mut t,op,change,409)
+    }
+}
+
+test "the MCP reader treats either oversized field as unusable tool evidence" {
+    let packet = parse(synthetic_tool_result()?)?
+    verify.property(.{ name:"McpReceiptBytes",seed:4096,trials:32 }) { mut draws =>
+        let reference_size = 504+draws.pick(17)
+        let summary_size = 4088+draws.pick(17)
+        let reference = std.text.repeat("r",reference_size)
+        let summary = std.text.repeat("s",summary_size)
+        let reply = packet.clone()
+        let result = reply.child("result")
+        result.put("structuredContent",ToolReceipt {
+            agent_action_id:"action-1",outcome:.Succeeded,evidence_reference:reference.clone(),summary:summary.clone()
+        })
+        reply.put("result",result)
+        let attempt = try event_evidence("data: ${reply.ordered()}\n\n")
+        if reference_size <= 512 && summary_size <= 4096 {
+            attempt is .Ok(receipt) && receipt.evidence_reference == reference && receipt.summary == summary
+        } else {
+            attempt is .Err(e) && e.status == 400 && e.message.contains("tool evidence") &&
+                !e.message.contains(reference) && !e.message.contains(summary)
+        }
+    }
+}

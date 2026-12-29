@@ -1,0 +1,169 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReceiptPath { Report, Reconcile, Delayed }
+
+@derive(Copy,Eq,Hash)
+priv struct ReceiptSetup {
+    priv path: ReceiptPath
+    priv edge: bool
+}
+
+priv struct ReceiptFixture {
+    priv initial: Tx
+    priv op: Operation
+    priv request: Doc
+}
+
+priv struct ToolReceiptModel {
+    priv fixtures: Map<ReceiptSetup,ReceiptFixture>
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReceiptSample { Limit, Missing, Invisible, LongReference, LongSummary, WrongAction }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ToolReceiptCase {
+    priv path: ReceiptPath = .Report
+    priv edge: bool = false
+    priv outcome: ToolOutcome = .Succeeded
+    priv sample: ReceiptSample = .Limit
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ToolReceiptStep { Path(ReceiptPath), Edge, Outcome(ToolOutcome), Sample(ReceiptSample) }
+
+impl verify.Named<ToolReceiptStep> for ToolReceiptModel {
+    fn action_name(_m: Self,a: ToolReceiptStep) -> str { std.text.show(a) }
+}
+
+priv fn receipt_command(mut t: Tx,s: ReceiptSetup) -> (Operation,Doc) fails { Fault } {
+    match s.path {
+        .Report => {
+            let request = approved_action(mut t)?
+            if s.edge { t.who = Principal { tenant:"acme",actor:"west",role:.Edge } }
+            let claim = if s.edge { Operation.PollEdgeTask } else { Operation.ClaimAgentAction }
+            let grant = commit_test(mut t,claim,action_claim(t))?
+            request.set("lease",grant.require("lease")?)
+            request.put("receipt",ToolReceipt { agent_action_id:request.require("agent_action_id")?,outcome:.Succeeded })
+            (if s.edge { Operation.CompleteEdgeTask } else { Operation.ReportAgentAction },request)
+        }
+        .Reconcile => {
+            let request = deployment_review(mut t,s.edge)?
+            request.set("idempotency_key","settle-receipt")
+            request.set("reason","Checked the deployment log")
+            (Operation.ReconcileAgentAction,request)
+        }
+        .Delayed => {
+            let dispatch = delayed_dispatch(mut t,s.edge)?
+            t.now = dispatch.grant.child("action").read<u64>("leased_until")?
+            (dispatch.delayed,dispatch.request)
+        }
+    }
+}
+
+priv fn receipt_rejection(s: ToolReceiptCase,e: Fault) -> bool {
+    if s.sample == .WrongAction && s.path == .Report { return e.status == 409 }
+    if e.status != 400 || e.code != "invalid_argument" || e.message.contains("é") { return false }
+    if s.sample == .WrongAction || (s.path != .Report && s.outcome == .Unknown) {
+        return !e.message.contains("summary")
+    }
+    match s.sample {
+        .LongSummary => e.message.contains("summary") && e.message.contains("4,096 UTF-8 bytes")
+        .LongReference => e.message.contains("reference") && e.message.contains("512 UTF-8 bytes")
+        _ => true
+    }
+}
+
+priv fn check_tool_receipt(m: ToolReceiptModel,s: ToolReceiptCase) -> bool fails { Fault } {
+    let setup = ReceiptSetup { path:s.path,edge:s.edge }
+    let base = m.fixtures.get_view(setup) ?? return false
+    let t = base.initial.clone()
+    let op = base.op
+    let request = base.request.clone()
+    let id = request.require("agent_action_id")?
+    let valid = request.read<ToolReceipt>("receipt")?
+    valid.evidence_reference = std.text.repeat("é",256)
+    valid.summary = std.text.repeat("é",2048)
+    let receipt = valid.clone()
+    receipt.outcome = s.outcome
+    if receipt.outcome != .Succeeded { receipt.profile = .None }
+    match s.sample {
+        .Limit => {}
+        .Missing => receipt.evidence_reference = ""
+        .Invisible => receipt.evidence_reference = "\u{200B}"
+        .LongReference => receipt.evidence_reference.push("x")
+        .LongSummary => receipt.summary.push("x")
+        .WrongAction => {
+            receipt.agent_action_id = "different"
+            receipt.summary.push("x")
+        }
+    }
+    let proof = s.sample == .Limit && s.outcome != .Unknown
+    if proven_receipt(receipt,id) != proof { return false }
+    let uncertain = s.path == .Report && s.outcome == .Unknown && (s.sample is .Limit | .Missing | .Invisible)
+    request.put("receipt",receipt)
+    let version = t.get("action",id)?.read<u64>("version")?
+    if !proof && !uncertain {
+        let before = std.json.encode(t.data)
+        let directory = std.json.encode(t.directory)
+        let attempt = try commit_test(mut t,op,request)
+        if !(attempt is .Err(e) && receipt_rejection(s,e)) ||
+            std.json.encode(t.data) != before || std.json.encode(t.directory) != directory { return false }
+        request.put("receipt",valid)
+    }
+    let accepted = commit_test(mut t,op,request)?.child("action")
+    let row = t.get("action",id)?
+    let expected = if uncertain || s.path == .Delayed { "REVIEW" } else if proof && s.outcome == .Failed { "FAILED" } else { "SUCCEEDED" }
+    if row.text("status") != expected || row.num("version") != version+1 || row.has("lease_hash") { return false }
+    let saved = if s.path == .Delayed { row.child("delayed_receipt") } else { row }
+    if saved.child("receipt").ordered() != request.child("receipt").ordered() { return false }
+    let state = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(state) ?? return false
+    if s.path == .Report { return refused_command(mut t,op,request,403) }
+    let retry = commit_test(mut t,op,request)?.child("action")
+    accepted.ordered() == retry.ordered() && state == std.json.encode(t.data)
+}
+
+impl verify.Model<ToolReceiptCase,ToolReceiptStep> for ToolReceiptModel {
+    fn init(_m: Self,mut out: Vec<ToolReceiptCase>) { out.push(ToolReceiptCase {}) }
+    fn actions(_m: Self,_s: ToolReceiptCase,mut out: Vec<ToolReceiptStep>) {
+        for path in ReceiptPath.values() { out.push(.Path(path)) }
+        out.push(.Edge)
+        for outcome in [ToolOutcome.Succeeded,.Failed,.Unknown] { out.push(.Outcome(outcome)) }
+        for sample in ReceiptSample.values() { out.push(.Sample(sample)) }
+    }
+    fn step(_m: Self,s: ToolReceiptCase,a: ToolReceiptStep) -> Option<ToolReceiptCase> {
+        let next = s
+        match a {
+            .Path(value) => next.path = value
+            .Edge => next.edge = !s.edge
+            .Outcome(value) => next.outcome = value
+            .Sample(value) => next.sample = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: ToolReceiptCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_tool_receipt(m,s) ?? false) { errors.push(verify.FailureId.invariant("ToolReceipt",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: tool receipt limits preserve the lease or review for correction and prevent a second decision" {
+    // Only the path and execution plane affect setup. Each outcome and input
+    // starts from a fresh copy of the original lease or review.
+    let fixtures = Map.new<ReceiptSetup,ReceiptFixture>()
+    for path in ReceiptPath.values() {
+        for edge in [false,true] {
+            let setup = ReceiptSetup { path,edge }
+            let t = if path == .Delayed { trial_tx() } else { action_fixture(edge,false)? }
+            let (op,request) = receipt_command(mut t,setup)?
+            fixtures.insert(setup,ReceiptFixture { initial:t,op,request })
+        }
+    }
+    assert fixtures.len() == 6
+    let model = ToolReceiptModel { fixtures }
+    let spec = verify.spec<ToolReceiptModel,ToolReceiptCase,ToolReceiptStep>(move model)
+    let run = spec.try_explore(.{ name:"ToolReceipt",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 108 && run.space.generated_edges() == 1404
+}
