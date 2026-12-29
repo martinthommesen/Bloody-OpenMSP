@@ -1,0 +1,75 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum StageScopeMode { Trial, Append, Finish }
+
+priv fn stage_scope_plan(snapshot: StageSnapshot,expected: StagePrefix,ordinal: u64,mode: StageScopeMode)
+    -> TransferPlan fails { Fault } {
+    let same = if expected.count == 0 { expected.token.is_empty() && snapshot.prefix.token.is_empty() }
+        else { std.crypto.ct_eq(snapshot.prefix.token,expected.token) }
+    if snapshot.prefix.count != expected.count || !same {
+        fail conflict("staged prefix changed")
+    }
+    if ordinal == 0 || ordinal > MAX_TRANSFER_ORDINAL { fail conflict("invalid stage scope ordinal") }
+    if mode == .Trial && ordinal <= expected.count { return .Reconcile }
+    if snapshot.complete || (mode != .Trial && ordinal != next_transfer_ordinal(expected.count)?) {
+        fail conflict("expected the next uncommitted scope")
+    }
+    .Install
+}
+
+priv fn confirmed_stage_prefix(count: u64,token: str,outcome: Result<(),openmsp.postgres.Error>)
+    -> StagePrefix fails { Fault } {
+    if outcome is .Err(e) { fail stage_problem(e) }
+    StagePrefix { count,token:token.clone() }
+}
+
+// The first trial needs the same foreign-key parent as a real install.
+// Closing its open transaction rolls back both header and owner. Only
+// the committing branch can append a witness or publish a new count.
+priv fn stage_scope(config: openmsp.postgres.Config,secret: str,header: TransferHeader,
+    prefix: StagePrefix,ordinal: u64,owner: str,move data: Partition,mode: StageScopeMode)
+    -> StagePrefix needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let db = openmsp.postgres.connect(config) catch { e => fail stage_problem(e) }
+    defer close_record_session(move db)?
+    try {
+        openmsp.postgres.start(mut db)?
+        openmsp.postgres.check_qualification(mut db,false)?
+        let snapshot = stage_snapshot(mut db,secret,header)?
+        let plan = stage_scope_plan(snapshot,prefix,ordinal,mode)?
+        let StageSnapshot { prefix:current,.. } = move snapshot
+        if current.count == 0 && begin_transfer(mut db,secret,header.source,header.owners)? != .Install {
+            fail conflict("expected a fresh transfer target")
+        }
+        if plan == .Install { check_empty_stage_scope(mut db,secret,owner)? }
+        else { verify_transfer_progress(mut db,secret,current.token,ordinal,owner)? }
+        if mode == .Trial {
+            transfer_owner(mut db,secret,plan,owner,move data)?
+            current
+        } else {
+            if current.count == 0 { current.token = read_transfer_token(mut db)? }
+            let count = transfer_scope(mut db,secret,plan,current.token,current.count,owner,move data)?
+            if mode == .Finish { append_transfer_progress(mut db,secret,current.token,0,"")? }
+            let outcome = try openmsp.postgres.commit(mut db)
+            confirmed_stage_prefix(count,current.token,outcome)?
+        }
+    } catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Conflict => fail stage_problem(.Conflict)
+        openmsp.postgres.Error.Uncertain => fail stage_problem(.Uncertain)
+        openmsp.postgres.Error.Failed => fail stage_problem(.Failed)
+    }
+}
+
+priv fn trial_stage_scope(config: openmsp.postgres.Config,secret: str,header: TransferHeader,
+    prefix: StagePrefix,ordinal: u64,owner: str,move data: Partition)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let _ = stage_scope(config,secret,header,prefix,ordinal,owner,move data,.Trial)?
+}
+
+priv fn commit_stage_scope(config: openmsp.postgres.Config,secret: str,header: TransferHeader,
+    prefix: StagePrefix,ordinal: u64,owner: str,move data: Partition,complete: bool)
+    -> StagePrefix needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let mode: StageScopeMode = if complete { .Finish } else { .Append }
+    stage_scope(config,secret,header,prefix,ordinal,owner,move data,mode)?
+}

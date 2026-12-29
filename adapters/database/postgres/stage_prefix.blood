@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv struct StageSnapshot {
+    priv prefix: StagePrefix
+    priv complete: bool
+}
+
+// Ordinals are unique and nonnegative. The number of positive ordinals
+// equals their maximum exactly when they fill the interval from one.
+priv fn check_stage_extent(token: str,rows: Vec<Vec<str>>) -> StageSnapshot fails { Fault } {
+    if rows.len() != 1 || rows[0].len() != 3 { fail conflict("missing transfer extent") }
+    let count = std.num.parse_u64(rows[0][0]) ?? fail conflict("invalid transfer extent")
+    let complete = match rows[0][2] {
+        "0" => false
+        "1" => true
+        _ => fail conflict("invalid transfer completion count")
+    }
+    if count > MAX_TRANSFER_ORDINAL || rows[0][0] != "$count" || rows[0][1] != "$count" ||
+        (count == 0 && (complete || !token.is_empty())) || (count != 0 && !digest_text(token)) {
+        fail conflict("inconsistent transfer prefix")
+    }
+    StageSnapshot { prefix:StagePrefix { count,token:token.clone() },complete }
+}
+
+priv fn stage_snapshot(mut db: openmsp.postgres.Session,secret: str,header: TransferHeader)
+    -> StageSnapshot needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let token = match transfer_plan(header,read_transfer(mut db,secret)?) {
+        .Refuse => fail conflict("database already contains another source snapshot")
+        .Install => ""
+        .Reconcile => read_transfer_token(mut db)?
+    }
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT (count(*) FILTER (WHERE ordinal > 0))::text,coalesce(max(ordinal),0)::text,(count(*) FILTER (WHERE ordinal = 0))::text FROM work.transfer_progress",
+        [],3,1)?
+    let snapshot = check_stage_extent(token,rows)?
+    if snapshot.complete { verify_transfer_progress(mut db,secret,token,0,"")? }
+    snapshot
+}
+
+priv fn check_stage_intent(secret: str,snapshot: StageSnapshot,intent: StageIntent,scopes: Vec<str>) fails { Fault } {
+    let count = snapshot.prefix.count
+    if scopes.is_empty() || scopes.len() > MAX_TRANSFER_ORDINAL || count > scopes.len() ||
+        snapshot.complete != (count == scopes.len()) {
+        fail conflict("transfer completion differs from the verified inventory")
+    }
+    let accepted = match intent {
+        .Begin => count <= 1
+        .After { ordinal,binding } => {
+            if ordinal == 0 || ordinal > count || count-ordinal > 1 || !digest_text(binding) { false }
+            else {
+                let expected = transfer_progress_binding(secret,snapshot.prefix.token,ordinal,scopes[ordinal-1])?
+                std.crypto.ct_eq(expected,binding)
+            }
+        }
+    }
+    if !accepted { fail conflict("transfer receipt does not match the staged prefix") }
+}
+
+priv fn check_empty_stage_rows(rows: Vec<Vec<str>>) fails { Fault } {
+    if rows.len() != 1 || rows[0].len() != 2 || rows[0][0] != "false" || rows[0][1] != "false" {
+        fail conflict("expected an empty transfer scope")
+    }
+}
+
+priv fn check_empty_stage_scope(mut db: openmsp.postgres.Session,secret: str,owner: str)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,secret,owner)?
+    // Directory records are also visible while a company is selected.
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT EXISTS(SELECT FROM work.records WHERE tenant=$1)::text,EXISTS(SELECT FROM work.members WHERE tenant=$1)::text",
+        [record_scope(secret,owner)],2,1)?
+    check_empty_stage_rows(rows)?
+}
+
+priv fn stage_prefix(config: openmsp.postgres.Config,secret: str,header: TransferHeader,intent: StageIntent,scopes: Vec<str>)
+    -> StagePrefix needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } fails { Fault } {
+    let db = openmsp.postgres.connect(config) catch { e => fail stage_problem(e) }
+    defer close_record_session(move db)?
+    try {
+        openmsp.postgres.start(mut db,true)?
+        openmsp.postgres.check_qualification(mut db,true)?
+        let snapshot = stage_snapshot(mut db,secret,header)?
+        check_stage_intent(secret,snapshot,intent,scopes)?
+        let StageSnapshot { prefix,.. } = move snapshot
+        for i in 0..scopes.len() {
+            if i < prefix.count { verify_transfer_progress(mut db,secret,prefix.token,i+1,scopes[i])? }
+            else { check_empty_stage_scope(mut db,secret,scopes[i])? }
+        }
+        prefix
+    } catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Conflict => fail stage_problem(.Conflict)
+        openmsp.postgres.Error.Uncertain => fail stage_problem(.Uncertain)
+        openmsp.postgres.Error.Failed => fail stage_problem(.Failed)
+    }
+}
