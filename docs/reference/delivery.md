@@ -68,7 +68,11 @@ Returns a page of `deliveries` with attempts, status, last HTTP code and schedul
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply approved `destinations` for the worker, or explicit `subscription_ids` for a direct claim. Service notice routes always require the exact `destinations` entry and approved worker actor. With neither selector, no delivery is selected. Returns one `delivery` with a lease, or `idle`. The lease expires at `next_attempt_at` in Unix seconds. Start only when the remaining seconds exceed the request timeout rounded up to whole seconds. Check `unavailable` and `expired_deliveries`. Do not put the lease in logs.
+Supply approved `destinations` for the worker, or explicit `subscription_ids` for a direct claim. Service notice routes always require the exact `destinations` entry and approved worker actor. With neither selector, no delivery is selected. Returns one `delivery` with a lease, or `idle`.
+
+Each successful claim returns the saved delivery's `version` and `updated_at` for that attempt. Reclaiming an expired lease advances the delivery version. Use `subscription_version` to check the approved destination and the current `lease` to [complete the attempt](#completedelivery).
+
+The lease expires at `next_attempt_at` in Unix seconds. Start only when the remaining seconds exceed the request timeout rounded up to whole seconds. Check `unavailable` and `expired_deliveries`. Do not put the lease in logs.
 
 ## CompleteDelivery
 
