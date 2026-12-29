@@ -1,0 +1,111 @@
+namespace openmsp
+
+priv fn alarm_connector(mut t: Tx,name: str,enabled: bool = true) -> str fails { Fault } {
+    let q = field("name",name)
+    q.set("connector_type","topology")
+    q.set("execution_plane","CONTROL_PLANE")
+    q.toggle("enabled",enabled)
+    commit_test(mut t,.RegisterConnectorBinding,q)?.child("binding").require("id")?
+}
+
+test "a numeric alarm source cannot clear the direct report or consume the connector retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("alarm-source")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let op = operation("IngestAlarm")?
+        let binding = evidence_source(s,"Intake")?.require("connector_binding_id")?
+        let q = panel_alarm("cooling")
+        let direct = test_owner(s,op,q)?.child("alarm")
+        q.set("source_connector_binding_id",binding)
+        let bound = test_owner(s,op,q)?.child("alarm")
+        assert bound.require("id")? != direct.require("id")? && bound.require("work_item_id")? == direct.require("work_item_id")?
+        let alarms = test_owner(s,.ListAlarms,Doc {})?
+        let before = inspect_store(path,s.secret,"")?
+        q.set("perceived_severity","CLEARED")
+        q.set("idempotency_key","normal")
+        q.number("source_connector_binding_id",42)
+        assert (try test_owner(s,op,q)) is .Err(err) && err.status == 400
+        assert inspect_store(path,s.secret,"")? == before
+        assert test_owner(s,.ListAlarms,Doc {})?.ordered() == alarms.ordered()
+        q.set("source_connector_binding_id",binding)
+        let accepted = test_owner(s,op,q)?
+        let closed = accepted.child("alarm")
+        assert accepted.flag("deduplicated") && closed.require("id")? == bound.require("id")? && closed.text("alarm_state") == "CLEARED"
+        let disable = field("connector_binding_id",binding)
+        disable.toggle("enabled",false)
+        disable.number("expected_version",1)
+        let _ = test_owner(s,.UpdateConnectorBinding,disable)?
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        let saved = inspect_store(reopened.path,reopened.secret,"")?
+        assert test_owner(reopened,op,q)?.ordered() == accepted.ordered()
+        q.remove("source_connector_binding_id")
+        assert (try test_owner(reopened,op,q)) is .Err(err) && err.status == 409
+        q.set("source_connector_binding_id",binding)
+        q.set("idempotency_key","fresh")
+        assert (try test_owner(reopened,op,q)) is .Err(err) && err.status == 409
+        assert inspect_store(reopened.path,reopened.secret,"")? == saved
+        let lookup = field("alarm_id",direct.require("id")?)
+        assert test_owner(reopened,.GetAlarm,lookup)?.child("alarm").ordered() == direct.ordered()
+    }
+}
+
+test "a malformed target cannot resolve a page but an omitted target keeps the direct alarm" {
+    let t = trial_tx()
+    let team = pager_team(mut t)?
+    let _ = pager_policy(mut t,team.require("id")?,true)?
+    let q = panel_alarm("cold-room","MAJOR")
+    let alarm = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    let pages = t.all("page")
+    assert pages.len() == 1 && pages[0].text("alarm_id") == alarm.require("id")?
+    let ticket = t.get("work_item",alarm.require("work_item_id")?)?
+    q.set("perceived_severity","CLEARED")
+    q.set("idempotency_key","clear")
+    q.fields.insert("connector_binding_id",.Null)
+    assert refused_command(mut t,.IngestAlarm,q,400)
+    q.remove("connector_binding_id")
+    let closed = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    assert closed.require("id")? == alarm.require("id")? && !closed.has("connector_binding_id")
+    assert t.get("page",pages[0].require("id")?)?.text("status") == "RESOLVED"
+    assert t.get("work_item",ticket.require("id")?)?.ordered() == ticket.ordered() && verify_journal(t).flag("chain_intact")
+}
+
+test "a stored malformed source cannot stand in for an omitted alarm source" {
+    let t = trial_tx()
+    let q = panel_alarm("compressor")
+    let row = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    let id = row.require("id")?
+    row.number("source_connector_binding_id",42)
+    let prior = t.save("alarm",id,row)
+    let received = commit_test(mut t,.IngestAlarm,q)?
+    assert !received.flag("deduplicated") && received.child("alarm").require("id")? != id
+    assert t.get("alarm",id)?.ordered() == prior.ordered()
+    let clear = field("alarm_id",id)
+    clear.number("expected_version",prior.read<u64>("version")?)
+    let closed = commit_test(mut t,.ClearAlarm,clear)?.child("alarm")
+    assert closed.require("id")? == id && closed.text("alarm_state") == "CLEARED"
+    let direct = received.child("alarm")
+    assert t.get("alarm",direct.require("id")?)?.ordered() == direct.ordered()
+}
+
+test "two enabled reporters can share a resource and neither can change an active target" {
+    let t = trial_tx()
+    let first = alarm_connector(mut t,"First")?
+    let next = alarm_connector(mut t,"Second")?
+    let target = alarm_connector(mut t,"Target")?
+    let q = panel_alarm("tank")
+    q.set("connector_binding_id",target)
+    q.set("source_connector_binding_id",first)
+    let original = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    q.set("source_connector_binding_id",next)
+    let other = commit_test(mut t,.IngestAlarm,q)?.child("alarm")
+    assert other.require("id")? != original.require("id")? && other.require("work_item_id")? == original.require("work_item_id")?
+    q.set("connector_binding_id",first)
+    assert refused_command(mut t,.IngestAlarm,q,409)
+    let deletion = field("connector_binding_id",next)
+    deletion.number("expected_version",1)
+    let _ = commit_test(mut t,.DeleteConnectorBinding,deletion)?
+    q.remove("connector_binding_id")
+    assert refused_command(mut t,.IngestAlarm,q,404)
+}
