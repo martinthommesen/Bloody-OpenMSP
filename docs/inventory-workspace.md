@@ -46,6 +46,6 @@ blood test tests/inventory tests/state/inventory tests/workspace/inventory tests
 blood lint
 ```
 
-The [draft proof](../tests/state/inventory_ui/draft.blood) exercises three reachable plans and ten production edits per state. It also checks a 1,024-position escaped form. The [authority proof](../tests/state/inventory_ui/actions.blood) checks nine forms for each of four roles against HTTP and an encrypted simulated store. [Native scenarios](../tests/workspace/inventory/) cover registration, site selection, changes to the installation, technical-history visibility and review after new evidence.
+The [draft proof](../tests/state/inventory_ui/draft.blood) exercises three reachable plans and 12 edits per state, including the last usable unit page and recovery after a rejected advance. A separate test checks a 1,024-position escaped form. The [authority proof](../tests/state/inventory_ui/actions.blood) checks nine forms for each of four roles against HTTP and an encrypted simulated store. [Native scenarios](../tests/workspace/inventory/) cover registration, site selection, changes to the installation, technical-history visibility and review after new evidence.
 
 These checks use synthetic observations. They do not establish physical identity or confirm a supplier's data. The local browser journey should include a second company, a denied client, stale forms and a narrow display.

@@ -10,7 +10,13 @@ Only provider operators, administrators and owners can read or manage raw alarms
 
 Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
-Supply `perceived_severity` and either `dedup_fingerprint` or `external_alarm_id`. Include `affected_resource_uri` and `source_connector_binding_id` when available. A matching active fingerprint from the same source updates the alarm. A new unsuppressed alarm can create or reuse an incident. Inspect `alarm`, `deduplicated`, `suppressed_by_maintenance` and `correlated_work_item_id`.
+Supply `perceived_severity` and either `dedup_fingerprint` or `external_alarm_id`. Include `affected_resource_uri` when available. A matching active fingerprint from the same source updates the alarm. A new unsuppressed alarm can create or reuse an incident. Inspect `alarm`, `deduplicated`, `suppressed_by_maintenance` and `correlated_work_item_id`.
+
+Use `source_connector_binding_id` to identify the reporting connector. Omit it for reports without a connector. These match only alarms with no reporting connector. Use `connector_binding_id` for the target connector. Omit it on an update to keep the current target. Changing an active alarm’s target returns 409.
+
+Supply each binding ID exactly. A blank, padded or non-string ID returns 400. An unknown binding returns 404 and a disabled binding returns 409. An exact retry with the same key returns the saved reply even if the connector has since been disabled.
+
+Omitting the source cannot clear an alarm with a blank or malformed source on record. Find it with [ListAlarms](#listalarms), verify the alarm and use [ClearAlarm](#clearalarm) with its ID and current version.
 
 Use the [CloudEvents endpoint](../protocols.md#report-an-alarm) for structured events. It sets `cloud_condition` with `source`, `subject` and `fallback_type` and pairs the event ID with a delivery key. The [resolver](../../domains/alarms/condition.blood) checks those fields separately from direct fingerprints and connector bindings. Combining the two modes returns 400.
 
