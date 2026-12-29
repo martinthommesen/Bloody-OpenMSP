@@ -1,13 +1,15 @@
 namespace openmsp
 
-priv layer LinkFixture(move fault: InventoryFault): WorkerChannel needs { std.sys.Clock } {
+priv layer LinkFixture(move fault: InventoryFault,move requested: u64,move captured: u64): WorkerChannel needs { std.sys.Clock } {
     fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
         if peer.kind != .Link || method != .Get || !body.is_empty() ||
             !headers.contains("X-OpenMSP-Link-Source: ${peer.id}\r\n") || headers.contains("lease") ||
+            !headers.contains("X-OpenMSP-Site-Revision: $requested\r\n") ||
             !headers.contains("X-OpenMSP-Revision: 1\r\n") || headers.contains("X-OpenMSP-Inventory") { fail denied() }
         let header = std.text.split_once(headers,"X-OpenMSP-Site: ") ?? fail denied()
         let site = std.text.split_once(header.after,"\r\n") ?? fail denied()
         let packet = equipment_envelope(peer.id,site.before,wall_seconds())
+        packet.number("site_version",captured)
         packet.set("snapshot_json",r#"{"device":{"kind":"LOCAL","value":"plant"},"readings":[]}"#)
         test_inventory_reply(packet,fault)?
     }
@@ -44,17 +46,80 @@ test "a scheduled connection feed rejects another site, waits for retry and keep
         let s = transport_fixture("/links/observer.db")?
         let worker = link_worker(s)?
         let id = field("source_id",worker.profile.peers[0].id)
-        let blocked = provide { LinkFixture(.WrongSite) } { run_cycle(worker)? }
+        let blocked = provide { LinkFixture(.WrongSite,1,1) } { run_cycle(worker)? }
         assert blocked.link_poll_failures == 1 && blocked.links_collected == 0 && blocked.inventory_poll_failures == 0
-        let waiting = provide { LinkFixture(.Fresh) } { run_cycle(worker)? }
+        let waiting = provide { LinkFixture(.Fresh,1,1) } { run_cycle(worker)? }
         assert waiting.links_collected == 0 && waiting.link_poll_failures == 0
         assert test_owner(s,.ListLinkHistory,id)?.items("snapshots").is_empty()
         std.sim.ClockCtrl.set_wall_base(310_000_000_000)
-        let ok = provide { LinkFixture(.Fresh) } { run_cycle(worker)? }
+        let ok = provide { LinkFixture(.Fresh,1,1) } { run_cycle(worker)? }
         assert ok.links_collected == 1 && ok.link_poll_failures == 0 && ok.link_duplicates == 0
         let source = test_owner(s,.GetLinkSource,id)?.child("source")
-        assert source.child("poll").text("outcome") == "COLLECTED"
+        assert source.child("poll").text("outcome") == "COLLECTED" && source.child("latest").read<u64>("site_version")? == 1
         assert source.child("latest").num("sequence") == 1 && source.child("latest").num("reading_count") == 0
         assert !source.ordered().contains(PROVIDER_TEST_KEY)
+    }
+}
+
+test "a new site revision rejects an older capture even at a fresh time and a later poll can recover" {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,TestWorkerKeys } {
+        std.sim.ClockCtrl.set_wall_base(300_000_000_000)
+        let s = transport_fixture("/links/revision.db")?
+        let worker = link_worker(s)?
+        let id = field("source_id",worker.profile.peers[0].id)
+        let first = provide { LinkFixture(.Fresh,1,1) } { run_cycle(worker)? }
+        assert first.links_collected == 1
+        let source = test_owner(s,.GetLinkSource,id)?.child("source")
+        let original = test_owner(s,.ListLinkHistory,id)?.read<Vec<Doc>>("snapshots")?
+        assert original.len() == 1 && original[0].read<u64>("site_version")? == 1
+
+        std.sim.ClockCtrl.set_wall_base(301_000_000_000)
+        let edit = field("site_id",source.require("site_id")?)
+        edit.number("expected_version",1)
+        edit.set("name","Renamed plant")
+        edit.set("idempotency_key","rename")
+        let _ = test_owner(s,.UpdateSite,edit)?
+        std.sim.ClockCtrl.set_wall_base(302_000_000_000)
+        let stale = provide { LinkFixture(.Fresh,2,1) } { run_cycle(worker)? }
+        assert stale.link_poll_failures == 1 && stale.links_collected == 0
+        let poll = test_owner(s,.GetLinkSource,id)?.child("source").child("poll")
+        assert poll.text("failure") == "UNREADABLE" && poll.read<u64>("next_poll_at")? == 312
+        let kept = test_owner(s,.ListLinkHistory,id)?.read<Vec<Doc>>("snapshots")?
+        assert kept.len() == 1 && kept[0].ordered() == original[0].ordered()
+
+        std.sim.ClockCtrl.set_wall_base(312_000_000_000)
+        let recovered = provide { LinkFixture(.Fresh,2,2) } { run_cycle(worker)? }
+        assert recovered.links_collected == 1 && recovered.link_poll_failures == 0
+        let history = test_owner(s,.ListLinkHistory,id)?.read<Vec<Doc>>("snapshots")?
+        assert history.len() == 2 && history[0].read<u64>("site_version")? == 2
+        assert history[0].read<u64>("source_version")? == 1 && history[1].ordered() == original[0].ordered()
+    }
+}
+
+test "the link site revision never enters a monitor or inventory envelope" {
+    provide { TestWorkerKeys } {
+        for kind in [PollKind.Monitor,PollKind.Inventory] {
+            let peer = provider_peer()
+            peer.kind = feed_peer_kind(kind)
+            let packet = if kind == .Monitor { feed_envelope(peer.id,300) }
+                else { equipment_envelope(peer.id,"north",300) }
+            let task = packet.only("tenant_id source_id monitor_id resource_uri site_id")
+            task.set("source_actor","observer")
+            task.number("expected_version",1)
+            task.number("site_version",7)
+            let p = WorkerProfile { tenant_id:"acme",actor:"observer",peers:[peer] }
+            let request = prepare_feed(p,poll_contract(kind),task,0)?
+            defer std.text.zeroize(mut request.headers)
+            assert !request.headers.contains("X-OpenMSP-Site-Revision:") && !request.input.has("site_version")
+            let reply = http.Reply { status:200,headers:"",body:std.bytes.of_str(packet.ordered()) }
+            if kind == .Monitor { assert !decode_monitor_feed(task,reply)?.has("site_version") }
+            else { assert !decode_snapshot_feed(task,reply,openmsp.discovery.MAX_SNAPSHOT_BYTES)?.has("site_version") }
+            for numeric in [true,false] {
+                if numeric { packet.number("site_version",7) } else { packet.fields.insert("site_version",.Null) }
+                reply.body = std.bytes.of_str(packet.ordered())
+                if kind == .Monitor { assert (try decode_monitor_feed(task,reply)) is .Err(.Unreadable) }
+                else { assert (try decode_snapshot_feed(task,reply,openmsp.discovery.MAX_SNAPSHOT_BYTES)) is .Err(.Unreadable) }
+            }
+        }
     }
 }
