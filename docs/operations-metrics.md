@@ -4,7 +4,7 @@ Use these [Prometheus text gauges](https://prometheus.io/docs/instrumenting/expo
 
 ## Read locally
 
-Use a disposable store with an active company. Set [the local database path and key](runtime.md#settings) in a private environment. The two commands below read the same report. Their timestamps can differ.
+Use a disposable store with an active company. Set [the local database path and key](runtime.md#settings) in a private environment. Both examples request `GetCompanyOperations` for the same company and deadline window. Their timestamps can differ. The `metrics` command runs as `local-metrics` and `call` runs as `local`. If the company requires [temporary support access](actions.md#temporary-support-access), access for one owner identity does not cover the other.
 
 ```sh
 ./openmsp metrics acme 900

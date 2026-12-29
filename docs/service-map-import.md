@@ -6,7 +6,7 @@ Use this workflow when the installer gives you a list of resources and the servi
 
 In one company, create sites with codes `shop` and `plant`. Register an enabled monitor named by code `grid` at `plant`. It needs an availability or performance measure. In this example a cold room at the shop depends on cooling at the plant. The cooling system in turn needs power.
 
-Use this JSON for the workspace upload or send it to `PreviewServiceMapImport` with the [client](runtime.md).
+Upload this JSON unchanged in the workspace, without `tenant_id`. When you run [`openmsp call`](runtime.md#choose-a-process) locally, include the same company’s `tenant_id` at the top level of both requests. `PreviewServiceMapImport` checks the layout without saving it. `ImportServiceMap` saves the reviewed layout.
 
 ```json
 {

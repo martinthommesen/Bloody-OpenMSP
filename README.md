@@ -27,19 +27,30 @@ Run the command from the checkout root in Bash or PowerShell. It checks, tests a
 
 Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts](docs/workspace.md#compare-two-companies). See a branch stay connected on backup radio and a cold store open a case when the temperature rises. The accounts share a disposable workspace that resets on restart. Stop the demo with Ctrl+C.
 
-[Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results cite the exact revision and passage used.
+[Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results in **Knowledge** show article excerpts. **Get help** also shows the version of each article it cites.
+
+[Rehearse an incident queue migration](docs/incident-queue.md) with a synthetic export. Check one company's mappings, missing records and file coverage without creating tickets or starting a worker.
 
 ## Try a private local database
 
-In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create an encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
+To keep a workspace across restarts on Linux, [set up a private store, exchange a ticket and restore a separate copy](docs/private-install.md).
+
+In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
+
+**Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and `OPENMSP_SECRET`. If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
+
+This build uses **v25**. There is no migration from v24. Keep the v24 database and executable together and protect its key separately. To try v25, use a new path and key as shown below.
 
 ```sh
 set -e
 umask 077
 store=$(mktemp -d)
+[[ $store == /* ]] || store="$PWD/$store"
 OPENMSP_SECRET=$(./openmsp generate-key)
 export OPENMSP_SECRET
 export OPENMSP_DB="$store/openmsp.db"
+./openmsp init-store
+./openmsp status
 ./openmsp call CreateTenant '{"slug":"acme","display_name":"Acme"}'
 ticket='{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Lost access","idempotency_key":"first"}'
 ./openmsp call CreateWorkItem "$ticket"

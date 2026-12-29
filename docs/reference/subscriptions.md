@@ -54,13 +54,13 @@ Requires `SUBSCRIPTIONS` for `site_id`. Returns `subscriptions` evaluated at opt
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `VIEW` and `SUBSCRIPTIONS` at `site_id`. Send `subscription_id` and optional `at` to get `entitlements` with `status`, `subscription_version`, `term_index`, `usage_version` and `balances`. Each balance includes its `code`, `kind`, `name`, `unit`, `units_per_quantity`, `limit`, `used` and `available`. A monthly allowance also has `reset_at`. See [availability](../entitlements.md#check-availability).
+Requires `VIEW` and `SUBSCRIPTIONS` at `site_id`. Send `subscription_id` and optional `at` to get `entitlements` with `status`, `subscription_version`, `term_index`, `usage_version` and `balances`. Each balance includes its `code`, `kind`, `name`, `unit`, `units_per_quantity`, `limit`, `used` and `available`. A monthly allowance also has `reset_at`. When revisions share an effective instant, only the last revision at that instant affects [availability](../entitlements.md#check-availability).
 
 ## RecordEntitlementUsage
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply `site_id`, `subscription_id`, `expected_version`, `expected_term_index`, `expected_usage_version`, company-unique `external_usage_ref` and `kind`. To `CONSUME` a monthly allowance or `ALLOCATE` capacity send `entitlement_code` and positive `units`. For `CONSUME` also copy the balance’s `reset_at` to `expected_reset_at`. To `RELEASE` or `REVOKE` a whole allocation send `allocation_id`. Revocation also requires `reason`. Returns one `event` at server time. This operation never posts a charge.
+Supply `site_id`, `subscription_id`, `expected_version`, `expected_term_index`, `expected_usage_version`, company-unique `external_usage_ref` and `kind`. To `CONSUME` a monthly allowance or `ALLOCATE` capacity send `entitlement_code` and positive `units`. A scheduled reduction that lasts even one second limits how much capacity you can reserve now. For `CONSUME` also copy the balance’s `reset_at` to `expected_reset_at`. To `RELEASE` or `REVOKE` a whole allocation send `allocation_id`. Revocation also requires `reason`. Returns one `event` at server time. This operation never posts a charge.
 
 ## ListEntitlementUsage
 

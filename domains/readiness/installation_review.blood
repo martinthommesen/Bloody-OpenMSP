@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy,Eq,Show,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum InstallationReviewState { Complete, Unavailable, Inconsistent, OverLimit, ClockConflict }
+
+/// Only expose installation revisions and sampling times. The hash used
+/// to detect a contradictory poll stays inside the evidence check.
+@derive(Copy,std.Json)
+priv struct ReviewedInstallationPoint {
+    priv source_version: u64
+    priv manifest_version: u64
+    priv evidence_revision: u64
+    @std.Json(omit_empty:true) priv sequence: Option<u64> = .None
+    @std.Json(omit_empty:true) priv observed_at: Option<u64> = .None
+}
+
+@derive(std.Json)
+priv struct ReviewedInstallation {
+    priv source_id: str
+    priv binding: BindingDifference
+    priv observation: PollDifference
+    @std.Json(omit_empty:true) priv recorded: Option<ReviewedInstallationPoint> = .None
+    @std.Json(omit_empty:true) priv current: Option<ReviewedInstallationPoint> = .None
+}
+
+@derive(std.Json)
+priv struct OnboardingComparison {
+    priv state: InstallationReviewState
+    @std.Json(omit_empty:true) priv recorded_version: Option<u64> = .None
+    @std.Json(omit_empty:true) priv recorded_checked_at: Option<u64> = .None
+    @std.Json(omit_empty:true) priv current_checked_at: Option<u64> = .None
+    @std.Json(omit_empty:true) priv rows: Option<Vec<ReviewedInstallation>> = .None
+}
+
+priv fn reviewed_installation_point(point: Option<InstallationPoint>) -> Option<ReviewedInstallationPoint> {
+    let .Some(value) = point else { return .None }
+    let result = ReviewedInstallationPoint {
+        source_version:value.revision.source_version,manifest_version:value.revision.manifest_version,
+        evidence_revision:value.revision.evidence_revision
+    }
+    if value.reading is .Some(sample) {
+        result.sequence = .Some(sample.sequence)
+        result.observed_at = .Some(sample.observed_at)
+    }
+    .Some(result)
+}
+
+/// Event versions belong to individual rows. Select by the nested draft
+/// version and check the complete saved record. Borrow past versions and
+/// decode only the matching event, even when the history spans many pages.
+priv fn reviewed_installation_evidence(data: Partition,tenant: str,site: str,row: Doc,version: u64)
+    -> ReadinessEvidence fails { InstallationReviewState } {
+    if version == 0 || row.text("tenant_id") != tenant || row.text("id") != site || row.text("site_id") != site {
+        fail .Inconsistent
+    }
+    let found: Option<ReadinessEvidence> = .None
+    data.visit("onboarding_event") { event =>
+        if event.text("site_id") != site { return }
+        let record = event.fields.get_view("record") ?? fail InstallationReviewState.Inconsistent
+        let revision = record.get_view("version") ?? fail InstallationReviewState.Inconsistent
+        let number = revision.as_u64() ?? fail InstallationReviewState.Inconsistent
+        if number != version { return }
+        if found.is_some() || event.text("tenant_id") != tenant { fail InstallationReviewState.Inconsistent }
+        let saved = event.read<Doc>("record") ?? fail InstallationReviewState.Inconsistent
+        if saved.ordered() != row.ordered() { fail InstallationReviewState.Inconsistent }
+        let raw = event.fields.get_view("evidence") ?? fail InstallationReviewState.Inconsistent
+        let bindings = raw.get_view("bindings") ?? fail InstallationReviewState.Inconsistent
+        let installations = bindings.get_view("installations") ?? fail InstallationReviewState.Inconsistent
+        let samples = raw.get_view("observations") ?? fail InstallationReviewState.Inconsistent
+        if installations.at_view(COMPARISON_SOURCE_LIMIT).is_some() || samples.at_view(COMPARISON_SOURCE_LIMIT).is_some() {
+            fail InstallationReviewState.OverLimit
+        }
+        let evidence = event.read<ReadinessEvidence>("evidence") ?? fail InstallationReviewState.Inconsistent
+        if evidence.bindings.site_id != site || binding_stamp(evidence) != row.text("binding_stamp") ||
+            stamp(evidence.checked_at) != row.text("updated_at") { fail InstallationReviewState.Inconsistent }
+        found = .Some(move evidence)
+    }?
+    found ?? fail .Unavailable
+}
+
+/// Both sides come from the same authorized read. A gap in history can
+/// never suppress the current assessment, alter a vote or create a token.
+priv fn installation_review(data: Partition,tenant: str,site: str,row: Doc,live: ReadinessEvidence) -> OnboardingComparison {
+    let version = row.read<u64>("version") ?? return OnboardingComparison { state:.Inconsistent }
+    if live.bindings.installations.len() > COMPARISON_SOURCE_LIMIT || live.observations.len() > COMPARISON_SOURCE_LIMIT {
+        return OnboardingComparison { state:.OverLimit }
+    }
+    let prior = reviewed_installation_evidence(data,tenant,site,row,version) catch {
+        problem => return OnboardingComparison { state:problem }
+    }
+    let recorded = InstallationFrame {
+        tenant_id:row.text("tenant_id"),site_id:prior.bindings.site_id.clone(),checked_at:prior.checked_at,
+        bindings:prior.bindings.installations,observations:prior.observations
+    }
+    let current = InstallationFrame {
+        tenant_id:tenant.clone(),site_id:live.bindings.site_id.clone(),checked_at:live.checked_at,
+        bindings:live.bindings.installations,observations:live.observations
+    }
+    let differences = compare_installations(tenant,site,recorded,current) catch {
+        problem => return OnboardingComparison { state:match problem {
+            .TooLarge => .OverLimit
+            .ClockConflict => .ClockConflict
+            .WrongScope | .InvalidBinding | .InvalidObservation | .Duplicate | .Inconsistent => .Inconsistent
+        } }
+    }
+    let rows: Vec<ReviewedInstallation> = []
+    for item in move differences {
+        rows.push(ReviewedInstallation {
+            source_id:item.source_id,binding:item.binding,observation:item.observation,
+            recorded:reviewed_installation_point(item.recorded),current:reviewed_installation_point(item.current)
+        })
+    }
+    OnboardingComparison {
+        state:.Complete,recorded_version:.Some(version),recorded_checked_at:.Some(prior.checked_at),
+        current_checked_at:.Some(live.checked_at),rows:.Some(move rows)
+    }
+}

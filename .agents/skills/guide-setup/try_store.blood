@@ -3,7 +3,7 @@ namespace checkout
 // This standalone script calls only the local build, in a new directory
 // with an explicit environment. The contributor's store is never opened.
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum Phase { Key, Company, Submit, Replay, Reopen, Audit, Verify }
+priv enum Phase { Key, Initialize, Status, Company, Submit, Replay, Reopen, Audit, Verify }
 
 priv struct Paths {
     priv binary: str
@@ -25,6 +25,8 @@ priv fn command(paths: Paths,phase: Phase,key: str) -> std.sys.Command {
     cmd.timeout_ns = 30000000000
     cmd.args = match phase {
         .Key => ["generate-key"]
+        .Initialize => ["init-store"]
+        .Status => ["status"]
         .Company => ["call","CreateTenant",r#"{"slug":"acme","display_name":"Acme"}"#]
         .Submit | .Replay => ["call","CreateWorkItem",r#"{"tenant_id":"acme","kind":"TROUBLE_TICKET","title":"Dépôt \"A\" · 東京","idempotency_key":"first"}"#]
         .Reopen => ["call","ListWorkItems",r#"{"tenant_id":"acme"}"#]
@@ -33,6 +35,12 @@ priv fn command(paths: Paths,phase: Phase,key: str) -> std.sys.Command {
     }
     cmd
 }
+
+@derive(Copy,std.Json)
+priv struct Initialized { priv initialized: bool }
+
+@derive(Copy,std.Json)
+priv struct Status { priv ready: bool }
 
 @derive(std.Json)
 priv struct Company { priv slug: str }
@@ -67,6 +75,8 @@ priv fn accepts(phase: Phase,raw: str,receipt: str) -> bool {
             for i in 0..raw.len { if std.enc.hex_nibble(raw.byte(i)).is_none() { return false } }
             true
         }
+        .Initialize => (std.json.decode<Initialized>(raw) ?? return false).initialized
+        .Status => (std.json.decode<Status>(raw) ?? return false).ready
         .Company => (std.json.decode<Registered>(raw) ?? return false).tenant.slug == "acme"
         .Submit => {
             let ticket = (std.json.decode<Created>(raw) ?? return false).work_item
@@ -137,7 +147,8 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("Cannot select a database in the temporary directory.")
         return 1
     }
-    let status = exercise(Paths { binary,root:dir.path(),db,windows })
+    let original = Paths { binary,root:dir.path(),db,windows }
+    let status = exercise(original)
     dir.close() catch {
         _ => {
             std.sys.Stdio.eprintln("Cannot close the temporary store directory.")
@@ -145,5 +156,257 @@ pub fn main() -> u8 needs { std.sys.Host } {
         }
     }
     if status == 0 { std.sys.Stdio.eprintln("CLI store check passed. Replayed INC-1, reopened one ticket and verified the audit chain.") }
-    status
+    if status != 0 { return status }
+    relay_check(original.binary,original.windows)
+}
+
+// A second, independent store exercises the reviewed problem links. Every
+// invocation waits for its CLI process to exit before the next one starts.
+@derive(Copy,Show)
+priv enum RelayStep { Setup, Create, Edit, Save, BeforeReplay, Replay, AfterReplay }
+
+@derive(std.Json)
+priv struct RelayCreate {
+    priv tenant_id: str
+    priv kind: str
+    priv title: str
+    priv primary_resource_uri: str
+}
+
+@derive(std.Json)
+priv struct RelayEdit {
+    priv tenant_id: str
+    priv work_item_id: str
+    priv expected_version: u64
+    priv title: str
+    priv primary_resource_uri: str
+}
+
+@derive(std.Json,Eq)
+priv struct RelayWork {
+    priv id: str
+    priv tenant_id: str
+    priv display_key: str
+    priv kind: str
+    priv title: str
+    priv primary_resource_uri: str
+    priv version: u64
+    priv lifecycle_state: str
+}
+
+@derive(std.Json)
+priv struct RelayItem { priv work_item: RelayWork }
+
+@derive(std.Json)
+priv struct RelayPage { priv total_count: u64, priv next_page_token: Option<str> }
+
+@derive(std.Json)
+priv struct RelayQueue { priv work_items: Vec<RelayWork>, priv page: RelayPage }
+
+@derive(std.Json)
+priv struct RelayRequest {
+    priv tenant_id: str
+    priv idempotency_key: str
+    priv source_work_item_id: str
+    priv target_work_item_id: str
+    priv link_kind: str
+    priv expected_problem_version: u64
+    priv expected_target_version: u64
+}
+
+@derive(std.Json,Eq)
+priv struct RelayEdge {
+    priv id: str
+    priv tenant_id: str
+    priv source_work_item_id: str
+    priv target_work_item_id: str
+    priv source_display_key: str
+    priv target_display_key: str
+    priv link_kind: str
+    priv version: u64
+}
+
+@derive(std.Json)
+priv struct RelaySaved { priv link: RelayEdge }
+
+@derive(std.Json)
+priv struct RelayList { priv links: Vec<RelayEdge> }
+
+@derive(std.Json)
+priv struct RelayLookup { priv tenant_id: str, priv work_item_id: str }
+
+// Keep exact request and response bytes in memory only. The evidence
+// contains just the checked projections of the seven fictional records.
+priv struct RelayReceipt { priv request: str, priv response: str }
+
+@derive(std.Json)
+priv struct RelayEvidence { priv work: Vec<RelayWork>, priv links: Vec<RelayEdge> }
+
+priv fn relay_output(cmd: std.sys.Command,step: RelayStep) -> str needs { std.sys.Process } fails { RelayStep } {
+    (std.sys.Process.run(cmd) ?? fail step).stdout
+}
+
+priv fn relay_call(paths: Paths,key: str,method: str,body: str,step: RelayStep) -> str
+    needs { std.sys.Process } fails { RelayStep } {
+    let env: Vec<str> = []
+    if !paths.windows.is_empty() { env.push("SystemRoot=${paths.windows}") }
+    env.push("OPENMSP_DB=${paths.db}")
+    env.push("OPENMSP_SECRET=$key")
+    let cmd = std.sys.command(paths.binary)
+    cmd.env = .Some(env)
+    cmd.cwd = paths.root.clone()
+    cmd.timeout_ns = 30000000000
+    cmd.args = ["call",method.clone(),body.clone()]
+    relay_output(cmd,step)?
+}
+
+priv fn relay_record_id(id: str) -> bool {
+    if id.len() != 36 { return false }
+    for i in 0..id.len() {
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if id.byte(i) != '-' { return false }
+        } else if std.enc.hex_nibble(id.byte(i)).is_none() { return false }
+    }
+    true
+}
+
+priv fn relay_create(paths: Paths,key: str,request: RelayCreate,display: str,state: str)
+    -> RelayWork needs { std.sys.Process } fails { RelayStep } {
+    let raw = relay_call(paths,key,"CreateWorkItem",std.json.encode(request),.Create)?
+    let row = (std.json.decode<RelayItem>(raw) ?? fail .Create).work_item
+    if !relay_record_id(row.id) || row.tenant_id != "acme" || row.display_key != display || row.kind != request.kind ||
+        row.title != request.title || row.primary_resource_uri != request.primary_resource_uri ||
+        row.version != 1 || row.lifecycle_state != state { fail .Create }
+    row
+}
+
+priv fn relay_edit(paths: Paths,key: str,prior: RelayWork,title: str,resource: str)
+    -> RelayWork needs { std.sys.Process } fails { RelayStep } {
+    let body = std.json.encode(RelayEdit {
+        tenant_id:"acme",work_item_id:prior.id.clone(),expected_version:prior.version,
+        title:title.clone(),primary_resource_uri:resource.clone()
+    })
+    let raw = relay_call(paths,key,"UpdateWorkItem",body,.Edit)?
+    let row = (std.json.decode<RelayItem>(raw) ?? fail .Edit).work_item
+    let expected = prior.clone()
+    expected.title = title.clone()
+    expected.primary_resource_uri = resource.clone()
+    expected.version = 2
+    if row != expected { fail .Edit }
+    row
+}
+
+priv fn relay_save(paths: Paths,key: str,source: RelayWork,target: RelayWork,kind: str,retry: str,
+    mut edges: Vec<RelayEdge>) -> RelayReceipt needs { std.sys.Process } fails { RelayStep } {
+    let request = std.json.encode(RelayRequest {
+        tenant_id:"acme",idempotency_key:retry.clone(),source_work_item_id:source.id.clone(),
+        target_work_item_id:target.id.clone(),link_kind:kind.clone(),
+        expected_problem_version:source.version,expected_target_version:target.version
+    })
+    let response = relay_call(paths,key,"LinkWorkItems",request,.Save)?
+    let edge = (std.json.decode<RelaySaved>(response) ?? fail .Save).link
+    if !relay_record_id(edge.id) || edge.version != 1 || edge.tenant_id != "acme" || edge.link_kind != kind ||
+        edge.source_work_item_id != source.id || edge.target_work_item_id != target.id ||
+        edge.source_display_key != source.display_key || edge.target_display_key != target.display_key { fail .Save }
+    edges.push(move edge)
+    RelayReceipt { request, response }
+}
+
+// Require exactly the incident edges of each endpoint. A matching count
+// alone cannot establish direction, relation kind or stable identifiers.
+priv fn relay_readback(paths: Paths,key: str,expected: RelayEvidence,step: RelayStep)
+    needs { std.sys.Process } fails { RelayStep } {
+    let raw = relay_output(command(paths,.Reopen,key),step)?
+    let queue = std.json.decode<RelayQueue>(raw) ?? fail step
+    if queue.page.total_count != 4 || queue.page.next_page_token.is_some() || queue.work_items.len() != 4 { fail step }
+    for row in expected.work {
+        if !queue.work_items.contains(row) { fail step }
+        let body = std.json.encode(RelayLookup { tenant_id:"acme",work_item_id:row.id.clone() })
+        let listed = relay_call(paths,key,"ListWorkItemLinks",body,step)?
+        let actual = (std.json.decode<RelayList>(listed) ?? fail step).links
+        let degree: u64 = if row.display_key == "PRB-1" || row.display_key == "INC-3" { 2 } else { 1 }
+        if actual.len() != degree { fail step }
+        for edge in expected.links {
+            let touches = edge.source_work_item_id == row.id || edge.target_work_item_id == row.id
+            if actual.contains(edge) != touches { fail step }
+        }
+    }
+}
+
+priv fn relay_exercise(paths: Paths) -> RelayEvidence needs { std.sys.Process,std.sys.Fs } fails { RelayStep } {
+    let key = (relay_output(command(paths,.Key,""),.Setup)?).trim()
+    defer std.text.zeroize(mut key)
+    if !accepts(.Key,key,"") { fail .Setup }
+    for phase in [Phase.Initialize,Phase.Status,Phase.Company] {
+        let setup = relay_output(command(paths,phase,key),.Setup)?
+        if !accepts(phase,setup,"") { fail .Setup }
+    }
+    if !(std.sys.Fs.exists(paths.db) ?? false) { fail .Setup }
+
+    let west = "sid:lab:relay:7"
+    let east = "sid:lab:relay:8"
+    let a = relay_create(paths,key,RelayCreate {
+        tenant_id:"acme",kind:"PROBLEM",title:"Relay optics",primary_resource_uri:west.clone()
+    },"PRB-1","OPEN")?
+    let b1 = relay_create(paths,key,RelayCreate {
+        tenant_id:"acme",kind:"PROBLEM",title:"Relay routing",primary_resource_uri:east.clone()
+    },"PRB-2","OPEN")?
+    let i1 = relay_create(paths,key,RelayCreate {
+        tenant_id:"acme",kind:"TROUBLE_TICKET",title:"Relay loss",primary_resource_uri:west.clone()
+    },"INC-3","OPEN")?
+    let c1 = relay_create(paths,key,RelayCreate {
+        tenant_id:"acme",kind:"CHANGE",title:"Replace relay optic",primary_resource_uri:"sid:lab:relay:70"
+    },"CHG-4","SCHEDULED")?
+    let b = relay_edit(paths,key,b1,"Relay routing review",east)?
+    let incident = relay_edit(paths,key,i1,"Relay loss confirmed",west)?
+    let change = relay_edit(paths,key,c1,"Replace relay optic",west)?
+    let unique: Set<str> = Set.new()
+    for id in [a.id.clone(),b.id.clone(),incident.id.clone(),change.id.clone()] {
+        if !unique.insert(id.clone()) { fail .Edit }
+    }
+
+    let edges: Vec<RelayEdge> = []
+    let first = relay_save(paths,key,a,incident,"suspected_cause_of","relay-a",mut edges)?
+    let second = relay_save(paths,key,b,incident,"suspected_cause_of","relay-b",mut edges)?
+    let fix = relay_save(paths,key,a,change,"mitigated_by","relay-fix",mut edges)?
+    for edge in edges { if !unique.insert(edge.id.clone()) { fail .Save } }
+    let expected = RelayEvidence { work:[a,b,incident,change],links:edges }
+    relay_readback(paths,key,expected,.BeforeReplay)?
+    for saved in [first,second,fix] {
+        let result = relay_call(paths,key,"LinkWorkItems",saved.request,.Replay)?
+        if result != saved.response { fail .Replay }
+    }
+    relay_readback(paths,key,expected,.AfterReplay)?
+    expected
+}
+
+priv fn relay_check(binary: str,windows: str) -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let dir = std.r#test.TempDir.with_prefix("openmsp-relay") ?? {
+        std.sys.Stdio.eprintln("Cannot create the problem link check directory.")
+        return 1
+    }
+    let db = dir.join("relay.db") ?? {
+        dir.close_quiet()
+        std.sys.Stdio.eprintln("Cannot select the problem link check store.")
+        return 1
+    }
+    let answer = try relay_exercise(Paths { binary:binary.clone(),root:dir.path(),db,windows:windows.clone() })
+    let closed = (try dir.close()).is_ok()
+    relay_report(move answer,closed)
+}
+
+priv fn relay_report(move answer: Result<RelayEvidence,RelayStep>,closed: bool) -> u8 needs { std.sys.Stdio } {
+    if !closed { std.sys.Stdio.eprintln("Cannot close the problem link check directory.") }
+    match move answer {
+        .Err(step) => {
+            std.sys.Stdio.eprintln("CLI problem link check failed at ${std.text.show(step)}.")
+            1
+        }
+        .Ok(records) => {
+            if !closed { return 1 }
+            std.sys.Stdio.eprintln("CLI problem link check passed. Verified four work items and three links before and after replay.")
+            std.sys.Stdio.eprintln(std.json.encode(records))
+            0
+        }
+    }
 }

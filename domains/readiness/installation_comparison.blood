@@ -1,0 +1,137 @@
+namespace openmsp
+
+/// Keep the scope and borrow only the installation portion of an authorized site review.
+/// Sources without observations are valid, including an unmapped source.
+priv struct InstallationFrame {
+    priv tenant_id: str
+    priv site_id: str
+    priv checked_at: u64
+    priv bindings: [InstallationRevision]
+    priv observations: [ObservedInstallation]
+}
+
+priv struct InstallationPoint {
+    priv revision: InstallationRevision
+    priv reading: Option<ObservedInstallation> = .None
+}
+
+@derive(Copy,Eq,Show,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum BindingDifference { Added, Removed, Same, Changed, Unresolved }
+
+@derive(Copy,Eq,Show,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum PollDifference { Neither, RecordedOnly, CurrentOnly, Same, Later }
+
+@derive(Copy,Eq,Show)
+priv enum InstallationProblem { WrongScope, ClockConflict, TooLarge, InvalidBinding, InvalidObservation, Duplicate, Inconsistent }
+
+priv struct InstallationComparison {
+    priv source_id: str
+    priv recorded: Option<InstallationPoint>
+    priv current: Option<InstallationPoint>
+    priv binding: BindingDifference
+    priv observation: PollDifference
+}
+
+/// Limit only this optional comparison. A larger site must never look
+/// fully checked because the caller took a prefix of its installations.
+priv const COMPARISON_SOURCE_LIMIT: u64 = 128
+
+priv fn installation_points(frame: InstallationFrame) -> Map<str,InstallationPoint> fails { InstallationProblem } {
+    if frame.bindings.len() > COMPARISON_SOURCE_LIMIT || frame.observations.len() > COMPARISON_SOURCE_LIMIT {
+        fail .TooLarge
+    }
+    let samples = Map.new<str,u64>()
+    for i in 0..frame.observations.len() {
+        let sample = frame.observations[i]
+        if !openmsp.input.exact_line(sample.source_id,128) || sample.sequence == 0 || !digest_text(sample.payload_hash) {
+            fail .InvalidObservation
+        }
+        if sample.observed_at > frame.checked_at { fail .ClockConflict }
+        if samples.contains(sample.source_id) { fail .Duplicate }
+        samples.insert(sample.source_id.clone(),i)
+    }
+    let points = Map.new<str,InstallationPoint>()
+    let matched: u64 = 0
+    for revision in frame.bindings {
+        let id = revision.source_id
+        if !openmsp.input.exact_line(id,128) || revision.source_version == 0 { fail .InvalidBinding }
+        if points.contains(id) { fail .Duplicate }
+        let point = InstallationPoint { revision:revision.clone() }
+        if samples.lookup(id) is .Some(i) {
+            let sample = frame.observations[i]
+            if revision.manifest_version == 0 || revision.evidence_revision == 0 ||
+                revision.evidence_revision > sample.sequence { fail .Inconsistent }
+            point.reading = .Some(sample.clone())
+            matched += 1
+        } else if revision.evidence_revision != 0 { fail .Inconsistent }
+        points.insert(id.clone(),point)
+    }
+    if matched != frame.observations.len() { fail .Inconsistent }
+    points
+}
+
+priv fn compare_installation_polls(prior: InstallationPoint,live: InstallationPoint) -> PollDifference fails { InstallationProblem } {
+    if live.revision.source_version < prior.revision.source_version ||
+        live.revision.manifest_version < prior.revision.manifest_version { fail .Inconsistent }
+    let .Some(a) = prior.reading else { return if live.reading.is_some() { .CurrentOnly } else { .Neither } }
+    let .Some(b) = live.reading else { return .RecordedOnly }
+    if b.sequence == a.sequence {
+        if a.observed_at != b.observed_at || a.payload_hash != b.payload_hash || prior.revision != live.revision {
+            fail .Inconsistent
+        }
+        return .Same
+    }
+    if b.sequence < a.sequence || b.observed_at <= a.observed_at { fail .Inconsistent }
+    // capture_equipment allocates one sequence for each strictly later
+    // whole second. Neither subtraction can underflow after the guards.
+    if b.sequence-a.sequence > b.observed_at-a.observed_at { fail .Inconsistent }
+    // A changed installation starts a new evidence revision at a later
+    // sequence, even when the collector eventually sees the old values.
+    if prior.revision != live.revision && live.revision.evidence_revision <= a.sequence { fail .Inconsistent }
+    .Later
+}
+
+/// Compare one saved event and one live assessment from the same read.
+/// The caller verifies event identity and access. A later poll says
+/// nothing about freshness, approval, support readiness or raw retention.
+priv fn compare_installations(tenant: str,site: str,recorded: InstallationFrame,current: InstallationFrame)
+    -> Vec<InstallationComparison> fails { InstallationProblem } {
+    if !valid_slug(tenant) || !openmsp.input.exact_line(site,128) || recorded.tenant_id != tenant ||
+        current.tenant_id != tenant || recorded.site_id != site || current.site_id != site { fail .WrongScope }
+    if current.checked_at < recorded.checked_at { fail .ClockConflict }
+    let before = installation_points(recorded)?
+    let after = installation_points(current)?
+    let ids = before.keys()
+    for id in after.keys_view() { if !before.contains(id) { ids.push(id.clone()) } }
+    ids.sort()
+    let rows: Vec<InstallationComparison> = []
+    for id in move ids {
+        let old = before.remove(id)
+        let new = after.remove(id)
+        let binding: BindingDifference = .Unresolved
+        let observation: PollDifference = .Neither
+        match (old,new) {
+            (.Some(a),.Some(b)) => {
+                observation = compare_installation_polls(a,b)?
+                if a.revision.source_version != b.revision.source_version ||
+                    a.revision.manifest_version != b.revision.manifest_version { binding = .Changed }
+                else if a.reading.is_some() && b.reading.is_some() {
+                    binding = if a.revision == b.revision { .Same } else { .Changed }
+                }
+            }
+            (.Some(a),.None) => {
+                binding = .Removed
+                if a.reading.is_some() { observation = .RecordedOnly }
+            }
+            (.None,.Some(b)) => {
+                binding = .Added
+                if b.reading.is_some() { observation = .CurrentOnly }
+            }
+            (.None,.None) => fail .Inconsistent
+        }
+        rows.push(InstallationComparison { source_id:id,recorded:old,current:new,binding,observation })
+    }
+    rows
+}

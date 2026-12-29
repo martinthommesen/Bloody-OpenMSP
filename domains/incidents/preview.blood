@@ -1,0 +1,188 @@
+namespace openmsp
+
+priv struct QueueIndex {
+    priv incidents: Map<str,u64> = Map.new()
+    priv numbers: Map<str,u64> = Map.new()
+    priv history: Map<str,u64> = Map.new()
+    priv attachments: Map<str,u64> = Map.new()
+}
+
+priv fn count_queue_id(mut counts: Map<str,u64>,id: str) {
+    if !id.is_empty() { counts.insert(id.clone(),(counts.get(id) ?? 0)+1) }
+}
+
+// Reject non-ASCII input before case conversion can turn it into a valid number.
+priv fn queue_number_key(number: str) -> str {
+    if std.text.is_ascii(number) { std.text.lower(number) } else { "" }
+}
+
+/// Index the whole in-scope export before accepting even the first occurrence.
+priv fn queue_index(rows: Vec<ExportedIncident>) -> QueueIndex {
+    let index = QueueIndex {}
+    for row in rows {
+        count_queue_id(mut index.incidents,row.source_id)
+        count_queue_id(mut index.numbers,queue_number_key(row.number))
+        for id in row.history { count_queue_id(mut index.history,id) }
+        for id in row.attachments { count_queue_id(mut index.attachments,id) }
+    }
+    index
+}
+
+priv fn queue_coverage(expected: Vec<str>,actual: Vec<str>,counts: Map<str,u64>) -> bool {
+    if expected.len() != actual.len() { return false }
+    for id in actual {
+        if !expected.contains(id) || counts.lookup(id) != .Some(1) { return false }
+    }
+    true
+}
+
+priv struct QueueTeam { priv id: str, priv slug: str }
+
+priv fn queue_teams(t: Tx,mapping: QueueMapping) -> Map<str,QueueTeam> fails { Fault } {
+    if mapping.groups.len() > QUEUE_LIMIT { fail invalid("Map at most $QUEUE_LIMIT groups.") }
+    let teams = Map.new<str,str>()
+    t.data.visit("team") { team =>
+        let slug = team.text("slug")
+        let id = if teams.contains(slug) { "" } else { team.text("id") }
+        teams.insert(slug,id)
+    }
+    let groups = Map.new<str,QueueTeam>()
+    for group in mapping.groups {
+        if !valid_slug(group.group_id) || !valid_slug(group.team_slug) {
+            fail invalid("Use exact source group IDs and local team slugs.")
+        }
+        let id = if groups.contains(group.group_id) { "" } else { teams.get(group.team_slug) ?? "" }
+        groups.insert(group.group_id.clone(),QueueTeam { id,slug:group.team_slug.clone() })
+    }
+    groups
+}
+
+@derive(Copy,std.Json)
+@std.Json(rename_all:"snake_case")
+priv enum QueueHold { MissingId, UnexpectedId, Duplicate, History, Attachments, Group, Dates, Priority, State }
+
+priv fn queue_remedy(reason: QueueHold) -> str {
+    match reason {
+        .MissingId => "Supply a lowercase source ID and an ASCII incident number, each 1–64 characters."
+        .UnexpectedId => "Check this source ID against the original queue inventory."
+        .Duplicate => "Resolve repeated source IDs or numbers before retrying. No copy was selected."
+        .History => "Match this incident's history IDs to the manifest, each exactly once."
+        .Attachments => "Match this incident's file IDs to the manifest, each exactly once."
+        .Group => "Map the group to exactly one existing team in this company."
+        .Dates => "Supply whole-second RFC 3339 dates with the update at or after opening."
+        .Priority => "Use a priority from 1 to 5."
+        .State => "Use open, waiting, resolved or closed for the source state."
+    }
+}
+
+@derive(std.Json)
+priv struct IncidentPreview {
+    priv preview_id: str
+    priv source_id: str
+    priv source_number: str
+    priv source_state: str
+    priv source_opened_at: str
+    priv source_updated_at: str
+    priv priority: u64
+    priv source_group_id: str
+    priv team_slug: str
+    priv team_id: str
+    priv history_count: u64
+    priv attachment_count: u64
+}
+
+priv fn preview_incident(row: ExportedIncident,m: QueueManifest,teams: Map<str,QueueTeam>,index: QueueIndex,tenant: str)
+    -> IncidentPreview fails { QueueHold } {
+    let number = queue_number_key(row.number)
+    if !valid_slug(row.source_id) || !valid_slug(number) { fail .MissingId }
+    if index.incidents.lookup(row.source_id) != .Some(1) || index.numbers.lookup(number) != .Some(1) { fail .Duplicate }
+    let pos = m.records.find_index { r => r.source_id == row.source_id } ?? fail .UnexpectedId
+    let record = m.records[pos]
+    if !queue_coverage(record.history_ids,row.history,index.history) { fail .History }
+    if !queue_coverage(record.attachment_ids,row.attachments,index.attachments) { fail .Attachments }
+    let team = teams.get_view(row.group_id) ?? fail .Group
+    if team.id.is_empty() { fail .Group }
+    let opened = exact_second(row.opened) ?? fail .Dates
+    let updated = exact_second(row.updated) ?? fail .Dates
+    if updated < opened { fail .Dates }
+    if !among(row.state,"open waiting resolved closed") { fail .State }
+    if !among(row.priority,"1 2 3 4 5") { fail .Priority }
+    IncidentPreview {
+        preview_id:"preview/$tenant/${m.source}/${m.company}/${m.queue}/${row.source_id}",
+        source_id:row.source_id.clone(),source_number:row.number.clone(),source_state:row.state.clone(),
+        source_opened_at:row.opened.clone(),source_updated_at:row.updated.clone(),
+        priority:std.num.parse_u64(row.priority) ?? fail .Priority,source_group_id:row.group_id.clone(),
+        team_id:team.id.clone(),team_slug:team.slug.clone(),
+        history_count:row.history.len(),attachment_count:row.attachments.len()
+    }
+}
+
+priv fn compare_queue_counts(mut blockers: Vec<str>,kind: str,expected: u64,control: u64,observed: u64) {
+    if expected != control || observed != expected {
+        blockers.push("Recheck $kind counts. Manifest $expected, independent tally $control, distinct exported IDs $observed.")
+    }
+}
+
+priv fn preview_incident_queue(t: Tx,q: Doc) -> Doc fails { Fault } {
+    service_input(q,"manifest mapping control_totals csv")?
+    if q.ordered().len() > 262144 { fail invalid("Use at most 256 KiB for this rehearsal.") }
+    let m = q.read<QueueManifest>("manifest") ?? fail invalid("Check the manifest format, source, company, queue, expected_count and records. Each record needs source_id, history_ids and attachment_ids. Use [] for empty lists.")
+    let expected = check_queue_manifest(m)?
+    let mapping = q.read<QueueMapping>("mapping") ?? fail invalid("Check the mapping company, queue and tenant_id. Each entry in groups needs a group_id and a team_slug.")
+    if q.read<str>("tenant_id")? != t.tenant || mapping.tenant_id != t.tenant { fail denied() }
+    if mapping.company != m.company || mapping.queue != m.queue {
+        fail invalid("Map exactly the company and queue declared in the manifest.")
+    }
+    let teams = queue_teams(t,mapping)?
+    let control = q.read<QueueTotals>("control_totals") ?? fail invalid("Supply independent whole-number control_totals for incidents, history and attachments.")
+    let export = read_queue_export(q.read<str>("csv")?,m)?
+    let index = queue_index(export.rows)
+    let accepted: Vec<IncidentPreview> = []
+    let held: Vec<Doc> = []
+    for row in export.rows {
+        match try preview_incident(row,m,teams,index,t.tenant) {
+            .Ok(item) => accepted.push(item)
+            .Err(reason) => {
+                let hold = field("row",row.row)
+                hold.put("reason",reason)
+                hold.set("action",queue_remedy(reason))
+                held.push(hold)
+            }
+        }
+    }
+    accepted.sort_by { a,b => a.source_id.cmp(b.source_id) }
+    let missing_ids: Vec<str> = []
+    for record in m.records {
+        if !index.incidents.contains(record.source_id) { missing_ids.push(record.source_id.clone()) }
+    }
+    missing_ids.sort()
+    let observed = QueueTotals { incidents:index.incidents.len(),history:index.history.len(),attachments:index.attachments.len() }
+    let excluded = export.rows_read-export.rows.len()
+    // A shorter manifest and a matching CSV cannot explain a larger control total.
+    let unlisted = if control.incidents > expected.incidents { control.incidents-expected.incidents } else { 0 }
+    let counts = field("manifest",expected)
+    counts.put("control",control)
+    counts.put("observed",observed)
+    counts.number("rows_read",export.rows_read)
+    counts.number("unlisted_incidents",unlisted)
+    counts.put("missing_source_ids",missing_ids)
+    let blockers = Vec.new<str>()
+    if !missing_ids.is_empty() { blockers.push("Recover the missing source IDs from the original queue.") }
+    if unlisted > 0 { blockers.push("The incident tally exceeds the manifest by $unlisted. Find the missing IDs before exporting again.") }
+    compare_queue_counts(mut blockers,"incident",expected.incidents,control.incidents,observed.incidents)
+    compare_queue_counts(mut blockers,"history",expected.history,control.history,observed.history)
+    compare_queue_counts(mut blockers,"attachment",expected.attachments,control.attachments,observed.attachments)
+    if !held.is_empty() { blockers.push("Correct the held rows and run the preview again.") }
+    if excluded != 0 { blockers.push("Remove records from other companies or queues.") }
+    let preview = field("reconciled",blockers.is_empty())
+    blockers.push("Preview only. Activation is unavailable. No tickets, timers or notifications were created.")
+    preview.toggle("activation_blocked",true)
+    preview.put("blockers",blockers)
+    preview.set("summary","Incidents from ${m.source}, company ${m.company}, queue ${m.queue} to ${t.tenant}. ${accepted.len()} previewed, ${held.len()} held, $excluded excluded, ${missing_ids.len()+unlisted} missing from the inventory or export.")
+    preview.set("coverage","History and attachment IDs only. No messages or file contents checked.")
+    preview.put("reconciliation",counts)
+    preview.put("accepted",accepted)
+    preview.put("held",held)
+    preview.number("excluded",excluded)
+    field("preview",preview)
+}

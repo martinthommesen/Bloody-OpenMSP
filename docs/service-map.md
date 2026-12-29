@@ -14,6 +14,8 @@ Open **Services**, then the site and delivery. Use [Monitoring evidence](shadow-
 
 Open **Signals and history** for a direct monitor, or **View unit** for linked equipment. **Possible causes** identifies the inputs contributing to the current assessment. **Shared dependencies** identifies common points across paths, including dependencies used by healthy branches. A suspended site has no link. **Unknown** calls for evidence. Check the source and freshness before treating a signal as failed or recovered.
 
+**Input changed** means a direct requirement expects a different revision of the linked resource or delivery. Compare **Expected revision** with **Current revision** and follow the link to review the current input. Health reflects current evidence, so even a healthy service can need review. If the revision or site is unavailable, check the input and your site access before editing.
+
 ## Forecast a loss
 
 Open **Services** and choose **Loss forecast**. Alternatively, choose **Forecast loss** on a resource or delivery. Add inputs one by one across sites, then compare live and projected outcomes. Use **Remove** to test an alternative plan. The selection is in the page link. **Recalculate** reloads the inputs using current signals and permissions.
@@ -44,9 +46,13 @@ To repeat a larger check in a disposable company, connect 60 deliveries directly
 
 1. Open **Services**, choose a site and select **New service**. For a supporting component, choose **Resources** and **New resource**. To revise an existing definition, open it and choose **Edit definition**. Change a shared inlet through the [sharing agreement](sharing.md).
 2. Give it a recognizable name, a stable code and a category. Search for an available local monitoring signal or installed unit. A service can have a direct signal. Only a resource can bind an installed unit.
-3. Add a requirement for each condition the service needs. Use **Find a dependency** to search by site, name, code or ID. The editor shows up to 50 new matches plus earlier selections. Check any changed inputs before adding the group. For example, select two carrier links and set **Minimum available** to 1. Add a separate group for power. Every group must meet its minimum. Remove and recreate a group to refresh a changed input.
+3. Add a requirement for each condition the service needs. Use **Find a dependency** to search by site, name, code or ID. The editor shows up to 50 new matches plus earlier selections. Check any changed inputs before adding the group. For example, select two carrier links and set **Minimum available** to 1. Add a separate group for power. Every group must meet its minimum.
 4. Choose **Preview change**. Compare current and projected health, check affected deliveries and identify any active monitoring settings. **Continue editing** keeps the draft in the form. Previewing writes nothing.
 5. Choose **Apply definition**. Reread the service and collect fresh evidence. Review [impact tracking](impacts.md) and signed support arrangements after changing a dependency.
+
+If **Add requirement** or **Preview change** reports a conflict while a visible requirement input has changed, your draft stays in the form. If the definition itself changed, reopen it before editing.
+
+Choose **Review changed inputs**. Check that all members are available and note the names, members and minimums of every group using the changed input. Choose **Remove** for each of those groups before adding any back. Recreate them with the current input and choose **Preview change** again. All groups in a definition use the same revision of an input. The editor never accepts a new revision on your behalf.
 
 The workspace uses [PreviewServiceChange](reference/service-map.md#previewservicechange) before every write. The actor, definition, affected deliveries, monitoring settings and projected health must still match at commit. The preview lasts 15 minutes. An unrelated record update need not interrupt a valid review. For scripted changes you can commit a versioned definition directly or include both review fields to require the same check.
 
@@ -120,7 +126,7 @@ printf '%s\n' "$query" | ./openmsp call EvaluateServiceMap - |
   jq -e '.nodes[0] | .status == "UNAFFECTED" and .recovery_ready'
 ```
 
-Expect three `true` results. The first confirms the delivery lacks evidence. The second verifies that one measurement arrived. The last confirms fresh healthy evidence. Run the final command again at least 120 seconds after collection. It prints `false` because the sample expired. Inspect `.nodes[0]` to see `UNKNOWN`.
+Expect three `true` results. The first confirms the delivery lacks evidence. The second verifies that one measurement arrived. The last confirms fresh healthy evidence. The sample expires 120 seconds after `observed_at`. Once it expires, repeat the final `EvaluateServiceMap` pipeline with `jq -e '.nodes[0]'` as the last line. With no newer reading, expect `status` to be `UNKNOWN` and `recovery_ready` to be `false`.
 
 ## Change a definition
 

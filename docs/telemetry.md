@@ -60,7 +60,11 @@ Synthetic reports for `uplink` at Unix second 30
  "counters":{"last-clear":"10000000000","in-octets":"120","out-errors":"1"}}}]}}
 ```
 
-Both yield seven observations. `OPER_UP` is a boolean gauge. Up maps to 1, down and lower-layer-down to 0. Testing, unknown, dormant and not-present mean unavailable. `IN_OCTETS`, `OUT_OCTETS`, `IN_ERRORS`, `OUT_ERRORS`, `IN_DISCARDS` and `OUT_DISCARDS` are cumulative counters in octets, errors or discards. Omitted metrics become absent samples. Only use this adapter for snapshots covering the configured metrics. Deliver individual samples for a sparse update stream. A missing interface fails selection and cannot establish recovery.
+Both yield seven observations. `OPER_UP` is a boolean gauge. Up maps to 1, down and lower-layer-down to 0. Testing, unknown, dormant and not-present produce an `OPER_UP` sample without a value.
+
+For the [uplink profile](monitoring.md#read-an-interface-feed), operators and administrators can use [GetMonitor](reference/performance.md#getmonitor) to find `ready` in `monitor.signals`. Before the first sample, `status.quality` is `ABSENT` and `status.observed_at` is omitted. A sample without a value includes its observation time and reports `ABSENT` until it becomes `STALE` 60 seconds later. In all three cases `monitor.health` is `UNKNOWN`. Two consecutive fresh zeroes confirm `UNAVAILABLE`. On [polled monitors](monitoring-workspace.md#check-collector-progress), `monitor.poll.outcome` can be `COLLECTED` while health is `UNKNOWN`.
+
+`IN_OCTETS`, `OUT_OCTETS`, `IN_ERRORS`, `OUT_ERRORS`, `IN_DISCARDS` and `OUT_DISCARDS` are cumulative counters in octets, errors or discards. Omitted metrics become absent samples. Only use this adapter for snapshots covering the configured metrics. Deliver individual samples for a sparse update stream. A missing interface fails selection and cannot establish recovery.
 
 The optional [performance summary](performance-history.md) keeps exact statistics after raw eviction. It uses the same rate and window semantics as the series. Counter deltas belong to the interval of the final observation. The summary path has its own retention and allocation costs.
 

@@ -33,6 +33,27 @@ See the [transition model](../tests/state/lifecycle.blood) and [operator scenari
 
 A work item records `status_changed_at` when it is created or changes lifecycle state. In the [TMF views](protocols.md#integrate-a-service-client) this is `statusChangeDate`. Edits, assignments and deadline updates can advance the version and `updated_at` independently.
 
+## Trace a suspected cause
+
+As staff, open a problem in the work queue and choose **Link an incident or change**. Enter a visible work key in the same company and choose **Review link**. Check both revisions and the change resource. Use **Record hypothesis** for an incident or **Link corrective change** for a change. If either item changed, reload the problem page and review the pair again.
+
+This example uses the local owner CLI in a fresh synthetic tenant named `acme` with no work items. It links the problem to both the incident and a planned change.
+
+```sh
+./openmsp call CreateWorkItem '{"tenant_id":"acme","title":"Packet loss","kind":"TROUBLE_TICKET"}'
+./openmsp call CreateWorkItem '{"tenant_id":"acme","title":"Stale forwarding entry?","kind":"PROBLEM","visibility":"MSP_INTERNAL","primary_resource_uri":"sid:lab:west","assignee_pseudonym_id":"lin","planned_end_at":"2027-01-15T09:00:00Z"}'
+./openmsp call CreateWorkItem '{"tenant_id":"acme","title":"Refresh the entry","kind":"CHANGE","visibility":"MSP_INTERNAL","primary_resource_uri":"sid:lab:west"}'
+./openmsp call LinkWorkItems '{"tenant_id":"acme","source_work_item_id":"PRB-2","target_work_item_id":"INC-1","link_kind":"suspected_cause_of","expected_problem_version":1,"expected_target_version":1}'
+./openmsp call LinkWorkItems '{"tenant_id":"acme","source_work_item_id":"PRB-2","target_work_item_id":"CHG-3","link_kind":"mitigated_by","expected_problem_version":1,"expected_target_version":1}'
+./openmsp call ListWorkItemLinks '{"tenant_id":"acme","work_item_id":"PRB-2"}'
+```
+
+The problem now shows **May explain** and **Mitigation** links. Follow them in either direction. Record a competing explanation as a separate problem linked to the same incident. The [link command](reference/workspace.md#linkworkitems) leaves both records unchanged. Recheck the target before acting if the change has since been edited.
+
+For structured follow-up, select an existing [work extension](blueprint-releases.md#write-a-manifest) with `blueprint_id` at problem creation. Staff can see the assignee, planned end and declared `WORK_ITEM_EXTENSION` values on the problem. Use `UpdateWorkItem` or `TransitionWorkItem` with the current `expected_version` and complete `custom_fields_json` to record the review. The [synthetic example](../tests/problem_links.blood) defines keep, revise and stop choices and a verification reference. These fields and its transition guard belong to that example.
+
+Check for recurrence separately from incident recovery and change completion. If an eligible job ran without samples, keep the finding inconclusive and retain the assignee and next check. With complete observations, limit the finding to that window.
+
 ## Read activity
 
 `ListTimelineEntries` returns a ticket's visible entries in reverse posting order. Two entries with the same timestamp retain that order after reopening the store. To match the workspace, send `"page":{"page_size":25,"offset":0}` and supply the returned `page.next_page_token` as `page.page_token` on the next call. A missing token ends the list. This is offset paging over the current visible history. A new post between reads can move the boundary.

@@ -86,7 +86,7 @@ Use the same disposable `acme` store. This [local offering](catalog.md) uses the
 ./openmsp call RouteConversationalIntent '{"tenant_id":"acme","user_utterance":"I need a Kubernetes namespace in production."}'
 ```
 
-The response recommends `SERVICE_ORDER` and includes `recommended_blueprint_id`, `expected_spec_digest`, `remaining_required_fields` and `cited_knowledge`. Even though the utterance mentions production, `prefilled_fields_json` starts at `{}`. Look up the offering with `ResolveEffectiveCatalog` and verify the user's choice of fields. For example, the user might confirm **staging** instead. Repeat the same utterance with the returned ID and digest in the following request.
+The response recommends `SERVICE_ORDER` and includes `recommended_blueprint_id`, `expected_spec_digest`, `remaining_required_fields` and `cited_knowledge`. Even though the utterance mentions production, `prefilled_fields_json` starts as the string `"{}"`. Look up the offering with `ResolveEffectiveCatalog` and verify the user's choice of fields. For example, the user might confirm **staging** instead. Repeat the same utterance with the returned ID and digest in the following request.
 
 ```json
 {
@@ -102,7 +102,7 @@ The response recommends `SERVICE_ORDER` and includes `recommended_blueprint_id`,
 
 Supply the full set of confirmed values as text at each step. Omit the key for an unselected optional field. For a choice between `""` and `"east"`, both strings are explicit values. A dash is invalid unless the schema lists it. Browser placeholders have no special meaning in `confirmed_selection`. Supplying `value_mode` there returns 400.
 
-The [catalog parser](../domains/catalog/submission.blood) validates each one and returns the typed JSON object as `prefilled_fields_json`. Missing required fields remain in `remaining_required_fields`. Once complete, the response includes a `catalog_request` after read-only order checks. Review it with the requester. Submit that object separately to `CreateWorkItem` alongside `tenant_id` and a new `idempotency_key`. Normal authorization, revision checks, admission and [order processing](orders.md) still apply.
+The [catalog parser](../domains/catalog/submission.blood) validates each value. Decode the JSON string in `prefilled_fields_json` to read the typed fields. For this example, `jq -c '.prefilled_fields_json | fromjson'` on the response prints `{"environment":"staging"}`. Missing required fields remain in `remaining_required_fields`. Once the selection is complete and passes the read-only order checks, the response also includes a `catalog_request` object. Review it with the requester. Submit that object separately to `CreateWorkItem` alongside `tenant_id` and a new `idempotency_key`. Normal authorization, revision checks, admission and [order processing](orders.md) still apply.
 
 The router matches visible published offerings by exact key, title words, key words, a small alias list, then description overlap. A candidate must still be listed and have a supported fulfillment plan. The router examines up to 256 in-scope published catalog revisions with up to 2 MiB of titles and descriptions. If it reports that limit, browse the catalog directly.
 

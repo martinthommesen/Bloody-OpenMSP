@@ -12,6 +12,7 @@ The following commands use the same [installation procedure as CI](../.github/wo
 
 ```bash
 export BLOOD_VERSION=0.0.23 BLOOD_TOOLCHAIN_AUTO=0
+unset BLOOD_STD_STORE
 RUNNER_TEMP="${TMPDIR:-/tmp}"
 set -euo pipefail
 umask 077
@@ -84,6 +85,8 @@ blood --version
 ```
 
 Expect `blood 0.0.23` and `blood-dev 0.4.0`. Ignore the installer's generic `bin` suggestion. Keep the version directory first on `PATH` in this shell. Preserve the chosen root for the entire build. For a lasting installation, use a private parent on persistent storage instead of the temporary directory.
+
+When [reusing the installation](development.md#use-an-existing-installation) in another Bash shell, run `unset BLOOD_STD_STORE` to use the compiler's bundled standard library. An empty value disables it. `blood --version` can succeed even when the configured store is missing.
 
 ### What the installer can consume
 
