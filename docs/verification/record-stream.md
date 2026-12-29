@@ -38,4 +38,6 @@ Require exit 0, `PostgreSQL stream recovery verified.` and one executed and pass
 
 The [live test](../../tests/postgres/stage_resume.blood) rejects an unsupported subscription in the last company before any commit. A second source has five scopes, including a numeric company and a company known only to the directory. A stopped writer simulates lost replies. Fresh sessions [compare the target](../../tests/postgres/stage_resume/inventory.blood) and check that a partial transfer refuses both commands and an atomic retry. A complete transfer must reconcile without changes. A later write that only saves a reply must block another transfer.
 
+The same exercise checks [read-only comparison](verify-stage-protocol.md) on the empty target and after one, two, four and five confirmed scopes. Only the complete target with the correct source and trusted checkpoint may pass. Compare both successful receipts to the digest computed independently from all six progress rows. A later saved reply must block comparison even if the journal and transfer fingerprint stay the same. Check that each comparison leaves the target inventory and source unchanged.
+
 This trial leaves the target populated. [Stop it](stage-lab.md#stop-the-cluster) and preserve evidence of any failure. Use a separate cluster for the [restart and restore comparison](postgres-runner.md).

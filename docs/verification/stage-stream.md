@@ -59,7 +59,7 @@ If the database is one commit ahead, the first line reports the missing receipt.
 
 ## Verify completion
 
-Require a successful call and a terminal receipt with the trusted ID. Repeat `--after` with that receipt and require the same single line. Run the [atomic comparison](stage-cli.md#install-and-repeat) on the same completed target. Both successful calls must now return `reconciled` true and `verified_scopes` equal to the terminal ordinal. Require the [independent owner check](stage-owner.md), then [stop the trial](stage-lab.md#stop-the-cluster).
+Require a successful call and a terminal receipt with the trusted ID. Repeat `--after` with that receipt and require the same single line. Run the [atomic retry](stage-cli.md#install-and-repeat) on the same completed target. Both successful calls must now return `reconciled` true and `verified_scopes` equal to the terminal ordinal. Run the [read-only comparison](verify-stage.md). Require the [independent owner check](stage-owner.md) with its count and fingerprint, then [stop the trial](stage-lab.md#stop-the-cluster).
 
 ## Cost and limits
 

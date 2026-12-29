@@ -59,7 +59,7 @@ Require `stage_status` to be zero and a single JSON receipt for each call. The s
 | `reconciled` | `false` | `true` |
 | `verified_scopes` | Positive count of the provider and each company, including directory-only companies | Same count |
 
-**Require the [database owner’s independent count](stage-owner.md).** Supply the exact `verified_scopes` from the replay. Keep the destination out of service.
+[Check the completed transfer](verify-stage.md) in a read-only session. Require the same snapshot ID and count as the replay. Give the [database owner](stage-owner.md) the count and fingerprint from that comparison. Keep the destination out of service.
 
 Exit 2 indicates unsupported host, account or arguments. Exit 1 indicates an unconfirmed operation or output error. If a call times out or the result is uncertain, preserve both stores and follow the [interruption procedure](record-stage.md#handle-an-interruption). After verifying the target and original inputs, repeat the key prompt and trusted pair in the same shell. If the shell ended, [recover the original cluster](stage-lab.md#recover-an-interrupted-shell) first. If the initial receipt was lost after commit, two successful retries can both return `reconciled` true. Never reset the target to reproduce the first receipt.
 
