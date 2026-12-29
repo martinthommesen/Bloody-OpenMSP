@@ -1,0 +1,88 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MeasurementOutputModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MeasurementAttempt { Complete, Refused, Changed, Surplus, Setup, Timeout, Failed, Conflict, Uncertain }
+
+priv fn measurement_output_agrees(attempt: MeasurementAttempt) -> bool {
+    if attempt == .Failed {
+        // LIMIT 201 includes the first row outside the supported snapshot.
+        for count in 0..202 {
+            let extent = try require_record_extent(count)
+            if count == 0 || count == 201 {
+                if !(extent is .Err(.Failed)) { return false }
+            } else if extent.is_err() { return false }
+        }
+    }
+    let paired = completed_measurement_pairs()
+    let expected: Vec<Doc> = []
+    let windows: Vec<CompetitionWindow> = []
+    for job in CompetitionJob.values() {
+        let reply = field("private",windows.len())
+        expected.push(reply.clone())
+        let answer = if attempt == .Refused && job == .WestFirst { CompetitionReply.Refused(403) }
+            else { CompetitionReply.Read { backend:5000+windows.len(),body:reply } }
+        windows.push(CompetitionWindow { job,started:10,finished:20,answer })
+    }
+    if windows.len() != 4 { return false }
+    if attempt == .Surplus { windows.push(windows[0].clone()) }
+    let clock = CompetitionClock { started:2,opened:6,closing:26,finished:32 }
+    let batch = summarize_competition(expected,windows,clock,attempt != .Changed)
+    let outcome: CompetitionOutcome = match attempt {
+        .Complete | .Refused | .Changed | .Surplus => .Completed(batch.clone())
+        .Setup => .Interrupted(invalid("private setup"))
+        .Timeout => .Interrupted(conflict("record reads timed out"))
+        .Failed => .Database(.Failed)
+        .Conflict => .Database(.Conflict)
+        .Uncertain => .Database(.Uncertain)
+    }
+    provide { std.sys.Stdio.Capture } {
+        let honest = try {
+            report_measured_competition(paired.clone(),move outcome)?
+            attempt == .Complete
+        } catch {
+            Fault { status,message,.. } => match attempt {
+                .Setup => status == 400 && message == "private setup"
+                .Timeout => status == 409 && message == "record reads timed out"
+                .Refused | .Changed | .Surplus => status == 409
+                _ => false
+            }
+            openmsp.postgres.Error.Failed => attempt == .Failed
+            openmsp.postgres.Error.Conflict => attempt == .Conflict
+            openmsp.postgres.Error.Uncertain => attempt == .Uncertain
+        }
+        let line = std.sys.Stdio.Capture.stdout_text() ?? return false
+        if !honest || !std.sys.Stdio.Capture.stderr_bytes().is_empty() { return false }
+        let prefix = if attempt == .Complete { "OPENMSP_MEASURE=" } else { "OPENMSP_COMPETITION_FAILURE=" }
+        let contents = if attempt is .Complete | .Refused | .Changed {
+            "{\"paired\":${std.json.encode(paired)},\"competition\":${std.json.encode(batch)}}"
+        } else { "{\"paired\":${std.json.encode(paired)}}" }
+        line == "$prefix$contents\n"
+    }
+}
+
+impl verify.Named<MeasurementAttempt> for MeasurementOutputModel {
+    fn action_name(_m: Self,a: MeasurementAttempt) -> str { std.text.show(a) }
+}
+
+impl verify.Model<MeasurementAttempt,MeasurementAttempt> for MeasurementOutputModel {
+    fn init(_m: Self,mut out: Vec<MeasurementAttempt>) { out.push(.Complete) }
+    fn actions(_m: Self,_s: MeasurementAttempt,mut out: Vec<MeasurementAttempt>) {
+        for attempt in MeasurementAttempt.values() { out.push(attempt) }
+    }
+    fn step(_m: Self,_s: MeasurementAttempt,a: MeasurementAttempt) -> Option<MeasurementAttempt> { .Some(a) }
+    fn check(_m: Self,s: MeasurementAttempt,mut errors: Vec<verify.FailureId>) {
+        if !measurement_output_agrees(s) {
+            errors.push(verify.FailureId.invariant("MeasurementOutput",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only a complete comparison publishes timings as success after refusal or interruption" {
+    let spec = verify.spec<MeasurementOutputModel,MeasurementAttempt,MeasurementAttempt>(MeasurementOutputModel {})
+    let run = spec.try_explore(.{ name:"MeasurementOutput",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 9 && run.space.generated_edges() == 81
+}

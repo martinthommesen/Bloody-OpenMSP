@@ -40,7 +40,7 @@ After **each** native run the owner checks the private database for exactly one 
 
 Look for `PostgreSQL alarm comparison passed.` and equal positive execution and pass counts per run. All three runs must report zero failures, skips, refusals and cache hits.
 
-## Collect paired timings
+## Collect paired and concurrent timings
 
 To measure the fresh fixture, set `OPENMSP_TEST_MEASURE=1` on the runner. Leave it unset for an ordinary comparison. Any other value fails before setup.
 
@@ -48,7 +48,20 @@ To measure the fresh fixture, set `OPENMSP_TEST_MEASURE=1` on the runner. Leave 
 OPENMSP_TEST_MEASURE=1 blood run .agents/skills/guide-setup/try_postgres.blood -- /usr/lib/postgresql/17/bin "$(id -un)"
 ```
 
-Only the fresh native run receives the option and `--show-output`. The runner requires one passing test, six warmup pairs and 36 measured pairs. It checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line containing the validated JSON timings and counters. It discards child diagnostics. These measurements describe six operations on this fixture.
+Only the fresh native run receives the option and `--show-output`. The runner requires one passing test with both groups of readings. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line. Its JSON object contains `paired` followed by `competition`. The runner checks the exact encoding and discards child diagnostics.
+
+- `paired` covers [seven workloads](record-measure.md) in seven warmup pairs and 42 measured pairs. Read `elapsed_us` in microseconds. The runner checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores.
+- `competition` covers four PostgreSQL reads in separate sessions. The report lists `AcmeFirst`, `WestFirst`, `AcmeSecond` and `AcmePage` in that order, regardless of completion order. The first three look up tickets. The last reads a page of alarms. Each read must commit with status 200 and match its complete reference reply. Both groups must report valid results and unchanged data.
+
+Compare timings within each group. The [paired test](../../tests/postgres/measure.blood) rounds each positive nanosecond interval down to whole microseconds. A call under one microsecond can therefore report zero. The largest interval on an unsigned 64-bit clock gives 18,446,744,073,709,551 microseconds.
+
+The [concurrent test](../../tests/postgres/competition.blood) reports nanoseconds. Its `total_ns` includes opening four connections in sequence, running the batch and closing the connections. The batch must start after tick zero, so its total cannot exceed 18,446,744,073,709,551,614 nanoseconds. The required `open_ns` and `close_ns` measure those two connection phases once per batch. Both must be positive and leave time for the transactions.
+
+Each `offset_ns` measures time from the batch start until just before `BEGIN`. Each positive `elapsed_ns` covers the transaction through `COMMIT`. A read may start exactly at `open_ns` and finish exactly at `total_ns - close_ns`. A read that enters either connection phase invalidates the report. The runner recomputes `cross_company_overlap` and requires it to be true exactly when West and at least one Acme transaction shared positive time. One batch cannot establish fairness or throughput.
+
+The collector accepts at most 13,722 bytes per report line including the prefix and excluding the line feed. The 98 microsecond readings can each use 17 digits and `total_ns` can use 20. The two connection phases together can use 39 digits, as can each of the four offset and duration pairs. Each sum must fit in the batch duration. The rest of the line takes 11,841 bytes with `cross_company_overlap` set to `false`.
+
+The collector checks individual ranges and batch ordering. It cannot establish that all 98 calls and the batch fit on a single clock timeline.
 
 ## If the runner is interrupted
 
@@ -59,6 +72,10 @@ An interruption can leave a postmaster running after the launcher exits. An unce
 3. Only if every check agrees, request [fast shutdown](https://www.postgresql.org/docs/18/server-shutdown.html) with `"$BIN/pg_ctl" -D "$ROOT/data" -m fast -w -t 60 stop`. Confirm the process, PID file and `$ROOT/.s.PGSQL.57543` have disappeared. Remove only the verified, unused directories belonging to this invocation. If ownership, process identity or shutdown remains uncertain, leave the files in place and involve the host administrator.
 
 ## What the model proves
+
+`PostgresPairedDuration` requires exhaustive `Proved` across three states and nine generated edges. The [model](../../.agents/skills/guide-setup/postgres_model.blood) changes each of the 98 readings in turn, keeping the others at 12 microseconds. The paired validator must accept zero and the largest representable reading and reject one microsecond more.
+
+`PostgresCompetition` requires exhaustive `Proved` across 26 states and 676 generated edges. For each case the model exercises the combined report parser at four job positions with both overlap values and a fixed valid paired group. It accepts the largest representable batch total and rejects one nanosecond more. It checks a one-nanosecond transaction window, exact opening and closing boundaries, touching endpoints and the reported overlap. It rejects zero or excessive connection times, transactions outside the window, missing, extra, swapped, unmatched or unsuccessful jobs, zero durations and failed validity or unchanged-state checks. It cannot observe the live clock.
 
 `PostgresQualification` requires a nonempty exhaustive `Proved` result across 200 states and 1,000 generated edges. It exercises seven fresh stages, six reopened stages and seven restored stages with measurement on and off. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands. Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem.
 

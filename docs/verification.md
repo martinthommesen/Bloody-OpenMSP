@@ -61,7 +61,9 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Selection reconciliation](verification/record-members.md) | Detect omitted, surplus or misplaced members of an alarm page or active delivery list. |
 | [Delivery leases](verification/record-deliveries.md) | Check the active queue, stale destinations, lease replacement and exact completion retries. |
 | [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
-| [Paired command measurements](verification/record-measure.md) | Time the same six alarm and delivery requests in both orders and keep refusal evidence. |
+| [Paired command measurements](verification/record-measure.md) | Time seven alarm, ticket and delivery requests in both orders and keep refusal evidence. |
+| [Independent company reads](verification/record-competition.md) | Compare four read transactions with their local results and check which company intervals overlapped. |
+| [Membership query plans](verification/record-plan.md) | Inspect the work needed to return 25 members near the end of a large selection. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |

@@ -1,9 +1,10 @@
 # Compare a node lookup with the source
 
-[GetNode](../reference/context.md#getnode) returns one current node for a staff member in the selected company. Run the [native scenarios](../../tests/postgres/node_detail.blood) and [state check](../../tests/state/record_node_detail.blood) from the checkout root.
+[GetNode](../reference/context.md#getnode) returns one current node for a staff member in the selected company. Run the [scenarios](../../tests/postgres/node_detail.blood) and [state check](../../tests/state/record_node_detail.blood) from the checkout root.
 
 ```sh
-blood test tests/postgres/node_detail.blood tests/state/record_node_detail.blood --engine native
+blood test tests/postgres/node_detail.blood
+blood test tests/state/record_node_detail.blood --engine native
 ```
 
 ## What the record adapter reads
@@ -18,7 +19,7 @@ The [membership reader](../../adapters/database/postgres/membership.blood) check
 
 Require an exhaustive `Proved` result for 160 states and 2,240 generated edges. Ten cases cross two tenants, direct or aliased lookup, a stored node present or absent, and receipt time or the freshness deadline. Five cases cover no observation, a current observation, an equal-time replacement, a future replacement and retirement. Five exercise rejection of a different subject, an edge, a duplicate, a sealed zero or a count of 501, followed by a read of the original data. The model compares complete replies or missing-node status against the full source transaction.
 
-The native scenarios use a real service order and compare the indexed result with the encrypted local store, including the consistency position and error details. They check the 500th and 501st observations separately. Generated cases move a misplaced member through a page. Keep the Blood seed to replay a failure.
+Let Blood select the engine for the generated tape cases. The scenarios use a real service order and compare the indexed result with the encrypted local store, including the consistency position and error details. They check the 500th and 501st observations separately. Generated cases move a misplaced member through a page. Keep the Blood seed to replay a failure.
 
 Run the [private PostgreSQL exercise](postgres-runner.md#exercise-the-private-database) on Linux for SQL and driver coverage. On a fresh database the [live fixture](../../tests/postgres/live.blood) stages a verified source, compares direct and alias reads and checks refusals for missing or invalid input, unauthorized access and an unavailable sequence. It adds a valid stored node to the wrong subject selection and requires a conflict even though a matching observation exists. Closing the transaction discards this entire fixture.
 
