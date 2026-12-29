@@ -44,7 +44,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Automation, suppliers and approvals](verification/actions.md) | Trace a proposal through review, dispatch and reconciliation. |
 | [Knowledge, catalog and fulfillment](verification/orders.md) | Review publication, reservation, dependency and supplier outcomes. |
 | [Assets, discovery and activation](verification/equipment.md) | Trace equipment from purchase through handover, repair and replacement. |
-| [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. |
+| [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. [Future capacity](../tests/state/subscriptions/future_capacity.blood) checks that only effective terms limit reservations. Its 48 states and 372 edges cover up to three changes at one instant, a one-second reduction, three read times, three amounts held and cancellation without holds. It excludes plan switches and concurrent writes. |
 | [Charges, invoices and usage](verification/finance.md) | Check meter rates, reversals, exact totals, delivery and usage statements. |
 | [Collection, performance and alarms](verification/collection.md) | Check collection schedules, evidence quality and condition lifecycles. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
