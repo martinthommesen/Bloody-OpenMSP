@@ -18,3 +18,103 @@ test "record ingestion preserves aliased observations, source order, retirement 
         assert record_command_scope(trial.seed.who,.IngestAssertions,trial.seed.input)? == "acme"
     }
 }
+
+// Include member bindings and ciphertext even at the 500-fact boundary.
+// The synthetic source fits five pages. Reject an unexpectedly large image.
+priv fn assertion_trial_image(mut db: openmsp.postgres.Session) -> str
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let parts: Vec<str> = []
+    for page in 0..5 {
+        let offset = page*500
+        let rows = openmsp.postgres.query(mut db,
+            c"SELECT 'row',tenant,family,row_id,revision::text,sealed,'' FROM work.records UNION ALL SELECT 'member',tenant,selection,position::text,family,row_id,binding FROM work.members ORDER BY 1,2,3,4 LIMIT 500 OFFSET $1::bigint",
+            ["$offset"],7,500)?
+        parts.push(digest(std.json.encode(rows)))
+        if rows.len() < 500 { return digest(encode_parts(parts)) }
+    }
+    fail conflict("unexpected assertion fixture size")
+}
+
+priv fn compare_observation_call(mut db: openmsp.postgres.Session,call: ServiceRead)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { openmsp.postgres.Error } {
+    let same = try {
+        let reply = process_record_command(mut db,STORE_TEST_KEY,"acme",call.who,call.op,call.input)?
+        same_service_answer(call,.Ok(reply))
+    } catch {
+        Fault { status,code,message } => same_service_answer(call,.Err(Fault { status,code,message }))
+        _ => ?
+    }
+    assert same
+}
+
+priv fn compare_observation_history(mut db: openmsp.postgres.Session,trial: AssertionTrial)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let calls = assertion_examples(trial)?
+    let secret = trial.local.secret
+    selected_company(mut db,secret,"acme")?
+    let position = record_position(mut db,secret,"acme",false)?
+    let image = assertion_trial_image(mut db)?
+    for call in calls {
+        compare_observation_call(mut db,call)?
+        // Imported and newly saved replies can both refer to older heads.
+        if call.op == .IngestAssertions && call.answer is .Ok(reply) &&
+            reply.read<u64>("latest_jetstream_seq")? > position.sequence {
+            let count = reply.read<u64>("accepted_count")?
+            let next = record_position(mut db,secret,"acme",false)?
+            assert next.generation == position.generation+1 && next.sequence == position.sequence+count
+            assert next.head == reply.child("audit_seal").require("entry_hash_sha256")?
+            assert next.rows == position.rows+count && next.receipts == position.receipts+1
+            position = next
+            image = assertion_trial_image(mut db)?
+        } else { assert assertion_trial_image(mut db)? == image }
+    }
+    let now = wall_seconds()
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base((now+60).to_i64()*1000000000)
+        let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+        let future = observed_projection(trial.local,staff,SENSOR_LABEL,"Future",50)?
+        compare_observation_call(mut db,future)?
+    }
+    let restored = restore_record_partition(mut db,secret,"acme")?
+    assert same_alarm_partition(recorded_observations(trial)?,restored,false)
+    check_observation_history(trial,restored)?
+    check_fact_cas(mut db,secret,"acme",digest(RECORD_SERVICE))?
+    assert assertion_trial_image(mut db)? == image
+}
+
+priv fn rollback_assertion_import(config: openmsp.postgres.Config,trial: AssertionTrial)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = trial.local
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let source = open_verified_source(s.path,s.secret,trial.checkpoint)?
+    defer close_verified_source(move source)
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    compare_observation_history(mut db,trial)?
+    compare_observation_capacity(mut db,trial)?
+    // The last request can have staged SQL effects. Only close may follow.
+}
+
+priv fn compare_record_assertions(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let trial = assertion_trial(path)?
+    rollback_assertion_import(config,trial)?
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    assert read_transfer(mut db,trial.local.secret)?.is_none()
+    for owner in ["_provider","acme"] {
+        selected_company(mut db,trial.local.secret,owner)?
+        let counts = openmsp.postgres.query(mut db,
+            c"SELECT (SELECT count(*) FROM work.records)::text,(SELECT count(*) FROM work.members)::text",[],2,1)?
+        assert counts.len() == 1 && counts[0][0] == "0" && counts[0][1] == "0"
+    }
+    openmsp.postgres.commit(mut db)?
+}
