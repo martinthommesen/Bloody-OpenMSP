@@ -1,20 +1,12 @@
 namespace openmsp
 
-priv fn link_capture_context(mut t: Tx,source: Doc,polled: bool) -> Doc fails { Fault } {
-    let id = source.require("id")?
-    if !polled { return scoped_call(mut t,"GetLinkSource",field("source_id",id))?.read<Doc>("source")? }
-    let binding = PollBinding { id,version:source.read<u64>("version")? }
-    polling_worker(mut t,"ClaimLinkPoll",field<Vec<PollBinding>>("sources",[binding]),source.require("source_actor")?)?
-}
-
 priv fn unseen_link_sample(polled: bool) needs { std.test.Asserts } fails { Fault } {
     let t = trial_tx()
     let site = site_fixture(mut t,"","dock")?
     let source = if polled { poll_links(mut t,site)? } else { link_observer(mut t,site,"north")? }
     t.now += 2
     let capture = link_capture_context(mut t,source,polled)?
-    let delayed = link_document(source,"south")?
-    delayed.merge(capture,"site_version")
+    let delayed = link_document(source,"south",capture.read<u64>("site_version")?)?
     delayed.number("observed_at",t.now)
     t.now -= 1
     let edit = field("site_id",site)
@@ -23,14 +15,21 @@ priv fn unseen_link_sample(polled: bool) needs { std.test.Asserts } fails { Faul
     let _ = scoped_call(mut t,"UpdateSite",edit)?
     t.now += 2
     let current = link_capture_context(mut t,source,polled)?
+    let observers = scoped_call(mut t,"ListLinkSources",field("site_id",site))?.read<Vec<Doc>>("sources")?
+    assert observers.len() == 1 && observers[0].read<u64>("site_version")? == 2
     if polled { delayed.set("lease",current.require("lease")?) }
     t.who = Principal { role:.Worker,actor:source.require("source_actor")?,tenant:"acme" }
     let op = if polled { Operation.ReportLinkPoll } else { Operation.RecordLinkSnapshot }
     assert refused_command(mut t,op,delayed,409)
     assert capture.read<u64>("site_version")? == 1 && current.read<u64>("site_version")? == 2
+    if polled {
+        let mixed = delayed.only("source_id expected_version lease site_version")
+        mixed.set("failure","UNREADABLE")
+        assert refused_command(mut t,op,mixed,400)
+    }
     assert t.all("link_latest").is_empty() && t.all("link_snapshot").is_empty()
-    let fresh = link_document(source,"east")?
-    fresh.merge(current,"site_version lease")
+    let fresh = link_document(source,"east",current.read<u64>("site_version")?)?
+    if polled { fresh.set("lease",current.require("lease")?) }
     fresh.number("observed_at",t.now)
     let reply = commit_test(mut t,op,fresh)?
     let snapshot = reply.read<Doc>("snapshot")?
@@ -53,7 +52,7 @@ test "a delayed report cannot restore corroboration when a site resumes" {
     let admin = t.who.clone()
     let worker = Principal { role:.Worker,actor:plant.north.require("source_actor")?,tenant:"acme" }
     let observed = t.now
-    let delayed = link_document(plant.north,"south")?
+    let delayed = link_document(plant.north,"south",1)?
     delayed.number("observed_at",observed+1)
     t.now += 2
     map_suspend(mut t,site,true)?
@@ -99,7 +98,7 @@ test "a new poll lease cannot make an older observation current after a site edi
         let who = Principal { tenant:"acme",actor:source.require("source_actor")?,role:.Worker }
         let bindings = field<Vec<PollBinding>>("sources",[PollBinding { id:id.clone(),version:2 }])
         let first = run_command(s.path,s.secret,who,.ClaimLinkPoll,bindings)?
-        let q = link_document(source,"south")?
+        let q = link_document(source,"south",first.read<u64>("site_version")?)?
         q.set("lease",first.require("lease")?)
         q.number("observed_at",wall_seconds())
         std.sim.ClockCtrl.set_wall_base(1800000001000000000)
@@ -114,6 +113,8 @@ test "a new poll lease cannot make an older observation current after a site edi
         let lookup = field("source_id",id)
         let before = test_owner(s,.GetLinkSource,lookup)?
         assert before.child("source").child("poll").text("outcome") == "COLLECTING"
+        assert (try run_command(s.path,s.secret,who,.ReportLinkPoll,q)) is .Err(e) && e.status == 409
+        q.number("site_version",next.read<u64>("site_version")?)
         assert (try run_command(s.path,s.secret,who,.ReportLinkPoll,q)) is .Err(e) && e.status == 409
         assert test_owner(s,.GetLinkSource,lookup)?.ordered() == before.ordered()
         assert test_owner(s,.ListLinkHistory,lookup)?.items("snapshots").is_empty()
@@ -132,7 +133,7 @@ test "wall clock rollback cannot turn a prior site revision into a duplicate" {
     let source = link_observer(mut t,site,"north")?
     t.now += 2
     let _ = report_port(mut t,source,"south")?
-    let retry = link_document(source,"south")?
+    let retry = link_document(source,"south",1)?
     retry.number("observed_at",t.now)
     t.now -= 1
     let edit = field("site_id",site)
@@ -140,7 +141,11 @@ test "wall clock rollback cannot turn a prior site revision into a duplicate" {
     edit.set("name","Dock warehouse")
     let _ = scoped_call(mut t,"UpdateSite",edit)?
     t.now += 2
+    let updated = link_capture_context(mut t,source,false)?
+    assert updated.read<u64>("site_version")? == 2 && updated.child("latest").read<u64>("site_version")? == 1
     t.who = Principal { role:.Worker,actor:source.require("source_actor")?,tenant:"acme" }
+    assert refused_command(mut t,.RecordLinkSnapshot,retry,409)
+    retry.number("site_version",2)
     assert refused_command(mut t,.RecordLinkSnapshot,retry,409)
     retry.number("observed_at",t.now)
     let current = commit_test(mut t,.RecordLinkSnapshot,retry)?
@@ -164,7 +169,7 @@ test "renaming a site after a clock rollback cannot lower the resumption boundar
     let admin = t.who.clone()
     t.who = Principal { role:.Worker,actor:source.require("source_actor")?,tenant:"acme" }
     t.now = resumed+1
-    let q = link_document(source,"south")?
+    let q = link_document(source,"south",4)?
     for at in [resumed-1,resumed] {
         q.number("observed_at",at)
         assert refused_command(mut t,.RecordLinkSnapshot,q,409)
