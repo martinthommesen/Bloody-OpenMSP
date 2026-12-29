@@ -26,7 +26,7 @@ blood test tests/postgres/verify_stage.blood
 blood test tests/state/verify_stage.blood --engine native
 ```
 
-The [native cases](../../tests/postgres/verify_stage.blood) check the size boundary, malformed counts and fingerprint replies, and a lost commit response. Retain the seed and tape for any generated failure.
+The [offline cases](../../tests/postgres/verify_stage.blood) check the size boundary, malformed counts and fingerprint replies, and a lost commit response. Let Blood select the engine. The generated count test uses `std.Tape` and runs in the VM. Retain the seed and replay information on failure.
 
 Require exhaustive `Proved` for [VerifyStage](../../tests/state/verify_stage.blood) with 2,400 states and 36,960 generated edges. The model uses one provider and zero to four directory-only companies. It varies the header (absent, matching or foreign), every prefix length plus one surplus row, completion, generation one or two, verified or failed end of input and four commit outcomes. Only a complete, matching, unchanged transfer with a confirmed reply may pass.
 

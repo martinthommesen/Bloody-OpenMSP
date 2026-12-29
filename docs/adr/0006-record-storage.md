@@ -54,6 +54,8 @@ The [staging command](../verification/stage-cli.md) imports one frozen synthetic
 
 Use [one commit per scope](../verification/stage-stream.md) when the trial needs resumable progress. First verify the full inventory and run a rollback-only pass across every scope. A late unsupported company must fail before the first durable write. Compare the last externally retained receipt with the stored positions. A difference of one can be a lost reply. Require fresh readback before reporting or advancing it. Keep ordinary commands closed until the completion record commits with the final owner. The stream costs extra reads and connections, and requires a writer fence across transactions.
 
+The [comparison budget](../verification/verify-stage-protocol.md) allows 65,535 scopes plus one completion record. This bounds the fingerprint input at 8 MiB. Include companies that exist only in the directory when planning a trial.
+
 Keep the application role subject to row security. It can verify every expected owner but cannot establish the absence of an unrelated tenant. An atomic retry can install an empty target. For a restore, [compare the existing target read-only](../verification/verify-stage.md) and require the same transfer fingerprint and scope count as before the backup. The [database owner checks both values](../verification/stage-owner.md) while both stores remain offline to writers. This catches an unrelated transfer of the same size without granting the application a way to enumerate all tenants.
 
 ## Conditions for cutover
