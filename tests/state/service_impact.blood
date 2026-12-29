@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ServiceWalkModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ServiceWalkRoot { Resource, Alias, Service, Absent }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ServiceWalkCase {
+    priv root: ServiceWalkRoot = .Resource
+    priv expired_root: bool = false
+    priv expired_branch: bool = false
+    priv reverse: bool = false
+    priv damaged: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ServiceWalkStep { Target(ServiceWalkRoot), RootExpiry, BranchExpiry, Reverse, Damage }
+
+// Two equal paths reach one service. A cycle returns to the root.
+// Whichever route arrives first, an expired hop on either path matters.
+priv fn service_walk_agrees(s: ServiceWalkCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let root = evidence_node("db","RESOURCE",if s.expired_root { 1 } else { 10 })
+    let left = evidence_node("left","RESOURCE")
+    let right = evidence_node("right","RESOURCE")
+    let app = evidence_node("app","CUSTOMER_FACING_SERVICE")
+    app.set("attributes_json",r#"{"environment":"production","sla_tier":"silver"}"#)
+    let rows: Vec<Doc> = [root.clone(),left.clone(),right.clone(),app.clone(),
+        evidence_edge(left,"DEPENDS_ON",root),evidence_edge(right,"REALIZED_BY",root),
+        evidence_edge(app,"DEPENDS_ON",left),evidence_edge(app,"REALIZED_BY",right,if s.expired_branch { 1 } else { 10 }),
+        evidence_edge(root,"DEPENDS_ON",app)]
+    if s.reverse { rows.reverse() }
+    record_incident_context(mut t,rows)?
+    let _ = apply_mapping(mut t,"db")?
+    t.now += 1
+    if s.damaged {
+        let key = t.data.journal[0].change.entity_id.clone()
+        let row = t.get("assertion",key)?
+        row.set("assertion_kind","unknown")
+        put_row(mut t.data,"assertion",key,row)
+    }
+    let targets: Vec<str> = match s.root {
+        .Resource => ["db"]
+        .Alias => ["db-alias","db","missing","missing"]
+        .Service => ["app"]
+        .Absent => ["missing","missing"]
+    }
+    let work = field("primary_resource_uri",targets[0])
+    let policy = PolicyDecision { effective_tier:.Autonomous,risk:.Mutation }
+    let before = std.json.encode(t.data)
+    let full = try blast_radius(t,targets)
+    let assigned = try impact(t,mut work)
+    let checked = try inspect_impact(t,mut policy,Governance {},targets)
+    if std.json.encode(t.data) != before { return false }
+    if s.damaged {
+        return full is .Err(e) && e.status == 400 && assigned is .Err(w) && w.status == 400 &&
+            checked is .Err(p) && p.status == 400 && !work.has("impacted_cfs_uris") && policy.authorized_blast_radius.is_empty()
+    }
+    let .Ok(report) = full else { return false }
+    if assigned.is_err() || checked.is_err() { return false }
+    let reached: Vec<str> = if s.root == .Absent { [] } else { ["app"] }
+    let missing: u64 = if s.root is .Alias | .Absent { 1 } else { 0 }
+    let from_resource = s.root is .Resource | .Alias
+    let stale = from_resource && s.expired_root
+    let sensitive = from_resource && (s.expired_root || s.expired_branch)
+    let reasons: Vec<ReviewReason> = []
+    if missing > 0 { reasons.push(.UnresolvedTargets) }
+    if stale { reasons.push(.StaleImpact) }
+    if sensitive { reasons.push(.SensitiveService) }
+    if report.read<bool>("target_is_stale")? != stale || report.child("redacted_summary").read<u64>("unresolved_target_count")? != missing ||
+        policy.unresolved_target_count != missing || policy.review_reasons != reasons ||
+        work.read<Vec<str>>("impacted_cfs_uris")? != reached || policy.required_quorum.all_production_cfs_uris != reached {
+        return false
+    }
+    let services = report.read<Vec<Doc>>("authorized_impacted_services")?
+    if services.len() != reached.len() || std.json.encode(services) != std.json.encode(policy.authorized_blast_radius) { return false }
+    services.is_empty() || (services[0].text("cfs_uri") == "app" &&
+        services[0].read<u64>("min_hop_distance")? == (if from_resource { 2 } else { 0 }) &&
+        services[0].read<bool>("has_stale_topology_hop")? == sensitive)
+}
+
+impl verify.Named<ServiceWalkStep> for ServiceWalkModel {
+    fn action_name(_m: Self,a: ServiceWalkStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ServiceWalkCase,ServiceWalkStep> for ServiceWalkModel {
+    fn init(_m: Self,mut out: Vec<ServiceWalkCase>) { out.push(ServiceWalkCase {}) }
+    fn actions(_m: Self,_s: ServiceWalkCase,mut out: Vec<ServiceWalkStep>) {
+        for root in ServiceWalkRoot.values() { out.push(.Target(root)) }
+        out.push(.RootExpiry)
+        out.push(.BranchExpiry)
+        out.push(.Reverse)
+        out.push(.Damage)
+    }
+    fn step(_m: Self,s: ServiceWalkCase,a: ServiceWalkStep) -> Option<ServiceWalkCase> {
+        let next = s
+        match a {
+            .Target(root) => next.root = root
+            .RootExpiry => next.expired_root = !s.expired_root
+            .BranchExpiry => next.expired_branch = !s.expired_branch
+            .Reverse => next.reverse = !s.reverse
+            .Damage => next.damaged = !s.damaged
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ServiceWalkCase,mut errors: Vec<verify.FailureId>) {
+        if !(service_walk_agrees(s) ?? false) { errors.push(verify.FailureId.invariant("ServiceWalk",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: discovery, automatic service assignment and policy agree through aliases, cycles and expiry" {
+    let spec = verify.spec<ServiceWalkModel,ServiceWalkCase,ServiceWalkStep>(ServiceWalkModel {})
+    let run = spec.try_explore(.{ name:"ServiceWalk",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 64 && run.space.generated_edges() == 512
+}
