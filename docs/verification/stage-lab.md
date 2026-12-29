@@ -28,7 +28,7 @@ export LC_ALL=C
 BIN=/usr/lib/postgresql/17/bin
 CLIENT_LIB=/usr/lib/x86_64-linux-gnu
 ACCOUNT=$(id -un)
-test "$(id -u)" -ne 0
+test "$EUID" -ne 0
 [[ $ACCOUNT =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$ ]]
 [[ $ACCOUNT != root && $ACCOUNT != openmsp && $ACCOUNT != pg_* ]]
 test -z "${OPENMSP_SECRET-}"
