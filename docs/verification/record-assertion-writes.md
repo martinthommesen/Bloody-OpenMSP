@@ -10,7 +10,7 @@ For connector priority 50, send the exact ID of an enabled binding and its curre
 
 The batch must contain **1 to 1,000 observations**. The adapter validates them in order before looking up aliases. It reads each distinct trimmed subject or edge object URI once in the selected company, at most 2,000 keys. It reserves room for all sequence and row ordinals, one generation and an optional receipt. The ordinary command then runs with the same time and selected rows.
 
-Every accepted observation adds a version-one assertion, row ordinal and journal entry. Repeated subjects retain their order and separate IDs. Node facts, including future changes and retirements, count toward the limit of **500 facts per subject bucket**. Edges keep their rows and history without entering that selection. The [4 MiB limit](../../adapters/database/postgres/capacity.blood) applies to each sealed value.
+Every accepted observation adds a version-one assertion, row ordinal and journal entry. Repeated subjects retain their order and separate IDs. For each subject the [writer](record-fact-counts.md) accepts up to **500 node observations and 500 outgoing edge observations**. Each limit includes future changes and retirements. A single excess observation rejects the whole transaction. The [4 MiB limit](../../adapters/database/postgres/capacity.blood) applies to each sealed value.
 
 Commit the reply, checkpoint, rows, journal and membership changes together. On any error discard the transaction, including any staged rows if a later membership append fails. After an uncertain commit, reconcile the result or retry with the same key and input. An unkeyed repeat can append more observations.
 
