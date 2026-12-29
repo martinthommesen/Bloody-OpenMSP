@@ -1,0 +1,113 @@
+namespace openmsp
+
+test "runtime scratch accepts ordinary Windows drive paths and refuses ambiguous or remote roots" {
+    for path in ["C:\\","D:/User Space/Temp","e:\\Dépôt\\東京","z:/temp/"] {
+        assert runtime_drive_path(path)
+    }
+    for path in ["","tmp","C:","x:temp","\\temp","/tmp","7:\\temp","D:\\bad\x00name",
+        "\\\\server\\share","//server/share","\\\\.\\C:\\temp","\\\\?\\C:\\temp",
+        "\\\\?\\UNC\\server\\share","\\\\?\\GLOBALROOT\\Device\\example"] {
+        assert !runtime_drive_path(path)
+    }
+}
+
+test "a disallowed Windows temporary path cannot fall through to another directory" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("TEMP","\\\\server\\share")
+        std.sys.Env.Test.set("TMP","D:\\Scratch")
+        assert runtime_base_for(.Windows).is_none()
+        assert runtime_base_for(.Posix) == .Some("/tmp")
+        if std.os.windows() { assert runtime_base().is_none() }
+        else { assert runtime_base() == .Some("/tmp") }
+        std.sys.Env.Test.set_bytes("TEMP",b"C:\\Bad\xff")?
+        assert runtime_base_for(.Windows).is_none()
+        std.sys.Env.Test.set("TEMP","c:\\Private Temp")
+        assert runtime_base_for(.Windows) == .Some("c:\\Private Temp")
+        std.sys.Env.Test.set("TEMP","")
+        assert runtime_base_for(.Windows) == .Some("D:\\Scratch")
+        std.sys.Env.Test.unset("TMP")
+        std.sys.Env.Test.set("TMPDIR","//server/share")
+        assert runtime_base_for(.Windows).is_none()
+        std.sys.Env.Test.unset("TMPDIR")
+        assert runtime_base_for(.Windows).is_none()
+    }
+}
+
+test "verify-runtime succeeds without configuration and ignores the selected store and credentials" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let base = runtime_base() ?? fail conflict("no runtime temporary directory")
+        let dir = std.r#test.TempDir.new_in(base,"runtime-neighbor")?
+        defer dir.close_quiet()
+        let neighbor = dir.join("existing.db")?
+        initialize_store(neighbor,STORE_TEST_KEY)?
+        let before = std.sys.Fs.read(neighbor)?
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            if std.os.windows() { std.sys.Env.Test.set("TEMP",base) }
+            assert cli(["verify-runtime"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"ready\":true}\n"
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.set("OPENMSP_DB",neighbor)
+            std.sys.Env.Test.set("OPENMSP_SECRET","invalid-existing-secret")
+            std.sys.Env.Test.set("OPENMSP_KEYS","invalid-existing-keys")
+            assert cli(["verify-runtime"])? == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "{\"ready\":true}\n"
+            assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+            assert std.sys.Fs.read(neighbor)? == before
+        }
+        assert (try exercise_runtime_store(neighbor)) is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(neighbor)? == before
+    }
+}
+
+test "verify-runtime rejects extra input and missing runtime data without emitting success" {
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sys.Fs.Empty } {
+            let extra = try cli(["verify-runtime","not-a-path"])
+            assert extra is .Err(e) && e.status == 400 && e.message == "verify-runtime takes no arguments"
+            if std.os.windows() { std.sys.Env.Test.set("TEMP","C:\\Scratch") }
+            let missing = try cli(["verify-runtime"])
+            assert missing is .Err(e) && e.status == 409 && e.message == "runtime verification failed"
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+test "the runtime requires both sides of the Oslo clock transition" {
+    let zones = provide { std.sys.Host } { read_zone_archive(ZONE_ARCHIVE)? }
+    assert runtime_zone_matches(archive_zone(zones,"Europe/Oslo")?)
+    assert !runtime_zone_matches(archive_zone(zones,"Africa/Lagos")?)
+    assert !runtime_zone_matches(archive_zone(zones,"Africa/Johannesburg")?)
+}
+
+@derive(Copy,Eq,std.Enum)
+priv enum RuntimeScratch { Owned, Unknown, Replaced, Extra, Subdirectory }
+
+priv fn stage_runtime_scratch(path: str,kind: RuntimeScratch) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if kind == .Replaced {
+        std.sys.Fs.rename(path,"$path-original")?
+        std.sys.Fs.create_dir_mode(path,0o700)?
+    }
+    std.sys.write_text("$path/check.db","marker")?
+    if kind == .Extra { std.sys.write_text("$path/unrelated","keep")? }
+    if kind == .Subdirectory { std.sys.Fs.create_dir_mode("$path/check.db-journal",0o700)? }
+}
+
+test "runtime cleanup removes only its own private directory with recognized files" {
+    provide { std.sys.Host } {
+        let base = runtime_base() ?? fail conflict("no runtime temporary directory")
+        let root = std.r#test.TempDir.new_in(base,"runtime-cleanup")?
+        defer root.close_quiet()
+        for kind in RuntimeScratch.values() {
+            let dir = std.r#test.TempDir.new_in(root.path(),"scratch")?
+            let path = dir.path()
+            let identity = runtime_directory(path)
+            let identified = identity.is_some()
+            let staged = try stage_runtime_scratch(path,kind)
+            let removed = finish_runtime(move dir,if kind == .Unknown { .None } else { identity })
+            assert identified && staged.is_ok()
+            assert removed == (kind == .Owned)
+            if removed { assert !std.sys.Fs.exists(path)? }
+            else { assert std.sys.Fs.read_text("$path/check.db")? == "marker" }
+        }
+    }
+}
