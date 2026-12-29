@@ -13,9 +13,13 @@ Install Git, the [native prerequisites](transport.md#dependencies), curl 8.4 or 
 Linux builds link the PostgreSQL client library. Install the development files for libpq 17 or 18 (`libpq-dev` on Debian) and put the matching [pg_config](https://www.postgresql.org/docs/18/app-pgconfig.html) on `PATH`. For a private installation, select the library directory for the linker and use a runtime that the system loader can find in a clean process. Use only a directory controlled by your build account or a trusted administrator.
 
 ```bash
-pg_config --version
-test -f "$(pg_config --libdir)/libpq.so"
+pg_config --version &&
+  pq_lib=$(pg_config --libdir) &&
+  test -n "$pq_lib" && test -f "$pq_lib/libpq.so" &&
+  export LIBRARY_PATH="$pq_lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 ```
+
+Stop if a check fails or `pg_config` reports a different major version from the selected development files. Repeat these checks in each new build shell.
 
 After building, check startup from the checkout root with `env -i ./openmsp methods --json >/dev/null`. The [store exercise](../.agents/skills/guide-setup/try_store.blood) and [native staging](deployment/native.md) run children with an explicit environment. Setting `LD_LIBRARY_PATH` in the parent alone leaves those children without the override. If the loader reports a missing `libpq.so.5`, install the matching runtime in its search path and repeat the check.
 
