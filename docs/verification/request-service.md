@@ -32,4 +32,6 @@ Every rejected scenario checks unchanged store bytes and a successful correction
 
 The model uses zero or one eligible local service, one foreign service and one requester. It checks independent scenarios, without concurrent writes, real browser interaction or timing guarantees. The [eligibility check](../../domains/topology.blood) runs in the creation transaction. An independent provisioned order can still grant access after a subscription ends, as covered by the [order projection scenarios](../../tests/orders/projection.blood). The [receipt check](../../application/receipts.blood) requires current access to the saved work item.
 
+The direct `ListPortalServices` check compares two one-item pages with an unpaged read. It requires 400 and unchanged tenant and directory state for a boolean `page` or numeric `page_token`, then follows the returned string token. The [pagination model](../../tests/state/pagination.blood) covers the shared input rules.
+
 Paging bounds the number of services returned to the workspace. The server still projects the company graph and collects eligible services before slicing each page. Changes between reads can shift offsets.
