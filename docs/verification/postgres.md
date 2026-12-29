@@ -12,7 +12,7 @@ These checks use synthetic inputs without a running database. On Linux they chec
 
 One caller owns the [session](../../adapters/database/postgres/client/session.blood). Use `defer close(move s)?` immediately after connecting. Ordinary `commit(mut s)?` ends the session, including after a read. Close on every failure. Never issue another statement after an uncertain commit.
 
-To compare repeated reads on one connection, start each transaction with `start(mut s,true)?`. Select its scopes and check current authorization again, even on a retry. Call `finish_read(mut s)?` before returning the result. A writable transaction cannot use this path, even if it ran only a query. An attempted reset of a writable transaction prevents any later commit.
+To compare repeated reads on one connection, start each transaction with `start(mut s,true)?`. Select its scopes and check current authorization again, even on a retry. Call `commit(mut s,.RenewRead)?` before returning the result. A writable transaction cannot use this path, even if it ran only a query. An attempted reset of a writable transaction prevents any later commit.
 
 The client requires a confirmed `COMMIT` and an idle connection before sending `DISCARD ALL`. Both [PostgreSQL 17](https://www.postgresql.org/docs/17/sql-discard.html) and [18](https://www.postgresql.org/docs/18/sql-discard.html) require this reset to run outside a transaction. Only the exact `DISCARD ALL` tag and idle status allow the client to [check its original connection settings and peer](../../adapters/database/postgres/client/connect.blood) again. Row security must be on. The tenant and directory settings must each be absent or empty. Only then may the same caller start another transaction.
 
