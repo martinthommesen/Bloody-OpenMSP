@@ -137,7 +137,7 @@ Keep the paths from a successful setup if you plan to open another terminal. Use
 
 | Host | Record after setup | In the new shell |
 | --- | --- | --- |
-| Linux | `$tools` | Set `tools` to that directory and run `export PATH="$tools:$PATH"`. |
+| Linux | `$tools` and the directory containing `pg_config` | Set `tools` to the Blood directory and run `export PATH="$tools:$PATH"`. If you use private libpq development files, put the trusted `pg_config` directory back on `PATH`. Repeat the [libpq checks](toolchain.md#install-in-a-private-directory) to set `LIBRARY_PATH` for the linker. |
 | macOS | `$root` | Set `root` to that directory. Run `ssl=$(brew --prefix openssl@3)`, then `export PATH="$root/tools:$ssl/bin:$PATH"` and `export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"`. |
 | Windows | `$tools`, `$ssl` and `$lib` | Open x64 Developer PowerShell 7.4+ and set the three variables to those paths. Run `$env:PATH = "$tools\bin;$ssl\bin;$env:PATH"` and `$env:LIB = "$lib;$env:LIB"`. |
 
