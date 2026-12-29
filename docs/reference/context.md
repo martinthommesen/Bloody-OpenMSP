@@ -35,6 +35,8 @@ Choose one source for the whole request.
 
 Returns `accepted_count` and `latest_jetstream_seq`. See [source checks and retries](../verification/record-assertion-writes.md) and [validity and freshness](../protocols.md#interpret-assertion-history).
 
+An `attributes_json` object can fit on its own and exceed the JSON nesting limit inside a graph or action policy. If an impact check fails for this reason, submit a shallower observation from the same source and retry the check. See [service impact checks](../verification/service-impact.md).
+
 ## ListNodeAssertions
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
@@ -57,13 +59,15 @@ Filter the current projection by `sid_layer` or `subtype`. Returns a page of `no
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Pass `root_sid_uri` and an optional `max_depth`. Zero or omitted means three hops. The service caps traversal at eight. Returns `nodes` and `edges` reached in either direction.
+Pass `root_sid_uri` and an optional `max_depth`. Zero or omitted means three hops. The service caps traversal at eight. Returns `nodes` and `edges` reached in either direction. If a node's attributes make the graph exceed the JSON nesting limit, the whole read fails with 400.
 
 ## GetBlastRadius
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Pass `target_sid_uris` to trace up to six reverse dependency and realization hops. Check `authorized_impacted_services`, `matched_target_sid_uris`, `target_is_stale` and `redacted_summary.unresolved_target_count` alongside the subgraph. An unresolved target can leave affected services unknown.
+
+The graph includes all edges between reached URIs, even when the predicate did not extend the search. If the complete graph exceeds the JSON nesting limit, expect 400. OpenMSP can still derive a ticket's `impacted_cfs_uris` from the service IDs reached by the same search.
 
 ## CorrelateRecentChanges
 
