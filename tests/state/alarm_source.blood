@@ -1,0 +1,119 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AlarmSourceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmReporter { Admin, Operator, Worker, Client, Foreign }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmBindingField { Source, Target }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmBindingInput { Omitted, Null, Number, Empty, Blank, Padded, Unknown, Disabled, Active }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AlarmSourceCase {
+    priv reporter: AlarmReporter = .Operator
+    priv field: AlarmBindingField = .Source
+    priv input: AlarmBindingInput = .Number
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AlarmSourceStep { Report(AlarmReporter), Choose(AlarmBindingField), Enter(AlarmBindingInput) }
+
+impl verify.Named<AlarmSourceStep> for AlarmSourceModel {
+    fn action_name(_m: Self,a: AlarmSourceStep) -> str { std.text.show(a) }
+}
+
+priv fn check_alarm_source(s: AlarmSourceCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let op = operation("IngestAlarm")?
+    let source = alarm_connector(mut t,"Reporter")?
+    let target = alarm_connector(mut t,"Equipment")?
+    let first = panel_alarm("pump")
+    let direct = commit_test(mut t,op,first)?.child("alarm")
+    first.set("source_connector_binding_id",source)
+    first.set("connector_binding_id",target)
+    let bound = commit_test(mut t,op,first)?.child("alarm")
+    let work = t.get("work_item",direct.require("work_item_id")?)?
+    if bound.require("id")? == direct.require("id")? || bound.require("work_item_id")? != work.require("id")? { return false }
+
+    let q = panel_alarm("pump","CLEARED")
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","clear")
+    let (key,id) = match s.field {
+        .Source => ("source_connector_binding_id",source.clone())
+        .Target => {
+            q.set("source_connector_binding_id",source)
+            ("connector_binding_id",target.clone())
+        }
+    }
+    let status: u64 = match s.input {
+        .Omitted => 0
+        .Null => { q.fields.insert(key.clone(),.Null); 400 }
+        .Number => { q.number(key,42); 400 }
+        .Empty => { q.set(key,""); 400 }
+        .Blank => { q.set(key," \t"); 400 }
+        .Padded => { q.set(key," $id "); 400 }
+        .Unknown => { q.set(key,"missing"); 404 }
+        .Disabled => { q.set(key,alarm_connector(mut t,"Disabled",false)?); 409 }
+        .Active => { q.set(key,id); 0 }
+    }
+    match s.reporter {
+        .Admin => {}
+        .Operator => t.who.role = .Operator
+        .Worker => t.who.role = .Worker
+        .Client => t.who.role = .Client
+        .Foreign => t.who.tenant = "other"
+    }
+    if s.reporter is .Client | .Foreign { return refused_command(mut t,op,q,403) }
+    if status != 0 {
+        if !refused_command(mut t,op,q,status) { return false }
+        q.set(key,id)
+    }
+    let unbound = s.field == .Source && s.input == .Omitted
+    let (selected,other) = if unbound { (direct,bound) } else { (bound,direct) }
+    let saved = commit_test(mut t,op,q)?
+    let row = saved.child("alarm")
+    if !saved.flag("deduplicated") || row.require("id")? != selected.require("id")? ||
+        row.text("alarm_state") != "CLEARED" || row.num("version") != 2 || t.all("alarm").len() != 2 { return false }
+    for name in ["source_connector_binding_id","connector_binding_id"] {
+        if row.has(name) != selected.has(name) || row.text(name) != selected.text(name) { return false }
+    }
+    if t.get("alarm",other.require("id")?)?.ordered() != other.ordered() ||
+        t.get("work_item",work.require("id")?)?.ordered() != work.ordered() || !verify_journal(t).flag("chain_intact") { return false }
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot) ?? return false
+    commit_test(mut t,op,q)?.ordered() == saved.ordered() && snapshot == std.json.encode(t.data)
+}
+
+impl verify.Model<AlarmSourceCase,AlarmSourceStep> for AlarmSourceModel {
+    fn init(_m: Self,mut out: Vec<AlarmSourceCase>) { out.push(AlarmSourceCase {}) }
+    fn actions(_m: Self,_s: AlarmSourceCase,mut out: Vec<AlarmSourceStep>) {
+        for reporter in AlarmReporter.values() { out.push(.Report(reporter)) }
+        for key in AlarmBindingField.values() { out.push(.Choose(key)) }
+        for input in AlarmBindingInput.values() { out.push(.Enter(input)) }
+    }
+    fn step(_m: Self,s: AlarmSourceCase,a: AlarmSourceStep) -> Option<AlarmSourceCase> {
+        let next = s
+        match a {
+            .Report(reporter) => next.reporter = reporter
+            .Choose(key) => next.field = key
+            .Enter(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AlarmSourceCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_alarm_source(s) ?? false) {
+            errors.push(verify.FailureId.invariant("alarm source",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: direct and connector reports sharing a fingerprint keep separate conditions" {
+    let spec = verify.spec<AlarmSourceModel,AlarmSourceCase,AlarmSourceStep>(AlarmSourceModel {})
+    let run = spec.try_explore(.{ name:"alarm source",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 90 && run.space.generated_edges() == 1440
+}

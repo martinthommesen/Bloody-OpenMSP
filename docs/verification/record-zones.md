@@ -11,13 +11,13 @@ blood test tests/state/record_zones.blood --engine native
 
 The [record projection](../../adapters/database/postgres/zones.blood) keeps the distinct names from current calendars followed by current schedules, in the order first encountered. Preserve the raw spelling. The qualification limit is 128 distinct stored names of up to 255 bytes each. Reject larger inputs during import and reject duplicate or oversized checkpoint entries. Verify the ordered list again during [offline readback](record-order.md).
 
-After authorization and before replay, the [clock adapter](../../adapters/clock/inputs.blood) checks any requested zone first and resolves the stored names against the current installation. This keeps a missing zone visible even when the command loads no calendar rows. Historical agreement zones are optional and these commands do not consult agreement clocks.
+After authorization and before replay, the [clock adapter](../../adapters/clock/inputs.blood) checks any requested zone first and resolves the stored names against the current installation. Both the full transaction and the projection now trim surrounding ASCII whitespace for lookup. A stored `" UTC "` therefore resolves to built-in `UTC` without a file or a change to the checkpoint. Blank, invalid and unavailable current names still fail even when the command loads no calendar rows. Historical agreement zones are optional and these commands do not consult agreement clocks.
 
 ## What the model proves
 
 The [model](../../tests/state/record_zones.blood) requires `Proved` across 64 states and 832 edges. It combines eight stored arrangements, four request shapes and two installation states. The rows cover an empty owner, UTC, a calendar, a schedule, both, a padded name, a shared name and a historical revision. Requests omit the zone or supply a named, blank or invalid zone. Actions change the rows or request, or remove and restore the simulated files.
 
-The projected and complete transactions must agree on success or on the exact error. The model checks name order, the required Oslo zone on success and unchanged logical data. It uses the [bundled zone data](../../resources/zoneinfo.zip) on an isolated simulated filesystem. It excludes PostgreSQL, authorization, live changes during a command and time zone data outside the fixture.
+The projected and complete transactions must agree on success or on the exact error. The model checks raw name order and unchanged logical data. On success both zone maps must be empty or contain only the required Oslo zone. Neither spelling of UTC may appear. The model uses the [bundled zone data](../../resources/zoneinfo.zip) on an isolated simulated filesystem. It excludes PostgreSQL, authorization, live changes during a command and time zone data outside the fixture.
 
 ## Check the private database
 

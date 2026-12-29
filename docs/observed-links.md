@@ -41,6 +41,8 @@ A later mismatch leaves the accepted pair visible. Compare the last eight snapsh
 
 A changed resource revision pauses the observer until an administrator confirms the current resource in `UpdateLinkSource`. A site or observer revision invalidates older observations for current comparisons. A stale plan remains visible with `plan.current` false. Recheck both device reports and review the expectation again. The active site checks apply to history and retries as well as the live view.
 
+Use the time the worker took the sample for `observed_at`. The first report can share a second with site registration or observer enrollment. After a site edit, including a rename or resumption, take a new sample in a later second. A report taken in the same second as the edit could describe the previous site revision. A new poll lease cannot make an earlier sample current.
+
 ## Choose a format
 
 For a switch, pass `OPEN_CONFIG_LLDP` in the [profile](../domains/links/snapshot.blood) and supply a complete `openconfig-lldp:lldp` JSON tree. The decoder uses [OpenConfig LLDP 1.2.0](https://github.com/openconfig/public/blob/master/release/models/lldp/openconfig-lldp.yang) and its [identifier types](https://github.com/openconfig/public/blob/master/release/models/lldp/openconfig-lldp-types.yang).
@@ -78,6 +80,8 @@ Add a [worker peer](worker.md) with kind `link`, observer ID and revision, crede
 - For either format, a gateway can return a JSON envelope. Omit `restconf`. The worker sends `X-OpenMSP-Link-Source`, `X-OpenMSP-Site` and `X-OpenMSP-Revision`. Return exactly `tenant_id`, `site_id`, `source_id`, numeric `source_version`, Unix seconds in `observed_at` and the complete original text in `snapshot_json`. Never place a lease in a gateway request.
 
 A failed read preserves the last observation until it expires. Inspect `GetLinkSource` for the latest `poll` outcome, `consecutive_failures` and `next_poll_at`. A changed resource suspends collection until the administrator reviews the new revision. The worker never connects to a reported neighbour.
+
+If the server rejects a sample with 409 after a site edit, the built-in worker reports `UNREADABLE` in a separate call to close the current lease. Check the next poll for fresh evidence. A lease issued before the edit is already invalid.
 
 ## Interpret a comparison
 
