@@ -10,6 +10,34 @@ priv struct ShadowWatch {
     priv lane: openmsp.shadow.Lane
 }
 
+/// Seconds bound observation times. The site revision at resumption
+/// distinguishes two collection windows that begin in the same second.
+@derive(Copy,Eq)
+priv struct ShadowEpoch {
+    priv second: u64
+    priv revision: Option<u64>
+}
+
+priv fn shadow_site_epoch(site: Doc) -> Option<ShadowEpoch> fails { Fault } {
+    let revision = site.optional<u64>("resume_revision")?
+    if site.has("resumed_at") != revision.is_some() { return .None }
+    if revision is .Some(n) && (n == 0 || n > site.read<u64>("version")?) { return .None }
+    let second = if revision.is_some() { exact_second(site.read<str>("resumed_at")?)? } else { 0u64 }
+    .Some(ShadowEpoch { second,revision })
+}
+
+priv fn comparison_epoch(row: Doc) -> ShadowEpoch fails { Fault } {
+    let revision = row.optional<u64>("resume_revision")?
+    if revision is .Some(n) && n == 0 { fail conflict("invalid comparison resumption revision") }
+    ShadowEpoch { second:row.read<u64>("collection_epoch")?,revision }
+}
+
+priv fn shadow_site_scope(site: Doc,epoch: ShadowEpoch) -> openmsp.shadow.Eligibility fails { Fault } {
+    if site.read<SiteStatus>("status")? != .Active { return .SiteSuspended }
+    let current = shadow_site_epoch(site)? ?? return .SiteResumed
+    if current == epoch { .Current } else { .SiteResumed }
+}
+
 priv fn shadow_contributor(plan: openmsp.shadow.Plan,actor: str) -> bool {
     for entity in plan.entities {
         if actor == entity.reference.source_actor || actor == entity.candidate.source_actor { return true }
@@ -48,10 +76,9 @@ priv fn comparable_measures(a: MeasureDefinition,b: MeasureDefinition) -> bool {
         x.direction == y.direction && x.trigger == y.trigger && x.clear == y.clear
 }
 
-priv fn shadow_eligibility(t: Tx,site: Doc,epoch: u64,entity: openmsp.shadow.Entity,interval: u64)
+priv fn shadow_eligibility(t: Tx,site: Doc,site_scope: openmsp.shadow.Eligibility,entity: openmsp.shadow.Entity,interval: u64)
     -> openmsp.shadow.Eligibility fails { Fault } {
-    if site.read<SiteStatus>("status")? != .Active { return .SiteSuspended }
-    if site.time("resumed_at")? != epoch { return .SiteResumed }
+    if site_scope != .Current { return site_scope }
     let id = site.require("id")?
     let uri = entity.resource_uri
     let .Some(left) = shadow_measure(t,id,uri,entity.candidate,interval)? else { return .SourceChanged }
@@ -65,12 +92,14 @@ priv fn shadow_eligibility(t: Tx,site: Doc,epoch: u64,entity: openmsp.shadow.Ent
 
 /// Keep one live reservation per native series. A monitor update or a
 /// site suspension cannot redirect evidence to a replacement stream.
-priv fn reserve_shadow(mut t: Tx,binding: openmsp.shadow.Binding,watch: ShadowWatch) fails { Fault } {
+priv fn reserve_shadow(mut t: Tx,binding: openmsp.shadow.Binding,watch: ShadowWatch,epoch: ShadowEpoch) fails { Fault } {
     let key = stream_id(binding.feed_id,binding.revision,binding.metric_key)
     if (try t.get("shadow_watch",key)) is .Ok(row) {
         let prior = row.read<ShadowWatch>("watch")?
         if prior.collection_epoch == watch.collection_epoch && t.now < prior.close_at {
-            fail conflict("monitor measure already reserved for a comparison")
+            let pinned = comparison_epoch(t.get("shadow_comparison",prior.comparison_id)?)?
+            if pinned.second != prior.collection_epoch { fail conflict("comparison stream mismatch") }
+            if pinned == epoch { fail conflict("monitor measure already reserved for a comparison") }
         }
     }
     let _ = t.save("shadow_watch",key,field("watch",watch))
@@ -81,13 +110,13 @@ priv fn start_comparison(mut t: Tx,q: Doc) -> Doc fails { Fault } {
     let plan = q.read<openmsp.shadow.Plan>("plan")?
     let bounds = openmsp.shadow.schedule(plan) catch { e => fail shadow_fault(e) }
     let site = require_site(t,plan.site_id,.Administer)?
-    let epoch = site.time("resumed_at")?
-    if plan.starts_at < t.now || (site.has("resumed_at") && plan.starts_at <= epoch) {
+    let epoch = shadow_site_epoch(site)? ?? fail conflict("the site has no verifiable resumption")
+    if plan.starts_at < t.now || (epoch.revision.is_some() && plan.starts_at <= epoch.second) {
         fail conflict("choose a future window in the current site epoch")
     }
     if shadow_contributor(plan,t.who.actor) { fail denied() }
     for entity in plan.entities {
-        if shadow_eligibility(t,site,epoch,entity,plan.policy.interval_secs)? != .Current {
+        if shadow_eligibility(t,site,.Current,entity,plan.policy.interval_secs)? != .Current {
             fail conflict("select the exact enabled site monitor, metric, cadence and revision")
         }
     }
@@ -95,17 +124,18 @@ priv fn start_comparison(mut t: Tx,q: Doc) -> Doc fails { Fault } {
     row.set("opened_by",t.who.actor)
     row.put("plan",plan)
     row.put("status",ComparisonStatus.Collecting)
-    row.number("collection_epoch",epoch)
+    row.number("collection_epoch",epoch.second)
+    if epoch.revision is .Some(revision) { row.number("resume_revision",revision) }
     row.number("close_at",bounds.close_at)
     let saved = t.add("shadow_comparison",row)
     for i in 0..plan.entities.len() {
         let watch = ShadowWatch {
-            comparison_id:saved.require("id")?,entity_index:i,collection_epoch:epoch,close_at:bounds.close_at,lane:.Candidate
+            comparison_id:saved.require("id")?,entity_index:i,collection_epoch:epoch.second,close_at:bounds.close_at,lane:.Candidate
         }
-        reserve_shadow(mut t,plan.entities[i].candidate,watch)?
+        reserve_shadow(mut t,plan.entities[i].candidate,watch,epoch)?
         if plan.entities[i].reference_mode == .Enrolled {
             watch.lane = .Reference
-            reserve_shadow(mut t,plan.entities[i].reference,watch)?
+            reserve_shadow(mut t,plan.entities[i].reference,watch,epoch)?
         }
     }
     field("comparison",saved)
