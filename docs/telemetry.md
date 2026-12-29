@@ -4,12 +4,13 @@ Use [openmsp.telemetry](../domains/telemetry/) to evaluate **one series per tena
 
 ## Integration
 
-The six entry points have no host effects. They return typed values or fail with [Problem](../domains/telemetry/types.blood).
+The telemetry functions have no host effects. They return typed values and report failures through [Problem](../domains/telemetry/types.blood). The monitor commands own authorization and persistence.
 
 1. Validate the policy with `start(policy)`. Assign a new series on policy or source changes. Use the [monitor commands](monitoring.md) for durable collection. Route outstanding alarms from the old revision for explicit reconciliation.
 2. Accept a typed `Sample` or select the configured metric from `read_interface(format,payload,name,observed_at)`. Use `compatible(metric,policy)` to check the kind and unit against the profile. Only the authenticated binding may choose the series and observation time. Enforce the [transport and storage rules](../SECURITY.md).
-3. In one authorized transaction, restore `row.read<openmsp.telemetry.Series>("state")?`, call `observe(mut series,sample,now)` and persist accepted state with `row.put("state",series)`. Record `Raised` or `Cleared` in the same transaction. A `Duplicate` emits nothing and needs no write. Never accept saved state from a client.
-4. Use `status(series,now)` for live quality and alarm state. Use `window(series,since,now)` for historical statistics. Neither read acknowledges an alarm or advances the persisted clock.
+3. In the [monitor transaction](../domains/monitoring/readings.blood), load the record for the monitor ID, profile version and metric key. Call `recorded_series(row)?` and pass the result to `observe(mut series,sample,now)`. Never accept saved state from a client.
+4. For each new sample, call `store_series(mut row,series)?` to prepare the record. Reject a snapshot that mixes new samples and duplicates. Save all accepted records and any `Raised` or `Cleared` alerts in the same transaction. An exact retry of retained samples through [`RecordMonitorSnapshot`](reference/performance.md#recordmonitorsnapshot) adds no measurements or alerts. When a worker submits the same samples under a new lease, [`ReportMonitorPoll`](reference/performance.md#reportmonitorpoll) still completes the lease and sets `next_poll_at`.
+5. Use `status(series,now)` for live quality and alarm state. Use `window(series,since,now)` for historical statistics. Neither read acknowledges an alarm or advances the persisted clock.
 
 Example policy for utilization measured in hundredths of a percent
 
@@ -88,6 +89,10 @@ For a shadow comparison, replay paired synthetic reports offline with identical 
 
 The live [series](../domains/telemetry/types.blood) contains typed samples and the decisions the alert rules made when each reading arrived. A query still returns a list of points with units, observation and receipt times, quality and the exact reading. A missing measurement, a measured zero and a counter with no baseline are different observations.
 
-The [storage representation](../domains/telemetry/columnar.blood) writes each field name once and stores one column per property. The series occupies one string in its encrypted record. This avoids building thousands of nested objects when a request needs another record from the same company. OpenMSP checks column lengths before indexing, preserves every recorded decision and replays the policy before trusting a saved history. The first point in a truncated series may depend on a discarded predecessor. The [integrity checks](../domains/telemetry/integrity.blood) validate that checkpoint using the evidence still available.
+The [monitor registry](../domains/monitoring/registry.blood) stores the series in the `state` field of its encrypted record. `store_series` calls `openmsp.telemetry.retain(series)` and sets the field only after validation succeeds. The result is a single string with [one column per property](../domains/telemetry/columnar.blood). This avoids building thousands of nested objects when a request needs another record from the same company.
+
+After a reload, `recorded_series` passes the string to `openmsp.telemetry.restore`. A missing field, a nested `Series` object or malformed columns cause a 409 conflict. The [restart test](../tests/telemetry/restart.blood) follows a pending threshold through a retry, a second reading and eviction. The [command model](../tests/state/monitoring/restart.blood) checks rejection without writes and recovery from a valid partition. See the [proof limits](verification/collection.md#measure-and-retain-performance).
+
+OpenMSP checks column lengths before indexing, preserves every recorded decision and replays the policy before trusting a saved history. The first point in a truncated series may depend on a discarded predecessor. The [integrity checks](../domains/telemetry/integrity.blood) validate that checkpoint using the evidence still available.
 
 Use a [fresh database and key](architecture.md#storage-protection) for this format. [Verify a restored store](store-recovery.md) before using it. The verifier also checks series for older monitor revisions. Summary records, counter precision and the public history response retain their independent contracts.
