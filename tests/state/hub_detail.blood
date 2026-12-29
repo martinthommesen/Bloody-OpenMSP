@@ -1,0 +1,108 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct HubDetailModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HubCaller { Administrator, Owner, Unscoped, Foreign, OtherCompany, Requester, Anonymous }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HubRecord { Active, Retired, DifferentApi, Paging, Absent }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct HubDetailCase {
+    priv caller: HubCaller = .Administrator
+    priv record: HubRecord = .Active
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum HubDetailStep { ReadAs(HubCaller), Inspect(HubRecord) }
+
+impl verify.Named<HubDetailStep> for HubDetailModel {
+    fn action_name(_m: Self,a: HubDetailStep) -> str { std.text.show(a) }
+}
+
+priv fn detail_subscription(server: Server,record: HubRecord) -> str
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    match record {
+        .Absent => "missing"
+        .Paging => {
+            let team = parse(r#"{"slug":"desk","display_name":"Desk","paging_webhook":"https://receiver.invalid/pages"}"#)?
+            test_owner(server,.UpsertTeam,team)?.child("team").require("paging_subscription_id")?
+        }
+        .Active | .Retired | .DifferentApi => {
+            let q = hub_input(if record == .DifferentApi { "TMF638" } else { "TMF621" })
+            q.set("callback_url",HUB_RECEIVER)
+            q.set("hmac_secret_ref_uri","openbao://tenants/acme/notifications")
+            let id = test_owner(server,.RegisterHubSubscription,q)?.child("subscription").require("id")?
+            if record == .Retired {
+                let _ = test_owner(server,.UnregisterHubSubscription,field("subscription_id",id))?
+            }
+            id
+        }
+    }
+}
+
+priv fn inspect_hub(s: HubDetailCase) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = hub_server()?
+    let _ = test_owner(server,.CreateTenant,parse(r#"{"slug":"other","display_name":"Other"}"#)?)?
+    let id = detail_subscription(server,s.record)?
+    let path = "$TICKET_HUB/$id"
+    let visible = if s.record == .Active { 200u16 } else { 404u16 }
+    let (request,status) = match s.caller {
+        .Administrator => (http.TestReq.get(path).bearer("hub-admin"),visible)
+        .Owner => (http.TestReq.get("$path?tenantId=acme").bearer(TEST_OWNER),visible)
+        .Unscoped => (http.TestReq.get(path).bearer(TEST_OWNER),400u16)
+        .Foreign => (http.TestReq.get("$path?tenantId=other").bearer("hub-admin"),403u16)
+        .OtherCompany => (http.TestReq.get("$path?tenantId=other").bearer(TEST_OWNER),404u16)
+        .Requester => (http.TestReq.get(path).bearer(TEST_CLIENT),403u16)
+        .Anonymous => (http.TestReq.get(path),401u16)
+    }
+    let before = std.json.encode(order_storage(server)?)
+    let other = std.json.encode(order_storage(server,"other")?)
+    let directory = std.json.encode(order_storage(server,"_provider")?)
+    let result = provide { Web(server.clone()) } { http.call_req(request) }
+    if result.error.is_some() || result.status != status { return false }
+    if status == 200 {
+        let expected = field("@type","Hub")
+        expected.set("id",id)
+        expected.set("callback",HUB_RECEIVER)
+        if result.json<Doc>()?.ordered() != expected.ordered() { return false }
+    } else {
+        let body = result.body_text()?
+        if body.contains("receiver.invalid") || body.contains("openbao://") { return false }
+    }
+    before == std.json.encode(order_storage(server)?) && other == std.json.encode(order_storage(server,"other")?) &&
+        directory == std.json.encode(order_storage(server,"_provider")?)
+}
+
+impl verify.Model<HubDetailCase,HubDetailStep> for HubDetailModel {
+    fn init(_m: Self,mut out: Vec<HubDetailCase>) { out.push(HubDetailCase {}) }
+    fn actions(_m: Self,_s: HubDetailCase,mut out: Vec<HubDetailStep>) {
+        for who in HubCaller.values() { out.push(.ReadAs(who)) }
+        for record in HubRecord.values() { out.push(.Inspect(record)) }
+    }
+    fn step(_m: Self,s: HubDetailCase,a: HubDetailStep) -> Option<HubDetailCase> {
+        let next = s
+        match a {
+            .ReadAs(who) => next.caller = who
+            .Inspect(record) => next.record = record
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: HubDetailCase,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            if !(inspect_hub(s) ?? false) {
+                errors.push(verify.FailureId.invariant("TMF621 hub detail",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: only authorized readers see the active ticket hub in its own company and no read commits" {
+    let spec = verify.spec<HubDetailModel,HubDetailCase,HubDetailStep>(HubDetailModel {})
+    let run = spec.try_explore(.{ name:"TMF621 hub detail",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 35 && run.space.generated_edges() == 420
+}

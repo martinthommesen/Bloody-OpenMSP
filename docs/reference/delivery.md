@@ -46,7 +46,7 @@ Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Pass `subscription_id` for the saved `subscription`, including its active flag. Team paging and service notice routes stay with the team and service that own them. Both return 404 here.
+Pass `subscription_id` for the saved `subscription`, including its active flag. This command also returns retired subscriptions. The [TMF621 hub GET](../protocols.md#subscribe-to-events) shows only active trouble ticket subscriptions and omits the signing reference and delivery policy. Team paging and service notice routes stay with the team and service that own them. Both return 404 here.
 
 ## ListHubSubscriptions
 

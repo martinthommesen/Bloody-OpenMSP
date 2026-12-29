@@ -175,9 +175,11 @@ Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patc
 
 ### Subscribe to events
 
-An owner must include the company slug in the `tenantId` query parameter on both hub requests. A company administrator can omit `tenantId` for their own company and receives 403 if they select another.
+An owner must include the company slug in the `tenantId` query parameter on each hub request. Omitting it returns 400. A company administrator can omit `tenantId` for their own company and receives 403 if they select another.
 
 Register with `POST /tmf-api/troubleTicket/v5/hub?tenantId=acme` and a fresh `Idempotency-Key` header. If you lose the reply, repeat the same request with the same key to recover the subscription ID. Repeating an unkeyed request can create a second subscription. To unsubscribe, use the returned `id` in `DELETE /tmf-api/troubleTicket/v5/hub/{id}?tenantId=acme`.
+
+Only the trouble ticket hub supports [TMF621 v5.0.1 `hubGet`](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L40-L54). To check the current registration, call `GET /tmf-api/troubleTicket/v5/hub/{id}?tenantId=acme` with the exact returned ID. An active subscription returns 200 with `@type` set to `Hub`, `id`, the saved `callback` and the original `query` if supplied. A missing, retired or unrelated subscription returns 404. A keyed POST retry can still return the original ID after cancellation. Use [GetHubSubscription](reference/delivery.md#gethubsubscription) to inspect the inactive record.
 
 A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. Supply an exact [HTTPS destination and optional string filter](worker.md#event-contract). Use `callback` and `query` on the TMF hub or `callback_url` and `query_filter` on `RegisterHubSubscription`. An invalid host or filter returns 400 and leaves the tenant journal unchanged.
 
