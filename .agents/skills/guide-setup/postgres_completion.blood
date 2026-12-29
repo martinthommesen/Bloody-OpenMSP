@@ -1,0 +1,108 @@
+namespace pgcheck
+
+priv const FIRST_TRANSFER: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const OTHER_TRANSFER: str = "1123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const PRIOR_GRANTS: str = "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT"
+
+test "owner totals alone cannot confirm the private transfer or detect a replacement" {
+    let first = counts("owner|23|5|50|4|0,1,2,3,4|$FIRST_TRANSFER","owner",2)
+    let other = counts("owner|23|5|50|4|0,1,2,3,4|$OTHER_TRANSFER","owner",2)
+    assert first.is_some() && other.is_some() && first != other
+    assert counts("owner|23|5|50","owner",2).is_none()
+    for wrong in ["","0","0,1,2,3","1,2,3,4","0,1,2,3,5","0,2,2,3,4","0,1,2,3,4,5"] {
+        assert counts("owner|23|5|50|4|$wrong|$FIRST_TRANSFER","owner",2).is_none()
+    }
+    for bad in ["","123",std.text.repeat("a",63),std.text.repeat("a",65),
+        std.text.repeat("A",64),std.text.repeat("g",64),"$FIRST_TRANSFER|extra"] {
+        assert counts("owner|23|5|50|4|0,1,2,3,4|$bad","owner",2).is_none()
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CompletionCase {
+    Complete, Replacement, LegacyCounts, FewerScopes, MoreScopes, NoTerminal, Missing, Excess,
+    Duplicate, Gap, Swapped, Malformed, PriorGrants, NoInsert, NoSelect, Writable
+}
+
+priv fn completion_reply(sample: CompletionCase,identity: str) -> (Stage,str) {
+    let good = "$identity|23|5|50|4|0,1,2,3,4|$FIRST_TRANSFER"
+    let wire = match sample {
+        .Complete => good.clone()
+        .Replacement => good.replace(FIRST_TRANSFER,OTHER_TRANSFER)
+        .LegacyCounts => "$identity|23|5|50"
+        .FewerScopes => good.replace("|4|","|3|")
+        .MoreScopes => good.replace("|4|","|5|")
+        .NoTerminal => good.replace("|0,1","|1")
+        .Missing => good.replace("3,4|","3|")
+        .Excess => good.replace("3,4|","3,4,5|")
+        .Duplicate => good.replace("3,4|","3,3|")
+        .Gap => good.replace("3,4|","3,5|")
+        .Swapped => good.replace("3,4|","4,3|")
+        .Malformed => good.replace(FIRST_TRANSFER,"invalid")
+        .PriorGrants => return (.Grants,PRIOR_GRANTS)
+        .NoInsert => return (.Grants,"$PRIOR_GRANTS,transfer_progress.SELECT")
+        .NoSelect => return (.Grants,"$PRIOR_GRANTS,transfer_progress.INSERT")
+        .Writable => return (.Grants,"$PRIOR_GRANTS,transfer_progress.INSERT,transfer_progress.SELECT,transfer_progress.UPDATE")
+    }
+    (.Records,wire)
+}
+
+priv fn checked_completion(sample: CompletionCase,phase: Phase,calls: std.sync.Atomic<u64>) -> bool
+    needs { std.sys.Process,std.sys.Env } {
+    let root = if phase == .Restored { "/tmp/new" } else { "/tmp/test" }
+    let identity = "$root/data|peer:qa-user|qa-user|qualification"
+    let (stage,wire) = completion_reply(sample,identity)
+    let attempt = Attempt { phase,stage,answer:.Good,measure:.Off }
+    let progress = Progress {}
+    if phase != .Fresh {
+        progress.baseline = counts("owner|23|5|50|4|0,1,2,3,4|$FIRST_TRANSFER","owner",2)
+        if progress.baseline.is_none() { return false }
+    }
+    let before = progress.baseline.clone()
+    let result: Result<u64,Stage> = provide { FakePostgres(attempt,calls,.Some(wire.clone())) } {
+        try qualification(trial(),phase,mut progress)
+    }
+    if !progress.report.is_empty() { return false }
+    if sample == .Complete || (sample == .Replacement && phase == .Fresh) {
+        return result is .Ok(2) && progress.baseline.is_some() && progress.baseline == counts(wire,identity,2)
+    }
+    result is .Err(at) && at == stage && progress.baseline == before
+}
+
+priv fn completion_holds(sample: CompletionCase) -> bool {
+    provide { std.sys.Process.Test,std.sys.Env.Test } {
+        std.sys.Env.Test.set("LD_LIBRARY_PATH","/build/lib")
+        std.sys.Env.Test.set("LIBRARY_PATH","/build/lib")
+        std.sys.Env.Test.set("BLOOD_CACHE_DIR","/private/build")
+        std.sys.Env.Test.set("BLOOD_PKG_CACHE","/private/packages")
+        for phase in Phase.values() {
+            let calls = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move calls) }
+            if !checked_completion(sample,phase,calls) { return false }
+        }
+        true
+    }
+}
+
+@derive(Copy)
+priv struct CompletionModel {}
+
+impl verify.Model<CompletionCase,CompletionCase> for CompletionModel {
+    fn init(_m: Self,mut out: Vec<CompletionCase>) { out.push(.Complete) }
+    fn actions(_m: Self,_s: CompletionCase,mut out: Vec<CompletionCase>) {
+        for sample in CompletionCase.values() { out.push(sample) }
+    }
+    fn step(_m: Self,_s: CompletionCase,a: CompletionCase) -> Option<CompletionCase> { .Some(a) }
+    fn check(_m: Self,s: CompletionCase,mut broken: Vec<verify.FailureId>) {
+        if !completion_holds(s) {
+            broken.push(verify.FailureId.invariant("PostgresCompletion",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: exact progress grants and one complete transfer survive both recovery phases" {
+    let spec = verify.spec<CompletionModel,CompletionCase,CompletionCase>(CompletionModel {})
+    let run = spec.try_explore(.{name:"PostgresCompletion",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 256
+}
