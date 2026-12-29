@@ -66,11 +66,21 @@ priv fn cancel_delivery(mut t: Tx, original: Doc) fails { Fault } {
     let _ = t.save("delivery",row.text("id"),row)
 }
 
+// Pending work can retire before its scheduled retry, even on routes
+// outside the worker's destination list.
+priv fn delivery_review_due(status: DeliveryStatus,row: Doc,now: u64) -> bool {
+    match status {
+        .Pending => true
+        .Sending => row.num("next_attempt_at") <= now
+        .Delivered | .DeadLetter | .Cancelled => false
+    }
+}
+
 /// Stop unsent work immediately on retirement. Give a request already
 /// sent its original observation window. No retired route can retry.
 priv fn retire_if_due(mut t: Tx,row: Doc) -> bool fails { Fault } {
     let status = row.read<DeliveryStatus>("status")?
-    if status != .Pending && !(status == .Sending && row.num("next_attempt_at") <= t.now) { return false }
+    if !delivery_review_due(status,row,t.now) { return false }
     let sub = t.get("subscription",row.require("subscription_id")?)?
     if callback_scope(sub) == .ServiceNotice {
         if notice_window(t,sub,row)? is .Some(reason) {
@@ -114,9 +124,20 @@ priv fn discard_old_page(mut t: Tx,row: Doc) -> bool fails { Fault } {
     true
 }
 
+// Keep unknown spellings for the typed check in retire_if_due. A grant
+// on an earlier row ends the poll without reaching those statuses.
+priv fn delivery_candidate(row: Doc,now: u64) -> bool {
+    let raw = row.fields.get_view("status") ?? return true
+    let name = raw.as_str_view() ?? return true
+    let status = DeliveryStatus.from_name(name) ?? return true
+    status.name() != name || delivery_review_due(status,row,now)
+}
+
 priv fn claim_delivery(mut t: Tx, ids: Vec<str>,pinned: bool = false) -> Doc fails { Fault } {
     let result = field("expired_deliveries",0u64)
-    for original in t.all("delivery") {
+    let now = t.now
+    let candidates = t.select("delivery") { row => delivery_candidate(row,now) }
+    for original in move candidates {
         if retire_if_due(mut t,original)? { continue }
         if !ids.contains(original.text("subscription_id")) || original.num("next_attempt_at") > t.now { continue }
         if !(original.read<DeliveryStatus>("status")? is .Pending | .Sending) { continue }
@@ -132,7 +153,7 @@ priv fn claim_delivery(mut t: Tx, ids: Vec<str>,pinned: bool = false) -> Doc fai
         }
         if discard_old_page(mut t,original)? { continue }
         let policy = delivery_policy(s)?
-        let row = original.clone()
+        let row = move original
         if row.num("attempt_count") >= policy.max_attempts {
             release_delivery(mut row,.DeadLetter)
             let _ = t.save("delivery",row.text("id"),row)
@@ -142,7 +163,7 @@ priv fn claim_delivery(mut t: Tx, ids: Vec<str>,pinned: bool = false) -> Doc fai
         row.set("lease_actor",t.who.actor)
         row.put("status",DeliveryStatus.Sending)
         row.number("next_attempt_at",t.now + policy.lease_seconds)
-        row.number("attempt_count",original.num("attempt_count") + 1)
+        row.number("attempt_count",row.num("attempt_count") + 1)
         let lease = t.sign("delivery",t.id("lease"))
         row.set("lease_hash",digest(lease))
         let grant = t.save("delivery",row.text("id"),row)
