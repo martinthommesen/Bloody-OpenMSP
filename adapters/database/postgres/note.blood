@@ -1,0 +1,85 @@
+namespace openmsp
+
+priv enum NoteIntent { Replay(str), Post { ticket: str,key: Option<str> } }
+
+// A retry uses the stable ticket ID in the authenticated reply. A reused
+// key with changed input must conflict before any target is selected.
+priv fn note_intent(t: Tx,q: Doc,plan: AuthorizedCommand) -> NoteIntent fails { Fault } {
+    if t.op != .AppendTimelineEntry { fail invalid("expected a timeline entry") }
+    let key: Option<str> = .None
+    if plan.retry is .Some(identity) {
+        if checked_receipt(t,identity)? is .Some(saved) {
+            return .Replay(saved.result.child("entry").require("work_item_id")?)
+        }
+        key = .Some(identity.key.clone())
+    }
+    .Post { ticket:q.require("work_item_id")?,key }
+}
+
+priv fn note_inputs(t: Tx,q: Doc,position: RecordPosition,keyed: bool) -> Vec<str> fails { Fault } {
+    let body = checked_note_body(t,q)?
+    if position.sequence == std.u64.MAX { fail conflict("timeline journal exhausted") }
+    let _ = next_generation(position,1,if keyed { 1 } else { 0 })?
+    note_subject_hashes(t,body)?
+}
+
+// Missing groups represent unrecognized tokens. A malformed group must
+// never turn a known identity into an apparently successful redaction.
+priv fn stage_note_subject(mut t: Tx,hash: str,count: Option<u64>,rows: Vec<Doc>) fails { Fault } {
+    if count.is_none() && rows.is_empty() { return }
+    if count != .Some(1) || rows.len() != 1 { fail conflict("expected a single note subject") }
+    let row = rows[0]
+    let id = service_id_field(row,"id") ?? fail conflict("invalid note subject ID")
+    let actual = record_detail_key("subject",row)? ?? fail conflict("missing note subject key")
+    if row.text("tenant_id") != t.tenant || actual != hash || t.data.has("subject",id) {
+        fail conflict("inconsistent note subject selection")
+    }
+    // Tokenization needs the pseudonym and lookup key, never the sealed profile.
+    put_row(mut t.data,"subject",id,row.only("tenant_id id version email_hash"))
+}
+
+priv fn load_note_subject(mut db: openmsp.postgres.Session,mut t: Tx,hash: str)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let group = detail_selection("subject",hash)
+    let address = record_location(t.secret,t.tenant,RecordKey { family:"selection",id:group })
+    let count = member_count(mut db,t.secret,t.tenant,address)?
+    let rows = if count == .Some(1) { read_members(mut db,t.secret,t.tenant,address,"subject",0,1)? } else { [] }
+    stage_note_subject(mut t,hash,count,rows)?
+}
+
+priv fn note_effect(t: Tx,reply: Doc) -> Doc fails { Fault } {
+    if t.data.journal.len() != 1 { fail conflict("expected a single timeline change") }
+    let change = t.data.journal[0].change
+    if change.deleted || change.collection != "timeline" || change.operation != t.op.wire() {
+        fail conflict("unexpected timeline effect")
+    }
+    let row = t.data.lookup("timeline",change.entity_id) ?? fail conflict("missing timeline effect")
+    if row.read<u64>("version")? != 1 || !matches_recorded_change(t.tenant,change,row) ||
+        reply.child("entry").ordered() != row.ordered() { fail conflict("inconsistent timeline effect") }
+    row.to_owned()
+}
+
+priv fn process_record_note(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,move plan: AuthorizedCommand,
+    position: RecordPosition) -> Doc needs { openmsp.postgres.Pg,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    if plan.retry is .Some(identity) { let _ = read_record_retry(mut db,mut t,identity.key)? }
+    match note_intent(t,q,plan)? {
+        .Replay(id) => {
+            load_document(mut db,t.secret,t.tenant,mut t.data,"work_item",id)?
+            execute_authorized(mut t,q,move plan)?
+        }
+        .Post { ticket,key } => {
+            load_record_ticket(mut db,mut t,ticket)?
+            for hash in note_inputs(t,q,position,key.is_some())? { load_note_subject(mut db,mut t,hash)? }
+            let reply = execute_authorized(mut t,q,move plan)?
+            let row = note_effect(t,reply)?
+            let id = row.require("id")?
+            let address = record_location(t.secret,t.tenant,RecordKey { family:"timeline",id:id.clone() })
+            let receipts = stage_record_reply(mut db,t,position,key)?
+            save_prefix(mut db,t.secret,t.tenant,position,t.data.journal,1,receipts)?
+            append_row_key(mut db,t.secret,t.tenant,position.rows,"timeline/$id")?
+            store_record(mut db,t.secret,t.tenant,address,1,row)?
+            reply
+        }
+    }
+}

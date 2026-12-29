@@ -1,0 +1,212 @@
+namespace openmsp
+
+priv fn recovery_note_input(company: str,ticket: str) -> Doc {
+    let q = field("tenant_id",company)
+    q.set("work_item_id",ticket)
+    q.set("visibility","TENANT_INTERNAL")
+    q.set("body_md","På vakt\tTeam@Example.test\nunknown@example.test")
+    q.set("author_pseudonym_id","supplied-author")
+    q.set("external_chat_thread_id","night-shift")
+    q.set("idempotency_key","shift-note")
+    q
+}
+
+priv fn changed_record_note(q: Doc) -> Doc {
+    let other = q.clone()
+    // Both unknown addresses render identically. The request still changed.
+    other.set("body_md","På vakt\tTeam@Example.test\nother@example.test")
+    other
+}
+
+priv fn subject_note_source(path: str) -> (Server,Doc,str)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let profile = field("external_idp_subject","desk")
+    profile.set("email","team@example.test")
+    let person = test_owner(s,.UpsertSubject,profile)?.require("subject_pseudonym_id")?
+    let ticket = field("kind","TROUBLE_TICKET")
+    ticket.set("title","Inspect temperature readings")
+    ticket.set("requester_pseudonym_id","client")
+    let id = test_owner(s,.CreateWorkItem,ticket)?.child("work_item").require("id")?
+    let reviewer = Principal { tenant:"acme",actor:"company",role:.Admin }
+    let vote = shift_vote(s,reviewer)?
+    let grant = run_command(s.path,s.secret,reviewer,.DecideOperatorAssignment,vote)?.child("assignment")
+    assert grant.require("status")? == "ACTIVE" && grant.require("operator_actor")? == assigned_responder().actor
+    assert grant.time("starts_at")? == wall_seconds() && grant.time("ends_at")? == wall_seconds()+3600
+    (s,recovery_note_input("acme",id),person)
+}
+
+priv fn check_subject_note(reply: Doc,q: Doc,person: str) needs { std.test.Asserts } fails { Fault } {
+    let row = reply.read<Doc>("entry")?
+    assert row.require("work_item_id")? == q.require("work_item_id")? && row.require("tenant_id")? == "acme"
+    assert row.require("author_pseudonym_id")? == assigned_responder().actor && row.require("visibility")? == "TENANT_INTERNAL"
+    assert row.require("body_tokenized_md")? == "På vakt\t[subject:$person]\n[redacted]"
+    assert !row.has("body_md") && !reply.ordered().contains("@")
+}
+
+test "record note uses the approved shift and links only the known subject on a keyed v25 retry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (s,q,person) = subject_note_source("/notes/source.db")?
+        let actor = assigned_responder()
+        let reply = run_command(s.path,s.secret,actor,.AppendTimelineEntry,q)?
+        check_subject_note(reply,q,person)?
+        let saved = inspect_store(s.path,s.secret,"")?.snapshot_id
+        let view = q.only("tenant_id work_item_id")
+        let staff = run_command(s.path,s.secret,actor,.ListTimelineEntries,view)?.read<Vec<Doc>>("entries")?
+        assert staff.len() == 1 && staff[0].ordered() == reply.child("entry").ordered()
+        let requester = s.keys.get(TEST_CLIENT) ?? fail missing("requester")
+        let guest = run_command(s.path,s.secret,requester,.ListTimelineEntries,view)?
+        assert guest.read<Vec<Doc>>("entries")?.is_empty() && guest.child("page").read<u64>("total_count")? == 0
+        assert run_command(s.path,s.secret,actor,.AppendTimelineEntry,q)?.ordered() == reply.ordered()
+        let conflict = try run_command(s.path,s.secret,actor,.AppendTimelineEntry,changed_record_note(q))
+        assert conflict is .Err(e) && e.status == 409
+        std.sim.ClockCtrl.advance(3600000000000)
+        let late = try run_command(s.path,s.secret,actor,.AppendTimelineEntry,q)
+        assert late is .Err(e) && e.status == 403
+        let _ = inspect_store(s.path,s.secret,saved)?
+        assert record_command_scope(actor,.AppendTimelineEntry,q)? == "acme"
+    }
+}
+
+// The profile contains randomized ciphertext. Stage this separate source
+// before the durable alarm seed, then drop the whole transaction on close.
+priv fn compare_subject_note(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let (s,q,person) = subject_note_source(path)?
+    let snapshot = inspect_store(path,s.secret,"")?
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let source = open_verified_source(path,s.secret,snapshot.snapshot_id)?
+    defer close_verified_source(move source)
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    let actor = assigned_responder()
+    let reply = paired_provisional_command(mut db,s,actor,.AppendTimelineEntry,q)?
+    check_subject_note(reply,q,person)?
+    let saved = alarm_record_digest(mut db)?
+    let replay = paired_provisional_command(mut db,s,actor,.AppendTimelineEntry,q)?
+    assert replay.ordered() == reply.ordered() && alarm_record_digest(mut db)? == saved
+}
+
+// Compare the last write with the pre-command ticket, identity and chain.
+// Receipt order here is PostgreSQL append order, independent of v25 pages.
+priv fn matches_recovered_note(prior: Tx,q: Doc,reply: Doc,saved: Partition) -> bool fails { Fault } {
+    let identity = request_identity(prior,q,"")? ?? return false
+    let receipt = saved.receipts.get_view(identity.key) ?? return false
+    let result = reply.ordered()
+    let keys = saved.receipts.keys_view()
+    let paths = saved.rows.keys_view()
+    let id = prior.id("timeline")
+    if keys.len() != prior.data.receipts.len()+1 || keys[prior.data.receipts.len()] != identity.key ||
+        paths.len() != prior.data.rows.len()+1 ||
+        paths[prior.data.rows.len()] != "timeline/$id" || receipt.fingerprint != identity.fingerprint ||
+        receipt.result.ordered() != result || result.contains("@") { return false }
+    let ticket = work_by_ref(prior,q.require("work_item_id")?)?
+    let row = saved.get("timeline",id)?
+    let number = prior.seq()+1
+    let audit = saved.journal.get(prior.seq()) ?? return false
+    let seal = reply.read<Doc>("audit_seal")?
+    let change = audit.change
+    saved.journal.len() == number && valid_journal_link(audit,prior.tenant,number,prior.head()) &&
+        seal.num("tenant_seq") == number && seal.text("entry_hash_sha256") == audit.hash &&
+        reply.child("consistency").num("jetstream_seq") == number && change.actor == prior.who.actor &&
+        change.occurred_at == prior.now && change.operation == Operation.AppendTimelineEntry.wire() &&
+        change.collection == "timeline" && !change.deleted && matches_recorded_change(prior.tenant,change,row) &&
+        reply.child("entry").ordered() == row.ordered() && row.text("work_item_id") == ticket.require("id")? &&
+        row.text("id") == id && row.num("version") == 1 && row.time("created_at")? == prior.now &&
+        row.time("updated_at")? == prior.now && row.text("author_pseudonym_id") == prior.who.actor &&
+        row.text("author_kind") == prior.who.role.label() && row.text("entry_type") == "comment" &&
+        row.text("external_chat_thread_id") == "night-shift" && row.text("visibility") == "TENANT_INTERNAL" &&
+        !row.has("body_md") && row.text("body_tokenized_md") == "På vakt\t[redacted]\n[redacted]"
+}
+
+priv fn west_note_context(s: Server) -> Tx
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault } {
+    let report = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    let .Some(provider) = next_source_partition(mut source)? else { fail missing("provider") }
+    let .Some(acme) = next_source_partition(mut source)? else { fail missing("acme") }
+    let .Some(west) = next_source_partition(mut source)? else { fail missing("west") }
+    assert provider.owner == "_provider" && acme.owner == "acme" && west.owner == "west"
+    assert west.data.receipts.len() == 1 && next_source_partition(mut source)?.is_none()
+    let SourcePartition { data:directory,.. } = move provider
+    let SourcePartition { data,.. } = move west
+    let t = Tx { tenant:"west",who:west_responder(),op:.AppendTimelineEntry,secret:s.secret.clone(),
+        data,directory,now:wall_seconds() }
+    let lease = t.get("jit",t.who.actor)?
+    assert t.now == 1800000002 && lease.num("until") == 1800000300 && lease.text("issued_for") == t.who.role.label()
+    assert lease.require("work_item_id")? == work_by_ref(t,"INC-1")?.require("id")?
+    t
+}
+
+priv fn refuse_record_note(mut db: openmsp.postgres.Session,s: Server,who: Principal,q: Doc,status: u64)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let .Err(expected) = try run_command(s.path,s.secret,who,.AppendTimelineEntry,q)
+        else { fail conflict("v25 accepted a rejected note") }
+    assert expected.status == status
+    let refused = try {
+        let _ = process_record_command(mut db,s.secret,"west",who,.AppendTimelineEntry,q)?
+        false
+    } catch {
+        Fault { status:actual,code,message } if actual == status && code == expected.code && message == expected.message => true
+        _ => ?
+    }
+    assert refused
+}
+
+priv fn verify_record_note(stores: AlarmSessions,prior: Tx,q: Doc,reply: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let saved = restore_record_partition(mut db,s.secret,"west")?
+    let position = record_position(mut db,s.secret,"west",false)?
+    assert position.generation == 2 && position.receipts == 2 && position.sequence == prior.seq()+1
+    assert matches_recovered_note(prior,q,reply,saved)?
+
+    // Check evidence before any retry. Even a broken replay implementation
+    // cannot repair missing records in a later phase by committing here.
+    let before = alarm_record_digest(mut db)?
+    let local = inspect_store(s.path,s.secret,"")?
+    let replay = paired_provisional_command(mut db,s,prior.who,.AppendTimelineEntry,q)?
+    assert replay.ordered() == reply.ordered()
+    refuse_record_note(mut db,s,prior.who,changed_record_note(q),409)?
+    let private = q.clone()
+    private.set("idempotency_key","restricted")
+    private.set("visibility","MSP_INTERNAL")
+    let client = Principal { tenant:"west",actor:"desk",role:.Client }
+    refuse_record_note(mut db,s,client,private,403)?
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(1800000300000000000)
+        refuse_record_note(mut db,s,prior.who,q,403)?
+    }
+    assert alarm_record_digest(mut db)? == before
+    let _ = inspect_store(s.path,s.secret,local.snapshot_id)?
+}
+
+priv fn commit_record_note(stores: AlarmSessions)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let prior = west_note_context(stores.local)?
+    let q = recovery_note_input("west","INC-1")
+    let reply = paired_alarm(stores,prior.who,.AppendTimelineEntry,q)?
+    verify_record_note(stores,prior,q,reply)?
+}
+
+priv fn verify_reopened_note(stores: AlarmSessions)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let prior = west_note_context(s)?
+    let q = recovery_note_input("west","INC-1")
+    let reply = run_command(s.path,s.secret,prior.who,.AppendTimelineEntry,q)?
+    verify_record_note(stores,prior,q,reply)?
+}
