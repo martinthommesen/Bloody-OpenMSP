@@ -1,0 +1,152 @@
+namespace openmsp
+
+priv const REQUEST_START: str = "/app/new?tenant=northstar"
+
+priv fn request_service_link(tenant: str,id: str) -> Doc {
+    evidence_edge(evidence_node("sid:party:$tenant","PARTY"),"SUBSCRIBES_TO",evidence_node(id,"CUSTOMER_FACING_SERVICE"))
+}
+
+priv fn request_service_facts(tenant: str,count: u64) -> Doc {
+    let rows: Vec<Doc> = [evidence_node("sid:provider:internal","RESOURCE"),evidence_node("sid:unsubscribed","CUSTOMER_FACING_SERVICE")]
+    let props = field("display_name","Office <A> & Clinic")
+    props.set("private_note","hidden trace")
+    for i in 0..count {
+        let id = "sid:cfs:$tenant:$i"
+        let node = evidence_node(id,"CUSTOMER_FACING_SERVICE")
+        node.set("attributes_json",std.json.encode(props))
+        rows.push(move node)
+        rows.push(request_service_link(tenant,id))
+    }
+    field("assertions",rows)
+}
+
+priv fn request_service_server(count: u64) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = Server { path:"/request/portal.db",secret:STORE_TEST_KEY,keys:Map.new(),workspace:demo_options(3000) }
+    initialize_disposable_store(s.path,s.secret)?
+    for tenant in ["northstar","frostline"] {
+        let owner = training_identity(.Provider)
+        let q = field("slug",tenant)
+        q.set("display_name",tenant)
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,q)?
+        let batch = request_service_facts(tenant,if tenant == "northstar" { count } else { 1u64 })
+        batch.set("tenant_id",tenant)
+        let _ = run_command(s.path,s.secret,owner,.IngestAssertions,batch)?
+    }
+    s
+}
+
+priv fn request_service_body(editor: str,title: str) -> str fails { Fault } {
+    let controls = create_controls(editor)?
+    let form = "priority=3&title=$title"
+    for key in controls.fields.keys_view() { append_query(mut form,key,controls.require(key)?) }
+    form
+}
+
+priv fn offered_services(editor: str) -> Vec<str> fails { Fault } {
+    let ids: Vec<str> = []
+    for select in editor.split("<select ") {
+        if (rendered_attribute(" ${select.split(">")[0]}","name") ?? "") != "impacted_cfs_uri" { continue }
+        let options = select.split("</select>")[0].split("<option ")
+        for i in 1..options.len() {
+            let tag = options[i].split(">")
+            if tag.len() < 2 { fail missing("service option") }
+            let id = rendered_attribute(" ${tag[0]}","value")?
+            let label = html.decode_entities(tag[1].split("<")[0])
+            if i == 1 {
+                if !id.is_empty() || !tag[0].contains("selected") || label.is_empty() { fail missing("optional service") }
+            } else {
+                if id.is_empty() || !label.contains("Office <A> & Clinic") || !label.contains(id) { fail missing("distinct service label") }
+                ids.push(id)
+            }
+        }
+    }
+    ids
+}
+
+test "both request forms reach later subscribed services and save exactly the selected incident once" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(510)
+        let s = request_service_server(27)?
+        let rows = sample_command(s,.ListPortalServices,Doc {})?.items("services")
+        assert rows.len() == 27
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+            for (path,index) in [(REQUEST_START,0u64),(WEB_NEW,1u64)] {
+                let before = std.sys.Fs.read(s.path)?
+                let first = create_editor(visit(path,cookie).body_text()?)?
+                assert first.contains("Affected service (optional)") && first.contains("Next services")
+                assert !first.contains("hidden trace") && !first.contains("sid:provider:internal") &&
+                    !first.contains("sid:unsubscribed") && !first.contains("sid:cfs:frostline") && !first.contains("<A>")
+                let offered = offered_services(first)?
+                assert offered.len() == 25
+                for i in 0..25 { assert offered[i] == rows[i].text("sid_uri") }
+                let next = "$path&offset=25"
+                assert html.decode_entities(first).contains(next)
+                let last = create_editor(visit(next,cookie).body_text()?)?
+                assert last.contains(WEB_MARK) == (path == WEB_NEW) && last.contains("Previous services") && !last.contains("Next services")
+                let choices = offered_services(last)?
+                assert choices.len() == 2 && choices[index] == rows[25+index].text("sid_uri")
+                assert std.sys.Fs.read(s.path)? == before
+                let id = choices[index]
+                let body = request_service_body(last,"Router-$index")?
+                append_query(mut body,"impacted_cfs_uri",id)
+                let saved = http.call_req(form_request(REQUEST_START,body,cookie))
+                assert saved.status == 303
+                let committed = std.sys.Fs.read(s.path)?
+                let retry = http.call_req(form_request(REQUEST_START,body,cookie))
+                assert retry.status == 303 && retry.header("Location") == saved.header("Location")
+                assert http.call_req(form_request(REQUEST_START,body.replace("Router-","Other-"),cookie)).status == 409
+                let found = sample_command(s,.ListWorkItems,field("impacted_cfs_uri",id))?.items("work_items")
+                assert found.len() == 1 && found[0].text("title") == "Router-$index"
+                assert found[0].strings("impacted_cfs_uris") == [id.clone()]
+                assert found[0].text("requester_pseudonym_id") == training_identity(.Requester).actor
+                assert std.sys.Fs.read(s.path)? == committed
+            }
+        }
+    }
+}
+
+test "a service withdrawn after opening a request cannot create a ticket or consume the key" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(511)
+        let s = request_service_server(2)?
+        provide { Web(s.clone()) } {
+            let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+            let editor = create_editor(visit(REQUEST_START,cookie).body_text()?)?
+            let body = request_service_body(editor,"Cooling")?
+            let id = "sid:cfs:northstar:1"
+            let edge = request_service_link("northstar",id)
+            edge.set("assertion_kind","EDGE_RETIRE")
+            let _ = sample_command(s,.IngestAssertions,field<Vec<Doc>>("assertions",[edge]))?
+            let before = std.sys.Fs.read(s.path)?
+            for wrong in [id,"sid:cfs:frostline:0","sid:unsubscribed","sid:provider:internal"," sid:cfs:northstar:0 ","unknown"] {
+                let forged = body.clone()
+                append_query(mut forged,"impacted_cfs_uri",wrong)
+                assert http.call_req(form_request(REQUEST_START,forged,cookie)).status == 403
+                assert std.sys.Fs.read(s.path)? == before
+            }
+            let blank = "$body&impacted_cfs_uri="
+            assert http.call_req(form_request(REQUEST_START,"$blank&impacted_cfs_uri=$id",cookie)).status == 400
+            assert std.sys.Fs.read(s.path)? == before
+            assert http.call_req(form_request(REQUEST_START,blank,cookie)).status == 303
+            let rows = sample_command(s,.ListWorkItems,Doc {})?.items("work_items")
+            assert rows.len() == 1 && !rows[0].has("impacted_cfs_uris")
+        }
+    }
+}
+
+test "the portal pages by request while unpaged readers and direct incident creation keep all services" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.IngestAssertions,request_service_facts("acme",2))?
+    t.who = Principal { role:.Requester,tenant:"acme",actor:"customer" }
+    let before = std.json.encode(t.data)
+    let all = commit_test(mut t,.ListPortalServices,Doc {})?
+    let a = commit_test(mut t,.ListPortalServices,field("page",field("page_size",1u64)))?
+    assert a.items("services").len() == 1 && a.child("page").text("next_page_token") == "1"
+    assert all.items("services").len() == 2 && !all.has("page") && before == std.json.encode(t.data)
+    let refs = ["sid:cfs:acme:0","sid:cfs:acme:1"]
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title","Site unavailable")
+    q.put("impacted_cfs_uris",refs)
+    assert commit_test(mut t,.CreateWorkItem,q)?.child("work_item").strings("impacted_cfs_uris") == refs
+}
