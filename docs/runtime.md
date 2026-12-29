@@ -6,7 +6,7 @@ For a persistent store, start with [a private directory and key](../README.md#tr
 
 ## Choose a process
 
-Run `./openmsp --help` for the forms the executable recognizes. In the table, omit the brackets around optional arguments. A profile is a path to a private JSON file.
+Run `./openmsp --help` for the forms the executable recognizes. In the table, omit the brackets around optional arguments. A profile is a path to a private JSON file. For a PostgreSQL trial, use the [isolated transfer commands](#qualify-a-postgresql-transfer).
 
 | Arguments after `./openmsp` | Access and result |
 | --- | --- |
@@ -35,9 +35,21 @@ printf '%s\n' '{"tenant_id":"acme"}' | ./openmsp call ListWorkItems -
 
 Look under `work_items` for the authorized page. For a single ticket use `GetWorkItem` with `id_or_display_key`. Keep credentials and sensitive content out of process arguments.
 
+### Qualify a PostgreSQL transfer
+
+Use a separate private shell as an unprivileged user on Linux x86-64. Keep the active installation and its credentials out of the trial. Use a private, inactive PostgreSQL target and exclude other writers from both stores. A successful trial does not authorize cutover.
+
+For these commands, `OPENMSP_DB` selects a frozen copy of a synthetic v25 SQLite store. The linked procedures prompt privately for the synthetic store's original key and set `OPENMSP_SECRET` for each invocation. Pass the [independently retained snapshot ID](store-recovery.md#record-a-checkpoint) with `--expect`. With `--synthetic` you confirm that the copy contains only test data. The CLI cannot verify that claim.
+
+| Command | Procedure |
+| --- | --- |
+| `stage-records` | [Import all scopes in one transaction](verification/stage-cli.md). A retry can populate an empty target. |
+| `stage-stream` | [Commit one scope at a time](verification/stage-stream.md). Keep the latest intact receipt so you can resume. |
+| `verify-stage` | [Compare an existing completed transfer](verification/verify-stage.md) with the frozen copy in a read-only transaction. |
+
 ## Select a database
 
-Set `OPENMSP_DB` to an absolute filename on a private local volume. For example, use `/srv/openmsp/data/openmsp.db` on Linux or `D:\OpenMSP\data\openmsp.db` on Windows. On Windows include the drive. Use the same path and `OPENMSP_SECRET` for every local service, worker and command. Changing the working directory must leave the selection unchanged.
+Set `OPENMSP_DB` to an absolute filename on a private local volume. For example, use `/srv/openmsp/data/openmsp.db` on Linux or `D:\OpenMSP\data\openmsp.db` on Windows. On Windows include the drive. Use the same path and `OPENMSP_SECRET` for services, workers and local commands that share an installation. Changing the working directory must leave the selection unchanged.
 
 - **New installation.** Confirm that the intended volume is mounted, prepare the private directory and select an unused filename. Generate a new key and keep it separate from the store. Follow the [private store walkthrough](../README.md#try-a-private-local-database). Run `./openmsp init-store` once before creating the first organization. An existing file, even an empty one, or a leftover SQLite journal, WAL or shared memory file blocks initialization. Check `./openmsp status` after any interrupted attempt.
 - **Existing installation.** Choose the build that matches the [store format](store-formats.md). Find the file used by the old process. If it used a relative name or the old default `openmsp.db`, resolve that name against its original working directory. Configure the original absolute path and original key before starting or rolling back any process. If the build supports it, run `./openmsp status` directly. Skip initialization. To try v25 alongside v24, select a separate store and a new key.
@@ -50,8 +62,8 @@ For an [offline blueprint preview](blueprint-releases.md), local `call ValidateB
 | Setting | Used by | Contract |
 | --- | --- | --- |
 | Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
-| `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. |
-| `OPENMSP_SECRET` | All local database processes | Required key from `generate-key`. Losing the key makes the encrypted store unreadable. |
+| `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway`, `stage-records`, `stage-stream`, `verify-stage` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. For [transfer commands](#qualify-a-postgresql-transfer), select only the frozen synthetic copy. |
+| `OPENMSP_SECRET` | All local database processes | Required. Use `generate-key` for a new store. An existing store or its copy requires the original key. Losing that key makes the encrypted store unreadable. |
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |
 | `OPENMSP_SESSION_SECONDS` | `serve`, `gateway` | Fixed browser lifetime of 60–86,400 seconds. Defaults to 28,800. |
