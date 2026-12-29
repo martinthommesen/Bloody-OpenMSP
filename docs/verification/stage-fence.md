@@ -140,7 +140,9 @@ check_stage_owner <<<"4"$'\n'"$wrong" >"$lab/refused" 2>&1 || code=$?
 test "$code" = 3
 grep -F 'private_owner' "$lab/refused"
 grep -F 'division by zero' "$lab/refused"
-if grep -Eq 'scopes_match|COMMIT' "$lab/refused"; then exit 1; fi
+match=0
+grep -Eq 'scopes_match|COMMIT' "$lab/refused" || match=$?
+test "$match" = 1
 
 stage_call verify-stage > "$lab/rechecked"
 cmp "$lab/comparison" "$lab/rechecked"
