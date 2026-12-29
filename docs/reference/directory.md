@@ -50,7 +50,11 @@ Pass `id` to read one SCIM user, including the available profile fields and reso
 
 Read · Access `scim` · Scope `tenant` · Retry `read_only`
 
-Supply an optional `filter`, one-based `startIndex` and `count` (default 100, maximum 500). Returns `Resources`, `totalResults`, `startIndex` and `itemsPerPage`. A zero count returns only the count and an empty result page.
+Supply an optional `filter`, one-based `startIndex` and `count` (default 100, maximum 500). A start below one begins at one. A zero or negative count returns an empty page. `totalResults` counts all matches. `startIndex` and `itemsPerPage` describe the returned `Resources`.
+
+For either paging field, direct commands accept JSON integers or decimal strings such as `"+1"` and `"02"`. [SCIM HTTP queries](../protocols.md#filter-and-page-a-collection) allow a leading minus sign and reject a plus sign. Null, other types, empty or padded strings, fractions, exponents and positive values above 18,446,744,073,709,551,615 return 400.
+
+The direct command also accepts `userName`, `displayName`, `externalId` and `id` as exact strings, including case and spacing. Omit unused selectors or send an empty string. A non-string returns 400. Each selector and the `filter` expression must match before the service counts and projects results. On the SCIM HTTP routes, use a [filter expression](../protocols.md#filter-and-page-a-collection) to search.
 
 ## DeleteUser
 
@@ -76,7 +80,9 @@ Pass `id` for the group resource and its current membership.
 
 Read · Access `scim` · Scope `tenant` · Retry `read_only`
 
-Use `filter`, one-based `startIndex` and `count` to page through groups. Returns `Resources` and `totalResults` with the same paging rules as `ListUsers`.
+Use `filter`, one-based `startIndex` and `count` to page through groups. Returns `Resources` and `totalResults` with the [same paging rules as ListUsers](#listusers).
+
+The direct command accepts `displayName`, `externalId` and `id` with the [same exact string rules](#listusers). Groups have no login. A nonempty direct `userName` selects no groups. A group `filter` expression that references `userName` returns 400.
 
 ## DeleteGroup
 
