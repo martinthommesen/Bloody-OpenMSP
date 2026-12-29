@@ -10,9 +10,19 @@ GRANT USAGE ON SCHEMA work TO openmsp;
 -- cannot create an unrelated set of scopes in the same database.
 CREATE TABLE work.source_snapshot (
     singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    token text NOT NULL UNIQUE CHECK (token ~ '^[0-9a-f]{64}$'),
     sealed text NOT NULL CHECK (octet_length(sealed) BETWEEN 1 AND 4194304)
 );
 GRANT SELECT, INSERT ON work.source_snapshot TO openmsp;
+
+-- Positive ordinals follow the expanded owner order. Only a verified
+-- end of stream permits the separate completion binding at ordinal zero.
+CREATE TABLE work.transfer_progress (
+    ordinal bigint PRIMARY KEY CHECK (ordinal >= 0),
+    token text NOT NULL REFERENCES work.source_snapshot (token),
+    binding text NOT NULL CHECK (binding ~ '^[0-9a-f]{64}$')
+);
+GRANT SELECT, INSERT ON work.transfer_progress TO openmsp;
 
 CREATE TABLE work.records (
     tenant text NOT NULL CHECK (tenant ~ '^[0-9a-f]{64}$'),
