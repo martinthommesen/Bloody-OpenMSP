@@ -206,7 +206,9 @@ blood run .agents/skills/guide-setup/try_store.blood
 
 Each command starts a new copy of the local executable. The exercise creates a random key, initializes a new store, checks readiness, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
 
-The child processes use a fresh working directory and a database name containing spaces and Unicode characters. They receive their own environment. They never use your existing database or application credentials. The check removes the directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
+The check then creates a separate store. It links two possible causes to one incident and a corrective change to one of the problems. Each command reopens the store. Look for `CLI problem link check passed` and a report with four work items and three links. The check reads both ends of each link before and after replaying the three writes.
+
+Each exercise uses a fresh working directory. The first database name includes spaces and Unicode characters. The child processes receive their own environment and never use your existing database or application credentials. The check removes the directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
 
 ## Try a private store in PowerShell
 
