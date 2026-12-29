@@ -75,3 +75,67 @@ test "encrypted partitions bind the schema, tenant, authenticated bytes and key"
     bad.format = "unknown"
     assert (try decrypt<Partition>(STORE_TEST_KEY,"north", .Partition, bad)).is_err()
 }
+
+priv fn wide_read_text() -> str {
+    let text = ""
+    for _ in 0..3072 { text.push("Stockholm · 東京 ") }
+    text
+}
+
+test "partition fetch returns the database text without another payload-sized allocation" {
+    provide { std.sys.MemFs } {
+        let db = bsqlite.Database.open_rw("/read.db")?
+        defer bsqlite.Database.close(move db)
+        let _ = db.exec("CREATE TABLE tenants(id TEXT PRIMARY KEY,state TEXT NOT NULL)")?
+        let text = wide_read_text()
+        let args = [bsqlite.OwnedVal.text("acme"),bsqlite.OwnedVal.text(text)]
+        let _ = db.exec_params("INSERT INTO tenants VALUES(?,?)",args)?
+        let _ = db.exec("BEGIN")?
+        assert partition_text(mut db,"missing")?.is_none()
+        assert partition_text(mut db,"acme")? is .Some(warm) && warm == text
+        let start = std.perf.heap_bytes()
+        let rows = db.query_params("SELECT state FROM tenants WHERE id=?",[bsqlite.OwnedVal.text("acme")])?
+        let query = std.perf.heap_bytes() - start
+        assert rows.cell(0,0) is .Some(.Text(raw)) && raw.len() == text.len()
+        let before = std.perf.heap_bytes()
+        let result = partition_text(mut db,"acme")?
+        let fetched = std.perf.heap_bytes() - before
+        let _ = db.exec("COMMIT")?
+        assert result is .Some(actual) && actual == text
+        assert fetched < query + text.len()/2
+    }
+}
+
+test "opening a partition retains one long field without a second plaintext string" {
+    let text = wide_read_text()
+    let data = Partition {}
+    data.rows.insert("record/example",field("label",text))
+    let sealed = encrypt(STORE_TEST_KEY,"acme",.Partition,data,[7u8;44])?
+    let start = std.perf.heap_bytes()
+    let restored = decrypt<Partition>(STORE_TEST_KEY,"acme",.Partition,sealed)?
+    let allocated = std.perf.heap_bytes() - start
+    assert restored.get("record","example")?.text("label") == text
+    // The decoded ciphertext, authenticated buffer and owned field each need space.
+    assert allocated < 3 * text.len() + text.len()/2
+}
+
+test "partition reads distinguish a non-text cell from invalid UTF-8 and leave the store unchanged" {
+    for blob in [false,true] {
+        provide { std.sys.MemFs,std.sys.Random.Fixed,std.sim.SimClockStore,std.sim.SimClock } {
+            let path = "/row.db"
+            {
+                let db = bsqlite.Database.open_rw(path)?
+                defer bsqlite.Database.close(move db)
+                let _ = db.exec("CREATE TABLE tenants(id TEXT PRIMARY KEY,state TEXT NOT NULL)")?
+                let raw = if blob { bsqlite.OwnedVal.Blob([255u8]) } else { bsqlite.OwnedVal.Text([255u8]) }
+                let _ = db.exec_params("INSERT INTO tenants VALUES('_provider',?)",[raw])?
+            }
+            let before = std.sys.Fs.read(path)?
+            let owner = Principal { actor:"owner",tenant:"*",role:.Owner }
+            let result = try run_command(path,STORE_TEST_KEY,owner,.GetProvider,Doc {})
+            let expected = if blob { "invalid partition type" } else { "invalid partition text" }
+            assert result is .Err(e) && e.status == 409 && e.message == expected
+            assert std.sys.Fs.read(path)? == before
+        }
+    }
+}
