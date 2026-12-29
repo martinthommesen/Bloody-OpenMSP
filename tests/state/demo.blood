@@ -1,9 +1,36 @@
 namespace openmsp
 
-/// Use the real sample workspace as a reproducible precondition. Check that
-/// each operation is replayable and a second stale form cannot change it.
-@derive(Copy)
-priv struct WorkspaceActions {}
+/// The seed commands have closed their connections. Keep only the server
+/// settings, the frozen clock and a copy of the complete database.
+priv struct DemoSnapshot {
+    priv server: Server
+    priv directory: str
+    priv bytes: Vec<u8>
+    priv wall: i64
+}
+
+priv fn demo_snapshot(move server: Server) -> DemoSnapshot
+    needs { std.sys.Fs,std.sim.ClockCtrl } fails { Fault,std.sys.IoError } {
+    let directory = std.path.parent_in(std.path.host_flavor(),server.path) ?? fail conflict("missing demo directory")
+    if std.sys.Fs.list(directory)?.len() != 1 { fail conflict("expected a single demo database without sidecars") }
+    if std.sim.ClockCtrl.peek_ns() != 0 { fail conflict("expected a frozen demo clock") }
+    let bytes = std.sys.Fs.read(server.path)?
+    DemoSnapshot { server,directory,bytes,wall:std.sim.ClockCtrl.wall_now().ns }
+}
+
+priv fn restore_demo(snapshot: DemoSnapshot) -> Server
+    needs { std.sys.Fs,std.sim.ClockCtrl } fails { Fault,std.sys.IoError } {
+    std.sim.ClockCtrl.set_wall_base(snapshot.wall)
+    std.sys.Fs.make_dir_all(snapshot.directory)?
+    require_unused_store(snapshot.server.path)?
+    std.sys.Fs.write(snapshot.server.path,snapshot.bytes)?
+    snapshot.server.clone()
+}
+
+priv struct WorkspaceActions {
+    priv demo: DemoSnapshot
+    priv tape: std.Tape
+}
 
 @derive(Copy, Eq, Hash, Show)
 priv enum Gesture { Submit, Resend, OldCopy, Incomplete }
@@ -26,7 +53,6 @@ priv struct Example {
     priv expected: str
 }
 
-// Each test and model transition has its own simulated disk.
 // GetWorkItem projects elapsed SLA time, so freeze the clock before seeding.
 priv fn desk_sample() -> Server
     needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault } {
@@ -35,6 +61,12 @@ priv fn desk_sample() -> Server
     let s = Server { path:"/desk/demo.db",secret:STORE_TEST_KEY,keys:Map.new(),workspace:WorkspaceSettings { demo:true } }
     seed_demo(s)?
     s
+}
+
+priv fn restore_desk(m: WorkspaceActions) -> Server
+    needs { std.sys.Fs,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault,std.sys.IoError } {
+    std.sim.TapeCtrl.load_tape(m.tape.clone())
+    restore_demo(m.demo)?
 }
 
 priv fn example_action(screen: Screen, cookie: str) -> Example needs { http.App } fails { Fault, std.Malformed } {
@@ -76,9 +108,9 @@ priv fn example_action(screen: Screen, cookie: str) -> Example needs { http.App 
     Example { path, payload:"action=$action&id=$id&version=$version&csrf=$csrf$payload", check_page:verify_path, expected }
 }
 
-priv fn exercise_demo(s: SurfaceState,a: Gesture) -> bool
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault,std.Malformed } {
-    let sample = desk_sample()?
+priv fn exercise_demo(m: WorkspaceActions,s: SurfaceState,a: Gesture) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault,std.Malformed,std.sys.IoError } {
+    let sample = restore_desk(m)?
     provide { Web(move sample) } {
         let cookie = form_cookie(http.call_req(form_request("/login","persona=operator")))?
         let scenario = example_action(s.screen,cookie)?
@@ -109,9 +141,9 @@ impl verify.Model<SurfaceState,Gesture> for WorkspaceActions {
         if !s.submitted && (s.screen is .Approvals | .Alerts) { out.push(.Incomplete) }
         if !s.submitted { out.push(.Submit) } else { out.push(.Resend); out.push(.OldCopy) }
     }
-    fn step(_m: Self,s: SurfaceState,a: Gesture) -> Option<SurfaceState> {
+    fn step(m: Self,s: SurfaceState,a: Gesture) -> Option<SurfaceState> {
         let success = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
-            exercise_demo(s,a) ?? false
+            exercise_demo(m,s,a) ?? false
         }
         .Some(SurfaceState { screen:s.screen, submitted:a != .Incomplete, broken:!success })
     }
@@ -121,7 +153,23 @@ impl verify.Model<SurfaceState,Gesture> for WorkspaceActions {
 }
 
 test "model: operational forms replay committed actions and reject stale decisions" {
-    let model = verify.spec<WorkspaceActions,SurfaceState,Gesture>(WorkspaceActions {})
+    let (actions,next) = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let demo = demo_snapshot(desk_sample()?)?
+        // Capture the generator after the last seed command, before login.
+        let (tape,token) = std.sim.TapeCtrl.take_tape()
+        std.sim.TapeCtrl.put_tape(tape.clone(),token)
+        (WorkspaceActions { demo,tape },std.sys.Random.bytes(44)?)
+    }
+    for _attempt in 0..2 {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            let sample = restore_desk(actions)?
+            assert std.sys.Random.bytes(44)? == next && std.sys.Clock.wall().ns == actions.demo.wall
+            assert std.sys.Fs.read(sample.path)? == actions.demo.bytes
+            std.sys.Fs.write(sample.path,[0u8])?
+            std.sim.ClockCtrl.advance(1)
+        }
+    }
+    let model = verify.spec<WorkspaceActions,SurfaceState,Gesture>(move actions)
     let run = model.try_explore(.{ name:"operational forms", deadlock:true })
     run.verdict.assert_proved()
     assert run.space.states_len() == 10 && run.space.generated_edges() == 17

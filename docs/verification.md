@@ -11,7 +11,13 @@ blood test tests/state --engine native
 blood test
 ```
 
-The first test command isolates finite models. The complete run lets Blood select the engine because generated `std.Tape` properties require the Blood VM. It includes those models, public behavior tests, persistence, HTTP and generated cases. Inspect the picked, executed, cached, skipped and refused counts. For a failing generated case keep the replay token and run `blood test --replay TOKEN`. For a model counterexample keep the model name, discriminating inputs and failing invariant. Reduce the witness to a focused regression at the same public entry.
+The first test command runs the state suite and its companion checks with the native engine. The full suite also covers public behavior, persistence, HTTP and generated cases. Let Blood choose the engine for that run. A test that takes a `std.Tape` parameter needs the VM. A native test can still call `verify.property` with its own seed, as in the [runbook scenarios](../tests/workspace/handover/runbook_revisions.blood).
+
+Inspect the picked, executed, cached, skipped and refused counts. Keep the evidence needed to reproduce a failure.
+
+- For a test with a seed parameter, run `blood test --replay TOKEN` with the runner’s token before renaming the test.
+- For `verify.property`, add `replay: "TOKEN"` to the property options. Keep the property name unchanged and rerun its test. Remove `replay` afterward to restore the full set of trials.
+- For a model counterexample, keep the model name, inputs and failing invariant. Reduce the counterexample to a focused regression at the same public entry.
 
 Build the CLI with `blood build --dev -o openmsp` on macOS or Linux and `blood build --dev -o openmsp.exe` on Windows. Stop any running copy before rebuilding. Follow the [contributor guide](development.md#build-and-test) to check both packages.
 
@@ -44,7 +50,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Automation, suppliers and approvals](verification/actions.md) | Trace a proposal through review, dispatch and reconciliation. |
 | [Knowledge, catalog and fulfillment](verification/orders.md) | Review publication, reservation, dependency and supplier outcomes. |
 | [Assets, discovery and activation](verification/equipment.md) | Trace equipment from purchase through handover, repair and replacement. |
-| [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. [Future capacity](../tests/state/subscriptions/future_capacity.blood) checks that only effective terms limit reservations. Its 48 states and 372 edges cover up to three changes at one instant, a one-second reduction, three read times, three amounts held and cancellation without holds. It excludes plan switches and concurrent writes. |
+| [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. |
 | [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
 | [Three sites on one carrier](verification/decision-carrier.md) | Compare a protected site, confirmed interruption and missing evidence with one upstream claim. |
 | [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
@@ -61,4 +67,4 @@ The [revision model](../tests/state/revisions.blood) reopens the serialized part
 
 Choose a finite set of representative inputs or a transition system with a clear end to exploration. Specify allowed outcomes independently. Reuse a production decision or check implementation conformance, including refusal and recovery. When observing side effects, compare a typed protocol to the actual adapter in an isolated test. Include states that reach the interesting action. Check counts or a reachability condition to guard against a vacuous pass.
 
-Run `verify.spec(...).try_explore(...)` in a native test and call `verdict.assert_proved()`. Bounds should allow a complete walk of the declared model. A budget stop fails this gate. Keep model assumptions, exclusions and recovery actions beside the check. Update the matching [proof guide](#what-the-proofs-cover) with the tested behavior, source link and current bounds. Link each file in `tests/state`, including shared fixtures, or link its immediate suite directory. The [guide tests](../.agents/skills/tests/guides/) flag missing references. Check the stated counts against the model when editing a proof. Add a separate generated test where input variation extends beyond that finite space.
+Place application models in `tests/state` so the native command above runs them. Keep VM-only generated properties in separate scenario files. Run `verify.spec(...).try_explore(...)` in a native test and call `verdict.assert_proved()`. Bounds should allow a complete walk of the declared model. A budget stop fails this gate. Keep model assumptions, exclusions and recovery actions beside the check. Update the matching [proof guide](#what-the-proofs-cover) with the tested behavior, source link and current bounds. Link each file in `tests/state`, including shared fixtures, or link its immediate suite directory. The [guide tests](../.agents/skills/tests/guides/) flag missing references. Check the stated counts against the model when editing a proof. Add a separate generated test where input variation extends beyond that finite space.

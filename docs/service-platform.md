@@ -47,12 +47,12 @@ Use disposable encrypted stores and synthetic, explicitly enrolled sources. Vali
 
 ### Run the synthetic scenarios
 
-Run these suites from the package root. The numbers refer to the journeys above. Leave the engine unset for journey 6 so Blood can run the generated billing cases in the VM. Each command uses isolated fixtures. The suites deliberately exercise different parts of the journey so a regression has a small reproduction.
+Run these suites from the package root. Each uses isolated fixtures for the journeys numbered above. Leave the engine unset for journeys 2 and 6 so Blood can run the generated installation and billing cases in the VM.
 
 | Journey | Blood command | Inspect |
 | --- | --- | --- |
 | 1 | `blood test tests/sites tests/shared --engine native` | Delegated scope, visibility of shared resources and withdrawal |
-| 2 | `blood test tests/assets tests/spaces tests/replacements tests/readiness --engine native` | Purchase replay, replacement identity and current sign-off |
+| 2 | `blood test tests/assets tests/spaces tests/replacements tests/readiness` | Purchase replay, replacement identity and current sign-off |
 | 3 and 4 | `blood test tests/journeys tests/state/journeys tests/assurance --engine native` | Three companies, distinct paths, scoped notices, independent clocks and evidence of recovery |
 | 5 | `blood test tests/suppliers tests/tools --engine native` | Named changes, review, dispatch and ambiguous outcomes |
 | 6 | `blood test tests/subscriptions tests/finance tests/billing_proration.blood` | Period boundaries, revisions, correction limits and exported amounts |
