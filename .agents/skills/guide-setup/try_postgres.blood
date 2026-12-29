@@ -4,6 +4,9 @@ namespace pgcheck
 // archive belong to this run. Never restore caller-provided data.
 priv const SCHEMA: str = "adapters/database/postgres/schema.sql"
 priv const LIVE: str = "tests/postgres/live.blood"
+priv const RESUME: str = "tests/postgres/stage_resume.blood"
+priv const READBACK: str = "tests/postgres/stage_readback.blood"
+priv const OWNER_SQL: str = "tests/postgres/return_inventory.sql"
 priv const PORT: str = "57543"
 
 priv struct Cluster {
@@ -22,6 +25,8 @@ priv struct Trial {
     priv compiler: str
     priv schema: str
     priv measure: Timing = .Off
+    priv stream: bool = false
+    priv owner_sql: str = ""
 }
 
 priv fn requested_measurement() -> Option<Timing> needs { std.sys.Env } {
@@ -41,6 +46,25 @@ priv fn valid_user(user: str) -> bool {
         if !std.text.is_ascii_alpha(c) && c != '_' && !(i > 0 && (std.text.is_ascii_digit(c) || c == '-')) { return false }
     }
     true
+}
+
+@derive(Eq)
+priv struct Invocation {
+    priv bin: str
+    priv user: str
+    priv target: str
+    priv stream: bool
+}
+
+priv fn invocation(args: Vec<str>,measure: Timing) -> Option<Invocation> {
+    let stream = !args.is_empty() && args[0] == "--stream"
+    if stream && measure != .Off { return .None }
+    let start = if stream { 1u64 } else { 0u64 }
+    if args.len() != start+2 && args.len() != start+3 { return .None }
+    let target = if args.len() == start+3 { start+2 } else { start }
+    if !std.path.is_abs_in(.Posix,args[start]) || !valid_user(args[start+1]) ||
+        !std.path.is_abs_in(.Posix,args[target]) { return .None }
+    .Some(Invocation { bin:args[start].clone(),user:args[start+1].clone(),target:args[target].clone(),stream })
 }
 
 priv fn valid_host(os: std.os.Os,arch: Option<std.os.CpuArch>,uid: Option<u32>) -> bool {
@@ -68,9 +92,10 @@ priv fn pg_command(t: Cluster,tool: str,args: Vec<str>) -> std.sys.Command needs
     cmd
 }
 
-priv fn output(cmd: std.sys.Command) -> Option<str> needs { std.sys.Process } {
+priv fn output(cmd: std.sys.Command,trimmed: bool = true) -> Option<str> needs { std.sys.Process } {
     let result = std.sys.Process.run_status(cmd) ?? return .None
     if result.timed_out || !(result.status is .Code {code:0}) { return .None }
+    if !trimmed { return .Some(result.stdout) }
     .Some(result.stdout.trim().clone())
 }
 
@@ -228,7 +253,7 @@ priv fn inventory_query() -> str {
        AND EXISTS (SELECT FROM progress)"#
 }
 
-priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
+priv fn stage_command(t: Trial,phase: Phase,stage: Stage,expected: str = "") -> std.sys.Command needs { std.sys.Env } {
     let c = cluster(t,phase)
     let user = if stage == .Client { "openmsp" } else { t.user.clone() }
     let db = if stage is .Inspect | .Create { "postgres" } else { "qualification" }
@@ -289,6 +314,15 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
             return cmd
         }
         .Records => {
+            if t.stream {
+                args.push("-v")
+                args.push("expected=$expected")
+                args.push("-f")
+                args.push(t.owner_sql.clone())
+                let cmd = pg_command(c,"psql",args)
+                cmd.stderr = .MergeStdout
+                return cmd
+            }
             args.push("-c")
             args.push(inventory_query())
         }
@@ -299,13 +333,18 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
 priv fn native_check(t: Trial,phase: Phase) -> std.sys.Command needs { std.sys.Env } {
     let c = cluster(t,phase)
     let cmd = std.sys.command(t.compiler)
-    cmd.args = ["test",LIVE,"--engine","native"]
+    let selection = if !t.stream { LIVE } else if phase == .Fresh { RESUME } else { READBACK }
+    cmd.args = ["test",selection,"--engine","native"]
     cmd.timeout_ns = 7_200_000_000_000
     cmd.stderr = .MergeStdout
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
         "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
-    if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
-    if phase == .Fresh {
+    if t.stream {
+        env.push("OPENMSP_TEST_STREAM=1")
+        cmd.args.push("--show-output")
+    } else if phase != .Fresh {
+        env.push("OPENMSP_TEST_RECOVERY=reopen")
+    } else {
         match t.measure {
             .Off => {}
             .Paired => env.push("OPENMSP_TEST_MEASURE=1")
@@ -332,6 +371,32 @@ priv fn passed_tests(receipt: str) -> Option<u64> {
     let n = std.num.parse_u64(count) ?? return .None
     if n == 0 || raw != "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" { return .None }
     .Some(n)
+}
+
+@derive(Eq)
+priv struct StreamReceipt {
+    priv owner: str
+    priv content: str
+}
+
+// A parser-only run can pass without opening a socket. Require both witnesses
+// from the selected native test, including its phase-specific success line.
+priv fn stream_receipt(raw: str,phase: Phase) -> Option<StreamReceipt> {
+    // The longer Fresh receipt takes 445 bytes with its final line feed.
+    if raw.len() > 445 { return .None }
+    let lines = raw.split("\n")
+    if lines.len() != 8 && !(lines.len() == 9 && lines[8].is_empty()) { return .None }
+    let name = if phase == .Fresh { "stream qualification needs a fresh profile and resumes only verified owners" }
+        else { "stream readback checks the restored companies without staging a source" }
+    let action = if phase == .Fresh { "recovery" } else { "readback" }
+    if lines[0] != "query-v2 test scope=reaching" || lines[1] != "openmsp.$name (depth 0, Direct) native" ||
+        lines[2] != "  pass cases=1" || lines[5] != "PostgreSQL stream $action verified." ||
+        !lines[6].is_empty() || lines[7].trim() != lines[7] || passed_tests(lines[7]) != .Some(1u64) { return .None }
+    let owner = lines[3].strip_prefix("PostgreSQL return inventory ") ?? return .None
+    let content = lines[4].strip_prefix("PostgreSQL return records ") ?? return .None
+    if owner.len() != 64 || !std.enc.is_lower_hex(owner) ||
+        content.len() != 64 || !std.enc.is_lower_hex(content) { return .None }
+    .Some(StreamReceipt { owner:owner.clone(),content:content.clone() })
 }
 
 // The opt-in test prints timings. Re-encode a closed result so command
@@ -535,6 +600,7 @@ priv struct Counts {
 priv struct Progress {
     priv baseline: Option<Counts> = .None
     priv report: str = ""
+    priv stream: Option<StreamReceipt> = .None
 }
 
 priv fn counts(raw: str,identity: str,tests: u64) -> Option<Counts> {
@@ -557,9 +623,21 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
     let c = cluster(t,phase)
     let count = 0u64
     let report = ""
+    let receipt: Option<StreamReceipt> = .None
     for stage in Stage.values() {
         if !needed(phase,stage) { continue }
-        let raw = output(stage_command(t,phase,stage)) ?? fail stage
+        if t.stream && stage == .Live {
+            let fresh = phase == .Fresh
+            if t.measure != .Off || progress.stream.is_none() != fresh { fail stage }
+        }
+        if t.stream && stage == .Records {
+            let current = receipt.clone() ?? fail stage
+            if output(stage_command(t,phase,stage,current.owner)) != .Some("1\n1") { fail stage }
+            // Only the database owner can exclude extra scopes hidden from the native client.
+            if phase == .Fresh { progress.stream = .Some(current) }
+            continue
+        }
+        let raw = output(stage_command(t,phase,stage),!(t.stream && stage == .Live)) ?? fail stage
         let expected = match stage {
             .Inspect => "${c.root}/data|peer:${t.user}|${t.user}"
             .Create => "created"
@@ -568,7 +646,11 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
             .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT,transfer_progress.INSERT,transfer_progress.SELECT"
             .Client => "peer:${t.user}"
             .Live => {
-                if phase == .Fresh && t.measure != .Off {
+                if t.stream {
+                    receipt = .Some(stream_receipt(raw,phase) ?? fail stage)
+                    if phase != .Fresh && progress.stream != receipt { fail stage }
+                    count = 1
+                } else if phase == .Fresh && t.measure != .Off {
                     report = measurement(raw,t.measure) ?? fail stage
                     count = 1
                 } else {
@@ -626,7 +708,8 @@ priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress) -> Option<u64>
     let count = if await_ready(c,mut server) {
         qualification(t,phase,mut progress) catch {
             stage => {
-                std.sys.Stdio.eprintln("PostgreSQL alarm comparison failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
+                let profile = if t.stream { "stream" } else { "alarm" }
+                std.sys.Stdio.eprintln("PostgreSQL $profile comparison failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
                 0u64
             }
         }
@@ -678,6 +761,10 @@ priv fn exercise(t: Trial,mut progress: Progress) -> Option<u64> needs { std.sys
         let passed = after_shutdown(c,run_phase(t,phase,mut progress)) ?? return .None
         if passed == 0 { return .Some(0) }
     }
+    if t.stream {
+        if progress.stream.is_none() { return .Some(0) }
+        return .Some(1)
+    }
     let .Some(observed) = progress.baseline else { return .Some(0) }
     .Some(observed.tests)
 }
@@ -715,23 +802,45 @@ priv fn finish(move dir: std.r#test.TempDir,original: Option<std.sys.Stat>,resul
     false
 }
 
+priv fn comparison_result(t: Trial,progress: Progress,result: Option<u64>,source_closed: bool,target_closed: bool)
+    -> u8 needs { std.sys.Stdio } {
+    if !source_closed || !target_closed { return 1 }
+    let count = result ?? return 1
+    if count == 0 { return 1 }
+    if t.stream && (count != 1 || progress.stream.is_none() || t.measure != .Off) { return 1 }
+    if t.measure != .Off {
+        if progress.report.is_empty() { return 1 }
+        std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
+    }
+    let profile = if t.stream { "stream" } else { "alarm" }
+    std.sys.Stdio.eprintln("PostgreSQL $profile comparison passed. Fresh, reopened and restored native runs each executed=$count passed=$count failed=0 skipped=0 refused=0 cached=0")
+    0
+}
+
 pub fn main() -> u8 needs { std.sys.Host } {
-    let args = std.os.args()
     if !valid_host(std.os.target(),std.os.host_arch_raw(),std.os.current_euid()) {
         std.sys.Stdio.eprintln("Run this qualification as an unprivileged Linux x86-64 user.")
-        return 2
-    }
-    if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
-        (args.len() == 3 && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) {
-        std.sys.Stdio.eprintln("From the checkout root run blood run .agents/skills/guide-setup/try_postgres.blood -- ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN]")
         return 2
     }
     let measure = requested_measurement() ?? {
         std.sys.Stdio.eprintln("Set only one of OPENMSP_TEST_MEASURE or OPENMSP_TEST_CYCLES to 1, or leave both unset.")
         return 2
     }
-    let bin = std.sys.Fs.resolve(args[0]) ?? return 2
-    let target = if args.len() == 3 { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
+    let selected = invocation(std.os.args(),measure) ?? {
+        std.sys.Stdio.eprintln("From the checkout root run blood run .agents/skills/guide-setup/try_postgres.blood -- [--stream] ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN]")
+        std.sys.Stdio.eprintln("Leave OPENMSP_TEST_MEASURE and OPENMSP_TEST_CYCLES unset with --stream.")
+        return 2
+    }
+    let available = if selected.stream {
+        (std.sys.Fs.exists(RESUME) ?? false) && (std.sys.Fs.exists(READBACK) ?? false) && (std.sys.Fs.exists(OWNER_SQL) ?? false)
+    } else { std.sys.Fs.exists(LIVE) ?? false }
+    if !available {
+        std.sys.Stdio.eprintln("Run from a checkout containing the selected PostgreSQL qualification files.")
+        return 2
+    }
+    let owner_sql = if selected.stream { std.sys.Fs.resolve(OWNER_SQL) ?? return 2 } else { "" }
+    let bin = std.sys.Fs.resolve(selected.bin) ?? return 2
+    let target = if selected.target == selected.bin { bin.clone() } else { std.sys.Fs.resolve(selected.target) ?? return 2 }
     let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
     let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
     let source_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
@@ -748,7 +857,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let t = Trial {
         source:Cluster {root:source_dir.path(),bin,lib:""}
         target:Cluster {root:target_dir.path(),bin:target,lib:""}
-        user:args[1].clone(),compiler,schema,measure
+        user:selected.user,compiler,schema,measure,stream:selected.stream,owner_sql
     }
     let progress = Progress {}
     let result = if source_id.is_some() && target_id.is_some() && preflight(mut t) {
@@ -759,13 +868,5 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     let source_closed = finish(move source_dir,source_id,result)
     let target_closed = finish(move target_dir,target_id,result)
-    if !source_closed || !target_closed { return 1 }
-    let count = result ?? return 1
-    if count == 0 { return 1 }
-    if t.measure != .Off {
-        if progress.report.is_empty() { return 1 }
-        std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
-    }
-    std.sys.Stdio.eprintln("PostgreSQL alarm comparison passed. Fresh, reopened and restored native runs each executed=$count passed=$count failed=0 skipped=0 refused=0 cached=0")
-    0
+    comparison_result(t,progress,result,source_closed,target_closed)
 }
