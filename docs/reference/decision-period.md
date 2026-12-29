@@ -46,6 +46,8 @@ Only an owner can include a private `standing` object for a separate supplier cl
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
+Check the [decision's activation ID and version](decision-core.md#getservicedecision) before voting. Two purchases can have identical schedules. In the workspace, use **View current activation** to inspect the assignment, then check the activation reference again on the confirmation page.
+
 A different customer signatory with `VIEW` and `SIGN_OFF` gives `APPROVE` or `DECLINE`. For a credit rule both choices also require `APPROVE` and `BILLING` site rights. Approve no later than the first instant of the period. A changed or expired draft can still be declined and replaced. A declined schedule remains in history. An approved schedule starts at `MEASURING`, including when there are no incidents.
 
 The server rechecks these rights on an exact retry. A signatory with sufficient current rights can recover the original acknowledgement even after the approval deadline. A replacement grant can allow that recovery. The earlier approval remains tied to its original authority and requires review if that authority changes.

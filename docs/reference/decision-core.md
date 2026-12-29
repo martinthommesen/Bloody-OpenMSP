@@ -59,11 +59,15 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` and optionally `kind`, `service_id` and `page`. The paged `decisions` contain only visible records, including the service, item, duty, agreement version, status and timestamps. For periods, `comparison` and `response_overdue` distinguish missing observations from a late response. Provider staff also see the assigned reviewer and escalation status.
 
+Each period row includes `activation_id` and `activation_version` from the purchase selected when the review opened. Use them to distinguish purchases covering the same delivery, item and dates.
+
 ## GetServiceDecision
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id` and `decision_id`. The response includes `decision.details`, the current version, `review_token` and `current`. The last flag describes the signed service scope. Check the specific approval, evidence and timing rules as well. Operators receive `scope`. Financial views are filtered by party and billing rights. A supplier claim is private. Only an authorized finance owner can retrieve an approved accounting packet.
+
+For a period, compare `decision.activation_id` and `decision.activation_version` with `activation.id` and `activation.version` from [GetServiceActivation](service-activation.md#getserviceactivation). The activation can change after the review opens. Submit the decision's own ID, version and token when voting.
 
 In the [workspace](../workspace.md), use **Review history** to compare revisions. A permitted download returns a JSON attachment scoped to the site, delivery, decision, version and purpose. A stale link requires a fresh read. Permission can be withdrawn for subsequent downloads. Recipients remain responsible for copies already taken.
 
@@ -72,3 +76,5 @@ In the [workspace](../workspace.md), use **Review history** to compare revisions
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Supply `site_id`, `decision_id` and an optional `page`. Use the [standard page controls](../reference.md) with a default and maximum of 12 snapshots. The server rejects malformed controls with 400 before applying this limit. `events` lists immutable snapshots newest first. Each snapshot is projected again for the current audience. History contains no reusable review token, editable action or authorized export. Operator names and private supplier or accounting details stay out of the customer projection. A private action leaves the revision number in the sequence and hides its name from the customer.
+
+Each period snapshot retains the original `decision.activation_id` and `decision.activation_version` even after the assignment ends. [Activation history](service-activation.md#listserviceactivationhistory) remains a separate staff read.
