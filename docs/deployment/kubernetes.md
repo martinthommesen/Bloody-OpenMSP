@@ -80,11 +80,11 @@ Retain a redacted record of revision, digest, node and runtime versions, policy 
 
 ## Verify the layout offline
 
-From the checkout root, enter the contributor package. Run the [manifest tests](../../.agents/skills/guide-setup/kubernetes_test.blood) and [state model](../../.agents/skills/guide-setup/kubernetes_model.blood).
+From the checkout root, enter the contributor package. Run the [manifest tests and state model](../../.agents/skills/guide-setup/kubernetes_test.blood).
 
 ```sh
 cd .agents/skills
-blood test guide-setup/kubernetes_test.blood guide-setup/kubernetes_model.blood --engine native
+blood test guide-setup/kubernetes_test.blood --engine native
 ```
 
 Require no skips or refusals and an exhaustive `Proved` verdict for `RuntimeJob` with **14 states and 40 transitions**. The model checks two valid and twelve invalid argument lists against the full Job layout. From the first digest it can select every input. Each other input can repeat or recover to the first digest. The generated check uses 64 trials and seed 6591. Keep any replay token. Tests also exercise rejected extra arguments, output failure, retry and the three setup manifests. These checks do not execute the image or test a cluster, CPU, admission, network or storage behavior.
