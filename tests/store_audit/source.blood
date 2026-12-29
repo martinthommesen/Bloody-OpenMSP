@@ -1,0 +1,194 @@
+namespace openmsp
+
+priv fn source_probe(path: str,secret: str,expected: str) -> StoreInspection
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let source = open_verified_source(path,secret,expected)?
+    defer close_verified_source(move source)
+    source.report.clone()
+}
+
+test "a logical source requires an existing database and its independently retained checkpoint" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("verified-source")?
+        defer dir.close_quiet()
+        let path = dir.join("snapshot.db")?
+        assert (try source_probe(path,STORE_TEST_KEY,digest("expected"))) is .Err(e) && e.status == 404
+        assert !store_exists(path)?
+        let s = cutover_fixture(path)?
+        let request = field("idempotency_key","first")
+        let idle = test_owner(s,.SealMerkleAnchor,request)?
+        let first = inspect_store(path,s.secret,"")?
+        for bad in ["","short",std.text.repeat("F",64)] {
+            assert (try source_probe(path,s.secret,bad)) is .Err(e) && e.status == 400
+        }
+        assert (try source_probe(path,OTHER_TEST_KEY,first.snapshot_id)) is .Err(e) && e.status == 409
+        assert source_probe(path,s.secret,first.snapshot_id)? == first
+        let _ = test_owner(s,.SealMerkleAnchor,field("idempotency_key","second"))?
+        let current = inspect_store(path,s.secret,"")?
+        let bytes = std.sys.Fs.read(path)?
+        assert first.journal_entries == current.journal_entries && current.receipts == 2
+        assert (try source_probe(path,s.secret,first.snapshot_id)) is .Err(e) && e.status == 409
+        assert test_owner(s,.SealMerkleAnchor,request)?.ordered() == idle.ordered()
+        assert source_probe(path,s.secret,current.snapshot_id)? == current
+        assert std.sys.Fs.read(path)? == bytes
+    }
+}
+
+priv fn source_receipt_count(mut source: VerifiedSource) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let directory = next_source_partition(mut source)? ?? fail missing("provider")
+    let company = next_source_partition(mut source)? ?? fail missing("company")
+    if directory.owner != "_provider" || company.owner != "acme" || next_source_partition(mut source)?.is_some() {
+        fail conflict("unexpected source inventory")
+    }
+    company.data.receipts.len()
+}
+
+test "a reordered walk fails at completion even though each stored owner is valid" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-seals")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("snapshot.db")?)?
+        let _ = test_owner(s,.SealMerkleAnchor,field("idempotency_key","first"))?
+        let expected = inspect_store(s.path,s.secret,"")?
+        assert expected.partitions == 2 && expected.receipts == 1
+        {
+            let source = open_verified_source(s.path,s.secret,expected.snapshot_id)?
+            defer close_verified_source(move source)
+            source.owners[0] = "acme"
+            source.owners[1] = "_provider"
+            let company = next_source_partition(mut source)? ?? fail missing("company")
+            let provider = next_source_partition(mut source)? ?? fail missing("provider")
+            assert company.owner == "acme" && provider.owner == "_provider"
+            assert (try next_source_partition(mut source)) is .Err(e) && e.status == 409
+            assert (try next_source_partition(mut source)) is .Err(e) && e.status == 409
+        }
+        let retry = open_verified_source(s.path,s.secret,expected.snapshot_id)?
+        defer close_verified_source(move retry)
+        assert source_receipt_count(mut retry)? == 1
+    }
+}
+
+test "the verified read keeps its original receipt pages through the final owner" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-pin")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("snapshot.db")?)?
+        let t = trial_tx()
+        let _ = commit_test(mut t,.SealMerkleAnchor,field("idempotency_key","first"))?
+        flush_segment_fixture(s.path,t.data)?
+        let old = inspect_store(s.path,s.secret,"")?
+        let _ = commit_test(mut t,.SealMerkleAnchor,field("idempotency_key","second"))?
+        if std.os.windows() {
+            {
+                let source = open_verified_source(s.path,s.secret,old.snapshot_id)?
+                defer close_verified_source(move source)
+                let blocked = try { flush_segment_fixture(s.path,t.data)?; false } catch {
+                    bsqlite.Error.Busy => true
+                    _ => false
+                }
+                assert blocked
+                assert source_receipt_count(mut source)? == 1
+            }
+            flush_segment_fixture(s.path,t.data)?
+        } else {
+            let writer = bsqlite.Database.open_rw(s.path)?
+            defer bsqlite.Database.close(move writer)
+            let _ = writer.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0")?
+            let source = open_verified_source(s.path,s.secret,old.snapshot_id)?
+            defer close_verified_source(move source)
+            let _ = writer.exec("BEGIN IMMEDIATE")?
+            write_partition(mut writer,s.secret,"acme",t.data)?
+            let _ = writer.exec("COMMIT")?
+            assert source_receipt_count(mut source)? == 1
+        }
+        assert (try source_probe(s.path,s.secret,old.snapshot_id)) is .Err(e) && e.status == 409
+        let current = inspect_store(s.path,s.secret,"")?
+        let fresh = open_verified_source(s.path,s.secret,current.snapshot_id)?
+        defer close_verified_source(move fresh)
+        assert source_receipt_count(mut fresh)? == 2
+    }
+}
+
+test "a verified walk keeps source order, suspended owners, archived deletions and replayable receipts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("source-order")?
+        defer dir.close_quiet()
+        let s = cutover_fixture(dir.join("snapshot.db")?)?
+        let owner = Principal { actor:"operator",tenant:"*",role:.Owner }
+        let create = field("slug","3pl")
+        create.set("display_name","Depot")
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,create)?
+        let idle = field("tenant_id","3pl")
+        idle.set("idempotency_key","idle")
+        let _ = run_command(s.path,s.secret,owner,.SealMerkleAnchor,idle)?
+        let work = cutover_ticket(s)?
+        let pause = field("tenant_id","west")
+        pause.number("expected_version",1)
+        pause.set("status","SUSPENDED")
+        let _ = run_command(s.path,s.secret,owner,.UpdateTenant,pause)?
+
+        let t = trial_tx()
+        let id = "former-responder"
+        let profile = hide(t,id,field("display_name","Former responder"))?
+        let _ = t.save("subject",id,profile)
+        let _ = t.save("user",id,field("active",true))
+        t.delete("user",id)?
+        let _ = t.save("gauge","room/7",field("celsius",4u64))
+        fill_journal(mut t,JOURNAL_SEGMENT_SIZE+1)
+        flush_segment_fixture(s.path,t.data)?
+        let (a,b) = two_in_one_page()?
+        let saved = test_owner(s,.CreateWorkItem,repeated_ticket(a))?
+        let _ = test_owner(s,.CreateWorkItem,repeated_ticket(b))?
+        let original = reopen_segment_fixture(s.path,.Complete)?
+        let report = inspect_store(s.path,s.secret,"")?
+        assert report.partitions == 4 && report.journal_segments == 1 && report.receipts == 4
+        let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+        defer close_verified_source(move source)
+        let owners = ["3pl","_provider","acme","west"]
+        for ordinal in 0..owners.len() {
+            let item = next_source_partition(mut source)? ?? fail missing("source partition")
+            assert item.ordinal == ordinal && item.owner == owners[ordinal]
+            assert item.data.receipt_pages.is_empty() && item.data.archived.count == 0
+            match item.owner {
+                "3pl" => {
+                    assert item.data.receipts.len() == 1 && item.data.sequence() == 0 && item.data.rows.is_empty()
+                }
+                "_provider" => {
+                    assert item.data.has("tenant","north") && item.data.get("tenant","west")?.text("status") == "SUSPENDED"
+                    t.directory = move item.data
+                }
+                "acme" => {
+                    assert std.json.encode(item.data.rows) == std.json.encode(original.rows)
+                    assert std.json.encode(item.data.journal) == std.json.encode(original.journal)
+                    assert item.data.receipts.len() == 2 && original.receipt_pages.len() == 1
+                    t.data = move item.data
+                    assert !available(t,id) && available(t,"manual")
+                    t.who = owner.clone()
+                    let q = repeated_ticket(a)
+                    q.set("tenant_id","acme")
+                    let before = std.json.encode(t.data)
+                    assert commit_test(mut t,.CreateWorkItem,q)?.ordered() == saved.ordered()
+                    q.set("title","Changed input")
+                    assert refused_command(mut t,.CreateWorkItem,q,409)
+                    assert std.json.encode(t.data) == before
+                }
+                _ => {
+                    let ticket = work.child("work_item")
+                    assert item.data.get("work_item",ticket.require("id")?)?.ordered() == ticket.ordered()
+                }
+            }
+        }
+        assert next_source_partition(mut source)?.is_none() && next_source_partition(mut source)?.is_none()
+    }
+}
+
+test "a duplicate receipt never replaces a reply already collected from the source" (seed: u64,mut draw: std.Tape) {
+    let data = Partition {}
+    let key = digest("request-${draw.pick(1024)}")
+    let page = Map.new<str,Receipt>()
+    data.receipts.insert(key.clone(),Receipt { fingerprint:digest("original"),result:field("index",1u64) })
+    page.insert(key,Receipt { fingerprint:digest("other"),result:field("index",2u64) })
+    let before = std.json.encode(data)
+    assert (try merge_source_page(mut data,move page)) is .Err(e) && e.status == 409
+    assert std.json.encode(data) == before
+}

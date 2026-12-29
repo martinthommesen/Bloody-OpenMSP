@@ -1,0 +1,90 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CutoverModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CutoverState {
+    priv seals: u64 = 0
+    priv ticket: bool = false
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CutoverAction { FreshKey, Replay, ChangedInput, Unkeyed, Ticket }
+
+impl verify.Named<CutoverAction> for CutoverModel {
+    fn action_name(_m: Self,a: CutoverAction) -> str { std.text.show(a) }
+}
+
+/// Rebuild each starting state through commands. Compare checkpoints only
+/// within one store, since each fresh installation seals its own data.
+priv fn cutover_step(s: CutoverState,a: CutoverAction) -> CutoverState
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let server = cutover_fixture("/cutover/source.db")?
+    for i in 0..s.seals {
+        let _ = test_owner(server,.SealMerkleAnchor,field("idempotency_key","seal-$i"))?
+    }
+    if s.ticket { let _ = cutover_ticket(server)? }
+    let before = inspect_store(server.path,server.secret,"")?
+    let next = s
+    match a {
+        .Ticket => {
+            let _ = cutover_ticket(server)?
+            next.ticket = true
+        }
+        .ChangedInput => {
+            let q = field("idempotency_key","seal-0")
+            q.number("max_batch_entries",1)
+            let result = try test_owner(server,.SealMerkleAnchor,q)
+            if !(result is .Err(e) && e.status == 409) { fail conflict("Expected a key conflict.") }
+        }
+        .FreshKey | .Replay | .Unkeyed => {
+            let q = Doc {}
+            if a == .FreshKey { q.set("idempotency_key","seal-${s.seals}") }
+            if a == .Replay { q.set("idempotency_key","seal-0") }
+            let reply = test_owner(server,.SealMerkleAnchor,q)?
+            if !reply.read<bool>("no_unanchored_entries")? || reply.child("consistency").read<u64>("jetstream_seq")? != 0 {
+                fail conflict("An idle seal changed the company journal.")
+            }
+            if a == .FreshKey { next.seals += 1 }
+        }
+    }
+    let after = inspect_store(server.path,server.secret,"")?
+    let work: u64 = if next.ticket { 1 } else { 0 }
+    let partitions: u64 = if next.seals > 0 { 2 } else { 1 }
+    if after.partitions != partitions+work || after.receipts != next.seals+work ||
+        after.rows != 3+work || after.journal_entries != 3+work { fail conflict("Unexpected store contents.") }
+    if next == s && after != before { fail conflict("An idle operation changed the checkpoint.") }
+    if next != s && after.snapshot_id == before.snapshot_id { fail conflict("A new receipt reused the checkpoint.") }
+    next
+}
+
+impl verify.Model<CutoverState,CutoverAction> for CutoverModel {
+    fn init(_m: Self,mut out: Vec<CutoverState>) { out.push(CutoverState {}) }
+    fn actions(_m: Self,s: CutoverState,mut out: Vec<CutoverAction>) {
+        out.push(.Unkeyed)
+        out.push(.Ticket)
+        if s.seals < 2 { out.push(.FreshKey) }
+        if s.seals > 0 {
+            out.push(.Replay)
+            out.push(.ChangedInput)
+        }
+    }
+    fn step(_m: Self,s: CutoverState,a: CutoverAction) -> Option<CutoverState> {
+        let next = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            cutover_step(s,a) ?? CutoverState { broken:true }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CutoverState,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("Cutover",.Custom("checkpoint mismatch"))) }
+    }
+}
+
+test "model: a v25 checkpoint changes only for a fresh receipt or a new ticket" {
+    let model = verify.spec<CutoverModel,CutoverState,CutoverAction>(CutoverModel {})
+    let run = model.try_explore(.{ name:"Cutover",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 6 && run.space.generated_edges() == 24
+}
