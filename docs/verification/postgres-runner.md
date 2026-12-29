@@ -10,6 +10,8 @@ cd ../..
 
 ## Exercise the private database
 
+Use this procedure for alarm commands. To recover an interrupted import and check a later acknowledgement through restart and restore, run the [stream exercise](stream-runner.md) separately. It uses a different fixture and readback test.
+
 Use an unprivileged Linux x86-64 account, a trusted checkout and matching PostgreSQL 17 or 18 server, client and [libpq](postgres.md) installations. Keep credentials and customer data out of the environment. Use only the synthetic fixture. PostgreSQL warns that [restoring a dump can execute code chosen by the source administrator](https://www.postgresql.org/docs/18/app-pgrestore.html). The [runner](../../.agents/skills/guide-setup/try_postgres.blood) accepts no archive, data directory, connection string or extra database flags.
 
 Check your account with `/usr/bin/id -un`. The runner requires that exact username. Use 1 to 63 ASCII characters starting with a letter or underscore. Later characters can also be digits or hyphens. The runner rejects `root`, `openmsp` and names starting with `pg_`. If your name falls outside these rules, run the comparison under a different unprivileged account.

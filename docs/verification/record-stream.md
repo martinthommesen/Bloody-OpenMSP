@@ -23,6 +23,8 @@ These checks use typed outcomes and simulated output. They exclude server execut
 
 ## Live interruption exercise
 
+Use the steps below to inspect a private database yourself. For a separate run that also restarts PostgreSQL and restores a logical backup, use the [stream runner](stream-runner.md). Each run needs its own empty target.
+
 [Start a fresh private cluster](stage-lab.md) on Linux x86-64. Use a new, empty qualification database for this test alone. Stay in that shell with the matching PostgreSQL library. Do not supply a store key. Run only the named test with its three settings.
 
 ```sh
@@ -34,7 +36,9 @@ These checks use typed outcomes and simulated output. They exclude server execut
 )
 ```
 
-Require exit 0, `PostgreSQL stream recovery verified.` and one executed and passed test with no cached result, skip or refusal. A timeout leaves the trial unconfirmed. Without `OPENMSP_TEST_STREAM=1`, the ordinary suite checks the configuration parser only. An invalid setting must fail. The [admission model](record-read-cycles.md) checks which fixture each accepted mode selects. The [environment test](../../tests/postgres/stage_resume.blood) checks that a stream profile excludes the alarm fixture and a fresh alarm profile excludes the stream fixture.
+Require exit 0, `PostgreSQL stream recovery verified.` and one executed and passed test with no cached result, skip or refusal. Retain the two lines beginning `PostgreSQL return`. Use `inventory` for the [owner check](return-inventory.md) and `records` to [compare the stored contents](return-records.md). A timeout leaves the trial unconfirmed.
+
+With the profile unset, this test checks the configuration parser only. An invalid setting must fail. The [admission model](record-read-cycles.md) checks which fixture each accepted mode selects. The [environment test](../../tests/postgres/stage_resume.blood) checks that a stream profile excludes the alarm fixture and a fresh alarm profile excludes the stream fixture.
 
 The [live test](../../tests/postgres/stage_resume.blood) rejects an unsupported subscription in the last company before any commit. A second source has five scopes, including a numeric company and a company known only to the directory. A stopped writer simulates lost replies. Fresh sessions [compare the target](../../tests/postgres/stage_resume/inventory.blood) and check that a partial transfer refuses both commands and an atomic retry. A complete transfer must reconcile without changes. A later write that only saves a reply must block another transfer.
 

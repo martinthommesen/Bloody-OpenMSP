@@ -51,6 +51,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Stage a test copy](verification/stage-cli.md) | Run the command against a private cluster and verify its inputs. |
 | [Transfer completion](verification/record-completion.md) | Reject commands on an incomplete copy and reconcile each owner before reuse. |
 | [Resume an import](verification/stage-stream.md) | Save each confirmed position, recover after lost output and [test interrupted transfers](verification/record-stream.md). |
+| [Restore after a late receipt](verification/stream-runner.md) | Compare [records and memberships](verification/return-records.md) before and after reopening and restoring five scopes, including the provider. |
 | [Staging receipt](verification/record-stage.md) | Check the result after a retry or lost response. |
 | [Compare a completed transfer](verification/verify-stage.md) | Read the isolated target without installing anything. [Check every scope as the owner](verification/stage-owner.md) against the same transfer fingerprint. |
 | [Rehearse a failed handoff](verification/stage-fence.md) | Block a late write and reopen the original only after checking both copies and shutting down the target. |
