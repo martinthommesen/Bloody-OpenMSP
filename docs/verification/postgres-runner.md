@@ -12,6 +12,8 @@ cd ../..
 
 Use an unprivileged Linux x86-64 account, a trusted checkout and matching PostgreSQL 17 or 18 server, client and [libpq](postgres.md) installations. Keep credentials and customer data out of the environment. Use only the synthetic fixture. PostgreSQL warns that [restoring a dump can execute code chosen by the source administrator](https://www.postgresql.org/docs/18/app-pgrestore.html). The [runner](../../.agents/skills/guide-setup/try_postgres.blood) accepts no archive, data directory, connection string or extra database flags.
 
+Check your account with `/usr/bin/id -un`. The runner requires that exact username. Use 1 to 63 ASCII characters starting with a letter or underscore. Later characters can also be digits or hyphens. The runner rejects `root`, `openmsp` and names starting with `pg_`. If your name falls outside these rules, run the comparison under a different unprivileged account.
+
 Supply an absolute directory containing `initdb`, `postgres`, `psql`, `pg_dump` and `pg_restore`, followed by your OS username. Configure your runtime and linker paths for the source libpq. To exercise both clusters with a Debian installation of PostgreSQL 17, run this from the checkout root.
 
 ```sh
