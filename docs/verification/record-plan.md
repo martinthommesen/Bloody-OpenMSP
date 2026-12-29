@@ -37,7 +37,7 @@ On success require exit 0, `private_peer`, `empty_store`, `one_visible` and `sep
 
 ## Compare the eight plans
 
-Each tenant has 30,000 alarm records and 30,000 members. Both use the same row IDs, positions and selection ID. Every payload is 2,156 bytes of compressible text. The fixture leaves planner statistics untouched between insertion and measurement.
+Each tenant has 30,000 alarm records and 30,000 members. Both use the same row IDs, positions and selection ID. Every payload is 2,156 bytes of compressible text. The fixture leaves planner statistics untouched between insertion and measurement. The first seven plans leave the directory unset to isolate the effect of setting it in plan 8.
 
 | Plans | Lookup | Zero-based positions |
 | --- | --- | --- |
@@ -49,6 +49,10 @@ Each tenant has 30,000 alarm records and 30,000 members. Both use the same row I
 
 Require 25 output rows in each plan. Inspect the membership range, record index condition, actual rows **per loop**, loop count, rows discarded by the join and buffer hits and reads. Look for a lookup by tenant, family and row ID that returns one record per member even on the final page. Keep all plans, execution times, server settings and the checkout revision together. An unexpected scan warrants investigation even if the elapsed time is short.
 
-Two runs per server on fresh Linux clusters returned 25 rows for each of the eight plans. PostgreSQL 18.7 discarded 749,675 candidates on each plain-join tail run. PostgreSQL 17.12 already used the full record key. Both versions read one record per member with the correlated lookup, including the directory case. Independent counts before and after the rollback found all three tables empty. Plan choices can change with schema, statistics and server settings. The first seven plans leave the directory unset to isolate that comparison.
+## Earlier results
+
+These results date from `record-qualification/4`, before the addition of `work.transfer_progress`. Independent counts before and after rollback found all three tables in that schema empty. Use the [four counts](#start-with-an-empty-database) for the current schema.
+
+Two runs per server on fresh Linux clusters returned 25 rows for each of the eight plans. PostgreSQL 18.7 discarded 749,675 candidates on each plain-join tail run. PostgreSQL 17.12 already used the full record key. Both versions read one record per member with the correlated lookup, including the directory case. Plan choices can change with schema, statistics and server settings.
 
 Use the [membership](record-members.md) and [scope](record-scope.md) checks for the Blood invariants. Their models exclude SQL execution. This exercise skips envelope authentication, large-record fallback and command authorization. Use the [paired command comparison](record-measure.md) for application timings.
