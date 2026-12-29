@@ -59,7 +59,11 @@ Returns a page of current `nodes`. Supply `sid_layer`, `subtype` or both. Each n
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Pass `root_sid_uri` and an optional `max_depth`. Zero or omitted means three hops. The service caps traversal at eight. Returns `nodes` and `edges` reached in either direction. If a node's attributes make the graph exceed the JSON nesting limit, the whole read fails with 400.
+Pass `root_sid_uri` to list the `nodes` and `edges` reachable in either direction. If the root does not resolve to a current node, both lists are empty.
+
+Omit `max_depth` or send zero for three hops. To choose a different limit, send an unsigned 64-bit JSON integer. The server stops after eight hops even if you request more. Quoted numbers, `null`, negative values, fractions, exponent notation and integers too large for 64 bits return 400.
+
+If a node's attributes make the graph exceed the JSON nesting limit, the whole read fails with 400.
 
 ## GetBlastRadius
 
