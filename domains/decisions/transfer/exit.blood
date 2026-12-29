@@ -1,0 +1,157 @@
+namespace openmsp
+
+/// A finance review may advance the current change version without
+/// replacing the signed line. Resolve the exact signed revision and
+/// separately verify that it is still the current operational mapping.
+priv fn exit_source(t: Tx,scope: DecisionScope,plan: ExitPlan) -> PortableService fails { Fault } {
+    let source = service_decision_at(t,scope.site_id,plan.change_id,plan.signed_version)?
+    if source.kind != .Change || source.scope != scope { fail denied() }
+    let signed = decision_payload<ChangeLine>(source.body)?
+    if signed.signed_version != plan.signed_version { fail conflict("Use the buyer sign-off revision.") }
+    let current = service_decision(t,scope.site_id,plan.change_id)?
+    if current.kind != .Change || current.scope != source.scope { fail denied() }
+    let line = decision_payload<ChangeLine>(current.body)?
+    active_transfer(t,current,line)?
+    let buyer = line.signoff ?? fail conflict("Choose a customer-signed line.")
+    if plan.alternate == buyer.person.actor || plan.reviewer == buyer.person.actor { fail denied() }
+    let portable = portable_service(source,signed)?
+    if portable_service(current,line)? != portable { fail conflict("Review the changed portable record.") }
+    if plan.alternate == line.mapping.incoming_owner || plan.reviewer == line.mapping.incoming_owner ||
+        plan.alternate == plan.reviewer || !transfer_staffed(t,transfer_team(t,scope)?,plan.alternate) ||
+        !available(t,plan.reviewer) { fail denied() }
+    portable
+}
+
+priv fn plan_exit(t: Tx,mut record: ServiceDecision,input: Doc) -> ExitExercise fails { Fault } {
+    let plan = decision_payload<ExitPlan>(input)?
+    transfer_reference(plan.plan_ref)?
+    let _ = inventory_label(plan.alternate)?
+    let _ = inventory_label(plan.reviewer)?
+    if plan.alternate == t.who.actor || plan.reviewer == t.who.actor { fail denied() }
+    let until = exact_second(plan.permission_until)?
+    if until <= t.now || plan.objective_secs == 0 || plan.objective_secs >= until-t.now ||
+        (record.scope.ends_at != 0 && until > record.scope.ends_at) {
+        fail invalid("Fit the exercise objective inside the permission and service term.")
+    }
+    let portable = exit_source(t,record.scope,plan)?
+    record.identity = encode_parts([plan.change_id.clone(),plan.plan_ref.clone()])
+    let references: Vec<str> = [portable.evidence_reference.clone()]
+    ExitExercise { plan,portable,references }
+}
+
+priv fn active_exit(t: Tx,record: ServiceDecision,exercise: ExitExercise) fails { Fault } {
+    if t.now >= exact_second(exercise.plan.permission_until)? ||
+        exit_source(t,record.scope,exercise.plan)? != exercise.portable {
+        fail conflict("Renew the exercise permission or review the changed source.")
+    }
+    if exercise.phase != .Proposed { let _ = current_transfer_consent(t,record.scope,exercise.authorization)? }
+}
+
+priv fn authorize_exit(t: Tx,record: ServiceDecision,mut exercise: ExitExercise,input: Doc) fails { Fault } {
+    let vote = decision_payload<TransferAuthorization>(input)?
+    let consent = transfer_sign(t,record,input,[exercise.plan.alternate.clone(),exercise.plan.reviewer.clone()],
+        exercise.references)?
+    let action: ExitAction = if vote.decision == .Authorize { .Authorize } else { .Decline }
+    move_exit(mut exercise,action)?
+    exercise.references.push(consent.reference.clone())
+    exercise.authorization = .Some(consent)
+}
+
+priv fn begin_exit(t: Tx,mut exercise: ExitExercise,input: Doc) fails { Fault } {
+    let start = decision_payload<BeginExit>(input)?
+    if t.who.actor != exercise.plan.alternate { fail denied() }
+    if start.plan_ref != exercise.plan.plan_ref { fail conflict("Use the approved plan.") }
+    move_exit(mut exercise,.Start)?
+    exercise.started = t.now
+    exercise.attempt = std.u64.checked_add(exercise.attempt,1) ?? fail conflict("Exercise attempt limit reached.")
+}
+
+priv fn reconstruct_exit(t: Tx,mut exercise: ExitExercise,input: Doc) fails { Fault } {
+    if t.who.actor != exercise.plan.alternate { fail denied() }
+    move_exit(mut exercise,.Submit)?
+    let answers = decision_payload<Reconstruction>(input)?
+    independent_reference(answers.test_reference,exercise.references)?
+    for answer in [answers.service_id.clone(),answers.dependency_count.clone(),answers.duty.clone(),
+        answers.target_secs.clone(),answers.open_count.clone(),answers.next_due_at.clone(),
+        answers.evidence_reference.clone(),answers.escalation_role.clone()] {
+        if !answer.is_empty() { let _ = inventory_label(answer)? }
+    }
+    for duty in answers.open_duties { transfer_reference(duty)? }
+    let rehearsed = Set.new<ExitStep>()
+    for step in answers.rehearsed {
+        if !rehearsed.insert(step) { fail invalid("List each rehearsed step once.") }
+    }
+    if t.now < exercise.started { fail conflict("Exercise time cannot move backwards.") }
+    let elapsed_secs = t.now-exercise.started
+    let checks: Vec<ExitCheck> = []
+    for step in ExitStep.values() {
+        checks.push(ExitCheck { step,result:exercise_check(exercise.portable,answers,step)? })
+    }
+    exercise.references.push(answers.test_reference.clone())
+    exercise.outcome = .Some(ExitAttempt { answers,checks,elapsed_secs,timely:elapsed_secs <= exercise.plan.objective_secs })
+}
+
+priv fn review_exit(t: Tx,record: ServiceDecision,mut exercise: ExitExercise,input: Doc) fails { Fault } {
+    if t.who.actor != exercise.plan.reviewer { fail denied() }
+    let review = decision_payload<ExitReview>(input)?
+    let note = asset_note(input)?
+    independent_reference(note.reference,exercise.references)?
+    match review.decision {
+        .Accept => {
+            if !review.corrective_action.is_empty() || !review.owner.is_empty() || !review.due_at.is_empty() {
+                fail invalid("Choose a retest to assign a corrective action.")
+            }
+            move_exit(mut exercise,.Accept)?
+        }
+        .Retest => {
+            move_exit(mut exercise,.RequireRetest)?
+            let _ = asset_evidence_text(input,"corrective_action")?
+            let due = exact_second(review.due_at)?
+            if review.owner == t.who.actor || !transfer_staffed(t,transfer_team(t,record.scope)?,review.owner) ||
+                due <= t.now || due >= exact_second(exercise.plan.permission_until)? {
+                fail invalid("Name an available responder and a due date within the exercise permission.")
+            }
+        }
+    }
+    exercise.reviewed = t.now
+    exercise.references.push(note.reference)
+    exercise.review = .Some(review)
+}
+
+priv fn correct_exit(t: Tx,record: ServiceDecision,mut exercise: ExitExercise,input: Doc) fails { Fault } {
+    move_exit(mut exercise,.Correct)?
+    let review = exercise.review ?? fail conflict("Review the gaps first.")
+    if review.owner != t.who.actor || !transfer_staffed(t,transfer_team(t,record.scope)?,t.who.actor) { fail denied() }
+    let correction = decision_payload<ExitCorrection>(input)?
+    let note = asset_note(input)?
+    independent_reference(note.reference,exercise.references)?
+    exercise.references.push(note.reference)
+    exercise.correction = .Some(correction)
+    // The shared revision ledger retains the previous timing, checks
+    // and assigned gaps. A retry requires its own start and fresh proof.
+    exercise.started = 0
+    exercise.reviewed = 0
+    exercise.review = .None
+    exercise.outcome = .None
+}
+
+priv fn edit_exit(t: Tx,mut record: ServiceDecision,input: Doc) fails { Fault } {
+    let exercise = if record.version == 0 {
+        if t.op != .PlanServiceExit { fail denied() }
+        plan_exit(t,mut record,input)?
+    } else {
+        let previous = decision_payload<ExitExercise>(record.body)?
+        active_exit(t,record,previous)?
+        match t.op {
+            .AuthorizeServiceExit => authorize_exit(t,record,mut previous,input)?
+            .StartServiceExit => begin_exit(t,mut previous,input)?
+            .ReconstructServiceExit => reconstruct_exit(t,mut previous,input)?
+            .ReviewServiceExit => review_exit(t,record,mut previous,input)?
+            .RetestServiceExit => correct_exit(t,record,mut previous,input)?
+            _ => fail denied()
+        }
+        previous
+    }
+    record.status = upper_name(exercise.phase)
+    record.body = parse(std.json.encode(exercise))?
+}

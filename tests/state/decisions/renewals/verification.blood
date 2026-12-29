@@ -1,0 +1,140 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RenewalEvidenceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RenewalSignal { Match, NoObservation, Early, WrongCharge, ExpiredApproval, ChangedPurchase }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RenewalReplyCase { Received, Lost, Refused }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RenewalEvidenceCase {
+    priv signal: RenewalSignal = .Match
+    priv reply: RenewalReplyCase = .Received
+    priv executor: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RenewalEvidenceStep { AsExecutor, Signal(RenewalSignal), Reply(RenewalReplyCase) }
+
+impl verify.Named<RenewalEvidenceStep> for RenewalEvidenceModel {
+    fn action_name(_m: Self,a: RenewalEvidenceStep) -> str { std.text.show(a) }
+}
+
+priv fn renewal_evidence_scenario(s: RenewalEvidenceCase) -> bool fails { Fault } {
+    let t = agreement_tx()
+    let d = decision_fixture(mut t)?
+    let at = t.now
+    let id = renewal_open(mut t,d,renewal_offer(t,d))?
+    renewal_plan(mut t,d,id)?
+    if s.signal == .ExpiredApproval {
+        t.now = at+20
+        let repeat = decision_open(mut t,.ProposeSupplierRenewal,d,renewal_offer(t,d,2))?
+        if !commerce_rejection(mut t,"ProposeSupplierRenewal",repeat,409) { return false }
+    }
+    let reply = match s.reply { .Received => "ACKNOWLEDGED", .Lost => "UNCERTAIN", .Refused => "REFUSED" }
+    let receipt = decision_request(mut t,d.site,id,renewal_report(reply))?
+    let accepted = scoped_call(mut t,"RecordRenewalReceipt",receipt)?
+    let stored = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(stored) ?? return false
+    if scoped_call(mut t,"RecordRenewalReceipt",receipt)?.ordered() != accepted.ordered() ||
+        std.json.encode(t.data) != stored { return false }
+    let pending = decision_get(mut t,d.site,id)?
+    let eligible = s.signal != .ExpiredApproval
+    if pending.child("details").child("receipt").flag("eligible") != eligible { return false }
+    if (pending.text("status") == "RECEIPT_RECORDED") != (eligible && s.reply == .Received) { return false }
+    t.now = at+30
+    if s.signal == .ChangedPurchase { change_activation_subscription(mut t,d.activation,.Resized)? }
+    if !s.executor { t.who = Principal { role:.Operator,actor:"other",tenant:"acme" } }
+    let observation = renewal_observation(t,d)
+    match s.signal {
+        .Match | .ExpiredApproval | .ChangedPurchase => {}
+        .Early => observation.set("observed_at",stamp(t.now-1))
+        .NoObservation => {
+            observation.remove("state")
+            observation.remove("first_charge")
+        }
+        .WrongCharge => {
+            let bill = observation.child("first_charge")
+            bill.number("amount_minor",117001)
+            observation.put("first_charge",bill)
+        }
+    }
+    let q = decision_request(mut t,d.site,id,observation)?
+    if s.executor { return commerce_rejection(mut t,"VerifySupplierRenewal",q,403) }
+    let _ = scoped_call(mut t,"VerifySupplierRenewal",q)?
+    let view = decision_get(mut t,d.site,id)?
+    let verification = view.child("details").child("verification")
+    let established = s.signal == .Match && s.reply != .Refused
+    if view.text("status") != (if established { "VERIFIED" } else { "RECONCILE" }) { return false }
+    if established {
+        let contradictory = decision_open(mut t,.ProposeSupplierRenewal,d,renewal_offer(t,d,2))?
+        if !commerce_rejection(mut t,"ProposeSupplierRenewal",contradictory,409) { return false }
+    }
+    let matched = s.signal is .Match | .WrongCharge
+    if verification.text("effective_state") != (if matched { "MATCHED" } else { "UNKNOWN" }) { return false }
+    let report = renewals_report(supplier_view(t),.Renewal,view,decision_audience(t,d.site)?)?.into_str()
+    if report.contains("Finalized charge") != matched ||
+        report.contains("Reported charge") != (!matched && s.signal != .NoObservation) { return false }
+    let receipt_line = try renewal_unique_line(t,"another",d.supplier,"receipt/62")
+    let statement = try renewal_unique_line(t,"another",d.supplier,"statement/50")
+    if receipt_line.is_ok() || statement.is_ok() == matched { return false }
+    if (statement is .Err(e) && e.status != 409) || (receipt_line is .Err(e) && e.status != 409) { return false }
+    renewal_unique_line(t,id,d.supplier,"statement/50")?
+    renewal_unique_line(t,"another","another-supplier","statement/50")?
+    if s.signal == .Early {
+        if verification.text("first_charge_state") != "UNKNOWN" { return false }
+        let current = renewal_observation(t,d,2)
+        let bill = current.child("first_charge")
+        bill.set("reference","statement/actual")
+        bill.number("version",1)
+        current.put("first_charge",bill)
+        let result = renewal_submit(mut t,d,id,"VerifySupplierRenewal",current)?
+        if result.text("status") != (if s.reply == .Refused { "RECONCILE" } else { "VERIFIED" }) { return false }
+    }
+    if s.signal == .WrongCharge {
+        let unknown = renewal_observation(t,d,2)
+        unknown.remove("first_charge")
+        let _ = renewal_submit(mut t,d,id,"VerifySupplierRenewal",unknown)?
+        if (try renewal_unique_line(t,"another",d.supplier,"statement/50")).is_ok() { return false }
+        let revised = renewal_observation(t,d,3)
+        let bill = revised.child("first_charge")
+        bill.number("version",1)
+        revised.put("first_charge",bill)
+        let inconsistent = decision_request(mut t,d.site,id,revised)?
+        if !commerce_rejection(mut t,"VerifySupplierRenewal",inconsistent,409) { return false }
+    }
+    let duplicate = decision_request(mut t,d.site,id,renewal_report(reply))?
+    commerce_rejection(mut t,"RecordRenewalReceipt",duplicate,409) && t.all("subscription_charge").is_empty()
+}
+
+impl verify.Model<RenewalEvidenceCase,RenewalEvidenceStep> for RenewalEvidenceModel {
+    fn init(_m: Self,mut out: Vec<RenewalEvidenceCase>) { out.push(RenewalEvidenceCase {}) }
+    fn actions(_m: Self,_s: RenewalEvidenceCase,mut out: Vec<RenewalEvidenceStep>) {
+        out.push(.AsExecutor)
+        for signal in RenewalSignal.values() { out.push(.Signal(signal)) }
+        for reply in RenewalReplyCase.values() { out.push(.Reply(reply)) }
+    }
+    fn step(_m: Self,s: RenewalEvidenceCase,a: RenewalEvidenceStep) -> Option<RenewalEvidenceCase> {
+        let next = s
+        match a {
+            .AsExecutor => next.executor = !s.executor
+            .Signal(value) => next.signal = value
+            .Reply(value) => next.reply = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RenewalEvidenceCase,mut broken: Vec<verify.FailureId>) {
+        let ok = renewal_evidence_scenario(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("RenewalEvidence",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an exact retry preserves the supplier receipt and only an independent current observation can verify it" {
+    let spec = verify.spec<RenewalEvidenceModel,RenewalEvidenceCase,RenewalEvidenceStep>(RenewalEvidenceModel {})
+    let run = spec.try_explore(.{ name:"RenewalEvidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 360
+}

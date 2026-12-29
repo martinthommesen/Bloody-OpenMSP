@@ -4,6 +4,8 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 
 Start with the [product guide](PRODUCT.md) and [company overview](docs/overview.md). Use the [runtime guide](docs/runtime.md) to choose a process, [company metrics](docs/operations-metrics.md) to observe service health, [glossary](GLOSSARY.md) to distinguish the main records and [architecture guide](docs/architecture.md) to follow a transaction. Read [AGENTS.md](AGENTS.md) before changing or reviewing the repository.
 
+[Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
+
 [Make your first contribution](CONTRIBUTING.md) to follow a change from a new worktree through its Blood checks and review.
 
 ## Build
@@ -35,7 +37,9 @@ To keep a workspace across restarts on Linux, [set up a private store, exchange 
 
 In Bash, start in the checkout root with a fresh shell. On Windows, follow the [same exercise in PowerShell](docs/development.md#try-a-private-store-in-powershell). Both examples create a disposable encrypted database for Acme and submit the same ticket twice. For a guide that needs an empty tenant, stop after `CreateTenant`.
 
-**Existing installation?** Set `OPENMSP_DB` to the original absolute filename and supply the original `OPENMSP_SECRET` to every process. Run `./openmsp status` to [check readiness](docs/runtime.md#check-readiness). If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
+**Existing installation?** Use the [matching build](docs/store-formats.md#check-an-existing-installation) with the original absolute `OPENMSP_DB` filename and `OPENMSP_SECRET`. If the file is missing, check the mount and path before resuming traffic. Never initialize a replacement to clear a failed check.
+
+This build uses **v25**. There is no migration from v24. Keep the v24 database and executable together and protect its key separately. To try v25, use a new path and key as shown below.
 
 ```sh
 set -e

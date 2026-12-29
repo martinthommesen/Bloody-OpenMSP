@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Eq,std.Json)
+priv struct RemainingClock {
+    priv metric: ServiceMetric
+    priv due_at: str
+    priv paused: bool
+    priv status: DeadlineStatus
+}
+
+/// Retain private cross-references for the operating team. An approved
+/// portable record contains only numbered obligations and due dates.
+@derive(Eq,std.Json)
+priv struct TransferCase {
+    priv case_id: str
+    priv case_version: u64
+    priv work_id: str
+    priv work_version: u64
+    priv team: str
+    priv duty: str
+    priv clocks: Vec<RemainingClock> = []
+}
+
+priv fn transfer_cases(t: Tx,scope: DecisionScope) -> Vec<TransferCase> fails { Fault } {
+    let ids: Vec<str> = []
+    t.data.visit("service_case") { row =>
+        if row.text("tenant_id") == t.tenant && row.text("site_id") == scope.site_id &&
+            row.text("service_id") == scope.service_id { ids.push(row.require("id")?) }
+    }?
+    ids.sort()
+    let result: Vec<TransferCase> = []
+    for id in ids {
+        let row = t.get("service_case",id)?
+        let work = linked_case_work(t,row)?
+        if work.text("tenant_id") != t.tenant { fail denied() }
+        if lifecycle(work)?.state.terminal() { continue }
+        let item = TransferCase {
+            case_id:id.clone(),case_version:row.read<u64>("version")?,work_id:work.require("id")?,
+            work_version:work.read<u64>("version")?,team:work.require("assigned_team_id")?,duty:row.require("duty")?
+        }
+        let head = t.get("work_agreement",item.work_id)?
+        let subject = head.read<openmsp.terms.Subject>("subject")?
+        if head.text("id") != item.work_id || subject.service_id != scope.service_id { fail denied() }
+        let projection = customer_deadline_view(t,head,scope.site_id)?
+        for timer in projection.read<Vec<ServiceTimer>>("deadlines")? {
+            if !timer.completed_at.is_empty() { continue }
+            let state = deadline_signal(timer,t.now,0)?
+            item.clocks.push(RemainingClock {
+                metric:timer.metric_kind,due_at:timer.projected_breach_at.clone(),
+                paused:!timer.paused_at.is_empty(),status:state.status
+            })
+        }
+        result.push(item)
+    }
+    result
+}
+
+priv fn transfer_team(t: Tx,scope: DecisionScope) -> Doc fails { Fault } {
+    let team = t.get("team",scope.topology.team_id)?
+    if team.text("tenant_id") != t.tenant || team.text("id") != scope.topology.team_id { fail denied() }
+    team
+}
+
+priv fn transfer_staffed(t: Tx,team: Doc,actor: str) -> bool {
+    team.child("members").has(actor) && available(t,actor)
+}
+
+priv fn current_mapping(t: Tx,scope: DecisionScope,line: ChangeLine) fails { Fault } {
+    let team = transfer_team(t,scope)?
+    if team.read<u64>("version")? != line.team_version || transfer_cases(t,scope)? != line.cases {
+        fail conflict("Reconcile the changed roster and open cases in a new proposal.")
+    }
+}
+
+/// The acknowledging responder must be available on the handover team.
+/// Run the real clock, including its signed calendar, on a disposable duty.
+/// No case, timer, notification or staffing change is committed.
+priv fn run_support_trial(t: Tx,scope: DecisionScope,line: ChangeLine,input: Doc) -> SupportTrial fails { Fault } {
+    let probe = decision_payload<RehearseSupport>(input)?
+    if t.who.actor != line.mapping.incoming_owner || !transfer_staffed(t,transfer_team(t,scope)?,t.who.actor) {
+        fail denied()
+    }
+    if probe.service_id != scope.service_id || probe.duty != scope.duty {
+        fail conflict("Exercise the delivery and duty in the signed scope.")
+    }
+    let path = AgreementPath { site_id:scope.site_id.clone(),service_id:scope.service_id.clone() }
+    let coverage = agreement_coverage(t,path,scope.duty,t.now)?
+    if !coverage.decision.support_eligible { fail conflict("Customer support is unavailable.") }
+    let plans = duty_plans("support-trial",coverage.decision.subject,.Customer,coverage.customer_clocks)
+    let earliest: Option<SupportTrial> = .None
+    for plan in move plans {
+        if plan.agreement_id != scope.agreement_id || plan.agreement_version != scope.agreement_version ||
+            plan.clause_id != scope.clause_id || plan.party_id != scope.party_id { continue }
+        let _ = advance_duty(t,mut plan,.Open)?
+        for clock in plan.clocks {
+            let timer = clock.timer
+            if timer.projected_breach_at.is_empty() { fail conflict("No projected duty deadline.") }
+            let due = exact_second(timer.projected_breach_at)?
+            if earliest is .Some(best) && best.due <= due { continue }
+            earliest = .Some(SupportTrial {
+                actor:t.who.actor.clone(),reference:probe.evidence_reference.clone(),at:t.now,
+                metric:timer.metric_kind,target_secs:timer.target_duration_secs,due
+            })
+        }
+    }
+    earliest ?? fail conflict("Review the customer agreement and its support clocks.")
+}

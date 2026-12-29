@@ -1,0 +1,131 @@
+namespace openmsp
+
+/// A report contains half-open UTC intervals on the agreed grid. Reject
+/// overlapping or off-grid spans instead of double counting their union.
+priv fn measured_span(period: PeriodCase,first: str,last: str) -> LossInterval fails { Fault } {
+    let start = exact_second(first)?
+    let end = exact_second(last)?
+    if start < period.start || start >= end || end > period.end ||
+        (start-period.start)%period.rule.step_secs != 0 || (end-period.start)%period.rule.step_secs != 0 {
+        fail invalid("Use a nonempty interval within the agreed reporting grid.")
+    }
+    LossInterval { start,end }
+}
+
+priv fn measured_intervals(period: PeriodCase,spans: Vec<str>) -> Vec<LossInterval> fails { Fault } {
+    if spans.len() > 128 { fail invalid("Use at most 128 intervals per set.") }
+    let result: Vec<LossInterval> = []
+    for raw in spans {
+        let times = std.text.split_once(raw,"/") ?? fail invalid("Give the start and end of each interval, separated by a slash.")
+        result.push(measured_span(period,times.before,times.after)?)
+    }
+    result.sort_by { a,b => a.start.cmp(b.start) }
+    let prior = period.start
+    let merged: Vec<LossInterval> = []
+    for span in result {
+        if span.start < prior { fail invalid("Reported intervals overlap.") }
+        if !merged.is_empty() && span.start == prior {
+            let index = merged.len()-1
+            merged[index].end = span.end
+        } else { merged.push(span) }
+        prior = span.end
+    }
+    merged
+}
+
+/// Two reports can cover the same number of samples while measuring
+/// different slots. Compare their normalized gaps as well as their losses.
+priv fn measured_gaps(period: PeriodCase,report: PeriodObservation,losses: Vec<LossInterval>) -> Vec<LossInterval> fails { Fault } {
+    if report.gaps.is_empty() { return [] }
+    let gaps = measured_intervals(period,report.gaps)?
+    let missing = 0u64
+    let index = 0u64
+    for gap in gaps {
+        missing += (gap.end-gap.start)/period.rule.step_secs
+        while index < losses.len() && losses[index].end <= gap.start { index += 1 }
+        if index < losses.len() && losses[index].start < gap.end {
+            fail invalid("An observation cannot be both missing and unavailable.")
+        }
+    }
+    if missing != period.expected-report.covered { fail invalid("Gaps must account for every missing observation.") }
+    gaps
+}
+
+priv fn proposed_exemption(period: PeriodCase,report: PeriodObservation,intervals: Vec<LossInterval>) -> u64 fails { Fault } {
+    let window = report.maintenance ?? return 0
+    if !period.rule.allow_maintenance || !evidence_reference(window.reference) || window.source_version == 0 ||
+        !separate_evidence(window.reference,[report.reference.clone()]) {
+        fail invalid("Check the permission for this maintenance window and its evidence.")
+    }
+    let span = measured_span(period,window.starts_at,window.ends_at)?
+    for outage in intervals {
+        if outage.start <= span.start && outage.end >= span.end {
+            let size = (span.end-span.start)/period.rule.step_secs
+            if size >= report.covered { fail invalid("An exclusion must leave eligible observations.") }
+            return size
+        }
+    }
+    fail invalid("Only exclude an interval contained in the reported interruption.")
+}
+
+/// The report time and the receipt time answer different questions.
+/// Later reads never make an on-time historical observation age out.
+priv fn measurement_validity(rule: MeasurementSchedule,expected: u64,report: PeriodObservation,
+    end: u64,observed: u64,received: u64) -> MeasureComparison {
+    if report.quality == .Noisy { return .Noisy }
+    if observed < end || received < observed || received-observed > rule.fresh_for_secs ||
+        received-end > rule.fresh_for_secs { return .Stale }
+    if report.denominator != expected { return .DenominatorMismatch }
+    if report.covered*10000 < expected*rule.min_coverage_bps { return .LowCoverage }
+    if report.covered != expected && (rule.unit == .Minute || report.gaps.is_empty()) { return .Incomplete }
+    .Matched
+}
+
+priv fn measurement_match(left: Option<MeasurementRecord>,right: Option<MeasurementRecord>) -> MeasureComparison {
+    let provider = left ?? {
+        if right.is_none() { return .MissingBoth }
+        return .MissingProvider
+    }
+    let witness = right ?? return .MissingWitness
+    if provider.validity != .Matched { return provider.validity }
+    if witness.validity != .Matched { return witness.validity }
+    if provider.report.covered != witness.report.covered || provider.intervals != witness.intervals || provider.gaps != witness.gaps {
+        return .Contradictory
+    }
+    .Matched
+}
+
+/// Compare exact ratios before rounding to four decimal places for display.
+/// The active rule bounds the denominator to at most 527,040 grid slots.
+priv fn period_calculation(rule: MeasurementSchedule,covered: u64,lost: u64,excluded: u64) -> PeriodComputation fails { Fault } {
+    if covered > 527040 || covered <= excluded || lost > covered || lost < excluded || rule.credit_bps > 10000 ||
+        rule.target_ppm > 1000000 { fail invalid("Check the eligible observations and exclusions.") }
+    let eligible = covered-excluded
+    let unavailable = lost-excluded
+    let numerator = (eligible-unavailable)*1000000
+    let met = numerator >= eligible*rule.target_ppm
+    let ppm = (numerator+eligible/2)/eligible
+    let fraction = 10000+ppm%10000
+    let padded = "$fraction"
+    let price = rule.credit_basis_minor
+    let credit = if met { 0u64 } else {
+        price/10000*rule.credit_bps+(price%10000*rule.credit_bps+5000)/10000
+    }
+    PeriodComputation {
+        unit:rule.unit,eligible,unavailable,excluded,availability:"${ppm/10000}.${padded[1..]}%",
+        target_met:met,proposed_minor:credit
+    }
+}
+
+priv fn compare_period(mut period: PeriodCase) fails { Fault } {
+    period.comparison = measurement_match(period.provider,period.witness)
+    period.count_all = .None
+    period.with_exclusion = .None
+    if period.comparison != .Matched { return }
+    let report = period.provider ?? fail missing("provider report")
+    let covered = report.report.covered
+    period.count_all = .Some(period_calculation(period.rule,covered,report.lost,0)?)
+    if report.exempt > 0 {
+        period.with_exclusion = .Some(period_calculation(period.rule,covered,report.lost,report.exempt)?)
+    }
+}

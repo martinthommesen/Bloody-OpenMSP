@@ -1,0 +1,154 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,std.Json,std.Enum,std.Name)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum DecisionKind { Period, Change, Renewal, Exit, Outcome }
+
+/// One accepted delivery, one purchased item and one dated customer duty.
+/// Supplier commitments are resolved separately by the owning decision.
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct DecisionScope {
+    priv site_id: str
+    priv service_id: str
+    priv service_name: str
+    priv service_version: u64
+    priv readiness_version: u64
+    priv acceptance_id: str
+    priv topology: ActionBasis
+    priv activation_id: str
+    priv activation_version: u64
+    priv site_order_id: str
+    priv subscription_id: str
+    priv subscription_version: u64
+    priv term_index: u64
+    priv item_code: str
+    priv quantity: u64
+    priv unit: str
+    priv currency: str
+    priv monthly_unit_minor: u64
+    priv duty: str
+    priv agreement_id: str
+    priv agreement_version: u64
+    priv clause_id: str
+    priv party_id: str
+    priv starts_at: u64
+    priv ends_at: u64
+}
+
+/// The kind selects exactly one typed body decoder. The header and the
+/// private commercial trail never come from a submitted JSON record.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ServiceDecision {
+    priv id: str
+    priv version: u64 = 0
+    priv kind: DecisionKind
+    priv scope: DecisionScope
+    priv opened_by: str
+    priv opened_at: u64
+    priv identity: str = ""
+    priv status: str = ""
+    priv body: Doc = Doc {}
+    priv finance: Vec<DecisionFinance> = []
+}
+
+priv fn decision_payload<T:std.Json>(input: Doc) -> T fails { Fault } {
+    std.json.decode<T>(std.json.encode(input)) ?? fail invalid("Check the fields and types for this service decision.")
+}
+
+priv fn stored_decision(t: Tx,row: Doc) -> ServiceDecision fails { Fault } {
+    let record = row.read<ServiceDecision>("record")?
+    if row.text("tenant_id") != t.tenant || row.require("site_id")? != record.scope.site_id ||
+        row.require("decision_id")? != record.id || row.read<DecisionKind>("kind")? != record.kind ||
+        row.read<u64>("revision")? != record.version || record.version == 0 {
+        fail conflict("Review the service decision history.")
+    }
+    record
+}
+
+priv fn service_decision(t: Tx,site: str,id: str) -> ServiceDecision fails { Fault } {
+    let row = commercial_record(t,"service_decision",site,id)?
+    let record = stored_decision(t,row)?
+    if record.id != id || record.version != row.read<u64>("version")? { fail conflict("Invalid decision revision.") }
+    record
+}
+
+priv fn service_decision_at(t: Tx,site: str,id: str,version: u64) -> ServiceDecision fails { Fault } {
+    let row = commercial_record(t,"service_decision_event",site,publication_key(id,version))?
+    let record = stored_decision(t,row)?
+    if record.id != id || record.version != version || row.read<u64>("version")? != 1 {
+        fail conflict("Invalid service decision history.")
+    }
+    record
+}
+
+priv fn decisions_of_kind(t: Tx,kind: DecisionKind) -> Vec<ServiceDecision> fails { Fault } {
+    let rows: Vec<ServiceDecision> = []
+    t.data.visit("service_decision") { row =>
+        if row.read<DecisionKind>("kind")? == kind { rows.push(stored_decision(t,row)?) }
+    }?
+    rows
+}
+
+/// Keep revision numbers contiguous while limiting who sees the name of
+/// the action. A private supplier claim can share a period with a credit.
+@derive(Copy,Eq,std.Json)
+priv enum DecisionEventAudience { Customer, Billing, Provider }
+
+priv fn decision_event_audience(op: Operation,record: ServiceDecision,input: Doc) -> DecisionEventAudience fails { Fault } {
+    match op {
+        .ReviewSupplierRenewal | .PlanSupplierRenewal | .RecordRenewalReceipt | .VerifySupplierRenewal => .Provider
+        .ProposePeriodRemedy => {
+            if input.read<DecisionMoneyKind>("kind")? == .SupplierClaim { .Provider } else { .Billing }
+        }
+        .AuthorizeDecisionExport | .RecordDecisionReceipt | .RecordDecisionSettlement => {
+            let index = decision_money_index(record,input.require("proposal_id")?)?
+            if record.finance[index].kind == .SupplierClaim { .Provider } else { .Billing }
+        }
+        .ProposeDecisionAdjustment | .DecideDecisionAdjustment | .ReviewServiceChangeBill => .Billing
+        _ => .Customer
+    }
+}
+
+/// Leave room for an uncertain response, acknowledgement and settlement
+/// on each of the 64 possible exports, even after the last ordinary edit.
+/// A planned renewal has one receipt and can receive corrected findings.
+priv fn decision_reconciliation(op: Operation) -> bool {
+    op is .RecordDecisionReceipt | .RecordDecisionSettlement | .RecordRenewalReceipt | .VerifySupplierRenewal
+}
+
+priv fn decision_revision_available(version: u64,op: Operation) -> bool {
+    version < 512 || (decision_reconciliation(op) && version < 512+64*3)
+}
+
+priv fn save_service_decision(mut t: Tx,mut record: ServiceDecision,input: Doc) -> Doc fails { Fault } {
+    if record.identity.is_empty() || record.identity.len() > 2048 || !review_line(record.status) ||
+        record.body.fields.is_empty() { fail conflict("Incomplete service decision.") }
+    if record.version == 0 {
+        for previous in decisions_of_kind(t,record.kind)? {
+            if previous.kind == .Period && previous.status == "DECLINED" { continue }
+            if previous.identity == record.identity { fail conflict("This obligation already has a service decision.") }
+        }
+    }
+    if !decision_revision_available(record.version,t.op) { fail conflict("This review has reached its revision limit.") }
+    record.version += 1
+    let key = publication_key(record.id,record.version)
+    if t.data.has("service_decision_event",key) { fail conflict("Duplicate decision revision.") }
+    let row = field("site_id",record.scope.site_id)
+    row.set("decision_id",record.id)
+    row.put("kind",record.kind)
+    row.number("revision",record.version)
+    row.set("actor",t.who.actor)
+    row.put("role",t.who.role)
+    row.set("operation",t.op.wire())
+    row.put("audience",decision_event_audience(t.op,record,input)?)
+    row.put("record",record)
+    let _ = row.read<ServiceDecision>("record")?
+    let limit = if decision_reconciliation(t.op) { 524288u64 } else { 262144u64 }
+    if row.ordered().len() > limit { fail invalid("This decision exceeds its storage limit.") }
+    let saved = t.save("service_decision",record.id,row)
+    let _ = t.save("service_decision_event",key,row)
+    if saved.read<u64>("version")? != record.version { fail conflict("Stale decision.") }
+    field("decision",saved.only("id site_id kind version"))
+}

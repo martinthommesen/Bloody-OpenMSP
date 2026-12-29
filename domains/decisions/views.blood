@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv fn service_decision_status(record: ServiceDecision,a: DecisionAudience) -> str fails { Fault } {
+    if !a.provider {
+        if record.kind == .Renewal {
+            let model = decision_payload<SupplierRenewal>(record.body)?
+            let reply = model.consent ?? return "OFFERED"
+            return match reply.reply.decision {
+                .Approve => "CUSTOMER_APPROVED"
+                .Decline => "DECLINED"
+            }
+        }
+        if !a.billing && record.kind == .Period && record.status == "CREDIT_PROPOSED" { return "REMEDY_REVIEW" }
+    }
+    record.status.clone()
+}
+
+priv fn decision_header(record: ServiceDecision,a: DecisionAudience) -> Doc fails { Fault } {
+    let view = field("id",record.id)
+    view.number("version",record.version)
+    view.put("kind",record.kind)
+    view.set("status",service_decision_status(record,a)?)
+    view.set("site_id",record.scope.site_id)
+    view.set("service_id",record.scope.service_id)
+    view.set("service_name",record.scope.service_name)
+    view.set("item_code",record.scope.item_code)
+    view.set("duty",record.scope.duty)
+    view.set("clause_id",record.scope.clause_id)
+    view.set("agreement_id",record.scope.agreement_id)
+    view.number("agreement_version",record.scope.agreement_version)
+    view.set("opened_at",stamp(record.opened_at))
+    view
+}
+
+priv fn project_decision(t: Tx,record: ServiceDecision,a: DecisionAudience) -> Doc fails { Fault } {
+    if !decision_visible(a,record.kind) { fail denied() }
+    let current = !a.historical && (decision_scope_current(t,record.scope) ?? false)
+    let view = decision_header(record,a)?
+    let details = match record.kind {
+        .Period => period_details(t,record,a)?
+        .Change | .Exit => transfer_details(t,record,a)?
+        .Renewal => renewals_details(t,record,a)?
+        .Outcome => outcome_details(t,record,a,current)?
+    }
+    view.put("details",details)
+    if a.provider { view.put("scope",record.scope) }
+    if a.billing || a.provider { view.put("finance",decision_finance_view(t,record,a,current)) }
+    if !a.historical {
+        view.put("audience",a)
+        view.toggle("current",current)
+        view.set("review_token",decision_token(t,record)?)
+    }
+    view
+}
+
+priv fn decision_history(t: Tx,q: Doc,record: ServiceDecision,a: DecisionAudience) -> Doc fails { Fault } {
+    service_input(q,"site_id decision_id page")?
+    let events: Vec<Doc> = []
+    let limited = q.clone()
+    let request = q.child("page")
+    if request.num("page_size") == 0 || request.num("page_size") > 12 { request.number("page_size",12) }
+    limited.put("page",request)
+    let (start,end,meta) = page_range(limited,record.version)?
+    for offset in start..end {
+        let version = record.version-offset
+        let prior = service_decision_at(t,record.scope.site_id,record.id,version)?
+        let row = t.get("service_decision_event",publication_key(record.id,version))?
+        let event = row.only("created_at revision")
+        let audience = row.read<DecisionEventAudience>("audience")?
+        if a.provider || audience == .Customer || (a.billing && audience == .Billing) {
+            event.merge(row,"operation")
+        }
+        if a.provider { event.merge(row,"actor role") }
+        event.put("decision",project_decision(t,prior,DecisionAudience { historical:true,..a })?)
+        events.push(event)
+    }
+    let result = field("events",events)
+    result.put("page",meta)
+    result
+}
+
+priv fn decision_list_summary(t: Tx,record: ServiceDecision,a: DecisionAudience,mut item: Doc) fails { Fault } {
+    match record.kind {
+        .Period => period_list_summary(t,record,a,mut item)?
+        .Change => {
+            let line = decision_payload<ChangeLine>(record.body)?
+            item.put("purpose",line.mapping.purpose)
+            item.set("batch",line.mapping.batch)
+        }
+        .Exit => {
+            let drill = decision_payload<ExitExercise>(record.body)?
+            item.number("attempt",drill.attempt)
+            item.number("objective_secs",drill.plan.objective_secs)
+        }
+        .Renewal => {
+            let model = decision_payload<SupplierRenewal>(record.body)?
+            item.number("purchased_quantity",record.scope.quantity)
+            item.number("offer_quantity",model.quote.offer_quantity)
+            item.set("unit",record.scope.unit)
+        }
+        .Outcome => {
+            let unit = decision_payload<OutcomeUnit>(record.body)?
+            item.set("unit",unit.rule.unit)
+        }
+    }
+    if a.provider || a.billing { item.put("finance_summary",decision_finance_summary(record,a)) }
+}
+
+priv fn list_service_decisions(t: Tx,q: Doc,site: str,a: DecisionAudience) -> Doc fails { Fault } {
+    service_filters(q,"site_id kind service_id")?
+    let kind: Option<DecisionKind> = if q.has("kind") { Option.Some(q.read<DecisionKind>("kind")?) } else { .None }
+    if kind is .Some(k) && !decision_visible(a,k) { fail denied() }
+    let items: Vec<Doc> = []
+    t.data.visit("service_decision") { row =>
+        if row.text("site_id") == site {
+            let record = stored_decision(t,row)?
+            if decision_visible(a,record.kind) && (kind.is_none() || kind == .Some(record.kind)) &&
+                (!q.has("service_id") || record.scope.service_id == q.text("service_id")) {
+                let item = decision_header(record,a)?
+                decision_list_summary(t,record,a,mut item)?
+                item.merge(row,"updated_at")
+                items.push(item)
+            }
+        }
+    }?
+    items.sort_by { a,b =>
+        if a.text("updated_at") == b.text("updated_at") { a.text("id").cmp(b.text("id")) }
+        else { b.text("updated_at").cmp(a.text("updated_at")) }
+    }
+    page("decisions",items,q)?
+}

@@ -45,6 +45,11 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Knowledge, catalog and fulfillment](verification/orders.md) | Review publication, reservation, dependency and supplier outcomes. |
 | [Assets, discovery and activation](verification/equipment.md) | Trace equipment from purchase through handover, repair and replacement. |
 | [Subscriptions and site orders](verification/commerce.md) | Check customer offers, revisions, installation controls and included units. [Future capacity](../tests/state/subscriptions/future_capacity.blood) checks that only effective terms limit reservations. Its 48 states and 372 edges cover up to three changes at one instant, a one-second reduction, three read times, three amounts held and cancellation without holds. It excludes plan switches and concurrent writes. |
+| [Shared service decisions and period reviews](verification/decision-core.md) | Check access, evidence, escalation, rework, receipts and the executable acceptance matrix. |
+| [Three sites on one carrier](verification/decision-carrier.md) | Compare a protected site, confirmed interruption and missing evidence with one upstream claim. |
+| [Service changes and exit exercises](verification/decision-transfer.md) | Check line acceptance, scope, timed exercises and retests. |
+| [Supplier commitments](verification/decision-renewals.md) | Trace offer, independent eligibility, execution evidence and read-only terms replay. |
+| [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |
 | [Charges, invoices and usage](verification/finance.md) | Check meter rates, reversals, exact totals, delivery and usage statements. |
 | [Collection, performance and alarms](verification/collection.md) | Check collection schedules, evidence quality and condition lifecycles. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |

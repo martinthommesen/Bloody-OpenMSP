@@ -1,0 +1,57 @@
+namespace openmsp
+
+test "an accounting event rolls back with a refused revision and persists exactly once across retries" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    approve_departure(mut s)?
+    departure_transition(mut s,"RESOLVED")?
+    departure_complete(mut s,"manual")?
+    depart_and_propose(mut s)?
+    let approval = departure_authorization(mut s)?
+    let _ = scoped_call(mut s.t,"AuthorizeDecisionExport",approval)?
+    let before = decision_get(mut s.t,s.d.site,s.id)?
+    let charge = before.items("finance")[0]
+    let receipt = decision_confirmation(charge,"ACCEPT","ledger/committed",s.t.now)
+    let request = decision_request(mut s.t,s.d.site,s.id,receipt)?
+    let op = Operation.RecordDecisionReceipt
+    let financial = s.t.who.clone()
+    let fault = s.t.clone()
+    // Simulate a revision collision after the transaction stages the
+    // accounting event. The reader must see exactly the pre-command data.
+    let revision = before.read<u64>("version")?+1
+    let key = publication_key(s.id,revision)
+    let _ = fault.save("service_decision_event",key,field("site_id",s.d.site))
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("decision-atomicity")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(s.t.now.to_i64()*1000000000)
+            let broken = transport_fixture(dir.join("fault")?)?
+            flush_segment_fixture(broken.path,fault.data)?
+            let original = reopen_segment_fixture(broken.path,.Complete)?
+            let result = try run_command(broken.path,broken.secret,financial,op,request)
+            assert result is .Err(e) && e.status == 409 && e.message.contains("Duplicate decision revision")
+            fault.data = reopen_segment_fixture(broken.path,.Complete)?
+            assert std.json.encode(fault.data) == std.json.encode(original)
+            assert fault.all("decision_accounting_event").is_empty() && verify_journal(fault).flag("chain_intact")
+
+            let good = transport_fixture(dir.join("valid")?)?
+            flush_segment_fixture(good.path,s.t.data)?
+            let accepted = run_command(good.path,good.secret,financial,op,request)?
+            let saved = reopen_segment_fixture(good.path,.Complete)?
+            let replay = run_command(good.path,good.secret,financial,op,request)?
+            assert accepted.ordered() == replay.ordered() && accepted.child("decision").num("version") == revision
+            s.t.data = reopen_segment_fixture(good.path,.Complete)?
+            assert std.json.encode(s.t.data) == std.json.encode(saved)
+            let list = scoped_call(mut s.t,"ListServiceDecisions",field("site_id",s.d.site))?
+            let row = decision_index_row(supplier_view(s.t),list.items("decisions")[0])?.into_str()
+            assert row.contains("Outcome fee · Accepted") && !row.contains("Charge proposed")
+            let events = s.t.all("decision_accounting_event")
+            assert events.len() == 1 && events[0].text("tenant_id") == "acme"
+            assert events[0].text("decision_id") == s.id && events[0].text("site_id") == s.d.site
+            let record = service_decision_at(s.t,s.d.site,s.id,revision)?
+            assert record.finance[0].status == .Accepted && record.finance[0].receipts.len() == 1
+            assert s.t.all("site_bill").is_empty() && verify_journal(s.t).flag("chain_intact")
+        }
+    }
+}

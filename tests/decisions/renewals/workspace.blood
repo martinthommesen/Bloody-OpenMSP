@@ -1,0 +1,130 @@
+namespace openmsp
+
+priv fn renewal_form(t: Tx,d: DecisionFixture,with_feed: bool = true) -> Doc fails { Fault } {
+    let values = renewal_offer(t,d)
+    let form = Doc {}
+    for key in ["supplier_agreement_id","supplier_clause_id","commitment_reference"] {
+        form.set("field.$key",values.require(key)?)
+    }
+    for key in ["source_version","supplier_agreement_version","offer_quantity","fresh_for_secs"] {
+        set_form_number(mut form,"field.$key",values.read<u64>(key)?)
+    }
+    for key in ["approve_before","notice_by","effective_at"] {
+        form.set("field.$key",utc_input_text(values,key)?)
+    }
+    if !with_feed {
+        form.set("variant","no-feed")
+        return form
+    }
+    let feed = values.child("feed")
+    for key in ["reference","unit","currency"] { form.set("field.feed.$key",feed.require(key)?) }
+    for key in ["quantity","minimum","unit_minor","reserved","spares"] {
+        set_form_number(mut form,"field.feed.$key",feed.read<u64>(key)?)
+    }
+    form.set("field.feed.item_codes",d.scope.item_code)
+    form.set("field.feed.observed_at",utc_input_text(feed,"observed_at")?)
+    form.set("field.feed.permitted","on")
+    form
+}
+
+priv fn renewal_actions(t: Tx,d: DecisionFixture,view: Doc) -> Vec<Operation> fails { Fault } {
+    let actions: Vec<Operation> = []
+    for step in renewals_steps(supplier_view(t),.Renewal,view,decision_audience(t,d.site)?)? { actions.push(step.op) }
+    actions
+}
+
+test "workspace missing feed forms allow approval of the offer but require a fresh vote after replacement" {
+    let t = agreement_tx()
+    let d = decision_fixture(mut t)?
+    let c = supplier_view(t)
+    let choose = field("scope",d.scope)
+    choose.put("audience",decision_audience(t,d.site)?)
+    choose.put("kind",DecisionKind.Renewal)
+    choose.toggle("current",true)
+    choose.set("site_id",d.site)
+    choose.set("scope_token","selected")
+    assert decision_forms(c,choose)?.as_str().contains("no-feed")
+    c.query = renewal_form(t,d,false)?
+    let step = decision_step_for(c,.ProposeSupplierRenewal,choose)?
+    assert step.variant == "no-feed" && !decision_controls(step).as_str().contains("field.feed.")
+    let payload = decision_form_input(step,c.query)?
+    assert !payload.has("feed")
+    let injected = c.query.clone()
+    injected.set("field.feed.permitted","on")
+    assert (try decision_form_input(step,injected)).is_err()
+    let id = renewal_open(mut t,d,payload)?
+    renewal_approve(mut t,d,id)?
+    let held = renewal_submit(mut t,d,id,"ReviewSupplierRenewal",renewal_eligibility())?
+    assert held.text("status") == "HELD" && held.child("details").text("assessment") == "MISSING"
+    let replacement = decision_step_for(c,.RefreshSupplierRenewal,held)?
+    c.query.set("field.source_version","2")
+    let unknown = renewal_submit(mut t,d,id,"RefreshSupplierRenewal",decision_form_input(replacement,c.query)?)?
+    assert !unknown.child("details").has("decision") && unknown.child("details").text("assessment") == "MISSING"
+    renewal_approve(mut t,d,id)?
+    let approved = decision_get(mut t,d.site,id)?
+    c.query = renewal_form(t,d)?
+    c.query.set("field.source_version","3")
+    let current = decision_step_for(c,.RefreshSupplierRenewal,approved)?
+    assert current.variant.is_empty()
+    let fresh = renewal_submit(mut t,d,id,"RefreshSupplierRenewal",decision_form_input(current,c.query)?)?
+    assert fresh.text("status") == "OFFERED" && fresh.child("details").text("assessment") == "READY"
+    let review = decision_request(mut t,d.site,id,renewal_eligibility())?
+    assert commerce_rejection(mut t,"ReviewSupplierRenewal",review,409)
+    renewal_plan(mut t,d,id)?
+    c.query = renewal_form(t,d,false)?
+    let planned = decision_get(mut t,d.site,id)?
+    assert (try decision_step_for(c,.RefreshSupplierRenewal,planned)).is_err()
+}
+
+test "workspace renewal forms carry exact quantities and restrict decisions, private costs, verification and replay by actor" {
+    let t = agreement_tx()
+    let d = decision_fixture(mut t)?
+    let provider = decision_audience(t,d.site)?
+    let choose = field("scope",d.scope)
+    let create = renewals_steps(supplier_view(t),.Renewal,choose,provider)?
+    assert create.len() == 2 && create[0].op == .ProposeSupplierRenewal && create[0].variant.is_empty()
+    assert create[1].op == .ProposeSupplierRenewal && create[1].variant == "no-feed"
+    let controls = decision_controls(create[0]).into_str()
+    assert controls.contains("field.feed.spares") && controls.contains("field.approve_before")
+    let form = renewal_form(t,d)?
+    let offer = decision_form_input(create[0],form)?
+    assert offer.ordered() == renewal_offer(t,d).ordered()
+    form.remove("field.feed.permitted")
+    assert (try decision_form_input(create[0],form)).is_err()
+    let id = renewal_open(mut t,d,offer)?
+    let view = decision_get(mut t,d.site,id)?
+    let private = renewals_report(supplier_view(t),.Renewal,view,provider)?.into_str()
+    assert private.contains("GBP 1170.00") && private.contains("GBP 430.00") && private.contains("bundle/42")
+    assert renewal_actions(t,d,view)?.contains(.ReplayRenewalTerms)
+    t.who = site_principal("reviewer")
+    let visible = decision_get(mut t,d.site,id)?
+    let steps = renewals_steps(supplier_view(t),.Renewal,visible,decision_audience(t,d.site)?)?
+    assert steps.len() == 1 && steps[0].op == .DecideSupplierRenewal
+    let summary = renewals_report(supplier_view(t),.Renewal,visible,decision_audience(t,d.site)?)?.into_str()
+    assert summary.contains("GBP 1600.00") && summary.contains("80") && summary.contains("100")
+    assert !summary.contains("bundle/42") && !summary.contains("GBP 430.00") && !summary.contains("GBP 1170.00")
+    let vote = field("field.decision","APPROVE")
+    vote.set("field.reason","Compared quantity <80> with purchase")
+    let approved = renewal_submit(mut t,d,id,"DecideSupplierRenewal",decision_form_input(steps[0],vote)?)?
+    assert renewal_actions(t,d,approved)?.is_empty()
+    t.who = Principal { role:.Operator,actor:"reviewer",tenant:"acme" }
+    let switched = decision_get(mut t,d.site,id)?
+    assert !renewal_actions(t,d,switched)?.contains(.ReviewSupplierRenewal)
+    let same_person = decision_request(mut t,d.site,id,renewal_eligibility())?
+    assert commerce_rejection(mut t,"ReviewSupplierRenewal",same_person,403)
+    t.who = agreement_owner()
+    let live = decision_get(mut t,d.site,id)?
+    assert renewal_actions(t,d,live)?.contains(.ReviewSupplierRenewal)
+    assert !renewals_report(supplier_view(t),.Renewal,live,provider)?.as_str().contains("<80>")
+    let reviewed = renewal_submit(mut t,d,id,"ReviewSupplierRenewal",renewal_eligibility())?
+    assert renewal_actions(t,d,reviewed)?.contains(.PlanSupplierRenewal)
+    let planned = renewal_submit(mut t,d,id,"PlanSupplierRenewal",renewal_plan_input())?
+    assert renewal_actions(t,d,planned)?.contains(.RecordRenewalReceipt)
+    let received = renewal_submit(mut t,d,id,"RecordRenewalReceipt",renewal_report())?
+    assert !renewal_actions(t,d,received)?.contains(.VerifySupplierRenewal)
+    t.who = Principal { role:.Operator,actor:"other",tenant:"acme" }
+    let check = decision_get(mut t,d.site,id)?
+    let actions = renewal_actions(t,d,check)?
+    assert actions.contains(.VerifySupplierRenewal) && !actions.contains(.RefreshSupplierRenewal)
+    assert !actions.contains(.RecordRenewalReceipt) && !actions.contains(.PlanSupplierRenewal)
+}

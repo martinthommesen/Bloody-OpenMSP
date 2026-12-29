@@ -1,0 +1,127 @@
+namespace openmsp
+
+priv fn renewal_offer_steps(scope: DecisionScope,supplier: Doc) -> Vec<ServiceDecisionStep> fails { Fault } {
+    let refresh = supplier.has("commitment_reference")
+    let prior_version = if refresh { supplier.read<u64>("supplier_agreement_version")? } else { 0u64 }
+    let quantity = if refresh { supplier.read<u64>("offer_quantity")? } else { scope.quantity }
+    let op = if refresh { Operation.RefreshSupplierRenewal } else { Operation.ProposeSupplierRenewal }
+    let title = if refresh { "Replace offer and request new approval" } else { "Propose customer renewal" }
+    let hint = if refresh {
+        "Use a newer source version and the same commitment and effective date. This clears the current consent and review."
+    } else {
+        "Check the supplier promise against purchase item ${scope.item_code}. Enter a permitted synthetic snapshot. Set the approval deadline by the notice cutoff."
+    }
+    let fields: Vec<DecisionField> = [
+        decision_field("offer_quantity","Offered quantity in ${scope.unit}",.Number,true,"$quantity"),
+        decision_field("approve_before","Approve before",.Utc),
+        decision_field("notice_by","Supplier notice deadline",.Utc),
+        decision_field("effective_at","Effective date",.Utc,true,utc_input_text(supplier,"effective_at")?),
+        decision_field("supplier_agreement_id","Supplier agreement ID",.Text,true,supplier.text("supplier_agreement_id")),
+        decision_field("supplier_agreement_version","Supplier agreement revision",.Number,true,if refresh { "$prior_version" } else { "" }),
+        decision_field("supplier_clause_id","Supplier clause ID",.Text,true,supplier.text("supplier_clause_id")),
+        decision_field("commitment_reference","Commitment reference",.Text,true,supplier.text("commitment_reference")),
+        decision_field("source_version","Source version",.Number),
+        decision_field("fresh_for_secs","Maximum age in seconds",.Number)
+    ]
+    let missing_title = if refresh { "Replace offer without a supplier snapshot" } else { "Propose renewal without a supplier snapshot" }
+    let missing_hint = if refresh {
+        "Keep the same commitment and effective date. Use a newer source version. This clears the current consent and review. Planning requires a permitted snapshot and new approval."
+    } else {
+        "Record the customer offer while waiting for a permitted snapshot. Planning requires a replacement offer and a new customer decision."
+    }
+    let missing = decision_step(op,missing_title,missing_hint,fields)
+    missing.variant = "no-feed"
+    let snapshot: Vec<DecisionField> = [
+        decision_field("feed.reference","Snapshot reference"),
+        decision_field("feed.observed_at","Observed at",.Utc),
+        decision_field("feed.item_codes","Candidate purchase item codes",.Lines),
+        decision_field("feed.quantity","Committed quantity",.Number),
+        decision_field("feed.minimum","Contract minimum",.Number),
+        decision_field("feed.reserved","Reserved for other lines",.Number),
+        decision_field("feed.spares","Protected spares",.Number),
+        decision_field("feed.unit","Supplier unit"),
+        decision_field("feed.currency","Supplier currency"),
+        decision_field("feed.unit_minor","Monthly cost per unit in minor units",.Number),
+        decision_field("feed.permitted","I have permission to use this snapshot",.Toggle)
+    ]
+    for f in move snapshot { fields.push(move f) }
+    [decision_step(op,title,hint,fields),missing]
+}
+
+priv fn renewal_verify_step() -> ServiceDecisionStep {
+    decision_step(.VerifySupplierRenewal,"Verify effective quantity and charge",
+        "Use an independent source. Leave a whole group blank if the effective state or finalized charge is unknown.",[
+        decision_field("evidence_reference","Observation reference"),
+        decision_field("source_version","Observation revision",.Number),
+        decision_field("observed_at","Observed at",.Utc),
+        decision_field("state.commitment_reference","Observed commitment reference",.Text,false),
+        decision_field("state.quantity","Effective quantity",.Number,false),
+        decision_field("state.unit","Effective unit",.Text,false),
+        decision_field("first_charge.reference","First statement line reference",.Text,false),
+        decision_field("first_charge.version","First statement revision",.Number,false),
+        decision_field("first_charge.currency","Statement currency",.Text,false),
+        decision_field("first_charge.amount_minor","Full-month charge in minor units",.Number,false),
+        decision_field("permitted","I have permission to use this independent evidence",.Toggle)
+    ])
+}
+
+priv fn renewals_steps(c: ViewContext,kind: DecisionKind,view: Doc,a: DecisionAudience) -> Vec<ServiceDecisionStep> fails { Fault } {
+    if kind != .Renewal || a.historical { return [] }
+    if !view.has("id") {
+        if !a.provider { return [] }
+        return renewal_offer_steps(view.read<DecisionScope>("scope")?,Doc {})?
+    }
+    let details = view.read<Doc>("details")?
+    let stage = view.read<RenewalStage>("status")?
+    if !a.provider {
+        if !a.approval || !a.subscriptions || !details.flag("can_decide") || !view.flag("current") { return [] }
+        return [decision_step(.DecideSupplierRenewal,"Decide customer offer",
+            "Check the proposed quantity, monthly price and effective date. Your decision covers the customer offer only.",[
+            decision_options("decision","Decision","APPROVE DECLINE"),decision_field("reason","Reason")
+        ])]
+    }
+    let steps: Vec<ServiceDecisionStep> = []
+    let supplier = details.read<Doc>("supplier")?
+    let independent = details.read<bool>("can_operate")?
+    match stage {
+        .Offered | .Held | .Declined => {}
+        .CustomerApproved => if independent && view.flag("current") {
+            steps.push(decision_step(.ReviewSupplierRenewal,"Review supplier eligibility",
+                "Check the protected quantity and select an option. An unavailable option holds the renewal for new terms.",[
+                decision_options("option","Option","KEEP REDUCE RENEGOTIATE EXIT"),
+                decision_field("reason","Reason"),decision_field("evidence_reference","Review reference")
+            ]))
+        }
+        .Eligible => if independent && view.flag("current") {
+            let reviewed = details.child("review").require("option")?
+            for row in details.read<Vec<Doc>>("forecast")? {
+                if row.text("option") == reviewed && row.flag("available") {
+                    let quantity = row.read<u64>("quantity")?
+                    steps.push(decision_step(.PlanSupplierRenewal,"Plan supplier action",
+                        "Confirm the reviewed option and protected quantity. No instruction will be sent.",[
+                        decision_options("option","Option",reviewed),
+                        decision_field("quantity","Planned quantity",.Number,true,"$quantity"),decision_field("reason","Reason")
+                    ]))
+                }
+            }
+        }
+        .Planned => if independent {
+            steps.push(decision_step(.RecordRenewalReceipt,"Record synthetic supplier result",
+                "Record the one response for this plan. Choose uncertain after a timeout. Reconcile the outcome before any further action.",[
+                decision_options("result","Result","ACKNOWLEDGED REFUSED UNCERTAIN"),
+                decision_field("evidence_reference","Receipt reference"),decision_field("source_version","Receipt revision",.Number)
+            ]))
+        }
+        .ReceiptRecorded | .Reconcile | .Verified => if details.flag("can_verify") { steps.push(renewal_verify_step()) }
+    }
+    if independent && view.flag("current") && renewal_next(stage,.Refresh).is_some() && supplier.time("effective_at")? > c.now {
+        for step in move renewal_offer_steps(view.read<DecisionScope>("scope")?,supplier)? { steps.push(move step) }
+    }
+    steps.push(decision_step(.ReplayRenewalTerms,"Compare first-response targets",
+        "Supply a work item and customer duty revision together. An absent or unfinished response stays unknown.",[
+        decision_field("proposed_target_secs","Proposed target in seconds",.Number),
+        decision_field("work_item_id","Work item ID",.Text,false),
+        decision_field("expected_duty_version","Customer duty revision",.Number,false)
+    ]))
+    steps
+}

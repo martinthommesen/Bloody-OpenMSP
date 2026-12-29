@@ -174,7 +174,7 @@ Requires `BILLING` at `site_id` and matching `bill_id`. Returns the stored `bill
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Requires `BILLING` at `site_id`. Supply `bill_id` and a one-based `line_number` in the issued bill. The result contains `line`, `digest`, `billing_period`, `currency`, `reversed_minor`, `remaining_minor`, `pending_count` and paginated `corrections`. Amounts cover the full history. Each approved correction acquires `issued_bill_id` when posted. The statement must reconcile with its sources. A line that reverses another carries the immediate predecessor in `line.origin`.
+Requires `BILLING` at `site_id`. Supply `bill_id` and a one-based `line_number` in the issued bill. The result contains `line`, `digest`, `billing_period`, `currency`, `reversed_minor`, `decision_reserved_minor`, `remaining_minor`, `pending_count` and paginated `corrections`. Amounts cover the full history. A [service credit](decision-finance.md#authorizedecisionexport) reserves part of the line separately from approved reversals. Both reduce the remaining amount. Each approved correction acquires `issued_bill_id` when posted. The statement must reconcile with its sources. A line that reverses another carries the immediate predecessor in `line.origin`.
 
 ## ExportSiteBill
 

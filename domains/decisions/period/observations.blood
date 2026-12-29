@@ -1,0 +1,92 @@
+namespace openmsp
+
+priv fn period_source_authority(t: Tx,record: ServiceDecision,period: PeriodCase,witness: bool) -> Option<AmendmentAuthority> fails { Fault } {
+    if !witness {
+        if t.who.actor == period.rule.resolver || t.who.actor == period.rule.witness_actor { fail denied() }
+        if period.approval is .Some(vote) && vote.by.actor == t.who.actor { fail denied() }
+        return .None
+    }
+    let permitted = period_witness(t,period.rule)
+    if t.who.role != permitted.role || t.who.actor != permitted.actor || t.who.tenant != permitted.tenant { fail denied() }
+    .Some(decision_consent(t,record.scope.site_id,t.who,[.SignOff])?)
+}
+
+priv fn recorded_observation(t: Tx,record: ServiceDecision,period: PeriodCase,input: Doc,witness: bool) -> MeasurementRecord fails { Fault } {
+    let authority = period_source_authority(t,record,period,witness)?
+    let report = decision_payload<PeriodObservation>(input)?
+    let expected = if witness { period.rule.witness_source } else { period.rule.provider_source }
+    if report.source != expected || (witness && report.maintenance.is_some()) { fail denied() }
+    if t.now < period.end { fail conflict("Wait until the reporting period has ended.") }
+    let at = exact_second(report.observed_at)?
+    if !evidence_reference(report.reference) || report.source_version == 0 || at < period.start ||
+        at > t.now || report.covered > period.expected {
+        fail invalid("Check the report, source revision, coverage and observation time.")
+    }
+    let earlier = if witness { period.witness } else { period.provider }
+    if earlier is .Some(prior) && report.source_version <= prior.report.source_version {
+        fail conflict("Use a newer revision of this source for a correction.")
+    }
+    let other = if witness { period.provider } else { period.witness }
+    if other is .Some(independent) && (t.who.actor == independent.actor ||
+        !separate_evidence(report.reference,[independent.report.reference.clone()])) {
+        fail conflict("Use independent evidence for this observation.")
+    }
+    let intervals = measured_intervals(period,report.losses)?
+    let gaps = measured_gaps(period,report,intervals)?
+    let lost = 0u64
+    for span in intervals { lost += (span.end-span.start)/period.rule.step_secs }
+    if lost > report.covered { fail invalid("The interruption exceeds reported coverage.") }
+    let exempt = proposed_exemption(period,report,intervals)?
+    let validity = measurement_validity(period.rule,period.expected,report,period.end,at,t.now)
+    MeasurementRecord {
+        report,actor:t.who.actor.clone(),assignment_id:if witness { "" } else { decision_staff_assignment(t,t.who)? },
+        received_at:t.now,late:t.now >= period.challenge_by,
+        intervals,gaps,lost,exempt,validity,authority
+    }
+}
+
+/// A withdrawn notice still identifies the same source. Only a new
+/// revision can amend its dates or replace an earlier observation.
+priv fn valid_period_update(prior: PeriodSourceVersion,next: PeriodSourceVersion) -> bool {
+    if prior.purpose != next.purpose || prior.revision > next.revision { return false }
+    next.revision > prior.revision || (next.purpose == .Maintenance && prior.span == next.span)
+}
+
+priv fn register_period_source(mut period: PeriodCase,reference: str,next: PeriodSourceVersion) fails { Fault } {
+    if period.sources.get_view(reference) is .Some(prior) && !valid_period_update(prior,next) {
+        fail conflict("Keep evidence sources distinct and give a new revision when a maintenance window changes.")
+    }
+    period.sources.insert(reference.clone(),next)
+}
+
+priv fn receive_period_report(t: Tx,mut record: ServiceDecision,mut period: PeriodCase,input: Doc) fails { Fault } {
+    let witness = t.op == .SubmitPeriodWitness
+    let report = recorded_observation(t,record,period,input,witness)?
+    let reading = report.report
+    let purpose = if witness { PeriodSourceRole.Witness } else { PeriodSourceRole.Provider }
+    register_period_source(mut period,reading.reference,PeriodSourceVersion { purpose,revision:reading.source_version })?
+    if reading.maintenance is .Some(window) {
+        let span = measured_span(period,window.starts_at,window.ends_at)?
+        register_period_source(mut period,window.reference,PeriodSourceVersion {
+            purpose:.Maintenance,revision:window.source_version,span:.Some(span)
+        })?
+    }
+    if witness { period.witness = .Some(move report) } else { period.provider = .Some(move report) }
+    // The previous signed vote and any prior calculation remain on their
+    // immutable revisions. An export already handed off needs correction.
+    void_pending_credit(mut record)?
+    period.review = .None
+    if period_phase(record)? != .RepairRequired { period.resolution = .None }
+    period.selected = .None
+    compare_period(mut period)?
+    advance_period(mut record,if period.comparison == .Matched { .Matched } else { .Inconclusive })?
+}
+
+priv fn period_sources_current(t: Tx,scope: DecisionScope,period: PeriodCase) -> bool {
+    let provider = period.provider ?? return false
+    if !available(t,provider.actor) ||
+        (!provider.assignment_id.is_empty() && (checked_assignment(t,provider.actor) ?? "") != provider.assignment_id) { return false }
+    let report = period.witness ?? return false
+    let authority = decision_consent(t,scope.site_id,period_witness(t,period.rule),[.SignOff]) ?? return false
+    report.authority == .Some(authority)
+}

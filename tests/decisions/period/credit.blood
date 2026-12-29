@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv fn april_credit(mut t: Tx,d: DecisionFixture) -> str fails { Fault } {
+    let start = period_april()?
+    let end = start+30*86400
+    let id = period_create(mut t,d,period_offer(d,start))?
+    t.now = end
+    let _ = period_report_both(mut t,d,id,end,60,true)?
+    let _ = period_request(mut t,d.site,id,"ReviewServicePeriod",period_note("CHALLENGE","customer/notice"))?
+    t.who = period_owner()
+    let considered = period_request(mut t,d.site,id,"ResolveServicePeriod",period_note("COUNT_ALL","assessment/notice"))?
+    assert considered.text("status") == "REMEDY_REVIEW" && considered.items("finance").is_empty()
+    let result = period_request(mut t,d.site,id,"ProposePeriodRemedy",field("kind","CUSTOMER_CREDIT"))?
+    assert result.items("finance")[0].num("amount_minor") == 10000
+    assert result.items("finance")[0].text("status") == "PROPOSED" && t.all("site_bill").is_empty()
+    id
+}
+
+priv fn april_statement(mut t: Tx,d: DecisionFixture) -> Doc fails { Fault } {
+    t.who = agreement_owner()
+    let first = quote_month(mut t,bill_period(d.site,"2027-03","GBP"))?
+    let _ = issued_month(mut t,bill_issuance(first))?
+    let april = quote_month(mut t,bill_period(d.site,"2027-04","GBP"))?
+    let issued = issued_month(mut t,bill_issuance(april))?
+    assert issued.num("total_minor") == 200000 && issued.num("line_count") == 1
+    issued
+}
+
+priv fn credit_export(mut t: Tx,d: DecisionFixture,id: str,bill: Doc) -> Doc fails { Fault } {
+    let view = decision_get(mut t,d.site,id)?
+    let permission = finance_permission(view.items("finance")[0].require("id")?,10000)
+    let line = field("bill_id",bill.require("id")?)
+    line.number("line_number",1)
+    line.set("digest",bill.require("digest")?)
+    line.number("remaining_minor",200000)
+    permission.put("line",line)
+    decision_request(mut t,d.site,id,permission)?
+}
+
+test "only a reviewed original line can fund a service credit and an uncertain receipt never settles it" {
+    let t = period_base()
+    let d = period_fixture(mut t)?
+    let id = april_credit(mut t,d)?
+    let bill = april_statement(mut t,d)?
+    t.who = decision_financier()
+    let authorize = credit_export(mut t,d,id,bill)?
+    let stale = authorize.clone()
+    let input = stale.child("input")
+    let line = input.child("line")
+    line.number("remaining_minor",200001)
+    input.put("line",line)
+    stale.put("input",input)
+    assert refused_command(mut t,.AuthorizeDecisionExport,stale,409)
+    let sent = scoped_call(mut t,"AuthorizeDecisionExport",authorize)?
+    let proposal = decision_get(mut t,d.site,id)?.items("finance")[0]
+    assert proposal.text("status") == "AUTHORIZED" && proposal.has("authorized_export")
+    let detail = resolved_line(mut t,bill,1)?
+    assert detail.num("decision_reserved_minor") == 10000 && detail.num("remaining_minor") == 190000
+    assert detail.num("reversed_minor") == 0
+    let contract = t.get("commercial_subscription",d.subscription)?
+    let too_much = reversal_request(contract,bill,1,190000,"over-reserved",190001,"2027-05")
+    assert commerce_rejection(mut t,"ProposeBillingAdjustment",too_much,409)
+    let uncertain = decision_confirmation(proposal,"UNCERTAIN","cloud/100",t.now)
+    let held = period_request(mut t,d.site,id,"RecordDecisionReceipt",uncertain)?
+    assert held.items("finance")[0].text("status") == "UNCERTAIN"
+    assert !held.items("finance")[0].has("authorized_export")
+    let early = decision_request(mut t,d.site,id,decision_confirmation(proposal,"SETTLE","bank/100",t.now))?
+    assert refused_command(mut t,.RecordDecisionSettlement,early,409)
+    let copy = credit_export(mut t,d,id,bill)?
+    assert refused_command(mut t,.AuthorizeDecisionExport,copy,409)
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("Restore decision journal.")
+    assert scoped_call(mut t,"AuthorizeDecisionExport",authorize)?.ordered() == sent.ordered()
+    let accepted = decision_confirmation(proposal,"ACCEPT","accounting/100",t.now)
+    let q = decision_request(mut t,d.site,id,accepted)?
+    let receipt = scoped_call(mut t,"RecordDecisionReceipt",q)?
+    let current = decision_get(mut t,d.site,id)?
+    assert current.items("finance")[0].text("status") == "ACCEPTED"
+    assert (try unused_receipt(t,"offline","ACCOUNTING/100")).is_err()
+    let repeated = decision_request(mut t,d.site,id,decision_confirmation(proposal,"SETTLE","accounting/100",t.now))?
+    assert refused_command(mut t,.RecordDecisionSettlement,repeated,409)
+    let settled = period_request(mut t,d.site,id,"RecordDecisionSettlement",decision_confirmation(proposal,"SETTLE","bank/100",t.now))?
+    assert settled.items("finance")[0].text("status") == "SETTLED"
+    assert scoped_call(mut t,"RecordDecisionReceipt",q)?.ordered() == receipt.ordered()
+    assert t.all("decision_accounting_event").len() == 3 && t.all("bill_credit_event").is_empty()
+    assert t.get("site_bill",bill.require("id")?)?.ordered() == bill.ordered()
+    t.who = decision_buyer()
+    let customer = decision_get(mut t,d.site,id)?
+    assert customer.items("finance")[0].text("status") == "SETTLED"
+    assert !customer.ordered().contains("bank/100") && !customer.ordered().contains("system_code")
+}
+
+test "a late correction voids only an unexported proposal and retains both earlier readings" {
+    let t = period_base()
+    let d = period_fixture(mut t)?
+    let id = april_credit(mut t,d)?
+    let end = t.now
+    t.who = agreement_owner()
+    let old = decision_get(mut t,d.site,id)?
+    let old_version = old.num("version")
+    let same = decision_request(mut t,d.site,id,period_reading(end,false,1,60,true))?
+    assert refused_command(mut t,.RecordPeriodEvidence,same,409)
+    t.now += 86401
+    let revised = period_request(mut t,d.site,id,"RecordPeriodEvidence",period_reading(end,false,2,40))?
+    assert revised.items("finance")[0].text("status") == "VOIDED"
+    assert revised.child("details").items("expected")[0].flag("late")
+    assert revised.child("details").text("comparison") == "CONTRADICTORY"
+    assert !revised.child("details").has("selected") && !revised.child("details").has("review")
+    let prior = service_decision_at(t,d.site,id,old_version)?
+    assert prior.finance[0].status == .Proposed
+    assert period_details(t,prior,decision_audience(t,d.site)?)?.child("selected").num("unavailable") == 60
+    t.who = site_principal("witness")
+    let fresh = period_request(mut t,d.site,id,"SubmitPeriodWitness",period_reading(end,true,2,40))?
+    assert fresh.child("details").text("comparison") == "MATCHED"
+    assert !fresh.child("details").has("credit_basis_minor") && !fresh.has("finance")
+}

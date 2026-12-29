@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RenewalWorkspaceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RenewalWorkspaceReader { Provider, OtherOperator, ReviewerNowOperator, Customer, Administrator, Viewer }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RenewalWorkspacePhase { Offered, Expired, Approved, Planned, Receipt, History }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RenewalWorkspaceCase {
+    priv reader: RenewalWorkspaceReader = .Provider
+    priv phase: RenewalWorkspacePhase = .Offered
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RenewalWorkspaceStep { As(RenewalWorkspaceReader), At(RenewalWorkspacePhase) }
+
+impl verify.Named<RenewalWorkspaceStep> for RenewalWorkspaceModel {
+    fn action_name(_m: Self,a: RenewalWorkspaceStep) -> str { std.text.show(a) }
+}
+
+priv fn check_renewal_workspace(s: RenewalWorkspaceCase) -> bool fails { Fault } {
+    let t = agreement_tx()
+    let d = decision_fixture(mut t)?
+    let _ = commerce_grant(mut t,"reader",d.site,["VIEW","SUBSCRIPTIONS"])?
+    let id = renewal_open(mut t,d,renewal_offer(t,d))?
+    match s.phase {
+        .Offered => {}
+        .Expired => t.now += 10
+        .Approved => renewal_approve(mut t,d,id)?
+        .Planned => renewal_plan(mut t,d,id)?
+        .Receipt | .History => {
+            renewal_plan(mut t,d,id)?
+            let _ = renewal_submit(mut t,d,id,"RecordRenewalReceipt",renewal_report())?
+        }
+    }
+    t.who = match s.reader {
+        .Provider => agreement_owner()
+        .OtherOperator => Principal { role:.Operator,actor:"other",tenant:"acme" }
+        .ReviewerNowOperator => Principal { role:.Operator,actor:"reviewer",tenant:"acme" }
+        .Customer => site_principal("reviewer")
+        .Administrator => Principal { role:.Admin,actor:"manager",tenant:"acme" }
+        .Viewer => site_principal("reader")
+    }
+    let audience = decision_audience(t,d.site)?
+    let view = if s.phase == .History {
+        audience.historical = true
+        let request = field("site_id",d.site)
+        request.set("decision_id",id)
+        let events = scoped_call(mut t,"ListServiceDecisionHistory",request)?.read<Vec<Doc>>("events")?
+        let event = events.get(0) ?? return false
+        event.read<Doc>("decision")?
+    } else { decision_get(mut t,d.site,id)? }
+    let c = supplier_view(t)
+    let report = renewals_report(c,.Renewal,view,audience)?.into_str()
+    let provider = s.reader is .Provider | .OtherOperator | .ReviewerNowOperator
+    if !report.contains("GBP 1600.00") || report.contains("bundle/42") != provider { return false }
+    if !provider && (s.phase is .Approved | .Planned | .Receipt | .History) &&
+        view.text("status") != "CUSTOMER_APPROVED" { return false }
+    if report.contains("deadline has passed") != (s.phase == .Expired) { return false }
+    let create = renewals_steps(c,.Renewal,field("scope",d.scope),audience)?
+    if provider && s.phase != .History {
+        if create.len() != 2 || !create[0].variant.is_empty() || create[1].variant != "no-feed" ||
+            !decision_controls(create[0]).as_str().contains("field.feed.permitted") ||
+            decision_controls(create[1]).as_str().contains("field.feed.") { return false }
+    } else if !create.is_empty() { return false }
+    let actions: Vec<Operation> = []
+    let missing = false
+    for step in renewals_steps(c,.Renewal,view,audience)? {
+        if step.op == .RefreshSupplierRenewal && step.variant == "no-feed" {
+            if missing || decision_controls(step).as_str().contains("field.feed.") { return false }
+            missing = true
+            continue
+        }
+        if actions.contains(step.op) || !step.variant.is_empty() { return false }
+        actions.push(step.op)
+    }
+    if s.phase == .History { return actions.is_empty() && !missing }
+    let approve = (s.reader is .Customer | .Administrator) && s.phase == .Offered
+    let independent = s.reader == .OtherOperator && s.phase == .Receipt
+    let operator = s.reader is .Provider | .OtherOperator
+    let refresh = (provider && (s.phase is .Offered | .Expired)) || (operator && s.phase == .Approved)
+    if actions.contains(.RefreshSupplierRenewal) != refresh || missing != refresh ||
+        actions.contains(.ReviewSupplierRenewal) != (operator && s.phase == .Approved) ||
+        actions.contains(.RecordRenewalReceipt) != (operator && s.phase == .Planned) { return false }
+    actions.contains(.DecideSupplierRenewal) == approve && actions.contains(.VerifySupplierRenewal) == independent &&
+        actions.contains(.ReplayRenewalTerms) == provider && (provider || approve || actions.is_empty())
+}
+
+impl verify.Model<RenewalWorkspaceCase,RenewalWorkspaceStep> for RenewalWorkspaceModel {
+    fn init(_m: Self,mut out: Vec<RenewalWorkspaceCase>) { out.push(RenewalWorkspaceCase {}) }
+    fn actions(_m: Self,_s: RenewalWorkspaceCase,mut out: Vec<RenewalWorkspaceStep>) {
+        for reader in RenewalWorkspaceReader.values() { out.push(.As(reader)) }
+        for phase in RenewalWorkspacePhase.values() { out.push(.At(phase)) }
+    }
+    fn step(_m: Self,s: RenewalWorkspaceCase,a: RenewalWorkspaceStep) -> Option<RenewalWorkspaceCase> {
+        let next = s
+        match a {
+            .As(reader) => next.reader = reader
+            .At(phase) => next.phase = phase
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RenewalWorkspaceCase,mut broken: Vec<verify.FailureId>) {
+        let ok = check_renewal_workspace(s) ?? false
+        if !ok { broken.push(verify.FailureId.invariant("RenewalWorkspace",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: renewal forms preserve commercial privacy, customer approval deadlines and independent verification" {
+    let spec = verify.spec<RenewalWorkspaceModel,RenewalWorkspaceCase,RenewalWorkspaceStep>(RenewalWorkspaceModel {})
+    let run = spec.try_explore(.{ name:"RenewalWorkspace",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 432
+}

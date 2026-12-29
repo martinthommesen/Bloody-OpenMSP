@@ -18,6 +18,8 @@ Provider owners can [set up or find a company](administration.md#choose-the-orga
 
 Use **Respond** for work, help and alerts. **Site services** groups the sites, services and equipment you can see. **Purchasing** covers orders and bills. Your role determines which links appear. On a phone, open the menu to change sections. Choose **Close menu**, press Escape or tap the shaded area beside the menu when present. Check the company and work reference above the title before making changes.
 
+In a [private local store](#use-a-private-local-store), open **Site services → Service decisions**. Select a site to find outstanding reviews. A provider can select **Start a review** and choose an accepted service line. Customer reviewers can compare the evidence and respond under their own site permissions. See the [five workflows](service-decisions.md) and [request contracts](reference/decision-core.md).
+
 ## Compare two companies
 
 Sign in as one person at a time. Choose **Sign out** from the account menu to switch. For a side-by-side comparison, use separate browser profiles.

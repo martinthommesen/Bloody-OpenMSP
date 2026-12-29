@@ -1,0 +1,120 @@
+namespace openmsp
+
+priv fn decision_end(first: u64,second: u64) -> u64 {
+    if first == 0 { second } else if second == 0 { first } else { std.num.min(first,second) }
+}
+
+priv fn decision_scope_token(t: Tx,scope: DecisionScope) -> str {
+    site_decision_token(t,"service-decision-scope",field("scope",scope))
+}
+
+priv fn decision_clauses(t: Tx,site: str,service: str,revisions: Vec<openmsp.terms.Revision>)
+    -> Vec<openmsp.terms.Evidence> fails { Fault } {
+    let duties = Set.new<str>()
+    let clauses: Vec<openmsp.terms.Evidence> = []
+    for revision in revisions {
+        for item in revision.clauses {
+            if item.promise != .Customer || item.support != .Allow || !duties.insert(item.duty.clone()) { continue }
+            let path = AgreementPath { site_id:site.clone(),service_id:service.clone() }
+            let subject = agreement_subject(t,path,item.duty,t.now)?
+            let resolved = openmsp.terms.resolve(revisions,subject) catch { e => fail invalid(e.message()) }
+            if !resolved.support_eligible { continue }
+            for term in resolved.customer {
+                let c = term.clause
+                if c.party_role == .Provider && c.support == .Allow && (c.responsibility is .Accountable | .Responsible) {
+                    clauses.push(term.clone())
+                }
+            }
+        }
+    }
+    clauses
+}
+
+/// A window ends at the earliest known replacement, even when an earlier
+/// revision was open-ended. New publications also invalidate old tokens.
+priv fn decision_term_end(revisions: Vec<openmsp.terms.Revision>,term: openmsp.terms.Evidence) -> u64 {
+    let end = decision_end(term.ends_at,term.withdrawn_at ?? 0)
+    for revision in revisions {
+        if revision.agreement_id == term.agreement_id && revision.version > term.version {
+            end = decision_end(end,revision.starts_at)
+        }
+    }
+    end
+}
+
+priv fn decision_scopes(t: Tx,site: str,only_service: str = "") -> Vec<DecisionScope> fails { Fault } {
+    let result: Vec<DecisionScope> = []
+    let revisions = agreement_revisions(t)?
+    if revisions.is_empty() { return result }
+    let deliveries = t.select("service_delivery") { row =>
+        row.text("site_id") == site && (only_service.is_empty() || row.text("id") == only_service)
+    }
+    if deliveries.is_empty() { return result }
+    let map = evaluate_service_map(t)?
+    for service in deliveries {
+        let id = service.require("id")?
+        let purchase = service_purchase_scope(t,site,id)?
+        if purchase.state != .Active { continue }
+        let clauses = decision_clauses(t,site,id,revisions)?
+        if clauses.is_empty() { continue }
+        for line in purchase.links {
+            if !line.handover_current || !line.readiness_current { continue }
+            let active = commercial_record(t,"service_activation",site,line.activation_id)?
+            if active.has("proposal") || active.read<ActivationStatus>("status")? != .Active { continue }
+            let signed = t.get("site_readiness",site)?
+            let topology = action_basis(t,map,id)?
+            let contract = site_contract(t,site,line.subscription_id)?
+            let terms = contract_history(contract)?
+            let index = term_index(terms,t.now)
+            let current = terms[index]
+            let start = std.num.max(current.effective_at,active.time("updated_at")?)
+            let until = if index+1 < terms.len() { decision_end(current.ends_at,terms[index+1].effective_at) }
+                else { current.ends_at }
+            for proof in clauses {
+                let clause = proof.clause
+                let scope = DecisionScope {
+                    site_id:site.clone(),service_id:id.clone(),service_name:service.require("name")?,service_version:service.read<u64>("version")?,
+                    readiness_version:signed.read<u64>("version")?,acceptance_id:signed.require("acceptance_id")?,
+                    topology:topology.clone(),activation_id:line.activation_id.clone(),
+                    activation_version:active.read<u64>("version")?,site_order_id:line.site_order_id.clone(),
+                    subscription_id:line.subscription_id.clone(),subscription_version:contract.read<u64>("version")?,
+                    term_index:index,item_code:line.item_code.clone(),quantity:line.quantity,
+                    unit:current.price.unit.clone(),currency:current.price.currency.clone(),
+                    monthly_unit_minor:current.price.monthly_unit_minor,duty:clause.duty.clone(),
+                    agreement_id:proof.agreement_id.clone(),agreement_version:proof.version,clause_id:clause.id.clone(),
+                    party_id:clause.party_id.clone(),starts_at:std.num.max(start,proof.starts_at),
+                    ends_at:decision_end(until,decision_term_end(revisions,proof))
+                }
+                if result.len() >= 512 { fail conflict("Select fewer than 513 purchase and duty combinations per site.") }
+                result.push(scope)
+            }
+        }
+    }
+    result
+}
+
+priv fn decision_scope_current(t: Tx,scope: DecisionScope) -> bool fails { Fault } {
+    decision_scopes(t,scope.site_id,scope.service_id)?.contains(scope)
+}
+
+priv fn choose_decision_scope(t: Tx,site: str,token: str) -> DecisionScope fails { Fault } {
+    for scope in move decision_scopes(t,site)? {
+        if std.crypto.ct_eq(token,decision_scope_token(t,scope)) { return scope }
+    }
+    fail conflict("Review the current handover, purchase and customer agreement.")
+}
+
+priv fn list_decision_scopes(t: Tx,q: Doc,site: str) -> Doc fails { Fault } {
+    if !t.who.role.support_actor() { fail denied() }
+    service_filters(q,"site_id service_id kind")?
+    let outcome = q.has("kind") && q.read<DecisionKind>("kind")? == .Outcome
+    let rows: Vec<Doc> = []
+    for scope in decision_scopes(t,site,q.text("service_id"))? {
+        let view = field("scope",scope)
+        view.set("scope_token",decision_scope_token(t,scope))
+        if outcome { view.put("outcome_work",outcome_work_options(t,scope)?) }
+        view.set("service_name",scope.service_name)
+        rows.push(view)
+    }
+    page("scopes",rows,q)?
+}

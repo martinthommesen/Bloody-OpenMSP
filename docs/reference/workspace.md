@@ -129,6 +129,8 @@ Supply `attachment_id` and, optionally, `work_item_id` as a guard. The uploader 
 
 Write · Access `worker` · Scope `tenant` · Retry `replay`
 
-Run one [worker](../worker.md) clock pass for the selected tenant. It processes pending recovery, pages, delivery eligibility, SLA timers and service impacts. Inspect `changes`, `recoveries`, `recovery_reviews`, `deadline_events` and `journal_changes`. A new tick needs a fresh request.
+Run one [worker](../worker.md) clock pass for the selected tenant. It processes pending recovery, pages, delivery eligibility, SLA timers and service impacts. Inspect `changes`, `recoveries`, `recovery_reviews`, `deadline_events`, `decision_escalations` and `journal_changes`. A new tick needs a fresh request.
+
+At the response deadline, an unanswered, signed [service period](decision-period.md#reviewserviceperiod) creates one private assignment. It adds one to both `decision_escalations` and `changes`. Later ticks skip that assignment.
 
 `service_impacts` contains the [assessment counts](impacts.md#assessserviceimpacts). Each opened, changed or recovered impact adds one to `changes`. Opening an investigation for that finding adds no second change. `journal_changes` counts all journal entries written on this pass, including investigations and queued deliveries. An idle pass can still report pending reviews in `service_impacts.review`.

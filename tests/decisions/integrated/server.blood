@@ -1,0 +1,117 @@
+namespace openmsp
+
+priv const DECISION_DESK: str = "/app/service-decisions"
+
+priv fn walkthrough_private(body: str,remote: str) -> bool {
+    for restricted in [remote.clone(),"private/permission","private-supplier-17","feed/bundle-42",
+        "margin_minor","private-assist","cost_minor","LOCAL_STUB","Dock four","operations-thread"] {
+        if body.contains(restricted) { return false }
+    }
+    true
+}
+
+priv fn reviewed_period_post(path: str,cookie: str) -> str
+    needs { http.App,std.test.Asserts } fails { Fault,std.Malformed } {
+    let page = visit(path,cookie).body_text()?
+    assert page.contains("99.8611%") && page.contains("99.9074%") && page.contains("GBP 100.00")
+    let hidden = help_payload(page,"ReviewServicePeriod")?
+    let choice = "&field.decision=CHALLENGE&field.reason=Check+maintenance&field.evidence_reference=notice&field.source_version=1"
+    let response = http.call_req(form_request(DECISION_DESK,"$hidden$choice",cookie))
+    assert response.status == 200 && response.body_text()?.contains("Confirm and save")
+    let confirmation = help_payload(response.body_text()?,"confirm-ReviewServicePeriod")?
+    "$confirmation&confirm=on"
+}
+
+priv fn local_decision_session(s: Server,w: DecisionWalkthrough)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed,std.json.Bad } {
+    provide { Web(s.clone()) } {
+        let selector = "/app/service-decisions?tenant=acme&site=${w.site}"
+        let buyer = desk_login("reviewer")?
+        let other = desk_login("remote")?
+        let delivery = "/app/services?tenant=acme&site=${w.site}&id=${w.service}"
+        let profile = visit(delivery,buyer)
+        assert profile.status == 200 && profile.body_text()?.contains("service=${w.service}")
+        let group = "$selector&service=${w.service}"
+        let linked = visit(group,buyer)
+        assert linked.status == 200 && linked.body_text()?.contains(w.change) && linked.body_text()?.contains("All site decisions")
+        let index = linked.body_text()?
+        for caption in ["100 to 80 seat","Takeover · branch-takeover","Attempt 1 · 1 minute","Departure","Outcome fee · Proposed"] {
+            assert index.contains(caption)
+        }
+        assert walkthrough_private(index,w.remote.period)
+        assert visit(group,other).status == 403
+        let elsewhere = w.remote.delivery.require("id")?
+        assert visit("$selector&service=$elsewhere",buyer).status == 403
+        let home = visit(selector,buyer)
+        assert home.status == 200 && home.header("Cache-Control") == .Some("no-store")
+        assert visit(selector,other).status == 403
+        for id in [w.period.clone(),w.change.clone(),w.renewal.clone(),w.exercise.clone(),w.outcome.clone()] {
+            let path = "$selector&id=$id"
+            assert home.body_text()?.contains(id)
+            let current = visit(path,buyer)
+            let history = visit("$path&tab=history",buyer)
+            assert current.status == 200 && history.status == 200
+            assert current.body_text()?.contains("View service")
+            assert walkthrough_private(current.body_text()?,w.remote.site)
+            assert walkthrough_private(history.body_text()?,w.remote.period)
+            assert visit("$path&tab=history",other).status == 403
+        }
+        let download = "$selector&id=${w.exercise}&download=risk_record&version=5"
+        let packet = visit(download,buyer)
+        assert packet.status == 200 && packet.header("Cache-Control") == .Some("no-store")
+        assert packet.json<Doc>()?.child("record").items("checks").len() == 6
+        assert walkthrough_private(packet.body_text()?,w.remote.period)
+        assert visit(download,other).status == 403
+        assert visit("$selector&id=${w.exercise}&download=risk_record&version=3",buyer).status == 409
+        let query = field("site_id",w.site)
+        let page = http.TestReq.post("/rpc/ListServiceDecisions").body_json(query.ordered())
+        let list = exchange(move page,200,"reviewer").json<Doc>()?
+        assert list.items("decisions").len() == 5 && !list.ordered().contains(w.remote.period)
+        let report = "$selector&id=${w.period}"
+        let first = reviewed_period_post(report,buyer)?
+        let stale = reviewed_period_post(report,buyer)?
+        let posted = http.call_req(form_request(DECISION_DESK,first,buyer))
+        assert posted.status == 303 && visit(report,buyer).body_text()?.contains("Challenged")
+        assert http.call_req(form_request(DECISION_DESK,first,buyer)).status == 303
+        assert http.call_req(form_request(DECISION_DESK,stale,buyer)).status == 409
+    }
+}
+
+test "five workflows share one encrypted store, role-scoped HTTP forms, a worker and a restart" {
+    let t = period_base()
+    let w = prepare_walkthrough(mut t)?
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("service-decision-desk")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+            let s = transport_fixture(dir.join("store")?)?
+            s.keys.insert("reviewer",decision_buyer())
+            s.keys.insert("remote",w.remote.buyer.clone())
+            flush_segment_fixture(s.path,t.data)?
+            let snap = run_command(s.path,s.secret,decision_buyer(),.BootstrapSyncSnapshot,Doc {})?
+            assert walkthrough_private(snap.ordered(),w.remote.period)
+            provide { std.tasks.Tasks.Deterministic,SyntheticProvider,TestWorkerKeys } {
+                let profile = worker_profile(r#"{"tenant_id":"acme","actor":"clock","timers":true,"orders":false,"actions":false}"#)?
+                let worker = Worker { path:s.path.clone(),secret:s.secret.clone(),profile }
+                let first = run_cycle(worker)?
+                assert first.timer_changes > 0 && first.submitted == 0 && first.delivered == 0
+                assert run_cycle(worker)?.timer_changes == 0
+            }
+            local_decision_session(s,w)?
+            let resumed = run_command(s.path,s.secret,decision_buyer(),.StreamDeltas,resume_request(Doc {},snap))?
+            assert walkthrough_private(resumed.ordered(),w.remote.period)
+            let reopened = reopen_segment_fixture(s.path,.Complete)?
+            t.data = reopened
+            let assignment = t.get("period_escalation",w.remote.period)?
+            assert assignment.text("site_id") == w.remote.site && t.all("period_escalation").len() == 1
+            assert service_decision(t,w.remote.site,w.remote.period)?.status == "MEASURING"
+            assert service_decision(t,w.site,w.period)?.version == 5 && t.all("site_bill").is_empty()
+            assert service_decision(t,w.site,w.outcome)?.finance.len() == 1 && verify_journal(t).flag("chain_intact")
+            let q = field("site_id",w.site)
+            q.set("decision_id",w.period)
+            let detail = run_command(s.path,s.secret,decision_buyer(),.GetServiceDecision,q)?.child("decision")
+            assert detail.text("status") == "CHALLENGED" && detail.items("finance").is_empty()
+        }
+    }
+}

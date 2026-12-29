@@ -15,6 +15,12 @@ Find a command by outcome below. Use the exact heading as the argument to `openm
 | Receive purchases, transfer equipment or document disposal | [Purchases and physical assets](reference/assets.md) |
 | Publish a site offer, request a purchase or approve the terms | [Site offers and customer orders](reference/site-orders.md) |
 | Assign purchased items to a delivery and obtain customer sign-off | [Service activation](reference/service-activation.md) |
+| Choose an accepted service, inspect decisions or compare revisions | [Service decisions](reference/decision-core.md) |
+| Agree a schedule, challenge a measure or resolve missing evidence | [Period review](reference/decision-period.md) |
+| Authorize a change, compare bills or rehearse an exit | [Service changes and continuity](reference/decision-transfer.md) |
+| Forecast a renewal, verify the result or replay signed terms | [Supplier commitments](reference/decision-renewals.md) |
+| Track completion, independent checks, rework and a single fee | [Service outcomes](reference/decision-outcome.md) |
+| Authorize a packet, record settlement or correct an earlier amount | [Decision finance](reference/decision-finance.md) |
 | Price a service, track entitlements, amend subscriptions or issue bills | [Subscriptions and site billing](reference/subscriptions.md) |
 | Close a company month, compare statements and record transfer receipts | [Billing controls and external receipts](reference/finance.md) |
 | Provision and deprovision users or groups | [Directory provisioning](reference/directory.md) |

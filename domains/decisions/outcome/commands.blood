@@ -1,0 +1,168 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OutcomeScopeChoice { Approve, Withhold }
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OutcomeChoice { Accept, Rework }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeScopeInput {
+    priv decision: OutcomeScopeChoice
+    priv reason: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeReviewInput {
+    priv decision: OutcomeChoice
+    priv reason: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeChargeInput {
+    priv reason: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeProofInput {
+    priv effect: str
+    priv result: OutcomeResult
+    priv source_id: str
+    priv source_version: u64
+    priv observed_at: str
+    priv work_version: u64
+}
+
+priv fn outcome_source(unit: OutcomeUnit,id: str,version: u64,effect: str = "") fails { Fault } {
+    if !valid_slug(id) || version == 0 { fail invalid("Use a source code and a positive revision.") }
+    for execution in unit.attempts {
+        if execution.attempt.source_id == id { fail conflict("This attempt has already been recorded.") }
+    }
+    for proof in unit.proofs {
+        if proof.source_id == id && (proof.effect != effect || proof.source_version >= version) {
+            fail conflict("Supply independent proof or a newer revision of this observation.")
+        }
+    }
+}
+
+priv fn outcome_cost(unit: OutcomeUnit,extra: u64 = 0) -> u64 fails { Fault } {
+    let total = extra
+    for row in unit.attempts {
+        total = std.u64.checked_add(total,row.attempt.cost_minor) ?? fail invalid("Attempt costs exceed the billing range.")
+    }
+    let _ = minor_value(total)?
+    total
+}
+
+priv fn outcome_advance(mut unit: OutcomeUnit,action: OutcomeAction) fails { Fault } {
+    unit.stage = outcome_next(unit.stage,action,unit.assessment) ?? fail conflict("Review the current stage, approvals and evidence first.")
+}
+
+priv fn record_outcome_attempt(t: Tx,mut unit: OutcomeUnit,work: Doc,input: Doc,revision: u64) fails { Fault } {
+    outcome_provider(t,unit)?
+    let attempt = decision_payload<OutcomeAttempt>(input)?
+    if attempt.work_version != work.read<u64>("version")? { fail conflict("Review the current incident revision.") }
+    if outcome_candidate(attempt.kind) && !outcome_resolved(work)? { fail conflict("Resolve the incident before recording completion.") }
+    outcome_source(unit,attempt.source_id,attempt.source_version)?
+    let _ = outcome_cost(unit,attempt.cost_minor)?
+    outcome_advance(mut unit,.Attempt(attempt.kind))?
+    unit.attempts.push(OutcomeExecution { attempt,actor:t.who.actor.clone(),recorded_at:t.now,revision })
+}
+
+priv fn record_outcome_proof(t: Tx,record: ServiceDecision,mut unit: OutcomeUnit,work: Doc,input: Doc,revision: u64) fails { Fault } {
+    outcome_provider(t,unit)?
+    if t.who.actor == record.opened_by || outcome_performer(t,unit,t.who.actor) { fail denied() }
+    let proof = decision_payload<OutcomeProofInput>(input)?
+    if !unit.rule.effects.contains(proof.effect) { fail invalid("Choose a required effect.") }
+    let attempt = outcome_latest(unit) ?? fail conflict("Record completion first.")
+    if !outcome_candidate(attempt.attempt.kind) || !outcome_resolved(work)? || proof.work_version != work.read<u64>("version")? ||
+        proof.work_version != attempt.attempt.work_version { fail conflict("Review the completed work revision.") }
+    outcome_source(unit,proof.source_id,proof.source_version,proof.effect)?
+    let observed = exact_second(proof.observed_at)?
+    if observed < attempt.recorded_at || observed > t.now { fail invalid("Observe the effect after the attempt and before submission.") }
+    if t.now > 9223372036-unit.rule.finality_secs { fail invalid("Finality exceeds the supported date range.") }
+    for earlier in unit.proofs {
+        if earlier.effect == proof.effect && earlier.observed_at > observed { fail conflict("A newer observation exists.") }
+    }
+    let assignment = if t.who.role == .ProviderOperator { checked_assignment(t,t.who.actor)? } else { "" }
+    outcome_advance(mut unit,.Prove)?
+    unit.proofs.push(OutcomeProof {
+        effect:proof.effect,result:proof.result,source_id:proof.source_id,source_version:proof.source_version,
+        observed_at:observed,actor:t.who.actor.clone(),recorded_at:t.now,assignment_id:assignment,
+        execution_revision:attempt.revision,revision
+    })
+}
+
+priv fn outcome_decide(t: Tx,mut record: ServiceDecision,mut unit: OutcomeUnit,input: Doc) fails { Fault } {
+    let review = decision_payload<OutcomeReviewInput>(input)?
+    let signer = outcome_signer(t,record,unit)?
+    unit.reason = tokenize(t,decision_label(review.reason)?,false)
+    if review.decision == .Accept {
+        outcome_advance(mut unit,.Accept)?
+        unit.acceptance = .Some(signer)
+        return
+    }
+    if unit.stage == .ChargeProposed { invalidate_outcome_fee(mut record)? }
+    outcome_advance(mut unit,.Rework)?
+    unit.acceptance = .None
+}
+
+priv fn outcome_update(t: Tx,mut record: ServiceDecision,mut unit: OutcomeUnit,input: Doc) fails { Fault } {
+    let work = outcome_work(t,record.scope,unit.rule.work_item_id)?
+    unit.assessment = outcome_gate(t,record.scope,unit,work)?
+    unit.reason = ""
+    let revision = std.u64.checked_add(record.version,1) ?? fail conflict("Decision revision exhausted.")
+    match t.op {
+        .DecideOutcomeScope => {
+            let review = decision_payload<OutcomeScopeInput>(input)?
+            let signer = outcome_signer(t,record,unit)?
+            unit.reason = tokenize(t,decision_label(review.reason)?,false)
+            if review.decision == .Approve {
+                outcome_advance(mut unit,.Approve)?
+                unit.approval = .Some(signer)
+            } else {
+                outcome_advance(mut unit,.Withhold)?
+                unit.approval = .None
+            }
+        }
+        .RecordOutcomeAttempt => record_outcome_attempt(t,mut unit,work,input,revision)?
+        .RecordOutcomeProof => record_outcome_proof(t,record,mut unit,work,input,revision)?
+        .DecideServiceOutcome => outcome_decide(t,mut record,mut unit,input)?
+        .ProposeOutcomeCharge => {
+            outcome_provider(t,unit)?
+            let detail = decision_payload<OutcomeChargeInput>(input)?
+            unit.reason = tokenize(t,decision_label(detail.reason)?,false)
+            outcome_advance(mut unit,.Propose)?
+            propose_outcome_fee(t,mut record,unit.rule.amount_minor,unit.rule.work_item_id)?
+        }
+        _ => fail denied()
+    }
+    unit.assessment = outcome_gate(t,record.scope,unit,work)?
+}
+
+priv fn outcome_edit(mut t: Tx,mut record: ServiceDecision,input: Doc) fails { Fault } {
+    let unit = if t.op == .ProposeServiceOutcome {
+        let rule = decision_payload<OutcomeRule>(input)?
+        outcome_rule_valid(rule)?
+        let work = work_by_ref(t,rule.work_item_id)?
+        rule.work_item_id = work.require("id")?
+        let _ = outcome_work(t,record.scope,rule.work_item_id)?
+        if rule.work_version != work.read<u64>("version")? || lifecycle(work)?.state.terminal() {
+            fail conflict("Select the current revision of an active incident.")
+        }
+        record.identity = encode_parts([rule.work_item_id.clone()])
+        OutcomeUnit { rule }
+    } else {
+        let current = decision_payload<OutcomeUnit>(record.body)?
+        outcome_update(t,mut record,mut current,input)?
+        current
+    }
+    record.status = upper_name(unit.stage)
+    record.body = parse(std.json.encode(unit))?
+}

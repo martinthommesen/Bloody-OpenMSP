@@ -4,7 +4,7 @@ Use this Linux walkthrough to create a synthetic company, exchange a ticket and 
 
 Use one private account on a trusted local computer, called `acme-lab` here. Start with the [source build](../README.md#build) in the checkout root, Bash, GNU coreutils, a memory-backed `/dev/shm` and a local browser. Stop the demo and leave port 3000 free. Keep workers and remote access off.
 
-**Already have a store?** Skip creation. Find the [original absolute filename and key](runtime.md#select-a-database) and run `./openmsp status` with that configuration. If the file is missing, check the mount, path and permissions. Never initialize a replacement to pass a check.
+**Already have a store?** Skip creation. Find the [original absolute filename and key](runtime.md#select-a-database) and [check the store with its matching build](store-formats.md#check-an-existing-installation). If the file is missing, check the mount, path and permissions. Never initialize a replacement to pass a check.
 
 ## Create Acme once
 

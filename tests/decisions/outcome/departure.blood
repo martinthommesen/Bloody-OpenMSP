@@ -1,0 +1,124 @@
+namespace openmsp
+
+test "an assisted handoff, a disputed workflow and manual rework yield one independently accepted departure fee" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    approve_departure(mut s)?
+    s.t.who = outcome_staff("technician")
+    for kind in ["AI_HANDOFF","AI_ASSERTION","RETRY"] {
+        let cost = if kind == "AI_HANDOFF" { 37u64 } else { 0u64 }
+        let attempt = departure_attempt(s,kind,"private-${std.text.lower(kind).replace("_","-")}",cost)?
+        departure_call(mut s,.RecordOutcomeAttempt,attempt)?
+        assert departure_view(mut s)?.text("assessment") == "COMPLETION_REQUIRED"
+        assert departure_rejected(mut s,.RecordOutcomeAttempt,attempt,409)?
+    }
+    let before = departure_attempt(s,"WORKFLOW","private-flow",19)?
+    assert departure_rejected(mut s,.RecordOutcomeAttempt,before,409)?
+    departure_transition(mut s,"RESOLVED")?
+    assert departure_rejected(mut s,.RecordOutcomeAttempt,before,409)?
+    let workflow = departure_attempt(s,"WORKFLOW","private-flow",19)?
+    departure_call(mut s,.RecordOutcomeAttempt,workflow)?
+    let handover = departure_observation(s,"handover","handover-receipt")?
+    assert departure_rejected(mut s,.RecordOutcomeProof,handover,403)?
+    s.t.who = outcome_staff("witness")
+    departure_call(mut s,.RecordOutcomeProof,handover)?
+    assert departure_rejected(mut s,.RecordOutcomeProof,handover,409)?
+    assert departure_view(mut s)?.text("assessment") == "MISSING"
+    let gap = departure_observation(s,"assignment-returned","missing-assignment","CONTRADICTED")?
+    departure_call(mut s,.RecordOutcomeProof,gap)?
+    let staff = departure_view(mut s)?
+    assert staff.num("cost_minor") == 56 && staff.items("attempts").len() == 4 && staff.items("proofs").len() == 2
+    assert staff.child("draft").text("provider") == "LOCAL_STUB" && staff.child("draft").items("sources").len() == 6
+    s.t.who = site_principal("reviewer")
+    s.t.now += 60
+    assert departure_view(mut s)?.text("assessment") == "CONTRADICTED"
+    assert departure_rejected(mut s,.DecideServiceOutcome,departure_choice("ACCEPT"),409)?
+    departure_call(mut s,.DecideServiceOutcome,departure_choice("REWORK"))?
+    departure_transition(mut s,"OPEN")?
+    departure_transition(mut s,"RESOLVED")?
+    departure_complete(mut s,"rework")?
+    let projected = departure_view(mut s)?
+    assert projected.text("assessment") == "FINALITY" && projected.num("amount_minor") == 4500
+    assert projected.text("currency") == "GBP" && projected.items("checks").len() == 2
+    assert !projected.has("work_item_id") && !projected.has("attempts") && !projected.has("proofs")
+    assert !projected.has("draft") && !projected.has("cost_minor")
+    assert departure_rejected(mut s,.DecideServiceOutcome,departure_choice("ACCEPT"),409)?
+    let history = field("site_id",s.d.site)
+    history.set("decision_id",s.id)
+    let customer = scoped_call(mut s.t,"ListServiceDecisionHistory",history)?.ordered()
+    assert !customer.contains("AI_HANDOFF") && !customer.contains("private-flow") && !customer.contains("cost_minor")
+    assert !customer.contains("handover-receipt") && !customer.contains("technician")
+    let state = std.json.encode(s.t.data)
+    s.t.data = std.json.decode<Partition>(state) ?? fail invalid("Persistence round trip")
+    depart_and_propose(mut s)?
+    let current = service_decision(s.t,s.d.site,s.id)?
+    assert current.finance.len() == 1 && current.finance[0].amount_minor == 4500
+    assert departure_rejected(mut s,.ProposeOutcomeCharge,field("reason","Bill again"),409)?
+    assert verify_journal(s.t).flag("chain_intact")
+}
+
+test "same-second reopen and resolution invalidate proof and recover the same unit without rebilling" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    approve_departure(mut s)?
+    departure_transition(mut s,"RESOLVED")?
+    departure_complete(mut s,"original")?
+    depart_and_propose(mut s)?
+    s.t.who = agreement_owner()
+    let proposed = service_decision(s.t,s.d.site,s.id)?
+    let before = departure_authorization(mut s)?
+    departure_transition(mut s,"OPEN")?
+    departure_transition(mut s,"RESOLVED")?
+    assert departure_view(mut s)?.text("assessment") == "WORK_CHANGED"
+    assert refused_command(mut s.t,.AuthorizeDecisionExport,before,409)
+    let fresh = departure_authorization(mut s)?
+    assert refused_command(mut s.t,.AuthorizeDecisionExport,fresh,409)
+    s.t.who = site_principal("reviewer")
+    departure_call(mut s,.DecideServiceOutcome,departure_choice("REWORK"))?
+    assert departure_rejected(mut s,.DecideServiceOutcome,departure_choice("ACCEPT"),409)?
+    departure_complete(mut s,"corrected")?
+    depart_and_propose(mut s)?
+    let updated = service_decision(s.t,s.d.site,s.id)?
+    assert updated.finance.len() == 2 && updated.finance[0].status == .Voided && updated.finance[1].status == .Proposed
+    assert updated.id == proposed.id && updated.version > proposed.version && updated.identity == proposed.identity
+    assert decisions_of_kind(s.t,.Outcome)?.len() == 1 && departure_view(mut s)?.items("attempts").len() == 2
+    assert service_decision_at(s.t,s.d.site,s.id,proposed.version)?.body.ordered() == proposed.body.ordered()
+}
+
+test "export requires live approval, fresh proof and separate finance authority even on a previously valid proposal" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    approve_departure(mut s)?
+    departure_transition(mut s,"RESOLVED")?
+    departure_complete(mut s,"finance")?
+    depart_and_propose(mut s)?
+    let q = departure_authorization(mut s)?
+    let revoked = s.clone()
+    let _ = site_revoke(mut revoked.t,revoked.d.reviewer_grant)?
+    assert refused_command(mut revoked.t,.AuthorizeDecisionExport,q,409)
+    let expired = s.clone()
+    expired.t.now += 240
+    assert refused_command(mut expired.t,.AuthorizeDecisionExport,q,409)
+    let other = s.clone()
+    other.t.who = outcome_staff("charges")
+    assert refused_command(mut other.t,.AuthorizeDecisionExport,q,403)
+    let altered = q.clone()
+    let input = altered.child("input")
+    input.number("amount_minor",9999)
+    altered.put("input",input)
+    assert refused_command(mut s.t,.AuthorizeDecisionExport,altered,409)
+    let accepted = commit_test(mut s.t,.AuthorizeDecisionExport,q)?
+    let seq = s.t.seq()
+    assert commit_test(mut s.t,.AuthorizeDecisionExport,q)?.ordered() == accepted.ordered() && s.t.seq() == seq
+    let staff = decision_get(mut s.t,s.d.site,s.id)?.items("finance")
+    assert staff.len() == 1 && staff[0].text("status") == "AUTHORIZED"
+    let export = staff[0].child("authorized_export")
+    assert export.num("amount_minor") == 4500 && export.text("currency") == "GBP" && export.text("source") == s.work
+    assert export.read<u64>("source_version")? == s.t.get("work_item",s.work)?.read<u64>("version")?
+    assert departure_rejected(mut s,.AuthorizeDecisionExport,q.child("input"),409)?
+    s.t.who = site_principal("reviewer")
+    let visible = decision_get(mut s.t,s.d.site,s.id)?.items("finance")
+    assert visible[0].text("status") == "AUTHORIZED" && !visible[0].has("source") && !visible[0].has("authorized_export")
+    assert departure_rejected(mut s,.DecideServiceOutcome,departure_choice("REWORK"),409)?
+    assert verify_journal(s.t).flag("chain_intact")
+}

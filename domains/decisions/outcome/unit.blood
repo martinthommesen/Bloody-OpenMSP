@@ -1,0 +1,167 @@
+namespace openmsp
+
+/// One approved price covers one original work obligation, including all rework.
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeRule {
+    priv work_item_id: str
+    priv work_version: u64
+    priv unit: str
+    priv effects: Vec<str>
+    priv amount_minor: u64
+    priv finality_secs: u64
+    priv freshness_secs: u64
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Name,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OutcomeKind { AiHandoff, AiAssertion, Retry, Manual, Workflow }
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Name,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OutcomeResult { Verified, Unknown, Contradicted }
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Name,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OutcomeStage { PendingScope, Withheld, Approved, Attempted, AwaitingProof, Reviewing, Accepted, Rework, ChargeProposed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum,std.Name,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum OutcomeGate { ApprovalRequired, CompletionRequired, WorkChanged, Missing, Unknown, Contradicted, Stale, Finality, Ready }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeAttempt {
+    priv kind: OutcomeKind
+    priv source_id: str
+    priv source_version: u64
+    priv cost_minor: u64
+    priv work_version: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeExecution {
+    priv attempt: OutcomeAttempt
+    priv actor: str
+    priv recorded_at: u64
+    priv revision: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeProof {
+    priv effect: str
+    priv result: OutcomeResult
+    priv source_id: str
+    priv source_version: u64
+    priv observed_at: u64
+    priv actor: str
+    priv recorded_at: u64
+    priv assignment_id: str = ""
+    priv execution_revision: u64
+    priv revision: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeConsent {
+    priv person: Principal
+    priv authority: AmendmentAuthority
+    priv at: u64
+    priv revision: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct OutcomeUnit {
+    priv rule: OutcomeRule
+    priv stage: OutcomeStage = .PendingScope
+    priv approval: Option<OutcomeConsent> = .None
+    priv acceptance: Option<OutcomeConsent> = .None
+    priv attempts: Vec<OutcomeExecution> = []
+    priv proofs: Vec<OutcomeProof> = []
+    priv reason: str = ""
+    priv assessment: OutcomeGate = .ApprovalRequired
+}
+
+priv fn outcome_rule_valid(rule: OutcomeRule) fails { Fault } {
+    if !valid_slug(rule.unit) || rule.effects.is_empty() || rule.effects.len() > 8 {
+        fail invalid("Use a unit code and one to eight required effects.")
+    }
+    let distinct = Set.new<str>()
+    for effect in rule.effects {
+        if !valid_slug(effect) || !distinct.insert(effect.clone()) { fail invalid("Use distinct effect codes.") }
+    }
+    if rule.finality_secs == 0 || rule.finality_secs >= rule.freshness_secs || rule.freshness_secs > 7776000 {
+        fail invalid("Allow a positive finality period shorter than the evidence lifetime of at most 90 days.")
+    }
+    if rule.amount_minor == 0 { fail invalid("Set a positive unit fee.") }
+    let _ = minor_value(rule.amount_minor)?
+}
+
+priv fn outcome_candidate(kind: OutcomeKind) -> bool {
+    match kind {
+        .AiHandoff | .AiAssertion | .Retry => false
+        .Manual | .Workflow => true
+    }
+}
+
+priv fn outcome_latest(unit: OutcomeUnit) -> Option<OutcomeExecution> {
+    if unit.attempts.is_empty() { return .None }
+    .Some(unit.attempts[unit.attempts.len()-1].clone())
+}
+
+/// A contrary observation requires a new completion attempt. Missing or
+/// inconclusive observations can be filled in with a later independent check.
+priv fn outcome_proof_gate(unit: OutcomeUnit,work_version: u64,resolved: bool,now: u64) -> OutcomeGate {
+    let attempt = outcome_latest(unit) ?? return .CompletionRequired
+    if !outcome_candidate(attempt.attempt.kind) || unit.stage is .Approved | .Rework | .Withheld | .PendingScope {
+        return .CompletionRequired
+    }
+    if !resolved || work_version != attempt.attempt.work_version { return .WorkChanged }
+    let checked = Map.new<str,OutcomeGate>()
+    let last = 0u64
+    for proof in unit.proofs {
+        if proof.execution_revision != attempt.revision { continue }
+        if proof.result == .Contradicted { return .Contradicted }
+        let gate = if proof.observed_at > now || now-proof.observed_at >= unit.rule.freshness_secs { OutcomeGate.Stale }
+            else if proof.result == .Unknown { OutcomeGate.Unknown } else { OutcomeGate.Ready }
+        checked.insert(proof.effect.clone(),gate)
+        last = proof.recorded_at
+    }
+    for effect in unit.rule.effects {
+        let gate = checked.get(effect) ?? return .Missing
+        if gate != .Ready { return gate }
+    }
+    if last > now || now-last < unit.rule.finality_secs { return .Finality }
+    .Ready
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OutcomeAction { Approve, Withhold, Attempt(OutcomeKind), Prove, Accept, Rework, Propose, Export }
+
+/// Export deliberately keeps the stage. The shared financial record owns
+/// authorization, duplicate prevention, receipts and later adjustments.
+priv fn outcome_next(stage: OutcomeStage,action: OutcomeAction,gate: OutcomeGate) -> Option<OutcomeStage> {
+    match action {
+        .Approve | .Withhold => {
+            if !(stage is .PendingScope | .Withheld | .Rework) { return .None }
+            if action == .Approve { return .Some(.Approved) }
+            if stage != .Withheld { return .Some(.Withheld) }
+        }
+        .Attempt(kind) => {
+            if gate == .ApprovalRequired || !(stage is .Approved | .Attempted | .AwaitingProof | .Reviewing | .Rework) { return .None }
+            if outcome_candidate(kind) { return .Some(.AwaitingProof) }
+            return .Some(.Attempted)
+        }
+        .Prove => {
+            if stage is .AwaitingProof | .Reviewing && !(gate is .WorkChanged | .ApprovalRequired | .Contradicted) { return .Some(.Reviewing) }
+        }
+        .Accept => if stage == .Reviewing && gate == .Ready { return .Some(.Accepted) }
+        .Rework => if !(stage is .PendingScope | .Withheld | .Rework) { return .Some(.Rework) }
+        .Propose => if stage == .Accepted && gate == .Ready { return .Some(.ChargeProposed) }
+        .Export => if stage == .ChargeProposed && gate == .Ready { return .Some(.ChargeProposed) }
+    }
+    .None
+}

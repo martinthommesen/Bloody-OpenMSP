@@ -1,0 +1,120 @@
+namespace openmsp
+
+priv fn credit_reserved(path: str,t: Tx,d: DecisionFixture,bill: Doc,expected: str)
+    needs { std.test.Asserts,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,bsqlite.Error,std.Malformed } {
+    let s = transport_fixture(path)?
+    s.keys.insert("customer",decision_buyer())
+    flush_segment_fixture(s.path,t.data)?
+    let url = "/app/finance?tenant=acme&site=${d.site}&tab=propose&id=${bill.require("id")?}&subscription=${d.subscription}&line=1"
+    provide { Web(move s) } {
+        let form = visit(url,desk_login("customer")?)
+        assert form.status == 200
+        let body = form.body_text()?
+        assert body.contains("$expected reserved for service credits")
+        assert !body.contains("private/permission") && !body.contains("bank/credit")
+    }
+}
+
+test "bill correction form distinguishes a service credit reservation, refusal and approved reduction" {
+    let t = period_base()
+    let d = period_fixture(mut t)?
+    let id = april_credit(mut t,d)?
+    let bill = april_statement(mut t,d)?
+    t.who = decision_financier()
+    let q = credit_export(mut t,d,id,bill)?
+    let _ = scoped_call(mut t,"AuthorizeDecisionExport",q)?
+    let item = decision_get(mut t,d.site,id)?.items("finance")[0]
+    let refused = t.clone()
+    let _ = period_request(mut refused,d.site,id,"RecordDecisionReceipt",decision_confirmation(item,"REJECT","account/no",t.now))?
+    let _ = period_request(mut t,d.site,id,"RecordDecisionReceipt",decision_confirmation(item,"ACCEPT","account/yes",t.now))?
+    let _ = period_request(mut t,d.site,id,"RecordDecisionSettlement",decision_confirmation(item,"SETTLE","bank/credit",t.now))?
+    let issued = t.clone()
+    let end = t.now
+    t.now += 86401
+    t.who = agreement_owner()
+    let _ = period_request(mut t,d.site,id,"RecordPeriodEvidence",period_reading(end,false,2,40))?
+    t.who = site_principal("witness")
+    let _ = period_request(mut t,d.site,id,"SubmitPeriodWitness",period_reading(end,true,2,40))?
+    t.who = decision_buyer()
+    let _ = period_request(mut t,d.site,id,"ReviewServicePeriod",period_note("AGREE","revised/notice"))?
+    t.who = period_owner()
+    let result = period_request(mut t,d.site,id,"ResolveServicePeriod",period_note("CLOSE_NO_REMEDY","revised/review"))?
+    assert result.items("finance")[0].text("status") == "SETTLED"
+    assert result.child("details").child("selected").flag("target_met")
+    let adjustment = field("proposal_id",item.require("id")?)
+    adjustment.number("amount_minor",3500)
+    adjustment.number("source_version",2)
+    adjustment.set("evidence_reference","new-facts/consent")
+    adjustment.set("reason","Partial reduction agreed following new evidence")
+    let proposed = period_request(mut t,d.site,id,"ProposeDecisionAdjustment",adjustment)?
+    let reduction = proposed.items("finance")[1].require("id")?
+    t.who = decision_buyer()
+    let vote = field("proposal_id",reduction)
+    vote.set("decision","APPROVE")
+    vote.set("reason","Confirm the revised amount")
+    let _ = period_request(mut t,d.site,id,"DecideDecisionAdjustment",vote)?
+    t.who = decision_financier()
+    let ready = period_request(mut t,d.site,id,"AuthorizeDecisionExport",finance_permission(reduction,3500))?
+    let event = decision_confirmation(ready.items("finance")[1],"ACCEPT","account/correct",t.now)
+    assert resolved_line(mut t,bill,1)?.num("decision_reserved_minor") == 10000
+    let _ = period_request(mut t,d.site,id,"RecordDecisionReceipt",event)?
+    assert resolved_line(mut t,bill,1)?.num("decision_reserved_minor") == 6500
+    assert resolved_line(mut refused,bill,1)?.num("decision_reserved_minor") == 0
+    assert t.get("site_bill",bill.require("id")?)?.ordered() == bill.ordered() && verify_journal(t).flag("chain_intact")
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("billing-service-credit")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(t.now.to_i64()*1000000000)
+            credit_reserved(dir.join("issued")?,issued,d,bill,"GBP 100.00")?
+            credit_reserved(dir.join("refused")?,refused,d,bill,"GBP 0.00")?
+            credit_reserved(dir.join("reduced")?,t,d,bill,"GBP 65.00")?
+        }
+    }
+}
+
+test "a changed term blocks an original export but permits a scoped reduction on an acknowledged fee" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    approve_departure(mut s)?
+    departure_transition(mut s,"RESOLVED")?
+    departure_complete(mut s,"manual")?
+    depart_and_propose(mut s)?
+    let auth = departure_authorization(mut s)?
+    let changed = s.t.clone()
+    change_activation_subscription(mut changed,s.d.activation,.Resized)?
+    assert refused_command(mut changed,.AuthorizeDecisionExport,auth,409)
+    let _ = scoped_call(mut s.t,"AuthorizeDecisionExport",auth)?
+    let charge = decision_get(mut s.t,s.d.site,s.id)?.items("finance")[0]
+    change_activation_subscription(mut s.t,s.d.activation,.Resized)?
+    let stale = decision_get(mut s.t,s.d.site,s.id)?
+    assert !stale.flag("current") && !stale.items("finance")[0].has("authorized_export")
+    let accepted = decision_confirmation(charge,"ACCEPT","receipt/one",s.t.now)
+    departure_call(mut s,.RecordDecisionReceipt,accepted)?
+    let adjustment = field("proposal_id",charge.require("id")?)
+    adjustment.number("amount_minor",100)
+    adjustment.set("reason","Correct the amount on the original departure")
+    adjustment.set("evidence_reference","original/fee")
+    adjustment.number("source_version",1)
+    s.t.who = outcome_staff("charges")
+    departure_call(mut s,.ProposeDecisionAdjustment,adjustment)?
+    let amended = decision_get(mut s.t,s.d.site,s.id)?
+    let parent = amended.items("finance")[1]
+    let reduction = parent.require("id")?
+    assert parent.text("parent_id") == charge.require("id")?
+    s.t.who = decision_buyer()
+    let vote = field("proposal_id",reduction)
+    vote.set("decision","APPROVE")
+    vote.set("reason","This adjustment applies to the prior service")
+    departure_call(mut s,.DecideDecisionAdjustment,vote)?
+    s.t.who = agreement_owner()
+    let revision = repair_revision(repair_term(s.d.scope.party_id,s.d.site),s.d.agreement,1)
+    let _ = agreement_call(mut s.t,"PublishAgreement",revision)?
+    s.t.who = decision_financier()
+    let input = finance_permission(reduction,100)
+    departure_call(mut s,.AuthorizeDecisionExport,input)?
+    let result = decision_get(mut s.t,s.d.site,s.id)?
+    assert result.items("finance")[1].has("authorized_export") && !result.flag("current")
+    assert result.items("finance")[0].text("status") == "ACCEPTED"
+    assert verify_journal(s.t).flag("chain_intact")
+}

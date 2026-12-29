@@ -1,0 +1,96 @@
+namespace openmsp
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct DecisionAdjustmentInput {
+    priv proposal_id: str
+    priv amount_minor: u64
+    priv evidence_reference: str
+    priv source_version: u64
+    priv reason: str
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct DecisionAdjustmentVote {
+    priv proposal_id: str
+    priv decision: DecisionMoneySignal
+    priv reason: str
+}
+
+priv fn decision_correction_room(record: ServiceDecision,item: DecisionFinance,except: str = "") -> u64 fails { Fault } {
+    if !(item.status is .Accepted | .Settled) || !(item.kind is .CustomerCredit | .OutcomeFee) {
+        fail conflict("Select an acknowledged customer charge or credit.")
+    }
+    let remaining = item.amount_minor
+    for child in record.finance {
+        if child.parent_id != item.id || child.id == except || (child.status is .Declined | .Rejected | .Voided) { continue }
+        if !(child.status is .Accepted | .Settled) { fail conflict("Resolve the outstanding adjustment first.") }
+        remaining = apply_reversal(remaining,child.amount_minor)?
+    }
+    remaining
+}
+
+/// Adjustments only reverse a portion of one acknowledged amount. There
+/// is no general-purpose debit and no transfer between customer and supplier.
+priv fn propose_decision_adjustment(t: Tx,mut record: ServiceDecision,input: Doc) fails { Fault } {
+    let q = decision_payload<DecisionAdjustmentInput>(input)?
+    let index = decision_money_index(record,q.proposal_id)?
+    let parent = record.finance[index]
+    let remaining = decision_correction_room(record,parent)?
+    let _ = apply_reversal(remaining,q.amount_minor)?
+    if !evidence_reference(q.evidence_reference) || q.source_version == 0 { fail invalid("Give a versioned correction reference.") }
+    let kind = if parent.kind == .OutcomeFee { DecisionMoneyKind.FeeReduction } else { DecisionMoneyKind.CreditReduction }
+    let item = new_decision_money(t,record,kind,q.amount_minor,q.evidence_reference)?
+    item.parent_id = parent.id.clone()
+    item.source_version = q.source_version
+    item.status = .AwaitingBuyer
+    item.reason = decision_reason(input)?
+    record.finance.push(move item)
+}
+
+priv fn decide_decision_adjustment(t: Tx,mut item: DecisionFinance,site: str,input: Doc) fails { Fault } {
+    let q = decision_payload<DecisionAdjustmentVote>(input)?
+    if !(q.decision is .Approve | .Decline) { fail invalid("Approve or decline this adjustment.") }
+    if item.status != .AwaitingBuyer || item.parent_id.is_empty() { fail conflict("Review the outstanding adjustment.") }
+    if !independent_site_reviewer(t,item.proposed_by) { fail denied() }
+    let authority = decision_consent(t,site,t.who,[.Approve,.Billing,.SignOff])?
+    item.consent = .Some(DecisionBuyerVote {
+        person:t.who.clone(),authority,approved:q.decision == .Approve,reason:decision_reason(input)?,at:t.now
+    })
+    move_decision_money(mut item,q.decision)?
+}
+
+priv fn reviewed_decision_adjustment(t: Tx,record: ServiceDecision,item: DecisionFinance) fails { Fault } {
+    let vote = item.consent ?? fail denied()
+    if !vote.approved || t.who.actor == vote.person.actor ||
+        decision_consent(t,record.scope.site_id,vote.person,[.Approve,.Billing,.SignOff])? != vote.authority { fail denied() }
+    let parent = record.finance[decision_money_index(record,item.parent_id)?]
+    let remaining = decision_correction_room(record,parent,item.id)?
+    let _ = apply_reversal(remaining,item.amount_minor)?
+}
+
+/// A confirmed or pending export consumes capacity on its frozen line.
+/// A refusal releases that reservation. A correction releases only the
+/// amount independently authorized and acknowledged on the same source.
+priv fn decision_credit_reservation(t: Tx,source: FrozenLine) -> u64 fails { Fault } {
+    let total = 0u64
+    for record in decisions_of_kind(t,.Period)? {
+        if record.scope.site_id != source.site || record.scope.subscription_id != source.origin.entry.subscription_id { continue }
+        for item in record.finance {
+            if item.kind != .CustomerCredit || !(item.status is .Authorized | .Uncertain | .Accepted | .Settled) { continue }
+            let auth = item.authorization ?? fail conflict("Missing review of the original charge.")
+            let line = auth.line ?? fail conflict("Missing source of the credit.")
+            if line.bill_id != source.origin.bill_id || line.line_number != source.origin.line_number { continue }
+            if line.digest != source.origin.digest || source.currency != item.currency { fail conflict("Reconcile the original charge.") }
+            let remaining = item.amount_minor
+            for child in record.finance {
+                if child.parent_id == item.id && child.kind == .CreditReduction && (child.status is .Accepted | .Settled) {
+                    remaining = apply_reversal(remaining,child.amount_minor)?
+                }
+            }
+            total = std.u64.checked_add(total,remaining) ?? fail conflict("Check the reserved amount.")
+        }
+    }
+    total
+}
