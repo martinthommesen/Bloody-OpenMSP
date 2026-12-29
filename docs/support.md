@@ -6,7 +6,7 @@ A shop still cannot take payments after a carrier reports recovery. A branch emp
 
 Open **Cases and notices** and choose a site. You can filter the list by service delivery. A site viewer can read notices and mark them as read. This changes only that reader’s inbox. With support access you can also see cases, customer deadlines and their status.
 
-- Choose **Report a problem**. If you filtered by delivery, the form uses that service. From **All services**, select the affected service. If it has several support duties, choose one and select **Check available support**. The form opens only when you can request support for that duty. Use **Change duty** to check another one.
+- Choose **Report a problem**. If you filtered by delivery, the form uses that service. From **All services**, select the affected service and choose **Check available support**. If a duty picker appears, select a duty and choose **Check available support**. The form opens only when you can request support for that duty. Use **Change duty** to check another one.
 - Enter a subject and describe the symptoms. Use **Submit request** once. If support becomes unavailable before submission, the request is not saved. Contact your provider for help. If the connection drops, check your cases before trying again.
 - To follow up about a shared outage, open the monitored incident and choose **Report a related problem**. To follow up after a private case closes, use **Open a follow-up**. The conversation stays private in either case.
 - To read a reply, open your case. The newest message appears first. **Needs your reply** shows reports waiting for your information. **Awaiting provider** shows other open reports where you sent the last message.
