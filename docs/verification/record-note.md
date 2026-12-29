@@ -1,6 +1,6 @@
 # Check a timeline note on selected records
 
-The [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) uses a fresh disposable database for `record-qualification/5`. Keep earlier fixtures intact. The [note adapter](../../adapters/database/postgres/note.blood) qualifies [AppendTimelineEntry](../reference/workspace.md#appendtimelineentry) on an existing ticket.
+The [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) uses a fresh disposable database with the [current record schema](../adr/0006-record-storage.md). Keep earlier fixtures intact. The [note adapter](../../adapters/database/postgres/note.blood) qualifies [AppendTimelineEntry](../reference/workspace.md#appendtimelineentry) on an existing ticket.
 
 A new post resolves the ticket ID or display key in the selected company. The [work handler](../../domains/work.blood) checks ticket visibility, the body and the permitted note audience before any subject lookup. The [tokenizer](note-subjects.md) limits this record path to **64 distinct normalized email hashes**. A 65th distinct hash rejects the post with status 409. Repeated words sharing one hash use one lookup.
 

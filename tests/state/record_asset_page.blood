@@ -1,0 +1,231 @@
+namespace openmsp
+
+// Substitute source ordinals for SQL. Only authority records enter the
+// transaction. The page itself must never become a partial inventory.
+priv fn selected_asset_page(source: Tx,q: Doc) -> Doc fails { Fault } {
+    let tenant = record_command_scope(source.who,.ListAssets,q)?
+    if tenant != source.tenant { fail denied() }
+    let t = Tx { tenant,op:.ListAssets,who:source.who.clone(),secret:source.secret.clone(),
+        now:source.now,directory:source.directory.clone() }
+    t.data.archived = JournalPrefix { count:source.seq(),first:source.data.first_hash(),head:source.head() }
+    if t.who.role == .ProviderOperator && assigned_period(t.directory,t.tenant,t.who.actor,t.now)? is .Some(period) {
+        copy_asset_trial_row(mut t,source,"operator_assignment",period.assignment_id)
+    }
+    let _ = authorize_command(t,q)?
+    let site = q.require("site_id")?
+    copy_asset_trial_row(mut t,source,"site",site)
+    if !site_staff(t) && t.data.has("site",site) {
+        let grants = source.select("site_grant") { row => subject_grant(t.who,row) }
+        for parent in stage_asset_grants(mut t,site,grants)? {
+            copy_asset_trial_row(mut t,source,"site_grant",parent)
+        }
+    }
+    let scope = asset_scope(t,q)?
+    let key = record_asset_selection(site,scope is .Site(_))
+    let groups = expected_record_members(t.tenant,source.data)?
+    let count: Option<u64> = if groups.get_view(key) is .Some(ids) { .Some(ids.len()) } else { .None }
+    let (lo,hi,meta) = record_asset_range(t,site,q,count)?
+    let rows: Vec<Doc> = []
+    if groups.get_view(key) is .Some(ids) {
+        let all = source.data.rows.values_view()
+        for i in lo..hi {
+            if i >= ids.len() || ids[i] >= all.len() { fail conflict("missing asset page member") }
+            rows.push(all[ids[i]].clone())
+        }
+    }
+    record_asset_page(t,scope,meta,move rows)?
+}
+
+priv struct AssetPageModel { priv source: Tx, priv sample: RecordAssetFixture }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssetPageReader { Staff, Provider, Client, Delegate }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssetPageAccess { Current, Revoked, Expired, Suspended }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssetPageQuery { First, Next, Offset, PastEnd, Malformed, Empty, Absent }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssetPageCase {
+    priv reader: AssetPageReader = .Staff
+    priv access: AssetPageAccess = .Current
+    priv query: AssetPageQuery = .First
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssetPageStep { Read(AssetPageReader), Access(AssetPageAccess), Page(AssetPageQuery) }
+
+impl verify.Named<AssetPageStep> for AssetPageModel {
+    fn action_name(_m: Self,a: AssetPageStep) -> str { std.text.show(a) }
+}
+
+priv fn asset_page_allowed(s: AssetPageCase) -> bool {
+    if s.reader == .Staff { return true }
+    if s.access == .Expired { return false }
+    if s.reader == .Provider { return true }
+    if s.query == .Absent { return false }
+    if s.query == .Empty { return s.reader == .Delegate }
+    s.access != .Suspended && (s.reader == .Client || s.access != .Revoked)
+}
+
+priv fn asset_page_agrees(m: AssetPageModel,s: AssetPageCase) -> bool fails { Fault } {
+    let t = m.source.clone()
+    let site = m.sample.mounted.require("site_id")?
+    match s.access {
+        .Current => {}
+        .Expired => t.now += 3600
+        .Revoked => { let _ = site_revoke(mut t,m.sample.parent)? }
+        .Suspended => {
+            let change = field("site_id",site)
+            change.number("expected_version",t.get("site",site)?.read<u64>("version")?)
+            change.set("status","SUSPENDED")
+            change.set("reason","Inventory check")
+            let _ = scoped_call(mut t,"UpdateSite",change)?
+        }
+    }
+    t.who = match s.reader {
+        .Staff => Principal { role:.Operator,tenant:"acme",actor:"desk" }
+        .Provider => assigned_responder()
+        .Client => Principal { role:.Client,tenant:"acme",actor:"buyer" }
+        .Delegate => site_principal("viewer")
+    }
+    let q = field("tenant_id","acme")
+    q.set("site_id"," $site ")
+    let page = field("page_size",2u64)
+    match s.query {
+        .First => {}
+        .Next => {
+            page.set("page_token","2")
+            page.number("offset",99)
+        }
+        .Offset => page.number("offset",1)
+        .PastEnd => page.number("offset",std.u64.MAX)
+        .Malformed => page.set("page_token","invalid")
+        .Empty => q.set("site_id",m.sample.elsewhere)
+        .Absent => q.set("site_id","missing")
+    }
+    q.put("page",page)
+    let full = t.clone()
+    let answer = try commit_test(mut full,.ListAssets,q)
+    let read = ServiceRead { who:t.who.clone(),op:.ListAssets,input:q.clone(),answer }
+    let actual = try selected_asset_page(t,q)
+    if !same_service_answer(read,actual) || !same_alarm_partition(t.data,full.data,true) ||
+        !same_alarm_partition(t.directory,full.directory,true) { return false }
+    if !asset_page_allowed(s) { return actual is .Err(e) && e.status == 403 }
+    if s.query == .Malformed { return actual is .Err(e) && e.status == 400 }
+    let .Ok(reply) = actual else { return false }
+    let staff = s.reader is .Staff | .Provider
+    let total = if s.query is .Empty | .Absent { 0u64 } else if staff { 4u64 } else { 3u64 }
+    for row in reply.items("assets") {
+        if row.text("site_id") != site || row.has("purchase_id") != staff { return false }
+        if !staff && (row.text("status") == "IN_STOCK" ||
+            row.only("id site_id tenant_id version manufacturer serial model status").ordered() != row.ordered()) { return false }
+    }
+    reply.child("page").read<u64>("total_count")? == total && reply.child("consistency").ordered() == current_position(t).ordered()
+}
+
+impl verify.Model<AssetPageCase,AssetPageStep> for AssetPageModel {
+    fn init(_m: Self,mut out: Vec<AssetPageCase>) { out.push(AssetPageCase {}) }
+    fn actions(_m: Self,_s: AssetPageCase,mut out: Vec<AssetPageStep>) {
+        for reader in AssetPageReader.values() { out.push(.Read(reader)) }
+        for access in AssetPageAccess.values() { out.push(.Access(access)) }
+        for query in AssetPageQuery.values() { out.push(.Page(query)) }
+    }
+    fn step(_m: Self,s: AssetPageCase,a: AssetPageStep) -> Option<AssetPageCase> {
+        let next = s
+        match a {
+            .Read(reader) => next.reader = reader
+            .Access(access) => next.access = access
+            .Page(query) => next.query = query
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: AssetPageCase,mut errors: Vec<verify.FailureId>) {
+        if !(asset_page_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("AssetPage",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: indexed asset pages preserve visible totals and rows across access changes and retries" {
+    let t = trial_tx()
+    let sample = record_asset_fixture(mut t)?
+    let order = goods_order(sample.mounted.require("site_id")?,"P-43")?
+    replace_goods_units(mut order,[field("serial","next-A"),field("serial","next-B")])?
+    let _ = review_stock(mut t,mut order)?
+    let units = scoped_call(mut t,"ImportAssetPurchase",order)?.items("assets")
+    assert units.len() == 2
+    let _ = working_fixture(mut t,units[0])?
+    let active = working_fixture(mut t,units[1])?
+    let _ = asset_action(mut t,active,"START_MAINTENANCE")?
+    let terms = assignment_terms(t.now)
+    let _ = assign_operator(mut t,terms)?
+    let model = AssetPageModel { source:t,sample }
+    let spec = verify.spec<AssetPageModel,AssetPageCase,AssetPageStep>(model)
+    let run = spec.try_explore(.{ name:"AssetPage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 112 && run.space.generated_edges() == 1680
+}
+
+test "staff can follow a 500-unit page into the last record of a 501-unit site" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","warehouse")?
+    let q = field("site_id",site)
+    let page = field("page_size",501u64)
+    q.put("page",page)
+    // Synthetic read rows arrive in reverse ID order.
+    for i in 0..501 {
+        let id = "unit-${2000-i}"
+        let unit = field("site_id",site)
+        unit.set("serial",id)
+        unit.set("status","IN_STOCK")
+        let _ = t.save("asset",id,unit)
+        if i < 499 { continue }
+        let reply = selected_asset_page(t,q)?
+        let rows = reply.read<Vec<Doc>>("assets")?
+        let meta = reply.child("page")
+        assert rows.len() == 500 && rows[0].text("id") == id
+        assert meta.num("total_count") == i+1 && meta.text("next_page_token") == (if i == 499 { "" } else { "500" })
+    }
+    page.set("page_token","500")
+    q.put("page",page)
+    let tail = selected_asset_page(t,q)?
+    let last = tail.items("assets")
+    assert last.len() == 1 && last[0].text("id") == "unit-2000" && !tail.child("page").has("next_page_token")
+    q.remove("page")
+    assert selected_asset_page(t,q)?.items("assets").len() == 100
+}
+
+test "missing counts and corrupt asset pages fail before a corrected viewer retry" {
+    let t = trial_tx()
+    let sample = record_asset_fixture(mut t)?
+    let site = sample.mounted.require("site_id")?
+    let q = field("site_id",site)
+    assert (try record_asset_range(t,site,q,.None)) is .Err(e) && e.status == 409
+    assert (try record_asset_range(t,"absent",q,.Some(0))) is .Err(e) && e.status == 409
+    t.who = site_principal("viewer")
+    let scope = asset_scope(t,q)?
+    let first = sample.mounted.clone()
+    first.set("id","b")
+    let other = first.clone()
+    other.set("id","c")
+    let earlier = first.clone()
+    earlier.set("id","a")
+    let foreign = other.clone()
+    foreign.set("tenant_id","west")
+    let wrong = other.clone()
+    wrong.set("site_id",sample.elsewhere)
+    let stock = other.clone()
+    stock.set("status","IN_STOCK")
+    let broken = other.clone()
+    broken.remove("status")
+    for bad in [first.clone(),earlier,foreign,wrong,stock,broken] {
+        let page: Vec<Doc> = [first.clone(),bad.clone()]
+        let result = try record_asset_page(t,scope,field("total_count",2u64),move page)
+        assert result is .Err(e) && e.status == 409
+    }
+    let corrected = selected_asset_page(t,q)?.items("assets")
+    assert corrected.len() == 1 && corrected[0].ordered() == asset_summary(sample.mounted).ordered()
+}

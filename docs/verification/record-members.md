@@ -15,7 +15,7 @@ The faults cover a missing or incorrect sealed count, a shortage or surplus in e
 
 ## Check the private database
 
-Use the [synthetic PostgreSQL fixture](postgres-runner.md#exercise-the-private-database) and [record readback](record-order.md). The [verifier](../../adapters/database/postgres/verify_members.blood) starts with the verified rows in their original order. It derives [alarm selections](alarm-index.md), active TMF642 subscriptions and [detail selections](record-detail-index.md) for that owner. In the same transaction, it reconciles the two physical totals and each sealed count. It reads up to 500 members at a time, validates their positions and bindings, and compares each complete document with its source row.
+Use the [synthetic PostgreSQL fixture](postgres-runner.md#exercise-the-private-database) and [record readback](record-order.md). The [verifier](../../adapters/database/postgres/verify_members.blood) starts with the verified rows in their original order. It derives [alarm selections](alarm-index.md), active TMF642 subscriptions, [detail selections](record-detail-index.md) and [site inventory](record-asset-selection.md) for that owner. In the same transaction, it reconciles the two physical totals and each sealed count. It reads up to 500 members at a time, validates their positions and bindings, and compares each complete document with its source row.
 
 The [rollback control](../../tests/postgres/verify_members.blood) adds one fully bound member to an unexpected selection in a temporary transaction. Require rejection, close without committing and verify the owner again through a fresh connection. Discard a failed trial.
 

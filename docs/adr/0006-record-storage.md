@@ -32,7 +32,9 @@ Published alarm, work and inventory details use the same [typed selector](../../
 
 The [note transaction](../verification/record-note.md) resolves one visible ticket, applies the audience policy and looks up just the distinct candidate email hashes. The saved result, note and journal position commit together. Recheck access to the original ticket on a retry. The [recovery exercise](../verification/record-note-recovery.md) reads the same note after restart and logical restore.
 
-Use a fresh disposable cluster for `record-qualification/5`. The email-hash selection changes the record schema. Keep any prior fixture intact and import from the verified source again. The comparison does not modify the v25 store format.
+For [site inventory](../verification/record-asset-page.md), keep separate counts and asset ID order for staff and site viewers. A site viewer needs a current grant before seeing even an empty page. The supported writes never move an asset. A future movement must update both selections and counts in the same transaction.
+
+Use a fresh disposable cluster for `record-qualification/6`. The site selections add asset membership to the record schema. Keep any prior fixture intact and import from the verified source again. The comparison does not modify the v25 store format.
 
 The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
 
