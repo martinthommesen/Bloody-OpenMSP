@@ -1,0 +1,113 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordInventoryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordInventoryLink { Plain, Alias, Opaque, HashedPlain, RawPath, Malformed, Missing }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordInventoryHistory { Current, Stored, Replaced, Future, Retired }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordInventoryCase {
+    priv link: RecordInventoryLink = .Plain
+    priv history: RecordInventoryHistory = .Current
+    priv service: bool = false
+    priv denied: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordInventoryStep { Link(RecordInventoryLink), History(RecordInventoryHistory), Service, Denied }
+
+impl verify.Named<RecordInventoryStep> for RecordInventoryModel {
+    fn action_name(_m: Self,a: RecordInventoryStep) -> str { std.text.show(a) }
+}
+
+priv fn full_inventory_detail(t: Tx,q: Doc,lookup: DetailLookup) -> Doc fails { Fault } {
+    let _ = authorize_command(t,q)?
+    read_detail(t,q,lookup)?
+}
+
+priv fn record_inventory_agrees(s: RecordInventoryCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let room = "sid:room/a"
+    let _ = apply_mapping(mut t,room)?
+    for (uri,cfs) in [(RECORD_SERVICE,true),(room.clone(),false)] {
+        if s.history == .Stored {
+            let row = field("sid_uri",uri)
+            row.set("sid_layer",if cfs { "CUSTOMER_FACING_SERVICE" } else { "RESOURCE" })
+            row.set("display_name","Initial")
+            let _ = t.save("node",uri,row)
+            continue
+        }
+        let rows: Vec<Doc> = [inventory_link_node(uri,"Initial",cfs)]
+        if s.history != .Current {
+            let change = inventory_link_node(uri,"Replacement",cfs)
+            if s.history == .Retired { change.set("assertion_kind","NODE_RETIRE") }
+            if s.history == .Future { change.set("valid_from",stamp(t.now+10)) }
+            rows.push(change)
+        }
+        record_incident_context(mut t,rows)?
+    }
+    let service = s.link is .Plain | .HashedPlain
+    let sid = if service { RECORD_SERVICE } else { room.clone() }
+    let id = match s.link {
+        .Plain | .RawPath => sid.clone()
+        .Alias => "db-alias"
+        .Opaque => inventory_selector(sid)
+        .HashedPlain => "~${digest(sid)}"
+        .Malformed => "~π"
+        .Missing => "other"
+    }
+    let layer = if s.service { InventoryLayer.CustomerFacingService } else { InventoryLayer.Resource }
+    let lookup = DetailLookup { source:.Nodes(layer),id }
+    t.op = .ListNodes
+    t.who.role = if s.denied { .Requester } else { .Client }
+    let q = field("tenant_id",t.tenant)
+    q.put("sid_layer",layer)
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let actual = try selected_inventory_read(t,q,lookup)
+    let answer = try full_inventory_detail(t,q,lookup)
+    let expected = ServiceRead { who:t.who.clone(),op:t.op,input:q,answer }
+    if !same_service_answer(expected,actual) || before != std.json.encode(t.data) ||
+        directory != std.json.encode(t.directory) { return false }
+    if s.denied { return actual is .Err(e) && e.status == 403 }
+    let addressable = s.link is .Plain | .Alias | .Opaque
+    if !addressable || s.service != service || s.history == .Retired { return actual is .Err(e) && e.status == 404 }
+    let label = if s.history == .Replaced { "Replacement" } else { "Initial" }
+    actual is .Ok(row) && row.text("sid_uri") == sid && row.text("display_name") == label
+}
+
+impl verify.Model<RecordInventoryCase,RecordInventoryStep> for RecordInventoryModel {
+    fn init(_m: Self,mut out: Vec<RecordInventoryCase>) { out.push(RecordInventoryCase {}) }
+    fn actions(_m: Self,_s: RecordInventoryCase,mut out: Vec<RecordInventoryStep>) {
+        for link in RecordInventoryLink.values() { out.push(.Link(link)) }
+        for history in RecordInventoryHistory.values() { out.push(.History(history)) }
+        out.push(.Service)
+        out.push(.Denied)
+    }
+    fn step(_m: Self,s: RecordInventoryCase,a: RecordInventoryStep) -> Option<RecordInventoryCase> {
+        let next = s
+        match a {
+            .Link(link) => next.link = link
+            .History(history) => next.history = history
+            .Service => next.service = !s.service
+            .Denied => next.denied = !s.denied
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecordInventoryCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_inventory_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordInventory",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: record inventory detail preserves authorized layer and selector through refusal and retry" {
+    let spec = verify.spec<RecordInventoryModel,RecordInventoryCase,RecordInventoryStep>(RecordInventoryModel {})
+    let run = spec.try_explore(.{ name:"RecordInventory",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 140 && run.space.generated_edges() == 1960
+}

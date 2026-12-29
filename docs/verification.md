@@ -55,6 +55,8 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Ticket notes](verification/record-note.md) | Check a new entry and its saved reply against current ticket and audience rules. |
 | [Note recovery](verification/record-note-recovery.md) | Check a keyed note after a confirmed commit, a database restart and a logical restore. |
 | [Asset detail](verification/record-asset-detail.md) | Verify the asset, its site hierarchy and the reader’s current grants. |
+| [Published work and alarms](verification/record-published-detail.md) | Check the saved work item or alarm selected by a typed detail request. |
+| [Published inventory](verification/record-inventory-detail.md) | Resolve one service or resource and check its current layer under the list permission. |
 | [Topology detail](verification/record-node-detail.md) | Resolve one SID, its aliases and its current facts. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |

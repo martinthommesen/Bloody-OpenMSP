@@ -28,6 +28,8 @@ The company checkpoint preserves journal order. It also serializes writers for a
 
 The same [transaction boundary](../verification/record-commands.md) serves ticket, asset and topology detail reads. A [bounded selection](../verification/record-detail-index.md) preserves source order for display keys, grants and facts. Candidate rows alone cannot establish visibility or current state. The application and domain handlers make those decisions. An oversized bucket stops the transfer before commit, since dropping a late grant or retirement could change the answer.
 
+Published alarm, work and inventory details use the same [typed selector](../../application/details.blood) and list authority as the local path. Resolve the requested item in the selected company, then project one visible record. This comparison starts after transport parsing and leaves the public listener on v25.
+
 The [note transaction](../verification/record-note.md) resolves one visible ticket, applies the audience policy and looks up just the distinct candidate email hashes. The saved result, note and journal position commit together. Recheck access to the original ticket on a retry. The [recovery exercise](../verification/record-note-recovery.md) reads the same note after restart and logical restore.
 
 Use a fresh disposable cluster for `record-qualification/5`. The email-hash selection changes the record schema. Keep any prior fixture intact and import from the verified source again. The comparison does not modify the v25 store format.

@@ -1,0 +1,112 @@
+namespace openmsp
+
+priv struct PublishedDetailModel {
+    priv source: Tx
+    priv ticket: str
+    priv alarm: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PublishedReference { Id, Display, Tenant, Internal, WrongKind, Padded, Empty, Alarm, PaddedAlarm, EmptyAlarm }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PublishedDetailCase {
+    priv reader: WorkReader = .Desk
+    priv key: PublishedReference = .Id
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PublishedDetailStep { Reader(WorkReader), Key(PublishedReference) }
+
+impl verify.Named<PublishedDetailStep> for PublishedDetailModel {
+    fn action_name(_m: Self,a: PublishedDetailStep) -> str { std.text.show(a) }
+}
+
+priv fn full_published_detail(t: Tx,q: Doc,lookup: DetailLookup) -> Doc fails { Fault } {
+    let _ = authorize_command(t,q)?
+    read_detail(t,q,lookup)?
+}
+
+priv fn published_detail_agrees(m: PublishedDetailModel,s: PublishedDetailCase) -> bool fails { Fault } {
+    let collection: PublishedCollection = match s.key {
+        .Alarm | .PaddedAlarm | .EmptyAlarm => .Alarms
+        .WrongKind => .Work(.Problem)
+        _ => .Work(.TroubleTicket)
+    }
+    let id = match s.key {
+        .Id => m.ticket.clone()
+        .Display | .WrongKind => "INC-2"
+        .Tenant => "INC-5"
+        .Internal => "INC-6"
+        .Padded => " INC-2 "
+        .Empty | .EmptyAlarm => ""
+        .Alarm => m.alarm.clone()
+        .PaddedAlarm => "${m.alarm} "
+    }
+    let lookup = DetailLookup { source:collection,id }
+    let full = m.source.clone()
+    full.op = collection_read(collection).command
+    full.who.role = match s.reader {
+        .Desk => Role.Operator
+        .Reporter | .Other => Role.Requester
+        .Client => Role.Client
+        .Auditor => Role.Auditor
+    }
+    if s.reader == .Other { full.who.actor = "another" }
+    let t = work_detail_snapshot(full,full.who)
+    t.op = full.op
+    let q = published_detail_input(collection,full.tenant)
+    let expected = try full_published_detail(full,q,lookup)
+    let actual = try selected_published_detail(mut t,full.data,q,lookup)
+    if !same_alarm_partition(t.directory,full.directory,true) || t.seq() != full.seq() ||
+        !t.data.journal.is_empty() || !t.data.receipts.is_empty() { return false }
+    let denied = s.reader == .Auditor || lookup.id.is_empty() || (collection == .Alarms && s.reader != .Desk)
+    let masked = s.reader == .Other || (s.key == .Tenant && s.reader == .Reporter) ||
+        (s.key == .Internal && s.reader != .Desk)
+    if denied || masked || (s.key is .WrongKind | .Padded | .PaddedAlarm) {
+        if denied && !t.data.rows.is_empty() { return false }
+        let status = if denied { 403u64 } else { 404u64 }
+        return expected is .Err(e) && e.status == status && actual is .Err(f) && std.json.encode(e) == std.json.encode(f)
+    }
+    let .Ok(row) = actual else { return false }
+    let saved = match s.key {
+        .Alarm => full.get("alarm",m.alarm)?
+        .Id | .Display => full.get("work_item",m.ticket)?
+        .Tenant | .Internal => resolve_work(full.data,lookup.id)?
+        _ => return false
+    }
+    t.data.rows.len() == 1 && expected is .Ok(value) && row.ordered() == value.ordered() && row.ordered() == saved.ordered()
+}
+
+impl verify.Model<PublishedDetailCase,PublishedDetailStep> for PublishedDetailModel {
+    fn init(_m: Self,mut out: Vec<PublishedDetailCase>) { out.push(PublishedDetailCase {}) }
+    fn actions(_m: Self,_s: PublishedDetailCase,mut out: Vec<PublishedDetailStep>) {
+        for key in PublishedReference.values() { out.push(.Key(key)) }
+        for reader in WorkReader.values() { out.push(.Reader(reader)) }
+    }
+    fn step(_m: Self,s: PublishedDetailCase,a: PublishedDetailStep) -> Option<PublishedDetailCase> {
+        let next = s
+        match a {
+            .Key(key) => next.key = key
+            .Reader(reader) => next.reader = reader
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: PublishedDetailCase,mut errors: Vec<verify.FailureId>) {
+        if !(published_detail_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("PublishedDetail",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: published records preserve exact keys, visibility and raw work or alarm details through retries" {
+    let source = work_detail_source()?
+    let ticket = work_by_ref(source,"INC-2")?.require("id")?
+    let alarm = commit_test(mut source,.IngestAlarm,disk_issue("sid:array","disk-a"))?.child("alarm").require("id")?
+    source.now += 7200
+    let model = PublishedDetailModel { source,ticket,alarm }
+    let spec = verify.spec<PublishedDetailModel,PublishedDetailCase,PublishedDetailStep>(model)
+    let run = spec.try_explore(.{ name:"PublishedDetail",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 50 && run.space.generated_edges() == 750
+}
