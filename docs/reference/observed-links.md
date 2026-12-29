@@ -20,19 +20,21 @@ Send `source_id`, `expected_version`, `resource_version` and `reason`. Change `e
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Supply `source_id`. Returns `source` with the current resource name and revision, the latest submission header if any and `collecting`. The last field describes binding eligibility. Scheduled observers include `poll` for collection status. Check the latest evidence separately for freshness.
+Supply `source_id`. Returns `source` with its own `version`, the current `site_version`, the resource name and revision, and `collecting` for binding eligibility. If present, `latest` describes the last submission and can refer to an older site revision. Scheduled observers include `poll` for collection status. Check the latest evidence separately for freshness.
 
 ## ListLinkSources
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Optionally supply `resource_id`, `site_id` and `page`. Both filters must agree. Returns `sources` at active sites, including disabled observers and bindings that need revision.
+Optionally supply `resource_id`, `site_id` and `page`. Both filters must agree. Returns `sources` at active sites with the same current `site_version` as `GetLinkSource`. Includes disabled observers and bindings that need revision.
 
 ## RecordLinkSnapshot
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-For a direct source only, send `source_id`, `expected_version`, `observed_at` as Unix seconds and `snapshot_json` as the original text. Omit an idempotency key. Returns `snapshot` and `duplicate`. A repeat of the latest fresh document at the same time and the same source and site revisions makes no write.
+For a direct source only, send `source_id`, the observer revision as `expected_version`, the captured `site_version`, `observed_at` as Unix seconds and `snapshot_json` as the original text. Omit an idempotency key. Returns `snapshot` and `duplicate`. A repeat of the latest fresh document at the same time and the same source and site revisions makes no write.
+
+Use a positive unsigned JSON integer for `site_version`. A missing, mistyped or zero value returns 400. A different site revision returns 409 even if the timestamp appears current. Collect a fresh sample after an edit.
 
 The observation can share a second with initial site registration or the current observer revision. After a site edit, take the sample strictly after the latest edit and any resumption. Earlier, ambiguous or conflicting observations return 409. [Prepare an observation](../observed-links.md#choose-a-format).
 
@@ -70,15 +72,15 @@ Supply `link_id`, `expected_version`, `reason` and `evidence_reference`. Returns
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply `sources` with 1–128 distinct `{id, version}` bindings. Returns `idle`, `unavailable` and, if due, a single source and a 45-second `lease`. The worker must match the enrolled actor and approved peer. [Configure polling](../observed-links.md#poll-a-known-source).
+Supply `sources` with 1–128 distinct `{id, version}` bindings. Returns `idle`, `unavailable` and, if due, a single source, its current `site_version` and a 45-second `lease`. The worker must match the enrolled actor and approved peer. [Configure polling](../observed-links.md#poll-a-known-source).
 
 ## ReportLinkPoll
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
-Supply `source_id`, `expected_version`, `lease` and either `observed_at` with `snapshot_json` or `failure` (`CREDENTIAL`, `TRANSPORT`, `REFUSED` or `UNREADABLE`). Returns `outcome`, `consecutive_failures` and `next_poll_at`. A valid failure ends only this claim. Reclaim after expiry if delivery was uncertain.
+Supply `source_id`, `expected_version`, `lease` and either `site_version`, `observed_at` and `snapshot_json` together, or just `failure` (`CREDENTIAL`, `TRANSPORT`, `REFUSED` or `UNREADABLE`). Returns `outcome`, `consecutive_failures` and `next_poll_at`. A valid failure ends only this claim. Reclaim after expiry if delivery was uncertain.
 
-The [same observation times](#recordlinksnapshot) apply to polled reports. A site edit invalidates the old lease (403). With a current lease, a stale sample returns 409 and leaves the lease open. Send a fresh sample or report a failure before expiry.
+The [same site revision and observation time rules](#recordlinksnapshot) apply to polled reports. A site edit invalidates the old lease (403). With a current lease, a stale sample returns 409 and leaves the lease open. Send a fresh sample or report a failure before expiry.
 
 ## PreviewLinkSource
 
