@@ -104,3 +104,72 @@ test "plain context has no extra allocation for an equal length customer service
     let other = context_allocations("RESOURCE_FACING_SERVICE")?
     assert context_allocations("CUSTOMER_FACING_SERVICE")? <= other
 }
+
+// The attributes travel as a string. Its object can fit on its own even
+// when enclosing the selected property in a service list would go too deep.
+priv fn nested_service(mut t: Tx,depth: u64) fails { Fault } {
+    let raw = "0"
+    for _ in 0..depth { raw = "[$raw]" }
+    let app = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+    app.set("attributes_json","{\"environment\":\"production\",\"sla_tier\":\"silver\",\"require_client_prod_cosign\":true,\"business_criticality\":$raw}")
+    record_incident_context(mut t,[app])?
+    let g = project(t)?
+    let node = g.nodes.get_view("sid:cfs:app") ?? fail missing("test service")
+    if node.child("properties").value("business_criticality").encode() != raw {
+        fail conflict("service attribute lost before projection")
+    }
+}
+
+test "a deep service property cannot erase the service from automatic ticket assignment" {
+    let t = topology_fixture()?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Missing route","primary_resource_uri":"sid:db"}"#)?
+    let row = commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+    assert row.read<Vec<str>>("impacted_cfs_uris")? == ["sid:cfs:app"]
+}
+
+test "a graph that cannot fit in a reply rejects both reads without null fields" {
+    let t = topology_fixture()?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    let roots = field<Vec<str>>("target_sid_uris",["sid:db"])
+    let query = field("root_sid_uri","sid:db")
+    let blast = refused_command(mut t,.GetBlastRadius,roots,400)
+    let context = refused_command(mut t,.GetServiceSubgraph,query,400)
+    assert blast && context
+    nested_service(mut t,0)?
+    assert commit_test(mut t,.GetBlastRadius,roots)?.read<Vec<Doc>>("authorized_impacted_services")?.len() == 1
+    assert commit_test(mut t,.GetServiceSubgraph,query)?.read<Vec<Doc>>("nodes")?.len() == 2
+}
+
+test "unrepresentable service evidence cannot grant a worker an automatic action or consume its key" {
+    let t = agent_fixture()?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    t.who.role = .Worker
+    let request = proposal(t,"sid:db")
+    request.set("idempotency_key","hold-for-review")
+    assert refused_command(mut t,.EvaluateAgentAction,request,400)
+    assert t.all("charge").is_empty() && t.all("action").is_empty() && t.all("approval").is_empty()
+    t.who.role = .Admin
+    nested_service(mut t,0)?
+    t.who.role = .Worker
+    let choice = commit_test(mut t,.EvaluateAgentAction,request)?
+    assert choice.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && t.all("charge").is_empty()
+    let review = t.get("approval",choice.require("approval_request_id")?)?
+    assert review.child("policy").read<Quorum>("required_quorum")?.require_client_prod_cosign
+}
+
+test "an amendment cannot erase service evidence or replace the reviewed payload on failure" {
+    let t = agent_fixture()?
+    let pending = submitted_action(mut t)?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    let edit = field("approval_request_id",pending.require("id")?)
+    edit.set("expected_payload_digest",pending.require("payload_digest")?)
+    edit.number("expected_version",pending.read<u64>("version")?)
+    edit.put("modified_input",ActionInput { target_uris:["sid:db"],expected_revision:"v1",parameters:field("replicas",5u64) })
+    assert refused_command(mut t,.DecideApprovalRequest,edit,400)
+    assert t.all("action").len() == 1 && t.all("action")[0].text("status") == "PENDING" && t.all("charge").is_empty()
+    nested_service(mut t,0)?
+    let updated = commit_test(mut t,.DecideApprovalRequest,edit)?.child("approval")
+    assert updated.require("payload_digest")? != pending.text("payload_digest")
+    assert updated.child("policy").read<Quorum>("required_quorum")?.require_client_prod_cosign
+}
