@@ -1,0 +1,63 @@
+namespace openmsp
+
+/// North stays in the directory. Acme can save receipts without any
+/// journal entries. West has independent work under the same provider.
+priv fn cutover_fixture(path: str) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let server = transport_fixture(path)?
+    let owner = Principal { actor:"tester",role:.Owner,tenant:"*" }
+    for company in ["north","west"] {
+        let q = field("slug",company)
+        q.set("display_name",company)
+        let _ = run_command(path,server.secret,owner,.CreateTenant,q)?
+    }
+    move server
+}
+
+priv fn cutover_ticket(s: Server) -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let admin = Principal { actor:"dispatcher",role:.Admin,tenant:"west" }
+    run_command(s.path,s.secret,admin,.CreateWorkItem,repeated_ticket("ticket"))?
+}
+
+test "a v25 checkpoint detects fresh receipts even when the company journal stays empty" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("cutover")?
+        defer dir.close_quiet()
+        let path = dir.join("source.db")?
+        let s = cutover_fixture(path)?
+        let directory = inspect_store(path,s.secret,"")?
+        assert directory.format == "openmsp/v25/aes-256-gcm" && directory.partitions == 1
+        assert directory.rows == 3 && directory.journal_entries == 3 && directory.receipts == 0
+
+        let a = field("idempotency_key","seal-0")
+        let b = field("idempotency_key","seal-1")
+        let first = test_owner(s,.SealMerkleAnchor,a)?
+        assert first.read<bool>("no_unanchored_entries")?
+        assert first.child("consistency").read<u64>("jetstream_seq")? == 0
+        let receipt = inspect_store(path,s.secret,"")?
+        assert receipt.partitions == 2 && receipt.receipts == 1 && receipt.receipt_pages == 1
+        assert receipt.snapshot_id != directory.snapshot_id
+
+        let second = test_owner(s,.SealMerkleAnchor,b)?
+        assert second.ordered() == first.ordered()
+        let pair = inspect_store(path,s.secret,"")?
+        assert pair.rows == directory.rows && pair.journal_entries == directory.journal_entries
+        assert pair.partitions == receipt.partitions && pair.receipts == 2 && pair.snapshot_id != receipt.snapshot_id
+        assert (try inspect_store(path,s.secret,receipt.snapshot_id)) is .Err(e) && e.status == 409
+        assert test_owner(s,.SealMerkleAnchor,a)?.ordered() == first.ordered()
+        assert inspect_store(path,s.secret,pair.snapshot_id)? == pair
+
+        let created = cutover_ticket(s)?
+        let ticket = created.read<Doc>("work_item")?
+        assert ticket.require("tenant_id")? == "west" && ticket.read<u64>("version")? == 1
+        let ready = inspect_store(path,s.secret,"")?
+        assert ready.partitions == 3 && ready.rows == 4 && ready.journal_entries == 4
+        assert ready.receipts == 3 && ready.snapshot_id != pair.snapshot_id
+        assert cutover_ticket(s)?.ordered() == created.ordered()
+        assert test_owner(s,.SealMerkleAnchor,b)?.ordered() == second.ordered()
+        assert test_owner(s,.VerifyAuditChain,Doc {})?.read<u64>("verified_entry_count")? == 0
+        let companies = test_owner(s,.ListAuthorizedTenants,Doc {})?.read<Vec<Doc>>("tenants")?
+        let north = companies.filter { row => row.text("id") == "north" }
+        assert companies.len() == 3 && north.len() == 1
+        assert inspect_store(path,s.secret,ready.snapshot_id)? == ready
+    }
+}

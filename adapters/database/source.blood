@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv struct SourcePartition {
+    priv owner: str
+    priv ordinal: u64
+    priv data: Partition
+}
+
+@derive(Copy)
+priv enum SourceCursor { Reading(u64), Finished, Failed }
+
+priv linear struct VerifiedSource {
+    priv db: bsqlite.Database
+    priv secret: str
+    priv report: StoreInspection
+    priv owners: Vec<str>
+    priv parts: Vec<str>
+    priv cursor: SourceCursor = .Reading(0)
+}
+
+priv fn close_verified_source(move source: VerifiedSource) needs { std.sys.Fs } {
+    let VerifiedSource { db,secret,.. } = move source
+    std.text.zeroize(mut secret)
+    bsqlite.Database.close(move db)
+}
+
+priv fn pin_verified_source(path: str,secret: str,expected: str) -> VerifiedSource
+    needs { std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    if !digest_text(expected) { fail invalid("supply a trusted 64-character lowercase snapshot ID") }
+    if !store_exists(path)? { fail missing("database") }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = open_partition_access(path,key,false)?
+    errdefer bsqlite.Database.close(move db)
+    let report = inspect_snapshot(mut db,secret)?
+    if !std.crypto.ct_eq(expected,report.snapshot_id) { fail conflict("source does not match the trusted snapshot") }
+    let owners = stored_partitions(mut db)?
+    if owners.len() != report.partitions { fail conflict("source partition count changed") }
+    VerifiedSource { db:move db,secret:secret.clone(),report,owners,parts:[FORMAT] }
+}
+
+/// Open an independently identified frozen copy. Verification and every
+/// subsequent read share the same read transaction.
+priv fn open_verified_source(path: str,secret: str,expected: str) -> VerifiedSource
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    pin_verified_source(path,secret,expected) catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        bsqlite.Error.Busy => fail conflict("source busy, retry the verified read")
+        _ => fail conflict("could not verify the source database")
+    }
+}
+
+priv fn merge_source_page(mut data: Partition,move page: Map<str,Receipt>) fails { Fault } {
+    for key in page.keys_view() {
+        if data.receipts.contains(key) { fail conflict("duplicate source receipt") }
+    }
+    for key in page.keys() {
+        let saved = page.remove(key) ?? fail conflict("missing source receipt")
+        data.receipts.insert(key.clone(),saved)
+    }
+}
+
+priv fn read_source_partition(mut source: VerifiedSource,ordinal: u64) -> Option<SourcePartition>
+    needs { std.sys.Fs } fails { bsqlite.Error,Fault } {
+    if ordinal == source.report.partitions {
+        // Bind completion to the exact ordered seals consumed on this pass.
+        if !std.crypto.ct_eq(digest(encode_parts(source.parts)),source.report.snapshot_id) {
+            fail conflict("source changed during the verified read")
+        }
+        let _ = source.db.exec("COMMIT")?
+        source.cursor = .Finished
+        return .None
+    }
+    let owner = source.owners.get(ordinal) ?? fail conflict("missing source owner")
+    let text = partition_text(mut source.db,owner)? ?? fail conflict("missing stored source partition")
+    let data = open_partition(mut source.db,source.secret,owner,.Complete,text)?
+    for slot in data.receipt_pages.keys() {
+        let revision = data.receipt_pages.remove(slot) ?? fail conflict("missing source receipt revision")
+        let pin = ReceiptPin { slot:slot.clone(),revision }
+        let page = read_closed_page(mut source.db,source.secret,owner,pin)?
+        merge_source_page(mut data,move page)?
+    }
+    source.parts.push(encode_parts([owner.clone(),digest(text)]))
+    source.cursor = .Reading(ordinal+1)
+    .Some(SourcePartition { owner,ordinal,data:move data })
+}
+
+/// Stage each owner privately until the first successful end of stream.
+/// A failed read can only be closed and restarted from a verified open.
+priv fn next_source_partition(mut source: VerifiedSource) -> Option<SourcePartition>
+    needs { std.sys.Fs } fails { Fault } {
+    let ordinal = match source.cursor {
+        .Reading(index) => index
+        .Finished => return .None
+        .Failed => fail conflict("restart the failed source read")
+    }
+    source.cursor = .Failed
+    read_source_partition(mut source,ordinal) catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail conflict("could not finish the verified source read")
+    }
+}

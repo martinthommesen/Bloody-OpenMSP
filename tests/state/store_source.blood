@@ -1,0 +1,130 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SourceModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SourceStage { Closed, Reading(u64), Failed, Finished, Broken }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SourceCase {
+    priv owners: u64
+    priv stage: SourceStage = .Closed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SourceAction { Open, WrongKey, WrongCheckpoint, Read, LosePartition, Close }
+
+priv fn source_item_matches(item: SourcePartition,ordinal: u64) -> bool {
+    let p = item.data
+    if item.ordinal != ordinal || !p.receipt_pages.is_empty() || p.archived.count != 0 { return false }
+    match ordinal {
+        0 => item.owner == "_provider" && p.rows.len() == 3 && p.has("tenant","north") && p.sequence() == 3
+        1 => item.owner == "acme" && p.receipts.len() == 2 && p.rows.is_empty() && p.sequence() == 0
+        2 => item.owner == "west" && p.receipts.len() == 1 && p.all("work_item").len() == 1 && p.sequence() == 1
+        _ => false
+    }
+}
+
+// Reconstruct the prefix read so far on the real adapter. North exists in
+// the directory only. Requesting it in place of an inventoried partition
+// injects a missing row without changing the database or its locks.
+priv fn source_read_step(server: Server,report: StoreInspection,s: SourceCase,a: SourceAction) -> SourceStage
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let source = open_verified_source(server.path,server.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    let count = match s.stage {
+        .Reading(n) => n
+        .Finished => s.owners
+        .Failed => 0
+        _ => return .Broken
+    }
+    for i in 0..count {
+        let item = next_source_partition(mut source)? ?? return .Broken
+        if !source_item_matches(item,i) { return .Broken }
+    }
+    if s.stage == .Finished && next_source_partition(mut source)?.is_some() { return .Broken }
+    if s.stage == .Failed || a == .LosePartition {
+        let original = source.owners.get(count) ?? return .Broken
+        source.owners[count] = "north"
+        let refused = try next_source_partition(mut source)
+        source.owners[count] = original
+        if !(refused is .Err(e) && e.status == 409) { return .Broken }
+        if !(try next_source_partition(mut source)).is_err() { return .Broken }
+        return if a == .Close { SourceStage.Closed } else { SourceStage.Failed }
+    }
+    if a == .Close { return .Closed }
+    let result = next_source_partition(mut source)?
+    if count == s.owners { return if result.is_none() { SourceStage.Finished } else { SourceStage.Broken } }
+    if !source_item_matches(result ?? return .Broken,count) { return .Broken }
+    .Reading(count+1)
+}
+
+priv fn source_step(s: SourceCase,a: SourceAction) -> SourceStage
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault,std.sys.IoError } {
+    let server = cutover_fixture("/source/store.db")?
+    let initial = inspect_store(server.path,server.secret,"")?
+    if s.owners >= 2 {
+        for key in ["first","second"] {
+            let _ = test_owner(server,.SealMerkleAnchor,field("idempotency_key",key))?
+        }
+    }
+    if s.owners == 3 { let _ = cutover_ticket(server)? }
+    let report = inspect_store(server.path,server.secret,"")?
+    let bytes = std.sys.Fs.read(server.path)?
+    if report.partitions != s.owners { return .Broken }
+    let next = if s.stage == .Closed {
+        let key = if a == .WrongKey { OTHER_TEST_KEY } else { STORE_TEST_KEY }
+        let id = if a != .WrongCheckpoint { report.snapshot_id.clone() }
+            else if s.owners > 1 { initial.snapshot_id.clone() } else { digest("other store") }
+        let result = try source_probe(server.path,key,id)
+        if a == .Open {
+            if !(result is .Ok(r) && r == report) { return .Broken }
+            SourceStage.Reading(0)
+        } else {
+            if !(result is .Err(e) && e.status == 409) { return .Broken }
+            SourceStage.Closed
+        }
+    } else { source_read_step(server,report,s,a)? }
+    if bytes != std.sys.Fs.read(server.path)? || report != source_probe(server.path,server.secret,report.snapshot_id)? {
+        return .Broken
+    }
+    next
+}
+
+impl verify.Named<SourceAction> for SourceModel {
+    fn action_name(_m: Self,a: SourceAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SourceCase,SourceAction> for SourceModel {
+    fn init(_m: Self,mut out: Vec<SourceCase>) {
+        for owners in 1..=3 { out.push(SourceCase { owners }) }
+    }
+    fn actions(_m: Self,s: SourceCase,mut out: Vec<SourceAction>) {
+        if s.stage == .Closed {
+            out.push(.Open)
+            out.push(.WrongKey)
+            out.push(.WrongCheckpoint)
+            return
+        }
+        out.push(.Read)
+        out.push(.Close)
+        if s.stage is .Reading(n) && n < s.owners { out.push(.LosePartition) }
+    }
+    fn step(_m: Self,s: SourceCase,a: SourceAction) -> Option<SourceCase> {
+        let stage = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            source_step(s,a) ?? SourceStage.Broken
+        }
+        .Some(SourceCase { owners:s.owners,stage })
+    }
+    fn check(_m: Self,s: SourceCase,mut errors: Vec<verify.FailureId>) {
+        if s.stage == .Broken { errors.push(verify.FailureId.invariant("source",.Custom("inconsistent source walk"))) }
+    }
+}
+
+test "model: the verified source yields each owner once or stops until a fresh checked open" {
+    let spec = verify.spec<SourceModel,SourceCase,SourceAction>(SourceModel {})
+    let run = spec.try_explore(.{ name:"verified source",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 18 && run.space.generated_edges() == 45
+}
