@@ -1,0 +1,83 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DeliveryRevisionModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DeliveryDue { Queued, Expired, Retry, Withdrawn }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DeliveryRevisionCase {
+    priv due: DeliveryDue = .Queued
+    priv pinned: bool = false
+    priv delayed: bool = false
+}
+
+impl verify.Named<DeliveryRevisionCase> for DeliveryRevisionModel {
+    fn action_name(_m: Self,a: DeliveryRevisionCase) -> str { std.text.show(a) }
+}
+
+priv fn delivery_revision_matches(s: DeliveryRevisionCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let sub = webhook_ticket(mut t)?
+    let peer = ApprovedPeer { id:sub.clone(),version:1,url:"https://notify.test/events",secret_ref_uri:"" }
+    let request = if s.pinned { field<Vec<ApprovedPeer>>("destinations",[peer]) }
+        else { field<Vec<str>>("subscription_ids",[sub.clone()]) }
+    let queued = t.all("delivery")
+    if queued.len() != 1 { return false }
+    let id = queued[0].require("id")?
+    let first = Doc {}
+    if s.due != .Queued {
+        first = pickup(mut t,sub)?.read<Doc>("delivery")?
+        if s.due == .Retry { let _ = commit_test(mut t,.CompleteDelivery,delivery_report(first,503))? }
+        if s.due == .Withdrawn {
+            t.who.role = .Admin
+            let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",sub))?
+            t.who.role = .Worker
+        }
+    }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let prior = t.get("delivery",id)?
+    t.now = prior.read<u64>("next_attempt_at")?
+    if s.delayed { t.now += 7 }
+    let result = commit_test(mut t,.ClaimDelivery,request)?
+    let saved = t.get("delivery",id)?
+    if saved.num("version") != prior.num("version")+1 || saved.time("updated_at")? != t.now ||
+        saved.text("created_at") != prior.text("created_at") || saved.has("lease") { return false }
+    if s.due == .Withdrawn {
+        return result.flag("idle") && !result.has("delivery") && result.num("cancelled_deliveries") == 1 &&
+            saved.read<DeliveryStatus>("status")? == .Cancelled && !saved.has("lease_hash") &&
+            refused_command(mut t,.CompleteDelivery,delivery_report(first,204),403)
+    }
+    let grant = result.read<Doc>("delivery")?
+    !result.flag("idle") && grant.text("id") == id && grant.text("tenant_id") == t.tenant &&
+        grant.read<DeliveryStatus>("status")? == .Sending && grant.num("version") == saved.num("version") &&
+        grant.text("updated_at") == saved.text("updated_at") && grant.text("created_at") == saved.text("created_at") &&
+        grant.num("attempt_count") == prior.num("attempt_count")+1 && grant.num("next_attempt_at") == t.now+60 &&
+        grant.num("subscription_version") == 1 && !grant.has("lease_hash") &&
+        saved.require("lease_hash")? == digest(grant.require("lease")?)
+}
+
+impl verify.Model<DeliveryRevisionCase,DeliveryRevisionCase> for DeliveryRevisionModel {
+    fn init(_m: Self,mut out: Vec<DeliveryRevisionCase>) { out.push(DeliveryRevisionCase {}) }
+    fn actions(_m: Self,_s: DeliveryRevisionCase,mut out: Vec<DeliveryRevisionCase>) {
+        for due in DeliveryDue.values() {
+            for pinned in [false,true] {
+                for delayed in [false,true] { out.push(DeliveryRevisionCase { due,pinned,delayed }) }
+            }
+        }
+    }
+    fn step(_m: Self,_s: DeliveryRevisionCase,a: DeliveryRevisionCase) -> Option<DeliveryRevisionCase> { .Some(a) }
+    fn check(_m: Self,s: DeliveryRevisionCase,mut errors: Vec<verify.FailureId>) {
+        if !(delivery_revision_matches(s) ?? false) {
+            errors.push(verify.FailureId.invariant("DeliveryRevision",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a due delivery exposes the saved lease revision or cancels after withdrawal" {
+    let spec = verify.spec<DeliveryRevisionModel,DeliveryRevisionCase,DeliveryRevisionCase>(DeliveryRevisionModel {})
+    let run = spec.try_explore(.{ name:"DeliveryRevision",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 256
+}
