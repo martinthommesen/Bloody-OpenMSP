@@ -4,7 +4,9 @@
 
 These commands record decisions on existing services. They never migrate credentials, change an assignment or contract, send a page, create a live case, alter an invoice or move money. Use synthetic data and opaque evidence references. Dates are whole-second RFC 3339 timestamps.
 
-Use 1–64 lowercase ASCII letters, digits or internal hyphens for each reference. The command rejects surrounding spaces in an approval, sign-off, review or correction reference (400). For `reason` and `corrective_action`, supply visible text on one line. The service strips surrounding ASCII spaces and saves up to 128 Unicode scalar values. Longer text is rejected. When retrying a saved request, preserve the original input. Changing even the spaces around a reason conflicts with the saved key (409).
+Use 1–64 lowercase ASCII letters, digits or internal hyphens for each reference. Both the workspace and the command reject surrounding spaces in an approval, sign-off, review or correction reference (400). The workspace checks references before **Confirm review**. Correct the field and choose **Review details** again. Leave an optional reference empty to omit it.
+
+For `reason` and `corrective_action`, supply visible text on one line. The service strips surrounding ASCII spaces and saves up to 128 Unicode scalar values. Longer text is rejected. When retrying a saved command, preserve the original input. Changing even the spaces around a reason conflicts with the saved key (409).
 
 Use the [shared request fields and tenant selector](decision-core.md#submit-a-decision). A proposal or exit plan starts a decision with a `scope_token`. Each requires a signed handover, an accepted purchase and an active customer duty on the same delivery. Call `GetServiceDecision` for the current status and a fresh `review_token` before each later action. A retry of the same request returns the original acknowledgement with current access.
 
@@ -98,6 +100,8 @@ If permission expires, use a fresh plan reference and obtain new authorization. 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
 The same alternate supplies a fresh `test_reference` and the following answers as text. Use exact decimal strings for counts and seconds, including `"0"` when there is no open work. Missing answers count as untested. The server compares answers to the pinned record and measures elapsed time from the start command. A result exactly at the objective is on time.
+
+In the workspace, enter one open duty per line without spaces around the name. Copy each answer exactly. The confirmation page shows quotation marks around a single-line answer with surrounding spaces so you can spot them before submitting. The original support evidence is an answer. Extra spaces can make that answer incorrect even when the fresh test reference is valid.
 
 | Step | Answer fields |
 | --- | --- |
