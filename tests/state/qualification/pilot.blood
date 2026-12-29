@@ -1,0 +1,85 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkerTimingModel {}
+
+@derive(Copy,Eq,Show,Hash,std.Enum)
+priv enum WorkerTiming {
+    Before, Exact, Late, Overlap, Backwards, NoClaim, NoReport, Refused, Error, Pending
+}
+
+priv fn worker_timing_matches(probe: WorkerTiming) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,41)?
+    let slot = workload_slot(p,.Worker,0) ?? return false
+    let t = slot.due_us
+    let claim = TrialAttempt { start_us:t+5,end_us:t+20,admission:.Admitted,result:.Reply }
+    let report = TrialAttempt { start_us:t+20,end_us:t+40,admission:.Admitted,result:.Reply }
+    match probe {
+        .Before => report.end_us -= 1
+        .Exact => {}
+        .Late => report.end_us += 1
+        .Overlap => report.start_us -= 1
+        .Backwards => claim.start_us = t+21
+        .NoClaim => claim.result = .Refused
+        .NoReport => report.admission = .NotAdmitted
+        .Refused => report.result = .Refused
+        .Error => report.result = .Failed
+        .Pending => report.result = .Pending
+    }
+    let result = try worker_interval(claim,report)
+    let .Ok(combined) = result else { return probe is .NoClaim | .NoReport | .Overlap | .Backwards | .Pending }
+    if combined.start_us != claim.start_us || combined.end_us != report.end_us ||
+        combined.result != report.result || combined.admission != .Admitted { return false }
+    let credit = try trial_status(slot,40,[combined],.Verified(1))
+    match probe {
+        .Before | .Exact => credit is .Ok(.OnTime)
+        .Late => credit is .Ok(.Late)
+        .Refused => credit.is_err() && trial_status(slot,40,[combined],.Rejected)? == .Rejected
+        .Error => credit.is_err() && trial_status(slot,40,[combined],.Failed)? == .Failed
+        _ => false
+    }
+}
+
+// Check conservation per company. An aggregate across two companies
+// would hide a missing job in one and an extra job in the other.
+priv fn backlog_evidence_matches(probe: WorkerTiming) -> bool {
+    let queue = PilotQueue { enqueued:1,completed:1,claim_us:[10],completion_us:[20] }
+    let rows = WorkloadBacklog { delivered:1 }
+    match probe {
+        .Before => { rows.delivered = 0; rows.pending = 1; queue.completed = 0 }
+        .Exact => {}
+        .Late => { rows.delivered = 0; rows.sending = 1; queue.completed = 0 }
+        .Overlap => rows.pending = 1
+        .Backwards => rows.pending = std.u64.MAX
+        .NoClaim => queue.claim_us = []
+        .NoReport => queue.completion_us = []
+        .Refused => rows.delivered = 0
+        .Error => { rows.delivered = 0; rows.dead_letter = 1 }
+        .Pending => { rows.delivered = 0; rows.pending = 1 }
+    }
+    pilot_backlog_matches(queue,rows) == (probe is .Before | .Exact | .Late)
+}
+
+impl verify.Named<WorkerTiming> for WorkerTimingModel {
+    fn action_name(_m: Self,action: WorkerTiming) -> str { std.text.show(action) }
+}
+
+impl verify.Model<WorkerTiming,WorkerTiming> for WorkerTimingModel {
+    fn init(_m: Self,mut out: Vec<WorkerTiming>) { out.push(.Exact) }
+    fn actions(_m: Self,_s: WorkerTiming,mut out: Vec<WorkerTiming>) {
+        for next in WorkerTiming.values() { out.push(next) }
+    }
+    fn step(_m: Self,_s: WorkerTiming,a: WorkerTiming) -> Option<WorkerTiming> { .Some(a) }
+    fn check(_m: Self,s: WorkerTiming,mut errors: Vec<verify.FailureId>) {
+        if !(worker_timing_matches(s) ?? false) || !backlog_evidence_matches(s) {
+            errors.push(verify.FailureId.invariant("WorkerInterval",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only a successful completion can finish one claimed worker interval by its deadline" {
+    let spec = verify.spec<WorkerTimingModel,WorkerTiming,WorkerTiming>(WorkerTimingModel {})
+    let run = spec.try_explore(.{ name:"WorkerInterval",deadlock:true,max_states:.Some(10) })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 10 && run.space.generated_edges() == 100
+}

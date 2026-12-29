@@ -1,0 +1,360 @@
+namespace openmsp
+
+test "one hour of offered work preserves each inventory, refresh and monitoring budget" {
+    for size in WorkloadSize.values() {
+        let (customers,records,edges,commands,points,frames,tail) = match size {
+            .Small => (1u64,3000u64,6000u64,18000u64,72000u64,180u64,44u64)
+            .Medium => (30u64,300000u64,900000u64,360000u64,7200000u64,14400u64,104u64)
+            .Reference => (300u64,9000000u64,27000000u64,3600000u64,216000000u64,432000u64,56u64)
+            .Stress => (1000u64,50000000u64,300000000u64,18000000u64,7200000000u64,9480000u64,16u64)
+        }
+        let plan = workload_plan(size,.Distributed,1,20261229)?
+        let shape = plan.shape
+        assert shape.customers == customers && shape.records*customers == records
+        assert records*shape.edges_per_record == edges && workload_offers(plan,.Interactive) == commands
+        assert workload_offers(plan,.Inventory) == records && workload_offers(plan,.Telemetry) == frames
+        assert customers*shape.monitors*shape.measures*(3600/shape.period_secs) == points
+        assert workload_offers(plan,.Integration) == 60*customers && workload_offers(plan,.Worker) == 720*customers
+        assert workload_offers(plan,.Export) == 6*customers && workload_offers(plan,.Import) == customers && workload_offers(plan,.History) == 60*customers
+        let last = workload_slot(plan,.Telemetry,frames-1) ?? fail missing("last frame")
+        assert last.target is .Frame(first,n) && first+n == shape.monitors && n == tail
+        let cursor = 0u64
+        for i in 0..(frames*shape.period_secs/3600/customers) {
+            let item = workload_slot(plan,.Telemetry,i*customers) ?? fail missing("frame")
+            assert item.role == .Worker && item.operation == .Some(.RecordMonitorFrame)
+            let .Frame(start,count) = item.target else { fail missing("monitor range") }
+            assert start == cursor && count > 0 && count <= MAX_FRAME_READINGS
+            cursor += count
+        }
+        assert cursor == shape.monitors
+        for lane in WorkloadLane.values() {
+            let end = workload_offers(plan,lane)
+            let initial = workload_slot(plan,lane,0) ?? fail missing("first offer")
+            let final_slot = workload_slot(plan,lane,end-1) ?? fail missing("last offer")
+            assert initial.due_us <= final_slot.due_us && final_slot.due_us < 3600000000
+            assert workload_slot(plan,lane,end).is_none() && workload_slot(plan,lane,std.u64.MAX).is_none()
+            assert workload_slot(plan,lane,0) is .Some(repeat) && repeat == initial
+        }
+    }
+}
+
+test "concentration moves only ordinary demand while preserving the time, target and command mix" {
+    for size in [WorkloadSize.Medium,.Reference,.Stress] {
+        let baseline = workload_plan(size,.Distributed,1,20261230)?
+        let loaded = workload_plan(size,.Concentrated,1,20261230)?
+        let quiet = 0u64
+        let provider = 0u64
+        let hot = Map.new<u64,u64>()
+        let spread = Set.new<u64>()
+        let detail = 0u64
+        let page_count = 0u64
+        let impact = 0u64
+        let writes = 0u64
+        let recent = 0u64
+        let other = 0u64
+        let creates = 0u64
+        let updates = 0u64
+        let rosters = 0u64
+        let approvals = 0u64
+        let entitlements = 0u64
+        let broadcasts = 0u64
+        for i in 0..400 {
+            let a = workload_slot(baseline,.Interactive,i) ?? fail missing("distributed offer")
+            let b = workload_slot(loaded,.Interactive,i) ?? fail missing("concentrated offer")
+            assert a.index == i && b.index == i && a.lane == .Interactive && b.lane == .Interactive
+            assert a.due_us == b.due_us && a.operation == b.operation && a.target == b.target && a.role == b.role
+            if b.cohort == .Provider { provider += 1; assert a == b }
+            else if b.cohort == .Quiet { quiet += 1; assert a == b }
+            else {
+                assert a.cohort is .Hot | .Ordinary
+                let _ = spread.insert(a.customer)
+                if b.cohort == .Hot {
+                    let n = hot.get(b.customer) ?? 0
+                    hot.insert(b.customer,n+1)
+                }
+            }
+            let op = b.operation ?? fail missing("interactive command")
+            if op == .GetWorkItem {
+                let .Ticket(n) = b.target else { fail missing("ticket") }
+                if n < baseline.shape.records/250 { recent += 1 } else { other += 1 }
+            }
+            match op {
+                .GetTenant | .GetSupportAccess | .GetAsset | .GetWorkItem | .GetNode | .GetMonitor => detail += 1
+                .ListAssets | .ListNodes | .ListWorkItems | .ListSwarmChildren | .ListAuthorizedTenants | .GetPerformanceHistory => page_count += 1
+                .GetBlastRadius | .GetServiceSubgraph => impact += 1
+                _ => {
+                    assert op.route().writes()
+                    writes += 1
+                    match op {
+                        .CreateWorkItem => { assert b.role == .Requester; creates += 1 }
+                        .UpdateWorkItem => { assert b.role == .Operator; updates += 1 }
+                        .SetTeamMember => { assert b.role == .Admin; rosters += 1 }
+                        .DecideApprovalRequest => { assert b.role == .Admin; approvals += 1 }
+                        .RecordEntitlementUsage => { assert b.role == .Owner && b.cohort == .Provider; entitlements += 1 }
+                        .BroadcastSwarmUpdate => { assert b.role == .Owner && b.cohort == .Provider; broadcasts += 1 }
+                        _ => fail invalid("unexpected write")
+                    }
+                }
+            }
+        }
+        assert detail == 180 && page_count == 100 && impact == 40 && writes == 80
+        assert recent == 48 && other == 12
+        assert creates == 40 && updates == 24 && rosters == 8 && approvals == 4 && entitlements == 3 && broadcasts == 1
+        assert quiet == 20 && provider == 20 && hot.len() == 3
+        for value in hot.values_view() { assert value == 80 }
+        assert spread.len() == std.num.min(360,baseline.shape.customers*9/10)
+        for lane in WorkloadLane.values() {
+            if lane == .Interactive { continue }
+            assert workload_offers(baseline,lane) == workload_offers(loaded,lane)
+            for i in [0u64,workload_offers(baseline,lane)/2,workload_offers(baseline,lane)-1] {
+                assert workload_slot(baseline,lane,i) == workload_slot(loaded,lane,i)
+            }
+        }
+    }
+}
+
+test "each protected cohort directs four in five ticket reads to the recent fifth of editable work" {
+    let p = workload_plan(.Reference,.Concentrated,1,42)?
+    for cohort in [WorkloadCohort.Quiet,.Provider] {
+        let total = 0u64
+        let recent = 0u64
+        for i in 0..2000 {
+            let offer = workload_slot(p,.Interactive,i) ?? fail missing("protected offer")
+            if offer.cohort != cohort || offer.operation != .Some(.GetWorkItem) { continue }
+            let .Ticket(n) = offer.target else { fail missing("ticket") }
+            assert n < 3000
+            if n < 120 { recent += 1 }
+            total += 1
+        }
+        assert total == 15 && recent == 12
+    }
+}
+
+test "reference rotations preserve quiet and provider identities as the customer count exceeds their block" {
+    let baseline = workload_plan(.Reference,.Distributed,1,42)?
+    let loaded = workload_plan(.Reference,.Concentrated,1,42)?
+    let first = workload_slot(baseline,.Interactive,0) ?? fail missing("first offer")
+    assert first.due_us == 413 && first.cohort == .Ordinary && first.customer == 69
+    assert first.operation == .Some(.GetAsset) && first.target == .Asset(3646)
+    assert workload_slot(loaded,.Interactive,0) is .Some(hot) && hot.cohort == .Hot && hot.customer == 237
+    let providers = Set.new<u64>()
+    let quiet = Map.new<u64,u64>()
+    let rest = Map.new<u64,u64>()
+    for i in 0..1200 {
+        let a = workload_slot(baseline,.Interactive,i) ?? fail missing("offer")
+        let b = workload_slot(loaded,.Interactive,i) ?? fail missing("matched offer")
+        if a.cohort == .Provider {
+            assert a == b && providers.insert(a.customer)
+        } else if a.cohort == .Quiet {
+            assert a == b
+            let n = quiet.get(a.customer) ?? 0
+            quiet.insert(a.customer,n+1)
+        } else {
+            let n = rest.get(a.customer) ?? 0
+            rest.insert(a.customer,n+1)
+        }
+    }
+    assert providers.len() == 60 && quiet.len() == 30 && rest.len() == 270
+    for id in quiet.keys_view() { assert (quiet.get(id) ?? 0) == 2 && !rest.contains(id) }
+    for count in rest.values_view() { assert count == 4 }
+}
+
+test "both placements resolve quiet and assigned provider reads to the same existing ticket" {
+    let distributed = workload_plan(.Medium,.Distributed,1,20261231)?
+    let concentrated = workload_plan(.Medium,.Concentrated,1,20261231)?
+    for cohort in [WorkloadCohort.Quiet,.Provider] {
+        let reads = 0u64
+        for i in 400..800 {
+            let offer = workload_slot(distributed,.Interactive,i) ?? fail missing("offer")
+            if offer.cohort != cohort || offer.operation != .Some(.GetWorkItem) { continue }
+            let .Ticket(n) = offer.target else { fail missing("work item") }
+            let t = fixture()
+            t.tenant = workload_tenant(offer.customer)
+            t.who.tenant = t.tenant.clone()
+            t.directory.rows.insert("tenant/${t.tenant}",field("status","ACTIVE"))
+            if cohort == .Provider {
+                let terms = assignment_terms(t.now)
+                let _ = assign_operator(mut t,terms)?
+            }
+            let ticket = swarm_ticket(mut t,"Ticket $n")?
+            let ids = Map.new<u64,str>()
+            ids.insert(n,ticket.require("id")?)
+            let placed = workload_slot(concentrated,.Interactive,i) ?? fail missing("matched offer")
+            assert offer == placed
+            let .Ticket(m) = placed.target else { fail missing("matched work item") }
+            let op = placed.operation ?? fail missing("command")
+            let q = field("tenant_id",workload_tenant(placed.customer))
+            q.set("id_or_display_key",ids.get(m) ?? fail missing("work item binding"))
+            if cohort == .Provider {
+                t.who = assigned_responder()
+            } else {
+                t.who = Principal { role:.Operator,tenant:t.tenant.clone(),actor:"jo" }
+            }
+            assert placed.role == t.who.role
+            let result = commit_test(mut t,op,q)?.child("work_item")
+            assert result.text("id") == ticket.text("id") && result.text("title") == "Ticket $m"
+            if cohort == .Provider {
+                t.now += 3600
+                assert refused_command(mut t,op,q,403)
+            }
+            reads += 1
+            break
+        }
+        assert reads == 1
+    }
+}
+
+priv fn workload_write_input(mut t: Tx,offer: WorkloadSlot,op: Operation) -> Doc fails { Fault } {
+    match op {
+        .SetTeamMember => {
+            let .Team(n) = offer.target else { fail missing("team") }
+            let team = field("slug","dispatch-$n")
+            team.set("display_name","Operations $n")
+            let row = scoped_call(mut t,"UpsertTeam",team)?.child("team")
+            let seed = field("team_id",row.require("id")?)
+            seed.number("expected_version",row.read<u64>("version")?)
+            seed.set("subject_pseudonym_id","responder")
+            seed.toggle("create_only",true)
+            seed.toggle("is_lead",false)
+            let current = scoped_call(mut t,"SetTeamMember",seed)?.read<Doc>("team")?
+            let q = seed.only("team_id subject_pseudonym_id")
+            q.number("expected_version",current.read<u64>("version")?)
+            let lead = current.read<Doc>("members")?.read<bool>("responder")?
+            q.toggle("is_lead",!lead)
+            q
+        }
+        .DecideApprovalRequest => {
+            let _ = swarm_ticket(mut t,"Support review")?
+            let settings = field("status","ACTIVE")
+            settings.put("autonomy_governance",Governance {
+                jit_approval_mode:.ClientCustomerLockbox,require_jit_for_msp:true,max_jit_duration_secs:600
+            })
+            t.directory.rows.insert("tenant/${t.tenant}",settings)
+            t.who.role = .Operator
+            t.who.actor = "technician"
+            let pending = request_elevation(mut t)?
+            let query = field("approval_request_id",pending.require("pending_approval_request_id")?)
+            t.who.role = .Admin
+            let record = commit_test(mut t,.GetApprovalRequest,query)?.child("approval")
+            let q = action_voter(record)
+            q.number("expected_version",record.read<u64>("version")?)
+            if !refused_command(mut t,op,q,403) { fail conflict("self review allowed") }
+            t.who.actor = "reviewer"
+            q
+        }
+        .RecordEntitlementUsage => {
+            let admin = t.who.clone()
+            t.who = agreement_owner()
+            let sale = benefit_sale(mut t)?
+            let summary = benefits(mut t,sale)?
+            let q = benefit_event(summary,"CONSUME","visit-${offer.index}",1)?
+            q.set("tenant_id",t.tenant)
+            t.who = admin
+            if !refused_command(mut t,op,q,403) { fail conflict("customer posted provider usage") }
+            t.who = agreement_owner()
+            q.remove("idempotency_key")
+            if !refused_command(mut t,op,q,400) { fail conflict("usage accepted without a key") }
+            q
+        }
+        .BroadcastSwarmUpdate => {
+            let master = swarm_ticket(mut t,"Provider outage")?
+            let child = swarm_ticket(mut t,"Customer incident")?
+            t.who = agreement_owner()
+            let link = field("master_work_item_id",master.require("id")?)
+            link.set("child_work_item_id",child.require("id")?)
+            link.toggle("propagate_sanitized_updates",true)
+            let _ = scoped_call(mut t,"AttachToMajorIncidentSwarm",link)?
+            let q = link.only("master_work_item_id")
+            q.set("sanitized_public_message_md","Service restoration is in progress.")
+            q
+        }
+        _ => fail invalid("unexpected administrative offer")
+    }
+}
+
+priv fn check_scheduled_responder(t: Tx,slot: WorkloadSlot,q: Doc) needs { std.test.Asserts } fails { Fault } {
+    let .Team(n) = slot.target else { fail missing("team") }
+    let team = t.get("team",q.require("team_id")?)?
+    assert team.text("slug") == "dispatch-$n" && team.text("tenant_id") == workload_tenant(slot.customer)
+    assert team.read<u64>("version")? == q.read<u64>("expected_version")?
+    let members = team.child("members")
+    assert q.text("subject_pseudonym_id") == "responder" && members.fields.len() == 1
+    assert !members.read<bool>("responder")?
+}
+
+priv fn check_scheduled_promotion(t: Tx,q: Doc,reply: Doc) needs { std.test.Asserts } fails { Fault } {
+    let team = t.get("team",q.require("team_id")?)?
+    assert team.text("tenant_id") == q.require("tenant_id")?
+    assert team.read<u64>("version")? == q.read<u64>("expected_version")?+1
+    let members = team.read<Doc>("members")?
+    assert members.fields.len() == 1 && members.read<bool>("responder")?
+    assert reply.read<Doc>("team")?.ordered() == team.ordered()
+}
+
+test "scheduled administrative writes use the selected company, actual reviewer or owner and an exact retry" {
+    let p = workload_plan(.Reference,.Concentrated,1,42)?
+    for op in [Operation.SetTeamMember,.DecideApprovalRequest,.RecordEntitlementUsage,.BroadcastSwarmUpdate] {
+        let offer = for i in 0..400 {
+            let item = workload_slot(p,.Interactive,i) ?? fail missing("offer")
+            if item.operation == .Some(op) { break item }
+        } else { fail missing("scheduled command") }
+        let site = inventory_site(p,offer.customer,0) ?? fail missing("company")
+        let t = inventory_trial(site)
+        let q = workload_write_input(mut t,offer,op)?
+        q.set("tenant_id",workload_tenant(offer.customer))
+        q.set("idempotency_key","interactive-${offer.index}")
+        assert t.who.role == offer.role && t.who.tenant == (if offer.role == .Owner { "*" } else { site.tenant.clone() })
+        if op == .SetTeamMember { check_scheduled_responder(t,offer,q)? }
+        let first = commit_test(mut t,op,q)?
+        match op {
+            .SetTeamMember => check_scheduled_promotion(t,q,first)?
+            .DecideApprovalRequest => { assert first.flag("quorum_fully_satisfied") && t.all("jit").len() == 1 }
+            .RecordEntitlementUsage => { assert first.child("event").text("kind") == "CONSUME" && t.all("entitlement_usage").len() == 1 }
+            .BroadcastSwarmUpdate => { assert first.num("updated_child_ticket_count") == 1 }
+            _ => fail invalid("unexpected administrative command")
+        }
+        let before = std.json.encode(t.data)
+        assert commit_test(mut t,op,q)?.ordered() == first.ordered() && before == std.json.encode(t.data)
+    }
+}
+
+test "the small refresh covers each asset and CI once and selects only existing CIs for change" {
+    let p = workload_plan(.Small,.Distributed,1,0)?
+    let assets = Set.new<u64>()
+    let nodes = Set.new<u64>()
+    let changed = 0u64
+    for i in 0..workload_offers(p,.Inventory) {
+        let item = workload_slot(p,.Inventory,i) ?? fail missing("inspection")
+        assert item.customer == 0
+        match item.target {
+            .Asset(n) => { assert n < 600 && assets.insert(n) && item.operation.is_none() }
+            .Node(n) => {
+                assert n < 2400 && nodes.insert(n)
+                if item.operation is .Some(op) { assert op == .IngestAssertions; changed += 1 }
+            }
+            _ => fail invalid("unexpected inspection target")
+        }
+    }
+    assert assets.len() == 600 && nodes.len() == 2400 && changed == 60
+}
+
+test "invalid plans reject before scheduling and valid plans support independent replay" {
+    assert (try workload_plan(.Small,.Concentrated,1,7)).is_err()
+    assert (try workload_plan(.Medium,.Distributed,0,7)).is_err()
+    assert (try workload_plan(.Stress,.Concentrated,std.u64.MAX,7)).is_err()
+    let p = workload_plan(.Stress,.Concentrated,24,std.u64.MAX)?
+    let again = workload_plan(.Stress,.Concentrated,24,std.u64.MAX)?
+    let other = workload_plan(.Stress,.Concentrated,24,0)?
+    let last = workload_offers(p,.Inventory)-1
+    assert last == 1199999999 && workload_slot(p,.Inventory,last) is .Some(item) && item.due_us < 86400000000
+    assert workload_slot(p,.Interactive,0) != workload_slot(other,.Interactive,0)
+    verify.property(.{ name:"WorkloadReplay",seed:20261229,trials:48 }) { mut draws =>
+        let lanes = WorkloadLane.values()
+        let lane = lanes[draws.pick(lanes.len())]
+        let i = draws.pick(workload_offers(p,lane)-1)
+        let a = workload_slot(p,lane,i)
+        let b = workload_slot(p,lane,i+1)
+        a == workload_slot(again,lane,i) && a is .Some(x) && b is .Some(y) &&
+            x.due_us < y.due_us && x.customer < p.shape.customers && x.lane == lane && x.index == i
+    }
+}

@@ -1,0 +1,112 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkloadAuthorityModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WorkloadReview { Pending, Approved, Rejected, Revoked }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkloadAccess {
+    priv review: WorkloadReview = .Pending
+    priv second: u64 = 0
+    priv other: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkloadAccessStep { Review(WorkloadReview), NextInstant, ChangeActor }
+
+priv fn workload_authority_agrees(s: WorkloadAccess) -> bool fails { Fault } {
+    let p = workload_plan(.Medium,.Distributed,1,953)?
+    let owner = workload_principal(p,0,.Owner)?
+    let reviewer = workload_principal(p,0,.Admin)?
+    let directory = fixture()
+    directory.tenant = "_provider"
+    directory.who = owner.clone()
+    let _ = commit_test(mut directory,.CreateTenant,workload_company(p,0)?)?
+
+    let t = fixture()
+    t.tenant = workload_tenant(0)
+    t.directory = directory.data.clone()
+    t.who = owner
+    let start = t.now+1
+    let shift = workload_shift(p,0,start)?
+    let proposed = commit_test(mut t,.ProposeOperatorAssignment,shift)?.read<Doc>("assignment")?
+    t.who = reviewer.clone()
+    let query = field("assignment_id",proposed.require("id")?)
+    let detail = commit_test(mut t,.GetOperatorAssignment,query)?
+    if s.review != .Pending {
+        let vote = workload_vote(detail)?
+        if s.review == .Rejected { vote.set("decision","REJECT") }
+        let stale = vote.clone()
+        stale.number("expected_version",2)
+        if !refused_command(mut t,.DecideOperatorAssignment,stale,409) { return false }
+        let saved = commit_test(mut t,.DecideOperatorAssignment,vote)?
+        let before = std.json.encode(t.data)
+        let registry = std.json.encode(t.directory)
+        if commit_test(mut t,.DecideOperatorAssignment,vote)?.ordered() != saved.ordered() ||
+            std.json.encode(t.data) != before || std.json.encode(t.directory) != registry { return false }
+        if s.review == .Revoked {
+            let end = vote.only("assignment_id reason")
+            end.number("expected_version",2)
+            end.set("idempotency_key","stop-shift")
+            let _ = commit_test(mut t,.RevokeOperatorAssignment,end)?
+        }
+    }
+
+    t.now = match s.second { 0 => start-1, 1 => start, 2 => start+3599, _ => start+3600 }
+    let current = commit_test(mut t,.GetOperatorAssignment,query)?.read<Doc>("assignment")?
+    let open = s.review == .Approved && s.second != 3
+    if workload_approved(current,shift,reviewer)? != open { return false }
+    let expected = open && s.second != 0 && !s.other
+    let support = authority_read(p,1526,.GetSupportAccess)?
+    let company = authority_read(p,1649,.GetTenant)?
+    let list = authority_read(p,672,.ListAuthorizedTenants)?
+    t.who = if s.other { workload_principal(p,1,.ProviderOperator)? } else { support.who.clone() }
+    directory.data = t.directory.clone()
+    directory.now = t.now
+    directory.who = t.who.clone()
+    let rows = commit_test(mut directory,list.op,list.input)?.read<Vec<Doc>>("tenants")?
+    if !expected {
+        return rows.is_empty() && refused_command(mut directory,company.op,company.input,403) &&
+            refused_command(mut t,support.op,support.input,403)
+    }
+    let tenant = commit_test(mut directory,company.op,company.input)?.read<Doc>("tenant")?
+    let access = commit_test(mut t,support.op,support.input)?
+    rows.len() == 1 && rows[0].text("id") == t.tenant && tenant.text("id") == t.tenant &&
+        access.flag("may_read") && access.time("assignment_ends_at")? == start+3600
+}
+
+impl verify.Named<WorkloadAccessStep> for WorkloadAuthorityModel {
+    fn action_name(_m: Self,a: WorkloadAccessStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<WorkloadAccess,WorkloadAccessStep> for WorkloadAuthorityModel {
+    fn init(_m: Self,mut out: Vec<WorkloadAccess>) { out.push(WorkloadAccess {}) }
+    fn actions(_m: Self,_s: WorkloadAccess,mut out: Vec<WorkloadAccessStep>) {
+        for review in WorkloadReview.values() { out.push(.Review(review)) }
+        out.push(.NextInstant)
+        out.push(.ChangeActor)
+    }
+    fn step(_m: Self,s: WorkloadAccess,a: WorkloadAccessStep) -> Option<WorkloadAccess> {
+        let next = s
+        match a {
+            .Review(review) => next.review = review
+            .NextInstant => next.second = (s.second+1)%4
+            .ChangeActor => next.other = !s.other
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkloadAccess,mut errors: Vec<verify.FailureId>) {
+        if !(workload_authority_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("scheduled authority",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the approved provider can read the assigned company during its shift" {
+    let spec = verify.spec<WorkloadAuthorityModel,WorkloadAccess,WorkloadAccessStep>(WorkloadAuthorityModel {})
+    let run = spec.try_explore(.{ name:"scheduled authority",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 192
+}

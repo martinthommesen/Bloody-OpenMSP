@@ -110,6 +110,15 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Service impact](verification/service-impact.md) | Check ordered services, graph evidence, policy decisions and failures at the JSON depth limit. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
+| [Inventory fixtures](verification/inventory-workloads.md) | Generate and check every item and dependency from Small through Stress. |
+| [Workload schedules](verification/workloads.md) | Offer the same commands, roles and timing to distributed and concentrated tenants. |
+| [Mixed workload pilot](verification/workload-pilot.md) | Run a disposable trial, reconcile the delivery queue and account for late, unconfirmed or dropped work. |
+| [Pilot setup](verification/workload-setup.md) | Reconcile time spent building the fixture before the first offer. |
+| [Concurrent offers](verification/workload-batches.md) | Preserve company order and keep related broadcasts together when selecting work. |
+| [Parallel pilot](verification/workload-parallel.md) | Account for each dispatched offer even when a second company stops the run. |
+| [Confirmation reads](verification/workload-snapshot.md) | Wait for the snapshot after a busy write without repeating a command. |
+| [Company outcomes](verification/workload-customers.md) | Check the schedule against each company’s results, including companies with no offers. |
+| [Outcome accounting](verification/outcomes.md) | Count confirmed operations once and include missed offers in latency results. |
 
 The [revision model](../tests/state/revisions.blood) reopens the serialized partition and runs the command boundary for each edge. Rejected transactions discard the working copy. The [database tests](../tests/database.blood) separately exercise persistent commits and rejection through SQLite.
 

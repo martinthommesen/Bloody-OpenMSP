@@ -1,0 +1,117 @@
+namespace openmsp
+
+priv struct SiteCallModel { priv plan: WorkloadPlan, priv site: WorkloadSite }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteOfferIssue { Valid, Role, Target, Exhausted, Company, Site }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteOfferState { priv probe: u64 = 0, priv issue: SiteOfferIssue = .Valid }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteOfferStep { Next, Supply(SiteOfferIssue) }
+
+impl verify.Named<SiteOfferStep> for SiteCallModel {
+    fn action_name(_m: Self,a: SiteOfferStep) -> str { std.text.show(a) }
+}
+
+// Small, seed 42. These ten positions all address the first site.
+priv fn site_offer_probe(n: u64) -> (WorkloadLane,u64,Role,Operation) {
+    match n {
+        0 => (.Interactive,203u64,.Operator,.GetAsset)
+        1 => (.Interactive,10u64,.Operator,.ListAssets)
+        2 => (.Interactive,131u64,.Operator,.GetNode)
+        3 => (.Interactive,7u64,.Operator,.ListNodes)
+        4 => (.Interactive,504u64,.Operator,.GetServiceSubgraph)
+        5 => (.Interactive,318u64,.Operator,.GetBlastRadius)
+        6 => (.Interactive,12086u64,.Owner,.GetServiceSubgraph)
+        7 => (.Interactive,6336u64,.Owner,.GetBlastRadius)
+        8 => (.Inventory,58u64,.Worker,.IngestAssertions)
+        _ => (.Import,0u64,.Admin,.ImportAssetPurchase)
+    }
+}
+
+priv fn check_site_offer(m: SiteCallModel,s: SiteOfferState) -> bool fails { Fault } {
+    let (lane,index,role,op) = site_offer_probe(s.probe)
+    let original = scheduled_site_offer(m.plan,lane,index)?
+    let offer = original
+    let b = m.site.clone()
+    match s.issue {
+        .Valid => {}
+        .Role => offer.role = .Requester
+        .Target => offer.target = .Monitor(0)
+        .Exhausted => offer.index = std.u64.MAX
+        .Company => b.site_row.set("tenant_id","tenant-001")
+        .Site => b.site_row.set("code","site-1")
+    }
+    let before = b.site_row.ordered()
+    if op == .ImportAssetPurchase {
+        let candidate = try workload_purchase_input(m.plan,offer,b)
+        if candidate.is_ok() != (s.issue == .Valid) || b.site_row.ordered() != before { return false }
+        let (admin,order,key) = workload_purchase_input(m.plan,original,m.site)?
+        let lines = order.read<Vec<OrderedAssetLine>>("lines")?
+        return admin.role == role && admin.tenant == "tenant-000" && order.text("tenant_id") == admin.tenant &&
+            order.text("site_id") == m.site.site_row.text("id") && !order.has("review_token") &&
+            key == "import-tenant-000-0" && order.text("purchase_ref") == "PO-import-tenant-000-0" &&
+            lines.len() == 4 && lines[0].units.len() == 5 && lines[0].units[0].serial == "SN-tenant-000-0-import-0"
+    }
+    let attempt = try workload_site_call(m.plan,offer,b)
+    if attempt.is_ok() != (s.issue == .Valid) || b.site_row.ordered() != before { return false }
+    let call = workload_site_call(m.plan,original,m.site)?
+    let q = call.input
+    if call.who.role != role || call.op != op || q.text("tenant_id") != "tenant-000" ||
+        call.who.tenant != (if role == .Owner { "*" } else { "tenant-000" }) { return false }
+    if (op == .IngestAssertions) != q.has("idempotency_key") { return false }
+    match op {
+        .GetAsset => q.text("site_id") == m.site.site_row.text("id") && q.text("asset_id") == (m.site.asset_ids.get(16) ?? "")
+        .ListAssets => q.text("site_id") == m.site.site_row.text("id") && q.child("page").num("page_size") == 20
+        .ListNodes => !q.has("site_id") && q.child("page").num("page_size") == 20
+        .GetNode => q.text("sid_uri") == "urn:openmsp:tenant-000:ci:56"
+        .GetServiceSubgraph => q.text("root_sid_uri") == (if role == .Owner { "urn:openmsp:tenant-000:ci:56" } else { "urn:openmsp:tenant-000:ci:54" })
+        .GetBlastRadius => q.strings("target_sid_uris") == [if role == .Owner { "urn:openmsp:tenant-000:ci:66" } else { "urn:openmsp:tenant-000:ci:63" }]
+        .IngestAssertions => {
+            let rows = q.read<Vec<Doc>>("assertions")?
+            rows.len() == 1 && rows[0].text("subject_uri") == "urn:openmsp:tenant-000:ci:38" &&
+                !q.text("connector_binding_id").is_empty() && q.num("connector_binding_version") == 1
+        }
+        _ => false
+    }
+}
+
+impl verify.Model<SiteOfferState,SiteOfferStep> for SiteCallModel {
+    fn init(_m: Self,mut out: Vec<SiteOfferState>) { out.push(SiteOfferState {}) }
+    fn actions(_m: Self,_s: SiteOfferState,mut out: Vec<SiteOfferStep>) {
+        out.push(.Next)
+        for issue in SiteOfferIssue.values() { out.push(.Supply(issue)) }
+    }
+    fn step(_m: Self,s: SiteOfferState,a: SiteOfferStep) -> Option<SiteOfferState> {
+        let next = s
+        match a {
+            .Next => next.probe = (s.probe+1)%10
+            .Supply(issue) => next.issue = issue
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: SiteOfferState,mut errors: Vec<verify.FailureId>) {
+        if !(check_site_offer(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("SiteOffer",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: scheduled site requests preserve authority, company, target and retry identity" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(44)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/workload/site.db"
+        let plan = workload_plan(.Small,.Distributed,1,42)?
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,plan,0,1800000000)?
+        let site = install_workload_site(path,STORE_TEST_KEY,plan,0,0)?
+        let model = SiteCallModel { plan,site }
+        let spec = verify.spec<SiteCallModel,SiteOfferState,SiteOfferStep>(model)
+        let run = spec.try_explore(.{ name:"SiteOffer",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 60 && run.space.generated_edges() == 420
+    }
+}

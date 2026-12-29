@@ -1,0 +1,284 @@
+namespace openmsp
+
+@derive(Eq)
+priv struct WorkloadStatement {
+    priv period: str
+    priv sha256: str
+}
+
+/// One dedicated site and subscription per customer. Keep the signed
+/// statement controls fixed while the subscription's usage ledger advances.
+@derive(Eq)
+priv struct WorkloadCommerce {
+    priv customer: u64
+    priv start: u64
+    priv site: str
+    priv subscription: str
+    priv plan_id: str
+    priv closed: WorkloadStatement
+    priv open: WorkloadStatement
+    priv usage_version: u64 = 0
+    priv last_usage: Option<u64> = .None
+}
+
+priv fn commerce_window(p: WorkloadPlan,start: u64,now: u64) -> UsageMonth fails { Fault } {
+    if p.hours == 0 || p.hours > 24 || start > 9223372036 || now > start {
+        fail invalid("Prepare the commercial fixture before the trial begins.")
+    }
+    let month = usage_month(start)
+    if month.start == 0 || now < month.start || !supported_month(month) || p.hours*3600 > month.end-start {
+        fail invalid("Choose a supported UTC month with a prior period and room for the whole trial.")
+    }
+    month
+}
+
+// The busiest schedule assigns at most 21,600 provider slots per
+// customer in 24 hours. Only some of those consume a service minute.
+priv fn workload_allowance() -> EntitlementRule {
+    EntitlementRule { code:"minutes",kind:.MonthlyAllowance,name:"Service minutes",unit:"minute",units_per_quantity:10800 }
+}
+
+priv fn workload_allowance_plan(tenant: str) -> Doc {
+    let q = field("tenant_id",tenant)
+    q.set("code","service-desk")
+    q.set("name","Service desk coverage")
+    q.set("unit","license")
+    q.set("currency","NOK")
+    q.number("monthly_unit_minor",999)
+    q.number("activation_unit_minor",100)
+    q.put<Vec<EntitlementRule>>("entitlements",[workload_allowance()])
+    q
+}
+
+priv fn commerce_bill(path: str,secret: str,owner: Principal,sale: Doc,month: UsageMonth,close: bool)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = sale.only("tenant_id site_id currency")
+    q.set("billing_period",stamp(month.start)[0..7].clone())
+    let bill = run_command(path,secret,owner,.PreviewSiteBill,q)?.read<Doc>("bill")?
+    let total = if close { 2198i64 } else { 1998i64 }
+    let count = if close { 2u64 } else { 1u64 }
+    let lines = bill.read<Vec<BillLine>>("lines")?
+    if bill.only("tenant_id site_id currency billing_period").ordered() != q.ordered() ||
+        bill.time("period_start")? != month.start || bill.time("period_end")? != month.end ||
+        bill.has("earlier_open_period") || bill.read<u64>("pending_adjustment_count")? != 0 ||
+        bill.read<i64>("total_minor")? != total || bill.read<u64>("line_count")? != count || lines.len() != count {
+        fail conflict("Check the workload bill period and control total.")
+    }
+    for i in 0..count {
+        let line = lines[i].entry
+        if line.subscription_id != sale.require("id")? || line.plan_id != sale.require("plan_id")? ||
+            line.quantity != 2 || line.plan_version != .Some(1) || line.term_index != .Some(0) {
+            fail conflict("The bill references a different subscription or price.")
+        }
+        if close && i == 0 {
+            if line.kind != .Activation || line.unit_minor != 100 || line.amount_minor != 200 ||
+                line.occurred_at != stamp(month.start) { fail conflict("Check the one-time activation fee.") }
+        } else if line.kind != .Monthly || line.unit_minor != 999 || line.amount_minor != 1998 ||
+            line.service_start != stamp(month.start) || line.service_end != stamp(month.end) ||
+            line.covered_seconds != .Some(month.end-month.start) {
+            fail conflict("Check the full month of recurring charges.")
+        }
+    }
+    if !close { return }
+    q.set("expected_digest",bill.require("digest")?)
+    q.set("idempotency_key","commerce-close")
+    let issued = run_command(path,secret,owner,.IssueSiteBill,q)?.read<Doc>("bill")?
+    let query = q.only("tenant_id site_id")
+    query.set("bill_id",issued.require("id")?)
+    let stored = run_command(path,secret,owner,.GetSiteBill,query)?.read<Doc>("bill")?
+    if issued.ordered() != stored.ordered() || stored.require("digest")? != bill.require("digest")? ||
+        stored.read<i64>("total_minor")? != total || stored.time("issued_at")? < month.end {
+        fail conflict("The saved bill does not match the approved preview.")
+    }
+}
+
+/// Build the expected single-row file from independently verified
+/// statement fields. Fixture IDs, timestamps and hex strings need no quoting.
+priv fn checked_workload_statement(tenant: str,month: UsageMonth,row: Doc,proof: Doc) -> WorkloadStatement fails { Fault } {
+    let period = stamp(month.start)[0..7].clone()
+    let hash = row.require("statement_sha256")?
+    if !proof.read<bool>("digest_valid")? || !proof.read<bool>("signature_valid")? ||
+        proof.require("computed_sha256")? != hash || proof.read<Doc>("statement")?.ordered() != row.ordered() ||
+        row.require("tenant_id")? != tenant || row.require("provider_id")? != "provider" ||
+        row.require("billing_period")? != period || row.time("period_start")? != month.start ||
+        row.time("period_end")? != month.end || row.read<u64>("statement_revision")? != 1 ||
+        row.read<u64>("version")? != 1 {
+        fail conflict("Verify the original signed monthly statement before the trial.")
+    }
+    let header = "statement_id,tenant_id,provider_id,billing_period,period_start,period_end,generated_at,statement_revision,statement_sha256,signature"
+    let data = "${row.require("id")?},$tenant,provider,$period,${stamp(month.start)},${stamp(month.end)}"
+    data = "$data,${row.require("generated_at")?},1,$hash,${row.require("signature")?}"
+    let metrics = parse(std.json.encode(UsageTotals {}))?
+    for name in metrics.fields.keys_view() {
+        header = "$header,$name"
+        data = "$data,${row.read<u64>(name)?}"
+    }
+    WorkloadStatement { period,sha256:digest("$header\r\n$data\r\n") }
+}
+
+priv fn install_workload_statement(path: str,secret: str,admin: Principal,auditor: Principal,month: UsageMonth)
+    -> WorkloadStatement needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = field("tenant_id",admin.tenant)
+    let period = stamp(month.start)[0..7].clone()
+    q.set("billing_period",period)
+    q.set("idempotency_key","commerce-statement-$period")
+    let row = run_command(path,secret,admin,.GenerateTenantUsageStatement,q)?.read<Doc>("statement")?
+    let query = field("tenant_id",admin.tenant)
+    query.set("statement_id",row.require("id")?)
+    let proof = run_command(path,secret,auditor,.VerifyUsageStatementSignature,query)?
+    checked_workload_statement(admin.tenant,month,row,proof)?
+}
+
+priv fn check_commerce_balance(book: WorkloadCommerce,summary: Doc,used: u64) fails { Fault } {
+    let balances = summary.read<Vec<Doc>>("balances")?
+    if summary.require("subscription_id")? != book.subscription || summary.require("site_id")? != book.site ||
+        summary.read<u64>("subscription_version")? != 1 || summary.read<u64>("term_index")? != 0 ||
+        summary.read<u64>("usage_version")? != used || summary.require("status")? != "ACTIVE" ||
+        balances.len() != 1 || used > 21600 {
+        fail conflict("Review the workload subscription and its current usage version.")
+    }
+    let rule = balances[0]
+    if rule.require("code")? != "minutes" || rule.require("kind")? != "MONTHLY_ALLOWANCE" ||
+        rule.require("unit")? != "minute" || rule.read<u64>("units_per_quantity")? != 10800 ||
+        rule.read<u64>("limit")? != 21600 || rule.read<u64>("used")? != used ||
+        rule.read<u64>("available")? != 21600-used || rule.time("reset_at")? != usage_month(book.start).end {
+        fail conflict("Check the remaining minutes and UTC allowance reset.")
+    }
+}
+
+/// Setup uses separate command transactions in a fresh disposable store.
+/// Bind the two usage snapshots only after the site billing controls pass.
+priv fn install_workload_commerce(path: str,secret: str,p: WorkloadPlan,customer: u64,start: u64)
+    -> WorkloadCommerce needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let current = commerce_window(p,start,wall_seconds())?
+    let previous = usage_month(current.start-1)
+    let owner = workload_principal(p,customer,.Owner)?
+    let admin = workload_principal(p,customer,.Admin)?
+    let auditor = workload_principal(p,customer,.Auditor)?
+    let setup = field("tenant_id",admin.tenant)
+    setup.set("code","service-desk")
+    setup.set("name","Service desk")
+    setup.set("idempotency_key","commerce-site")
+    let site = run_command(path,secret,admin,.RegisterSite,setup)?.child("site").require("id")?
+    let terms = workload_allowance_plan(admin.tenant)
+    let preview = run_command(path,secret,owner,.PreviewSubscriptionPlan,terms)?
+    terms.set("review_token",preview.require("review_token")?)
+    terms.set("idempotency_key","commerce-plan")
+    let plan = run_command(path,secret,owner,.ConfigureSubscriptionPlan,terms)?.read<Doc>("plan")?
+    let plan_id = plan.require("id")?
+    let order = field("tenant_id",admin.tenant)
+    order.set("site_id",site)
+    order.set("plan_id",plan_id)
+    order.number("expected_plan_version",plan.read<u64>("version")?)
+    order.number("quantity",2)
+    order.set("starts_at",stamp(previous.start))
+    order.set("external_order_ref","service-desk")
+    order.set("idempotency_key","commerce-subscription")
+    let sale = run_command(path,secret,owner,.CreateSubscription,order)?.read<Doc>("subscription")?
+    if sale.require("tenant_id")? != admin.tenant || sale.require("site_id")? != site ||
+        sale.require("plan_id")? != plan_id || sale.read<u64>("plan_version")? != 1 ||
+        sale.require("currency")? != "NOK" || sale.time("starts_at")? != previous.start {
+        fail conflict("Review the service desk subscription before closing its first month.")
+    }
+    commerce_bill(path,secret,owner,sale,previous,true)?
+    commerce_bill(path,secret,owner,sale,current,false)?
+    let closed = install_workload_statement(path,secret,admin,auditor,previous)?
+    let open = install_workload_statement(path,secret,admin,auditor,current)?
+    let book = WorkloadCommerce { customer,start,site,subscription:sale.require("id")?,plan_id,closed,open }
+    let query = order.only("tenant_id site_id")
+    query.set("subscription_id",book.subscription)
+    let balance = run_command(path,secret,owner,.GetSubscriptionEntitlements,query)?.read<Doc>("entitlements")?
+    check_commerce_balance(book,balance,0)?
+    let _ = commerce_window(p,start,wall_seconds())?
+    book
+}
+
+priv fn commerce_export(p: WorkloadPlan,slot: WorkloadSlot,book: WorkloadCommerce) -> WorkloadStatement {
+    // Every customer appears once in each ten-minute export cycle.
+    if (slot.index/p.shape.customers)%2 == 0 { book.closed.clone() } else { book.open.clone() }
+}
+
+priv fn workload_commerce_call(p: WorkloadPlan,slot: WorkloadSlot,book: WorkloadCommerce) -> WorkloadCall fails { Fault } {
+    if slot.customer != book.customer || workload_slot(p,slot.lane,slot.index) != .Some(slot) {
+        fail invalid("Use the exact scheduled commercial offer for this customer.")
+    }
+    let who = workload_principal(p,slot.customer,slot.role)?
+    let input = field("tenant_id",workload_tenant(slot.customer))
+    let op = slot.operation ?? fail invalid("Expected a scheduled command.")
+    match op {
+        .RecordEntitlementUsage => {
+            if book.last_usage is .Some(last) && slot.index <= last { fail conflict("Usage was already reconciled.") }
+            if book.usage_version >= 21600 { fail conflict("No minutes remain in this allowance.") }
+            input.set("site_id",book.site)
+            input.set("subscription_id",book.subscription)
+            input.number("expected_version",1)
+            input.number("expected_term_index",0)
+            input.number("expected_usage_version",book.usage_version)
+            input.set("expected_reset_at",stamp(usage_month(book.start).end))
+            input.set("entitlement_code","minutes")
+            input.set("kind","CONSUME")
+            input.number("units",1)
+            input.set("external_usage_ref","service-minute-${slot.index}")
+            input.set("idempotency_key","commerce-use-${slot.index}")
+        }
+        .ExportTenantUsageStatements => input.set("billing_period",commerce_export(p,slot,book).period)
+        _ => fail invalid("Choose an allowance or a monthly statement export.")
+    }
+    WorkloadCall { who,op,input }
+}
+
+priv fn confirm_commerce_file(expected: WorkloadStatement,reply: Doc) -> TrialProof fails { Fault } {
+    if reply.read<str>("billing_period")? != expected.period || reply.read<u64>("row_count")? != 1 ||
+        reply.read<str>("filename")? != "usage-${expected.period}.csv" ||
+        reply.read<str>("content_type")? != "text/csv; charset=utf-8" ||
+        reply.read<str>("sha256")? != expected.sha256 || digest(reply.read<str>("content")?) != expected.sha256 {
+        fail conflict("The exported file does not reproduce the signed statement.")
+    }
+    .Verified(0)
+}
+
+priv fn confirm_commerce_use(mut book: WorkloadCommerce,slot: WorkloadSlot,call: WorkloadCall,reply: Doc,
+    history: Doc,summary: Doc,now: u64) -> TrialProof fails { Fault } {
+    let event = reply.read<Doc>("event")?
+    let at = exact_second(event.require("occurred_at")?)?
+    let period = usage_month(book.start)
+    if book.usage_version >= 21600 || at < book.start+slot.due_us/1000000 || at > now || at >= period.end ||
+        event.read<str>("actor")? != call.who.actor || event.read<str>("tenant_id")? != workload_tenant(book.customer) ||
+        event.read<str>("site_id")? != book.site || event.read<str>("subscription_id")? != book.subscription ||
+        event.read<str>("plan_id")? != book.plan_id || event.read<u64>("plan_version")? != 1 ||
+        event.read<u64>("subscription_version")? != 1 || event.read<u64>("term_index")? != 0 ||
+        event.read<str>("external_usage_ref")? != call.input.read<str>("external_usage_ref")? ||
+        event.read<EntitlementUse>("kind")? != .Consume || event.read<str>("entitlement_code")? != "minutes" ||
+        event.read<EntitlementRule>("rule")? != workload_allowance() || event.read<u64>("units")? != 1 {
+        fail conflict("The response does not confirm this scheduled service minute.")
+    }
+    let next = book.usage_version+1
+    let events = history.read<Vec<Doc>>("events")?
+    let fields = "id site_id subscription_id subscription_version term_index usage_version kind units occurred_at entitlement_code external_usage_ref actor plan_id plan_version"
+    let _ = event.require("id")?
+    if event.read<u64>("version")? != 1 || event.read<u64>("usage_version")? != next ||
+        history.read<u64>("usage_version")? != next || history.child("page").read<u64>("total_count")? != next ||
+        events.is_empty() || events[0].only(fields).ordered() != event.only(fields).ordered() {
+        fail conflict("The posted event differs from the owner response.")
+    }
+    check_commerce_balance(book,summary,next)?
+    book.usage_version = next
+    book.last_usage = .Some(slot.index)
+    .Verified(1)
+}
+
+/// Serialize each subscription's writes through confirmation. A lost
+/// response reuses the original call before advancing the local version.
+priv fn confirm_workload_commerce(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,mut book: WorkloadCommerce,reply: Doc)
+    -> TrialProof needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let call = workload_commerce_call(p,slot,book)?
+    if wall_seconds() < book.start+slot.due_us/1000000 { fail invalid("The offer is not due yet.") }
+    if call.op == .ExportTenantUsageStatements {
+        return confirm_commerce_file(commerce_export(p,slot,book),reply)?
+    }
+    let q = call.input.only("tenant_id site_id subscription_id")
+    let summary = run_command(path,secret,call.who,.GetSubscriptionEntitlements,q)?.read<Doc>("entitlements")?
+    q.put("page",field("page_size",1u64))
+    let history = run_command(path,secret,call.who,.ListEntitlementUsage,q)?
+    confirm_commerce_use(mut book,slot,call,reply,history,summary,wall_seconds())?
+}

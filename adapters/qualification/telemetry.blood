@@ -1,0 +1,195 @@
+namespace openmsp
+
+priv struct WorkloadMonitor {
+    priv customer: u64
+    priv index: u64
+    priv site: InventorySite
+    priv code: str
+    priv name: str
+    priv resource_uri: str
+    priv source_actor: str
+    priv profile: MonitorProfile
+}
+
+priv struct InstalledMonitor {
+    priv customer: u64
+    priv index: u64
+    priv tenant: str
+    priv site_id: str
+    priv site_number: u64
+    priv variant: u64
+    priv id: str
+    priv version: u64
+    priv source_actor: str
+    priv registered_at: u64
+    priv interval_secs: u64
+    priv measures: u64
+}
+
+priv fn workload_metric(key: str,kind: openmsp.telemetry.Kind,unit: str,stale: u64) -> MeasureDefinition {
+    let policy = openmsp.telemetry.Policy { kind,unit:unit.clone(),stale_after_secs:stale,history_limit:120 }
+    MeasureDefinition { key:key.clone(),impact:.Informational,policy }
+}
+
+priv fn workload_monitor_profile(shape: WorkloadShape) -> MonitorProfile {
+    let stale = 3*shape.period_secs
+    let threshold = openmsp.telemetry.Threshold { direction:.Low,trigger:0,clear:1,fire_after:2,clear_after:2 }
+    let ready = openmsp.telemetry.Policy {
+        kind:.Gauge,unit:"boolean",stale_after_secs:stale,history_limit:120,threshold:.Some(threshold)
+    }
+    let measures: Vec<MeasureDefinition> = [
+        MeasureDefinition { key:"ready",impact:.Availability,policy:ready },
+        workload_metric("work",.Counter,"operations",stale),
+        workload_metric("utilization",.Gauge,"basis_points",stale),
+        workload_metric("response",.Gauge,"milliseconds",stale)
+    ]
+    if shape.measures == 6 {
+        measures.push(workload_metric("errors",.Counter,"count",stale))
+        measures.push(workload_metric("memory",.Gauge,"basis_points",stale))
+    }
+    MonitorProfile {
+        format:.Declared,channel:.Push,interval_secs:shape.period_secs,measures,
+        summary:.Some(openmsp.telemetry.SummaryPlan { bucket_secs:3600,bucket_limit:168 })
+    }
+}
+
+priv fn workload_monitor(p: WorkloadPlan,customer: u64,index: u64) -> WorkloadMonitor fails { Fault } {
+    if index >= p.shape.monitors { fail invalid("Select an existing monitor index.") }
+    let width = p.shape.monitors/inventory_census(p).sites_per_customer
+    let site = inventory_site(p,customer,index/width) ?? fail missing("monitor site")
+    let equipment = inventory_asset(site,index%width) ?? fail missing("monitored equipment")
+    let source = workload_principal(p,customer,.Worker)?
+    let profile = workload_monitor_profile(p.shape)
+    validate_monitor_policy(profile)?
+    WorkloadMonitor {
+        customer,index,code:"monitor-$index",name:"${equipment.model} $index",resource_uri:equipment.ci_uri,
+        source_actor:source.actor,site,profile
+    }
+}
+
+priv fn monitor_site_id(spec: WorkloadMonitor,site: Doc) -> str fails { Fault } {
+    if site.read<str>("tenant_id")? != spec.site.tenant || site.read<str>("code")? != spec.site.code ||
+        site.read<SiteStatus>("status")? != .Active { fail conflict("Select the monitor's active inventory site.") }
+    service_id_field(site,"id")?
+}
+
+priv fn monitor_setup(spec: WorkloadMonitor,site: Doc) -> Doc fails { Fault } {
+    let q = field("tenant_id",spec.site.tenant)
+    q.set("idempotency_key","monitor-${spec.site.tenant}-${spec.index}")
+    q.set("site_id",monitor_site_id(spec,site)?)
+    q.set("code",spec.code)
+    q.set("name",spec.name)
+    q.set("resource_uri",spec.resource_uri)
+    q.set("source_actor",spec.source_actor)
+    q.put("profile",spec.profile)
+    q
+}
+
+priv fn installed_monitor(spec: WorkloadMonitor,site: Doc,reply: Doc) -> InstalledMonitor fails { Fault } {
+    let site_id = monitor_site_id(spec,site)?
+    let row = reply.read<Doc>("monitor")?
+    let version = row.read<u64>("version")?
+    let registered_at = row.time("updated_at")?
+    if version != 1 || registered_at == 0 || !row.read<bool>("enabled")? || row.read<str>("tenant_id")? != spec.site.tenant ||
+        row.read<str>("source_actor")? != spec.source_actor || row.read<str>("site_id")? != site_id ||
+        row.read<str>("resource_uri")? != spec.resource_uri || row.read<str>("code")? != spec.code ||
+        row.read<str>("name")? != spec.name || row.read<MonitorProfile>("profile")? != spec.profile {
+        fail conflict("The installed monitor differs from the requested equipment, source or policy.")
+    }
+    InstalledMonitor {
+        customer:spec.customer,index:spec.index,tenant:spec.site.tenant.clone(),site_id,site_number:spec.site.number,
+        variant:spec.site.variant,id:service_id_field(row,"id")?,version,source_actor:spec.source_actor.clone(),registered_at,
+        interval_secs:spec.profile.interval_secs,measures:spec.profile.measures.len()
+    }
+}
+
+// The site's load trend is shared across its equipment. A short
+// interruption affects every tenth site. Step zero primes the baseline.
+priv fn workload_values(m: InstalledMonitor,step: u64) -> Doc {
+    let phase = step%120
+    let down = m.site_number%10 == 9 && (phase == 1 || phase == 2)
+    let values = field("ready",field("value",if down { 0u64 } else { 1 }))
+    let counter = ((116+phase)%120)*(20+m.index%7)
+    values.put("work",field("value",counter))
+    let utilization = 2000+(m.variant+173*step)%5000+(37*m.index+11*step)%300
+    values.put("utilization",field("value",utilization))
+    let response = if phase == 3 { Doc {} } else { field("value",5+utilization/250) }
+    values.put("response",response)
+    if m.measures == 6 {
+        values.put("errors",field("value",100+step/20))
+        values.put("memory",field("value",4000+utilization/3))
+    }
+    values
+}
+
+priv fn checked_monitor_index(p: WorkloadPlan,m: InstalledMonitor,source: Principal,index: u64,at: u64) fails { Fault } {
+    let width = p.shape.monitors/inventory_census(p).sites_per_customer
+    if m.tenant != source.tenant || m.source_actor != source.actor || m.index != index || index >= p.shape.monitors ||
+        m.tenant != workload_tenant(m.customer) || m.site_number != index/width || m.site_id.is_empty() || m.id.is_empty() ||
+        m.version != 1 || m.variant > 65535 || m.interval_secs != p.shape.period_secs || m.measures != p.shape.measures ||
+        m.registered_at == 0 || m.registered_at > at { fail conflict("The installed monitor does not match this slot.") }
+}
+
+priv fn workload_frame(p: WorkloadPlan,bank: Vec<InstalledMonitor>,at: u64,step: u64) -> WorkloadCall fails { Fault } {
+    if bank.is_empty() || bank.len() > WORKLOAD_FRAME_SIZE || at == 0 || at > 9223372036 {
+        fail invalid("Use 1 to 128 monitors and a supported observation time.")
+    }
+    let first = bank[0].index
+    if first >= p.shape.monitors || bank.len() > p.shape.monitors-first { fail invalid("Frame outside the monitor range.") }
+    let who = workload_principal(p,bank[0].customer,.Worker)?
+    let rows: Vec<Doc> = []
+    let ids = Set.new<str>()
+    for i in 0..bank.len() {
+        let m = bank[i]
+        checked_monitor_index(p,m,who,first+i,at)?
+        if !ids.insert(m.id.clone()) { fail conflict("Each monitor appears once per frame.") }
+        let row = field("monitor_id",m.id)
+        row.number("expected_version",m.version)
+        row.put("values",workload_values(m,step))
+        rows.push(row)
+    }
+    let input = field("tenant_id",who.tenant)
+    input.number("observed_at",at)
+    input.put("readings",rows)
+    WorkloadCall { who,op:.RecordMonitorFrame,input }
+}
+
+priv fn telemetry_prime(p: WorkloadPlan,bank: Vec<InstalledMonitor>,at: u64) -> WorkloadCall fails { Fault } {
+    workload_frame(p,bank,at,0)?
+}
+
+priv fn telemetry_offer(p: WorkloadPlan,slot: WorkloadSlot,bank: Vec<InstalledMonitor>,epoch: u64)
+    -> WorkloadCall fails { Fault } {
+    if p.hours == 0 || p.hours > 24 || epoch == 0 || epoch > 9223372036u64-p.hours*3600 ||
+        workload_slot(p,slot.lane,slot.index) != .Some(slot) {
+        fail invalid("Use the planned slot and a supported trial epoch.")
+    }
+    let op = slot.operation ?? fail invalid("Missing monitoring command.")
+    let offset = slot.due_us/1000000
+    match slot.target {
+        .Frame(first,count) => {
+            if op != .RecordMonitorFrame || bank.len() != count || bank.is_empty() ||
+                bank[0].index != first || bank[0].customer != slot.customer { fail conflict("Missing scheduled frame bindings.") }
+            let cycle = offset/p.shape.period_secs
+            workload_frame(p,bank,epoch+cycle*p.shape.period_secs,cycle+1)?
+        }
+        .Monitor(index) => {
+            if !(op is .GetMonitor | .GetPerformanceHistory) || bank.len() != 1 || bank[0].customer != slot.customer {
+                fail conflict("Bind the one scheduled monitor.")
+            }
+            let source = workload_principal(p,slot.customer,.Worker)?
+            checked_monitor_index(p,bank[0],source,index,epoch+offset)?
+            let who = workload_principal(p,slot.customer,slot.role)?
+            let input = field("tenant_id",who.tenant)
+            input.set("monitor_id",bank[0].id)
+            if op == .GetPerformanceHistory {
+                input.number("profile_version",bank[0].version)
+                input.set("metric_key","work")
+                input.put("view",HistoryView.Raw)
+                input.put("page",field("page_size",120u64))
+            }
+            WorkloadCall { who,op,input }
+        }
+        _ => fail invalid("Select a frame or monitor offer.")
+    }
+}

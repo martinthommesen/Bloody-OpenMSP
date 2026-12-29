@@ -1,0 +1,162 @@
+namespace openmsp
+
+@derive(Eq)
+priv struct WorkloadRecipient {
+    priv tenant: str
+    priv ticket: str
+    priv display: str
+    priv membership: str
+}
+
+@derive(Eq)
+priv struct WorkloadSwarm {
+    priv customer: u64
+    priv master: str
+    priv opted_in: WorkloadRecipient
+    priv opted_out: WorkloadRecipient
+}
+
+// Every company hosts one participating child. In Small the same company
+// hosts all three incidents, with distinct request records.
+priv fn workload_swarm_peer(p: WorkloadPlan,customer: u64) -> u64 fails { Fault } {
+    let _ = workload_company_id(p,customer)?
+    (customer+1)%p.shape.customers
+}
+
+priv fn workload_swarm_ticket(path: str,secret: str,p: WorkloadPlan,customer: u64,key: str,title: str)
+    -> Doc needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let who = workload_principal(p,customer,.Requester)?
+    let q = field("tenant_id",who.tenant)
+    q.put("kind",WorkKind.TroubleTicket)
+    q.set("title",title)
+    q.set("idempotency_key","swarm-ticket-$key")
+    let work = run_command(path,secret,who,.CreateWorkItem,q)?.read<Doc>("work_item")?
+    if work.require("tenant_id")? != who.tenant || work.require("requester_pseudonym_id")? != who.actor ||
+        work.require("visibility")? != "PUBLIC_REQUESTER" || lifecycle(work)?.state != .Open {
+        fail conflict("Unexpected swarm ticket.")
+    }
+    work
+}
+
+priv fn workload_swarm_link(master: Doc,child: Doc,participating: bool) -> Doc fails { Fault } {
+    let master_id = master.require("id")?
+    let child_id = child.require("id")?
+    let q = field("tenant_id",master.require("tenant_id")?)
+    q.set("master_work_item_id",master_id)
+    q.set("child_tenant_id",child.require("tenant_id")?)
+    q.set("child_work_item_id",child_id)
+    q.toggle("propagate_sanitized_updates",participating)
+    q.set("idempotency_key","swarm-link-$master_id-$child_id")
+    q
+}
+
+priv fn workload_recipient(ticket: Doc,link: Doc) -> WorkloadRecipient fails { Fault } {
+    WorkloadRecipient {
+        tenant:ticket.require("tenant_id")?,ticket:ticket.require("id")?,
+        display:ticket.require("display_key")?,membership:link.require("membership_id")?
+    }
+}
+
+/// Install the participating companies first. Use dedicated tickets so
+/// another scheduled edit cannot change the expected lifecycle or audience.
+priv fn install_workload_swarm(path: str,secret: str,p: WorkloadPlan,customer: u64)
+    -> WorkloadSwarm needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let peer = workload_swarm_peer(p,customer)?
+    let owner = workload_principal(p,customer,.Owner)?
+    let master = workload_swarm_ticket(path,secret,p,customer,"master","Regional service interruption")?
+    let first = workload_swarm_ticket(path,secret,p,peer,"participant-$customer","Site service interrupted")?
+    let second = workload_swarm_ticket(path,secret,p,customer,"independent","Separate site report")?
+    let a = run_command(path,secret,owner,.AttachToMajorIncidentSwarm,workload_swarm_link(master,first,true)?)?
+    let b = run_command(path,secret,owner,.AttachToMajorIncidentSwarm,workload_swarm_link(master,second,false)?)?
+    let swarm = WorkloadSwarm { customer,master:master.require("id")?,
+        opted_in:workload_recipient(first,a)?,opted_out:workload_recipient(second,b)? }
+    // A replayed attachment receipt cannot establish current membership.
+    let q = field("tenant_id",workload_tenant(customer))
+    q.set("master_work_item_id",swarm.master)
+    let list = WorkloadCall { who:owner,op:.ListSwarmChildren,input:q }
+    let reply = run_command(path,secret,list.who,list.op,list.input)?
+    verify_workload_swarm(list,swarm,reply)?
+    swarm
+}
+
+priv fn workload_swarm_call(p: WorkloadPlan,slot: WorkloadSlot,swarm: WorkloadSwarm)
+    -> WorkloadCall fails { Fault } {
+    let peer = workload_swarm_peer(p,swarm.customer)?
+    let tenant = workload_tenant(swarm.customer)
+    if slot.customer != swarm.customer || swarm.opted_in.tenant != workload_tenant(peer) ||
+        swarm.opted_out.tenant != tenant || swarm.master.trim().is_empty() || swarm.master != swarm.master.trim() {
+        fail invalid("Wrong company or master for the scheduled swarm.")
+    }
+    if slot.operation == .Some(.ListSwarmChildren) { return workload_observer(p,slot,swarm.master)? }
+    if slot.operation != .Some(.BroadcastSwarmUpdate) || slot.role != .Owner || slot.cohort != .Provider ||
+        slot.target != .Company || workload_slot(p,.Interactive,slot.index) != .Some(slot) {
+        fail invalid("Expected an owner broadcast from this schedule.")
+    }
+    let q = field("tenant_id",tenant)
+    q.set("master_work_item_id",swarm.master)
+    q.set("idempotency_key","swarm-update-${p.seed}-${slot.index}")
+    // Never copy a master title, requester or internal note into public text.
+    q.set("sanitized_public_message_md","Service restoration is in progress. Update ${slot.index}.")
+    WorkloadCall { who:workload_principal(p,slot.customer,.Owner)?,op:.BroadcastSwarmUpdate,input:q }
+}
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum SwarmDelivery { Updated, Skipped }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct SwarmObservationRow {
+    priv child_tenant_id: str
+    priv child_work_item_id: str
+    priv child_display_key: str
+    priv membership_id: str
+    priv propagate_sanitized_updates: bool
+    priv lifecycle_state: WorkStatus
+    priv status: Option<SwarmDelivery> = .None
+}
+
+/// Compare both recipients by identity. An updated count alone cannot
+/// distinguish the intended destination from an opted-out child.
+priv fn verify_workload_swarm(call: WorkloadCall,swarm: WorkloadSwarm,reply: Doc) fails { Fault } {
+    if !call.who.valid() || call.who.role != .Owner || call.input.require("tenant_id")? != workload_tenant(swarm.customer) ||
+        call.input.require("master_work_item_id")? != swarm.master { fail conflict("Wrong swarm request.") }
+    let position = reply.read<Doc>("consistency")?
+    declared_members(position,"store_epoch_id jetstream_seq")?
+    let sequence = position.read<u64>("jetstream_seq")?
+    if sequence == 0 || !digest_text(position.require("store_epoch_id")?) { fail conflict("Invalid swarm position.") }
+    let key = match call.op {
+        .ListSwarmChildren => {
+            declared_members(reply,"children page consistency")?
+            let page = reply.read<Doc>("page")?
+            declared_members(page,"total_count next_page_token")?
+            if page.read<u64>("total_count")? != 2 || page.has("next_page_token") { fail conflict("Incomplete swarm page.") }
+            "children"
+        }
+        .BroadcastSwarmUpdate => {
+            declared_members(reply,"outcomes updated_child_ticket_count operation_id consistency audit_seal")?
+            let _ = reply.require("operation_id")?
+            let seal = reply.read<Doc>("audit_seal")?
+            declared_members(seal,"tenant_seq entry_hash_sha256")?
+            if reply.read<u64>("updated_child_ticket_count")? != 1 || seal.read<u64>("tenant_seq")? != sequence ||
+                !digest_text(seal.require("entry_hash_sha256")?) {
+                fail conflict("Unconfirmed swarm update.")
+            }
+            "outcomes"
+        }
+        _ => fail invalid("Expected swarm results.")
+    }
+    let rows = reply.read<Vec<SwarmObservationRow>>(key)?
+    if rows.len() != 2 || rows[0].propagate_sanitized_updates == rows[1].propagate_sanitized_updates {
+        fail conflict("Expected a participating and a nonparticipating child.")
+    }
+    for row in rows {
+        let opted = row.propagate_sanitized_updates
+        let target = if opted { swarm.opted_in } else { swarm.opted_out }
+        let status: Option<SwarmDelivery> = if call.op == .ListSwarmChildren { .None }
+            else if opted { .Some(.Updated) } else { .Some(.Skipped) }
+        if row.child_tenant_id != target.tenant || row.child_work_item_id != target.ticket ||
+            row.child_display_key != target.display || row.membership_id != target.membership ||
+            row.lifecycle_state != .Open || row.status != status { fail conflict("Unexpected swarm recipient or result.") }
+    }
+}

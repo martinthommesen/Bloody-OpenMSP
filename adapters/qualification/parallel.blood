@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv struct PilotSession {
+    priv company: TrialCompany
+    priv queue: PilotQueue = PilotQueue {}
+}
+
+priv struct PilotJob {
+    priv index: u64
+    priv slot: WorkloadSlot
+    priv session: PilotSession
+    priv interval: PilotInterval = PilotInterval { start:0,end:0 }
+    priv answer: Option<PilotResult> = .None
+}
+
+@derive(Copy,std.Json)
+priv struct PilotConcurrency {
+    priv workers: u64
+    priv pool_width: u64
+    priv batches: u64 = 0
+    priv widest: u64 = 0
+    priv peak_overlap: u64 = 0
+}
+
+priv fn observe_pilot_job(mut job: PilotJob,path: str,secret: str,p: WorkloadPlan,origin: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let observed = try {
+        let start = pilot_elapsed_us(origin)?
+        let result = try pilot_offer(path,secret,p,job.slot,mut job.session.company,mut job.session.queue,origin,start)
+        let end = pilot_elapsed_us(origin)?
+        job.interval = PilotInterval { start,end }
+        match result {
+            .Ok(answer) => answer
+            .Err(_) => {
+                // Never resend an offer whose effect may have committed.
+                if job.slot.operation.is_none() { PilotResult { proof:.Dropped,stop:.Evidence } }
+                else { lost_dispatch(start,end,.Unknown) }
+            }
+        }
+    }
+    if observed is .Ok(answer) { job.answer = .Some(answer) }
+}
+
+priv fn reserve_pilot_job(mut sessions: Vec<Option<PilotSession>>,slot: WorkloadSlot,index: u64)
+    -> PilotJob fails { Fault } {
+    if slot.customer >= sessions.len() { fail conflict("Missing owner for this offer.") }
+    let .Some(session) = std.mem.replace(mut sessions[slot.customer],.None) else {
+        fail conflict("Two concurrent offers use the same company.")
+    }
+    PilotJob { index,slot,session }
+}
+
+priv fn join_pilot_jobs(mut sessions: Vec<Option<PilotSession>>,mut results: Vec<Option<PilotResult>>,
+    move jobs: Vec<PilotJob>,mut stats: PilotConcurrency) -> PilotStop fails { Fault } {
+    let times: Vec<PilotInterval> = []
+    let stop = PilotStop.None
+    for job in move jobs {
+        let PilotJob { index,slot,session,interval,answer } = move job
+        let .Some(result) = answer else { fail conflict("The pilot clock failed during dispatch.") }
+        if index >= results.len() || results[index].is_some() ||
+            slot.customer >= sessions.len() || sessions[slot.customer].is_some() ||
+            session.company.customer != slot.customer {
+            fail conflict("Unexpected owner or repeated pilot result.")
+        }
+        if stop == .None { stop = result.stop }
+        times.push(interval)
+        results[index] = .Some(move result)
+        sessions[slot.customer] = .Some(move session)
+    }
+    stats.batches += 1
+    stats.widest = std.num.max(stats.widest,times.len())
+    stats.peak_overlap = std.num.max(stats.peak_overlap,pilot_overlap(times)?)
+    stop
+}
+
+priv fn pilot_dispatch(path: str,secret: str,mut report: TrialReport,mut sessions: Vec<Option<PilotSession>>,
+    origin: u64,mut stats: PilotConcurrency) -> PilotStop
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.tasks.Tasks } fails { Fault } {
+    let p = report.cursor.plan
+    if stats.workers == 1 {
+        while next_offer(report.cursor) is .Some(slot) {
+            let _ = pilot_release(origin,slot.due_us)?
+            let job = reserve_pilot_job(mut sessions,slot,0)?
+            observe_pilot_job(mut job,path,secret,p,origin)
+            let results: Vec<Option<PilotResult>> = [.None]
+            let _ = join_pilot_jobs(mut sessions,mut results,[move job],mut stats)?
+            let stop = record_pilot_window(mut report,[slot],results)?
+            if stop != .None { return stop }
+        }
+        return .None
+    }
+    let admission = workload_admission(report,stats.workers)?
+    while next_offer(report.cursor) is .Some(first) {
+        let now = pilot_release(origin,first.due_us)?
+        let slots = pilot_window(report,now)?
+        let results: Vec<Option<PilotResult>> = []
+        for _ in slots { results.push(.None) }
+        loop {
+            let chosen = select_pilot_batch(mut admission,slots,results,now)?
+            if chosen.is_empty() { break }
+            let jobs: Vec<PilotJob> = []
+            for i in chosen { jobs.push(reserve_pilot_job(mut sessions,slots[i],i)?) }
+            std.tasks.par_for_chunks_mut(mut jobs,1) { _,mut chunk =>
+                observe_pilot_job(mut chunk[0],path,secret,p,origin)
+            }
+            let stop = join_pilot_jobs(mut sessions,mut results,move jobs,mut stats)?
+            for i in chosen {
+                if !complete_offer(mut admission,slots[i])? { fail conflict("Repeated pilot completion.") }
+            }
+            if stop != .None { break }
+        }
+        let stop = record_pilot_window(mut report,slots,results)?
+        if stop != .None { return stop }
+    }
+    .None
+}

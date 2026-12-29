@@ -1,0 +1,136 @@
+namespace openmsp
+
+priv const HISTORY_START: u64 = 1800000000
+
+priv fn history_trial() -> Tx {
+    let t = fixture()
+    t.tenant = workload_tenant(0)
+    t.directory.rows.insert("tenant/${t.tenant}",field("status","ACTIVE"))
+    t
+}
+
+// Each setup command must succeed. Discard this whole trial on any failure.
+priv fn seed_history_trial(mut t: Tx,ticket: WorkloadTicket) -> Doc fails { Fault } {
+    let id = ""
+    let result = Doc {}
+    for i in 0..5 {
+        let step = workload_history_step(ticket,i,id)?
+        t.now = step.at
+        t.who = step.call.who.clone()
+        t.op = step.call.op
+        result = execute(mut t,step.call.input)?
+        if i == 0 { id = result.child("work_item").require("id")? }
+    }
+    result.read<Doc>("work_item")?
+}
+
+test "ticket ranks span exactly ninety days and isolate the recent fifth of active work" {
+    for (size,total,editable,recent) in [(WorkloadSize.Small,300u64,60u64,12u64),(.Medium,1000u64,200u64,40u64),
+        (.Reference,3000u64,600u64,120u64),(.Stress,5000u64,1000u64,200u64)] {
+        let p = workload_plan(size,.Distributed,1,42)?
+        let customer = p.shape.customers-1
+        let previous = HISTORY_START
+        for i in [0u64,recent-1,recent,editable-1,editable,total-1] {
+            let ticket = workload_ticket(p,customer,i,HISTORY_START)?
+            let first = workload_history_step(ticket,0,"")?
+            let last = workload_history_step(ticket,4,"server-id")?
+            assert first.at < last.at && last.at < previous && ticket.closed == (i >= editable)
+            assert (first.at >= HISTORY_START-604800) == (i < recent)
+            assert first.call.input.text("tenant_id") == workload_tenant(customer)
+            previous = first.at
+        }
+        assert previous == HISTORY_START-7776000
+        assert (try workload_ticket(p,customer,total,HISTORY_START)).is_err()
+        assert (try workload_ticket(p,customer+1,0,HISTORY_START)).is_err()
+    }
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    assert (try workload_ticket(p,0,0,7775999)).is_err()
+    assert (try workload_ticket(p,0,0,9223372037)).is_err()
+    let ticket = workload_ticket(p,0,0,HISTORY_START)?
+    for (i,id) in [(0u64,"INC-1"),(1u64,""),(3u64," wrong "),(5u64,"server-id")] {
+        assert (try workload_history_step(ticket,i,id)).is_err()
+    }
+}
+
+test "first middle and last pages reconcile a complete small company against current history" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let t = history_trial()
+    let bindings = Map.new<u64,TicketBinding>()
+    for i in 0..300 {
+        let index = 299-i
+        let ticket = workload_ticket(p,0,index,HISTORY_START)?
+        let row = seed_history_trial(mut t,ticket)?
+        bindings.insert(index,workload_ticket_binding(ticket,row)?)
+    }
+    assert t.all("timeline").len() == 1200 && t.data.receipts.len() == 1500
+    assert t.seq() == 2400 && verify_journal(t).flag("chain_intact")
+    t.now = HISTORY_START
+    let create = workload_slot(p,.Interactive,6) ?? fail missing("create")
+    let request = workload_ticket_call(p,create)?
+    t.who = request.who.clone()
+    t.op = request.op
+    let reply = execute(mut t,request.input)?
+    let id = workload_ticket_created(p,create,reply)?
+    assert t.who.role == .Requester && !id.is_empty()
+    let forged = reply.clone()
+    let other = reply.child("work_item")
+    other.set("requester_pseudonym_id","other")
+    forged.put("work_item",other)
+    assert (try workload_ticket_created(p,create,forged)).is_err()
+    assert execute(mut t,request.input)?.ordered() == reply.ordered()
+    assert t.seq() == 2401 && t.data.receipts.len() == 1501
+    for (index,first,count) in [(96u64,0u64,25u64),(13u64,25u64,25u64),(56u64,50u64,10u64),
+        (33u64,60u64,25u64),(16u64,160u64,25u64),(53u64,285u64,15u64)] {
+        let offer = workload_slot(p,.Interactive,index) ?? fail missing("page")
+        let page = workload_ticket_page(p,offer)?
+        assert page.first == first && page.count == count
+        let call = workload_ticket_call(p,offer)?
+        assert call.op == .ListWorkItems && call.who.role == .Operator
+        t.who = call.who.clone()
+        t.op = call.op
+        let result = execute(mut t,call.input)?
+        let expected = Vec.new<TicketBinding>()
+        for i in 0..count { expected.push(bindings.get(first+i) ?? fail missing("ticket")) }
+        assert workload_ticket_page_ok(p,offer,expected,result)
+        let wrong = result.clone()
+        wrong.put("page",field("total_count",0u64))
+        assert !workload_ticket_page_ok(p,offer,expected,wrong)
+        let rows = result.items("work_items")
+        rows.reverse()
+        wrong = result.clone()
+        wrong.put("work_items",rows)
+        assert !workload_ticket_page_ok(p,offer,expected,wrong)
+    }
+    assert t.seq() == 2401 && t.data.receipts.len() == 1501
+}
+
+test "history preserves audience boundaries and cannot authorize a provider by naming a company" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let t = history_trial()
+    let provider = workload_slot(p,.Interactive,162) ?? fail missing("provider offer")
+    let restricted = workload_ticket(p,0,7,HISTORY_START)?
+    let row = seed_history_trial(mut t,restricted)?
+    let binding = workload_ticket_binding(restricted,row)?
+    let visible_ticket = workload_ticket(p,0,0,HISTORY_START)?
+    let latest = seed_history_trial(mut t,visible_ticket)?
+    let q = field("work_item_id",latest.require("id")?)
+    t.now = HISTORY_START
+    let entries = commit_test(mut t,.ListTimelineEntries,q)?.items("entries")
+    assert entries.len() == 4
+    for (i,visibility) in [(0u64,"PUBLIC_REQUESTER"),(1u64,"MSP_INTERNAL"),(2u64,"TENANT_INTERNAL"),(3u64,"PUBLIC_REQUESTER")] {
+        assert entries[i].text("visibility") == visibility
+        assert entries[i].text("created_at") == stamp(workload_history_step(visible_ticket,4-i,latest.text("id"))?.at)
+    }
+    t.who = workload_principal(p,0,.Requester)?
+    let visible = commit_test(mut t,.ListTimelineEntries,q)?.items("entries")
+    assert visible.len() == 2 && visible[0].text("id") == entries[0].text("id") && visible[1].text("id") == entries[3].text("id")
+    q.set("work_item_id",binding.id)
+    assert refused_command(mut t,.ListTimelineEntries,q,404)
+    let detail = workload_ticket_call(p,provider,.Some(binding))?
+    assert detail.who.role == .ProviderOperator && detail.input.text("tenant_id") == t.tenant
+    t.who = detail.who.clone()
+    assert refused_command(mut t,detail.op,detail.input,403)
+    let list = workload_slot(p,.Interactive,47) ?? fail missing("provider page")
+    let call = workload_ticket_call(p,list)?
+    assert call.who == t.who && refused_command(mut t,call.op,call.input,403)
+}

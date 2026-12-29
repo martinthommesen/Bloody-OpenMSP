@@ -1,0 +1,231 @@
+namespace openmsp
+
+priv fn check_monitor_equipment(path: str,secret: str,admin: Principal,p: WorkloadPlan,spec: WorkloadMonitor,site: WorkloadSite)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let id = monitor_site_id(spec,site.site_row)?
+    if site.asset_ids.len() != 20 || site.site_row.read<u64>("version")? == 0 ||
+        site.assertion_count != 80+spec.site.edge_count { fail conflict("Expected a complete inventory site.") }
+    let assets = Set.new<str>()
+    for asset_id in site.asset_ids {
+        if asset_id.is_empty() || asset_id != asset_id.trim() || !assets.insert(asset_id.clone()) {
+            fail conflict("Expected a distinct asset for each position at this site.")
+        }
+    }
+    let unit = spec.index%(p.shape.monitors/inventory_census(p).sites_per_customer)
+    let item = inventory_asset(spec.site,unit) ?? fail missing("monitored equipment")
+    let q = field("tenant_id",admin.tenant)
+    q.set("site_id",id)
+    q.set("asset_id",site.asset_ids[unit])
+    let asset = run_command(path,secret,admin,.GetAsset,q)?.read<Doc>("asset")?
+    if asset.require("id")? != site.asset_ids[unit] || asset.require("site_id")? != id ||
+        asset.require("tenant_id")? != admin.tenant || asset.read<AssetStatus>("status")? != .InStock ||
+        asset.require("manufacturer")? != item.manufacturer || asset.require("serial")? != item.unit.serial ||
+        asset.require("asset_tag")? != item.unit.asset_tag || asset.require("sku")? != item.sku ||
+        asset.require("model")? != item.model { fail conflict("The site asset differs from the monitored equipment.") }
+
+    let lookup = field("tenant_id",admin.tenant)
+    lookup.set("sid_uri",spec.resource_uri)
+    let node = run_command(path,secret,admin,.GetNode,lookup)?.read<Doc>("node")?
+    let data = node.read<Doc>("properties")?
+    if node.require("tenant_id")? != admin.tenant || node.require("sid_uri")? != item.ci_uri ||
+        node.read<bool>("is_stale")? || data.require("site_code")? != spec.site.code ||
+        data.require("manufacturer")? != item.manufacturer || data.require("serial")? != item.unit.serial ||
+        data.require("sku")? != item.sku { fail conflict("Expected a current observation of the same equipment.") }
+}
+
+priv fn install_workload_monitor(path: str,secret: str,p: WorkloadPlan,customer: u64,index: u64,site: WorkloadSite)
+    -> InstalledMonitor needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let spec = workload_monitor(p,customer,index)?
+    let admin = workload_principal(p,customer,.Admin)?
+    check_monitor_equipment(path,secret,admin,p,spec,site)?
+    let receipt = run_command(path,secret,admin,.RegisterMonitor,monitor_setup(spec,site.site_row)?)?
+    let saved = installed_monitor(spec,site.site_row,receipt)?
+    let q = field("tenant_id",admin.tenant)
+    q.set("monitor_id",saved.id)
+    let detail = run_command(path,secret,admin,.GetMonitor,q)?
+    let live = installed_monitor(spec,site.site_row,detail)?
+    if live.id != saved.id || live.registered_at != saved.registered_at ||
+        detail.read<Doc>("monitor")?.read<SiteStatus>("site_status")? != .Active {
+        fail conflict("The active monitor differs from the registration receipt.")
+    }
+    live
+}
+
+priv fn observed_monitor(t: Tx,p: WorkloadPlan,m: InstalledMonitor) -> (MonitorProfile,u64) fails { Fault } {
+    let spec = workload_monitor(p,m.customer,m.index)?
+    let site = t.get("site",m.site_id)?
+    let live = installed_monitor(spec,site,field("monitor",t.get("monitor",m.id)?))?
+    if live.id != m.id || live.tenant != t.tenant || live.site_id != m.site_id || live.variant != m.variant ||
+        live.registered_at != m.registered_at { fail conflict("The scheduled monitor has changed.") }
+    (spec.profile,site.time("resumed_at")?)
+}
+
+priv fn check_saved_reading(t: Tx,p: WorkloadPlan,m: InstalledMonitor,input: Doc,mut totals: FrameReceipt) fails { Fault } {
+    let (profile,resumed) = observed_monitor(t,p,m)?
+    let values = input.read<Doc>("values")?
+    if input.read<str>("monitor_id")? != m.id || input.read<u64>("expected_version")? != m.version ||
+        values.fields.len() != profile.measures.len() { fail conflict("Unexpected monitor input.") }
+    for measure in profile.measures {
+        let id = stream_id(m.id,m.version,measure.key)
+        let row = t.get("series",id)?
+        let series = recorded_series(row)?
+        let n = series.history.len()
+        if row.require("id")? != id || row.require("monitor_id")? != m.id || row.require("tenant_id")? != t.tenant ||
+            row.read<u64>("profile_version")? != m.version || row.require("metric_key")? != measure.key ||
+            series.policy != measure.policy || n == 0 { fail conflict("Missing or mismatched measurement history.") }
+        let reading = values.read<ReadingInput>(measure.key)?
+        let expected = openmsp.telemetry.Sample {
+            observed_at:totals.observed_at,collection_epoch:resumed,value:reading.value,discontinuity_ns:reading.discontinuity_ns
+        }
+        let position = n-1
+        while totals.duplicate && position > 0 && series.history[position].sample.observed_at > totals.observed_at {
+            position -= 1
+        }
+        let point = series.history[position]
+        if point.sample != expected || point.received_at > t.now { fail conflict("The saved sample differs from the offer.") }
+        if !totals.duplicate {
+            totals.samples += 1
+            let active = n > 1 && series.history[n-2].status.active
+            if point.status.active && !active { totals.raised += 1 }
+            if !point.status.active && active { totals.cleared += 1 }
+        }
+    }
+}
+
+priv fn saved_frame(t: Tx,p: WorkloadPlan,bank: Vec<InstalledMonitor>,input: Doc,reply: Doc) -> TrialProof fails { Fault } {
+    let rows = input.read<Vec<Doc>>("readings")?
+    let totals = FrameReceipt {
+        monitors:bank.len(),observed_at:input.read<u64>("observed_at")?,duplicate:reply.read<bool>("duplicate")?
+    }
+    if rows.len() != bank.len() || reply.read<u64>("monitors")? != totals.monitors ||
+        reply.read<u64>("observed_at")? != totals.observed_at { return .Incorrect }
+    let monitors = Set.new<str>()
+    for i in 0..rows.len() {
+        if !monitors.insert(bank[i].id.clone()) { return .Incorrect }
+        check_saved_reading(t,p,bank[i],rows[i],mut totals)?
+    }
+    if reply.read<u64>("samples")? != totals.samples || reply.read<u64>("raised")? != totals.raised ||
+        reply.read<u64>("cleared")? != totals.cleared { return .Incorrect }
+    if totals.duplicate {
+        if reply.has("audit_seal") { return .Incorrect }
+        return .Verified(0)
+    }
+    let seal = reply.read<Doc>("audit_seal")?
+    if seal.read<u64>("tenant_seq")? != t.seq() || seal.read<str>("entry_hash_sha256")? != t.head() { return .Incorrect }
+    .Verified(1)
+}
+
+priv fn monitor_detail_proof(mut t: Tx,input: Doc,profile: MonitorProfile,due: u64,current: Doc,reply: Doc)
+    -> TrialProof fails { Fault } {
+    let signals = current.read<Doc>("monitor")?.read<Vec<EvaluatedMeasure>>("signals")?
+    if signals.is_empty() || signals.len() != profile.measures.len() { return .Incorrect }
+    let exact = current.ordered() == reply.ordered()
+    let expiry = 0u64
+    for i in 0..signals.len() {
+        let status = signals[i].status
+        let at = status.observed_at ?? return .Incorrect
+        if exact { continue }
+        if status.quality != .Stale { return .Incorrect }
+        let end = at.checked_add(profile.measures[i].policy.stale_after_secs) ?? return .Incorrect
+        if i > 0 && end != expiry { return .Incorrect }
+        expiry = end
+    }
+    if exact { return .Verified(0) }
+    if expiry <= due || expiry > t.now { return .Incorrect }
+
+    // The fixture samples every measure together. Expiry can change the
+    // entire projection without a write. The reply has no server read time.
+    let now = t.now
+    defer { t.now = now }
+    t.now = expiry-1
+    let prior = monitor_record(t,input)?
+    prior.put("consistency",current_position(t))
+    if prior.ordered() == reply.ordered() { return .Unresolved }
+    .Incorrect
+}
+
+priv fn telemetry_evidence(mut t: Tx,p: WorkloadPlan,bank: Vec<InstalledMonitor>,call: WorkloadCall,reply: Doc,
+    due: u64,move plan: AuthorizedCommand) -> TrialProof fails { Fault } {
+    if call.input.read<str>("tenant_id")? != t.tenant { return .Incorrect }
+    if call.op != .RecordMonitorFrame && call.input.read<str>("monitor_id")? != bank[0].id { return .Incorrect }
+    if call.op == .GetMonitor && reply.read<Doc>("monitor")?.read<str>("id")? != bank[0].id { return .Incorrect }
+    let position = reply.read<Doc>("consistency")?
+    let seq = position.read<u64>("jetstream_seq")?
+    if position.fields.len() != 2 || position.read<str>("store_epoch_id")? != t.epoch() ||
+        seq == 0 || seq > t.seq() { return .Incorrect }
+    if seq < t.seq() { return .Unresolved }
+    if call.op == .RecordMonitorFrame { return saved_frame(t,p,bank,call.input,reply)? }
+
+    let (profile,_) = observed_monitor(t,p,bank[0])?
+    let current = execute_authorized(mut t,call.input,move plan)?
+    if call.op == .GetMonitor { return monitor_detail_proof(mut t,call.input,profile,due,current,reply)? }
+    if current.ordered() != reply.ordered() || current.read<Vec<openmsp.telemetry.Point>>("points")?.is_empty() {
+        return .Incorrect
+    }
+    .Verified(0)
+}
+
+// The observer uses the company's current operator authority even when
+// the measured command itself was dispatched by its collector.
+priv fn confirm_telemetry_snapshot(mut t: Tx,p: WorkloadPlan,bank: Vec<InstalledMonitor>,call: WorkloadCall,reply: Doc,due: u64)
+    -> TrialProof fails { Fault } {
+    if bank.is_empty() || bank.len() > WORKLOAD_FRAME_SIZE { fail invalid("Missing or oversized monitor batch.") }
+    let customer = bank[0].customer
+    if t.who != workload_principal(p,customer,.Operator)? || t.tenant != t.who.tenant { fail denied() }
+    let q = if call.op == .RecordMonitorFrame {
+        if call.who != workload_principal(p,customer,.Worker)? { fail denied() }
+        t.op = .GetPerformanceHistory
+        field("tenant_id",t.tenant)
+    } else {
+        if !(call.op is .GetMonitor | .GetPerformanceHistory) || bank.len() != 1 || call.who != t.who { fail denied() }
+        t.op = call.op
+        call.input.clone()
+    }
+    let plan = authorize_command(t,q)?
+    if !site_staff(t) { fail denied() }
+    telemetry_evidence(mut t,p,bank,call,reply,due,move plan) ?? .Incorrect
+}
+
+// Pin directory and tenant together. Release the reader before restoring
+// histories so verification holds no transaction during the comparisons.
+priv fn read_telemetry_snapshot(path: str,secret: str,who: Principal)
+    -> Tx needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { bsqlite.Error,Fault } {
+    if !store_exists(path)? { fail missing("workload store") }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = acquire_store(path,key,false,StoreBudget {})?
+    defer bsqlite.Database.close(move db)
+    let now = wall_seconds()
+    let directory = read_partition(mut db,secret,"_provider",.Current)?
+    let data = read_partition(mut db,secret,who.tenant,.Current)?
+    let _ = db.exec("COMMIT")?
+    Tx { tenant:who.tenant.clone(),who:who.clone(),op:.GetPerformanceHistory,secret:secret.clone(),now,data,directory }
+}
+
+priv fn confirm_telemetry_call(path: str,secret: str,p: WorkloadPlan,bank: Vec<InstalledMonitor>,call: WorkloadCall,reply: Doc,due: u64)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let first = bank.get(0) ?? fail missing("monitor binding")
+    let operator = workload_principal(p,first.customer,.Operator)?
+    let t = read_telemetry_snapshot(path,secret,operator) catch {
+        bsqlite.Error.Busy => fail Fault { status:503,code:"store_busy",message:"database busy during verification" }
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail Fault { status:500,code:"internal",message:"monitor verification failed" }
+    }
+    defer std.text.zeroize(mut t.secret)
+    confirm_telemetry_snapshot(mut t,p,bank,call,reply,due)?
+}
+
+priv fn prime_workload_frame(path: str,secret: str,p: WorkloadPlan,bank: Vec<InstalledMonitor>,at: u64)
+    -> u64 needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let call = telemetry_prime(p,bank,at)?
+    let reply = run_command(path,secret,call.who,call.op,call.input)?
+    if confirm_telemetry_call(path,secret,p,bank,call,reply,at)? != .Verified(1) {
+        fail conflict("Expected one new baseline on every installed measure.")
+    }
+    reply.read<u64>("samples")?
+}
+
+priv fn confirm_workload_telemetry(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,bank: Vec<InstalledMonitor>,
+    epoch: u64,reply: Doc) -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let call = telemetry_offer(p,slot,bank,epoch)?
+    confirm_telemetry_call(path,secret,p,bank,call,reply,epoch+slot.due_us/1000000)?
+}

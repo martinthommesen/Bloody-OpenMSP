@@ -1,0 +1,216 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct OfflineDeliveryModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OfflineDeliveryState {
+    priv attempts: u64 = 0
+    priv status: DeliveryStatus = .Pending
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OfflineDeliveryAction { Accept, Refuse, StalePin, Poll }
+
+impl verify.Named<OfflineDeliveryAction> for OfflineDeliveryModel {
+    fn action_name(_m: Self,a: OfflineDeliveryAction) -> str { std.text.show(a) }
+}
+
+// Rebuild each prefix with a single real subscription, event and queue row.
+// A pending state is observed when its next claim becomes eligible.
+priv fn offline_delivery_step(s: OfflineDeliveryState,a: OfflineDeliveryAction) -> OfflineDeliveryState fails { Fault } {
+    let broken = OfflineDeliveryState { broken:true }
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let t = fixture()
+    t.who = workload_principal(p,0,.Admin)?
+    t.tenant = t.who.tenant.clone()
+    t.directory.rows.insert("tenant/${t.tenant}",field("status","ACTIVE"))
+    let subscription = workload_delivery_subscription(t.tenant)
+    let registered = commit_test(mut t,.RegisterHubSubscription,subscription)?
+    let route = WorkloadDelivery { customer:0,subscription:registered.child("subscription").require("id")? }
+    let slot = workload_slot(p,.Integration,0) ?? return broken
+    let ingest = workload_delivery_call(p,slot,route)?
+    t.who = ingest.who.clone()
+    let reply = commit_test(mut t,ingest.op,ingest.input)?
+    if workload_delivery_outcome(ingest,reply)? != .Enqueued(reply.child("alarm").require("id")?) { return broken }
+    let rows = t.all("delivery")
+    if rows.len() != 1 { return broken }
+    let id = rows[0].require("id")?
+    let next = s
+    for i in 0..=s.attempts {
+        let worker = workload_slot(p,.Worker,i) ?? return broken
+        let call = workload_delivery_call(p,worker,route)?
+        if call.op != .ClaimDelivery || call.who != t.who || call.input.has("idempotency_key") { return broken }
+        let current = t.get("delivery",id)?
+        if current.num("attempt_count") != i { return broken }
+        t.now = current.read<u64>("next_attempt_at")?
+        if i == s.attempts {
+            if current.read<DeliveryStatus>("status")? != s.status { return broken }
+            if a == .StalePin {
+                let peers = call.input.read<Vec<ApprovedPeer>>("destinations")?
+                if peers.len() != 1 { return broken }
+                peers[0].version += 1
+                call.input.put("destinations",peers)
+            }
+            if a is .StalePin | .Poll {
+                let before = std.json.encode(t.data)
+                let result = commit_test(mut t,call.op,call.input)?
+                if !result.flag("idle") || before != std.json.encode(t.data) { return broken }
+                if a == .StalePin {
+                    if result.num("unavailable") != 1 || (try workload_delivery_outcome(call,result)).is_ok() ||
+                        (try workload_delivery_finish(call,result,true)).is_ok() { return broken }
+                } else if workload_delivery_outcome(call,result)? != .Idle ||
+                    workload_delivery_finish(call,result,true)?.is_some() { return broken }
+                return s
+            }
+        }
+        let claim = commit_test(mut t,call.op,call.input)?
+        if workload_delivery_outcome(call,claim)? != .Claimed(id.clone(),i+1) { return broken }
+        let success = if i == s.attempts { a == .Accept } else { i+1 == s.attempts && s.status == .Delivered }
+        let complete = workload_delivery_finish(call,claim,success)? ?? return broken
+        if complete.who != call.who || complete.op != .CompleteDelivery { return broken }
+        let answer = commit_test(mut t,complete.op,complete.input)?
+        let outcome = workload_delivery_outcome(complete,answer)?
+        next.attempts = i+1
+        if success {
+            if outcome != .Delivered { return broken }
+            next.status = .Delivered
+        } else if i == 4 {
+            if outcome != .DeadLetter { return broken }
+            next.status = .DeadLetter
+        } else {
+            if outcome != .Retry { return broken }
+            next.status = .Pending
+        }
+        let row = t.get("delivery",id)?
+        if row.read<DeliveryStatus>("status")? != next.status || row.num("attempt_count") != next.attempts { return broken }
+        if next.status == .Pending && row.num("next_attempt_at") != t.now+5*(i+1)*(i+1) { return broken }
+        let before = std.json.encode(t.data)
+        if commit_test(mut t,complete.op,complete.input)?.ordered() != answer.ordered() ||
+            before != std.json.encode(t.data) { return broken }
+    }
+    next
+}
+
+impl verify.Model<OfflineDeliveryState,OfflineDeliveryAction> for OfflineDeliveryModel {
+    fn init(_m: Self,mut out: Vec<OfflineDeliveryState>) { out.push(OfflineDeliveryState {}) }
+    fn actions(_m: Self,s: OfflineDeliveryState,mut out: Vec<OfflineDeliveryAction>) {
+        if s.status == .Pending {
+            out.push(.StalePin)
+            out.push(.Accept)
+            out.push(.Refuse)
+        } else { out.push(.Poll) }
+    }
+    fn step(_m: Self,s: OfflineDeliveryState,a: OfflineDeliveryAction) -> Option<OfflineDeliveryState> {
+        .Some(offline_delivery_step(s,a) ?? OfflineDeliveryState { broken:true })
+    }
+    fn check(_m: Self,s: OfflineDeliveryState,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("OfflineDelivery",.Custom("incorrect claim, report, retry or replay"))) }
+    }
+}
+
+test "model: only a confirmed offline completion delivers each scheduled alarm" {
+    let spec = verify.spec<OfflineDeliveryModel,OfflineDeliveryState,OfflineDeliveryAction>(OfflineDeliveryModel {})
+    let run = spec.try_explore(.{ name:"OfflineDelivery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 11 && run.space.generated_edges() == 21
+}
+
+@derive(Copy)
+priv struct ScheduledAlarmModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ScheduledAlarm {
+    Original, Problem, MissingProblem, AlarmType, Cause, Connector, Source, Severity, Resource,
+    External, Fingerprint, Padded, Suppressed
+}
+
+// Change the input or the environment before commit. The reply, saved alarm
+// and queued event all agree, even when the scheduled input differs.
+priv fn scheduled_alarm_matches(probe: ScheduledAlarm) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let t = fixture()
+    t.who = workload_principal(p,0,.Admin)?
+    t.tenant = t.who.tenant.clone()
+    t.directory.rows.insert("tenant/${t.tenant}",field("status","ACTIVE"))
+    let hub = workload_delivery_subscription(t.tenant)
+    let registered = commit_test(mut t,.RegisterHubSubscription,hub)?
+    let route = WorkloadDelivery { customer:0,subscription:registered.child("subscription").require("id")? }
+    let slot = workload_slot(p,.Integration,0) ?? return false
+    let ingest = workload_delivery_call(p,slot,route)?
+    let input = ingest.input.clone()
+    match probe {
+        .Original => {}
+        .Problem => input.set("specific_problem","Different incident")
+        .MissingProblem => input.remove("specific_problem")
+        .AlarmType => input.set("alarm_type","Another type")
+        .Cause => input.set("probable_cause","Another cause")
+        .Connector | .Source => {
+            let setup = parse(r#"{"name":"Other","connector_type":"topology","execution_plane":"CONTROL_PLANE"}"#)?
+            let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding").require("id")?
+            input.set(if probe == .Source { "source_connector_binding_id" } else { "connector_binding_id" },binding)
+        }
+        .Severity => input.set("perceived_severity","MINOR")
+        .Resource => input.set("affected_resource_uri","urn:qualification:another:sensor")
+        .External => input.set("external_alarm_id","other")
+        .Fingerprint => input.set("dedup_fingerprint","other")
+        .Padded => {
+            let key = "qualification-alarm-${t.tenant}-00"
+            input.set("dedup_fingerprint",key)
+            input.set("external_alarm_id",key)
+        }
+        .Suppressed => {
+            let site = site_fixture(mut t,"","site")?
+            let setup = monitor_definition(site,"sensor","DECLARED")?
+            setup.set("resource_uri",input.require("affected_resource_uri")?)
+            let id = scoped_call(mut t,"RegisterMonitor",setup)?.child("monitor").require("id")?
+            let window = planned_repair(t,id)
+            let _ = book_repair(mut t,window)?
+            t.now += 30
+        }
+    }
+    t.who = ingest.who.clone()
+    let raised = commit_test(mut t,ingest.op,input)?
+    if raised.read<bool>("suppressed_by_maintenance")? != (probe == .Suppressed) { return false }
+    let id = raised.child("alarm").require("id")?
+    let accepted = try workload_delivery_outcome(ingest,raised)
+    let worker = workload_slot(p,.Worker,12) ?? return false
+    let poll = workload_delivery_call(p,worker,route)?
+    let claimed = commit_test(mut t,poll.op,poll.input)?
+    let payload = parse(claimed.child("delivery").require("payload")?)?
+    if payload.child("event").ordered() != raised.child("alarm").ordered() { return false }
+    let before = claimed.ordered()
+    let report = try workload_delivery_finish(poll,claimed,true)
+    if before != claimed.ordered() { return false }
+    if probe == .Original {
+        let .Ok(outcome) = accepted else { return false }
+        let .Ok(result) = report else { return false }
+        return outcome == .Enqueued(id) && result is .Some(call) && call.op == .CompleteDelivery
+    }
+    accepted.is_err() && report.is_err()
+}
+
+impl verify.Named<ScheduledAlarm> for ScheduledAlarmModel {
+    fn action_name(_m: Self,a: ScheduledAlarm) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ScheduledAlarm,ScheduledAlarm> for ScheduledAlarmModel {
+    fn init(_m: Self,mut out: Vec<ScheduledAlarm>) { out.push(.Original) }
+    fn actions(_m: Self,_s: ScheduledAlarm,mut out: Vec<ScheduledAlarm>) {
+        for probe in ScheduledAlarm.values() { out.push(probe) }
+    }
+    fn step(_m: Self,_s: ScheduledAlarm,a: ScheduledAlarm) -> Option<ScheduledAlarm> { .Some(a) }
+    fn check(_m: Self,s: ScheduledAlarm,mut errors: Vec<verify.FailureId>) {
+        if !(scheduled_alarm_matches(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ScheduledAlarm",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the scheduled alarm earns enqueue credit and permits an offline report" {
+    let spec = verify.spec<ScheduledAlarmModel,ScheduledAlarm,ScheduledAlarm>(ScheduledAlarmModel {})
+    let run = spec.try_explore(.{ name:"ScheduledAlarm",deadlock:true,max_states:.Some(13) })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 13 && run.space.generated_edges() == 169
+}

@@ -1,0 +1,214 @@
+namespace openmsp
+
+priv fn scheduled_role_fits(p: WorkloadPlan,lane: WorkloadLane,index: u64) -> bool fails { Fault } {
+    let slot = workload_slot(p,lane,index) ?? return false
+    let actor = workload_principal(p,slot.customer,slot.role)?
+    let .Some(op) = slot.operation else { return lane == .Inventory && actor.role == .Worker }
+    let route = op.route()
+    let customer = workload_tenant(slot.customer)
+    let scope = resolve_scope(actor,field("tenant_id",customer),route)?
+    actor.role == slot.role && scope == (if route.scope == .Directory { "_provider" } else { customer })
+}
+
+test "scheduled foreground and background principals resolve the offered scope" {
+    let p = workload_plan(.Stress,.Concentrated,24,953)?
+    verify.property(.{ name:"ScheduledPrincipal",seed:20261229,trials:48 }) { mut tape =>
+        let lanes = WorkloadLane.values()
+        let lane = lanes[tape.pick(lanes.len())]
+        scheduled_role_fits(p,lane,tape.pick(workload_offers(p,lane))) ?? false
+    }
+}
+
+test "the same customer has distinct scheduled principals and one fixed provider shift in both placements" {
+    for size in WorkloadSize.values() {
+        let a = workload_plan(size,.Distributed,24,42)?
+        let other = if size == .Small { WorkloadPlacement.Distributed } else { WorkloadPlacement.Concentrated }
+        let b = workload_plan(size,other,24,953)?
+        let actors = Set.new<str>()
+        let owner = workload_principal(a,0,.Owner)?
+        assert owner.valid() && owner.role == .Owner && owner.tenant == "*"
+        for i in 0..a.shape.customers {
+            let tenant = workload_tenant(i)
+            let company = workload_company(a,i)?
+            assert company.require("slug")? == tenant && company.ordered() == workload_company(b,i)?.ordered()
+            assert workload_principal(b,i,.Owner)? == owner
+            for role in [Role.Admin,.Operator,.Requester,.Worker,.Auditor,.ProviderOperator] {
+                let principal = workload_principal(a,i,role)?
+                assert principal.valid() && principal.role == role && principal == workload_principal(b,i,role)?
+                assert principal.actor != owner.actor && actors.insert(principal.actor.clone())
+                if role == .ProviderOperator {
+                    assert principal.tenant == "_provider"
+                    let shift = workload_shift(a,i,1800000000)?
+                    assert shift.ordered() == workload_shift(b,i,1800000000)?.ordered()
+                    assert shift.require("operator_actor")? == principal.actor && shift.require("tenant_id")? == tenant
+                    assert shift.time("starts_at")? == 1800000000 && shift.time("ends_at")? == 1800086400
+                } else { assert principal.tenant == tenant }
+            }
+        }
+        assert actors.len() == 6*a.shape.customers
+        for invalid in [a.shape.customers,std.u64.MAX] {
+            assert (try workload_company(a,invalid)) is .Err(e) && e.status == 400
+            assert (try workload_principal(a,invalid,.Owner)) is .Err(e) && e.status == 400
+        }
+        for role in [Role.Client,.Edge,.Scim,.Unknown] {
+            assert (try workload_principal(a,0,role)) is .Err(e) && e.status == 400
+        }
+        let latest = 9223372036u64-86400
+        assert workload_shift(a,0,latest)?.time("ends_at")? == 9223372036
+        assert (try workload_shift(a,0,latest+1)) is .Err(e) && e.status == 400
+        assert (try workload_shift(a,0,std.u64.MAX)) is .Err(e) && e.status == 400
+    }
+}
+
+test "the provider observer accepts only its four scheduled reads without substituting an owner" {
+    for size in [WorkloadSize.Reference,.Stress] {
+        let a = workload_plan(size,.Distributed,1,42)?
+        let b = workload_plan(size,.Concentrated,1,42)?
+        let accepted = 0u64
+        for i in 0..400 {
+            let slot = workload_slot(a,.Interactive,i) ?? fail missing("scheduled read")
+            let op = slot.operation ?? fail missing("interactive command")
+            if slot.cohort != .Provider || !(op is .GetTenant | .GetSupportAccess | .ListAuthorizedTenants | .ListSwarmChildren) {
+                assert (try workload_observer(a,slot)) is .Err(e) && e.status == 400
+                continue
+            }
+            let master = if op == .ListSwarmChildren { "incident" } else { "" }
+            let call = workload_observer(a,slot,master)?
+            let pair = workload_observer(b,slot,master)?
+            assert call.op == op && call.who == pair.who && call.input.ordered() == pair.input.ordered()
+            assert call.who.role == slot.role && call.who.allows(op.route().access)
+            if op == .ListSwarmChildren {
+                assert call.who.role == .Owner && call.input.require("master_work_item_id")? == master
+                assert (try workload_observer(a,slot)) is .Err(e) && e.status == 400
+            } else {
+                assert call.who.role == .ProviderOperator
+                assert (try workload_observer(a,slot,"unexpected")) is .Err(e) && e.status == 400
+            }
+            if op == .ListAuthorizedTenants { assert call.input.ordered() == "{}" }
+            else { assert call.input.require("tenant_id")? == workload_tenant(slot.customer) }
+            let tampered = slot
+            tampered.role = if slot.role == .Owner { Role.ProviderOperator } else { Role.Owner }
+            assert (try workload_observer(a,tampered,master)) is .Err(e) && e.status == 400
+            tampered = slot
+            tampered.customer = (slot.customer+1)%a.shape.customers
+            assert (try workload_observer(a,tampered,master)) is .Err(e) && e.status == 400
+            accepted += 1
+        }
+        assert accepted == 9
+    }
+}
+
+// Medium seed 953 offers all four reads to company zero in the first five blocks.
+priv fn authority_read(p: WorkloadPlan,index: u64,op: Operation,master: str = "") -> WorkloadCall fails { Fault } {
+    let slot = workload_slot(p,.Interactive,index) ?? fail missing("observer offer")
+    if slot.customer != 0 || slot.operation != .Some(op) { fail conflict("unexpected observer offer") }
+    workload_observer(p,slot,master)?
+}
+
+priv fn read_as_observer(path: str,call: WorkloadCall) -> Doc
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+}
+
+priv fn check_swarm_observer(path: str,p: WorkloadPlan)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let tickets: Vec<Doc> = []
+    for i in 0..2 {
+        let q = audit_incident(i)
+        q.set("tenant_id",workload_tenant(i))
+        let who = workload_principal(p,i,.Operator)?
+        tickets.push(run_command(path,STORE_TEST_KEY,who,.CreateWorkItem,q)?.read<Doc>("work_item")?)
+    }
+    let master = tickets[0].require("id")?
+    let attach = member_link(tickets[0],tickets[1],true)?
+    attach.set("master_tenant_id",workload_tenant(0))
+    attach.set("child_tenant_id",workload_tenant(1))
+    let owner = workload_principal(p,0,.Owner)?
+    let id = run_command(path,STORE_TEST_KEY,owner,.AttachToMajorIncidentSwarm,attach)?.require("membership_id")?
+    let call = authority_read(p,92,.ListSwarmChildren,master)?
+    let rows = read_as_observer(path,call)?.read<Vec<Doc>>("children")?
+    assert rows.len() == 1 && rows[0].require("membership_id")? == id
+    assert rows[0].require("child_tenant_id")? == workload_tenant(1)
+    assert rows[0].require("child_work_item_id")? == tickets[1].require("id")?
+    for role in [Role.ProviderOperator,.Operator] {
+        let who = workload_principal(p,0,role)?
+        assert run_command(path,STORE_TEST_KEY,who,call.op,call.input)?.read<Vec<Doc>>("children")?.is_empty()
+    }
+}
+
+test "approved shifts bound fresh database reads, adjacent duty and cross-company visibility" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let p = workload_plan(.Medium,.Distributed,1,953)?
+        let path = "/workload/authority.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let start = wall_seconds()+1
+        for i in 0..2 { install_workload_company(path,STORE_TEST_KEY,p,i,start)? }
+        let tenant = authority_read(p,1649,.GetTenant)?
+        let support = authority_read(p,1526,.GetSupportAccess)?
+        let list = authority_read(p,672,.ListAuthorizedTenants)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        install_workload_company(path,STORE_TEST_KEY,p,0,start)?
+        assert (try install_workload_company(path,STORE_TEST_KEY,p,0,start+1)) is .Err(e) && e.status == 409
+        assert (try read_as_observer(path,tenant)) is .Err(e) && e.status == 403
+        assert (try read_as_observer(path,support)) is .Err(e) && e.status == 403
+        assert read_as_observer(path,list)?.read<Vec<Doc>>("tenants")?.is_empty()
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+
+        std.sim.ClockCtrl.advance(1000000000)
+        assert read_as_observer(path,tenant)?.child("tenant").require("id")? == workload_tenant(0)
+        let rows = read_as_observer(path,list)?.read<Vec<Doc>>("tenants")?
+        assert rows.len() == 1 && rows[0].require("id")? == workload_tenant(0)
+        assert rows[0].time("assignment_starts_at")? == start && rows[0].time("assignment_ends_at")? == start+3600
+        let access = read_as_observer(path,support)?
+        assert access.flag("may_read") && access.time("assignment_ends_at")? == start+3600
+        for role in [Role.Operator,.ProviderOperator] {
+            let other = workload_principal(p,1,role)?
+            assert (try run_command(path,STORE_TEST_KEY,other,tenant.op,tenant.input)) is .Err(e) && e.status == 403
+            assert (try run_command(path,STORE_TEST_KEY,other,support.op,support.input)) is .Err(e) && e.status == 403
+        }
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+        check_swarm_observer(path,p)?
+        install_workload_company(path,STORE_TEST_KEY,p,1,start+3600)?
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        std.sim.ClockCtrl.advance(3599000000000)
+        assert read_as_observer(path,support)?.flag("may_read")
+        std.sim.ClockCtrl.advance(1000000000)
+        assert (try read_as_observer(path,support)) is .Err(e) && e.status == 403
+        assert (try read_as_observer(path,tenant)) is .Err(e) && e.status == 403
+        assert read_as_observer(path,list)?.read<Vec<Doc>>("tenants")?.is_empty()
+        assert (try install_workload_company(path,STORE_TEST_KEY,p,0,start)) is .Err(e) && e.status == 400
+        let fresh = workload_principal(p,1,.ProviderOperator)?
+        let next = run_command(path,STORE_TEST_KEY,fresh,.GetSupportAccess,field("tenant_id",workload_tenant(1)))?
+        assert next.flag("may_read") && next.time("assignment_ends_at")? == start+7200
+        assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+    }
+}
+
+test "setup resumes an open proposal and refuses to reuse a revoked approval" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let p = workload_plan(.Medium,.Distributed,1,953)?
+        let path = "/workload/resume.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let start = wall_seconds()
+        let owner = workload_principal(p,0,.Owner)?
+        let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,workload_company(p,0)?)?
+        let shift = workload_shift(p,0,start)?
+        let offered = run_command(path,STORE_TEST_KEY,owner,.ProposeOperatorAssignment,shift)?
+        let support = authority_read(p,1526,.GetSupportAccess)?
+        assert (try read_as_observer(path,support)) is .Err(e) && e.status == 403
+        install_workload_company(path,STORE_TEST_KEY,p,0,start)?
+        assert read_as_observer(path,support)?.flag("may_read")
+        let stop = field("assignment_id",offered.child("assignment").require("id")?)
+        stop.number("expected_version",2)
+        stop.set("reason","Withdraw support coverage")
+        stop.set("idempotency_key","withdraw")
+        let reviewer = workload_principal(p,0,.Admin)?
+        let _ = run_command(path,STORE_TEST_KEY,reviewer,.RevokeOperatorAssignment,stop)?
+        let revoked = inspect_store(path,STORE_TEST_KEY,"")?
+        assert (try install_workload_company(path,STORE_TEST_KEY,p,0,start)) is .Err(e) && e.status == 409
+        assert (try read_as_observer(path,support)) is .Err(e) && e.status == 403
+        assert inspect_store(path,STORE_TEST_KEY,"")? == revoked
+    }
+}

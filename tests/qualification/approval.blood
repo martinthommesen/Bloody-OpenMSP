@@ -1,0 +1,102 @@
+namespace openmsp
+
+priv fn approval_slots(p: WorkloadPlan) -> Vec<WorkloadSlot> fails { Fault } {
+    let slots: Vec<WorkloadSlot> = []
+    for i in 0..400 {
+        let slot = workload_slot(p,.Interactive,i) ?? fail missing("interactive offer")
+        if slot.operation == .Some(.DecideApprovalRequest) { slots.push(slot) }
+    }
+    if slots.len() != 4 { fail conflict("Expected four scheduled approval decisions.") }
+    slots
+}
+
+test "each scheduled administrator reviews a different operator request and grants one bounded lease" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let path = "/workload/approvals.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,wall_seconds()+1)?
+        let slots = approval_slots(p)?
+        let reviews: Vec<WorkloadApproval> = []
+        let approvals = Set.new<str>()
+        let operators = Set.new<str>()
+        let tickets = Set.new<str>()
+        for slot in slots {
+            let review = install_workload_approval(path,STORE_TEST_KEY,p,slot)?
+            assert approvals.insert(review.id.clone()) && operators.insert(review.proposer.actor.clone())
+            assert tickets.insert(review.ticket.clone())
+            reviews.push(review)
+        }
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        assert install_workload_approval(path,STORE_TEST_KEY,p,slots[0])? == reviews[0]
+        assert (try workload_approval_call(p,slots[1],reviews[0])).is_err()
+        let forged = slots[0]
+        forged.role = .Owner
+        assert (try install_workload_approval(path,STORE_TEST_KEY,p,forged)) is .Err(e) && e.status == 400
+        let original = workload_approval_call(p,slots[0],reviews[0])?
+        let read = field("approval_request_id",reviews[0].id)
+        let pending = run_command(path,STORE_TEST_KEY,original.who,.GetApprovalRequest,read)?.read<Doc>("approval")?
+        assert pending.require("status")? == "PENDING" && pending.read<u64>("version")? == 1
+        let self_vote = try run_command(path,STORE_TEST_KEY,reviews[0].proposer,original.op,original.input)
+        assert self_vote is .Err(e) && e.status == 403
+        let stale = original.input.clone()
+        stale.set("expected_payload_digest",digest("a different proposal"))
+        assert (try run_command(path,STORE_TEST_KEY,original.who,original.op,stale)) is .Err(e) && e.status == 409
+        let fresh = run_command(path,STORE_TEST_KEY,original.who,.GetApprovalRequest,read)?.read<Doc>("approval")?
+        assert fresh.ordered() == pending.ordered()
+        let waiting = run_command(path,STORE_TEST_KEY,reviews[0].proposer,.GetSupportAccess,Doc {})?
+        assert waiting.read<TicketAccessState>("state")? == .Pending
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+
+        for i in 0..slots.len() {
+            let slot = slots[i]
+            let review = reviews[i]
+            let call = workload_approval_call(p,slot,review)?
+            let requester = workload_principal(p,slot.customer,.Requester)?
+            assert call.op == .DecideApprovalRequest && call.who == workload_principal(p,slot.customer,.Admin)?
+            assert review.proposer.role == .Operator && review.proposer.actor != requester.actor
+            assert call.who.actor != review.proposer.actor && call.who.actor != requester.actor
+            let reply = run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+            assert workload_approval_result(p,slot,review,reply)?
+            let access = run_command(path,STORE_TEST_KEY,review.proposer,.GetSupportAccess,Doc {})?
+            assert access.read<TicketAccessState>("state")? == .Active && access.time("expires_at")? == wall_seconds()+300
+            let changed = reply.clone()
+            changed.toggle("quorum_fully_satisfied",false)
+            assert !workload_approval_result(p,slot,review,changed)?
+            let approval = reply.read<Doc>("approval")?
+            let decisions = approval.read<Vec<Doc>>("decisions")?
+            assert decisions.len() == 1
+            decisions[0].set("approver_pseudonym_id",review.proposer.actor)
+            approval.put("decisions",decisions)
+            changed = reply.clone()
+            changed.put("approval",approval)
+            assert !workload_approval_result(p,slot,review,changed)?
+            let saved = inspect_store(path,STORE_TEST_KEY,"")?
+            assert run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?.ordered() == reply.ordered()
+            assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+        }
+        std.sim.ClockCtrl.advance(300000000000)
+        let after = inspect_store(path,STORE_TEST_KEY,"")?
+        let replay = run_command(path,STORE_TEST_KEY,original.who,original.op,original.input)?
+        assert workload_approval_result(p,slots[0],reviews[0],replay)?
+        let ended = run_command(path,STORE_TEST_KEY,reviews[0].proposer,.GetSupportAccess,Doc {})?
+        assert ended.read<TicketAccessState>("state")? == .Standard && !ended.has("expires_at")
+        assert inspect_store(path,STORE_TEST_KEY,"")? == after
+    }
+}
+
+test "approval preparation rejects a different policy before requesting access" {
+    let p = workload_plan(.Medium,.Distributed,1,953)?
+    let slots = approval_slots(p)?
+    let actors = approval_actors(p,slots[0])?
+    let terms = field("state",TicketAccessState.Standard)
+    terms.number("max_duration_seconds",300)
+    for mode in [ElevationPolicy.SelfServiceTicketVerified,.MspPeerDualControl] {
+        terms.put("mode",mode)
+        assert (try approval_ticket(actors,terms)) is .Err(e) && e.status == 409
+    }
+    terms.put("mode",ElevationPolicy.ClientCustomerLockbox)
+    terms.number("max_duration_seconds",299)
+    assert (try approval_ticket(actors,terms)) is .Err(e) && e.status == 409
+}

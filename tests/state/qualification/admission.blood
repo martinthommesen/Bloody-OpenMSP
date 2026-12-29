@@ -1,0 +1,129 @@
+namespace openmsp
+
+priv struct TrialAdmissionModel {
+    priv empty: WorkloadAdmission
+    priv offers: Vec<WorkloadSlot>
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OfferMark { Waiting, Running, Finished, Dropped }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PermitAction { Start, Finish, Drop }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PermitStep { priv index: u64, priv action: PermitAction }
+
+// On four workers only the first two offers compete. They target distinct
+// hot companies and share one foreground worker. Each other class has one.
+priv fn permit_after(s: Vec<OfferMark>,a: PermitStep) -> OfferMark {
+    let i = a.index
+    let prior = s[i]
+    match a.action {
+        .Start => {
+            if prior == .Waiting && (i >= 2 || s[1-i] != .Running) { return .Running }
+        }
+        .Finish => { if prior == .Running { return .Finished } }
+        .Drop => { if prior == .Waiting { return .Dropped } }
+    }
+    prior
+}
+
+priv fn admission_check_step(m: TrialAdmissionModel,s: Vec<OfferMark>,before: WorkloadAdmission,a: PermitStep)
+    -> bool fails { Fault } {
+    let slot = m.offers[a.index]
+    let prior = s[a.index]
+    let after = permit_after(s,a)
+    let gate = before.clone()
+    match a.action {
+        .Start => {
+            let decision = admit_offer(mut gate,slot,1000000)?
+            let expected: AdmissionDecision = match prior {
+                .Waiting => if after == .Running { .Launch }
+                    else if before.active.len() == 4 { .Backpressure(.Capacity) } else { .Backpressure(.Class) }
+                .Running => .Active
+                .Finished | .Dropped => .Settled
+            }
+            if decision != expected { return false }
+        }
+        .Finish | .Drop => {
+            let end = if a.action == .Finish { OfferEnd.Finished } else { OfferEnd.Dropped }
+            let replay = if end == .Finished { prior == .Finished } else { prior == .Dropped }
+            let result = try complete_offer(mut gate,slot,end)
+            if prior != after || replay {
+                if !(result is .Ok(first) && first != replay) { return false }
+            } else if !(result is .Err(e) && e.status == 409) { return false }
+        }
+    }
+    if prior == after && (gate.active != before.active || gate.lanes != before.lanes) { return false }
+    let running = 0u64
+    for i in 0..m.offers.len() {
+        let expected = if i == a.index { after } else { s[i] }
+        let offer = m.offers[i]
+        if expected == .Running { running += 1 }
+        if gate.active.contains(offer) != (expected == .Running) { return false }
+        let closed: Option<OfferEnd> = match expected {
+            .Waiting | .Running => .None
+            .Finished => .Some(.Finished)
+            .Dropped => .Some(.Dropped)
+        }
+        let lane = admission_lane(gate,offer)?
+        if gate.lanes[lane].closed[offer.index] != closed { return false }
+    }
+    gate.active.len() == running && running <= 4
+}
+
+priv fn protected_capacity(m: TrialAdmissionModel,s: Vec<OfferMark>) -> bool fails { Fault } {
+    let gate = m.empty.clone()
+    for i in 0..s.len() {
+        let slot = m.offers[i]
+        if s[i] == .Finished {
+            if admit_offer(mut gate,slot,1000000)? != .Launch || !complete_offer(mut gate,slot)? { return false }
+        } else if s[i] == .Dropped && !complete_offer(mut gate,slot,.Dropped)? { return false }
+    }
+    for i in 0..s.len() {
+        if s[i] == .Running && admit_offer(mut gate,m.offers[i],1000000)? != .Launch { return false }
+    }
+    for i in 0..s.len() {
+        for action in PermitAction.values() {
+            if !admission_check_step(m,s,gate,PermitStep { index:i,action })? { return false }
+        }
+    }
+    true
+}
+
+impl verify.Named<PermitStep> for TrialAdmissionModel {
+    fn action_name(_m: Self,a: PermitStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Vec<OfferMark>,PermitStep> for TrialAdmissionModel {
+    fn init(_m: Self,mut out: Vec<Vec<OfferMark>>) { out.push([.Waiting,.Waiting,.Waiting,.Waiting,.Waiting]) }
+    fn actions(_m: Self,s: Vec<OfferMark>,mut out: Vec<PermitStep>) {
+        for i in 0..s.len() {
+            for action in PermitAction.values() { out.push(PermitStep { index:i,action }) }
+        }
+    }
+    fn step(_m: Self,s: Vec<OfferMark>,a: PermitStep) -> Option<Vec<OfferMark>> {
+        let next = s.clone()
+        next[a.index] = permit_after(s,a)
+        .Some(next)
+    }
+    fn check(m: Self,s: Vec<OfferMark>,mut errors: Vec<verify.FailureId>) {
+        if !(protected_capacity(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("ProtectedCapacity",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: two hot companies share one worker, protected classes progress and completion is unique" {
+    let p = workload_plan(.Medium,.Concentrated,1,42)?
+    let empty = workload_admission(trial_report(p,1)?,4)?
+    let offers: Vec<WorkloadSlot> = [admission_slot(p,0)?,admission_slot(p,1)?,admission_slot(p,9)?,admission_slot(p,58)?,
+        admission_slot(p,0,.Inventory)?]
+    assert offers[0].cohort == .Hot && offers[1].cohort == .Hot && offers[0].customer != offers[1].customer
+    assert offers[2].cohort == .Quiet && offers[3].cohort == .Provider && offers[4].cohort == .Background
+    let spec = verify.spec<TrialAdmissionModel,Vec<OfferMark>,PermitStep>(TrialAdmissionModel { empty,offers })
+    let run = spec.try_explore(.{ name:"ProtectedCapacity",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 960 && run.space.generated_edges() == 14400
+}

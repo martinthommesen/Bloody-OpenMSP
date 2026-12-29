@@ -1,0 +1,250 @@
+namespace openmsp
+
+priv struct SiteResultSample {
+    priv slot: WorkloadSlot
+    priv call: WorkloadCall
+    priv reply: Doc
+    priv current: Doc
+}
+
+priv struct SiteResultModel {
+    priv p: WorkloadPlan
+    priv site: WorkloadSite
+    priv samples: Vec<SiteResultSample> = []
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SiteResultIssue { Exact, Actor, Company, Content, Later, Epoch, Substitution }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SiteResultState { priv probe: u64 = 0, priv issue: SiteResultIssue = .Exact }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SiteResultAction { Next, Observe(SiteResultIssue) }
+
+impl verify.Named<SiteResultAction> for SiteResultModel {
+    fn action_name(_m: Self,a: SiteResultAction) -> str { std.text.show(a) }
+}
+
+// Give both read observations the same error. Equality alone must not
+// certify a stale root, repeated row, substituted unit or unrelated target.
+priv fn damage_site_sample(mut s: SiteResultSample) fails { Fault } {
+    match s.call.op {
+        .GetAsset => {
+            let row = s.reply.read<Doc>("asset")?
+            row.set("serial","other")
+            s.reply.put("asset",row)
+        }
+        .ListAssets | .ListNodes => {
+            let field_name = if s.call.op == .ListAssets { "assets" } else { "nodes" }
+            let rows = s.reply.read<Vec<Doc>>(field_name)?
+            if rows.len() < 2 { fail missing("second page member") }
+            rows[1] = rows[0].clone()
+            s.reply.put(field_name,rows)
+        }
+        .GetNode => {
+            let node = s.reply.read<Doc>("node")?
+            node.toggle("is_stale",true)
+            s.reply.put("node",node)
+        }
+        .GetServiceSubgraph => {
+            if s.call.who.role == .Owner {
+                let edges = s.reply.read<Vec<Doc>>("edges")?
+                if edges.is_empty() { fail missing("regional edge") }
+                let source = edges[0].require("source_uri")?
+                edges[0].set("target_uri",source)
+                s.reply.put("edges",edges)
+                s.current = s.reply.clone()
+                return
+            }
+            let nodes = s.reply.read<Vec<Doc>>("nodes")?
+            let root = s.call.input.require("root_sid_uri")?
+            let i = nodes.find_index { node => node.text("sid_uri") == root } ?? fail missing("root")
+            let _ = nodes.remove(i) ?? fail missing("root index")
+            s.reply.put("nodes",nodes)
+        }
+        .GetBlastRadius => s.reply.put<Vec<str>>("matched_target_sid_uris",["urn:openmsp:tenant-000:ci:0"])
+        .IngestAssertions => {
+            let node = s.current.read<Doc>("node")?
+            let props = node.read<Doc>("properties")?
+            props.set("maintenance_group","rotation-0")
+            node.put("properties",props)
+            node.set("properties_json",props.ordered())
+            s.current.put("node",node)
+            return
+        }
+        .ImportAssetPurchase => {
+            let rows = s.reply.read<Vec<Doc>>("assets")?
+            if rows.is_empty() { fail missing("received asset") }
+            rows[0].set("asset_tag","different")
+            s.reply.put("assets",rows)
+            return
+        }
+        _ => fail invalid("Unexpected site command.")
+    }
+    s.current = s.reply.clone()
+}
+
+// Reconcile plausible evidence even when both observations agree. The
+// first hour refreshes only 38 and 78 at this site, never node 56.
+priv fn rejected_site_substitution(m: SiteResultModel,mut x: SiteResultSample) -> bool fails { Fault } {
+    match x.call.op {
+        .GetAsset => {
+            let page = m.samples.get(1) ?? return false
+            let rows = page.reply.read<Vec<Doc>>("assets")?
+            let at = rows.find_index { row => row.text("serial") == "SN-tenant-000-17" } ?? return false
+            x.call.input.set("asset_id",rows[at].require("id")?)
+            x.reply.put("asset",rows[at])
+        }
+        .ListAssets | .IngestAssertions => {
+            let altered = m.site.clone()
+            if x.call.op == .ListAssets {
+                if altered.asset_ids.len() != 20 { return false }
+                altered.asset_ids[16] = altered.asset_ids[17].clone()
+            } else {
+                altered.connector_id = altered.site_row.require("id")?
+                x.call.input.set("connector_binding_id",altered.connector_id)
+            }
+            return (try site_result_query(m.p,x.slot,altered,x.call,x.reply)).is_err()
+        }
+        .GetNode | .ListNodes | .GetBlastRadius => {
+            let key = if x.call.op == .ListNodes { "nodes" } else { "subgraph_nodes" }
+            let rows: Vec<Doc> = if x.call.op == .GetNode { [x.reply.read<Doc>("node")?] }
+                else { x.reply.read<Vec<Doc>>(key)? }
+            let at = rows.find_index { node =>
+                let uri = node.text("sid_uri")
+                uri != "urn:openmsp:tenant-000:ci:38" && uri != "urn:openmsp:tenant-000:ci:78"
+            } ?? return false
+            let properties = rows[at].read<Doc>("properties")?
+            properties.set("maintenance_group","refresh-0")
+            rows[at].put("properties",properties)
+            rows[at].set("properties_json",properties.ordered())
+            if x.call.op == .GetNode { x.reply.put("node",rows[at]) }
+            else { x.reply.put(key,rows) }
+        }
+        .GetServiceSubgraph => {
+            let nodes = x.reply.read<Vec<Doc>>("nodes")?
+            let root = x.call.input.require("root_sid_uri")?
+            let at = nodes.find_index { row => row.text("sid_uri") == root } ?? return false
+            if nodes.len() < 2 { return false }
+            x.reply.put<Vec<Doc>>("nodes",[nodes[at].clone()])
+        }
+        .ImportAssetPurchase => {
+            let rows = x.reply.read<Vec<Doc>>("assets")?
+            if rows.len() != 20 { return false }
+            let second = rows[1].require("id")?
+            rows[1] = rows[0].clone()
+            rows[1].set("id",second)
+            let receipt = x.reply.read<Doc>("receipt")?
+            receipt.set("assets_sha256",acquisition_hash(rows))
+            x.reply.put("assets",rows)
+            x.reply.put("receipt",receipt)
+            x.current.put<Vec<Doc>>("receipts",[receipt])
+        }
+        _ => return false
+    }
+    if !x.call.op.route().writes() { x.current = x.reply.clone() }
+    (site_result_proof(m.p,x.slot,m.site,x.call,x.reply,x.current) ?? TrialProof.Incorrect) == .Incorrect
+}
+
+priv fn check_site_sample(m: SiteResultModel,s: SiteResultState) -> bool fails { Fault } {
+    if s.probe >= 10 {
+        let slot = scheduled_site_offer(m.p,.Inventory,if s.probe == 10 { 0u64 } else { 20u64 })?
+        let at = slot.due_us
+        let site = m.site.clone()
+        match s.issue {
+            .Exact => {}
+            .Actor => slot.role = .Admin
+            .Company => site.site_row.set("tenant_id","tenant-001")
+            .Content => {
+                if s.probe == 10 {
+                    if site.asset_ids.is_empty() { return false }
+                    site.asset_ids[0] = ""
+                }
+                else { site.connector_version = 0 }
+            }
+            .Later => {
+                if at == 0 { return false }
+                at -= 1
+            }
+            .Epoch => slot.operation = .Some(.IngestAssertions)
+            .Substitution => {
+                if site.asset_ids.len() != 20 { return false }
+                if s.probe == 10 { site.asset_ids[0] = site.asset_ids[1].clone() }
+                else { site.connector_id = site.asset_ids[0].clone() }
+            }
+        }
+        let proof = workload_site_inspection(m.p,slot,site,at)?
+        if s.issue == .Exact { return proof == .Inspected(at) }
+        return proof == .Incorrect
+    }
+    let x = m.samples.get(s.probe) ?? return false
+    match s.issue {
+        .Exact => {}
+        .Actor => x.call.who.actor = "another"
+        .Company => x.call.input.set("tenant_id","tenant-001")
+        .Content => damage_site_sample(mut x)?
+        .Substitution => return rejected_site_substitution(m,mut x)?
+        .Later | .Epoch => {
+            let pos = x.current.read<Doc>("consistency")?
+            if s.issue == .Epoch { pos.set("store_epoch_id",digest("other store")) }
+            else { pos.number("jetstream_seq",pos.num("jetstream_seq")+1) }
+            x.current.put("consistency",pos)
+        }
+    }
+    let query = try site_result_query(m.p,x.slot,m.site,x.call,x.reply)
+    if s.issue is .Actor | .Company { return query.is_err() }
+    let .Ok(read) = query else { return false }
+    if read.op.route().writes() || read.input.text("tenant_id") != "tenant-000" { return false }
+    let proof = site_result_proof(m.p,x.slot,m.site,x.call,x.reply,x.current) ?? TrialProof.Incorrect
+    if s.issue == .Later { return proof == .Unresolved }
+    if s.issue != .Exact { return proof == .Incorrect }
+    proof == .Verified(if x.call.op.route().writes() { 1u64 } else { 0u64 })
+}
+
+impl verify.Model<SiteResultState,SiteResultAction> for SiteResultModel {
+    fn init(_m: Self,mut out: Vec<SiteResultState>) { out.push(SiteResultState {}) }
+    fn actions(_m: Self,_s: SiteResultState,mut out: Vec<SiteResultAction>) {
+        out.push(.Next)
+        for issue in SiteResultIssue.values() { out.push(.Observe(issue)) }
+    }
+    fn step(_m: Self,s: SiteResultState,a: SiteResultAction) -> Option<SiteResultState> {
+        let next = s
+        match a {
+            .Next => next.probe = (s.probe+1)%12
+            .Observe(issue) => next.issue = issue
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: SiteResultState,mut errors: Vec<verify.FailureId>) {
+        if !(check_site_sample(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("SiteResult",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: one scheduled site result needs the intended target, actor and snapshot" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let path = "/observe/site.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let site = site_result_fixture(path,p)?
+        let m = SiteResultModel { p,site:site.clone() }
+        for i in 0..10 {
+            let (lane,index,_,op) = site_offer_probe(i)
+            let slot = scheduled_site_offer(p,lane,index)?
+            if op == .IngestAssertions { std.sim.ClockCtrl.advance(1000000000) }
+            let call = if op == .ImportAssetPurchase { prepare_workload_purchase(path,STORE_TEST_KEY,p,slot,site)? }
+                else { workload_site_call(p,slot,site)? }
+            let reply = execute_site_offer(path,call)?
+            let current = if op.route().writes() {
+                let query = site_result_query(p,slot,site,call,reply)?
+                execute_site_offer(path,query)?
+            } else { reply.clone() }
+            m.samples.push(SiteResultSample { slot,call,reply,current })
+        }
+        let spec = verify.spec<SiteResultModel,SiteResultState,SiteResultAction>(m)
+        let run = spec.try_explore(.{ name:"SiteResult",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 84 && run.space.generated_edges() == 672
+    }
+}

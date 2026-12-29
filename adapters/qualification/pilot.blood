@@ -1,0 +1,166 @@
+namespace openmsp
+
+priv const PILOT_START: u64 = 1800000000
+
+priv struct PilotRequest {
+    priv tier: str
+    priv plan: WorkloadPlan
+    priv seconds: u64
+    priv workers: u64 = 1
+}
+
+priv fn pilot_request(args: Vec<str>) -> PilotRequest fails { Fault } {
+    if args.len() != 4 && args.len() != 5 {
+        fail invalid("Supply size, placement, seconds, seed and an optional worker count.")
+    }
+    let size = match args[0] {
+        "smoke" | "small" => WorkloadSize.Small
+        "paired" | "medium" => WorkloadSize.Medium
+        "reference" => WorkloadSize.Reference
+        "stress" => WorkloadSize.Stress
+        _ => fail invalid("Select smoke, paired, small, medium, reference or stress.")
+    }
+    let placement = match args[1] {
+        "distributed" => WorkloadPlacement.Distributed
+        "concentrated" => WorkloadPlacement.Concentrated
+        _ => fail invalid("Select distributed or concentrated.")
+    }
+    let seconds = std.num.parse_u64(args[2]) ?? fail invalid("Supply a whole number of seconds.")
+    let seed = std.num.parse_u64(args[3]) ?? fail invalid("Supply an unsigned integer seed.")
+    let plan = workload_plan(size,placement,1,seed)?
+    // A complete five-site region is the smallest fixture that preserves
+    // remote edges. Keep it separate from every capacity tier.
+    if args[0] is "smoke" | "paired" {
+        plan.shape.records = 500
+        plan.shape.monitors = 5
+    }
+    if args[0] == "paired" {
+        plan.shape.customers = 10
+        plan.shape.rate = 20
+    }
+    let workers = if args.len() == 5 {
+        std.num.parse_u64(args[4]) ?? fail invalid("Supply a whole number of workers.")
+    } else { 1u64 }
+    if workers != 1 && (workers < 4 || workers > MAX_TRIAL_BATCH || plan.shape.customers == 1) {
+        fail invalid("Select one worker or use 4 to $MAX_TRIAL_BATCH workers with multiple companies.")
+    }
+    let _ = trial_report(plan,seconds)?
+    PilotRequest { tier:args[0].clone(),plan,seconds,workers }
+}
+
+@derive(Copy,Eq)
+priv enum PilotAction { Inspect, Inventory, Ticket, Monitor, Team, Approval, Commerce, Broadcast, Observer, Delivery }
+
+priv fn pilot_action(p: WorkloadPlan,s: WorkloadSlot) -> PilotAction fails { Fault } {
+    if workload_slot(p,s.lane,s.index) != .Some(s) { fail invalid("Use the original scheduled offer.") }
+    let .Some(op) = s.operation else {
+        if s.lane != .Inventory { fail invalid("Missing scheduled command.") }
+        return .Inspect
+    }
+    match op {
+        .GetAsset | .GetNode | .ListAssets | .ListNodes | .GetServiceSubgraph | .GetBlastRadius |
+            .IngestAssertions | .ImportAssetPurchase => .Inventory
+        .GetWorkItem | .ListWorkItems | .CreateWorkItem | .UpdateWorkItem => .Ticket
+        .GetMonitor | .GetPerformanceHistory | .RecordMonitorFrame => .Monitor
+        .SetTeamMember => .Team
+        .DecideApprovalRequest => .Approval
+        .RecordEntitlementUsage | .ExportTenantUsageStatements => .Commerce
+        .BroadcastSwarmUpdate => .Broadcast
+        .GetTenant | .GetSupportAccess | .ListAuthorizedTenants | .ListSwarmChildren => .Observer
+        .IngestAlarm | .ClaimDelivery => .Delivery
+        _ => fail invalid("No trial verifier for this command.")
+    }
+}
+
+priv enum Confirmation {
+    Site(u64), Ticket(TicketIntent), Monitor(Vec<InstalledMonitor>), Team(TeamOffer),
+    Approval(WorkloadApproval), Commerce, Broadcast, Observer, Delivery
+}
+
+priv fn scheduled_monitors(s: WorkloadSlot,c: TrialCompany) -> Vec<InstalledMonitor> fails { Fault } {
+    let (first,count) = match s.target {
+        .Frame(i,n) => (i,n)
+        .Monitor(i) => (i,1u64)
+        _ => fail invalid("A monitor or telemetry frame is required.")
+    }
+    if count == 0 || first >= c.monitors.len() || count > c.monitors.len()-first {
+        fail conflict("Missing scheduled monitors.")
+    }
+    c.monitors.slice(first,first+count)
+}
+
+priv fn prepare_pilot_call(path: str,secret: str,p: WorkloadPlan,s: WorkloadSlot,c: TrialCompany,action: PilotAction)
+    -> (WorkloadCall,Confirmation) needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    match action {
+        .Inventory => {
+            let n = workload_site_number(p,s)?
+            let site = c.sites.get(n) ?? fail conflict("Missing inventory site.")
+            let call = if s.operation == .Some(.ImportAssetPurchase) {
+                prepare_workload_purchase(path,secret,p,s,site)?
+            } else { workload_site_call(p,s,site)? }
+            (call,Confirmation.Site(n))
+        }
+        .Ticket => {
+            let intent = ticket_intent(p,s,c.tickets)?
+            (intent.call.clone(),Confirmation.Ticket(intent))
+        }
+        .Monitor => {
+            let bank = scheduled_monitors(s,c)?
+            let call = telemetry_offer(p,s,bank,PILOT_START)?
+            (call,Confirmation.Monitor(bank))
+        }
+        .Team => {
+            let .Team(i) = s.target else { fail invalid("Expected a team.") }
+            let team = c.teams.get(i) ?? fail conflict("Missing trial team.")
+            let offer = prepare_team_member(path,secret,p,s,team)?
+            (offer.call.clone(),Confirmation.Team(offer))
+        }
+        .Approval => {
+            let review = install_workload_approval(path,secret,p,s)?
+            let vote = workload_approval_call(p,s,review)?
+            (vote,Confirmation.Approval(review))
+        }
+        .Commerce => (workload_commerce_call(p,s,c.commerce)?,Confirmation.Commerce)
+        .Broadcast => (workload_swarm_call(p,s,c.swarm)?,Confirmation.Broadcast)
+        .Observer => {
+            let master = if s.operation == .Some(.ListSwarmChildren) { c.swarm.master.clone() } else { "" }
+            (workload_observer(p,s,master)?,Confirmation.Observer)
+        }
+        .Delivery => (workload_delivery_call(p,s,c.route)?,Confirmation.Delivery)
+        .Inspect => fail invalid("An unchanged inventory inspection has no command.")
+    }
+}
+
+// A worker produces one business outcome. Preserve the interval from
+// claim to acknowledgement and account for both calls separately below.
+priv fn worker_interval(claim: TrialAttempt,report: TrialAttempt) -> TrialAttempt fails { Fault } {
+    if claim.admission != .Admitted || claim.result != .Reply || claim.end_us < claim.start_us ||
+        report.start_us < claim.end_us || report.end_us < report.start_us || report.admission == .NotAdmitted ||
+        !(report.result is .Reply | .Refused | .Failed) {
+        fail conflict("Missing, reversed or incomplete delivery interval.")
+    }
+    TrialAttempt { start_us:claim.start_us,end_us:report.end_us,admission:.Admitted,result:report.result }
+}
+
+priv fn pilot_confirmation(path: str,secret: str,p: WorkloadPlan,s: WorkloadSlot,mut c: TrialCompany,
+    check: Confirmation,call: WorkloadCall,reply: Doc)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    match check {
+        .Site(n) => {
+            let site = c.sites.get(n) ?? fail conflict("Missing inventory site.")
+            confirm_workload_site(path,secret,p,s,site,call,reply)?
+        }
+        .Ticket(intent) => accept_ticket_reply(path,secret,p,mut c.tickets,intent,reply)?
+        .Monitor(bank) => confirm_workload_telemetry(path,secret,p,s,bank,PILOT_START,reply)?
+        .Team(offer) => confirm_team_member(path,secret,offer,reply)?
+        .Approval(review) => confirm_workload_approval(path,secret,p,s,review,reply)?
+        .Commerce => confirm_workload_commerce(path,secret,p,s,mut c.commerce,reply)?
+        .Broadcast => confirm_workload_swarm(path,secret,p,s,c.swarm,reply)?
+        .Observer => {
+            if call.op == .ListSwarmChildren {
+                confirm_workload_observer(path,secret,p,s,PILOT_START,call,reply,.Some(c.swarm.clone()))?
+            } else { confirm_workload_observer(path,secret,p,s,PILOT_START,call,reply)? }
+        }
+        .Delivery => confirm_workload_worker(path,secret,p,s,c.route,call,reply)?
+    }
+}

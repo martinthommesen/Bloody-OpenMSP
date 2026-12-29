@@ -1,0 +1,254 @@
+namespace openmsp
+
+priv const MAX_TRIAL_SLOTS: u64 = 20000
+
+@derive(Copy,Eq,Show)
+priv enum TrialAdmission { Admitted, NotAdmitted, Unknown }
+
+@derive(Copy,Eq,Show)
+priv enum TrialReply { Reply, Refused, Failed, SetupFailed, Timeout, LostReply, Pending }
+
+@derive(Copy,Eq,Show)
+priv struct TrialAttempt {
+    priv start_us: u64
+    priv end_us: u64
+    priv admission: TrialAdmission
+    priv result: TrialReply
+}
+
+/// Verified counts independently established business changes across
+/// the entire intent, including any change before a lost reply.
+@derive(Copy,Eq,Show)
+priv enum TrialProof { Verified(u64), Rejected, Failed, Unresolved, Incorrect, Dropped, Inspected(u64) }
+
+@derive(Copy,Eq)
+priv enum TrialStatus { OnTime, Late, Rejected, Failed, NoChange, Incorrect, Unresolved, Dropped, Inspected, MissedInspection }
+
+priv struct TrialRow {
+    priv cohort: WorkloadCohort
+    priv operation: Option<Operation>
+    priv due_us: u64
+    priv attempts: Vec<TrialAttempt>
+    priv status: TrialStatus
+}
+
+priv struct TrialWindow {
+    priv plan: WorkloadPlan
+    priv lane: WorkloadLane
+    priv first: u64
+    priv count: u64
+    priv rows: Vec<TrialRow> = []
+}
+
+@derive(Copy,Eq,Show,std.Json)
+priv struct TrialQuantiles {
+    priv n: u64 = 0
+    priv finite: u64 = 0
+    priv p50: Option<u64> = .None
+    priv p95: Option<u64> = .None
+    priv p99: Option<u64> = .None
+}
+
+@derive(Copy,Eq,Show,std.Json)
+priv struct TrialSummary {
+    priv slots: u64 = 0
+    priv inspected: u64 = 0
+    priv missed_inspections: u64 = 0
+    priv offered: u64 = 0
+    priv launched: u64 = 0
+    priv admitted: u64 = 0
+    priv unknown_admission: u64 = 0
+    priv answered: u64 = 0
+    priv attempts: u64 = 0
+    priv retries: u64 = 0
+    priv admitted_attempts: u64 = 0
+    priv unknown_attempts: u64 = 0
+    priv refused_attempts: u64 = 0
+    priv failed_attempts: u64 = 0
+    priv setup_failures: u64 = 0
+    priv timeouts: u64 = 0
+    priv lost_replies: u64 = 0
+    priv pending: u64 = 0
+    priv successful: u64 = 0
+    priv once: u64 = 0
+    priv on_time: u64 = 0
+    priv late: u64 = 0
+    priv failed: u64 = 0
+    priv rejected: u64 = 0
+    priv no_change: u64 = 0
+    priv incorrect: u64 = 0
+    priv unresolved: u64 = 0
+    priv dropped: u64 = 0
+    priv lag_us: TrialQuantiles = TrialQuantiles {}
+    priv attempt_us: TrialQuantiles = TrialQuantiles {}
+    priv success_us: TrialQuantiles = TrialQuantiles {}
+    priv offered_us: TrialQuantiles = TrialQuantiles {}
+}
+
+priv fn workload_window(plan: WorkloadPlan,lane: WorkloadLane,first: u64,count: u64) -> TrialWindow fails { Fault } {
+    let end = workload_offers(plan,lane)
+    if count == 0 || count > MAX_TRIAL_SLOTS || first >= end || count > end-first {
+        fail invalid("Select 1 to 20000 consecutive slots from a scheduled lane.")
+    }
+    TrialWindow { plan,lane,first,count }
+}
+
+priv fn trial_status(slot: WorkloadSlot,budget_us: u64,attempts: Vec<TrialAttempt>,proof: TrialProof)
+    -> TrialStatus fails { Fault } {
+    if budget_us == 0 || budget_us > std.u64.MAX-slot.due_us || attempts.len() > 3 {
+        fail invalid("Use a positive deadline within the trial clock and at most three attempts.")
+    }
+    let .Some(op) = slot.operation else {
+        if attempts.is_empty() {
+            if proof is .Inspected(at) && at >= slot.due_us { return .Inspected }
+            if proof == .Dropped { return .MissedInspection }
+        }
+        fail invalid("Record an unchanged inspection or its omission without a command.")
+    }
+    if attempts.is_empty() {
+        if proof == .Dropped { return .Dropped }
+        fail invalid("A command without attempts must be marked dropped.")
+    }
+    let prior = slot.due_us
+    let uncertain = false
+    for i in 0..attempts.len() {
+        let a = attempts[i]
+        if a.start_us < prior || a.end_us < a.start_us || (i > 0 && a.start_us-slot.due_us > budget_us) {
+            fail invalid("Use ordered trial times and start each retry within the original deadline.")
+        }
+        if (a.result == .Reply && i+1 != attempts.len()) ||
+            (a.admission == .NotAdmitted && (a.result is .Reply | .LostReply | .Pending)) ||
+            (a.result == .SetupFailed && a.admission != .NotAdmitted) {
+            fail invalid("The attempt contradicts its admission or a terminal reply.")
+        }
+        if a.result is .Timeout | .LostReply | .Pending { uncertain = true }
+        prior = a.end_us
+    }
+    let last = attempts[attempts.len()-1]
+    match proof {
+        .Verified(effects) => {
+            if last.result != .Reply { fail invalid("A confirmed outcome needs a usable reply or recovery result.") }
+            if op.route().writes() {
+                if effects == 0 { return .NoChange }
+                if effects != 1 { return .Incorrect }
+            } else if effects != 0 { return .Incorrect }
+            if last.end_us-slot.due_us <= budget_us { return .OnTime }
+            return .Late
+        }
+        .Rejected => { if last.result == .Refused && !uncertain { return .Rejected } }
+        .Failed => { if (last.result is .Failed | .SetupFailed) && !uncertain { return .Failed } }
+        .Unresolved => { if uncertain || last.result == .Reply { return .Unresolved } }
+        .Incorrect => return .Incorrect
+        .Dropped | .Inspected(_) => {}
+    }
+    fail invalid("The final evidence conflicts with the attempt history.")
+}
+
+priv fn record_trial(mut run: TrialWindow,slot: WorkloadSlot,budget_us: u64,attempts: Vec<TrialAttempt>,proof: TrialProof)
+    fails { Fault } {
+    if run.rows.len() >= run.count { fail conflict("The trial window is complete.") }
+    let expected = workload_slot(run.plan,run.lane,run.first+run.rows.len()) ?? fail invalid("Missing scheduled slot.")
+    if slot != expected { fail conflict("Record the exact next scheduled slot once, in order.") }
+    let status = trial_status(slot,budget_us,attempts,proof)?
+    run.rows.push(TrialRow {
+        cohort:slot.cohort,operation:slot.operation,due_us:slot.due_us,attempts:attempts.clone(),status
+    })
+}
+
+// Missing successes sort after all finite durations. Eight lanes of
+// 20,000 slots and three attempts each bound n*percent+99 by 48,000,099.
+priv fn trial_rank(sorted: Vec<u64>,n: u64,percent: u64) -> Option<u64> {
+    let k = (n*percent+99)/100
+    if k == 0 || k > sorted.len() { return .None }
+    .Some(sorted[k-1])
+}
+
+priv fn trial_quantiles(sorted: Vec<u64>,n: u64) -> TrialQuantiles {
+    TrialQuantiles {
+        n,finite:sorted.len(),p50:trial_rank(sorted,n,50),p95:trial_rank(sorted,n,95),p99:trial_rank(sorted,n,99)
+    }
+}
+
+priv fn count_trial_attempts(mut report: TrialSummary,attempts: Vec<TrialAttempt>,mut durations: Vec<u64>) {
+    let admitted = false
+    let unknown = false
+    for a in attempts {
+        durations.push(a.end_us-a.start_us)
+        match a.admission {
+            .Admitted => { admitted = true; report.admitted_attempts += 1 }
+            .Unknown => { unknown = true; report.unknown_attempts += 1 }
+            .NotAdmitted => {}
+        }
+        match a.result {
+            .Reply => {}
+            .Refused => report.refused_attempts += 1
+            .Failed => report.failed_attempts += 1
+            .SetupFailed => report.setup_failures += 1
+            .Timeout => report.timeouts += 1
+            .LostReply => report.lost_replies += 1
+            .Pending => report.pending += 1
+        }
+    }
+    if admitted { report.admitted += 1 }
+    else if unknown { report.unknown_admission += 1 }
+}
+
+priv fn trial_summary(run: TrialWindow,cohort: Option<WorkloadCohort> = .None,operation: Option<Operation> = .None)
+    -> TrialSummary fails { Fault } {
+    if run.rows.len() != run.count { fail conflict("Account for every scheduled slot before summarizing.") }
+    summarize_trial_rows(run.rows,cohort,operation)?
+}
+
+priv fn summarize_trial_rows(rows: Vec<TrialRow>,cohort: Option<WorkloadCohort>,operation: Option<Operation>)
+    -> TrialSummary fails { Fault } {
+    let report = TrialSummary {}
+    let lag: Vec<u64> = []
+    let durations: Vec<u64> = []
+    let latencies: Vec<u64> = []
+    for row in rows {
+        if cohort is .Some(selected) && row.cohort != selected { continue }
+        if operation.is_some() && operation != row.operation { continue }
+        report.slots += 1
+        let .Some(op) = row.operation else {
+            if row.status == .Inspected { report.inspected += 1 }
+            else { report.missed_inspections += 1 }
+            continue
+        }
+        report.offered += 1
+        if row.attempts.is_empty() {
+            report.dropped += 1
+            continue
+        }
+        report.launched += 1
+        report.attempts += row.attempts.len()
+        report.retries += row.attempts.len()-1
+        lag.push(row.attempts[0].start_us-row.due_us)
+        count_trial_attempts(mut report,row.attempts,mut durations)
+        let last = row.attempts[row.attempts.len()-1]
+        if last.result is .Reply | .Refused | .Failed { report.answered += 1 }
+        match row.status {
+            .OnTime | .Late => {
+                report.successful += 1
+                if op.route().writes() { report.once += 1 }
+                if row.status == .OnTime { report.on_time += 1 }
+                else { report.late += 1 }
+                latencies.push(last.end_us-row.due_us)
+            }
+            .Failed => report.failed += 1
+            .Rejected => { report.failed += 1; report.rejected += 1 }
+            .NoChange => { report.failed += 1; report.no_change += 1 }
+            .Incorrect => { report.failed += 1; report.incorrect += 1 }
+            .Unresolved => report.unresolved += 1
+            .Inspected | .MissedInspection | .Dropped => fail invalid("A command attempt cannot be skipped.")
+        }
+    }
+    if report.slots == 0 { fail invalid("No scheduled slots match the selection.") }
+    lag.sort()
+    durations.sort()
+    latencies.sort()
+    report.lag_us = trial_quantiles(lag,lag.len())
+    report.attempt_us = trial_quantiles(durations,durations.len())
+    report.success_us = trial_quantiles(latencies,latencies.len())
+    report.offered_us = trial_quantiles(latencies,report.offered)
+    report
+}

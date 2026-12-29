@@ -1,0 +1,107 @@
+namespace openmsp
+
+priv fn dataset_smoke_case() -> WorkloadPlan fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    p.shape.records = 500
+    p.shape.monitors = 5
+    p
+}
+
+test "trial preparation rejects malformed dimensions and a late clock before the first company write" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(7101)
+        let initial = ((HISTORY_START-90*86400)*1000000000).to_i64()
+        std.sim.ClockCtrl.set_wall_base(initial)
+        let path = "/trial/invalid.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let plan = dataset_smoke_case()?
+        for n in [0u64,1,4,6,105,std.u64.MAX] {
+            let bad = plan
+            bad.shape.monitors = n
+            assert (try prepare_trial_companies(path,STORE_TEST_KEY,bad,HISTORY_START)) is .Err(e) && e.status == 400
+        }
+        for start in [0u64,90*86400-1,std.u64.MAX] {
+            assert (try prepare_trial_companies(path,STORE_TEST_KEY,plan,start)) is .Err(e) && e.status == 400
+        }
+        assert std.sys.Clock.wall().ns == initial
+        std.sim.ClockCtrl.advance(1)
+        assert (try prepare_trial_companies(path,STORE_TEST_KEY,plan,HISTORY_START)) is .Err(e) && e.status == 409
+        assert std.sys.Clock.wall().ns == initial+1 && inspect_store(path,STORE_TEST_KEY,"")? == before
+    }
+}
+
+test "trial history keeps two companies in the same second and refuses a skipped step before writing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(7102)
+        std.sim.ClockCtrl.set_wall_base(((HISTORY_START-90*86400)*1000000000).to_i64())
+        let path = "/trial/pair.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let p = workload_plan(.Medium,.Distributed,1,42)?
+        let runs: Vec<TicketRun> = []
+        for customer in 0..2 {
+            install_workload_company(path,STORE_TEST_KEY,p,customer,HISTORY_START)?
+            runs.push(ticket_run(p,customer,HISTORY_START)?)
+        }
+        let ticket = workload_ticket(p,0,999,HISTORY_START)?
+        for step in 0..5 {
+            let expected = ticket.opened+step*ticket.interval
+            assert trial_round_time(p,runs)? == .Some(expected)
+            seed_trial_round(path,STORE_TEST_KEY,p,mut runs)?
+            assert wall_seconds() == expected
+            if step == 0 {
+                let bad = runs.clone()
+                bad[1].step = 2
+                let before = inspect_store(path,STORE_TEST_KEY,"")?
+                assert (try seed_trial_round(path,STORE_TEST_KEY,p,mut bad)) is .Err(e) && e.status == 409
+                assert inspect_store(path,STORE_TEST_KEY,"")? == before && wall_seconds() == expected
+            }
+        }
+        for run in runs {
+            assert run.bindings.len() == 1 && run.bindings[0].index == 999 && run.bindings[0].version == 4
+            assert run.bindings[0].tenant == workload_tenant(run.customer) && run.bindings[0].updated == wall_seconds()
+        }
+        assert runs[0].bindings[0].id != runs[1].bindings[0].id
+    }
+}
+
+test "the reduced trial installs five distinct sites and primes every monitor one period before demand" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(7103)
+        let p = dataset_smoke_case()?
+        let layout = trial_layout(p,HISTORY_START)?
+        std.sim.ClockCtrl.set_wall_base(((HISTORY_START-60)*1000000000).to_i64())
+        let path = "/trial/equipment.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,HISTORY_START)?
+        let equipment = install_trial_equipment(path,STORE_TEST_KEY,p,0,layout)?
+        assert wall_seconds() == HISTORY_START-60 && layout.baseline == wall_seconds()
+        assert equipment.sites.len() == 5 && equipment.teams.len() == 5 && equipment.monitors.len() == 5
+        let seen = Set.new<str>()
+        for i in 0..5 {
+            let site = equipment.sites[i]
+            let monitor = equipment.monitors[i]
+            assert seen.insert(site.site_row.require("id")?)
+            assert site.asset_ids.len() == 20 && site.assertion_count == 280
+            assert monitor.index == i && monitor.site_number == i && monitor.site_id == site.site_row.require("id")?
+            assert equipment.teams[i].index == i && equipment.teams[i].customer == 0
+        }
+        advance_trial_clock(HISTORY_START)?
+        let book = install_workload_commerce(path,STORE_TEST_KEY,p,0,HISTORY_START)?
+        let swarm = install_workload_swarm(path,STORE_TEST_KEY,p,0)?
+        let route = install_workload_delivery(path,STORE_TEST_KEY,p,0)?
+        assert !seen.contains(book.site) && swarm.opted_in.ticket != swarm.opted_out.ticket
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog {}
+        let slot = workload_slot(p,.History,0) ?? fail missing("monitor history")
+        let .Monitor(index) = slot.target else { fail missing("monitor") }
+        assert index < equipment.monitors.len()
+        let bank: Vec<InstalledMonitor> = [equipment.monitors[index].clone()]
+        let read = telemetry_offer(p,slot,bank,HISTORY_START)?
+        let reply = run_command(path,STORE_TEST_KEY,read.who,read.op,read.input)?
+        let points = reply.read<Vec<openmsp.telemetry.Point>>("points")?
+        assert points.len() == 1 && points[0].sample.observed_at == HISTORY_START-60
+        assert points[0].status.quality == .Baseline
+        assert (try advance_trial_clock(layout.baseline)) is .Err(e) && e.status == 409
+        assert std.sys.Clock.wall().ns == (HISTORY_START*1000000000).to_i64()
+    }
+}

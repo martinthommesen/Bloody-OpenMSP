@@ -1,0 +1,141 @@
+namespace openmsp
+
+test "mixed report charges directory reads and a retried broadcast to their scheduled companies" {
+    let p = pilot_request(["paired","concentrated","20","42"])?.plan
+    let report = trial_report(p,20)?
+    let expected = Vec.filled<TrialSummary>(p.shape.customers,TrialSummary {})
+    while next_offer(report.cursor) is .Some(s) {
+        let i = s.customer
+        assert i < expected.len()
+        expected[i].slots += 1
+        let .Some(op) = s.operation else {
+            expected[i].inspected += 1
+            add_offer_result(mut report,s,[],.Inspected(s.due_us))?
+            continue
+        }
+        expected[i].offered += 1
+        let end = 30+i
+        if op == .BroadcastSwarmUpdate {
+            assert s.cohort == .Provider && s.role == .Owner
+            expected[i].successful += 1
+            expected[i].once += 1
+            let attempts: Vec<TrialAttempt> = [trial_sample(s,1,4,.LostReply),trial_sample(s,5,end,.Reply)]
+            add_offer_result(mut report,s,attempts,.Verified(1))?
+        } else if op == .ListAuthorizedTenants {
+            assert s.cohort == .Provider && s.role == .ProviderOperator
+            expected[i].successful += 1
+            add_offer_result(mut report,s,[trial_sample(s,1,end,.Reply)],.Verified(0))?
+        } else { add_offer_result(mut report,s,[],.Dropped)? }
+    }
+    let result = finish_trial_report(report)?
+    let total = result.read<TrialSummary>("summary")?
+    assert total.successful == 3 && total.retries == 1 && total.once == 1
+    assert result.has("customers")
+    let customers = result.read<Doc>("customers")?
+    assert customers.fields.len() == 10 && !customers.has("_provider") && !customers.has("*")
+    for i in 0..expected.len() {
+        let row = customers.read<TrialSummary>(workload_tenant(i))?
+        let target = expected[i]
+        assert row.slots == target.slots && row.offered == target.offered && row.inspected == target.inspected
+        assert row.on_time == target.successful && row.successful == target.successful && row.once == target.once
+        assert row.dropped == target.offered-target.successful && row.retries == target.once && row.lost_replies == target.once
+        assert row.attempts == target.successful+target.once && row.success_us.n == target.successful
+        assert row.offered_us.n == target.offered && row.offered_us.finite == target.successful
+        if target.successful > 0 { assert row.success_us.p95 == .Some(30+i) }
+    }
+}
+
+priv struct CustomerTrace {
+    priv report: TrialReport
+    priv released: Vec<Vec<TrialRow>>
+}
+
+priv fn add_customer_sample(mut report: TrialReport,s: WorkloadSlot) fails { Fault } {
+    let .Some(op) = s.operation else {
+        let check = if s.index%2 == 0 { TrialProof.Inspected(s.due_us) } else { TrialProof.Dropped }
+        return add_offer_result(mut report,s,[],check)?
+    }
+    let duration = 20+s.customer
+    let effects = if op.route().writes() { 1u64 } else { 0u64 }
+    match s.index%9 {
+        1 => add_offer_result(mut report,s,[trial_sample(s,0,duration,.Refused,.Unknown)],.Rejected)?
+        2 => {
+            let late = trial_budget_us(report.cursor.plan,s.operation,s.due_us)?+1
+            add_offer_result(mut report,s,[trial_sample(s,1,late,.Reply)],.Verified(effects))?
+        }
+        3 => add_offer_result(mut report,s,[trial_sample(s,2,duration,.Failed)],.Failed)?
+        4 => add_offer_result(mut report,s,[trial_sample(s,1,duration,.Timeout,.Unknown)],.Unresolved)?
+        5 => add_offer_result(mut report,s,[],.Dropped)?
+        6 => add_offer_result(mut report,s,[trial_sample(s,2,duration,.Reply)],.Incorrect)?
+        7 => add_offer_result(mut report,s,[trial_sample(s,3,duration,.Reply)],.Verified(0))?
+        8 => add_offer_result(mut report,s,[trial_sample(s,1,duration,.SetupFailed,.NotAdmitted)],.Failed)?
+        _ => add_offer_result(mut report,s,[trial_sample(s,1,duration,.Reply)],.Verified(effects))?
+    }
+}
+
+// Capture the owner when the schedule releases each offer, before the
+// report discards the slot identity. This is the independent grouping.
+priv fn customer_trace(p: WorkloadPlan,seconds: u64) -> CustomerTrace fails { Fault } {
+    let report = trial_report(p,seconds)?
+    let released: Vec<Vec<TrialRow>> = []
+    for _ in 0..p.shape.customers { released.push([]) }
+    while next_offer(report.cursor) is .Some(slot) {
+        add_customer_sample(mut report,slot)?
+        if slot.customer >= released.len() { fail conflict("Unknown trial company.") }
+        let index = for i in 0..report.windows.len() {
+            if report.windows[i].lane == slot.lane { break i }
+        } else { fail conflict("Missing trial lane.") }
+        let row = report.windows[index].rows.get(slot.index) ?? fail conflict("Missing recorded offer.")
+        released[slot.customer].push(row)
+    }
+    CustomerTrace { report,released }
+}
+
+priv fn customer_trace_matches(t: CustomerTrace) -> bool fails { Fault } {
+    let result = trial_customers(t.report)?
+    if result.fields.len() != t.released.len() { return false }
+    for i in 0..t.released.len() {
+        let expected = if t.released[i].is_empty() { TrialSummary {} }
+            else { summarize_trial_rows(t.released[i],.None,.None)? }
+        if result.read<TrialSummary>(workload_tenant(i))? != expected { return false }
+    }
+    true
+}
+
+test "company summaries agree with release-time ownership even for empty selections" {
+    let plan = pilot_request(["paired","distributed","1","42"])?.plan
+    verify.property(.{ name:"TrialCustomerOwners",seed:9601,trials:24 }) { mut tape =>
+        let p = plan
+        p.seed = tape.pick(100000)
+        p.shape.rate = 1+tape.pick(24)
+        if tape.pick(2) == 1 { p.placement = .Concentrated }
+        let sample = try customer_trace(p,1+tape.pick(4))
+        sample is .Ok(trace) && (customer_trace_matches(trace) ?? false)
+    }
+    // At most 400 releases here, even though the report names 1,000 companies.
+    let sparse = plan
+    sparse.shape.customers = 1000
+    sparse.shape.rate = 1
+    let trace = customer_trace(sparse,1)?
+    let idle = for i in 0..trace.released.len() {
+        if trace.released[i].is_empty() { break i }
+    } else { fail conflict("Expected an idle company.") }
+    let result = trial_customers(trace.report)?
+    assert result.fields.len() == 1000 && result.has("tenant-000") && result.has("tenant-999")
+    assert result.read<TrialSummary>(workload_tenant(idle))? == TrialSummary {}
+}
+
+test "a reduced ticket schedule still reports one company without qualifying a partial region" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    p.shape.records = 300
+    let trace = customer_trace(p,1)?
+    assert customer_trace_matches(trace)?
+    assert (try trial_layout(p,PILOT_START)) is .Err(e) && e.status == 400
+    let malformed = trace.report.clone()
+    malformed.cursor.plan.shape.records = 200
+    assert (try trial_customers(malformed)) is .Err(e) && e.status == 400
+    malformed.cursor.plan = p
+    malformed.cursor.plan.placement = .Concentrated
+    assert (try trial_customers(malformed)) is .Err(e) && e.status == 400
+    assert customer_trace_matches(trace)?
+}

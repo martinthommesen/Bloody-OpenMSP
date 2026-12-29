@@ -1,0 +1,219 @@
+namespace openmsp
+
+priv fn trial_sample(slot: WorkloadSlot,start: u64,end: u64,result: TrialReply,admission: TrialAdmission = .Admitted) -> TrialAttempt {
+    TrialAttempt { start_us:slot.due_us+start,end_us:slot.due_us+end,admission,result }
+}
+
+test "one scheduled roster edit and its lost response yield two attempts, one confirmed outcome and one latency" {
+    let plan = workload_plan(.Reference,.Concentrated,1,42)?
+    let slot = for i in 0..400 {
+        let item = workload_slot(plan,.Interactive,i) ?? fail missing("scheduled offer")
+        if item.operation == .Some(.SetTeamMember) { break item }
+    } else { fail missing("roster edit") }
+    let site = inventory_site(plan,slot.customer,0) ?? fail missing("company")
+    let t = inventory_trial(site)
+    let q = workload_write_input(mut t,slot,.SetTeamMember)?
+    q.set("tenant_id",site.tenant)
+    q.set("idempotency_key","roster-${slot.index}")
+    assert t.who.role == slot.role && t.who.tenant == site.tenant
+    check_scheduled_responder(t,slot,q)?
+    let prior = t.seq()
+    let lost = commit_test(mut t,.SetTeamMember,q)?
+    let snapshot = std.json.encode(t.data)
+    let observed = commit_test(mut t,.SetTeamMember,q)?
+    assert observed.ordered() == lost.ordered() && std.json.encode(t.data) == snapshot
+    check_scheduled_promotion(t,q,observed)?
+    assert t.seq() == prior+1
+
+    let run = workload_window(plan,.Interactive,slot.index,1)?
+    let attempts: Vec<TrialAttempt> = [trial_sample(slot,4,10,.LostReply),trial_sample(slot,14,20,.Reply)]
+    record_trial(mut run,slot,20,attempts,.Verified(1))?
+    let report = trial_summary(run)?
+    assert report.offered == 1 && report.launched == 1 && report.admitted == 1 && report.answered == 1
+    assert report.attempts == 2 && report.retries == 1 && report.admitted_attempts == 2 && report.lost_replies == 1
+    assert report.successful == 1 && report.once == 1 && report.on_time == 1 && report.late == 0
+    assert report.lag_us.p50 == .Some(4) && report.success_us.p99 == .Some(20)
+    assert report.attempt_us.n == 2 && report.attempt_us.p95 == .Some(6)
+    assert report.offered_us == report.success_us
+    assert (try record_trial(mut run,slot,20,attempts,.Verified(1))).is_err()
+    assert trial_summary(run)? == report
+}
+
+test "integer nearest ranks keep unsuccessful positive offers in the upper tail" {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let run = workload_window(p,.Interactive,0,100)?
+    for i in 0..100 {
+        let slot = workload_slot(p,.Interactive,i) ?? fail missing("offer")
+        if i >= 95 {
+            record_trial(mut run,slot,50,[],.Dropped)?
+        } else {
+            let op = slot.operation ?? fail missing("command")
+            let effects = if op.route().writes() { 1u64 } else { 0 }
+            record_trial(mut run,slot,50,[trial_sample(slot,1,95-i,.Reply)],.Verified(effects))?
+        }
+    }
+    let report = trial_summary(run)?
+    assert report.offered == 100 && report.successful == 95 && report.on_time == 50 && report.late == 45 && report.dropped == 5
+    assert report.success_us.n == 95 && report.success_us.finite == 95
+    assert report.success_us.p50 == .Some(48) && report.success_us.p95 == .Some(91) && report.success_us.p99 == .Some(95)
+    assert report.offered_us.n == 100 && report.offered_us.finite == 95
+    assert report.offered_us.p50 == .Some(50) && report.offered_us.p95 == .Some(95) && report.offered_us.p99.is_none()
+    assert report.lag_us.n == 95 && report.lag_us.p99 == .Some(1)
+    assert report.attempt_us.p50 == .Some(47)
+}
+
+test "no-op writes, confirmed refusals, wrong results and unresolved effects earn no business credit" {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let run = workload_window(p,.Interactive,6,5)?
+    let a = workload_slot(p,.Interactive,6) ?? fail missing("write")
+    let b = workload_slot(p,.Interactive,7) ?? fail missing("refusal")
+    let c = workload_slot(p,.Interactive,8) ?? fail missing("failure")
+    let d = workload_slot(p,.Interactive,9) ?? fail missing("duplicate effect")
+    let e = workload_slot(p,.Interactive,10) ?? fail missing("unknown effect")
+    assert a.operation is .Some(op) && op.route().writes()
+    record_trial(mut run,a,10,[trial_sample(a,0,3,.Reply)],.Verified(0))?
+    record_trial(mut run,b,10,[trial_sample(b,1,3,.Refused,.NotAdmitted)],.Rejected)?
+    record_trial(mut run,c,10,[trial_sample(c,1,2,.Failed)],.Failed)?
+    record_trial(mut run,d,10,[trial_sample(d,1,9,.Reply)],.Verified(2))?
+    let unknown: Vec<TrialAttempt> = [trial_sample(e,0,4,.Timeout,.Unknown),trial_sample(e,6,9,.Refused,.NotAdmitted)]
+    assert (try record_trial(mut run,e,10,unknown,.Rejected)).is_err()
+    record_trial(mut run,e,10,unknown,.Unresolved)?
+    let report = trial_summary(run)?
+    assert report.offered == 5 && report.failed == 4 && report.unresolved == 1 && report.successful == 0
+    assert report.no_change == 1 && report.rejected == 1 && report.incorrect == 1
+    assert report.attempts == 6 && report.retries == 1 && report.refused_attempts == 2 && report.failed_attempts == 1
+    assert report.admitted == 3 && report.unknown_admission == 1 && report.timeouts == 1
+    assert report.success_us.n == 0 && report.success_us.p50.is_none()
+    assert report.offered_us.n == 5 && report.offered_us.finite == 0 && report.offered_us.p50.is_none()
+}
+
+test "setup failures, unverified replies and reads with side effects remain separate from usable answers" {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let run = workload_window(p,.Interactive,0,4)?
+    let a = workload_slot(p,.Interactive,0) ?? fail missing("setup failure")
+    let b = workload_slot(p,.Interactive,1) ?? fail missing("unverified read")
+    let c = workload_slot(p,.Interactive,2) ?? fail missing("unexpected effect")
+    let d = workload_slot(p,.Interactive,3) ?? fail missing("retry")
+    assert (try record_trial(mut run,a,5,[trial_sample(a,0,1,.SetupFailed)],.Failed)).is_err()
+    let setup = trial_sample(a,0,1,.SetupFailed,.NotAdmitted)
+    record_trial(mut run,a,5,[setup],.Failed)?
+    let reply = trial_sample(b,0,1,.Reply,.Unknown)
+    assert (try record_trial(mut run,b,5,[reply],.Rejected)).is_err()
+    assert (try record_trial(mut run,b,5,[reply],.Failed)).is_err()
+    record_trial(mut run,b,5,[reply],.Unresolved)?
+    record_trial(mut run,c,5,[trial_sample(c,0,1,.Reply)],.Verified(1))?
+    let retry: Vec<TrialAttempt> = [trial_sample(d,0,1,.SetupFailed,.NotAdmitted),trial_sample(d,5,7,.Reply)]
+    record_trial(mut run,d,5,retry,.Verified(0))?
+    let all = trial_summary(run)?
+    assert all.offered == 4 && all.launched == 4 && all.admitted == 2 && all.answered == 3
+    assert all.failed == 2 && all.setup_failures == 2 && all.incorrect == 1 && all.unresolved == 1
+    assert all.unknown_admission == 1 && all.retries == 1 && all.late == 1 && all.once == 0
+    let reads = trial_summary(run,.None,.Some(.GetAsset))?
+    assert reads.slots == 2 && reads.failed == 1 && reads.late == 1 && reads.success_us.p50 == .Some(7)
+    assert (try trial_summary(run,.None,.Some(.SetTeamMember))).is_err()
+}
+
+test "invalid windows, gaps, mismatched plans, nonmonotone attempts and impossible evidence leave the cursor unchanged" {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let end = workload_offers(p,.Interactive)
+    assert (try workload_window(p,.Interactive,0,0)).is_err()
+    assert (try workload_window(p,.Interactive,0,20001)).is_err()
+    assert (try workload_window(p,.Interactive,end-1,2)).is_err()
+    assert (try workload_window(p,.Interactive,std.u64.MAX,1)).is_err()
+    assert (try workload_window(p,.Interactive,end-1,std.u64.MAX)).is_err()
+    let _ = workload_window(p,.Interactive,end-20000,20000)?
+    let run = workload_window(p,.Interactive,0,2)?
+    let a = workload_slot(p,.Interactive,0) ?? fail missing("first offer")
+    let b = workload_slot(p,.Interactive,1) ?? fail missing("second offer")
+    let other = workload_slot(workload_plan(.Reference,.Concentrated,1,42)?,.Interactive,0) ?? fail missing("other placement")
+    assert a != other && a.due_us > 0
+    let bad = trial_sample(a,0,1,.Failed)
+    bad.start_us = a.due_us-1
+    let reply = trial_sample(a,1,2,.Reply)
+    let timeout = trial_sample(a,0,3,.Timeout,.Unknown)
+    let refused = trial_sample(a,0,0,.Refused,.NotAdmitted)
+    assert (try record_trial(mut run,b,4,[],.Dropped)).is_err()
+    assert (try record_trial(mut run,other,4,[],.Dropped)).is_err()
+    assert (try record_trial(mut run,a,0,[reply],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,std.u64.MAX,[reply],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[bad],.Failed)).is_err()
+    assert (try record_trial(mut run,a,4,[trial_sample(a,2,1,.Reply)],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[timeout,reply],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[timeout,trial_sample(a,5,6,.Reply)],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[refused,refused,refused,reply],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[reply,trial_sample(a,3,4,.Reply)],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[trial_sample(a,0,1,.Reply,.NotAdmitted)],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[trial_sample(a,0,1,.Pending,.NotAdmitted)],.Unresolved)).is_err()
+    assert (try record_trial(mut run,a,4,[trial_sample(a,0,1,.LostReply,.NotAdmitted)],.Unresolved)).is_err()
+    assert (try record_trial(mut run,a,4,[],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[timeout],.Verified(0))).is_err()
+    assert (try record_trial(mut run,a,4,[reply],.Dropped)).is_err()
+    assert (try record_trial(mut run,a,4,[],.Inspected(a.due_us))).is_err()
+    record_trial(mut run,a,4,[refused,refused,reply],.Verified(0))?
+    assert (try record_trial(mut run,a,4,[],.Dropped)).is_err()
+    assert (try trial_summary(run)).is_err()
+    let last = std.u64.MAX-b.due_us
+    record_trial(mut run,b,last,[trial_sample(b,last,last,.Reply,.Unknown)],.Verified(0))?
+    let report = trial_summary(run)?
+    assert report.on_time == 2 && report.attempts == 4 && report.retries == 2 && report.unknown_admission == 1
+    assert report.success_us.p99 == .Some(last) && report.lag_us.p99 == .Some(last)
+}
+
+test "unchanged inspections stay outside the command denominator" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let run = workload_window(p,.Inventory,0,100)?
+    for i in 0..100 {
+        let slot = workload_slot(p,.Inventory,i) ?? fail missing("inspection")
+        if i == 0 {
+            assert (try record_trial(mut run,slot,5,[trial_sample(slot,0,1,.Reply)],.Verified(0))).is_err()
+            record_trial(mut run,slot,5,[],.Dropped)?
+        } else if slot.operation.is_none() {
+            assert (try record_trial(mut run,slot,5,[],.Inspected(slot.due_us-1))).is_err()
+            record_trial(mut run,slot,5,[],.Inspected(slot.due_us))?
+        } else {
+            record_trial(mut run,slot,5,[trial_sample(slot,1,2,.Reply)],.Verified(1))?
+        }
+    }
+    let report = trial_summary(run)?
+    assert report.slots == 100 && report.inspected == 97 && report.missed_inspections == 1
+    assert report.offered == 2 && report.successful == 2 && report.once == 2 && report.dropped == 0
+    assert (try trial_summary(run,.Some(.Quiet))).is_err()
+}
+
+test "paired cohort totals include drops even when nothing was launched" {
+    for placement in [WorkloadPlacement.Distributed,.Concentrated] {
+        let p = workload_plan(.Reference,placement,1,42)?
+        let run = workload_window(p,.Interactive,0,400)?
+        for i in 0..400 {
+            let slot = workload_slot(p,.Interactive,i) ?? fail missing("paired offer")
+            record_trial(mut run,slot,5,[],.Dropped)?
+        }
+        let all = trial_summary(run)?
+        assert all.offered == 400 && all.dropped == 400 && all.attempts == 0
+        for cohort in [WorkloadCohort.Provider,.Quiet] {
+            let selected = trial_summary(run,.Some(cohort))?
+            assert selected.offered == 20 && selected.dropped == 20 && selected.launched == 0
+        }
+        let hot = trial_summary(run,.Some(.Hot))?
+        assert hot.offered == (if placement == .Distributed { 6u64 } else { 240u64 })
+    }
+}
+
+priv fn trial_boundary_case(delta: u64,budget: u64) -> bool fails { Fault } {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let run = workload_window(p,.Interactive,0,1)?
+    let slot = workload_slot(p,.Interactive,0) ?? return false
+    let reply = trial_sample(slot,delta/2,delta,.Reply)
+    record_trial(mut run,slot,budget,[reply],.Verified(0))?
+    let report = trial_summary(run)?
+    report.success_us.p50 == .Some(delta) && report.success_us.p99 == .Some(delta) &&
+        report.on_time == (if delta <= budget { 1u64 } else { 0 }) && report.late+report.on_time == 1
+}
+
+test "deadline accounting includes launch lag and treats equality as on time" {
+    verify.property(.{ name:"TrialBoundary",seed:20261230,trials:48 }) { mut tape =>
+        let budget = 1+tape.pick(1000000)
+        let delta = budget-1+tape.pick(3)
+        trial_boundary_case(delta,budget) ?? false
+    }
+}

@@ -1,0 +1,122 @@
+namespace openmsp
+
+// Bind only the scheduled observer, alarm and delivery. No inventory,
+// history, commerce or telemetry preparation enters these measurements.
+priv fn offer_company(path: str,p: WorkloadPlan) -> TrialCompany
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    initialize_disposable_store(path,STORE_TEST_KEY)?
+    install_workload_company(path,STORE_TEST_KEY,p,0,PILOT_START)?
+    let route = install_workload_delivery(path,STORE_TEST_KEY,p,0)?
+    let swarm = install_workload_swarm(path,STORE_TEST_KEY,p,0)?
+    let empty = WorkloadStatement { period:"",sha256:"" }
+    let commerce = WorkloadCommerce {
+        customer:0,start:PILOT_START,site:"",subscription:"",plan_id:"",closed:empty.clone(),open:empty
+    }
+    TrialCompany { customer:0,tickets:ticket_run(p,0,PILOT_START)?,sites:[],teams:[],monitors:[],route,commerce,swarm }
+}
+
+test "pilot offers verify an observer and count a completed delivery once across two worker polls" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(61)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/pilot/worker.db"
+        let key = STORE_TEST_KEY
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let company = offer_company(path,p)?
+        let queue = PilotQueue {}
+        let roster = workload_slot(p,.Interactive,184) ?? fail missing("roster")
+        let alarm = workload_slot(p,.Integration,0) ?? fail missing("alarm")
+        let poll = workload_slot(p,.Worker,12) ?? fail missing("first poll")
+        let next = workload_slot(p,.Worker,13) ?? fail missing("next poll")
+        let origin = released_origin(next)?
+        assert roster.operation == .Some(.ListSwarmChildren) && roster.due_us < alarm.due_us && alarm.due_us < poll.due_us
+        let before = inspect_store(path,key,"")?
+        let other = company.clone()
+        other.swarm.opted_in.membership = "another-child"
+        let wrong = pilot_offer(path,key,p,roster,mut other,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert wrong.proof == .Incorrect && wrong.attempts.len() == 1 && wrong.attempts[0].result == .Reply
+        assert wrong.stop == .Evidence
+        let read = pilot_offer(path,key,p,roster,mut company,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert read.proof == .Verified(0) && read.attempts.len() == 1 && read.attempts[0].result == .Reply
+        assert inspect_store(path,key,"")? == before
+
+        let raised = pilot_offer(path,key,p,alarm,mut company,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert raised.proof == .Verified(1) && raised.attempts.len() == 1 && raised.attempts[0].result == .Reply
+        assert queue.enqueued == 1 && queue.completed == 0 && queue.claim_us.is_empty() && queue.completion_us.is_empty()
+        assert workload_delivery_backlog(path,key,p,company.route)? == WorkloadBacklog { pending:1 }
+        let queued = inspect_store(path,key,"")?
+        let done = pilot_offer(path,key,p,poll,mut company,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert done.proof == .Verified(1) && done.attempts.len() == 1
+        let span = done.attempts[0]
+        assert span.admission == .Admitted && span.result == .Reply && span.start_us >= poll.due_us
+        assert queue.completed == 1 && queue.claim_us.len() == 1 && queue.completion_us.len() == 1
+        let completion = queue.completion_us[0]
+        assert span.end_us >= span.start_us+queue.claim_us[0]+completion
+        let closed = inspect_store(path,key,"")?
+        assert closed.journal_entries == queued.journal_entries+2 && closed.receipts == queued.receipts+1
+        assert workload_delivery_backlog(path,key,p,company.route)? == WorkloadBacklog { delivered:1 }
+
+        let idle = pilot_offer(path,key,p,next,mut company,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert idle.proof == .Verified(0) && idle.attempts.len() == 1
+        let last = idle.attempts[0]
+        assert last.start_us >= span.end_us && last.end_us >= last.start_us && last.result == .Reply
+        assert queue.enqueued == 1 && queue.completed == 1 && queue.claim_us.len() == 2
+        assert queue.claim_us[1] == last.end_us-last.start_us && queue.completion_us == [completion]
+        let window = workload_window(p,.Worker,12,2)?
+        record_trial(mut window,poll,trial_budget_us(p,poll.operation,poll.due_us)?,done.attempts,done.proof)?
+        record_trial(mut window,next,trial_budget_us(p,next.operation,next.due_us)?,idle.attempts,idle.proof)?
+        let facts = trial_lane_result(window)?.read<TrialSummary>("summary")?
+        assert facts.offered == 2 && facts.attempts == 2 && facts.answered == 2 && facts.retries == 0
+        assert facts.once == 1 && facts.successful == 1 && facts.no_change == 1 && facts.failed == 1
+        let export = pilot_queue_summary(path,key,p,[company.clone()],[queue.clone()])?
+        assert export.read<u64>("pending")? == 0 && export.read<u64>("sending")? == 0
+        assert export.read<u64>("dead_letter")? == 0 && export.read<u64>("delivered")? == 1
+        let claims = queue.claim_us.clone()
+        claims.sort()
+        let timings = pilot_timings([queue])
+        assert timings.child("preparation").read<u64>("calls")? == 5
+        assert timings.child("confirmation").read<u64>("calls")? == 6
+        assert timings.read<TrialQuantiles>("claim_us")? == TrialQuantiles {
+            n:2,finite:2,p50:.Some(claims[0]),p95:.Some(claims[1]),p99:.Some(claims[1])
+        }
+        assert timings.read<TrialQuantiles>("completion_us")? == TrialQuantiles {
+            n:1,finite:1,p50:.Some(completion),p95:.Some(completion),p99:.Some(completion)
+        }
+        assert inspect_store(path,key,"")? == closed
+    }
+}
+
+test "pilot refuses a conflicting alarm and leaves a substituted event leased without delivery credit" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(62)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/pilot/altered.db"
+        let key = STORE_TEST_KEY
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let company = offer_company(path,p)?
+        let queue = PilotQueue {}
+        let alarm = workload_slot(p,.Integration,0) ?? fail missing("alarm")
+        let poll = workload_slot(p,.Worker,12) ?? fail missing("poll")
+        let origin = released_origin(poll)?
+        let changed = workload_delivery_call(p,alarm,company.route)?
+        changed.input.set("specific_problem","Different incident")
+        let reply = run_delivery_offer(path,changed)?
+        assert reply.child("alarm").text("specific_problem") == "Different incident"
+        assert workload_delivery_backlog(path,key,p,company.route)? == WorkloadBacklog { pending:1 }
+        let queued = inspect_store(path,key,"")?
+        let conflict = pilot_offer(path,key,p,alarm,mut company,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert conflict.proof == .Rejected && conflict.attempts.len() == 1 && conflict.attempts[0].result == .Refused
+        assert conflict.stop == .None
+        assert queue.enqueued == 0 && queue.completed == 0 && queue.claim_us.is_empty() && queue.completion_us.is_empty()
+        assert inspect_store(path,key,"")? == queued
+
+        let claim = pilot_offer(path,key,p,poll,mut company,mut queue,origin,pilot_elapsed_us(origin)?)?
+        assert claim.proof == .Incorrect && claim.attempts.len() == 1 && claim.attempts[0].result == .Reply
+        assert queue.enqueued == 0 && queue.completed == 0 && queue.claim_us.len() == 1 && queue.completion_us.is_empty()
+        assert workload_delivery_backlog(path,key,p,company.route)? == WorkloadBacklog { sending:1 }
+        let held = inspect_store(path,key,"")?
+        assert held.journal_entries == queued.journal_entries+1 && held.receipts == queued.receipts
+        assert (try pilot_queue_summary(path,key,p,[company],[queue])) is .Err(e) && e.status == 409
+        assert inspect_store(path,key,"")? == held
+    }
+}

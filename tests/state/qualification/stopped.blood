@@ -1,0 +1,117 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct StoppedOffers {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StopPoint { Write, Read, Worker }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StopCause { Setup, Lost, Unconfirmed, Error, Refused }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct StopCase { priv point: StopPoint = .Write, priv cause: StopCause = .Setup }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StopAction { At(StopPoint), Observe(StopCause) }
+
+priv fn stopped_result(s: StopCase,slot: WorkloadSlot) -> PilotResult fails { Fault } {
+    let start = slot.due_us
+    match s.cause {
+        .Setup => stopped_preparation(start,start+1)?
+        .Lost => {
+            // Losing the worker's completion still leaves an admitted claim.
+            let admission = if s.point == .Worker { TrialAdmission.Admitted } else { TrialAdmission.Unknown }
+            lost_dispatch(start,start+1,admission)
+        }
+        .Unconfirmed => unconfirmed_attempt(trial_sample(slot,0,1,.Reply))
+        .Error => failed_pilot_attempt(trial_sample(slot,0,1,.Failed,.Unknown))?
+        .Refused => failed_pilot_attempt(trial_sample(slot,0,1,.Refused,.Unknown))?
+    }
+}
+
+priv fn stopped_totals(s: StopCase) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,9271)?
+    let report = trial_report(p,2)?
+    // The schedule places an alarm between the write and the read,
+    // then a worker poll. Count the commands and writes preceding each.
+    let (lane,index,prior,writes) = match s.point {
+        .Write => (WorkloadLane.Interactive,2u64,2u64,0u64)
+        .Read => (WorkloadLane.Interactive,6u64,7u64,3u64)
+        .Worker => (WorkloadLane.Worker,0u64,10u64,4u64)
+    }
+    let target = workload_slot(p,lane,index) ?? return false
+    let late = if s.cause == .Refused && s.point == .Worker { 1u64 } else { 0u64 }
+    while next_offer(report.cursor) is .Some(slot) {
+        if slot == target {
+            let result = stopped_result(s,slot)?
+            let stop: PilotStop = match s.cause {
+                .Setup => .Preparation
+                .Lost | .Error => .Dispatch
+                .Unconfirmed => .Evidence
+                .Refused => .None
+            }
+            if result.stop != stop { return false }
+            add_offer_result(mut report,slot,result.attempts,result.proof)?
+            if result.stop != .None {
+                if (try finish_trial_report(report)).is_ok() { return false }
+                drop_pending_offers(mut report)?
+                break
+            }
+        } else if slot.operation is .Some(op) {
+            let effects = if op.route().writes() { 1u64 } else { 0u64 }
+            add_offer_result(mut report,slot,[trial_sample(slot,0,1,.Reply)],.Verified(effects))?
+        } else {
+            let end = if slot.index == 0 { slot.due_us+1 } else { 3600000000+late }
+            let proof = inspection_finished(.Inspected(slot.due_us),end)?
+            add_offer_result(mut report,slot,[],proof)?
+        }
+    }
+    let out = finish_trial_report(report)?
+    let r = out.read<TrialSummary>("summary")?
+    let success = if s.cause == .Refused { 11u64 } else { prior }
+    let once = if s.cause != .Refused { writes } else if s.point == .Read { 5u64 } else { 4u64 }
+    let checks = if s.cause == .Refused { 2u64 } else if s.point == .Write { 0u64 } else { 1u64 }
+    if r.slots != 14 || r.offered != 12 || r.attempts != success+1 || r.dropped != 11-success ||
+        r.successful != success || r.on_time != success || r.once != once || r.failed+r.unresolved != 1 ||
+        r.offered_us.n != 12 || r.offered_us.finite != success || r.offered_us.p95.is_some() ||
+        r.inspected != checks || r.missed_inspections != 2-checks || out.read<u64>("late_inspections")? != late {
+        return false
+    }
+    match s.cause {
+        .Setup => r.failed == 1 && r.setup_failures == 1 && r.admitted == success && r.answered == success
+        .Lost => r.unresolved == 1 && r.lost_replies == 1 && r.answered == success &&
+            r.unknown_admission == (if s.point == .Worker { 0u64 } else { 1u64 }) &&
+            r.admitted+r.unknown_admission == r.attempts
+        .Unconfirmed => r.unresolved == 1 && r.answered == r.attempts && r.admitted == r.attempts
+        .Error => r.failed == 1 && r.failed_attempts == 1 && r.unknown_admission == 1
+        .Refused => r.failed == 1 && r.rejected == 1 && r.refused_attempts == 1 && r.unknown_admission == 1
+    }
+}
+
+impl verify.Named<StopAction> for StoppedOffers {
+    fn action_name(_m: Self,a: StopAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<StopCase,StopAction> for StoppedOffers {
+    fn init(_m: Self,mut out: Vec<StopCase>) { out.push(StopCase {}) }
+    fn actions(_m: Self,_s: StopCase,mut out: Vec<StopAction>) {
+        for point in StopPoint.values() { out.push(.At(point)) }
+        for cause in StopCause.values() { out.push(.Observe(cause)) }
+    }
+    fn step(_m: Self,s: StopCase,a: StopAction) -> Option<StopCase> {
+        let next = s
+        match a { .At(point) => next.point = point, .Observe(cause) => next.cause = cause }
+        .Some(next)
+    }
+    fn check(_m: Self,s: StopCase,mut errors: Vec<verify.FailureId>) {
+        if !(stopped_totals(s) ?? false) { errors.push(verify.FailureId.invariant("StoppedOffers",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a fatal stop drops only the remaining work and a refusal permits later verified outcomes" {
+    let spec = verify.spec<StoppedOffers,StopCase,StopAction>(StoppedOffers {})
+    let run = spec.try_explore(.{ name:"StoppedOffers",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 15 && run.space.generated_edges() == 120
+}

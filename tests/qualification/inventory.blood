@@ -1,0 +1,288 @@
+namespace openmsp
+
+test "inventory budgets count commercial units and CIs separately and stop at the last site" {
+    for size in WorkloadSize.values() {
+        let p = workload_plan(size,.Distributed,1,42)?
+        let (sites,assets,nodes,edges) = match size {
+            .Small => (30u64,600u64,2400u64,6000u64)
+            .Medium => (3000u64,60000u64,240000u64,900000u64)
+            .Reference => (90000u64,1800000u64,7200000u64,27000000u64)
+            .Stress => (500000u64,10000000u64,40000000u64,300000000u64)
+        }
+        let total = inventory_census(p)
+        assert total.customers == p.shape.customers && total.sites_per_customer*total.customers == sites
+        assert total.sites == sites && total.assets == assets && total.nodes == nodes && total.edges == edges
+        let last = inventory_site(p,total.customers-1,total.sites_per_customer-1) ?? fail missing("last site")
+        assert last.tenant == workload_tenant(total.customers-1) && last.edge_count == edges/sites
+        assert inventory_site(p,total.customers,0).is_none() && inventory_site(p,0,total.sites_per_customer).is_none()
+        assert inventory_site(p,std.u64.MAX,std.u64.MAX).is_none()
+        assert inventory_asset(last,20).is_none() && inventory_node(last,80).is_none() && inventory_edge(last,last.edge_count).is_none()
+        assert inventory_asset(last,std.u64.MAX).is_none() && inventory_node(last,std.u64.MAX).is_none() && inventory_edge(last,std.u64.MAX).is_none()
+        assert (try inventory_site_purchase(last," ")).is_err()
+        let facts = inventory_assertions(last)?
+        assert facts.items("assertions").len() == 80+last.edge_count
+        assert openmsp.transport.body_fits(facts.ordered())
+        openmsp.topology.validate(inventory_service_graph(last))?
+    }
+}
+
+test "both trials resolve scheduled inventory offers against a fixed independent dataset" {
+    let a = workload_plan(.Reference,.Distributed,1,42)?
+    let b = workload_plan(.Reference,.Concentrated,24,6)?
+    let first = inventory_site(a,0,0) ?? fail missing("first site")
+    let second = inventory_site(b,0,0) ?? fail missing("matched site")
+    assert inventory_assertions(first)?.ordered() == inventory_assertions(second)?.ordered()
+    let changed = inventory_site(b,0,0,5) ?? fail missing("different dataset")
+    assert inventory_assertions(first)?.ordered() != inventory_assertions(changed)?.ordered()
+    verify.property(.{ name:"InventoryBinding",seed:20261229,trials:48 }) { mut tape =>
+        workload_inventory_binding(a,b,tape.pick(workload_offers(a,.Inventory)))
+    }
+}
+
+priv fn workload_inventory_binding(a: WorkloadPlan,b: WorkloadPlan,ordinal: u64) -> bool {
+    let slot = workload_slot(a,.Inventory,ordinal) ?? return false
+    let tenant = workload_tenant(slot.customer)
+    match slot.target {
+        .Asset(i) => {
+            let site = inventory_site(b,slot.customer,i/20) ?? return false
+            let unit = inventory_asset(site,i%20) ?? return false
+            let ci = inventory_node(site,i%20) ?? return false
+            unit.index == i && unit.tenant == tenant && unit.unit.serial == ci.attributes.text("serial") &&
+                unit.ci_uri == ci.uri && slot.operation.is_none()
+        }
+        .Node(i) => {
+            let site = inventory_site(b,slot.customer,i/80) ?? return false
+            let ci = inventory_node(site,i%80) ?? return false
+            ci.index == i && ci.tenant == tenant && ci.uri == "urn:openmsp:$tenant:ci:$i"
+        }
+        _ => false
+    }
+}
+
+priv fn inventory_trial(site: InventorySite) -> Tx {
+    let t = fixture()
+    t.tenant = site.tenant.clone()
+    t.who.tenant = t.tenant.clone()
+    t.directory.rows.insert("tenant/${t.tenant}",field("status","ACTIVE"))
+    t
+}
+
+test "reviewed purchases preserve serials and controls across two businesses and exact replay" {
+    let p = workload_plan(.Medium,.Distributed,1,1)?
+    for customer in 0..2 {
+        let site = inventory_site(p,customer,customer) ?? fail missing("site")
+        assert (site.business == .Connectivity) == (customer == 0)
+        let t = inventory_trial(site)
+        let id = scoped_call(mut t,"RegisterSite",inventory_site_registration(site))?.child("site").require("id")?
+        let q = inventory_site_purchase(site,id)?
+        let _ = review_stock(mut t,mut q)?
+        q.set("idempotency_key","purchase-0")
+        let bad = q.clone()
+        bad.number("amount_minor",q.num("amount_minor")+1)
+        assert refused_command(mut t,.ImportAssetPurchase,bad,400)
+        let imported = commit_test(mut t,.ImportAssetPurchase,q)?
+        let units = imported.read<Vec<Doc>>("assets")?
+        assert units.len() == 20 && imported.child("purchase").num("received_quantity") == 20
+        let expected = Map.new<str,str>()
+        for i in 0..20 {
+            let unit = inventory_asset(site,i) ?? fail missing("asset")
+            assert !expected.contains(unit.unit.serial)
+            expected.insert(unit.unit.serial.clone(),unit.manufacturer.clone())
+        }
+        for unit in units {
+            assert unit.text("tenant_id") == site.tenant && unit.text("site_id") == id
+            let maker = expected.remove(unit.require("serial")?) ?? fail missing("unique expected serial")
+            assert maker == unit.text("manufacturer") && unit.text("status") == "IN_STOCK"
+        }
+        assert expected.is_empty()
+        assert inspect_unit(mut t,units[0])?.ordered() == units[0].ordered()
+        let before = t.seq()
+        assert commit_test(mut t,.ImportAssetPurchase,q)?.ordered() == imported.ordered()
+        assert before == t.seq() && t.all("asset").len() == 20
+    }
+}
+
+priv fn workload_impact(p: WorkloadPlan,offer: WorkloadSlot) -> Vec<str> fails { Fault } {
+    let .Node(n) = offer.target else { fail missing("impact target") }
+    let op = offer.operation ?? fail missing("impact command")
+    let site = inventory_site(p,offer.customer,n/80) ?? fail missing("impact site")
+    let target = inventory_node(site,n%80) ?? fail missing("impact node")
+    let t = inventory_trial(site)
+    let first = site.number/5*5
+    for number in first..(first+5) {
+        let member = inventory_site(p,offer.customer,number) ?? fail missing("regional site")
+        let ack = commit_test(mut t,.IngestAssertions,inventory_assertions(member)?)?
+        if ack.num("accepted_count") != 380 { fail conflict("incomplete region") }
+    }
+    t.who = Principal { actor:"jo",tenant:site.tenant.clone(),role:offer.role }
+    let q = field("tenant_id",site.tenant)
+    q.put<Vec<str>>("target_sid_uris",[target.uri.clone()])
+    let report = commit_test(mut t,op,q)?
+    if report.strings("matched_target_sid_uris") != [target.uri.clone()] { fail missing("matched target") }
+    if report.read<bool>("target_is_stale")? || report.child("redacted_summary").read<u64>("unresolved_target_count")? != 0 {
+        fail conflict("unresolved or stale impact target")
+    }
+    let services = report.read<Vec<Doc>>("authorized_impacted_services")?
+    if report.items("subgraph_nodes").len() != 113 || report.items("subgraph_edges").len() != 341 ||
+        services.len() != 19 { fail conflict("impact fixture changed") }
+    let boundary = false
+    for service in services {
+        let uri = service.require("cfs_uri")?
+        if service.read<str>("tenant_id")? != site.tenant || uri == inventory_uri(site.tenant,7278) {
+            fail conflict("service outside the authorized six-hop result")
+        }
+        if uri == inventory_uri(site.tenant,7276) { boundary = service.read<u64>("min_hop_distance")? == 6 }
+    }
+    if !boundary { fail missing("service at hop six") }
+    let rows: Vec<str> = []
+    for field_name in ["subgraph_nodes","subgraph_edges","authorized_impacted_services"] {
+        let records = report.read<Vec<Doc>>(field_name)?
+        if records.is_empty() { fail missing(field_name) }
+        for record in records { rows.push(record.ordered().replace(site.tenant,"tenant-000")) }
+    }
+    rows.sort()
+    rows
+}
+
+test "changing only tenant placement preserves the cross-site impact result through hop six" {
+    let a = workload_plan(.Reference,.Distributed,1,42)?
+    let b = workload_plan(.Reference,.Concentrated,1,42)?
+    let left = workload_slot(a,.Interactive,118) ?? fail missing("distributed probe")
+    let right = workload_slot(b,.Interactive,118) ?? fail missing("concentrated probe")
+    assert left.customer == 13 && right.customer == 46
+    for item in [left,right] {
+        assert item.role == .Operator && item.operation == .Some(.GetBlastRadius)
+        assert item.due_us == 118075 && item.target == .Node(7566)
+    }
+    assert workload_impact(a,left)? == workload_impact(b,right)?
+}
+
+test "the projection resolves every site link after ingestion of the referenced records in the same company" {
+    let p = workload_plan(.Small,.Distributed,1,1)?
+    let site = inventory_site(p,0,0) ?? fail missing("site")
+    let t = inventory_trial(site)
+    let input = inventory_assertions(site)?
+    let first = inventory_node(site,0) ?? fail missing("resource")
+    let foreign = inventory_edge(site,0) ?? fail missing("dependency")
+    let wrong = inventory_edge_assertion(foreign)
+    wrong.set("object_tenant_id",workload_tenant(1))
+    let invalid_batch = field<Vec<Doc>>("assertions",[inventory_node_assertion(first),wrong])
+    assert refused_command(mut t,.IngestAssertions,invalid_batch,403)
+    assert t.all("assertion").is_empty()
+    let remote: Vec<Doc> = []
+    let known = Set.new<u64>()
+    for i in 0..site.edge_count {
+        let link = inventory_edge(site,i) ?? fail missing("link")
+        if link.target < 80 || !known.insert(link.target) { continue }
+        let other = inventory_site(p,0,link.target/80) ?? fail missing("other site")
+        let node = inventory_node(other,link.target%80) ?? fail missing("other resource")
+        remote.push(inventory_node_assertion(node))
+    }
+    assert !remote.is_empty()
+    let _ = commit_test(mut t,.IngestAssertions,field("assertions",remote))?
+    input.set("idempotency_key","assertions-0")
+    let result = commit_test(mut t,.IngestAssertions,input)?
+    assert result.num("accepted_count") == 280
+    let before = t.seq()
+    assert commit_test(mut t,.IngestAssertions,input)?.ordered() == result.ordered() && t.seq() == before
+    let read = commit_test(mut t,.GetNode,field("sid_uri",first.uri))?.child("node")
+    assert read.text("tenant_id") == site.tenant && read.child("properties").ordered() == first.attributes.ordered()
+    let projection = project(t)?
+    assert projection.nodes.len() == 80+remote.len() && projection.edges.len() == 200
+    for edge in projection.edges {
+        assert projection.nodes.contains(edge.text("source_uri")) && projection.nodes.contains(edge.text("target_uri"))
+        assert !edge.flag("is_stale")
+    }
+    assert t.all("asset").is_empty() && t.all("service_delivery").is_empty()
+}
+
+test "an inventory worker refreshes a scheduled CI through the original connector and version" {
+    let p = workload_plan(.Small,.Distributed,1,1)?
+    let site = inventory_site(p,0,0) ?? fail missing("site")
+    let t = inventory_trial(site)
+    let setup = field("name","Regional inventory feed")
+    setup.set("connector_type","inventory")
+    setup.set("execution_plane","CONTROL_PLANE")
+    let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding")
+    let index = for i in 0..100 {
+        let offer = workload_slot(p,.Inventory,i) ?? fail missing("inventory slot")
+        if offer.operation == .Some(.IngestAssertions) && offer.target is .Node(n) {
+            assert offer.customer == 0 && offer.role == .Worker
+            break n
+        }
+    } else { fail missing("scheduled change") }
+    let node = inventory_node(site,index) ?? fail missing("scheduled node")
+    let q = field("tenant_id",site.tenant)
+    q.put<Vec<Doc>>("assertions",[inventory_node_assertion(node)])
+    t.who.role = .Worker
+    assert refused_command(mut t,.IngestAssertions,q,403)
+    q.set("connector_binding_id",binding.require("id")?)
+    q.number("connector_binding_version",binding.read<u64>("version")?)
+    let _ = commit_test(mut t,.IngestAssertions,q)?
+    t.now += 1
+    node.attributes.set("maintenance_group","weekend")
+    q.put<Vec<Doc>>("assertions",[inventory_node_assertion(node)])
+    let stale = q.clone()
+    stale.number("connector_binding_version",0)
+    assert refused_command(mut t,.IngestAssertions,stale,409)
+    let _ = commit_test(mut t,.IngestAssertions,q)?
+    t.who.role = .Operator
+    let view = commit_test(mut t,.GetNode,field("sid_uri",node.uri))?.child("node")
+    assert view.child("properties").text("maintenance_group") == "weekend"
+    assert project(t)?.nodes.len() == 1
+}
+
+test "an operational service loses redundancy before the surviving path fails and recovers" {
+    let p = workload_plan(.Reference,.Distributed,1,23)?
+    let site = inventory_site(p,299,299) ?? fail missing("site")
+    let graph = inventory_service_graph(site)
+    assert graph.company_id == "tenant-299" && graph.nodes.len() == 4
+    let samples: Vec<openmsp.topology.Observation> = []
+    let service = ""
+    for node in graph.nodes {
+        if node.kind == .Service { service = node.id.clone(); continue }
+        samples.push(openmsp.topology.Observation {
+            company_id:site.tenant.clone(),node_id:node.id.clone(),evidence_id:"reading-${node.id}",
+            observed_at:100,valid_until:200,signal:.Healthy
+        })
+    }
+    assert samples.len() == 3 && !service.is_empty()
+    let now = 100u64
+    for expected in [openmsp.topology.Status.Unaffected,.RedundancyLost,.Failed,.Unaffected] {
+        for sample in mut samples {
+            sample.observed_at = now
+            sample.evidence_id = "reading-${sample.node_id}-$now"
+        }
+        let report = openmsp.topology.evaluate(graph,samples,now)?
+        let outcome = report.nodes.get(service) ?? fail missing("status")
+        assert outcome.status == expected
+        if now == 100 { samples[0].signal = .Failed }
+        else if expected == .RedundancyLost { samples[1].signal = .Failed }
+        else { samples[0].signal = .Healthy; samples[1].signal = .Healthy }
+        now += 1
+    }
+    samples[2].signal = .Failed
+    let power = openmsp.topology.evaluate(graph,samples,now)?
+    assert (try power.nodes.get(service)) is .Ok(failure) && failure.status == .Failed
+    samples[2].company_id = workload_tenant(1)
+    assert (try openmsp.topology.evaluate(graph,samples,110)).is_err()
+}
+
+test "published input byte counts match the canonical tenant zero site zero example" {
+    for size in WorkloadSize.values() {
+        let p = workload_plan(size,.Distributed,1,42)?
+        let s = inventory_site(p,0,0) ?? fail missing("canonical site")
+        let n = inventory_node(s,0) ?? fail missing("first node")
+        let link = inventory_edge(s,0) ?? fail missing("first link")
+        let registration = inventory_site_registration(s).ordered().len()
+        let purchase = inventory_site_purchase(s,"site-1")?.ordered().len()
+        let node = inventory_node_assertion(n).ordered().len()
+        let edge = inventory_edge_assertion(link).ordered().len()
+        let service = std.json.encode(inventory_service_graph(s)).len()
+        let batch = inventory_assertions(s)?.ordered().len()
+        let expected = match size { .Small => 79638u64, .Medium | .Reference => 105963, .Stress => 184830 }
+        if registration != 90 || purchase != 2301 || node != 386 || edge != 251 || service != 591 || batch != expected {
+            fail invalid("Unexpected sizes for $size. Site $registration, order $purchase, node $node, link $edge, graph $service, assertions $batch.")
+        }
+    }
+}

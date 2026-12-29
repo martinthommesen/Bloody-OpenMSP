@@ -1,0 +1,177 @@
+namespace openmsp
+
+priv struct WorkerQueue {
+    priv selected: Doc = Doc {}
+    priv due: bool = false
+}
+
+// Monitor alerts share the company. Only integration identities belong
+// to this route, with at most one alarm per minute per customer.
+priv fn expected_worker_events(t: Tx,p: WorkloadPlan,customer: u64) -> Map<str,str> fails { Fault } {
+    let expected = Map.new<str,str>()
+    let offers = Set.new<u64>()
+    let prefix = "qualification-alarm-${t.tenant}-"
+    t.data.visit("alarm") { row =>
+        let key = row.text("dedup_fingerprint")
+        if key.starts_with(prefix) || row.text("external_alarm_id").starts_with(prefix) {
+            let id = workload_alarm_id(t.tenant,row)?
+            let suffix = key.strip_prefix(prefix) ?? fail conflict("Missing integration identity.")
+            let index = std.num.parse_u64(suffix) ?? fail conflict("Invalid integration index.")
+            let slot = workload_slot(p,.Integration,index) ?? fail conflict("Unscheduled integration.")
+            if slot.customer != customer || key != "$prefix$index" || expected.len() >= p.hours*60 ||
+                expected.contains(id) || !offers.insert(index) { fail conflict("Unexpected or repeated scheduled alarm.") }
+            expected.insert(id,row.ordered())
+        }
+    }?
+    expected
+}
+
+priv fn worker_delivery_state(row: Doc,actor: str) -> DeliveryStatus fails { Fault } {
+    let status = row.read<DeliveryStatus>("status")?
+    let attempt = row.read<u64>("attempt_count")?
+    let policy = DeliveryPolicy {}
+    if attempt > policy.max_attempts || (attempt == 0 && status != .Pending) ||
+        (status != .Sending && (row.has("lease_hash") || row.has("lease_actor"))) {
+        fail conflict("Invalid scheduled delivery attempt.")
+    }
+    let valid = match status {
+        .Pending => if attempt == 0 { !row.has("last_http_status") }
+            else { attempt < policy.max_attempts && row.read<u64>("last_http_status")? == 503 }
+        .Sending => row.text("lease_actor") == actor && digest_text(row.require("lease_hash")?)
+        .Delivered => row.read<u64>("last_http_status")? == 204
+        .DeadLetter => attempt == policy.max_attempts && row.read<u64>("last_http_status")? == 503
+        .Cancelled => false
+    }
+    if !valid { fail conflict("Unexpected delivery state for the offline receiver.") }
+    status
+}
+
+/// Match the entire route one-to-one, even on an idle poll. One missing
+/// event and a second copy of another cannot cancel out in this check.
+priv fn observed_worker_queue(t: Tx,p: WorkloadPlan,route: WorkloadDelivery,call: WorkloadCall,outcome: WorkloadDeliveryOutcome)
+    -> WorkerQueue fails { Fault } {
+    let pending = expected_worker_events(t,p,route.customer)?
+    let ids = Set.new<str>()
+    let events = Set.new<str>()
+    let sequences = Set.new<u64>()
+    let queue = WorkerQueue {}
+    t.data.visit("delivery") { row =>
+        if row.text("subscription_id") == route.subscription {
+            let id = row.require("id")?
+            let seq = row.read<u64>("jetstream_seq")?
+            if row.text("tenant_id") != t.tenant || seq == 0 || seq >= t.seq() ||
+                !ids.insert(id.clone()) || !sequences.insert(seq) { fail conflict("Unexpected queue identity.") }
+            let body = parse(row.require("payload")?)?
+            let alarm = body.read<Doc>("event")?
+            let alarm_id = alarm.require("id")?
+            let expected = pending.remove(alarm_id) ?? fail conflict("Unmatched alarm event.")
+            let event = body.require("eventId")?
+            if body.text("eventType") != event_code(.Alarm) || !digest_text(event) || !events.insert(event) ||
+                expected != alarm.ordered() { fail conflict("Unexpected alarm event content.") }
+            let state = worker_delivery_state(row,call.who.actor)?
+            if (state is .Pending | .Sending) && row.read<u64>("next_attempt_at")? <= t.now { queue.due = true }
+            let selected = match outcome {
+                .Enqueued(target) => alarm_id == target
+                .Claimed(target,_) => id == target
+                .Idle => false
+                .Delivered | .Retry | .DeadLetter => id == call.input.text("delivery_id")
+            }
+            if selected { queue.selected = row.clone() }
+        }
+    }?
+    if !pending.is_empty() { fail conflict("Missing scheduled alarm delivery.") }
+    queue
+}
+
+priv fn worker_result_proof(t: Tx,p: WorkloadPlan,route: WorkloadDelivery,call: WorkloadCall,reply: Doc)
+    -> TrialProof fails { Fault } {
+    let outcome = workload_delivery_outcome(call,reply)?
+    let position = reply.read<Doc>("consistency")?
+    let seq = position.read<u64>("jetstream_seq")?
+    if position.text("store_epoch_id") != t.epoch() || seq > t.seq() { return .Incorrect }
+    if seq < t.seq() { return .Unresolved }
+    if outcome != .Idle && reply.child("audit_seal").text("entry_hash_sha256") != t.head() { return .Incorrect }
+    let queue = observed_worker_queue(t,p,route,call,outcome)?
+    let due = queue.due
+    let row = queue.selected
+    // The active journal also identifies the changed delivery. At a
+    // segment boundary the snapshot retains only its authenticated head.
+    if outcome != .Idle && call.op != .IngestAlarm && !t.data.journal.is_empty() {
+        let last = t.data.journal[t.data.journal.len()-1].change
+        if last.operation != call.op.wire() || last.actor != call.who.actor || last.collection != "delivery" ||
+            last.entity_id != row.text("id") { return .Incorrect }
+    }
+    match outcome {
+        .Idle => {
+            if due { return .Unresolved }
+            .Verified(0)
+        }
+        .Enqueued(id) => {
+            if t.get("alarm",id)?.ordered() != reply.child("alarm").ordered() ||
+                row.read<DeliveryStatus>("status")? != .Pending || row.read<u64>("attempt_count")? != 0 ||
+                row.read<u64>("version")? != 1 { return .Incorrect }
+            .Verified(1)
+        }
+        .Claimed(_,_) => {
+            let sent = reply.read<Doc>("delivery")?
+            let fields = "id tenant_id version subscription_id jetstream_seq payload attempt_count status lease_actor next_attempt_at"
+            if sent.only(fields).ordered() != row.only(fields).ordered() ||
+                !std.crypto.ct_eq(digest(sent.require("lease")?),row.require("lease_hash")?) { return .Incorrect }
+            if row.read<u64>("next_attempt_at")? <= t.now { return .Unresolved }
+            .Verified(0)
+        }
+        .Delivered | .Retry | .DeadLetter => {
+            let id = row.require("id")?
+            let attempt = row.read<u64>("attempt_count")?
+            if call.input.require("idempotency_key")? != workload_completion_key(id,attempt) ||
+                row.read<u64>("last_http_status")? != call.input.read<u64>("http_status")? ||
+                row.read<DeliveryStatus>("status")? != reply.read<DeliveryStatus>("status")? { return .Incorrect }
+            if outcome == .Delivered { .Verified(1) } else { .Verified(0) }
+        }
+    }
+}
+
+priv fn confirm_worker_snapshot(mut t: Tx,p: WorkloadPlan,slot: WorkloadSlot,route: WorkloadDelivery,
+    call: WorkloadCall,reply: Doc) -> TrialProof fails { Fault } {
+    let admin = workload_principal(p,route.customer,.Admin)?
+    if t.who != admin || t.tenant != admin.tenant { fail denied() }
+    if p.hours == 0 || p.hours > 24 { return .Incorrect }
+    let expected = workload_delivery_call(p,slot,route) ?? return .Incorrect
+    if expected.who != call.who { return .Incorrect }
+    if call.op == .CompleteDelivery {
+        if expected.op != .ClaimDelivery || call.input.text("tenant_id") != t.tenant { return .Incorrect }
+    } else if expected.op != call.op || expected.input.ordered() != call.input.ordered() { return .Incorrect }
+
+    let query = field("tenant_id",t.tenant)
+    query.set("subscription_id",route.subscription)
+    for op in [Operation.GetAlarm,.ListWebhookDeliveries,.GetHubSubscription] {
+        t.op = op
+        let _ = authorize_command(t,query)?
+    }
+    let sub = hub_route(t,query) ?? return .Incorrect
+    let setup = workload_delivery_subscription(t.tenant)
+    let policy = DeliveryPolicy {}
+    if !approved(workload_delivery_peer(t.tenant,route.subscription),.Event,sub,"") ||
+        sub.text("tenant_id") != t.tenant || sub.text("query_filter") != setup.text("query_filter") ||
+        sub.text("tmf_api_code") != setup.text("tmf_api_code") || sub.read<DeliveryPolicy>("delivery_policy")? != policy {
+        return .Incorrect
+    }
+    t.who = call.who.clone()
+    t.op = call.op
+    let _ = authorize_command(t,call.input)?
+    worker_result_proof(t,p,route,call,reply) ?? .Incorrect
+}
+
+/// The dispatcher must first bind this reply to its offer and exact call.
+/// After completion the stored delivery no longer contains a live lease.
+priv fn confirm_workload_worker(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,route: WorkloadDelivery,
+    call: WorkloadCall,reply: Doc) -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let admin = workload_principal(p,route.customer,.Admin)?
+    let t = read_telemetry_snapshot(path,secret,admin) catch {
+        bsqlite.Error.Busy => fail Fault { status:503,code:"store_busy",message:"database busy during verification" }
+        Fault { status,code,message } => fail Fault { status,code,message }
+        _ => fail Fault { status:500,code:"internal",message:"delivery verification failed" }
+    }
+    defer std.text.zeroize(mut t.secret)
+    confirm_worker_snapshot(mut t,p,slot,route,call,reply)?
+}

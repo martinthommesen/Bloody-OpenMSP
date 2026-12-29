@@ -1,0 +1,323 @@
+namespace openmsp
+
+// Keep synthetic business dates reproducible. All dispatch timestamps,
+// waits, lock deadlines and elapsed observations still use the host clock.
+priv layer TrialWall(move origin: u64): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        let now = std.perf.now_ns()
+        let elapsed = if now > origin { std.num.min(now-origin,172800000000000) } else { 0u64 }
+        std.time.Timestamp { ns:(PILOT_START*1000000000+elapsed).to_i64() }
+    }
+    ..
+}
+
+priv fn pilot_interval_us(origin: u64,now: u64) -> u64 fails { Fault } {
+    if now < origin || now-origin >= 172800000000000 { fail conflict("Invalid trial clock.") }
+    (now-origin)/1000
+}
+
+priv fn pilot_elapsed_us(origin: u64) -> u64 fails { Fault } {
+    pilot_interval_us(origin,std.perf.now_ns())?
+}
+
+priv fn pilot_release(origin: u64,due_us: u64) -> u64 needs { std.sys.Clock } fails { Fault } {
+    let at = pilot_elapsed_us(origin)?
+    while at < due_us {
+        std.sys.Clock.sleep(std.time.nanos((due_us-at)*1000))
+        at = pilot_elapsed_us(origin)?
+    }
+    at
+}
+
+@derive(Copy,std.Json)
+priv struct PilotStage {
+    priv calls: u64 = 0
+    priv elapsed_us: u64 = 0
+}
+
+priv fn observe_stage(mut stage: PilotStage,start: u64,end: u64) fails { Fault } {
+    if end < start || end-start > std.u64.MAX-stage.elapsed_us || stage.calls == std.u64.MAX {
+        fail conflict("Invalid trial observation.")
+    }
+    stage.calls += 1
+    stage.elapsed_us += end-start
+}
+
+priv struct PilotQueue {
+    priv enqueued: u64 = 0
+    priv completed: u64 = 0
+    priv claim_us: Vec<u64> = []
+    priv completion_us: Vec<u64> = []
+    priv preparation: PilotStage = PilotStage {}
+    priv confirmation: PilotStage = PilotStage {}
+}
+
+@derive(Copy,Eq,Show)
+priv enum PilotStop { None, Preparation, Dispatch, Evidence, Reconciliation, Cleanup }
+
+priv struct PilotResult {
+    priv attempts: Vec<TrialAttempt> = []
+    priv proof: TrialProof
+    priv stop: PilotStop = .None
+}
+
+priv fn drop_pending_offers(mut report: TrialReport) fails { Fault } {
+    while next_offer(report.cursor) is .Some(s) {
+        add_offer_result(mut report,s,[],.Dropped)?
+    }
+}
+
+priv fn inspection_finished(evidence: TrialProof,end: u64) -> TrialProof fails { Fault } {
+    if evidence is .Inspected(start) && end >= start { return .Inspected(end) }
+    fail conflict("Missing or reversed inspection.")
+}
+
+priv fn stopped_preparation(start: u64,end: u64) -> PilotResult fails { Fault } {
+    if end < start { fail conflict("Invalid preparation interval.") }
+    let a = TrialAttempt { start_us:start,end_us:end,admission:.NotAdmitted,result:.SetupFailed }
+    PilotResult { attempts:[a],proof:.Failed,stop:.Preparation }
+}
+
+priv fn lost_dispatch(start: u64,end: u64,admission: TrialAdmission) -> PilotResult {
+    let a = TrialAttempt { start_us:start,end_us:end,admission,result:.LostReply }
+    PilotResult { attempts:[a],proof:.Unresolved,stop:.Dispatch }
+}
+
+priv fn unconfirmed_attempt(a: TrialAttempt) -> PilotResult {
+    PilotResult { attempts:[a],proof:.Unresolved,stop:.Evidence }
+}
+
+priv fn failed_pilot_attempt(a: TrialAttempt) -> PilotResult fails { Fault } {
+    match a.result {
+        .Refused => PilotResult { attempts:[a],proof:.Rejected }
+        .Failed => PilotResult { attempts:[a],proof:.Failed,stop:.Dispatch }
+        _ => fail conflict("Unexpected dispatch result.")
+    }
+}
+
+priv fn pilot_offer(path: str,secret: str,p: WorkloadPlan,s: WorkloadSlot,mut company: TrialCompany,
+    mut queue: PilotQueue,origin: u64,at: u64)
+    -> PilotResult needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    if company.customer != s.customer { fail conflict("Wrong company for this offer.") }
+    let action = pilot_action(p,s)?
+    if action == .Inspect {
+        let site = company.sites.get(workload_site_number(p,s)?) ?? fail conflict("Missing inspection site.")
+        let evidence = workload_site_inspection(p,s,site,at)?
+        return PilotResult { proof:inspection_finished(evidence,pilot_elapsed_us(origin)?)? }
+    }
+
+    let prepared = try prepare_pilot_call(path,secret,p,s,company,action)
+    let ready = pilot_elapsed_us(origin)?
+    observe_stage(mut queue.preparation,at,ready)?
+    let .Ok(pair) = prepared else { return stopped_preparation(at,ready)? }
+    let (call,check) = pair
+    let dispatch = try dispatch_offer(path,secret,p,s,call,origin)
+    // Once dispatch begins, a clock failure can conceal a committed write.
+    // Keep the attempt in the denominator and never authorize another send.
+    let .Ok(first) = dispatch else { return lost_dispatch(ready,pilot_elapsed_us(origin)?,.Unknown) }
+    let attempt = first.attempt
+    if call.op == .ClaimDelivery { queue.claim_us.push(attempt.end_us-attempt.start_us) }
+    if first.answer.is_err() { return failed_pilot_attempt(attempt)? }
+
+    let verifying = pilot_elapsed_us(origin)?
+    let evidence = try {
+        let answer = checked_offer_reply(first,s,call)?
+        let proof = pilot_confirmation(path,secret,p,s,mut company,check,call,answer)?
+        let completion: Option<WorkloadCall> = if call.op == .ClaimDelivery && proof == .Verified(0) {
+            workload_delivery_finish(call,answer,true)?
+        } else { .None }
+        (proof,completion)
+    }
+    let checked = pilot_elapsed_us(origin)?
+    observe_stage(mut queue.confirmation,verifying,checked)?
+    let .Ok(confirmed) = evidence else { return unconfirmed_attempt(attempt) }
+    let (proof,completion) = confirmed
+    if call.op == .IngestAlarm && proof == .Verified(1) { queue.enqueued += 1 }
+    if completion is .Some(done) {
+        let sent = try dispatch_worker_report(path,secret,p,s,first,done,origin)
+        let .Ok(completed) = sent else { return lost_dispatch(attempt.start_us,pilot_elapsed_us(origin)?,.Admitted) }
+        let leg = completed.attempt
+        attempt = worker_interval(attempt,leg)?
+        queue.completion_us.push(leg.end_us-leg.start_us)
+        if completed.answer.is_err() { return failed_pilot_attempt(attempt)? }
+        let start = pilot_elapsed_us(origin)?
+        let final_proof = try {
+            let reply = checked_offer_reply(completed,s,done)?
+            confirm_workload_worker(path,secret,p,s,company.route,done,reply)?
+        }
+        observe_stage(mut queue.confirmation,start,pilot_elapsed_us(origin)?)?
+        let .Ok(verified) = final_proof else { return unconfirmed_attempt(attempt) }
+        proof = verified
+        if proof == .Verified(1) { queue.completed += 1 }
+    }
+    let stop = if proof is .Incorrect | .Unresolved { PilotStop.Evidence } else { PilotStop.None }
+    PilotResult { attempts:[attempt],proof,stop }
+}
+
+priv fn pilot_backlog_matches(q: PilotQueue,counts: WorkloadBacklog) -> bool {
+    let remaining = q.enqueued
+    for n in [counts.pending,counts.sending,counts.delivered,counts.dead_letter] {
+        if n > remaining { return false }
+        remaining -= n
+    }
+    remaining == 0 && counts.delivered == q.completed && q.completed <= q.completion_us.len() &&
+        q.completion_us.len() <= q.claim_us.len()
+}
+
+// At most 64 workers record two days each. Concurrent preparation and
+// confirmation totals can exceed wall time but fit in u64 microseconds.
+priv fn pilot_timings(queues: Vec<PilotQueue>) -> Doc {
+    let prepare = PilotStage {}
+    let verify = PilotStage {}
+    let claims: Vec<u64> = []
+    let completions: Vec<u64> = []
+    for q in queues {
+        prepare.calls += q.preparation.calls
+        prepare.elapsed_us += q.preparation.elapsed_us
+        verify.calls += q.confirmation.calls
+        verify.elapsed_us += q.confirmation.elapsed_us
+        for us in q.claim_us { claims.push(us) }
+        for us in q.completion_us { completions.push(us) }
+    }
+    claims.sort()
+    completions.sort()
+    let result = field("preparation",prepare)
+    result.put("confirmation",verify)
+    result.put("claim_us",trial_quantiles(claims,claims.len()))
+    result.put("completion_us",trial_quantiles(completions,completions.len()))
+    result
+}
+
+priv fn pilot_queue_summary(path: str,secret: str,p: WorkloadPlan,companies: Vec<TrialCompany>,queues: Vec<PilotQueue>)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    if queues.len() != p.shape.customers || companies.len() != queues.len() { fail conflict("Missing trial company.") }
+    let totals = WorkloadBacklog {}
+    for i in 0..companies.len() {
+        let company = companies[i]
+        if company.customer != i || company.route.customer != i { fail conflict("Unexpected delivery owner.") }
+        let counts = workload_delivery_backlog(path,secret,p,company.route)?
+        if !pilot_backlog_matches(queues[i],counts) { fail conflict("Delivery backlog differs from confirmed outcomes.") }
+        totals.pending += counts.pending
+        totals.sending += counts.sending
+        totals.delivered += counts.delivered
+        totals.dead_letter += counts.dead_letter
+    }
+    let result = field("pending",totals.pending)
+    result.number("sending",totals.sending)
+    result.number("delivered",totals.delivered)
+    result.number("dead_letter",totals.dead_letter)
+    result
+}
+
+priv fn pilot_store_size(path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let info = std.sys.Fs.stat(path) ?? fail conflict("Missing trial store.")
+    if info.kind != .File || info.len == 0 { fail conflict("Invalid trial store.") }
+    info.len
+}
+
+priv fn pilot_trial(path: str,secret: str,request: PilotRequest)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { Fault } {
+    let started = std.perf.now_ns()
+    let p = request.plan
+    let report = trial_report(p,request.seconds)?
+    initialize_store(path,secret)?
+    let marks = SetupMarks { initialized:.Some(std.perf.now_ns()) }
+    let companies = provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(((PILOT_START-90*86400)*1000000000).to_i64())
+        prepare_trial_dataset(path,secret,p,PILOT_START,mut marks)?
+    }
+    marks.companies = .Some(std.perf.now_ns())
+    let sessions: Vec<Option<PilotSession>> = []
+    for company in move companies { sessions.push(.Some(PilotSession { company })) }
+    let stats = PilotConcurrency { workers:request.workers,pool_width:std.tasks.Tasks.width() }
+    let initial_bytes = pilot_store_size(path)?
+    marks.sessions = .Some(std.perf.now_ns())
+    let setup = pilot_setup_timings(started,marks)?
+    let origin = std.perf.now_ns()
+    let stop = provide { TrialWall(origin) } {
+        pilot_dispatch(path,secret,mut report,mut sessions,origin,mut stats)?
+    }
+    let elapsed_us = if stop == .None { pilot_release(origin,request.seconds*1000000)? }
+        else { pilot_elapsed_us(origin)? }
+    let owners: Vec<TrialCompany> = []
+    let queues: Vec<PilotQueue> = []
+    for entry in move sessions {
+        let .Some(session) = entry else { fail conflict("A trial company is still in use.") }
+        let PilotSession { company,queue } = move session
+        owners.push(move company)
+        queues.push(move queue)
+    }
+    // Account for the rest of the scheduled interval even after a failure.
+    if stop != .None { drop_pending_offers(mut report)? }
+    let result = finish_trial_report(report)?
+    let backlog = provide { TrialWall(origin) } { try pilot_queue_summary(path,secret,p,owners,queues) }
+    if backlog is .Ok(counts) { result.put("delivery",counts) }
+    else if stop == .None { stop = .Reconciliation }
+    result.put("timings",pilot_timings(queues))
+    result.set("tier",request.tier)
+    result.set("placement",std.text.show(p.placement))
+    result.set("engine",if request.workers == 1 { "v25_serial" } else { "v25_parallel" })
+    result.put("concurrency",stats)
+    result.set("seed","${p.seed}")
+    result.number("epoch",PILOT_START)
+    result.number("companies",p.shape.customers)
+    result.number("inventory_per_company",p.shape.records)
+    result.number("historical_tickets_per_company",ticket_population(p)?)
+    result.number("swarm_tickets_per_company",3)
+    result.number("monitors_per_company",p.shape.monitors)
+    result.number("interactive_per_second",p.shape.rate)
+    result.merge(setup,"setup_us setup_phases_us")
+    result.number("elapsed_us",elapsed_us)
+    result.number("initial_bytes",initial_bytes)
+    if (try pilot_store_size(path)) is .Ok(n) { result.number("final_bytes",n) }
+    else if stop == .None { stop = .Reconciliation }
+    result.set("stop",std.text.show(stop))
+    result.toggle("complete",stop == .None)
+    result
+}
+
+priv fn disposable_pilot(dir: std.r#test.TempDir,request: PilotRequest)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { Fault } {
+    let path = dir.join("check.db") ?? fail conflict("Missing trial store path.")
+    let bytes = std.sys.Random.bytes(32) ?? fail conflict("Missing trial entropy.")
+    defer bytes.zeroize()
+    let secret = std.enc.hex_str(bytes)
+    defer std.text.zeroize(mut secret)
+    pilot_trial(path,secret,request)?
+}
+
+priv fn run_mixed_pilot(args: Vec<str>)
+    -> Doc needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { Fault } {
+    let request = pilot_request(args)?
+    let base = runtime_base() ?? fail conflict("A private local temporary directory is required.")
+    let dir = std.r#test.TempDir.new_in(base,"openmsp-trial") ?? fail conflict("Could not create trial directory.")
+    let original = runtime_directory(dir.path())
+    if original.is_none() || !((try std.sys.Fs.list(dir.path())) is .Ok(entries) && entries.is_empty()) {
+        let _ = dir.keep()
+        fail conflict("Trial directory is not private and empty.")
+    }
+    let result = try disposable_pilot(dir,request)
+    let cleaned = finish_runtime(move dir,original)
+    let .Ok(report) = result else { fail conflict("Could not prepare the trial or trust the clock.") }
+    let summary = report.clone()
+    summary.toggle("cleaned",cleaned)
+    if !cleaned {
+        if summary.flag("complete") { summary.set("stop",std.text.show(PilotStop.Cleanup)) }
+        summary.toggle("complete",false)
+    }
+    summary
+}
+
+pub fn mixed_pilot(args: Vec<str>)
+    -> u8 needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks } {
+    match try run_mixed_pilot(args) {
+        .Ok(report) => {
+            let status = output(std.json.encode(report))
+            if report.flag("complete") { status } else { 1 }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("Mixed trial failed (${e.status}, ${e.code}). Check the plan, store size and temporary directory.")
+            1
+        }
+    }
+}

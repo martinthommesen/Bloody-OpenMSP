@@ -1,0 +1,184 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GrantObservation {
+    Intact, Replay, Expired, DifferentSeal, OtherEpoch, Earlier, WrongRevision, WrongPolicy, WrongToken, WrongDeadline, UnableToRead
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DeliveryObservation {
+    Intact, Replay, Missing, Duplicate, MasterCopy, SkippedCopy, OtherAuthor, OtherTicket, OtherTenant,
+    OtherBody, OtherTime, PrivateDetail, ChangedConsent, Truncated
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CollaborationObservation { Grant(GrantObservation), Delivery(DeliveryObservation) }
+
+@derive(Copy)
+priv struct CollaborationModel {}
+
+priv fn grant_observation_agrees(edit: GrantObservation) -> bool fails { Fault } {
+    let p = workload_plan(.Reference,.Concentrated,1,42)?
+    let slots = approval_slots(p)?
+    let slot = slots[0]
+    let t = fixture()
+    let review = prepared_offer(mut t,p,slot)?
+    let call = workload_approval_call(p,slot,review)?
+    let reply = commit_test(mut t,call.op,call.input)?
+    if !workload_approval_result(p,slot,review,reply)? { return false }
+    let before = std.json.encode(t.data)
+    if edit == .Replay && commit_test(mut t,call.op,call.input)?.ordered() != reply.ordered() { return false }
+    if edit == .Expired { t.now += 300 }
+    let detail = commit_test(mut t,.GetApprovalRequest,call.input.only("approval_request_id"))?
+    t.who = review.proposer.clone()
+    let access = commit_test(mut t,.GetSupportAccess,Doc {})?
+    t.who = workload_principal(p,slot.customer,.Auditor)?
+    let audit = commit_test(mut t,.ListAuditEntries,collaboration_audit_query(reply)?)?
+    match edit {
+        .Intact | .Replay | .Expired => {}
+        .DifferentSeal => {
+            let seal = reply.read<Doc>("audit_seal")?
+            seal.set("entry_hash_sha256",digest("different change"))
+            reply.put("audit_seal",seal)
+        }
+        .OtherEpoch => {
+            let cursor = access.read<Doc>("consistency")?
+            cursor.set("store_epoch_id",digest("different store"))
+            access.put("consistency",cursor)
+        }
+        .Earlier => {
+            let cursor = detail.read<Doc>("consistency")?
+            cursor.number("jetstream_seq",1)
+            detail.put("consistency",cursor)
+        }
+        .WrongRevision => {
+            let row = detail.read<Doc>("approval")?
+            row.number("version",1)
+            detail.put("approval",row)
+        }
+        .WrongPolicy => access.set("policy_token",digest("another policy"))
+        .WrongToken => access.set("withdrawal_token",digest("replacement grant"))
+        .WrongDeadline => access.set("expires_at",stamp(t.now+301))
+        .UnableToRead => access.toggle("may_read",false)
+    }
+    let fresh = GrantReadback { audit,detail,access }
+    let proof = approval_confirmation(t.secret,review,call,reply,fresh,t.now) ?? TrialProof.Incorrect
+    let expected: TrialProof = match edit {
+        .Intact | .Replay => TrialProof.Verified(1)
+        .Expired => .Unresolved
+        _ => .Incorrect
+    }
+    proof == expected && before == std.json.encode(t.data)
+}
+
+priv fn delivery_observation_agrees(edit: DeliveryObservation) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,1735)?
+    let t = inventory_trial(inventory_site(p,0,0) ?? fail missing("company"))
+    let requester = workload_principal(p,0,.Requester)?
+    t.who = requester.clone()
+    let swarm = observed_swarm_members(mut t,p,false)?
+    let call = scheduled_swarm(p,swarm,.BroadcastSwarmUpdate)?
+    let reply = commit_test(mut t,call.op,call.input)?
+    verify_workload_swarm(call,swarm,reply)?
+    let before = std.json.encode(t.data)
+    if edit == .Replay && commit_test(mut t,call.op,call.input)?.ordered() != reply.ordered() { return false }
+    let list = scheduled_swarm(p,swarm,.ListSwarmChildren)?
+    let roster = commit_test(mut t,list.op,list.input)?
+    t.who = workload_principal(p,0,.Auditor)?
+    let audit = commit_test(mut t,.ListAuditEntries,collaboration_audit_query(reply)?)?
+    t.who = requester
+    let master = commit_test(mut t,.ListTimelineEntries,field("work_item_id",swarm.master))?
+    let opted_in = commit_test(mut t,.ListTimelineEntries,field("work_item_id",swarm.opted_in.ticket))?
+    let opted_out = commit_test(mut t,.ListTimelineEntries,field("work_item_id",swarm.opted_out.ticket))?
+    let notes = opted_in.read<Vec<Doc>>("entries")?
+    if notes.len() != 1 { return false }
+    let page = opted_in.read<Doc>("page")?
+    match edit {
+        .Intact | .Replay => {}
+        .Missing => { let _ = notes.remove(0) ?? return false; page.number("total_count",0) }
+        .Duplicate => {
+            let copy = notes[0].clone()
+            copy.set("id","different-note")
+            notes.push(copy)
+            page.number("total_count",2)
+        }
+        .MasterCopy | .SkippedCopy => {
+            let copy = notes[0].clone()
+            copy.set("work_item_id",if edit == .MasterCopy { swarm.master } else { swarm.opted_out.ticket })
+            let wrong = if edit == .MasterCopy { master.clone() } else { opted_out.clone() }
+            let wrong_rows: Vec<Doc> = [copy]
+            wrong.put("entries",wrong_rows)
+            wrong.put("page",page)
+            if edit == .MasterCopy { master = wrong } else { opted_out = wrong }
+        }
+        .OtherAuthor => notes[0].set("author_pseudonym_id","other-owner")
+        .OtherTicket => notes[0].set("work_item_id",swarm.master)
+        .OtherTenant => notes[0].set("tenant_id","other-company")
+        .OtherBody => notes[0].set("body_tokenized_md","Different announcement")
+        .PrivateDetail => notes[0].set("email_message_id","private-thread")
+        .OtherTime => {
+            notes[0].set("created_at",stamp(t.now+1))
+            notes[0].set("updated_at",stamp(t.now+1))
+        }
+        .ChangedConsent => {
+            let rows = roster.read<Vec<Doc>>("children")?
+            if rows.len() != 2 { return false }
+            for i in 0..2 { rows[i].toggle("propagate_sanitized_updates",false) }
+            roster.put("children",rows)
+        }
+        .Truncated => {
+            for i in 1..500 {
+                let prior = notes[0].clone()
+                prior.set("id","prior-$i")
+                prior.set("body_tokenized_md","Earlier update $i.")
+                notes.push(prior)
+            }
+            page.number("total_count",501)
+            page.set("next_page_token","500")
+        }
+    }
+    opted_in.put("entries",notes)
+    opted_in.put("page",page)
+    let fresh = BroadcastReadback { audit,roster,master,opted_in,opted_out }
+    let proof = broadcast_confirmation(call,swarm,reply,fresh) ?? TrialProof.Incorrect
+    let expected: TrialProof = match edit {
+        .Intact | .Replay => TrialProof.Verified(1)
+        .Truncated => .Unresolved
+        _ => .Incorrect
+    }
+    proof == expected && before == std.json.encode(t.data)
+}
+
+impl verify.Named<CollaborationObservation> for CollaborationModel {
+    fn action_name(_m: Self,a: CollaborationObservation) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CollaborationObservation,CollaborationObservation> for CollaborationModel {
+    fn init(_m: Self,mut out: Vec<CollaborationObservation>) {
+        out.push(.Grant(.Intact))
+        out.push(.Delivery(.Intact))
+    }
+    fn actions(_m: Self,s: CollaborationObservation,mut out: Vec<CollaborationObservation>) {
+        match s {
+            .Grant(_) => { for edit in GrantObservation.values() { out.push(.Grant(edit)) } }
+            .Delivery(_) => { for edit in DeliveryObservation.values() { out.push(.Delivery(edit)) } }
+        }
+    }
+    fn step(_m: Self,_s: CollaborationObservation,a: CollaborationObservation) -> Option<CollaborationObservation> {
+        .Some(a)
+    }
+    fn check(_m: Self,s: CollaborationObservation,mut errors: Vec<verify.FailureId>) {
+        let agrees = match s {
+            .Grant(edit) => grant_observation_agrees(edit) ?? false
+            .Delivery(edit) => delivery_observation_agrees(edit) ?? false
+        }
+        if !agrees { errors.push(verify.FailureId.invariant("Collaboration",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: vote and broadcast confirmation require the persisted effect and accept exact recovery" {
+    let spec = verify.spec<CollaborationModel,CollaborationObservation,CollaborationObservation>(CollaborationModel {})
+    let run = spec.try_explore(.{ name:"Collaboration",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 25 && run.space.generated_edges() == 317
+}

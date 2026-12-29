@@ -1,0 +1,187 @@
+namespace openmsp
+
+test "swarm participation uses one planned neighbour and wraps at the last company" {
+    for size in WorkloadSize.values() {
+        let p = workload_plan(size,.Distributed,1,1735)?
+        let count = p.shape.customers
+        let seen = Set.new<u64>()
+        for customer in 0..count {
+            let peer = workload_swarm_peer(p,customer)?
+            assert peer < count && seen.insert(peer)
+            assert (peer == customer) == (count == 1)
+            if customer == count-1 { assert peer == 0 } else { assert peer == customer+1 }
+        }
+        assert (try workload_swarm_peer(p,count)) is .Err(e) && e.status == 400
+        assert (try workload_swarm_peer(p,std.u64.MAX)) is .Err(e) && e.status == 400
+    }
+}
+
+// For seed 1735 the same two provider positions target company zero in
+// Small and Medium. Keep the actual scheduled operation and authority.
+priv fn scheduled_swarm(p: WorkloadPlan,swarm: WorkloadSwarm,op: Operation) -> WorkloadCall fails { Fault } {
+    let index = if op == .ListSwarmChildren { 172u64 } else { 467u64 }
+    let slot = workload_slot(p,.Interactive,index) ?? fail missing("swarm offer")
+    if slot.customer != 0 || slot.operation != .Some(op) { fail conflict("unexpected swarm offer") }
+    workload_swarm_call(p,slot,swarm)?
+}
+
+priv fn swarm_requester_entries(path: str,p: WorkloadPlan,customer: u64,ticket: str) -> Vec<Doc>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let who = workload_principal(p,customer,.Requester)?
+    let query = field("tenant_id",who.tenant)
+    query.set("work_item_id",ticket)
+    run_command(path,STORE_TEST_KEY,who,.ListTimelineEntries,query)?.read<Vec<Doc>>("entries")?
+}
+
+priv fn check_swarm_timelines(path: str,p: WorkloadPlan,swarm: WorkloadSwarm,count: u64)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let peer = if p.shape.customers == 1 { 0u64 } else { 1u64 }
+    assert swarm_requester_entries(path,p,0,swarm.master)?.is_empty()
+    assert swarm_requester_entries(path,p,0,swarm.opted_out.ticket)?.is_empty()
+    let rows = swarm_requester_entries(path,p,peer,swarm.opted_in.ticket)?
+    assert rows.len() == count
+    for row in rows {
+        assert row.text("tenant_id") == workload_tenant(peer) && row.text("work_item_id") == swarm.opted_in.ticket
+        assert row.text("visibility") == "PUBLIC_REQUESTER" && row.text("entry_type") == "comment"
+        assert row.text("body_tokenized_md") == "Service restoration is in progress. Update 467."
+    }
+    let stranger = workload_principal(p,peer,.Requester)?
+    stranger.actor = "other-requester"
+    let q = field("tenant_id",stranger.tenant)
+    q.set("work_item_id",swarm.opted_in.ticket)
+    assert (try run_command(path,STORE_TEST_KEY,stranger,.ListTimelineEntries,q)) is .Err(e) && e.status == 404
+}
+
+// On a disposable store only, fail the master write after the peer write
+// reached SQLite. The marker belongs to the transaction being rolled back.
+priv fn interrupt_swarm_commit(path: str,enable: bool) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    defer bsqlite.Database.close(move db)
+    if enable {
+        let _ = db.exec("CREATE TABLE staged_peer (n INTEGER NOT NULL)")?
+        let _ = db.exec("CREATE TRIGGER see_peer AFTER INSERT ON tenants WHEN NEW.id='tenant-001' BEGIN INSERT INTO staged_peer VALUES(1); END")?
+        let _ = db.exec("CREATE TRIGGER stop_master BEFORE INSERT ON tenants WHEN NEW.id='tenant-000' AND EXISTS (SELECT 1 FROM staged_peer) BEGIN SELECT RAISE(ABORT,'interrupted swarm'); END")?
+    } else {
+        let _ = db.exec("DROP TRIGGER stop_master")?
+        let _ = db.exec("DROP TRIGGER see_peer")?
+        let _ = db.exec("DROP TABLE staged_peer")?
+    }
+}
+
+priv fn change_swarm_company(path: str,who: Principal,tenant: str,status: str)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = field("tenant_id",tenant)
+    let current = run_command(path,STORE_TEST_KEY,who,.GetTenant,q)?.read<Doc>("tenant")?
+    q.number("expected_version",current.read<u64>("version")?)
+    q.set("status",status)
+    let _ = run_command(path,STORE_TEST_KEY,who,.UpdateTenant,q)?
+}
+
+priv fn check_swarm_withdrawal(path: str,p: WorkloadPlan,swarm: WorkloadSwarm)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let list = scheduled_swarm(p,swarm,.ListSwarmChildren)?
+    let stop = list.input.clone()
+    stop.set("child_tenant_id",swarm.opted_in.tenant)
+    stop.set("child_work_item_id",swarm.opted_in.ticket)
+    stop.set("expected_membership_id",swarm.opted_in.membership)
+    stop.toggle("propagate_sanitized_updates",false)
+    let changed = run_command(path,STORE_TEST_KEY,list.who,.AttachToMajorIncidentSwarm,stop)?
+    let replacement = changed.require("membership_id")?
+    assert replacement != swarm.opted_in.membership
+    let before = inspect_store(path,STORE_TEST_KEY,"")?
+    let page = read_as_observer(path,list)?
+    assert (try verify_workload_swarm(list,swarm,page)) is .Err(e) && e.status == 409
+    assert (try install_workload_swarm(path,STORE_TEST_KEY,p,0)) is .Err(e) && e.status == 409
+    assert inspect_store(path,STORE_TEST_KEY,"")? == before
+
+    // Exercise the next offer despite the mismatch to check that the
+    // domain honors the withdrawal even when the caller has a stale roster.
+    let slot = workload_slot(p,.Interactive,4909) ?? fail missing("later broadcast")
+    let later = workload_swarm_call(p,slot,swarm)?
+    let result = run_command(path,STORE_TEST_KEY,later.who,later.op,later.input)?
+    assert result.read<u64>("updated_child_ticket_count")? == 0
+    let outcomes = result.read<Vec<SwarmObservationRow>>("outcomes")?
+    assert outcomes.len() == 2
+    let seen = Set.new<str>()
+    for item in outcomes {
+        assert !item.propagate_sanitized_updates && item.status == .Some(.Skipped)
+        assert seen.insert(item.membership_id.clone())
+    }
+    assert seen.contains(replacement) && seen.contains(swarm.opted_out.membership)
+    assert (try verify_workload_swarm(later,swarm,result)) is .Err(e) && e.status == 409
+    check_swarm_timelines(path,p,swarm,1)?
+}
+
+test "scheduled swarm updates reach only the participating requester and survive a lost reply" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        for size in [WorkloadSize.Small,.Medium] {
+            let p = workload_plan(size,.Distributed,1,1735)?
+            let peer = if size == .Small { 0u64 } else { 1u64 }
+            let path = "/swarm/trial-$peer.db"
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            for customer in 0..=peer { install_workload_company(path,STORE_TEST_KEY,p,customer,wall_seconds())? }
+            let swarm = install_workload_swarm(path,STORE_TEST_KEY,p,0)?
+            assert swarm.opted_in.tenant == workload_tenant(peer) && swarm.opted_out.tenant == "tenant-000"
+            let before = inspect_store(path,STORE_TEST_KEY,"")?
+            assert install_workload_swarm(path,STORE_TEST_KEY,p,0)? == swarm
+            let list = scheduled_swarm(p,swarm,.ListSwarmChildren)?
+            let send = scheduled_swarm(p,swarm,.BroadcastSwarmUpdate)?
+            assert list.who == send.who && send.who.role == .Owner
+            let wrong = swarm.clone()
+            wrong.customer = 1
+            assert (try scheduled_swarm(p,wrong,.BroadcastSwarmUpdate)) is .Err(e) && e.status == 400
+            let changed_slot = workload_slot(p,.Interactive,467) ?? fail missing("broadcast")
+            changed_slot.role = .ProviderOperator
+            assert (try workload_swarm_call(p,changed_slot,swarm)) is .Err(e) && e.status == 400
+            let page = read_as_observer(path,list)?
+            verify_workload_swarm(list,swarm,page)?
+            for role in [Role.Operator,.ProviderOperator] {
+                let who = workload_principal(p,0,role)?
+                let visible = run_command(path,STORE_TEST_KEY,who,list.op,list.input)?
+                let members = visible.read<Vec<Doc>>("children")?
+                assert members.len() == 2-peer && visible.child("page").read<u64>("total_count")? == members.len()
+                for row in members {
+                    assert row.require("child_tenant_id")? == "tenant-000"
+                    if peer == 1 { assert row.require("membership_id")? == swarm.opted_out.membership }
+                }
+            }
+            if peer == 1 {
+                let pair = workload_plan(size,.Concentrated,1,1735)?
+                let other = scheduled_swarm(pair,swarm,.BroadcastSwarmUpdate)?
+                assert other.who == send.who && other.input.ordered() == send.input.ordered()
+                interrupt_swarm_commit(path,true)?
+                let failed = try run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)
+                interrupt_swarm_commit(path,false)?
+                assert failed is .Err(e) && e.status == 500
+            }
+            let address = send.input.clone()
+            address.set("sanitized_public_message_md","address@example.invalid")
+            assert (try run_command(path,STORE_TEST_KEY,send.who,send.op,address)) is .Err(e) && e.status == 400
+            assert inspect_store(path,STORE_TEST_KEY,"")? == before
+            check_swarm_timelines(path,p,swarm,0)?
+            let first = run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)?
+            verify_workload_swarm(send,swarm,first)?
+            let committed = inspect_store(path,STORE_TEST_KEY,"")?
+            assert committed.receipts == before.receipts+1 && committed.journal_entries == before.journal_entries+2
+            check_swarm_timelines(path,p,swarm,1)?
+            assert run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)?.ordered() == first.ordered()
+            let changed = send.input.clone()
+            changed.set("sanitized_public_message_md","Different reviewed message")
+            assert (try run_command(path,STORE_TEST_KEY,send.who,send.op,changed)) is .Err(e) && e.status == 409
+            assert inspect_store(path,STORE_TEST_KEY,"")? == committed
+
+            change_swarm_company(path,send.who,swarm.opted_in.tenant,"SUSPENDED")?
+            let stopped = inspect_store(path,STORE_TEST_KEY,"")?
+            assert (try read_as_observer(path,list)) is .Err(e) && e.status == 403
+            assert (try run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)) is .Err(e) && e.status == 403
+            assert inspect_store(path,STORE_TEST_KEY,"")? == stopped
+            change_swarm_company(path,send.who,swarm.opted_in.tenant,"ACTIVE")?
+            let restored = inspect_store(path,STORE_TEST_KEY,"")?
+            assert run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)?.ordered() == first.ordered()
+            check_swarm_timelines(path,p,swarm,1)?
+            assert inspect_store(path,STORE_TEST_KEY,"")? == restored
+            if peer == 1 { check_swarm_withdrawal(path,p,swarm)? }
+        }
+    }
+}

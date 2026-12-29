@@ -1,0 +1,190 @@
+namespace openmsp
+
+priv fn ticket_run_command(path: str,call: WorkloadCall) -> Doc
+    needs { std.sys.Clock,std.sys.Random,std.sys.Fs } fails { Fault } {
+    run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+}
+
+priv fn history_fits(p: WorkloadPlan,customer: u64,rank: u64) -> bool fails { Fault } {
+    let run = ticket_run(p,customer,HISTORY_START)?
+    let first = pending_ticket_step(p,run)? ?? return false
+    if first.at != HISTORY_START-90*86400 || first.call.who.tenant != workload_tenant(customer) { return false }
+    let ticket = workload_ticket(p,customer,rank,HISTORY_START)?
+    let last = workload_history_step(ticket,4,"ticket")?
+    let next = if rank == 0 { HISTORY_START } else { workload_ticket(p,customer,rank-1,HISTORY_START)?.opened }
+    ticket.interval > 0 && ticket.opened >= first.at && last.at < next
+}
+
+test "all five appointments fit before the next ticket at varying ranks and company sizes" {
+    let plans: Vec<WorkloadPlan> = []
+    for size in WorkloadSize.values() { plans.push(workload_plan(size,.Distributed,1,42)?) }
+    verify.property(.{ name:"HistoryAppointments",seed:20261229,trials:48 }) { mut tape =>
+        let p = plans[tape.pick(plans.len())]
+        let customer = tape.pick(p.shape.customers)
+        history_fits(p,customer,tape.pick(p.shape.records/10)) ?? false
+    }
+}
+
+test "two companies interleave five commands per ticket without resetting the clock or duplicating a lost create" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(55)
+        std.sim.ClockCtrl.set_wall_base(((HISTORY_START-90*86400)*1000000000).to_i64())
+        let path = "/tickets/pair.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let p = workload_plan(.Medium,.Distributed,1,42)?
+        for customer in 0..2 { install_workload_company(path,STORE_TEST_KEY,p,customer,HISTORY_START)? }
+        let a = ticket_run(p,0,HISTORY_START)?
+        let b = ticket_run(p,1,HISTORY_START)?
+        let first = pending_ticket_step(p,a)? ?? fail missing("initial ticket")
+        assert first.at == wall_seconds() && first.call.op == .CreateWorkItem
+        let opened = ticket_run_command(path,first.call)?.read<Doc>("work_item")?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let changed = first.call.clone()
+        changed.input.set("title","Different history")
+        assert (try ticket_run_command(path,changed)) is .Err(e) && e.status == 409
+        for i in 0..5 {
+            let next = pending_ticket_step(p,a)? ?? fail missing("first company")
+            let peer = pending_ticket_step(p,b)? ?? fail missing("second company")
+            assert next.at == peer.at && a.step == i && b.step == i
+            assert seed_ticket_step(path,STORE_TEST_KEY,p,mut a)? && wall_seconds() == next.at
+            if i == 0 {
+                assert a.id == opened.text("id")
+                assert inspect_store(path,STORE_TEST_KEY,"")? == before
+            }
+            assert seed_ticket_step(path,STORE_TEST_KEY,p,mut b)? && wall_seconds() == next.at
+        }
+        assert a.bindings.len() == 1 && a.bindings[0].index == 999 && a.bindings[0].id == opened.text("id")
+        assert b.bindings.len() == 1 && b.bindings[0].index == 999 && b.bindings[0].tenant == "tenant-001"
+        assert a.bindings[0].id != b.bindings[0].id
+        let after = inspect_store(path,STORE_TEST_KEY,"")?
+        assert after.receipts == before.receipts+9 && after.journal_entries == before.journal_entries+15
+        assert seed_ticket_step(path,STORE_TEST_KEY,p,mut a)?
+        assert seed_ticket_step(path,STORE_TEST_KEY,p,mut a)?
+        let now = wall_seconds()
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        assert (try seed_ticket_step(path,STORE_TEST_KEY,p,mut b)) is .Err(e) && e.status == 409
+        assert wall_seconds() == now && b.bindings.len() == 1 && b.step == 0
+        assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+        // Even though the note has no version guard, skipping it must
+        // prevent the next rank from being bound on the final transition.
+        a.step = 3
+        assert seed_ticket_step(path,STORE_TEST_KEY,p,mut a)?
+        assert (try seed_ticket_step(path,STORE_TEST_KEY,p,mut a)) is .Err(e) && e.status == 409
+        assert a.bindings.len() == 1 && a.step == 4
+        let incomplete = inspect_store(path,STORE_TEST_KEY,"")?
+        assert incomplete.receipts == saved.receipts+2 && incomplete.journal_entries == saved.journal_entries+4
+        assert (try seed_ticket_step(path,STORE_TEST_KEY,p,mut a)) is .Err(e) && e.status == 409
+        assert inspect_store(path,STORE_TEST_KEY,"")? == incomplete
+    }
+}
+
+priv fn ticket_run_offer(p: WorkloadPlan,index: u64) -> WorkloadSlot fails { Fault } {
+    workload_slot(p,.Interactive,index) ?? fail missing("company offer")
+}
+
+priv fn add_other_incidents(path: str,p: WorkloadPlan)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let slots = approval_slots(p)?
+    let review = install_workload_approval(path,STORE_TEST_KEY,p,slots[0])?
+    let swarm = install_workload_swarm(path,STORE_TEST_KEY,p,0)?
+    let route = install_workload_delivery(path,STORE_TEST_KEY,p,0)?
+    let ingest = workload_slot(p,.Integration,0) ?? fail missing("alarm")
+    let alarm = ticket_run_command(path,workload_delivery_call(p,ingest,route)?)?.read<Doc>("alarm")?
+    let linked = alarm.require("work_item_id")?
+    let ids = Set.new<str>()
+    for id in [review.ticket.clone(),swarm.master.clone(),swarm.opted_in.ticket.clone(),swarm.opted_out.ticket.clone(),linked] {
+        assert !id.is_empty() && ids.insert(id.clone())
+    }
+}
+
+test "a stored history remains independently readable and editable after unrelated work is created" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(56)
+        std.sim.ClockCtrl.set_wall_base(((HISTORY_START-90*86400)*1000000000).to_i64())
+        let path = "/tickets/observed.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        // Three sites keep the native storage run small and preserve all ticket age groups.
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        p.shape.records = 300
+        install_workload_company(path,STORE_TEST_KEY,p,0,HISTORY_START)?
+        let run = ticket_run(p,0,HISTORY_START)?
+        let page = ticket_run_offer(p,96)?
+        assert (try ticket_intent(p,page,run)) is .Err(e) && e.status == 409
+        let baseline = inspect_store(path,STORE_TEST_KEY,"")?
+        for step in 0..150 {
+            assert run.bindings.len() == step/5 && run.step == step%5
+            assert seed_ticket_step(path,STORE_TEST_KEY,p,mut run)?
+        }
+        assert run.bindings.len() == 30 && run.bindings[0].index == 29 && run.bindings[29].index == 0
+        assert pending_ticket_step(p,run)?.is_none() && !seed_ticket_step(path,STORE_TEST_KEY,p,mut run)?
+        let prepared = inspect_store(path,STORE_TEST_KEY,"")?
+        assert prepared.receipts == baseline.receipts+150 && prepared.journal_entries == baseline.journal_entries+240
+        std.sim.ClockCtrl.advance((HISTORY_START-wall_seconds())*1000000000)
+        add_other_incidents(path,p)?
+        std.sim.ClockCtrl.advance(60000000000)
+
+        let create = ticket_intent(p,ticket_run_offer(p,6)?,run)?
+        let original = run.bindings.clone()
+        let submission = ticket_run_command(path,create.call)?
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,create,submission)? == .Verified(1)
+        assert run.bindings == original && ticket_run_command(path,create.call)?.ordered() == submission.ordered()
+        let earlier = ticket_intent(p,page,run)?
+        let first_page = ticket_run_command(path,earlier.call)?
+        let edit = ticket_intent(p,ticket_run_offer(p,26)?,run)?
+        let prior = edit.prior.clone() ?? fail missing("reviewed binding")
+        let reply = ticket_run_command(path,edit.call)?
+        let wrong = reply.clone()
+        let false_row = reply.read<Doc>("work_item")?
+        false_row.number("version",prior.version)
+        wrong.put("work_item",false_row)
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,edit,wrong)? == .Incorrect
+        assert run.bindings == original
+        let changed = edit.call.clone()
+        changed.input.number("priority",prior.priority)
+        assert (try ticket_run_command(path,changed)) is .Err(e) && e.status == 409
+        let altered = edit.clone()
+        altered.call = changed.clone()
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,altered,reply)? == .Incorrect
+        assert run.bindings == original
+        let replay = ticket_run_command(path,edit.call)?
+        assert replay.ordered() == reply.ordered()
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,edit,replay)? == .Verified(1)
+        let revised = run.bindings.clone()
+        assert revised[29-prior.index].version == prior.version+1 && revised[29-prior.index].priority == prior.priority%5+1
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,edit,reply)? == .Verified(1)
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,earlier,first_page)? == .Verified(0)
+        let next_page = ticket_intent(p,page,run)?
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,next_page,first_page)? == .Incorrect
+        let different = earlier.clone()
+        different.page[0].start -= 1
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,different,first_page)? == .Incorrect
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        for index in [2u64,25,162,96,33,47] {
+            let intent = ticket_intent(p,ticket_run_offer(p,index)?,run)?
+            let result = ticket_run_command(path,intent.call)?
+            if intent.call.op == .ListWorkItems {
+                let expected = if index%6 >= 3 { 24u64 } else { 6u64 }
+                assert intent.page.len() == expected && result.child("page").num("total_count") == expected
+                assert result.child("totals").num("open") == 6 && result.child("totals").num("closed") == 24
+                let missing_row = result.clone()
+                let rows = result.read<Vec<Doc>>("work_items")?
+                let _ = rows.remove(0) ?? fail missing("evidence row")
+                missing_row.put("work_items",rows)
+                assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,intent,missing_row)? == .Incorrect
+            } else { assert intent.call.op == .GetWorkItem }
+            assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,intent,result)? == .Verified(0)
+        }
+        assert run.bindings == revised && inspect_store(path,STORE_TEST_KEY,"")? == saved
+        changed.input.set("idempotency_key","later-change")
+        changed.input.number("expected_version",prior.version+1)
+        let later = ticket_run_command(path,changed)?
+        assert later.child("work_item").num("version") == prior.version+2
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,edit,replay)? == .Unresolved
+        assert run.bindings == revised
+        let duplicate = create.call.clone()
+        duplicate.input.set("idempotency_key","deliberate-duplicate")
+        let _ = ticket_run_command(path,duplicate)?
+        assert accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,create,submission)? == .Incorrect
+        assert run.bindings == revised
+    }
+}

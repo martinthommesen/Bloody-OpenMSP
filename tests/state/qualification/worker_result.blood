@@ -1,0 +1,134 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct WorkerProofModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QueuePhase { Enqueue, Lease, Deferred, Delivered, Exhausted, Idle }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum QueueEvidence { Exact, Missing, Repeated, Foreign, Attempt, Epoch, Later, Reader }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct WorkerProofState { priv phase: QueuePhase = .Enqueue, priv evidence: QueueEvidence = .Exact }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum WorkerProofStep { Reach(QueuePhase), Observe(QueueEvidence) }
+
+impl verify.Named<WorkerProofStep> for WorkerProofModel {
+    fn action_name(_m: Self,a: WorkerProofStep) -> str { std.text.show(a) }
+}
+
+// Only the observation is damaged. First reach the selected phase by
+// exercising the real command, outbox, claim and completion transitions.
+priv fn check_worker_proof(s: WorkerProofState) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let t = fixture()
+    let admin = workload_principal(p,0,.Admin)?
+    t.who = admin.clone()
+    t.tenant = admin.tenant.clone()
+    t.directory.rows.insert("tenant/${t.tenant}",field("status","ACTIVE"))
+    let q = workload_delivery_subscription(t.tenant)
+    let registered = commit_test(mut t,.RegisterHubSubscription,q)?
+    let route = WorkloadDelivery { customer:0,subscription:registered.child("subscription").require("id")? }
+    let slot = workload_slot(p,.Integration,0) ?? return false
+    let call = workload_delivery_call(p,slot,route)?
+    t.who = call.who.clone()
+    let reply = commit_test(mut t,call.op,call.input)?
+    let rows = t.all("delivery")
+    if rows.len() != 1 { return false }
+    let id = rows[0].require("id")?
+    let attempts = match s.phase {
+        .Enqueue => 0u64
+        .Lease | .Deferred | .Idle => 1u64
+        .Delivered => 2u64
+        .Exhausted => 5u64
+    }
+    for i in 0..attempts {
+        t.now = t.get("delivery",id)?.read<u64>("next_attempt_at")?
+        slot = workload_slot(p,.Worker,i) ?? return false
+        call = workload_delivery_call(p,slot,route)?
+        reply = commit_test(mut t,call.op,call.input)?
+        if s.phase == .Lease { break }
+        let success = s.phase == .Idle || (s.phase == .Delivered && i == 1)
+        let report = workload_delivery_finish(call,reply,success)? ?? return false
+        call = report
+        reply = commit_test(mut t,call.op,call.input)?
+    }
+    if s.phase == .Idle {
+        slot = workload_slot(p,.Worker,1) ?? return false
+        call = workload_delivery_call(p,slot,route)?
+        reply = commit_test(mut t,call.op,call.input)?
+        if !reply.flag("idle") { return false }
+    }
+    t.who = admin
+    let row = t.get("delivery",id)?
+    match s.evidence {
+        .Exact => {}
+        .Missing => drop_row(mut t.data,"delivery",id)
+        .Repeated => {
+            row.set("id","copy")
+            put_row(mut t.data,"delivery","copy",row)
+        }
+        .Foreign => {
+            let payload = parse(row.require("payload")?)?
+            let event = payload.read<Doc>("event")?
+            event.set("tenant_id","tenant-001")
+            payload.put("event",event)
+            row.set("payload",payload.ordered())
+            put_row(mut t.data,"delivery",id,row)
+        }
+        .Attempt => {
+            row.number("attempt_count",if attempts == 0 { 1u64 } else { 0u64 })
+            put_row(mut t.data,"delivery",id,row)
+        }
+        .Epoch => {
+            let position = reply.read<Doc>("consistency")?
+            position.set("store_epoch_id",digest("another epoch"))
+            reply.put("consistency",position)
+        }
+        .Later => { let _ = t.add("fixture",field("later",true)) }
+        .Reader => t.who.role = .Requester
+    }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let proof = try confirm_worker_snapshot(mut t,p,slot,route,call,reply)
+    if before != std.json.encode(t.data) || directory != std.json.encode(t.directory) { return false }
+    match s.evidence {
+        .Exact => {
+            let effects = if s.phase is .Enqueue | .Delivered { 1u64 } else { 0u64 }
+            proof is .Ok(result) && result == .Verified(effects)
+        }
+        .Reader => proof is .Err(e) && e.status == 403
+        .Later => proof is .Ok(result) && result == .Unresolved
+        _ => proof is .Ok(result) && result == .Incorrect
+    }
+}
+
+impl verify.Model<WorkerProofState,WorkerProofStep> for WorkerProofModel {
+    fn init(_m: Self,mut out: Vec<WorkerProofState>) { out.push(WorkerProofState {}) }
+    fn actions(_m: Self,_s: WorkerProofState,mut out: Vec<WorkerProofStep>) {
+        for phase in QueuePhase.values() { out.push(.Reach(phase)) }
+        for evidence in QueueEvidence.values() { out.push(.Observe(evidence)) }
+    }
+    fn step(_m: Self,s: WorkerProofState,a: WorkerProofStep) -> Option<WorkerProofState> {
+        let next = s
+        match a {
+            .Reach(phase) => next.phase = phase
+            .Observe(evidence) => next.evidence = evidence
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: WorkerProofState,mut errors: Vec<verify.FailureId>) {
+        if !(check_worker_proof(s) ?? false) {
+            errors.push(verify.FailureId.invariant("WorkerEvidence",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: the worker result requires the scheduled event and exact current queue state" {
+    let spec = verify.spec<WorkerProofModel,WorkerProofState,WorkerProofStep>(WorkerProofModel {})
+    let run = spec.try_explore(.{ name:"WorkerEvidence",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

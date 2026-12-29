@@ -1,0 +1,159 @@
+namespace openmsp
+
+priv const TRIAL_ACCESS_SECONDS: u64 = 300
+priv const TRIAL_ACCESS_REASON: str = "Inspect the reported service interruption"
+priv const TRIAL_VOTE_REASON: str = "The open incident justifies five minutes of support access"
+
+priv struct ApprovalActors {
+    priv requester: Principal
+    priv proposer: Principal
+    priv reviewer: Principal
+    priv key: str
+}
+
+@derive(Eq)
+priv struct WorkloadApproval {
+    priv proposer: Principal
+    priv ticket: str
+    priv id: str
+    priv version: u64
+    priv payload_digest: str
+    priv expires: u64
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct TrialElevation {
+    priv work_item_id: str
+    priv ticket_policy: TicketPolicy
+    priv mode: ElevationPolicy
+    priv issued_for: str
+    priv request_stamp: str
+    priv justification: str
+    priv duration_seconds: u64
+}
+
+priv fn approval_actors(p: WorkloadPlan,slot: WorkloadSlot) -> ApprovalActors fails { Fault } {
+    if slot.operation != .Some(.DecideApprovalRequest) || slot.role != .Admin || slot.target != .Company ||
+        workload_slot(p,.Interactive,slot.index) != .Some(slot) { fail invalid("Expected a scheduled administrator vote.") }
+    let requester = workload_principal(p,slot.customer,.Requester)?
+    let proposer = workload_principal(p,slot.customer,.Operator)?
+    let reviewer = workload_principal(p,slot.customer,.Admin)?
+    // An operator can have only one pending review or active lease.
+    let key = "approval-${p.seed}-${slot.index}"
+    proposer.actor = "$key-${proposer.tenant}"
+    if requester.actor == proposer.actor || requester.actor == reviewer.actor || proposer.actor == reviewer.actor {
+        fail denied()
+    }
+    ApprovalActors { requester,proposer,reviewer,key }
+}
+
+priv fn approval_ticket_title(actors: ApprovalActors) -> str { "Service interruption for ${actors.key}" }
+
+priv fn approval_ticket(actors: ApprovalActors,terms: Doc) -> Doc fails { Fault } {
+    if terms.read<ElevationPolicy>("mode")? != .ClientCustomerLockbox ||
+        terms.read<u64>("max_duration_seconds")? < TRIAL_ACCESS_SECONDS ||
+        terms.read<TicketAccessState>("state")? == .Active {
+        fail conflict("Expected an operator eligible for a five-minute customer review.")
+    }
+    let q = field("tenant_id",actors.requester.tenant)
+    q.put("kind",WorkKind.TroubleTicket)
+    q.set("title",approval_ticket_title(actors))
+    q.set("idempotency_key","ticket-${actors.key}")
+    q
+}
+
+priv fn approval_elevation(actors: ApprovalActors,terms: Doc,work: Doc) -> Doc fails { Fault } {
+    if work.read<str>("tenant_id")? != actors.requester.tenant || work.read<str>("requester_pseudonym_id")? != actors.requester.actor ||
+        work.read<WorkKind>("kind")? != .TroubleTicket || work.read<WorkStatus>("lifecycle_state")? != .Open ||
+        work.read<str>("title")? != approval_ticket_title(actors) {
+        fail conflict("Expected this offer's open incident.")
+    }
+    let q = field("tenant_id",actors.proposer.tenant)
+    q.set("verified_work_item_id",service_id_field(work,"id")?)
+    q.set("policy_token",terms.require("policy_token")?)
+    q.set("justification",TRIAL_ACCESS_REASON)
+    q.number("duration_seconds",TRIAL_ACCESS_SECONDS)
+    q.set("idempotency_key","request-${actors.key}")
+    q
+}
+
+priv fn bind_approval(actors: ApprovalActors,request: Doc,waiting: Doc,row: Doc) -> WorkloadApproval fails { Fault } {
+    let id = service_id_field(waiting,"pending_approval_request_id")?
+    let ticket = service_id_field(request,"verified_work_item_id")?
+    let expires = waiting.time("expires_at")?
+    let version = row.read<u64>("version")?
+    let payload = row.read<str>("current_payload_json")?
+    let grant = std.json.decode<TrialElevation>(payload) ?? fail conflict("Invalid support proposal.")
+    let payload_digest = digest(payload)
+    if waiting.read<TicketAccessState>("state")? != .Pending || waiting.read<str>("tenant_id")? != actors.proposer.tenant ||
+        row.read<str>("id")? != id || row.read<str>("tenant_id")? != actors.reviewer.tenant ||
+        row.read<str>("work_item_id")? != ticket || row.read<str>("requester_pseudonym_id")? != actors.proposer.actor ||
+        row.read<str>("subject_kind")? != "JIT" || row.read<str>("status")? != "PENDING" || version != 1 ||
+        row.has("decisions") || row.has("modifier_pseudonym_ids") || row.has("proposed_by") || row.has("preview_blocked") ||
+        row.time("expires_at")? != expires || row.time("created_at")? >= expires || row.read<str>("payload_digest")? != payload_digest ||
+        row.read<ElevationPolicy>("mode")? != .ClientCustomerLockbox || grant.mode != .ClientCustomerLockbox ||
+        grant.ticket_policy.mode != grant.mode || grant.ticket_policy.max_duration_seconds < TRIAL_ACCESS_SECONDS ||
+        grant.issued_for != actors.proposer.role.label() || grant.work_item_id != ticket ||
+        grant.duration_seconds != TRIAL_ACCESS_SECONDS || grant.justification != TRIAL_ACCESS_REASON ||
+        grant.request_stamp != digest("request-${actors.key}") {
+        fail conflict("The pending review does not match this operator, ticket and access request.")
+    }
+    WorkloadApproval { proposer:actors.proposer.clone(),ticket,id,version,payload_digest,expires }
+}
+
+/// Prepare outside the measured window. Repeating setup can recover an
+/// unfinished proposal. Once voted, retry the original decision instead.
+priv fn install_workload_approval(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot) -> WorkloadApproval
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let actors = approval_actors(p,slot)?
+    let q = field("tenant_id",actors.proposer.tenant)
+    let terms = run_command(path,secret,actors.proposer,.GetSupportAccess,q)?
+    let ticket = run_command(path,secret,actors.requester,.CreateWorkItem,approval_ticket(actors,terms)?)?
+    let request = approval_elevation(actors,terms,ticket.read<Doc>("work_item")?)?
+    let waiting = run_command(path,secret,actors.proposer,.RequestJitElevation,request)?
+    q.set("approval_request_id",waiting.require("pending_approval_request_id")?)
+    let detail = run_command(path,secret,actors.reviewer,.GetApprovalRequest,q)?
+    bind_approval(actors,request,waiting,detail.read<Doc>("approval")?)?
+}
+
+priv fn workload_approval_call(p: WorkloadPlan,slot: WorkloadSlot,review: WorkloadApproval) -> WorkloadCall fails { Fault } {
+    let actors = approval_actors(p,slot)?
+    if review.proposer != actors.proposer || review.version != 1 || !digest_text(review.payload_digest) ||
+        !openmsp.input.exact_line(review.id) || !openmsp.input.exact_line(review.ticket) {
+        fail conflict("Expected this offer's reviewed support request.")
+    }
+    let input = field("tenant_id",actors.reviewer.tenant)
+    input.set("approval_request_id",review.id)
+    input.number("expected_version",review.version)
+    input.set("expected_payload_digest",review.payload_digest)
+    input.toggle("approved",true)
+    input.set("decision_reason",TRIAL_VOTE_REASON)
+    input.set("idempotency_key","vote-${actors.key}")
+    WorkloadCall { who:actors.reviewer.clone(),op:.DecideApprovalRequest,input }
+}
+
+priv fn workload_approval_result(p: WorkloadPlan,slot: WorkloadSlot,review: WorkloadApproval,reply: Doc)
+    -> bool fails { Fault } {
+    let call = workload_approval_call(p,slot,review)?
+    if !reply.read<bool>("quorum_fully_satisfied")? { return false }
+    let row = reply.read<Doc>("approval")?
+    let votes = row.read<Vec<Doc>>("decisions")?
+    if votes.len() != 1 { return false }
+    let vote = votes[0]
+    let decided = vote.time("decided_at")?
+    let seal = reply.read<Doc>("audit_seal")?
+    digest_text(seal.read<str>("entry_hash_sha256")?) &&
+        seal.read<u64>("tenant_seq")? == reply.read<Doc>("consistency")?.read<u64>("jetstream_seq")? &&
+        row.read<str>("id")? == review.id && row.read<u64>("version")? == review.version+1 &&
+        row.read<str>("status")? == "APPROVED" && row.read<str>("subject_kind")? == "JIT" &&
+        row.read<str>("tenant_id")? == call.who.tenant && row.read<str>("work_item_id")? == review.ticket &&
+        row.read<str>("requester_pseudonym_id")? == review.proposer.actor &&
+        row.read<ElevationPolicy>("mode")? == .ClientCustomerLockbox &&
+        row.read<str>("payload_digest")? == review.payload_digest && digest(row.read<str>("current_payload_json")?) == review.payload_digest &&
+        row.time("expires_at")? == review.expires && row.time("created_at")? <= decided && decided < review.expires &&
+        row.time("resolved_at")? == decided && row.time("updated_at")? == decided &&
+        vote.read<bool>("approved")? && vote.read<bool>("approver_is_client_role")? &&
+        vote.read<str>("approver_pseudonym_id")? == call.who.actor && vote.read<str>("payload_digest")? == review.payload_digest &&
+        vote.read<str>("decision_reason")? == TRIAL_VOTE_REASON
+}

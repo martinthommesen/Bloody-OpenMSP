@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ApprovalOfferModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OfferReview { Pending, Granted, Declined, Expired, Broken }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OfferDecision { Approve, Decline, SelfVote, Stale, WrongPayload, NarrowPolicy, Expire, Restart }
+
+priv fn prepared_offer(mut t: Tx,p: WorkloadPlan,slot: WorkloadSlot) -> WorkloadApproval fails { Fault } {
+    let actors = approval_actors(p,slot)?
+    t.tenant = actors.proposer.tenant.clone()
+    let settings = field("status","ACTIVE")
+    settings.put("autonomy_governance",Governance { jit_approval_mode:.ClientCustomerLockbox,max_jit_duration_secs:600 })
+    t.directory.rows.insert("tenant/${t.tenant}",settings)
+    t.who = actors.proposer.clone()
+    let terms = commit_test(mut t,.GetSupportAccess,Doc {})?
+    t.who = actors.requester.clone()
+    let work = commit_test(mut t,.CreateWorkItem,approval_ticket(actors,terms)?)?.read<Doc>("work_item")?
+    t.who = actors.proposer.clone()
+    let request = approval_elevation(actors,terms,work)?
+    let waiting = commit_test(mut t,.RequestJitElevation,request)?
+    t.who = actors.reviewer.clone()
+    let read = field("approval_request_id",waiting.require("pending_approval_request_id")?)
+    let approval = commit_test(mut t,.GetApprovalRequest,read)?.read<Doc>("approval")?
+    bind_approval(actors,request,waiting,approval)?
+}
+
+priv fn approval_step(s: OfferReview,a: OfferDecision) -> OfferReview fails { Fault } {
+    if a == .Restart { return .Pending }
+    let p = workload_plan(.Reference,.Concentrated,1,42)?
+    let slots = approval_slots(p)?
+    let slot = slots[0]
+    let t = fixture()
+    let review = prepared_offer(mut t,p,slot)?
+    let call = workload_approval_call(p,slot,review)?
+    if call.who != t.who || call.op != .DecideApprovalRequest { return .Broken }
+    t.now = review.expires-1
+    let saved = Doc {}
+    if s is .Granted | .Declined {
+        let prior = call.input.clone()
+        prior.toggle("approved",s == .Granted)
+        saved = commit_test(mut t,call.op,prior)?
+    }
+    let q = call.input.clone()
+    match a {
+        .Decline => q.toggle("approved",false)
+        .SelfVote => t.who = review.proposer.clone()
+        .Stale => q.number("expected_version",2)
+        .WrongPayload => q.set("expected_payload_digest",digest("different review"))
+        .NarrowPolicy => {
+            let settings = t.settings()?
+            settings.put("autonomy_governance",Governance { max_jit_duration_secs:120 })
+            t.directory.rows.insert("tenant/${t.tenant}",settings)
+        }
+        .Approve | .Expire | .Restart => {}
+    }
+    if s == .Expired || a == .Expire { t.now = review.expires }
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,call.op,q)
+    if std.json.encode(t.directory) != directory { return .Broken }
+    if s == .Pending && a is .Approve | .Decline {
+        let .Ok(reply) = attempt else { return .Broken }
+        let approval = reply.read<Doc>("approval")?
+        let grant = a == .Approve
+        if reply.read<bool>("quorum_fully_satisfied")? != grant ||
+            approval.require("status")? != (if grant { "APPROVED" } else { "REJECTED" }) ||
+            approval.read<u64>("version")? != 2 || approval.read<Vec<Doc>>("decisions")?.len() != 1 ||
+            t.data.has("jit",review.proposer.actor) != grant { return .Broken }
+        if !grant { return .Declined }
+        let lease = t.get("jit",review.proposer.actor)?
+        if lease.require("work_item_id")? != review.ticket || lease.read<u64>("until")? != t.now+300 ||
+            !workload_approval_result(p,slot,review,reply)? { return .Broken }
+        return .Granted
+    }
+    if std.json.encode(t.data) != before { return .Broken }
+    if (s == .Granted && a == .Approve) || (s == .Declined && a == .Decline) {
+        let .Ok(replayed) = attempt else { return .Broken }
+        return if replayed.ordered() == saved.ordered() { s } else { .Broken }
+    }
+    let status: u64 = if a == .SelfVote { 403 } else { 409 }
+    if !(attempt is .Err(e) && e.status == status) { return .Broken }
+    if a == .Expire { .Expired } else { s }
+}
+
+impl verify.Named<OfferDecision> for ApprovalOfferModel {
+    fn action_name(_m: Self,a: OfferDecision) -> str { std.text.show(a) }
+}
+
+impl verify.Model<OfferReview,OfferDecision> for ApprovalOfferModel {
+    fn init(_m: Self,mut out: Vec<OfferReview>) { out.push(.Pending) }
+    fn actions(_m: Self,s: OfferReview,mut out: Vec<OfferDecision>) {
+        for a in [OfferDecision.Approve,.Decline,.Restart] { out.push(a) }
+        if s == .Pending {
+            for a in [OfferDecision.SelfVote,.Stale,.WrongPayload,.NarrowPolicy,.Expire] { out.push(a) }
+        }
+    }
+    fn step(_m: Self,s: OfferReview,a: OfferDecision) -> Option<OfferReview> {
+        .Some(approval_step(s,a) ?? OfferReview.Broken)
+    }
+    fn check(_m: Self,s: OfferReview,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("WorkloadApproval",.Custom("unexpected vote or side effect"))) }
+    }
+}
+
+test "model: scheduled reviews reject stale or unauthorized votes and replay without another grant" {
+    let spec = verify.spec<ApprovalOfferModel,OfferReview,OfferDecision>(ApprovalOfferModel {})
+    let run = spec.try_explore(.{ name:"WorkloadApproval",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 17
+}

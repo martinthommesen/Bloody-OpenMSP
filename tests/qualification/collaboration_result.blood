@@ -1,0 +1,127 @@
+namespace openmsp
+
+// Give the same operator a different lease on the same incident in the
+// same second. Checking active access and the deadline alone would pass.
+priv fn replace_workload_grant(path: str,review: WorkloadApproval,call: WorkloadCall)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let who = review.proposer
+    let original = run_command(path,STORE_TEST_KEY,who,.GetSupportAccess,Doc {})?
+    let withdrawal = original.only("withdrawal_token")
+    withdrawal.set("idempotency_key","withdraw-original")
+    let _ = run_command(path,STORE_TEST_KEY,who,.RevokeJitElevation,withdrawal)?
+    let terms = run_command(path,STORE_TEST_KEY,who,.GetSupportAccess,Doc {})?
+    let request = terms.only("policy_token")
+    request.set("verified_work_item_id",review.ticket)
+    request.set("justification",TRIAL_ACCESS_REASON)
+    request.number("duration_seconds",300)
+    request.set("idempotency_key","second-proposal")
+    let pending = run_command(path,STORE_TEST_KEY,who,.RequestJitElevation,request)?
+    let vote = call.input.clone()
+    vote.set("approval_request_id",pending.require("pending_approval_request_id")?)
+    let detail = run_command(path,STORE_TEST_KEY,call.who,.GetApprovalRequest,vote.only("approval_request_id"))?
+    vote.set("expected_payload_digest",detail.read<Doc>("approval")?.require("payload_digest")?)
+    vote.set("idempotency_key","second-vote")
+    let _ = run_command(path,STORE_TEST_KEY,call.who,call.op,vote)?
+    let active = run_command(path,STORE_TEST_KEY,who,.GetSupportAccess,Doc {})?
+    assert active.read<TicketAccessState>("state")? == .Active
+    assert active.time("expires_at")? == original.time("expires_at")?
+    assert active.require("withdrawal_token")? != original.require("withdrawal_token")?
+}
+
+test "a replayed vote needs the saved decision and its own live grant" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/confirmation/vote.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,wall_seconds())?
+        let slots = approval_slots(p)?
+        let review = install_workload_approval(path,STORE_TEST_KEY,p,slots[0])?
+        let call = workload_approval_call(p,slots[0],review)?
+        let reply = run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        let replay = run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+        assert replay.ordered() == reply.ordered()
+        assert confirm_workload_approval(path,STORE_TEST_KEY,p,slots[0],review,replay)? == .Verified(1)
+        assert confirm_workload_approval(path,STORE_TEST_KEY,p,slots[1],review,replay)? == .Incorrect
+        let seal = reply.read<Doc>("audit_seal")?
+        seal.set("entry_hash_sha256",digest("another entry"))
+        let forged = reply.clone()
+        forged.put("audit_seal",seal)
+        assert workload_approval_result(p,slots[0],review,forged)?
+        assert confirm_workload_approval(path,STORE_TEST_KEY,p,slots[0],review,forged)? == .Incorrect
+        let unavailable = try confirm_workload_approval("/missing.db",STORE_TEST_KEY,p,slots[0],review,replay)
+        assert unavailable is .Err(e) && e.status == 503 && e.code == "store_missing"
+        assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+
+        let other = install_workload_approval(path,STORE_TEST_KEY,p,slots[1])?
+        let later = workload_approval_call(p,slots[1],other)?
+        let second = run_command(path,STORE_TEST_KEY,later.who,later.op,later.input)?
+        replace_workload_grant(path,review,call)?
+        let after = inspect_store(path,STORE_TEST_KEY,"")?
+        assert confirm_workload_approval(path,STORE_TEST_KEY,p,slots[0],review,reply)? == .Incorrect
+        std.sim.ClockCtrl.advance(299000000000)
+        assert confirm_workload_approval(path,STORE_TEST_KEY,p,slots[1],other,second)? == .Verified(1)
+        std.sim.ClockCtrl.advance(1000000000)
+        assert confirm_workload_approval(path,STORE_TEST_KEY,p,slots[1],other,second)? == .Unresolved
+        assert inspect_store(path,STORE_TEST_KEY,"")? == after
+    }
+}
+
+test "a broadcast must leave one public update at the participating local or peer ticket" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        for size in [WorkloadSize.Small,.Medium] {
+            let p = workload_plan(size,.Distributed,1,1735)?
+            let peer = workload_swarm_peer(p,0)?
+            let path = "/confirmation/swarm-$peer.db"
+            initialize_disposable_store(path,STORE_TEST_KEY)?
+            for i in 0..=peer { install_workload_company(path,STORE_TEST_KEY,p,i,wall_seconds())? }
+            let swarm = install_workload_swarm(path,STORE_TEST_KEY,p,0)?
+            let slot = workload_slot(p,.Interactive,467) ?? fail missing("broadcast")
+            let send = workload_swarm_call(p,slot,swarm)?
+            let reply = run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)?
+            let saved = inspect_store(path,STORE_TEST_KEY,"")?
+            let replay = run_command(path,STORE_TEST_KEY,send.who,send.op,send.input)?
+            assert replay.ordered() == reply.ordered()
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,slot,swarm,replay)? == .Verified(1)
+            let list = workload_slot(p,.Interactive,172) ?? fail missing("roster")
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,list,swarm,reply)? == .Incorrect
+            let forged = reply.clone()
+            forged.set("operation_id",swarm.master)
+            verify_workload_swarm(send,swarm,forged)?
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,slot,swarm,forged)? == .Incorrect
+            assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+            if peer == 1 {
+                change_swarm_company(path,send.who,swarm.opted_in.tenant,"SUSPENDED")?
+                let suspended = inspect_store(path,STORE_TEST_KEY,"")?
+                assert (try confirm_workload_swarm(path,STORE_TEST_KEY,p,slot,swarm,reply)) is .Err(e) && e.status == 403
+                assert inspect_store(path,STORE_TEST_KEY,"")? == suspended
+                change_swarm_company(path,send.who,swarm.opted_in.tenant,"ACTIVE")?
+            }
+
+            let later = workload_slot(p,.Interactive,4909) ?? fail missing("later broadcast")
+            let next = workload_swarm_call(p,later,swarm)?
+            let second = run_command(path,STORE_TEST_KEY,next.who,next.op,next.input)?
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,slot,swarm,reply)? == .Verified(1)
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,later,swarm,second)? == .Verified(1)
+
+            // A second key can produce a duplicate even when both replies
+            // report exactly one update and the expected recipient.
+            let duplicate = send.input.clone()
+            duplicate.set("idempotency_key","duplicate-broadcast")
+            let _ = run_command(path,STORE_TEST_KEY,send.who,send.op,duplicate)?
+            let repeated = inspect_store(path,STORE_TEST_KEY,"")?
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,slot,swarm,reply)? == .Incorrect
+            assert inspect_store(path,STORE_TEST_KEY,"")? == repeated
+            let leaked = field("tenant_id",swarm.opted_out.tenant)
+            leaked.set("work_item_id",if peer == 0 { swarm.master } else { swarm.opted_out.ticket })
+            leaked.set("body_md",next.input.require("sanitized_public_message_md")?)
+            leaked.set("visibility","PUBLIC_REQUESTER")
+            let _ = run_command(path,STORE_TEST_KEY,send.who,.AppendTimelineEntry,leaked)?
+            let violated = inspect_store(path,STORE_TEST_KEY,"")?
+            assert confirm_workload_swarm(path,STORE_TEST_KEY,p,later,swarm,second)? == .Incorrect
+            assert inspect_store(path,STORE_TEST_KEY,"")? == violated
+        }
+    }
+}

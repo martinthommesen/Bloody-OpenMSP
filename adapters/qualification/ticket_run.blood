@@ -1,0 +1,237 @@
+namespace openmsp
+
+/// Append oldest first so preparation never shifts a company's earlier
+/// bindings. Rank zero is the last entry when the company is ready.
+priv struct TicketRun {
+    priv customer: u64
+    priv start: u64
+    priv total: u64
+    priv step: u64 = 0
+    priv id: str = ""
+    priv bindings: Vec<TicketBinding> = []
+}
+
+priv fn ticket_population(p: WorkloadPlan) -> u64 fails { Fault } {
+    let total = p.shape.records/10
+    if total < 25 || total > 5000 || total%5 != 0 { fail invalid("Invalid ticket population.") }
+    total
+}
+
+priv fn ticket_run(p: WorkloadPlan,customer: u64,start: u64) -> TicketRun fails { Fault } {
+    let total = ticket_population(p)?
+    let _ = workload_ticket(p,customer,total-1,start)?
+    TicketRun { customer,start,total }
+}
+
+priv fn pending_ticket_step(p: WorkloadPlan,run: TicketRun) -> Option<HistoryStep> fails { Fault } {
+    if run.total != ticket_population(p)? || run.bindings.len() > run.total { fail conflict("Wrong history size.") }
+    if run.bindings.len() == run.total {
+        if run.step != 0 || !run.id.is_empty() { fail conflict("Unfinished history command.") }
+        return .None
+    }
+    let ticket = workload_ticket(p,run.customer,run.total-run.bindings.len()-1,run.start)?
+    .Some(workload_history_step(ticket,run.step,run.id)?)
+}
+
+// The separate note does not revise the ticket. Checking the final
+// version alone would accept a history missing the company's evidence.
+priv fn verified_history_binding(ticket: WorkloadTicket,id: str,final_row: Doc,current: Doc,activity: Doc)
+    -> TicketBinding fails { Fault } {
+    let binding = workload_ticket_binding(ticket,current)?
+    let rows = activity.read<Vec<Doc>>("entries")?
+    let page = activity.read<Doc>("page")?
+    if binding.id != id || final_row.ordered() != current.ordered() || rows.len() != 4 ||
+        page.read<u64>("total_count")? != 4 || page.has("next_page_token") {
+        fail conflict("Incomplete ticket history.")
+    }
+    let seen = Set.new<str>()
+    for i in 0..4 {
+        let row = rows[i]
+        let step = 4-i
+        let planned = workload_history_step(ticket,step,id)?
+        let when = stamp(planned.at)
+        let q = planned.call.input
+        let note = step == 2
+        let audience = if note { "visibility" } else { "comment_visibility" }
+        let body = if note { "body_md" } else { "comment_md" }
+        if !seen.insert(service_id_field(row,"id")?) || row.text("tenant_id") != binding.tenant ||
+            row.text("work_item_id") != id || row.text("author_pseudonym_id") != ticket.operator.actor ||
+            row.text("author_kind") != ticket.operator.role.label() || row.text("created_at") != when ||
+            row.text("visibility") != q.require(audience)? || row.text("body_tokenized_md") != q.require(body)? {
+            fail conflict("Unexpected ticket activity.")
+        }
+        if note {
+            if row.text("entry_type") != "comment" || row.has("from_lifecycle_state") || row.has("to_lifecycle_state") {
+                fail conflict("Expected the company note.")
+            }
+        } else {
+            let previous = match step {
+                1 => WorkStatus.Open
+                3 => WorkStatus.Acknowledged
+                _ => if ticket.closed { WorkStatus.Resolved } else { WorkStatus.InProgress }
+            }
+            if row.text("entry_type") != "status_change" || row.read<WorkStatus>("from_lifecycle_state")? != previous ||
+                row.read<WorkStatus>("to_lifecycle_state")? != q.read<WorkStatus>("target_lifecycle_state")? {
+                fail conflict("Unexpected ticket transition.")
+            }
+        }
+    }
+    binding
+}
+
+/// Run one historical write. Across companies, select the earliest
+/// pending step first. On uncertainty retry before advancing the clock.
+priv fn seed_ticket_step(path: str,secret: str,p: WorkloadPlan,mut run: TicketRun) -> bool
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sim.ClockCtrl } fails { Fault } {
+    let .Some(next) = pending_ticket_step(p,run)? else { return false }
+    let now = std.sys.Clock.wall().ns
+    let at = next.at*1000000000
+    if now < 0 || now.to_u64() > at { fail conflict("The history command is in the past.") }
+    if now.to_u64() < at { std.sim.ClockCtrl.advance(at-now.to_u64()) }
+    if std.sys.Clock.wall().ns != at.to_i64() { fail conflict("Unexpected fixture clock.") }
+    let when = stamp(next.at)
+    let call = next.call
+    let reply = run_command(path,secret,call.who,call.op,call.input)?
+    if run.step == 2 {
+        let entry = reply.read<Doc>("entry")?
+        if entry.text("work_item_id") != run.id || entry.text("created_at") != when {
+            fail conflict("Unexpected company note.")
+        }
+    } else {
+        let row = reply.read<Doc>("work_item")?
+        let id = service_id_field(row,"id")?
+        if row.text("tenant_id") != call.who.tenant || row.text("updated_at") != when ||
+            (run.step != 0 && run.id != id) { fail conflict("Unexpected historical ticket.") }
+        if run.step == 0 { run.id = id }
+        if run.step == 4 {
+            let ticket = workload_ticket(p,run.customer,run.total-run.bindings.len()-1,run.start)?
+            let detail = run_command(path,secret,call.who,.GetWorkItem,field("id_or_display_key",run.id))?
+            let activity = run_command(path,secret,call.who,.ListTimelineEntries,field("work_item_id",run.id))?
+            let binding = verified_history_binding(ticket,run.id,row,detail.read<Doc>("work_item")?,activity)?
+            run.bindings.push(binding)
+            run.step = 0
+            run.id = ""
+            return true
+        }
+    }
+    run.step += 1
+    true
+}
+
+priv struct TicketIntent {
+    priv slot: WorkloadSlot
+    priv call: WorkloadCall
+    priv prior: Option<TicketBinding>
+    priv page: Vec<TicketBinding>
+}
+
+priv fn prepared_ticket(run: TicketRun,rank: u64) -> TicketBinding fails { Fault } {
+    if rank >= run.total || run.bindings.len() != run.total { fail conflict("Unprepared history rank.") }
+    let item = run.bindings[run.total-rank-1]
+    if item.index != rank || item.start != run.start || item.tenant != workload_tenant(run.customer) {
+        fail conflict("Wrong history binding.")
+    }
+    item.clone()
+}
+
+// A response can be checked after a later edit. Both revisions must
+// belong to the same prepared ticket, even on a delayed page read.
+priv fn ticket_snapshot_matches(current: TicketBinding,frozen: TicketBinding) -> bool {
+    if current.version == frozen.version { return current == frozen }
+    current.version > frozen.version && current.start == frozen.start && current.id == frozen.id &&
+        current.fixed == frozen.fixed && current.updated >= frozen.updated
+}
+
+/// Retain this intent across attempts. Rebuilding it after an edit would
+/// bind the same offer to a different revision and priority.
+priv fn ticket_intent(p: WorkloadPlan,slot: WorkloadSlot,run: TicketRun) -> TicketIntent fails { Fault } {
+    if slot.customer != run.customer || pending_ticket_step(p,run)?.is_some() {
+        fail conflict("Prepare the scheduled company's history first.")
+    }
+    let prior: Option<TicketBinding> = if slot.target is .Ticket(rank) { .Some(prepared_ticket(run,rank)?) } else { .None }
+    let call = workload_ticket_call(p,slot,prior)?
+    let page: Vec<TicketBinding> = []
+    if call.op == .ListWorkItems {
+        let window = workload_ticket_page(p,slot)?
+        for i in 0..window.count { page.push(prepared_ticket(run,window.first+i)?) }
+    }
+    TicketIntent { slot,call,prior,page }
+}
+
+priv fn ticket_position_matches(reply: Doc,observed: Doc) -> bool fails { Fault } {
+    let cursor = reply.read<Doc>("consistency")?
+    let current = observed.read<Doc>("consistency")?
+    let seal = reply.read<Doc>("audit_seal")?
+    let seq = cursor.read<u64>("jetstream_seq")?
+    let epoch = cursor.require("store_epoch_id")?
+    seq > 0 && seq == seal.read<u64>("tenant_seq")? && digest_text(seal.require("entry_hash_sha256")?) &&
+        digest_text(epoch) && epoch == current.require("store_epoch_id")? && seq <= current.read<u64>("jetstream_seq")?
+}
+
+// The search is a substring match. A later desk number can start with
+// these digits, so count exact titles only within a complete bounded page.
+priv fn ticket_creation_proof(reply: Doc,listing: Doc) -> TrialProof fails { Fault } {
+    if !ticket_position_matches(reply,listing)? { return .Incorrect }
+    let row = reply.read<Doc>("work_item")?
+    let page = listing.read<Doc>("page")?
+    let rows = listing.read<Vec<Doc>>("work_items")?
+    if page.has("next_page_token") { return .Unresolved }
+    if rows.len() > 25 || page.read<u64>("total_count")? != rows.len() { return .Incorrect }
+    let found = false
+    let changed = false
+    for item in rows {
+        if item.require("title")? != row.require("title")? { continue }
+        if found || item.require("id")? != row.require("id")? { return .Incorrect }
+        changed = item.read<u64>("version")? > 1
+        if !changed && item.ordered() != row.ordered() { return .Incorrect }
+        found = true
+    }
+    if changed { return .Unresolved }
+    if found { .Verified(1) } else { .Incorrect }
+}
+
+/// Check the scheduled reply, then confirm each mutation from a fresh
+/// command. Only a confirmed edit replaces a prior-history binding.
+priv fn accept_ticket_reply(path: str,secret: str,p: WorkloadPlan,mut run: TicketRun,intent: TicketIntent,reply: Doc)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let slot = intent.slot
+    if slot.customer != run.customer || run.start > 9223372036 || pending_ticket_step(p,run)?.is_some() { return .Incorrect }
+    let call = workload_ticket_call(p,slot,intent.prior) ?? return .Incorrect
+    if call.who != intent.call.who || call.op != intent.call.op || call.input.ordered() != intent.call.input.ordered() ||
+        call.op.route().writes() != reply.has("audit_seal") { return .Incorrect }
+    if call.op == .ListWorkItems {
+        if !workload_ticket_page_ok(p,slot,intent.page,reply) { return .Incorrect }
+        for prior in intent.page {
+            if !ticket_snapshot_matches(prepared_ticket(run,prior.index)?,prior) { return .Incorrect }
+        }
+        return .Verified(0)
+    }
+    let row = reply.read<Doc>("work_item") ?? return .Incorrect
+    let earliest = run.start+slot.due_us/1000000
+    if call.op == .CreateWorkItem {
+        let _ = workload_ticket_created(p,slot,reply) ?? return .Incorrect
+        let at = row.time("created_at") ?? return .Incorrect
+        if at < earliest || at > wall_seconds() { return .Incorrect }
+        let query = call.input.only("tenant_id")
+        query.set("search_query",call.input.require("title")?)
+        query.set("requester_pseudonym_id",call.who.actor)
+        query.put("page",field("page_size",25u64))
+        let listing = run_command(path,secret,call.who,.ListWorkItems,query)?
+        return ticket_creation_proof(reply,listing) ?? .Incorrect
+    }
+    let .Some(prior) = intent.prior else { return .Incorrect }
+    let expected = workload_ticket_result(p,slot,prior,reply) ?? return .Incorrect
+    let bound = prepared_ticket(run,prior.index)?
+    if !ticket_snapshot_matches(bound,prior) { return .Incorrect }
+    if call.op == .GetWorkItem { return .Verified(0) }
+    if expected.updated < earliest || expected.updated > wall_seconds() { return .Incorrect }
+    if bound != prior && bound != expected { return .Unresolved }
+    let check = field("id_or_display_key",prior.id)
+    let latest = run_command(path,secret,call.who,.GetWorkItem,check)?
+    if !(ticket_position_matches(reply,latest) ?? false) { return .Incorrect }
+    let saved = latest.read<Doc>("work_item") ?? return .Incorrect
+    if saved.num("version") > expected.version { return .Unresolved }
+    if saved.ordered() != row.ordered() { return .Incorrect }
+    run.bindings[run.total-prior.index-1] = expected
+    .Verified(1)
+}

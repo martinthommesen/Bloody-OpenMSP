@@ -1,0 +1,229 @@
+namespace openmsp
+
+// Release the short test sequence before the first real measurement.
+// Its wall clock and latency are not evidence of sustained capacity.
+priv fn released_origin(last: WorkloadSlot) -> u64 fails { Fault } {
+    let now = std.perf.now_ns()
+    if last.due_us > now/1000 { fail conflict("Insufficient elapsed time for the fixture.") }
+    now-last.due_us*1000
+}
+
+test "only the dispatched roster offer can claim its saved reply even at the same reviewed revision" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/trial/roster.db"
+        let p = workload_plan(.Medium,.Concentrated,1,214)?
+        let a = workload_slot(p,.Interactive,188) ?? fail missing("first edit")
+        let b = workload_slot(p,.Interactive,225) ?? fail missing("second edit")
+        assert a.customer == 15 && a.customer == b.customer && a.target == .Team(36) && a.target == b.target
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,15,wall_seconds())?
+        let team = install_workload_team(path,STORE_TEST_KEY,p,15,36)?
+        let first = prepare_team_member(path,STORE_TEST_KEY,p,a,team)?
+        let early = prepare_team_member(path,STORE_TEST_KEY,p,b,team)?
+        assert first.before.ordered() == early.before.ordered() && first.call.who == early.call.who
+        assert first.call.input.require("idempotency_key")? != early.call.input.require("idempotency_key")?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let origin = released_origin(b)?
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,a,first.call,std.u64.MAX)) is .Err(e) && e.status == 409
+        let wrong = first.call.clone()
+        wrong.who.actor = "other-admin"
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,a,wrong,origin)) is .Err(e) && e.status == 403
+        wrong = first.call.clone()
+        wrong.input.set("tenant_id","tenant-016")
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,a,wrong,origin)) is .Err(e) && e.status == 403
+        wrong = first.call.clone()
+        wrong.op = .UpsertTeam
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,a,wrong,origin)) is .Err(e) && e.status == 400
+        let mistimed = a
+        mistimed.due_us += 1
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,mistimed,first.call,origin)) is .Err(e) && e.status == 400
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+
+        let started = std.perf.now_ns()
+        let original = dispatch_offer(path,STORE_TEST_KEY,p,a,first.call,origin)?
+        let finished = std.perf.now_ns()
+        assert original.attempt.start_us >= (started-origin)/1000 && original.attempt.end_us <= (finished-origin)/1000
+        assert original.attempt.start_us >= a.due_us && original.attempt.start_us <= original.attempt.end_us
+        assert original.attempt.admission == .Admitted && original.attempt.result == .Reply
+        let saved = checked_offer_reply(original,a,first.call)?
+        let after = inspect_store(path,STORE_TEST_KEY,"")?
+        assert after.receipts == before.receipts+1 && after.journal_entries == before.journal_entries+1
+        let retry = dispatch_offer(path,STORE_TEST_KEY,p,a,first.call,origin)?
+        let replay = checked_offer_reply(retry,a,first.call)?
+        assert replay.ordered() == saved.ordered() && retry.attempt.start_us >= original.attempt.end_us
+        assert confirm_team_member(path,STORE_TEST_KEY,first,replay)? == .Verified(1)
+        let refused = dispatch_offer(path,STORE_TEST_KEY,p,b,early.call,origin)?
+        assert refused.attempt.result == .Refused && refused.answer is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(refused,b,early.call)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(retry,b,early.call)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(retry,b,first.call)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(retry,a,early.call)) is .Err(e) && e.status == 409
+        let mixed = refused.clone()
+        mixed.answer = retry.answer.clone()
+        mixed.attempt = retry.attempt
+        assert (try checked_offer_reply(mixed,b,early.call)) is .Err(e) && e.status == 409
+        assert inspect_store(path,STORE_TEST_KEY,"")? == after
+        let inverse = prepare_team_member(path,STORE_TEST_KEY,p,b,team)?
+        let corrected = dispatch_offer(path,STORE_TEST_KEY,p,b,inverse.call,origin)?
+        let restored = checked_offer_reply(corrected,b,inverse.call)?
+        assert (try checked_offer_reply(corrected,b,early.call)) is .Err(e) && e.status == 409
+        assert confirm_team_member(path,STORE_TEST_KEY,inverse,restored)? == .Verified(1)
+    }
+}
+
+test "two ticket offers for the same priority change cannot share one committed edit" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(56)
+        std.sim.ClockCtrl.set_wall_base(((HISTORY_START-90*86400)*1000000000).to_i64())
+        let path = "/trial/tickets.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        p.shape.records = 300
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,HISTORY_START)?
+        let run = ticket_run(p,0,HISTORY_START)?
+        for _ in 0..150 { assert seed_ticket_step(path,STORE_TEST_KEY,p,mut run)? }
+        std.sim.ClockCtrl.advance((HISTORY_START+60-wall_seconds())*1000000000)
+        let first = ticket_intent(p,ticket_run_offer(p,26)?,run)?
+        let later = ticket_intent(p,ticket_run_offer(p,55)?,run)?
+        assert first.slot.target == .Ticket(5) && first.prior == later.prior && first.call.who == later.call.who
+        let first_body = first.call.input.clone()
+        let later_body = later.call.input.clone()
+        assert first_body.require("idempotency_key")? == "work-42-26" && later_body.require("idempotency_key")? == "work-42-55"
+        first_body.remove("idempotency_key")
+        later_body.remove("idempotency_key")
+        assert first_body.ordered() == later_body.ordered()
+        let origin = released_origin(later.slot)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let edit = dispatch_offer(path,STORE_TEST_KEY,p,first.slot,first.call,origin)?
+        let reply = checked_offer_reply(edit,first.slot,first.call)?
+        let proof = accept_ticket_reply(path,STORE_TEST_KEY,p,mut run,first,reply)?
+        assert proof == .Verified(1)
+        let accepted = run.bindings.clone()
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        assert saved.receipts == before.receipts+1 && saved.journal_entries == before.journal_entries+1
+        assert (try checked_offer_reply(edit,later.slot,later.call)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(edit,first.slot,later.call)) is .Err(e) && e.status == 409
+        let stale = dispatch_offer(path,STORE_TEST_KEY,p,later.slot,later.call,origin)?
+        assert stale.attempt.result == .Refused
+        assert (try checked_offer_reply(stale,later.slot,later.call)) is .Err(e) && e.status == 409
+        assert run.bindings == accepted && inspect_store(path,STORE_TEST_KEY,"")? == saved
+    }
+}
+
+test "a second delivery lease cannot confirm a refused report for the first lease" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(61)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/trial/worker.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,wall_seconds())?
+        let route = install_workload_delivery(path,STORE_TEST_KEY,p,0)?
+        let alarm = workload_slot(p,.Integration,0) ?? fail missing("alarm")
+        let first = workload_slot(p,.Worker,12) ?? fail missing("first poll")
+        let second = workload_slot(p,.Worker,13) ?? fail missing("next poll")
+        let origin = released_origin(second)?
+        let ingest = scheduled_delivery(p,route,.Integration,0)?
+        let raised = dispatch_offer(path,STORE_TEST_KEY,p,alarm,ingest,origin)?
+        assert workload_delivery_outcome(ingest,checked_offer_reply(raised,alarm,ingest)?)? is .Enqueued(_)
+        let poll = scheduled_delivery(p,route,.Worker,12)?
+        let claim = dispatch_offer(path,STORE_TEST_KEY,p,first,poll,origin)?
+        let leased = checked_offer_reply(claim,first,poll)?
+        let id = leased.child("delivery").require("id")?
+        assert workload_delivery_outcome(poll,leased)? == .Claimed(id.clone(),1)
+        let failure = workload_delivery_finish(poll,leased,false)? ?? fail missing("failure")
+        let changed = workload_delivery_finish(poll,leased,true)? ?? fail missing("changed status")
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,first,failure,origin)) is .Err(e) && e.status == 400
+        let failed = dispatch_worker_report(path,STORE_TEST_KEY,p,first,claim,failure,origin)?
+        let deferred = checked_offer_reply(failed,first,failure)?
+        assert workload_delivery_outcome(failure,deferred)? == .Retry
+        let pending = inspect_store(path,STORE_TEST_KEY,"")?
+        let refused = dispatch_worker_report(path,STORE_TEST_KEY,p,first,claim,changed,origin)?
+        assert refused.attempt.result == .Refused && refused.answer is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(refused,first,changed)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(failed,first,changed)) is .Err(e) && e.status == 409
+        assert inspect_store(path,STORE_TEST_KEY,"")? == pending
+        let next = scheduled_delivery(p,route,.Worker,13)?
+        let replacement = dispatch_offer(path,STORE_TEST_KEY,p,second,next,origin)?
+        let renewed = checked_offer_reply(replacement,second,next)?
+        assert workload_delivery_outcome(next,renewed)? == .Claimed(id.clone(),2)
+        let success = workload_delivery_finish(next,renewed,true)? ?? fail missing("success")
+        let sending = inspect_store(path,STORE_TEST_KEY,"")?
+        assert (try dispatch_worker_report(path,STORE_TEST_KEY,p,first,claim,success,origin)) is .Err(e) && e.status == 409
+        assert (try dispatch_worker_report(path,STORE_TEST_KEY,p,second,claim,success,origin)) is .Err(e) && e.status == 409
+        assert (try dispatch_worker_report(path,STORE_TEST_KEY,p,second,replacement,changed,origin)) is .Err(e) && e.status == 409
+        assert inspect_store(path,STORE_TEST_KEY,"")? == sending
+        let closed = dispatch_worker_report(path,STORE_TEST_KEY,p,second,replacement,success,origin)?
+        let delivered = checked_offer_reply(closed,second,success)?
+        assert workload_delivery_outcome(success,delivered)? == .Delivered
+        assert (try checked_offer_reply(closed,first,changed)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(closed,second,changed)) is .Err(e) && e.status == 409
+        assert (try checked_offer_reply(closed,second,next)) is .Err(e) && e.status == 409
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        let replay = dispatch_worker_report(path,STORE_TEST_KEY,p,second,replacement,success,origin)?
+        assert checked_offer_reply(replay,second,success)?.ordered() == delivered.ordered()
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { delivered:1 }
+        assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+    }
+}
+
+test "dispatch checks the named customer on directory reads without bypassing live shift and approval rules" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/trial/authority.db"
+        let p = workload_plan(.Medium,.Distributed,1,953)?
+        let tenant = workload_slot(p,.Interactive,1649) ?? fail missing("tenant")
+        let listing = workload_slot(p,.Interactive,672) ?? fail missing("directory")
+        let detail = authority_read(p,tenant.index,.GetTenant)?
+        let list = authority_read(p,listing.index,.ListAuthorizedTenants)?
+        let origin = released_origin(tenant)?
+        let absent = dispatch_offer(path,STORE_TEST_KEY,p,tenant,detail,origin)?
+        assert absent.answer is .Err(e) && e.status == 503 && absent.attempt.result == .Failed
+        assert (try checked_offer_reply(absent,tenant,detail)) is .Err(e) && e.status == 503
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,wall_seconds()+1)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let other = detail.clone()
+        other.input.set("tenant_id",workload_tenant(1))
+        assert (try dispatch_offer(path,STORE_TEST_KEY,p,tenant,other,origin)) is .Err(e) && e.status == 403
+        let denied_read = dispatch_offer(path,STORE_TEST_KEY,p,tenant,detail,origin)?
+        assert denied_read.attempt.result == .Refused
+        assert (try checked_offer_reply(denied_read,tenant,detail)) is .Err(e) && e.status == 403
+        std.sim.ClockCtrl.advance(1000000000)
+        let allowed = dispatch_offer(path,STORE_TEST_KEY,p,tenant,detail,origin)?
+        assert checked_offer_reply(allowed,tenant,detail)?.child("tenant").require("id")? == workload_tenant(0)
+        let all = dispatch_offer(path,STORE_TEST_KEY,p,listing,list,origin)?
+        let rows = checked_offer_reply(all,listing,list)?.read<Vec<Doc>>("tenants")?
+        assert rows.len() == 1 && rows[0].require("id")? == workload_tenant(0)
+        assert before == inspect_store(path,STORE_TEST_KEY,"")?
+        let slots = approval_slots(p)?
+        let vote = slots[0]
+        if vote.customer != 0 { install_workload_company(path,STORE_TEST_KEY,p,vote.customer,wall_seconds())? }
+        let request = install_workload_approval(path,STORE_TEST_KEY,p,vote)?
+        let decision = workload_approval_call(p,vote,request)?
+        let accepted = dispatch_offer(path,STORE_TEST_KEY,p,vote,decision,origin)?
+        assert workload_approval_result(p,vote,request,checked_offer_reply(accepted,vote,decision)?)?
+    }
+}
+
+priv fn distinct_poll_pair(p: WorkloadPlan,index: u64) -> bool fails { Fault } {
+    let first = workload_slot(p,.Worker,index) ?? return false
+    let next = workload_slot(p,.Worker,index+p.shape.customers) ?? return false
+    let route = WorkloadDelivery { customer:first.customer,subscription:"subscription" }
+    let poll = workload_delivery_call(p,first,route)?
+    let other = workload_delivery_call(p,next,route)?
+    if poll.who != other.who || poll.input.ordered() != other.input.ordered() { return false }
+    let now = first.due_us*1000+1
+    let reply = field("idle",true)
+    let retained = capture_dispatch(first,poll,1,now,now+1,.Ok(reply.clone()))?
+    checked_offer_reply(retained,first,poll)?.ordered() == reply.ordered() &&
+        (try checked_offer_reply(retained,next,other)) is .Err(e) && e.status == 409
+}
+
+test "identical worker calls in successive periods still have distinct scheduled identities" {
+    let p = workload_plan(.Stress,.Concentrated,24,42)?
+    verify.property(.{ name:"DistinctWorkerPolls",seed:20261229,trials:48 }) { mut tape =>
+        distinct_poll_pair(p,tape.pick(workload_offers(p,.Worker)-p.shape.customers)) ?? false
+    }
+}

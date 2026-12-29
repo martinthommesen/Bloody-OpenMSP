@@ -1,0 +1,119 @@
+namespace openmsp
+
+test "a reduced pilot is explicit and cannot claim another tier or accept an oversized schedule" {
+    let pilot = pilot_request(["smoke","distributed","60","41"])?
+    assert pilot.plan.shape.customers == 1 && pilot.plan.shape.records == 500 && pilot.plan.shape.monitors == 5
+    assert pilot.plan.seed == 41 && pilot.seconds == 60
+    let paired = pilot_request(["paired","concentrated","20","41"])?.plan
+    assert paired.shape.customers == 10 && paired.shape.rate == 20 && paired.shape.records == 500
+    assert paired.placement == .Concentrated && paired.shape.monitors == 5
+    assert pilot_request(["small","distributed","60","41"])?.plan.shape.records == 3000
+    let reference = pilot_request(["reference","concentrated","8","42"])?
+    assert reference.plan.shape.customers == 300
+    assert trial_prefix_count(reference.plan,.Inventory,reference.seconds*1000000)? == MAX_TRIAL_SLOTS
+    assert (try pilot_request(["reference","concentrated","9","42"])).is_err()
+    assert (try pilot_request(["reference","concentrated","10","42"])).is_err()
+    assert pilot_request(["stress","distributed","1","42"])?.plan.shape.records == 50000
+    assert (try pilot_request(["stress","distributed","2","42"])).is_err()
+    assert (try pilot_request([])).is_err()
+    assert (try pilot_request(["smoke","concentrated","1","42"])).is_err()
+    assert (try pilot_request(["medium","some","1","42"])).is_err()
+    assert (try pilot_request(["smoke","distributed","0","42"])).is_err()
+    assert (try pilot_request(["large","distributed","1","42"])).is_err()
+    assert (try pilot_request(["small","distributed","1","18446744073709551616"])).is_err()
+    assert (try pilot_request(["stress","distributed","5","42"])).is_err()
+    provide { std.sys.Host,std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Stdio.Capture } {
+            assert mixed_pilot(["small"]) == 1
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            assert !std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+test "a mixed pilot resolves the scheduled business family for all interactive and background commands" {
+    let p = pilot_request(["smoke","distributed","120","41"])?.plan
+    let seen = Set.new<Operation>()
+    let inspected = 0u64
+    for lane in WorkloadLane.values() {
+        for i in 0..std.num.min(400u64,workload_offers(p,lane)) {
+            let slot = workload_slot(p,lane,i) ?? fail missing("pilot offer")
+            let kind = pilot_action(p,slot)?
+            if slot.operation is .Some(op) {
+                assert kind != .Inspect
+                let _ = seen.insert(op)
+            } else {
+                assert kind == .Inspect && slot.lane == .Inventory
+                inspected += 1
+            }
+            let wrong = slot
+            wrong.customer = 1
+            assert (try pilot_action(p,wrong)).is_err()
+        }
+    }
+    assert inspected == 392
+    let expected: Vec<Operation> = [
+        Operation.GetTenant,.GetSupportAccess,.GetWorkItem,.ListAuthorizedTenants,.ListWorkItems,
+        .ListSwarmChildren,.GetServiceSubgraph,.GetBlastRadius,.RecordEntitlementUsage,.BroadcastSwarmUpdate,
+        .GetAsset,.GetNode,.GetMonitor,.ListAssets,.ListNodes,.GetPerformanceHistory,.CreateWorkItem,.UpdateWorkItem,
+        .SetTeamMember,.DecideApprovalRequest,.IngestAssertions,.RecordMonitorFrame,.IngestAlarm,.ClaimDelivery,
+        .ExportTenantUsageStatements,.ImportAssetPurchase
+    ]
+    assert seen.len() == expected.len()
+    for op in expected { assert seen.contains(op) }
+}
+
+test "a worker offer keeps both command durations and a failed report cannot earn a delivered outcome" {
+    let p = workload_plan(.Small,.Distributed,1,41)?
+    let slot = workload_slot(p,.Worker,0) ?? fail missing("worker")
+    let start = slot.due_us+10
+    let claim = TrialAttempt { start_us:start,end_us:start+75,admission:.Admitted,result:.Reply }
+    let report = TrialAttempt { start_us:start+110,end_us:start+160,admission:.Admitted,result:.Reply }
+    let done = worker_interval(claim,report)?
+    assert done.start_us == claim.start_us && done.end_us == report.end_us && done.result == .Reply
+    assert trial_status(slot,169,[done],.Verified(1))? == .Late
+    assert trial_status(slot,170,[done],.Verified(1))? == .OnTime
+    assert (try worker_interval(report,claim)).is_err()
+    report.result = .Refused
+    let rejected = worker_interval(claim,report)?
+    assert trial_status(slot,170,[rejected],.Rejected)? == .Rejected
+    assert (try trial_status(slot,170,[rejected],.Verified(1))).is_err()
+}
+
+test "a stopped trial reports every scheduled intent and the cost of verification" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let report = trial_report(p,1)?
+    let first = next_offer(report.cursor) ?? fail missing("first offer")
+    let queue = PilotQueue {}
+    observe_stage(mut queue.preparation,first.due_us,first.due_us+6)?
+    let failed = stopped_preparation(first.due_us,first.due_us+6)?
+    assert failed.stop == .Preparation
+    add_offer_result(mut report,first,failed.attempts,failed.proof)?
+    drop_pending_offers(mut report)?
+    let summary = finish_trial_report(report)?.read<TrialSummary>("summary")?
+    assert summary.slots == 6 && summary.offered == 5 && summary.setup_failures == 1 && summary.failed == 1
+    assert summary.answered == 0 && summary.admitted == 0 && summary.dropped == 4
+    assert summary.missed_inspections == 1 && summary.successful == 0 && summary.offered_us.n == 5
+    observe_stage(mut queue.confirmation,10,14)?
+    observe_stage(mut queue.confirmation,20,31)?
+    assert (try observe_stage(mut queue.confirmation,40,39)).is_err()
+    let timing = pilot_timings([queue])
+    assert timing.child("confirmation").read<u64>("calls")? == 2
+    assert timing.child("confirmation").read<u64>("elapsed_us")? == 15
+    assert timing.child("preparation").read<u64>("elapsed_us")? == 6
+}
+
+test "inspection completion across an hourly cutoff is late even when release was on time" {
+    for offset in [0u64,1u64] {
+        let report = trial_report(workload_plan(.Small,.Distributed,1,42)?,1)?
+        while next_offer(report.cursor) is .Some(s) {
+            if s.operation.is_none() {
+                let finished = inspection_finished(.Inspected(3599999999),3600000000+offset)?
+                add_offer_result(mut report,s,[],finished)?
+            } else { add_offer_result(mut report,s,[],.Dropped)? }
+        }
+        assert finish_trial_report(report)?.read<u64>("late_inspections")? == offset
+    }
+    assert (try inspection_finished(.Incorrect,100)).is_err()
+    assert (try inspection_finished(.Inspected(10),9)).is_err()
+}

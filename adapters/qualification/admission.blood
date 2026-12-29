@@ -1,0 +1,123 @@
+namespace openmsp
+
+@derive(Copy,Eq,Show)
+priv enum OfferPressure { Company, Class, Capacity }
+
+@derive(Copy,Eq,Show)
+priv enum AdmissionDecision { Launch, Backpressure(OfferPressure), Active, Settled }
+
+@derive(Copy,Eq,Show)
+priv enum OfferEnd { Finished, Dropped }
+
+@derive(Eq)
+priv struct AdmissionLane {
+    priv lane: WorkloadLane
+    priv closed: Vec<Option<OfferEnd>>
+}
+
+/// One coordinator owns this state throughout the trial. The active set
+/// holds at most one scheduled identity per occupied worker.
+priv struct WorkloadAdmission {
+    priv plan: WorkloadPlan
+    priv workers: u64
+    priv lanes: Vec<AdmissionLane> = []
+    priv active: Vec<WorkloadSlot> = []
+}
+
+priv fn workload_admission(report: TrialReport,workers: u64) -> WorkloadAdmission fails { Fault } {
+    let p = report.cursor.plan
+    let minimum = if p.shape.customers == 1 { 2u64 } else { 4u64 }
+    if workers < minimum || workers > 128 { fail invalid("Select $minimum to 128 trial workers.") }
+    if report.windows.is_empty() || report.windows.len() > WorkloadLane.values().len() ||
+        report.windows.len() != report.cursor.pending.len() { fail invalid("Start with a fresh trial report.") }
+    let gate = WorkloadAdmission { plan:p,workers }
+    for run in report.windows {
+        let first = report.cursor.pending[gate.lanes.len()]
+        if run.first != 0 || run.count == 0 || run.count > MAX_TRIAL_SLOTS || !run.rows.is_empty() ||
+            workload_slot(p,run.lane,0) != .Some(first) {
+            fail invalid("Start with an unrecorded trial prefix.")
+        }
+        gate.lanes.push(AdmissionLane { lane:run.lane,closed:Vec.filled<Option<OfferEnd>>(run.count,.None) })
+    }
+    gate
+}
+
+// The index selects a bounded replay cell. Check the entire slot before
+// using its company, cohort or timing for any decision.
+priv fn admission_lane(gate: WorkloadAdmission,slot: WorkloadSlot) -> u64 fails { Fault } {
+    for i in 0..gate.lanes.len() {
+        if gate.lanes[i].lane == slot.lane && slot.index < gate.lanes[i].closed.len() &&
+            workload_slot(gate.plan,slot.lane,slot.index) == .Some(slot) { return i }
+    }
+    fail conflict("Expected an exact offer from this trial prefix.")
+}
+
+// Ordinary and hot describe placement within the same foreground pool.
+// A single company with two workers shares its foreground worker with
+// provider operations so the other worker remains available for background work.
+priv fn offer_pool(workers: u64,cohort: WorkloadCohort) -> WorkloadCohort {
+    match cohort {
+        .Hot | .Ordinary => .Ordinary
+        .Provider => if workers == 2 { .Ordinary } else { .Provider }
+        .Quiet | .Background => cohort
+    }
+}
+
+priv fn offer_room(gate: WorkloadAdmission,slot: WorkloadSlot) -> AdmissionDecision {
+    let one = gate.plan.shape.customers == 1
+    let share = std.num.max(gate.workers/8,1)
+    let provider = if gate.workers == 2 { 0u64 } else { share }
+    let quiet = if one { 0u64 } else { share }
+    let background = std.num.max(gate.workers/4,1)
+    let pool = offer_pool(gate.workers,slot.cohort)
+    let limit = match pool {
+        .Hot | .Ordinary => gate.workers-provider-quiet-background
+        .Quiet => quiet
+        .Provider => provider
+        .Background => background
+    }
+    let company = 0u64
+    let used = 0u64
+    for running in gate.active {
+        if running == slot { return .Active }
+        if running.customer == slot.customer { company += 1 }
+        if offer_pool(gate.workers,running.cohort) == pool { used += 1 }
+    }
+    if !one && company >= share { return .Backpressure(.Company) }
+    if gate.active.len() >= gate.workers { return .Backpressure(.Capacity) }
+    if used >= limit { return .Backpressure(.Class) }
+    .Launch
+}
+
+/// Only Launch grants a worker. Keep deferred offers at their original
+/// scheduled time and consider eligible work for other companies.
+priv fn admit_offer(mut gate: WorkloadAdmission,slot: WorkloadSlot,now_us: u64) -> AdmissionDecision fails { Fault } {
+    let lane = admission_lane(gate,slot)?
+    if now_us < slot.due_us { fail conflict("The offer is not due yet.") }
+    if gate.lanes[lane].closed[slot.index].is_some() { return .Settled }
+    let decision = offer_room(gate,slot)
+    if decision == .Launch { gate.active.push(slot) }
+    decision
+}
+
+/// Release only the matching active intent. An unsent offer can be
+/// retired separately. A replay never releases another worker.
+priv fn complete_offer(mut gate: WorkloadAdmission,slot: WorkloadSlot,end: OfferEnd = .Finished)
+    -> bool fails { Fault } {
+    let lane = admission_lane(gate,slot)?
+    if gate.lanes[lane].closed[slot.index] is .Some(prior) {
+        if prior != end { fail conflict("The recorded offer disposition differs.") }
+        return false
+    }
+    match end {
+        .Finished => {
+            let index = for i in 0..gate.active.len() {
+                if gate.active[i] == slot { break i }
+            } else { fail conflict("No worker holds this offer.") }
+            let _ = gate.active.swap_remove(index) ?? fail conflict("No worker holds this offer.")
+        }
+        .Dropped => { if gate.active.contains(slot) { fail conflict("An active offer cannot be dropped.") } }
+    }
+    gate.lanes[lane].closed[slot.index] = .Some(end)
+    true
+}

@@ -1,0 +1,148 @@
+namespace openmsp
+
+priv fn scheduled_site_offer(p: WorkloadPlan,lane: WorkloadLane,index: u64) -> WorkloadSlot fails { Fault } {
+    workload_slot(p,lane,index) ?? fail missing("site offer")
+}
+
+priv fn execute_site_offer(path: str,c: WorkloadCall) -> Doc
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    run_command(path,STORE_TEST_KEY,c.who,c.op,c.input)?
+}
+
+test "scheduled inventory reads use the registered site, imported serials and asserted services" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("site-workload")?
+        defer dir.close_quiet()
+        let path = dir.join("inventory.db")?
+        initialize_store(path,STORE_TEST_KEY)?
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let p = workload_plan(.Small,.Distributed,2,42)?
+            install_workload_company(path,STORE_TEST_KEY,p,0,1800000000)?
+            let b = install_workload_site(path,STORE_TEST_KEY,p,0,0)?
+            let id = b.site_row.require("id")?
+            assert b.site_row.text("tenant_id") == "tenant-000" && b.site_row.text("code") == "site-0"
+            let before = std.sys.Fs.read(path)?
+            let again = install_workload_site(path,STORE_TEST_KEY,p,0,0)?
+            assert again.site_row.ordered() == b.site_row.ordered() && again.asset_ids == b.asset_ids
+            assert again.connector_id == b.connector_id && again.connector_version == b.connector_version
+            for index in [203u64,10,131,7,504,318,12086,6336] {
+                let slot = scheduled_site_offer(p,.Interactive,index)?
+                let call = workload_site_call(p,slot,b)?
+                let output = execute_site_offer(path,call)?
+                match call.op {
+                    .GetAsset => {
+                        let unit = output.child("asset")
+                        assert unit.text("site_id") == id && unit.text("serial") == "SN-tenant-000-16"
+                        assert unit.text("manufacturer") == "Coast Electric" && unit.text("id") == call.input.require("asset_id")?
+                    }
+                    .ListAssets => {
+                        let rows = output.read<Vec<Doc>>("assets")?
+                        assert rows.len() == 20 && output.child("page").num("total_count") == 20
+                        for row in rows { assert row.text("site_id") == id && row.text("tenant_id") == "tenant-000" }
+                    }
+                    .GetNode => {
+                        let node = output.child("node")
+                        assert node.text("sid_uri") == "urn:openmsp:tenant-000:ci:56"
+                        assert node.child("properties").text("site_code") == "site-0" && !node.read<bool>("is_stale")?
+                    }
+                    .ListNodes => {
+                        assert output.items("nodes").len() == 20 && output.child("page").num("total_count") == 80
+                        assert output.child("page").text("next_page_token") == "20"
+                    }
+                    .GetServiceSubgraph => {
+                        let nodes = output.read<Vec<Doc>>("nodes")?
+                        let root = call.input.require("root_sid_uri")?
+                        let position = nodes.find_index { n => n.text("sid_uri") == root }
+                        assert position.is_some()
+                        assert !output.items("edges").is_empty()
+                    }
+                    .GetBlastRadius => {
+                        assert output.strings("matched_target_sid_uris") == call.input.strings("target_sid_uris")
+                        assert !output.read<bool>("target_is_stale")? && !output.items("subgraph_nodes").is_empty()
+                        assert output.child("redacted_summary").read<u64>("unresolved_target_count")? == 0
+                    }
+                    _ => fail invalid("unexpected site read")
+                }
+            }
+            let unchanged = scheduled_site_offer(p,.Inventory,0)?
+            assert unchanged.operation.is_none() && (try workload_site_call(p,unchanged,b)).is_err()
+            assert (try install_workload_site(path,STORE_TEST_KEY,p,0,30)).is_err()
+            assert std.sys.Fs.read(path)? == before
+            std.sim.ClockCtrl.advance(1000000000)
+            check_inventory_refresh(path,p,b)?
+            check_scheduled_purchase(path,p,b)?
+        }
+    }
+}
+
+priv fn check_inventory_refresh(path: str,p: WorkloadPlan,b: WorkloadSite)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let slot = scheduled_site_offer(p,.Inventory,58)?
+    let job = workload_site_call(p,slot,b)?
+    assert job.who.role == .Worker && job.op == .IngestAssertions && job.input.items("assertions").len() == 1
+    let bad = job.clone()
+    bad.input.number("connector_binding_version",0)
+    let before = std.sys.Fs.read(path)?
+    assert (try execute_site_offer(path,bad)) is .Err(e) && e.status == 409
+    assert std.sys.Fs.read(path)? == before
+    let accepted = execute_site_offer(path,job)?
+    assert accepted.num("accepted_count") == 1
+    assert execute_site_offer(path,job)?.ordered() == accepted.ordered()
+    let q = field("sid_uri","urn:openmsp:tenant-000:ci:38")
+    let operator = workload_principal(p,0,.Operator)?
+    let node = run_command(path,STORE_TEST_KEY,operator,.GetNode,q)?.child("node")
+    assert node.child("properties").text("maintenance_group") == "refresh-0"
+}
+
+priv fn check_scheduled_purchase(path: str,p: WorkloadPlan,b: WorkloadSite)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let offer = scheduled_site_offer(p,.Import,0)?
+    assert (try workload_site_call(p,offer,b)).is_err()
+    let before = std.sys.Fs.read(path)?
+    let purchase = prepare_workload_purchase(path,STORE_TEST_KEY,p,offer,b)?
+    assert purchase.who.role == .Admin && purchase.op == .ImportAssetPurchase
+    let altered = purchase.clone()
+    altered.input.set("review_token","invalid")
+    assert (try execute_site_offer(path,altered)) is .Err(e) && e.status == 409
+    assert std.sys.Fs.read(path)? == before
+    let saved = execute_site_offer(path,purchase)?
+    assert saved.items("assets").len() == 20 && saved.child("purchase").text("site_id") == b.site_row.require("id")?
+    assert execute_site_offer(path,purchase)?.ordered() == saved.ordered()
+    let next = prepare_workload_purchase(path,STORE_TEST_KEY,p,scheduled_site_offer(p,.Import,1)?,b)?
+    for key in ["purchase_ref","idempotency_key","review_token"] {
+        assert next.input.require(key)? != purchase.input.require(key)?
+    }
+    let page = workload_site_call(p,scheduled_site_offer(p,.Interactive,10)?,b)?
+    assert execute_site_offer(path,page)?.child("page").num("total_count") == 40
+}
+
+test "equipment indices survive reordered receipts and reject missing, repeated or foreign units" {
+    let plan = workload_plan(.Medium,.Distributed,1,42)?
+    let site = inventory_site(plan,1,1) ?? fail missing("cold store")
+    let t = inventory_trial(site)
+    let row = scoped_call(mut t,"RegisterSite",inventory_site_registration(site))?.child("site")
+    let id = row.require("id")?
+    let q = inventory_site_purchase(site,id)?
+    let _ = review_stock(mut t,mut q)?
+    let result = scoped_call(mut t,"ImportAssetPurchase",q)?
+    let purchase = result.child("purchase").require("id")?
+    let units = result.read<Vec<Doc>>("assets")?
+    units.reverse()
+    let ids = workload_asset_ids(site,id,purchase,units)?
+    assert ids.len() == 20
+    for i in 0..20 {
+        let asset = t.get("asset",ids[i])?
+        assert asset.text("serial") == "SN-tenant-001-${20+i}"
+    }
+    let before = std.json.encode(t.data)
+    for (name,value) in [("id",ids[0].clone()),("tenant_id","tenant-000"),("site_id","different"),
+        ("purchase_id","another"),("manufacturer","other"),("serial","SN-tenant-001-20")] {
+        let changed = units.clone()
+        let at = changed.find_index { u => u.text("serial") == "SN-tenant-001-21" } ?? fail missing("second unit")
+        changed[at].set(name,value)
+        assert (try workload_asset_ids(site,id,purchase,changed)).is_err()
+    }
+    let _ = units.pop()?
+    assert (try workload_asset_ids(site,id,purchase,units)).is_err() && std.json.encode(t.data) == before
+}

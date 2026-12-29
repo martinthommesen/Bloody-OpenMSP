@@ -1,0 +1,159 @@
+namespace openmsp
+
+priv struct SurveyRequest {
+    priv tier: str
+    priv plan: WorkloadPlan
+    priv first: u64
+    priv count: u64
+}
+
+priv fn survey_request(args: Vec<str>) -> SurveyRequest fails { Fault } {
+    if args.len() != 1 && args.len() != 3 { fail invalid("Supply a tier, optionally followed by first customer and count.") }
+    let size = match args[0] {
+        "small" => WorkloadSize.Small
+        "medium" => WorkloadSize.Medium
+        "reference" => WorkloadSize.Reference
+        "stress" => WorkloadSize.Stress
+        _ => fail invalid("Use small, medium, reference or stress.")
+    }
+    let plan = workload_plan(size,.Distributed,1,42)?
+    let first = 0u64
+    let count = plan.shape.customers
+    if args.len() == 3 {
+        first = std.num.parse_u64(args[1]) ?? fail invalid("The first customer must be a nonnegative integer.")
+        count = std.num.parse_u64(args[2]) ?? fail invalid("The customer count must be a positive integer.")
+        if count == 0 || first >= plan.shape.customers || count > plan.shape.customers-first {
+            fail invalid("The customer range is outside this tier.")
+        }
+    }
+    SurveyRequest { tier:args[0].clone(),plan,first,count }
+}
+
+@derive(std.Json)
+priv struct SurveyOwner {
+    priv tenant: str
+    priv sites: u64
+    priv assets: u64 = 0
+    priv nodes: u64 = 0
+    priv edges: u64 = 0
+    priv remote_edges: u64 = 0
+    priv content_id: str = ""
+}
+
+@derive(std.Json)
+priv struct InventorySurvey {
+    priv tier: str
+    priv first: u64
+    priv owners: Vec<SurveyOwner> = []
+    priv assets: u64 = 0
+    priv nodes: u64 = 0
+    priv edges: u64 = 0
+    priv remote_edges: u64 = 0
+    priv content_id: str = ""
+}
+
+// A source site has 80 nodes. All 400 eligible destinations are in its
+// five-site region, so the ordered endpoint pair fits in 0..32000.
+// The source layer fixes the sole valid relationship for this fixture.
+priv fn survey_link(site: InventorySite,edge: InventoryEdge,mut seen: Set<u64>) -> u64 fails { Fault } {
+    if edge.tenant != site.tenant || edge.source/80 != site.number || edge.target/400 != site.number/5 {
+        fail conflict("Inventory link left its source site or destination region.")
+    }
+    let from = edge.source%80
+    let to = edge.target%80
+    let valid = if from < 40 { to >= 40 && to < 64 }
+        else if from < 64 { to < 40 }
+        else if from < 76 { to >= 40 && to < 64 }
+        else { to >= 40 && to < 76 }
+    if !valid || (from < 64 && !(edge.relation is .DependsOn)) || (from >= 64 && !(edge.relation is .RealizedBy)) {
+        fail conflict("Inventory link has the wrong relationship or layer.")
+    }
+    let key = from*400+edge.target%400
+    if !seen.insert(key) { fail conflict("Repeated inventory dependency.") }
+    key
+}
+
+priv fn inspect_inventory_site(site: InventorySite) -> SurveyOwner fails { Fault } {
+    let result = SurveyOwner { tenant:site.tenant.clone(),sites:1 }
+    let parts: Vec<str> = ["inventory-survey/1",inventory_site_registration(site).ordered()]
+    for i in 0..20 {
+        let asset = inventory_asset(site,i) ?? fail missing("inventory asset")
+        let index = site.number*20+i
+        if asset.tenant != site.tenant || asset.index != index || asset.unit.serial != "SN-${site.tenant}-$index" ||
+            asset.unit.asset_tag != "EQ-${site.tenant}-$index" || asset.ci_uri != inventory_uri(site.tenant,site.number*80+i) {
+            fail conflict("Inventory unit has the wrong company, serial, tag or resource.")
+        }
+        parts.push(encode_parts([asset.unit.serial,asset.unit.asset_tag,asset.ci_uri,
+            asset.manufacturer,asset.model,asset.sku,"${asset.unit_amount_minor}"]))
+        result.assets += 1
+    }
+    for i in 0..80 {
+        let node = inventory_node(site,i) ?? fail missing("inventory node")
+        let index = site.number*80+i
+        if node.tenant != site.tenant || node.index != index || node.uri != inventory_uri(site.tenant,index) {
+            fail conflict("Inventory node has the wrong company or URI.")
+        }
+        parts.push(inventory_node_assertion(node).ordered())
+        result.nodes += 1
+    }
+    let seen = Set.new<u64>()
+    let keys: Vec<u64> = []
+    for i in 0..site.edge_count {
+        let edge = inventory_edge(site,i) ?? fail missing("inventory link")
+        keys.push(survey_link(site,edge,mut seen)?)
+        result.edges += 1
+        if edge.target/80 != site.number { result.remote_edges += 1 }
+    }
+    if result.remote_edges*10 != result.edges { fail conflict("Unexpected number of cross-site links.") }
+    parts.push(std.json.encode(keys))
+    result.content_id = digest(encode_parts(parts))
+    result
+}
+
+priv fn survey_inventory(request: SurveyRequest) -> InventorySurvey fails { Fault } {
+    let report = InventorySurvey { tier:request.tier.clone(),first:request.first }
+    let plan = request.plan
+    let sites = inventory_census(plan).sites_per_customer
+    let owners: Vec<str> = []
+    for customer in request.first..(request.first+request.count) {
+        let owner = SurveyOwner { tenant:workload_tenant(customer),sites }
+        let ids: Vec<str> = []
+        for i in 0..sites {
+            let site = inventory_site(plan,customer,i) ?? fail missing("inventory site")
+            if site.number != i || site.tenant != owner.tenant { fail conflict("Inventory site changed position or owner.") }
+            let row = inspect_inventory_site(site)?
+            ids.push(row.content_id)
+            owner.assets += row.assets
+            owner.nodes += row.nodes
+            owner.edges += row.edges
+            owner.remote_edges += row.remote_edges
+        }
+        if owner.assets+owner.nodes != plan.shape.records || owner.edges != plan.shape.records*plan.shape.edges_per_record {
+            fail conflict("Generated inventory does not match the selected tier.")
+        }
+        owner.content_id = digest(encode_parts(ids))
+        report.assets += owner.assets
+        report.nodes += owner.nodes
+        report.edges += owner.edges
+        report.remote_edges += owner.remote_edges
+        owners.push(owner.content_id.clone())
+        report.owners.push(move owner)
+    }
+    report.content_id = digest(encode_parts(owners))
+    report
+}
+
+priv fn run_survey(args: Vec<str>) -> u8 needs { std.sys.Stdio } fails { Fault } {
+    let request = survey_request(args)?
+    let report = survey_inventory(request)?
+    output(std.json.encode(report))
+}
+
+pub fn inventory_survey(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    run_survey(args) catch {
+        fault => {
+            std.sys.Stdio.eprintln(fault.message)
+            1
+        }
+    }
+}

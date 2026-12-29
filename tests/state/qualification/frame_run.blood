@@ -1,0 +1,187 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct FrameReadbackModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FrameReport {
+    Fresh, Replay, ReplayAsFresh, MissingCount, BadCount, BadSize, BadTime, BadAlerts,
+    MissingPoint, WrongValue, WrongReader, BadSeal, BadEpoch, MissingZero, MalformedCount, ReplayCount, Superseded,
+    RepeatedBinding
+}
+
+impl verify.Named<FrameReport> for FrameReadbackModel {
+    fn action_name(_m: Self,a: FrameReport) -> str { std.text.show(a) }
+}
+
+priv fn frame_readback_valid(report: FrameReport) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,214)?
+    let site = inventory_site(p,0,24) ?? return false
+    let t = inventory_trial(site)
+    let bank = load_monitor_bank(mut t,p,0,241,2)?
+    let due = t.now
+    let expected = telemetry_prime(p,bank,due)?
+    let sent = expected.clone()
+    if report == .MissingPoint { sent = telemetry_prime(p,[bank[0].clone()],t.now)? }
+    if report == .WrongValue {
+        let readings = sent.input.read<Vec<Doc>>("readings")?
+        let values = readings[1].read<Doc>("values")?
+        values.put("work",field("value",1u64))
+        readings[1].put("values",values)
+        sent.input.put("readings",readings)
+    }
+    let reply = observe_telemetry(mut t,sent)?
+    match report {
+        .Fresh | .WrongValue | .WrongReader => {}
+        .Replay | .ReplayAsFresh | .ReplayCount => {
+            reply = observe_telemetry(mut t,sent)?
+            if report == .ReplayAsFresh { reply.toggle("duplicate",false); reply.number("samples",8) }
+            if report == .ReplayCount { reply.number("samples",8) }
+        }
+        .MissingCount => reply.remove("samples")
+        .MissingZero => reply.remove("cleared")
+        .MalformedCount => reply.set("samples","eight")
+        .BadCount => reply.number("samples",7)
+        .BadSize => reply.number("monitors",1)
+        .BadTime => reply.number("observed_at",t.now-1)
+        .BadAlerts => reply.number("raised",1)
+        .MissingPoint => { reply.number("monitors",2); reply.number("samples",8) }
+        .RepeatedBinding => {
+            let rows = expected.input.read<Vec<Doc>>("readings")?
+            rows[1] = rows[0].clone()
+            bank[1] = bank[0].clone()
+            expected.input.put("readings",rows)
+        }
+        .BadSeal => {
+            let seal = reply.read<Doc>("audit_seal")?
+            seal.set("entry_hash_sha256",digest("unrelated command"))
+            reply.put("audit_seal",seal)
+        }
+        .BadEpoch => {
+            let position = reply.read<Doc>("consistency")?
+            position.set("store_epoch_id",digest("other store"))
+            reply.put("consistency",position)
+        }
+        .Superseded => {
+            t.now += 60
+            let later = workload_frame(p,bank,t.now,1)?
+            let _ = observe_telemetry(mut t,later)?
+        }
+    }
+    let before = std.json.encode(t.data)
+    let role = if report == .WrongReader { Role.Requester } else { Role.Operator }
+    t.who = workload_principal(p,0,role)?
+    let proof = try confirm_telemetry_snapshot(mut t,p,bank,expected,reply,due)
+    if before != std.json.encode(t.data) { return false }
+    match report {
+        .Fresh => proof is .Ok(fresh) && fresh == .Verified(1)
+        .Replay => proof is .Ok(duplicate) && duplicate == .Verified(0)
+        .WrongReader => proof is .Err(e) && e.status == 403
+        .Superseded => proof is .Ok(later) && later == .Unresolved
+        _ => proof is .Ok(rejected) && rejected == .Incorrect
+    }
+}
+
+impl verify.Model<FrameReport,FrameReport> for FrameReadbackModel {
+    fn init(_m: Self,mut out: Vec<FrameReport>) { out.push(.Fresh) }
+    fn actions(_m: Self,_s: FrameReport,mut out: Vec<FrameReport>) {
+        for report in FrameReport.values() { out.push(report) }
+    }
+    fn step(_m: Self,_s: FrameReport,a: FrameReport) -> Option<FrameReport> { .Some(a) }
+    fn check(_m: Self,s: FrameReport,mut errors: Vec<verify.FailureId>) {
+        if !(frame_readback_valid(s) ?? false) {
+            errors.push(verify.FailureId.invariant("FrameReadback",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a fresh frame needs one exact point per monitor and measure under current read authority" {
+    let spec = verify.spec<FrameReadbackModel,FrameReport,FrameReport>(FrameReadbackModel {})
+    let run = spec.try_explore(.{ name:"FrameReadback",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 18 && run.space.generated_edges() == 324
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MonitorReadTiming { Fresh, Cross, Stale, BeforeDue }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MonitorReadEdit { Exact, OtherBinding, OtherRequest, OtherMonitor, Signal, Health, Position, Epoch, Extra }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MonitorReadbackCase {
+    priv timing: MonitorReadTiming
+    priv edit: MonitorReadEdit
+}
+
+@derive(Copy)
+priv struct MonitorReadbackModel {}
+
+impl verify.Named<MonitorReadbackCase> for MonitorReadbackModel {
+    fn action_name(_m: Self,a: MonitorReadbackCase) -> str { std.text.show(a) }
+}
+
+priv fn monitor_readback_valid(s: MonitorReadbackCase) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,214)?
+    let site = inventory_site(p,0,24) ?? return false
+    let t = inventory_trial(site)
+    let bank = load_monitor_bank(mut t,p,0,241,2)?
+    let at = t.now
+    let _ = observe_telemetry(mut t,telemetry_prime(p,bank,at)?)?
+    let one: Vec<InstalledMonitor> = [bank[0].clone()]
+    if s.edit == .OtherBinding { one[0].id = bank[1].id.clone() }
+    let detail = workload_slot(p,.Interactive,12) ?? return false
+    let epoch = if s.timing == .BeforeDue { at+178 } else { at+1 }
+    let due = epoch+detail.due_us/1000000
+    let call = telemetry_offer(p,detail,one,epoch)?
+    if s.edit == .OtherRequest { call.input.set("monitor_id",bank[1].id) }
+    t.now = if s.timing == .Stale { at+180 } else { at+179 }
+    let reply = observe_telemetry(mut t,call)?
+    let row = reply.read<Doc>("monitor")?
+    let position = reply.read<Doc>("consistency")?
+    match s.edit {
+        .Exact | .OtherRequest | .OtherBinding => {}
+        .OtherMonitor => row.set("id",bank[1].id)
+        .Signal => {
+            let signals = row.read<Vec<EvaluatedMeasure>>("signals")?
+            signals[2].status.active = true
+            row.put("signals",signals)
+        }
+        .Health => row.put("health",SignalHealth.Degraded)
+        .Position => position.number("jetstream_seq",t.seq()+1)
+        .Epoch => position.set("store_epoch_id",digest("other store"))
+        .Extra => reply.set("extra","unrecognized")
+    }
+    reply.put("monitor",row)
+    reply.put("consistency",position)
+    if s.timing != .Fresh { t.now = at+180 }
+    let now = t.now
+    let before = std.json.encode(t.data)
+    let proof = confirm_telemetry_snapshot(mut t,p,one,call,reply,due)?
+    if t.now != now || before != std.json.encode(t.data) { return false }
+    if s.edit != .Exact || s.timing == .BeforeDue { return proof == .Incorrect }
+    if s.timing == .Cross { return proof == .Unresolved }
+    proof == .Verified(0)
+}
+
+impl verify.Model<MonitorReadbackCase,MonitorReadbackCase> for MonitorReadbackModel {
+    fn init(_m: Self,mut out: Vec<MonitorReadbackCase>) { out.push(MonitorReadbackCase { timing:.Fresh,edit:.Exact }) }
+    fn actions(_m: Self,_s: MonitorReadbackCase,mut out: Vec<MonitorReadbackCase>) {
+        for timing in MonitorReadTiming.values() {
+            for edit in MonitorReadEdit.values() { out.push(MonitorReadbackCase { timing,edit }) }
+        }
+    }
+    fn step(_m: Self,_s: MonitorReadbackCase,a: MonitorReadbackCase) -> Option<MonitorReadbackCase> { .Some(a) }
+    fn check(_m: Self,s: MonitorReadbackCase,mut errors: Vec<verify.FailureId>) {
+        if !(monitor_readback_valid(s) ?? false) {
+            errors.push(verify.FailureId.invariant("MonitorReadback",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only an exact earlier monitor detail can be unresolved when measurements expire" {
+    let spec = verify.spec<MonitorReadbackModel,MonitorReadbackCase,MonitorReadbackCase>(MonitorReadbackModel {})
+    let run = spec.try_explore(.{ name:"MonitorReadback",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 1296
+}

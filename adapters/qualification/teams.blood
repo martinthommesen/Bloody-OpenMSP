@@ -1,0 +1,166 @@
+namespace openmsp
+
+@derive(Eq,Show)
+priv struct InstalledTeam {
+    priv customer: u64
+    priv index: u64
+    priv id: str
+}
+
+priv struct TeamOffer {
+    priv call: WorkloadCall
+    priv team: InstalledTeam
+    priv before: Doc
+    priv responder: str
+    priv was_lead: bool
+    priv next_version: u64
+}
+
+priv fn workload_team_setup(p: WorkloadPlan,customer: u64,index: u64) -> WorkloadCall fails { Fault } {
+    if index >= p.shape.records/100 { fail invalid("Select a scheduled team index.") }
+    let who = workload_principal(p,customer,.Admin)?
+    let input = field("tenant_id",who.tenant)
+    input.set("idempotency_key","dispatch-create-${who.tenant}-$index")
+    input.set("slug","dispatch-$index")
+    input.set("display_name","Operations $index")
+    input.toggle("create_only",true)
+    WorkloadCall { who,op:.UpsertTeam,input }
+}
+
+priv fn check_workload_team(team: InstalledTeam,row: Doc) fails { Fault } {
+    if row.read<str>("id")? != team.id || row.read<str>("tenant_id")? != workload_tenant(team.customer) ||
+        row.read<str>("slug")? != "dispatch-${team.index}" || row.read<str>("display_name")? != "Operations ${team.index}" ||
+        (row.has("scim_managed") && row.read<bool>("scim_managed")?) {
+        fail conflict("The selected team differs from the installed local team.")
+    }
+}
+
+priv fn workload_team_binding(p: WorkloadPlan,customer: u64,index: u64,reply: Doc) -> InstalledTeam fails { Fault } {
+    let row = reply.read<Doc>("team")?
+    let team = InstalledTeam { customer,index,id:service_id_field(row,"id")? }
+    if customer >= p.shape.customers || index >= p.shape.records/100 || row.read<u64>("version")? != 1 {
+        fail conflict("Expected the installed team's creation receipt.")
+    }
+    check_workload_team(team,row)?
+    team
+}
+
+priv fn workload_team_filter(team: InstalledTeam) -> Doc {
+    let q = field("tenant_id",workload_tenant(team.customer))
+    q.set("team_id",team.id)
+    q
+}
+
+priv fn workload_team_seed(p: WorkloadPlan,team: InstalledTeam) -> WorkloadCall fails { Fault } {
+    let who = workload_principal(p,team.customer,.Admin)?
+    let operator = workload_principal(p,team.customer,.Operator)?
+    let input = workload_team_filter(team)
+    input.set("idempotency_key","dispatch-seed-${who.tenant}-${team.index}")
+    input.number("expected_version",1)
+    input.set("subject_pseudonym_id",operator.actor)
+    input.toggle("create_only",true)
+    input.toggle("is_lead",false)
+    WorkloadCall { who,op:.SetTeamMember,input }
+}
+
+priv fn workload_team_row(team: InstalledTeam,listing: Doc) -> Doc fails { Fault } {
+    let rows = listing.read<Vec<Doc>>("teams")?
+    if rows.len() != 1 || listing.child("page").read<u64>("total_count")? != 1 { fail missing("installed team") }
+    check_workload_team(team,rows[0])?
+    rows[0].clone()
+}
+
+priv fn workload_team_lead(row: Doc,responder: str) -> bool fails { Fault } {
+    let members = row.read<Doc>("members")?
+    if members.fields.len() != 1 { fail conflict("The workload needs its one installed responder.") }
+    members.read<bool>(responder)?
+}
+
+/// Setup may resume after either command. Receipts identify the original
+/// writes, while ListTeams verifies that the binding still exists.
+priv fn install_workload_team(path: str,secret: str,p: WorkloadPlan,customer: u64,index: u64)
+    -> InstalledTeam needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let create = workload_team_setup(p,customer,index)?
+    let reply = run_command(path,secret,create.who,create.op,create.input)?
+    let team = workload_team_binding(p,customer,index,reply)?
+    let seed = workload_team_seed(p,team)?
+    let seeded = run_command(path,secret,seed.who,seed.op,seed.input)?.read<Doc>("team")?
+    check_workload_team(team,seeded)?
+    let responder = seed.input.require("subject_pseudonym_id")?
+    if seeded.read<u64>("version")? != 2 || workload_team_lead(seeded,responder)? {
+        fail conflict("The initial responder assignment did not match the fixture.")
+    }
+    let listing = run_command(path,secret,seed.who,.ListTeams,workload_team_filter(team))?
+    let live = workload_team_row(team,listing)?
+    if live.read<u64>("version")? < 2 { fail conflict("The installed team predates the responder.") }
+    let _ = workload_team_lead(live,responder)?
+    team
+}
+
+priv fn team_slot_actor(p: WorkloadPlan,slot: WorkloadSlot,team: InstalledTeam) -> Principal fails { Fault } {
+    if workload_slot(p,.Interactive,slot.index) != .Some(slot) || slot.operation != .Some(.SetTeamMember) ||
+        slot.role != .Admin || slot.customer != team.customer || slot.target != .Team(team.index) ||
+        team.id.is_empty() || team.id.trim() != team.id { fail invalid("Bind the scheduled team and its administrator.") }
+    workload_principal(p,slot.customer,slot.role)?
+}
+
+priv fn team_member_proposal(p: WorkloadPlan,slot: WorkloadSlot,team: InstalledTeam,admin: Principal,listing: Doc)
+    -> TeamOffer fails { Fault } {
+    let before = workload_team_row(team,listing)?
+    let version = before.read<u64>("version")?
+    if version < 2 || version == std.u64.MAX { fail conflict("Invalid team revision for the next edit.") }
+    let responder = workload_principal(p,team.customer,.Operator)?.actor
+    let was_lead = workload_team_lead(before,responder)?
+    let cursor = listing.read<Doc>("consistency")?
+    let epoch = cursor.read<str>("store_epoch_id")?
+    if !digest_text(epoch) { fail conflict("Missing store identity for the selected team.") }
+    let guard = field("expected_store_epoch_id",epoch)
+    guard.number("min_jetstream_seq",cursor.read<u64>("jetstream_seq")?)
+    let input = workload_team_filter(team)
+    input.put("consistency",guard)
+    input.set("idempotency_key","dispatch-edit-${admin.tenant}-${slot.index}")
+    input.number("expected_version",version)
+    input.set("subject_pseudonym_id",responder)
+    input.toggle("is_lead",!was_lead)
+    let call = WorkloadCall { who:admin.clone(),op:.SetTeamMember,input }
+    TeamOffer { call,team:team.clone(),before,responder,was_lead,next_version:version+1 }
+}
+
+priv fn prepare_team_member(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,team: InstalledTeam)
+    -> TeamOffer needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let admin = team_slot_actor(p,slot,team)?
+    let listing = run_command(path,secret,admin,.ListTeams,workload_team_filter(team))?
+    team_member_proposal(p,slot,team,admin,listing)?
+}
+
+priv fn team_member_outcome(offer: TeamOffer,reply: Doc,listing: Doc) -> TrialProof fails { Fault } {
+    let row = reply.read<Doc>("team")?
+    let lead = workload_team_lead(row,offer.responder)?
+    let expected = offer.before.clone()
+    expected.number("version",offer.next_version)
+    expected.set("updated_at",row.require("updated_at")?)
+    expected.put("members",field(offer.responder,lead))
+    if expected.ordered() != row.ordered() || row.time("updated_at")? < offer.before.time("updated_at")? { return .Incorrect }
+
+    let guard = offer.call.input.read<Doc>("consistency")?
+    let ack = reply.read<Doc>("consistency")?
+    let seal = reply.read<Doc>("audit_seal")?
+    let latest = listing.read<Doc>("consistency")?
+    let seq = ack.read<u64>("jetstream_seq")?
+    let epoch = guard.read<str>("expected_store_epoch_id")?
+    if ack.read<str>("store_epoch_id")? != epoch || latest.read<str>("store_epoch_id")? != epoch ||
+        seq <= guard.read<u64>("min_jetstream_seq")? || seq > latest.read<u64>("jetstream_seq")? ||
+        seal.read<u64>("tenant_seq")? != seq || !digest_text(seal.read<str>("entry_hash_sha256")?) { return .Incorrect }
+
+    let current = workload_team_row(offer.team,listing)?
+    if current.read<u64>("version")? > offer.next_version { return .Unresolved }
+    if current.ordered() != row.ordered() { return .Incorrect }
+    if lead == offer.was_lead { return .Verified(0) }
+    .Verified(1)
+}
+
+priv fn confirm_team_member(path: str,secret: str,offer: TeamOffer,reply: Doc)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let listing = run_command(path,secret,offer.call.who,.ListTeams,workload_team_filter(offer.team))?
+    team_member_outcome(offer,reply,listing) ?? .Incorrect
+}

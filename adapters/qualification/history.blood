@@ -1,0 +1,246 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum TicketAudience { PublicRequester, TenantInternal, MspInternal }
+
+priv struct WorkloadTicket {
+    priv index: u64
+    priv start: u64
+    priv opened: u64
+    priv interval: u64
+    priv closed: bool
+    priv title: str
+    priv audience: TicketAudience
+    priv priority: u64
+    priv operator: Principal
+    priv requester: str
+}
+
+priv struct HistoryStep { priv at: u64, priv call: WorkloadCall }
+
+priv const HISTORY_PREFIX: str = "Service history "
+
+// Rank zero is newest. The recent fifth of the active queue gets seven
+// days. Split the previous 83 days among the remaining tickets. Each slot
+// fits a creation and four successive entries before the next ticket opens.
+priv fn workload_ticket(p: WorkloadPlan,customer: u64,index: u64,start: u64) -> WorkloadTicket fails { Fault } {
+    let total = p.shape.records/10
+    let recent = total/25
+    if recent == 0 || index >= total || start < 90*86400 || start > 9223372036 {
+        fail invalid("Select a prior ticket and a UTC start with room for 90 days of history.")
+    }
+    let (end,seconds,rank,count) = if index < recent {
+        (start,7u64*86400,index,recent)
+    } else {
+        (start-7*86400,83u64*86400,index-recent,total-recent)
+    }
+    let site = inventory_site(p,customer,index%(total/10)) ?? fail missing("ticket site")
+    let symptom = if site.business == .Connectivity { "Intermittent uplink" } else { "Cooling alarm" }
+    let audience: TicketAudience = match index%3 {
+        0 => TicketAudience.PublicRequester
+        1 => .TenantInternal
+        _ => .MspInternal
+    }
+    WorkloadTicket {
+        index,start,opened:end-seconds*(rank+1)/count,interval:seconds/count/5,closed:index >= total/5,
+        title:"$HISTORY_PREFIX$index · $symptom at ${site.code}",audience,priority:index%5+1,
+        operator:workload_principal(p,customer,.Operator)?,requester:workload_principal(p,customer,.Requester)?.actor
+    }
+}
+
+/// Use the returned time on an isolated fixture clock. The commands
+/// themselves have no authority to backdate work or manufacture a receipt.
+priv fn workload_history_step(ticket: WorkloadTicket,step: u64,id: str) -> HistoryStep fails { Fault } {
+    if step > 4 || id.trim() != id || (step == 0) != id.is_empty() {
+        fail invalid("Create once at step zero and supply its returned ID for steps one through four.")
+    }
+    let q = field("tenant_id",ticket.operator.tenant)
+    q.set("idempotency_key","history-${ticket.start}-${ticket.index}-$step")
+    let op: Operation = match step {
+        0 => {
+            q.put("kind",WorkKind.TroubleTicket)
+            q.set("title",ticket.title)
+            q.set("requester_pseudonym_id",ticket.requester)
+            q.put("visibility",ticket.audience)
+            q.number("priority",ticket.priority)
+            Operation.CreateWorkItem
+        }
+        2 => {
+            q.set("work_item_id",id)
+            q.set("body_md","The site team confirmed the alert and supplied a trace.")
+            q.put("visibility",TicketAudience.TenantInternal)
+            Operation.AppendTimelineEntry
+        }
+        _ => {
+            let (revision,state,text) = match step {
+                1 => (1u64,WorkStatus.Acknowledged,"The service desk has started investigating.")
+                3 => if ticket.closed { (2u64,WorkStatus.Resolved,"The replacement passed diagnostics.") }
+                    else { (2u64,WorkStatus.InProgress,"The supplier is checking the trace.") }
+                _ => if ticket.closed { (3u64,WorkStatus.Closed,"The site confirmed normal operation.") }
+                    else { (3u64,WorkStatus.WaitingVendor,"We are waiting for the supplier's report.") }
+            }
+            q.set("work_item_id",id)
+            q.number("expected_version",revision)
+            q.put("target_lifecycle_state",state)
+            q.put("comment_visibility",if step == 3 { TicketAudience.MspInternal } else { TicketAudience.PublicRequester })
+            q.set("comment_md",text)
+            Operation.TransitionWorkItem
+        }
+    }
+    HistoryStep { at:ticket.opened+step*ticket.interval,call:WorkloadCall { who:ticket.operator.clone(),op,input:q } }
+}
+
+/// Keep a digest of the fields that a priority edit must preserve.
+@derive(Eq)
+priv struct TicketBinding {
+    priv index: u64
+    priv start: u64
+    priv tenant: str
+    priv id: str
+    priv version: u64
+    priv priority: u64
+    priv updated: u64
+    priv fixed: str
+}
+
+priv fn ticket_revision(index: u64,start: u64,row: Doc) -> TicketBinding fails { Fault } {
+    let fixed = row.clone()
+    for key in ["version","priority","updated_at"] { fixed.remove(key) }
+    let updated = exact_second(row.read<str>("updated_at")?)?
+    if stamp(updated) != row.text("updated_at") { fail invalid("Expected the stored update timestamp.") }
+    TicketBinding {
+        index,start,tenant:service_id_field(row,"tenant_id")?,id:service_id_field(row,"id")?,
+        version:row.read<u64>("version")?,priority:row.read<u64>("priority")?,updated,fixed:digest(fixed.ordered())
+    }
+}
+
+priv fn workload_ticket_binding(ticket: WorkloadTicket,row: Doc) -> TicketBinding fails { Fault } {
+    let current = ticket_revision(ticket.index,ticket.start,row)?
+    let last = ticket.opened+4*ticket.interval
+    let status = if ticket.closed { WorkStatus.Closed } else { WorkStatus.WaitingVendor }
+    if current.tenant != ticket.operator.tenant || current.version != 4 || current.priority != ticket.priority ||
+        row.read<u64>("opening_priority")? != ticket.priority || row.text("severity") != "MINOR" ||
+        row.read<WorkKind>("kind")? != .TroubleTicket || row.read<WorkStatus>("lifecycle_state")? != status ||
+        row.text("title") != ticket.title || row.text("requester_pseudonym_id") != ticket.requester ||
+        row.read<TicketAudience>("visibility")? != ticket.audience || row.text("created_at") != stamp(ticket.opened) ||
+        row.text("status_changed_at") != stamp(last) || current.updated != last ||
+        row.has("closed_at") != ticket.closed || row.has("resolved_at") != ticket.closed ||
+        (ticket.closed && (row.text("closed_at") != stamp(last) || row.text("resolved_at") != stamp(last-ticket.interval))) {
+        fail conflict("The saved ticket does not match its scheduled history.")
+    }
+    current
+}
+
+@derive(Copy)
+priv struct TicketPage {
+    priv first: u64
+    priv count: u64
+    priv offset: u64
+    priv total: u64
+    priv closed: bool
+}
+
+priv fn workload_ticket_page(p: WorkloadPlan,slot: WorkloadSlot) -> TicketPage fails { Fault } {
+    if workload_slot(p,.Interactive,slot.index) != .Some(slot) || slot.operation != .Some(.ListWorkItems) {
+        fail invalid("Select a scheduled work list.")
+    }
+    let active = p.shape.records/50
+    let closed = slot.index%6 >= 3
+    let total = if closed { active*4 } else { active }
+    let last = (total-1)/25
+    let offset = match slot.index%3 { 0 => 0u64, 1 => (last/2)*25, _ => last*25 }
+    TicketPage { first:if closed { active+offset } else { offset },count:std.num.min(25,total-offset),offset,total,closed }
+}
+
+priv fn workload_ticket_call(p: WorkloadPlan,slot: WorkloadSlot,current: Option<TicketBinding> = .None)
+    -> WorkloadCall fails { Fault } {
+    if workload_slot(p,.Interactive,slot.index) != .Some(slot) { fail invalid("Use the scheduled interactive offer.") }
+    let op = slot.operation ?? fail missing("work command")
+    let who = workload_principal(p,slot.customer,slot.role)?
+    let tenant = workload_tenant(slot.customer)
+    let q = field("tenant_id",tenant)
+    if op.route().writes() { q.set("idempotency_key","work-${p.seed}-${slot.index}") }
+    match op {
+        .GetWorkItem | .UpdateWorkItem => {
+            let .Ticket(rank) = slot.target else { fail missing("ticket target") }
+            let .Some(row) = current else { fail missing("reviewed ticket") }
+            if row.tenant != tenant || row.index != rank || row.id.is_empty() { fail conflict("Wrong ticket binding.") }
+            if op == .GetWorkItem { q.set("id_or_display_key",row.id) }
+            else {
+                if row.version == std.u64.MAX { fail conflict("Ticket revision exhausted.") }
+                q.set("work_item_id",row.id)
+                q.number("expected_version",row.version)
+                q.number("priority",row.priority%5+1)
+            }
+        }
+        .ListWorkItems => {
+            let page = workload_ticket_page(p,slot)?
+            q.set("search_query",HISTORY_PREFIX)
+            q.put("queue",if page.closed { QueueTab.Closed } else { QueueTab.Open })
+            q.put("sort",QueueSort.Newest)
+            let paging = field("page_size",25u64)
+            paging.number("offset",page.offset)
+            q.put("page",paging)
+        }
+        .CreateWorkItem => {
+            q.put("kind",WorkKind.TroubleTicket)
+            q.set("title","Service interruption reported at desk ${slot.index}")
+        }
+        _ => fail invalid("Expected a scheduled ticket operation.")
+    }
+    if slot.target == .Company && current.is_some() { fail invalid("Company offers take no ticket binding.") }
+    WorkloadCall { who,op,input:q }
+}
+
+priv fn workload_ticket_result(p: WorkloadPlan,slot: WorkloadSlot,current: TicketBinding,reply: Doc) -> TicketBinding fails { Fault } {
+    let call = workload_ticket_call(p,slot,.Some(current.clone()))?
+    let actual = ticket_revision(current.index,current.start,reply.read<Doc>("work_item")?)?
+    let expected = current.clone()
+    if call.op == .UpdateWorkItem {
+        if actual.updated < current.start || actual.updated < current.updated { fail conflict("Unexpected edit time.") }
+        expected.updated = actual.updated
+        expected.version += 1
+        expected.priority = call.input.read<u64>("priority")?
+    }
+    if actual != expected { fail conflict("Unexpected ticket or revision.") }
+    actual
+}
+
+priv fn workload_ticket_created(p: WorkloadPlan,slot: WorkloadSlot,reply: Doc) -> str fails { Fault } {
+    let call = workload_ticket_call(p,slot)?
+    let row = reply.read<Doc>("work_item")?
+    if call.op != .CreateWorkItem || row.text("tenant_id") != call.who.tenant || row.text("title") != call.input.text("title") ||
+        row.text("requester_pseudonym_id") != call.who.actor || row.read<WorkStatus>("lifecycle_state")? != .Open ||
+        row.read<WorkKind>("kind")? != .TroubleTicket || row.read<u64>("version")? != 1 ||
+        row.read<TicketAudience>("visibility")? != .PublicRequester || row.read<u64>("priority")? != 2 ||
+        row.read<u64>("opening_priority")? != 2 || row.text("severity") != "MINOR" ||
+        row.text("created_at") != stamp(exact_second(row.read<str>("created_at")?)?) ||
+        row.text("updated_at") != row.text("created_at") || row.text("status_changed_at") != row.text("created_at") {
+        fail conflict("Expected the requester's new incident.")
+    }
+    service_id_field(row,"id")?
+}
+
+priv fn workload_ticket_page_ok(p: WorkloadPlan,slot: WorkloadSlot,expected: Vec<TicketBinding>,reply: Doc) -> bool {
+    let page = workload_ticket_page(p,slot) ?? return false
+    let rows = reply.read<Vec<Doc>>("work_items") ?? return false
+    if rows.len() != page.count || expected.len() != page.count { return false }
+    let meta = field("total_count",page.total)
+    let next = page.offset+page.count
+    if next < page.total { meta.set("next_page_token","$next") }
+    let active = p.shape.records/50
+    let counts = field("open",active)
+    counts.number("closed",4*active)
+    counts.number("unassigned",active)
+    counts.number("mine",0)
+    if reply.child("page").ordered() != meta.ordered() || reply.child("totals").ordered() != counts.ordered() { return false }
+    let tenant = workload_tenant(slot.customer)
+    for i in 0..page.count {
+        let rank = page.first+i
+        if expected[i].index != rank || expected[i].tenant != tenant { return false }
+        let actual = ticket_revision(rank,expected[i].start,rows[i]) ?? return false
+        if actual != expected[i] { return false }
+    }
+    true
+}

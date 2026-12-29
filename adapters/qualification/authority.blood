@@ -1,0 +1,108 @@
+namespace openmsp
+
+priv fn workload_company_id(p: WorkloadPlan,customer: u64) -> str fails { Fault } {
+    if customer >= p.shape.customers { fail invalid("Customer is outside the scheduled population.") }
+    workload_tenant(customer)
+}
+
+/// Synthetic principals for the private command harness. Each provider
+/// operator has one customer, so a misplaced request cannot use another shift.
+priv fn workload_principal(p: WorkloadPlan,customer: u64,role: Role) -> Principal fails { Fault } {
+    let tenant = workload_company_id(p,customer)?
+    let label = match role {
+        .Owner => return Principal { role,tenant:"*",actor:"workload-owner" }
+        .ProviderOperator => return Principal { role,tenant:"_provider",actor:"provider-$tenant" }
+        .Worker => "collector"
+        .Admin | .Operator | .Requester | .Auditor => role.label()
+        .Client | .Edge | .Scim | .Unknown => fail invalid("Role has no scheduled workload.")
+    }
+    Principal { role,actor:"$label-$tenant",tenant }
+}
+
+priv fn workload_company(p: WorkloadPlan,customer: u64) -> Doc fails { Fault } {
+    let id = workload_company_id(p,customer)?
+    let q = field("slug",id)
+    q.set("display_name","Service customer $customer")
+    q.set("idempotency_key","company-$id")
+    q
+}
+
+priv fn workload_shift(p: WorkloadPlan,customer: u64,start: u64) -> Doc fails { Fault } {
+    // Reject an unrepresentable end before stamp can clamp the interval.
+    if p.hours == 0 || p.hours > 24 || start > 9223372036u64-p.hours*3600 {
+        fail invalid("Choose a representable one to 24 hour workload window.")
+    }
+    let end = start+p.hours*3600
+    let operator = workload_principal(p,customer,.ProviderOperator)?
+    let q = field("tenant_id",workload_tenant(customer))
+    q.set("operator_actor",operator.actor)
+    q.set("starts_at",stamp(start))
+    q.set("ends_at",stamp(end))
+    q.set("reason","Cover the scheduled service desk trial")
+    q.set("idempotency_key","proposal-$customer-$start-$end")
+    q
+}
+
+priv fn workload_vote(detail: Doc) -> Doc fails { Fault } {
+    let proposal = detail.read<Doc>("assignment")?
+    let id = proposal.require("id")?
+    let q = field("assignment_id",id)
+    q.number("expected_version",proposal.read<u64>("version")?)
+    q.set("review_token",detail.require("review_token")?)
+    q.put("decision",OperatorDecision.Approve)
+    q.set("reason","Confirm coverage for this company and interval")
+    q.set("idempotency_key","approve-$id")
+    q
+}
+
+priv fn workload_approved(current: Doc,shift: Doc,reviewer: Principal) -> bool fails { Fault } {
+    let status = current.read<OperatorStatus>("status")?
+    (status is .Scheduled | .Active) && current.read<OperatorDecision>("decision")? == .Approve &&
+        reviewer.role == .Admin && shift.require("tenant_id")? == reviewer.tenant &&
+        current.require("decided_by")? == reviewer.actor && current.require("tenant_id")? == reviewer.tenant &&
+        current.require("operator_actor")? == shift.require("operator_actor")? &&
+        current.time("starts_at")? == shift.time("starts_at")? && current.time("ends_at")? == shift.time("ends_at")?
+}
+
+/// Setup commits one command at a time. Retry the same window after a
+/// partial run and inspect the current assignment before accepting a replay.
+priv fn install_workload_company(path: str,secret: str,p: WorkloadPlan,customer: u64,start: u64)
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let shift = workload_shift(p,customer,start)?
+    if shift.time("ends_at")? <= wall_seconds() { fail invalid("The workload window has ended.") }
+    let owner = workload_principal(p,customer,.Owner)?
+    let reviewer = workload_principal(p,customer,.Admin)?
+    let _ = run_command(path,secret,owner,.CreateTenant,workload_company(p,customer)?)?
+    let proposal = run_command(path,secret,owner,.ProposeOperatorAssignment,shift)?.read<Doc>("assignment")?
+    let query = field("assignment_id",proposal.require("id")?)
+    let detail = run_command(path,secret,reviewer,.GetOperatorAssignment,query)?
+    let current = detail.read<Doc>("assignment")?
+    if current.read<OperatorStatus>("status")? == .Proposed {
+        current = run_command(path,secret,reviewer,.DecideOperatorAssignment,workload_vote(detail)?)?.read<Doc>("assignment")?
+    }
+    if !workload_approved(current,shift,reviewer)? { fail conflict("The workload assignment is no longer approved.") }
+}
+
+/// Only swarm membership needs a prepared master incident. An unfiltered
+/// directory page exercises the assigned operator's actual visibility.
+priv fn workload_observer(p: WorkloadPlan,slot: WorkloadSlot,master: str = "") -> WorkloadCall fails { Fault } {
+    if slot.cohort != .Provider || slot.target != .Company || workload_slot(p,.Interactive,slot.index) != .Some(slot) {
+        fail invalid("Expected the scheduled provider offer.")
+    }
+    let op = slot.operation ?? fail invalid("Missing provider command.")
+    if op != .ListSwarmChildren && !master.is_empty() { fail invalid("Unexpected master incident.") }
+    let tenant = workload_tenant(slot.customer)
+    let (role,input) = match op {
+        .GetTenant | .GetSupportAccess => (Role.ProviderOperator,field("tenant_id",tenant))
+        .ListAuthorizedTenants => (Role.ProviderOperator,Doc {})
+        .ListSwarmChildren => {
+            let q = field("tenant_id",tenant)
+            q.set("master_work_item_id",master)
+            let _ = service_id_field(q,"master_work_item_id")?
+            (Role.Owner,q)
+        }
+        _ => fail invalid("Expected a directory, support or swarm read.")
+    }
+    if role != slot.role { fail invalid("Wrong role for this provider command.") }
+    WorkloadCall { who:workload_principal(p,slot.customer,role)?,op,input }
+}

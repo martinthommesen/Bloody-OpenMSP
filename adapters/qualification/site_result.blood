@@ -1,0 +1,278 @@
+namespace openmsp
+
+/// Unchanged inspections consume a scheduled position without a command.
+priv fn workload_site_inspection(p: WorkloadPlan,slot: WorkloadSlot,b: WorkloadSite,at_us: u64) -> TrialProof fails { Fault } {
+    if slot.lane != .Inventory || slot.operation.is_some() || at_us < slot.due_us { return .Incorrect }
+    let site = bound_workload_site(p,slot,b) ?? return .Incorrect
+    match slot.target {
+        .Asset(i) => {
+            let unit = inventory_asset(site,i%20) ?? fail missing("scheduled equipment")
+            let id = b.asset_ids.get(i%20) ?? return .Incorrect
+            if unit.index != i || id.is_empty() || id.trim() != id { return .Incorrect }
+        }
+        .Node(i) => {
+            let node = inventory_node(site,i%80) ?? fail missing("scheduled node")
+            if node.index != i || b.connector_id.is_empty() || b.connector_id.trim() != b.connector_id ||
+                b.connector_version == 0 { return .Incorrect }
+        }
+        _ => return .Incorrect
+    }
+    .Inspected(at_us)
+}
+
+/// Rebuild the scheduled request before choosing any follow-up read.
+/// A worker can supply assertions but cannot inspect the staff projection.
+priv fn site_result_query(p: WorkloadPlan,slot: WorkloadSlot,b: WorkloadSite,call: WorkloadCall,reply: Doc)
+    -> WorkloadCall fails { Fault } {
+    if slot.operation != .Some(call.op) { fail invalid("Unexpected site operation.") }
+    if call.op == .ImportAssetPurchase {
+        let (admin,order,key) = workload_purchase_input(p,slot,b)?
+        let token = call.input.require("review_token")?
+        order.set("review_token",token)
+        order.set("idempotency_key",key)
+        if admin != call.who || !digest_text(token) || order.ordered() != call.input.ordered() {
+            fail invalid("Unexpected purchase request.")
+        }
+        let q = order.only("tenant_id site_id")
+        q.set("purchase_id",service_id_field(reply.child("purchase"),"id")?)
+        return WorkloadCall { who:admin,op:.GetAssetPurchase,input:q }
+    }
+    let expected = workload_site_call(p,slot,b)?
+    if call.who != expected.who || call.input.ordered() != expected.input.ordered() { fail invalid("Unexpected site request.") }
+    if call.op == .IngestAssertions {
+        let .Node(i) = slot.target else { fail invalid("Missing refreshed node.") }
+        let reader = workload_principal(p,slot.customer,.Operator)?
+        let q = field("tenant_id",reader.tenant)
+        q.set("sid_uri",inventory_uri(reader.tenant,i))
+        return WorkloadCall { who:reader,op:.GetNode,input:q }
+    }
+    if expected.op.route().writes() { fail invalid("Expected a site read.") }
+    expected
+}
+
+// UUID sorting can mix the original equipment with hourly imports on page one.
+priv fn site_result_asset(p: WorkloadPlan,slot: WorkloadSlot,b: WorkloadSite,site: InventorySite,row: Doc)
+    -> bool fails { Fault } {
+    let id = service_id_field(row,"id")?
+    let purchase = service_id_field(row,"purchase_id")?
+    let serial = row.require("serial")?
+    let tail = serial.strip_prefix("SN-${site.tenant}-") ?? return false
+    let parts = tail.split("-import-")
+    if parts.is_empty() || parts.len() > 2 { return false }
+    let i = std.num.parse_u64(parts[0]) ?? return false
+    if i/20 != site.number { return false }
+    if slot.target is .Asset(rank) && (i != rank || parts.len() != 1) { return false }
+    let item = inventory_asset(site,i%20) ?? return false
+    let suffix = ""
+    if parts.len() == 2 {
+        let index = std.num.parse_u64(parts[1]) ?? return false
+        let order = workload_slot(p,.Import,index) ?? return false
+        if order.customer != slot.customer || b.asset_ids.contains(id) || site.number != 0 || purchase == b.purchase_id {
+            return false
+        }
+        suffix = "-import-$index"
+    } else if purchase != b.purchase_id || (b.asset_ids.get(i%20) ?? "") != id { return false }
+    workload_asset_matches(item,b.site_row.text("id"),row,suffix)?
+}
+
+priv fn site_result_index(p: WorkloadPlan,tenant: str,uri: str) -> u64 fails { Fault } {
+    let raw = uri.strip_prefix("urn:openmsp:$tenant:ci:") ?? fail invalid("Foreign inventory URI.")
+    let n = std.num.parse_u64(raw) ?? fail invalid("Invalid inventory index.")
+    if n >= p.shape.records/5*4 || inventory_uri(tenant,n) != uri { fail invalid("Unexpected inventory URI.") }
+    n
+}
+
+// Each inventory row visits every company, starting at a rotated origin.
+// Ask the scheduler which nodes can change. A dropped refresh leaves the
+// original group eligible.
+priv fn scheduled_site_refresh(p: WorkloadPlan,customer: u64,index: u64,hour: u64) -> bool {
+    if hour >= p.hours { return false }
+    let row = index/80*100+20+index%80
+    let first = (hour*p.shape.records+row)*p.shape.customers
+    let start = workload_slot(p,.Inventory,first) ?? return false
+    let offset = (customer+p.shape.customers-start.customer)%p.shape.customers
+    let slot = workload_slot(p,.Inventory,first+offset) ?? return false
+    slot.customer == customer && slot.target == .Node(index) && slot.operation == .Some(.IngestAssertions)
+}
+
+priv fn site_result_node(p: WorkloadPlan,customer: u64,row: Doc) -> bool fails { Fault } {
+    let tenant = workload_tenant(customer)
+    let index = site_result_index(p,tenant,row.text("sid_uri"))?
+    let site = inventory_site(p,customer,index/80) ?? return false
+    let expected = inventory_node(site,index%80) ?? return false
+    let properties = row.read<Doc>("properties")?
+    let group = properties.require("maintenance_group")?
+    if group != expected.attributes.text("maintenance_group") {
+        let label = group.strip_prefix("refresh-") ?? return false
+        let hour = std.num.parse_u64(label) ?? return false
+        if group != "refresh-$hour" || !scheduled_site_refresh(p,customer,index,hour) { return false }
+        expected.attributes.set("maintenance_group",group)
+    }
+    row.text("tenant_id") == tenant && row.text("subtype") == expected.subtype &&
+        row.text("sid_layer") == field("layer",inventory_layer(index)).text("layer") &&
+        row.text("display_name") == expected.attributes.text("display_name") && !row.read<bool>("is_stale")? &&
+        properties.ordered() == expected.attributes.ordered() && parse(row.require("properties_json")?)?.ordered() == properties.ordered()
+}
+
+priv fn site_result_page(p: WorkloadPlan,slot: WorkloadSlot,b: WorkloadSite,site: InventorySite,reply: Doc)
+    -> bool fails { Fault } {
+    let assets = slot.operation == .Some(.ListAssets)
+    let page = reply.read<Doc>("page")?
+    let total = page.read<u64>("total_count")?
+    let rows = reply.read<Vec<Doc>>(if assets { "assets" } else { "nodes" })?
+    if rows.len() != 20 || (total == 20 && page.has("next_page_token")) ||
+        (total > 20 && page.text("next_page_token") != "20") { return false }
+    if assets {
+        if total < 20 || total%20 != 0 || total > 20*(p.hours+1) { return false }
+    } else if total < 80 || total%80 != 0 || total > p.shape.records/5*4 { return false }
+    let seen = Set.new<str>()
+    let ids = Set.new<str>()
+    for row in rows {
+        if assets {
+            if (total == 20 && !b.asset_ids.contains(row.text("id"))) ||
+                !site_result_asset(p,slot,b,site,row)? || !ids.insert(row.require("id")?) ||
+                !seen.insert(row.require("serial")?) { return false }
+        } else if !site_result_node(p,slot.customer,row)? || !seen.insert(row.require("sid_uri")?) { return false }
+    }
+    true
+}
+
+// Inspect at most one five-site region. Each observed link must occur
+// in the generated inventory. Traversal stays with the topology commands.
+priv fn site_result_edges(p: WorkloadPlan,customer: u64,site: InventorySite,edges: Vec<Doc>,
+    nodes: Set<u64>,sites: Set<u64>) -> bool fails { Fault } {
+    let observed = Map.new<str,AssertionRelation>()
+    let linked = Set.new<u64>()
+    for row in edges {
+        let source = site_result_index(p,site.tenant,row.read<str>("source_uri")?)?
+        let target = site_result_index(p,site.tenant,row.read<str>("target_uri")?)?
+        // The installer supplies every source. Only a link to a site that
+        // has not been loaded can lack its target in a partial fixture.
+        if !nodes.contains(source) || (sites.contains(target/80) && !nodes.contains(target)) { return false }
+        let _ = linked.insert(source)
+        if nodes.contains(target) { let _ = linked.insert(target) }
+        let key = "$source/$target"
+        if row.read<bool>("is_stale")? || observed.contains(key) { return false }
+        observed.insert(key,row.read<AssertionRelation>("predicate")?)
+    }
+    if nodes.len() > 1 && linked.len() != nodes.len() { return false }
+    let first = site.number/5*5
+    for number in first..(first+5) {
+        let member = inventory_site(p,customer,number) ?? return false
+        for i in 0..member.edge_count {
+            if observed.is_empty() { return true }
+            let link = inventory_edge(member,i) ?? return false
+            let relation = observed.remove("${link.source}/${link.target}") ?? continue
+            if std.json.encode(relation) != std.json.encode(link.relation) { return false }
+        }
+    }
+    observed.is_empty()
+}
+
+priv fn site_result_graph(p: WorkloadPlan,slot: WorkloadSlot,site: InventorySite,reply: Doc) -> bool fails { Fault } {
+    let .Node(index) = slot.target else { return false }
+    let root = inventory_uri(site.tenant,index)
+    let blast = slot.operation == .Some(.GetBlastRadius)
+    let nodes = reply.read<Vec<Doc>>(if blast { "subgraph_nodes" } else { "nodes" })?
+    let edges = reply.read<Vec<Doc>>(if blast { "subgraph_edges" } else { "edges" })?
+    if nodes.len() > 400 || edges.len() > 5*site.edge_count || (!blast && edges.is_empty()) { return false }
+    let seen = Set.new<u64>()
+    let sites = Set.new<u64>()
+    let services = Map.new<str,str>()
+    for node in nodes {
+        let uri = node.require("sid_uri")?
+        let member = site_result_index(p,site.tenant,uri)?
+        if member/400 != index/400 || !seen.insert(member) || !site_result_node(p,slot.customer,node)? { return false }
+        let _ = sites.insert(member/80)
+        if node.text("sid_layer") == "CUSTOMER_FACING_SERVICE" { services.insert(uri,node.require("display_name")?) }
+    }
+    if !seen.contains(index) || !site_result_edges(p,slot.customer,site,edges,seen,sites)? { return false }
+    if !blast { return true }
+    if reply.read<Vec<str>>("matched_target_sid_uris")? != [root.clone()] || reply.read<bool>("target_is_stale")? ||
+        reply.child("redacted_summary").read<u64>("unresolved_target_count")? != 0 { return false }
+    let impacted = reply.read<Vec<Doc>>("authorized_impacted_services")?
+    if impacted.len() != services.len() { return false }
+    for service in impacted {
+        let name = services.remove(service.read<str>("cfs_uri")?) ?? return false
+        if service.text("tenant_id") != site.tenant || service.text("cfs_name") != name ||
+            service.read<bool>("has_stale_topology_hop")? || service.read<u64>("min_hop_distance")? > 6 { return false }
+    }
+    true
+}
+
+// GetAssetPurchase already reconciles the persisted units and receipt.
+// Bind the reported equipment to that same acquisition and reviewed order.
+priv fn site_result_purchase(slot: WorkloadSlot,b: WorkloadSite,site: InventorySite,
+    call: WorkloadCall,reply: Doc,current: Doc) -> bool fails { Fault } {
+    let order = reply.read<Doc>("purchase")?
+    let receipt = reply.read<Doc>("receipt")?
+    let receipts = current.read<Vec<Doc>>("receipts")?
+    let rows = reply.read<Vec<Doc>>("assets")?
+    let identity = "tenant_id site_id source supplier purchase_ref currency evidence_reference"
+    if receipts.len() != 1 || receipts[0].ordered() != receipt.ordered() || current.read<Doc>("purchase")?.ordered() != order.ordered() ||
+        order.only(identity).ordered() != call.input.only(identity).ordered() || order.read<u64>("received_quantity")? != 20 ||
+        order.read<u64>("received_amount_minor")? != call.input.read<u64>("amount_minor")? ||
+        receipt.text("recorded_by") != call.who.actor || receipt.text("sha256") != digest(intake_source(call.input)?) ||
+        rows.len() != 20 || receipt.text("assets_sha256") != acquisition_hash(rows) { return false }
+    let ids = receipt.read<Vec<str>>("asset_ids")?
+    let purchase = service_id_field(order,"id")?
+    if ids.len() != rows.len() || purchase == b.purchase_id || receipt.text("purchase_id") != purchase ||
+        receipt.text("tenant_id") != site.tenant || receipt.text("site_id") != b.site_row.text("id") { return false }
+    let seen = Set.new<str>()
+    let suffix = "-import-${slot.index}"
+    for i in 0..rows.len() {
+        let id = service_id_field(rows[i],"id")?
+        if rows[i].text("purchase_id") != purchase || id != ids[i] || b.asset_ids.contains(id) || !seen.insert(id) ||
+            !workload_asset_matches(workload_equipment(site,i),b.site_row.text("id"),rows[i],suffix)? { return false }
+    }
+    true
+}
+
+priv fn site_result_proof(p: WorkloadPlan,slot: WorkloadSlot,b: WorkloadSite,call: WorkloadCall,reply: Doc,current: Doc)
+    -> TrialProof fails { Fault } {
+    let site = bound_workload_site(p,slot,b)?
+    let position = reply.read<Doc>("consistency")?
+    let latest = current.read<Doc>("consistency")?
+    let epoch = position.require("store_epoch_id")?
+    let seq = position.read<u64>("jetstream_seq")?
+    if !digest_text(epoch) || latest.text("store_epoch_id") != epoch || seq == 0 { return .Incorrect }
+    if latest.read<u64>("jetstream_seq")? > seq { return .Unresolved }
+    if latest.ordered() != position.ordered() || current.has("audit_seal") { return .Incorrect }
+    let write = call.op.route().writes()
+    if write {
+        let seal = reply.read<Doc>("audit_seal")?
+        if seal.read<u64>("tenant_seq")? != seq || !digest_text(seal.require("entry_hash_sha256")?) { return .Incorrect }
+    } else if reply.ordered() != current.ordered() { return .Incorrect }
+    let ok = match call.op {
+        .GetAsset => {
+            let row = reply.read<Doc>("asset")?
+            row.text("id") == call.input.require("asset_id")? && site_result_asset(p,slot,b,site,row)?
+        }
+        .ListAssets | .ListNodes => site_result_page(p,slot,b,site,reply)?
+        .GetNode => {
+            let row = reply.read<Doc>("node")?
+            row.text("sid_uri") == call.input.require("sid_uri")? && site_result_node(p,slot.customer,row)?
+        }
+        .GetServiceSubgraph | .GetBlastRadius => site_result_graph(p,slot,site,reply)?
+        .IngestAssertions => {
+            let row = current.read<Doc>("node")?
+            let assertions = call.input.read<Vec<Doc>>("assertions")?
+            reply.read<u64>("accepted_count")? == 1 && reply.read<u64>("latest_jetstream_seq")? == seq &&
+                assertions.len() == 1 && row.text("sid_uri") == assertions[0].require("subject_uri")? &&
+                row.child("properties").ordered() == assertions[0].require("attributes_json")? && site_result_node(p,slot.customer,row)?
+        }
+        .ImportAssetPurchase => site_result_purchase(slot,b,site,call,reply,current)?
+        _ => false
+    }
+    if !ok { return .Incorrect }
+    .Verified(if write { 1u64 } else { 0u64 })
+}
+
+/// Charge this one authorized comparison read separately from the offer.
+/// A later journal position cannot confirm the observed snapshot.
+priv fn confirm_workload_site(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,b: WorkloadSite,
+    call: WorkloadCall,reply: Doc) -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let read = site_result_query(p,slot,b,call,reply) ?? return .Incorrect
+    let current = run_command(path,secret,read.who,read.op,read.input)?
+    site_result_proof(p,slot,b,call,reply,current) ?? .Incorrect
+}

@@ -1,0 +1,160 @@
+namespace openmsp
+
+priv struct TrialCompany {
+    priv customer: u64
+    priv tickets: TicketRun
+    priv sites: Vec<WorkloadSite>
+    priv teams: Vec<InstalledTeam>
+    priv monitors: Vec<InstalledMonitor>
+    priv route: WorkloadDelivery
+    priv commerce: WorkloadCommerce
+    priv swarm: WorkloadSwarm
+}
+
+@derive(Copy)
+priv struct TrialLayout {
+    priv sites: u64
+    priv monitors_per_site: u64
+    priv tickets: u64
+    priv baseline: u64
+}
+
+// A recent ticket target divides the inventory count by 250. A reduced
+// schedule can exercise that target without installing a five-site region.
+priv fn check_trial_shape(s: WorkloadShape) fails { Fault } {
+    if s.customers == 0 || s.customers > 1000 || s.records < 250 || s.records > 50000 || s.records%100 != 0 ||
+        s.monitors == 0 || s.monitors > 10000 || s.rate == 0 || s.rate > 5000 ||
+        !(s.edges_per_record is 2 | 3 | 6) || !(s.measures is 4 | 6) || !(s.period_secs is 30 | 60) {
+        fail invalid("Invalid trial dimensions or history window.")
+    }
+}
+
+// The caller selects the trial. Check the divisors, population limits and
+// calendar before the first write. Never round a partial site or monitor bank.
+priv fn trial_layout(p: WorkloadPlan,start: u64) -> TrialLayout fails { Fault } {
+    let s = p.shape
+    check_trial_shape(s)?
+    if s.records < 500 || start < 90*86400 { fail invalid("Invalid trial dimensions or history window.") }
+    let sites = s.records/100
+    if s.monitors%sites != 0 || s.monitors/sites > 20 { fail invalid("Bind one to twenty monitors per site.") }
+    let _ = workload_shift(p,0,start)?
+    let _ = commerce_window(p,start,start)?
+    let newest = workload_ticket(p,0,0,start)?
+    let baseline = start-s.period_secs
+    if newest.opened+4*newest.interval > baseline { fail invalid("Ticket history overlaps the baseline.") }
+    TrialLayout { sites,monitors_per_site:s.monitors/sites,tickets:ticket_population(p)?,baseline }
+}
+
+// The generator uses the same appointment times for every customer.
+// Check a complete round before advancing any company's history.
+priv fn trial_round_time(p: WorkloadPlan,runs: Vec<TicketRun>) -> Option<u64> fails { Fault } {
+    if runs.is_empty() { fail conflict("Missing trial histories.") }
+    let due: Option<u64> = .None
+    for i in 0..runs.len() {
+        let run = runs[i]
+        if run.customer != i || run.start != runs[0].start { fail conflict("Wrong trial history owner or start.") }
+        let next: Option<u64> = if pending_ticket_step(p,run)? is .Some(step) { .Some(step.at) } else { .None }
+        if i > 0 && due != next { fail conflict("Trial histories are out of step.") }
+        due = next
+    }
+    due
+}
+
+priv fn seed_trial_round(path: str,secret: str,p: WorkloadPlan,mut runs: Vec<TicketRun>)
+    needs { std.sys.Clock,std.sim.ClockCtrl,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let at = trial_round_time(p,runs)? ?? fail conflict("No pending ticket history.")
+    for run in mut runs {
+        if !seed_ticket_step(path,secret,p,mut run)? || wall_seconds() != at {
+            fail conflict("Missed a scheduled ticket command.")
+        }
+    }
+}
+
+priv fn advance_trial_clock(at: u64) needs { std.sys.Clock,std.sim.ClockCtrl } fails { Fault } {
+    if at > 9223372036 { fail invalid("Unrepresentable trial time.") }
+    let target = at*1000000000
+    let now = std.sys.Clock.wall().ns
+    if now < 0 || now.to_u64() > target { fail conflict("Cannot rewind the trial clock.") }
+    if now.to_u64() < target { std.sim.ClockCtrl.advance(target-now.to_u64()) }
+    if std.sys.Clock.wall().ns != target.to_i64() { fail conflict("Unexpected trial clock.") }
+}
+
+priv struct TrialEquipment {
+    priv sites: Vec<WorkloadSite> = []
+    priv teams: Vec<InstalledTeam> = []
+    priv monitors: Vec<InstalledMonitor> = []
+}
+
+priv fn install_trial_equipment(path: str,secret: str,p: WorkloadPlan,customer: u64,layout: TrialLayout)
+    -> TrialEquipment needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let equipment = TrialEquipment {}
+    let frame: Vec<InstalledMonitor> = []
+    for number in 0..layout.sites {
+        let site = install_workload_site(path,secret,p,customer,number)?
+        equipment.teams.push(install_workload_team(path,secret,p,customer,number)?)
+        for i in 0..layout.monitors_per_site {
+            let index = number*layout.monitors_per_site+i
+            frame.push(install_workload_monitor(path,secret,p,customer,index,site)?)
+            if frame.len() == WORKLOAD_FRAME_SIZE || index+1 == p.shape.monitors {
+                let count = prime_workload_frame(path,secret,p,frame,layout.baseline)?
+                if count != frame.len()*p.shape.measures { fail conflict("Incomplete trial baseline.") }
+                equipment.monitors.append_move(move frame)
+                frame = []
+            }
+        }
+        equipment.sites.push(move site)
+    }
+    if !frame.is_empty() || equipment.monitors.len() != p.shape.monitors { fail conflict("Missing trial monitors.") }
+    equipment
+}
+
+/// The caller owns one fresh encrypted store and one simulated clock.
+/// Each setup command commits separately. Discard the fixture on failure.
+priv fn prepare_trial_companies(path: str,secret: str,p: WorkloadPlan,start: u64) -> Vec<TrialCompany>
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sim.ClockCtrl } fails { Fault } {
+    let marks = SetupMarks {}
+    prepare_trial_dataset(path,secret,p,start,mut marks)?
+}
+
+priv fn prepare_trial_dataset(path: str,secret: str,p: WorkloadPlan,start: u64,mut marks: SetupMarks) -> Vec<TrialCompany>
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sim.ClockCtrl } fails { Fault } {
+    let layout = trial_layout(p,start)?
+    if std.sys.Clock.wall().ns != ((start-90*86400)*1000000000).to_i64() {
+        fail conflict("Start the trial clock exactly 90 days before demand.")
+    }
+    let runs: Vec<TicketRun> = []
+    for customer in 0..p.shape.customers {
+        install_workload_company(path,secret,p,customer,start)?
+        runs.push(ticket_run(p,customer,start)?)
+    }
+    marks.authorized = .Some(std.perf.now_ns())
+    for _ in 0..(layout.tickets*5) { seed_trial_round(path,secret,p,mut runs)? }
+    if trial_round_time(p,runs)?.is_some() { fail conflict("Unfinished trial history.") }
+    marks.history = .Some(std.perf.now_ns())
+    advance_trial_clock(layout.baseline)?
+    let equipment: Vec<TrialEquipment> = []
+    for customer in 0..p.shape.customers {
+        equipment.push(install_trial_equipment(path,secret,p,customer,layout)?)
+    }
+    marks.equipment = .Some(std.perf.now_ns())
+
+    // The baseline can be in the prior UTC month. Prepare the commercial
+    // book at the epoch so the first trial allowance is already current.
+    advance_trial_clock(start)?
+    let companies: Vec<TrialCompany> = []
+    runs.reverse()
+    for installed in move equipment {
+        let TrialEquipment { sites,teams,monitors } = move installed
+        let tickets = runs.pop() ?? fail conflict("Missing trial history.")
+        let customer = companies.len()
+        if tickets.customer != customer { fail conflict("Wrong trial history.") }
+        let commerce = install_workload_commerce(path,secret,p,customer,start)?
+        let swarm = install_workload_swarm(path,secret,p,customer)?
+        let route = install_workload_delivery(path,secret,p,customer)?
+        companies.push(TrialCompany { customer,tickets,sites,teams,monitors,route,commerce,swarm })
+    }
+    if companies.len() != p.shape.customers || std.sys.Clock.wall().ns != (start*1000000000).to_i64() {
+        fail conflict("Incomplete trial installation.")
+    }
+    companies
+}

@@ -1,0 +1,119 @@
+namespace openmsp
+
+/// Private evidence for one in-process attempt. Keep the request, result
+/// and worker leases out of exported timing rows.
+priv struct TimedDispatch {
+    priv slot: WorkloadSlot
+    priv call: WorkloadCall
+    priv origin_ns: u64
+    priv attempt: TrialAttempt
+    priv answer: Result<Doc,Fault>
+    priv fingerprint: str = ""
+}
+
+priv fn same_offer_call(a: WorkloadCall,b: WorkloadCall) -> bool {
+    a.who == b.who && a.op == b.op && a.input.ordered() == b.input.ordered()
+}
+
+// Detect an accidental reassignment even if a caller replaces both the
+// observed reply and its timing. The store owns durable retry evidence.
+priv fn dispatch_fingerprint(d: TimedDispatch) -> str {
+    let body = match d.answer {
+        .Ok(reply) => reply.ordered()
+        .Err(fault) => std.json.encode(fault)
+    }
+    defer std.text.zeroize(mut body)
+    let input = d.call.input.ordered()
+    defer std.text.zeroize(mut input)
+    digest(encode_parts([std.text.show(d.slot),std.json.encode(d.call.who),d.call.op.wire(),digest(input),
+        "${d.origin_ns}",std.text.show(d.attempt),digest(body)]))
+}
+
+/// Match the caller's original offer and request before returning the
+/// actual result. A refusal cannot acquire a later successful reply.
+priv fn checked_offer_reply(dispatch: TimedDispatch,slot: WorkloadSlot,call: WorkloadCall) -> Doc fails { Fault } {
+    if slot != dispatch.slot || !same_offer_call(call,dispatch.call) ||
+        dispatch.fingerprint != dispatch_fingerprint(dispatch) {
+        fail conflict("The dispatch does not match this offer and attempt.")
+    }
+    match dispatch.answer {
+        .Ok(reply) => reply.clone()
+        .Err(fault) => fail fault.clone()
+    }
+}
+
+priv fn validate_offer_call(p: WorkloadPlan,slot: WorkloadSlot,call: WorkloadCall) fails { Fault } {
+    if workload_slot(p,slot.lane,slot.index) != .Some(slot) || slot.operation != .Some(call.op) {
+        fail invalid("Select the scheduled slot and command.")
+    }
+    if call.who != workload_principal(p,slot.customer,slot.role)? { fail denied() }
+    let tenant = workload_tenant(slot.customer)
+    // GetTenant resolves to the provider directory. Check the explicit
+    // customer separately from the partition selected by the route.
+    if call.op == .ListAuthorizedTenants {
+        if !call.input.fields.is_empty() { fail invalid("Use the unfiltered assigned directory.") }
+    } else if call.input.text("tenant_id") != tenant { fail denied() }
+    let route = call.op.route()
+    let scope = resolve_scope(call.who,call.input,route)?
+    if scope != (if route.scope == .Directory { "_provider" } else { tenant }) { fail denied() }
+}
+
+priv fn offer_started_us(slot: WorkloadSlot,origin_ns: u64,started: u64) -> u64 fails { Fault } {
+    if started < origin_ns || (started-origin_ns)/1000 < slot.due_us {
+        fail conflict("The scheduled command is not due yet.")
+    }
+    (started-origin_ns)/1000
+}
+
+priv fn capture_dispatch(slot: WorkloadSlot,call: WorkloadCall,origin_ns: u64,started: u64,finished: u64,
+    move answer: Result<Doc,Fault>) -> TimedDispatch fails { Fault } {
+    let start_us = offer_started_us(slot,origin_ns,started)?
+    if finished <= started { fail conflict("The clock did not advance. Discard this timing and reconcile the command.") }
+    // A fault can arise before or after admission to the handler. The
+    // adapter does not expose a single admission point for all errors.
+    let (admission,result) = match answer {
+        .Ok(_) => (TrialAdmission.Admitted,TrialReply.Reply)
+        .Err(e) => (TrialAdmission.Unknown,if e.status >= 400 && e.status < 500 { TrialReply.Refused } else { TrialReply.Failed })
+    }
+    let attempt = TrialAttempt { start_us,end_us:(finished-origin_ns)/1000,admission,result }
+    let retained = TimedDispatch { slot,call:call.clone(),origin_ns,attempt,answer:move answer }
+    retained.fingerprint = dispatch_fingerprint(retained)
+    retained
+}
+
+priv fn time_offer_call(path: str,secret: str,slot: WorkloadSlot,call: WorkloadCall,origin_ns: u64)
+    -> TimedDispatch needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let started = std.perf.now_ns()
+    let _ = offer_started_us(slot,origin_ns,started)?
+    let answer = try run_command(path,secret,call.who,call.op,call.input)
+    let finished = std.perf.now_ns()
+    capture_dispatch(slot,call,origin_ns,started,finished,move answer)?
+}
+
+/// Resolve the fixture first. The caller releases each due slot against
+/// the same monotonic origin and checks its business outcome separately.
+priv fn dispatch_offer(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,call: WorkloadCall,origin_ns: u64)
+    -> TimedDispatch needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    validate_offer_call(p,slot,call)?
+    time_offer_call(path,secret,slot,call,origin_ns)?
+}
+
+priv fn validate_worker_report(p: WorkloadPlan,slot: WorkloadSlot,claim: TimedDispatch,report: WorkloadCall,origin_ns: u64)
+    fails { Fault } {
+    if slot.lane != .Worker || claim.slot != slot || claim.origin_ns != origin_ns || claim.call.op != .ClaimDelivery {
+        fail conflict("Select this worker slot's delivery claim.")
+    }
+    validate_offer_call(p,slot,claim.call)?
+    let leased = checked_offer_reply(claim,slot,claim.call)?
+    let success = report.input.read<u64>("http_status")? == 204
+    let expected = workload_delivery_finish(claim.call,leased,success)? ?? fail conflict("An idle claim has no report.")
+    if !same_offer_call(expected,report) { fail conflict("The report differs from the claimed lease or attempt.") }
+}
+
+/// Completion is a consequence of the original poll. Do not consume
+/// another slot or treat the claim itself as successful delivery.
+priv fn dispatch_worker_report(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,claim: TimedDispatch,
+    report: WorkloadCall,origin_ns: u64) -> TimedDispatch needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    validate_worker_report(p,slot,claim,report,origin_ns)?
+    time_offer_call(path,secret,slot,report,origin_ns)?
+}

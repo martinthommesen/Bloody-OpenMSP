@@ -1,0 +1,165 @@
+namespace openmsp
+
+priv struct ObserverResultModel {
+    priv plan: WorkloadPlan
+    priv start: u64
+    priv samples: Vec<ObserverSample>
+    priv expired: Vec<Vec<TrialProof>> = []
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ObserverIssue {
+    Exact, Actor, Slot, Query, Missing, Hidden, Identity, Terms,
+    Period, Truncated, Epoch, Later, Future, Zero, PositionDetail, Expired
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ObserverTrialCase {
+    priv sample: u64
+    priv issue: ObserverIssue = .Exact
+}
+
+impl verify.Named<ObserverIssue> for ObserverResultModel {
+    fn action_name(_m: Self,a: ObserverIssue) -> str { std.text.show(a) }
+}
+
+// Corrupt both observations together. Equal replies can still expose
+// private fields, report the wrong company or misrepresent access.
+priv fn damage_observer(mut x: ObserverSample,issue: ObserverIssue) fails { Fault } {
+    match x.call.op {
+        .GetTenant => {
+            let row = x.reply.read<Doc>("tenant")?
+            if issue == .Hidden { row.set("zitadel_org_id","private") }
+            else if issue == .Identity { row.set("slug","tenant-001") }
+            else { row.number("version",2) }
+            x.reply.put("tenant",row)
+        }
+        .ListAuthorizedTenants => {
+            let rows = x.reply.read<Vec<Doc>>("tenants")?
+            if rows.len() != 1 { fail missing("assigned company") }
+            if issue == .Hidden { rows[0].set("decided_by","private") }
+            else if issue == .Identity { rows[0].set("id","tenant-001") }
+            else { rows[0].set("status","SUSPENDED") }
+            x.reply.put("tenants",rows)
+        }
+        .GetSupportAccess => {
+            if issue == .Hidden { x.reply.set("withdrawal_token","private") }
+            else if issue == .Identity { x.reply.set("assignment_ends_at",stamp(x.reply.time("assignment_ends_at")?+1)) }
+            else { x.reply.toggle("may_read",false) }
+        }
+        .ListSwarmChildren => {
+            let rows = x.reply.read<Vec<Doc>>("children")?
+            if rows.len() != 2 { fail missing("swarm children") }
+            if issue == .Hidden { rows[0].set("requester_pseudonym_id","private") }
+            else if issue == .Identity { rows[1] = rows[0].clone() }
+            else { rows[0].set("lifecycle_state","RESOLVED") }
+            x.reply.put("children",rows)
+        }
+        _ => fail invalid("Unexpected observer command.")
+    }
+}
+
+priv fn check_observer_sample(m: ObserverResultModel,s: ObserverTrialCase) -> bool fails { Fault } {
+    let x = m.samples.get(s.sample) ?? return false
+    let current = x.reply.clone()
+    let page = (m.samples.get(2) ?? return false).reply.clone()
+    match s.issue {
+        .Exact => {}
+        .Expired => {
+            let results = m.expired.get(s.sample) ?? return false
+            let valid = if x.call.op == .ListSwarmChildren { TrialProof.Verified(0) } else { TrialProof.Unresolved }
+            return results == [valid,.Incorrect,.Incorrect,.Incorrect]
+        }
+        .Actor => x.call.who.actor = "another-actor"
+        .Slot => x.slot.due_us += 1
+        .Query => x.call.input.set("tenant_id","tenant-001")
+        .Missing => x.reply.remove("consistency")
+        .Hidden | .Identity | .Terms => {
+            damage_observer(mut x,s.issue)?
+            current = x.reply.clone()
+        }
+        .Period => {
+            if x.call.op == .ListSwarmChildren { x.swarm = .None }
+            else {
+                let rows = page.read<Vec<Doc>>("tenants")?
+                if rows.len() != 1 { return false }
+                rows[0].set("assignment_starts_at",stamp(m.start+1))
+                page.put("tenants",rows)
+            }
+        }
+        .Truncated => {
+            if x.call.op == .ListSwarmChildren { page = x.reply.clone() }
+            let meta = page.read<Doc>("page")?
+            meta.set("next_page_token","1")
+            page.put("page",meta)
+        }
+        .Epoch | .Later | .Future | .Zero | .PositionDetail => {
+            let pos = current.read<Doc>("consistency")?
+            if s.issue == .Epoch { pos.set("store_epoch_id",digest("other store")) }
+            else if s.issue == .Zero { pos.number("jetstream_seq",0) }
+            else if s.issue == .PositionDetail { pos.set("operator_actor","private") }
+            else { pos.number("jetstream_seq",pos.read<u64>("jetstream_seq")?+1) }
+            if !(s.issue is .Epoch | .Later) { x.reply.put("consistency",pos) }
+            if s.issue != .Future { current.put("consistency",pos) }
+        }
+    }
+    let detail = x.call.op is .GetTenant | .GetSupportAccess
+    if !detail && (s.issue is .Period | .Truncated) {
+        x.reply = page.clone()
+        current = page.clone()
+    }
+    let bound = try observer_intent(m.plan,x.slot,m.start,x.call,x.swarm)
+    if (s.issue is .Actor | .Slot | .Query) || (s.issue == .Period && x.call.op == .ListSwarmChildren) {
+        return bound.is_err()
+    }
+    let .Ok(intent) = bound else { return false }
+    let eligibility: Option<Doc> = if detail { .Some(page) } else { .None }
+    let proof = observer_proof(intent,x.reply,current,eligibility) ?? TrialProof.Incorrect
+    let expected: TrialProof = match s.issue {
+        .Exact => .Verified(0)
+        .Later => .Unresolved
+        _ => .Incorrect
+    }
+    proof == expected
+}
+
+impl verify.Model<ObserverTrialCase,ObserverIssue> for ObserverResultModel {
+    fn init(m: Self,mut out: Vec<ObserverTrialCase>) {
+        for i in 0..m.samples.len() { out.push(ObserverTrialCase { sample:i }) }
+    }
+    fn actions(_m: Self,_s: ObserverTrialCase,mut out: Vec<ObserverIssue>) {
+        for issue in ObserverIssue.values() { out.push(issue) }
+    }
+    fn step(_m: Self,s: ObserverTrialCase,a: ObserverIssue) -> Option<ObserverTrialCase> {
+        .Some(ObserverTrialCase { sample:s.sample,issue:a })
+    }
+    fn check(m: Self,s: ObserverTrialCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_observer_sample(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("ObserverResult",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the scheduled public projection and current position count as an observer success" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let plan = workload_plan(.Medium,.Distributed,1,953)?
+        let path = "/observer/model.db"
+        let (start,samples) = observer_samples(path,plan)?
+        let model = ObserverResultModel { plan,start,samples }
+        std.sim.ClockCtrl.advance(3580000000000)
+        assert wall_seconds() == start+3600
+        for original in model.samples {
+            let results: Vec<TrialProof> = []
+            for issue in [ObserverIssue.Exact,.Hidden,.Identity,.Terms] {
+                let x = original.clone()
+                if issue != .Exact { damage_observer(mut x,issue)? }
+                results.push(confirm_workload_observer(path,STORE_TEST_KEY,plan,x.slot,start,x.call,x.reply,x.swarm)?)
+            }
+            model.expired.push(results)
+        }
+        let spec = verify.spec<ObserverResultModel,ObserverTrialCase,ObserverIssue>(model)
+        let run = spec.try_explore(.{ name:"ObserverResult",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 64 && run.space.generated_edges() == 1024
+    }
+}

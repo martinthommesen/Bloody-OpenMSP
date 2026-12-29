@@ -1,0 +1,159 @@
+namespace openmsp
+
+priv fn commerce_trial(path: str,p: WorkloadPlan,start: u64) -> WorkloadCommerce
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    initialize_disposable_store(path,STORE_TEST_KEY)?
+    install_workload_company(path,STORE_TEST_KEY,p,0,start)?
+    let before = inspect_store(path,STORE_TEST_KEY,"")?
+    for invalid in [0u64,start-2,std.u64.MAX] {
+        if (try install_workload_commerce(path,STORE_TEST_KEY,p,0,invalid)).is_ok() { fail conflict("invalid trial start") }
+    }
+    if inspect_store(path,STORE_TEST_KEY,"")? != before { fail conflict("invalid setup changed the store") }
+    install_workload_commerce(path,STORE_TEST_KEY,p,0,start)?
+}
+
+test "a scheduled owner consumes one allowance across a lost reply and confirms a second reviewed change" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1631)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/commerce/usage.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let start = wall_seconds()+1
+        let book = commerce_trial(path,p,start)?
+        let a = workload_slot(p,.Interactive,69) ?? fail missing("first allowance")
+        let b = workload_slot(p,.Interactive,195) ?? fail missing("second allowance")
+        assert a.due_us == 13988945 && b.due_us == 39024714
+        let first = workload_commerce_call(p,a,book)?
+        let stale = workload_commerce_call(p,b,book)?
+        assert first.who == workload_principal(p,0,.Owner)? && first.op == .RecordEntitlementUsage
+        assert first.input.require("tenant_id")? == "tenant-000" && first.input.require("kind")? == "CONSUME"
+        assert first.input.require("expected_reset_at")? == "2027-02-01T00:00:00Z"
+        assert first.input.read<u64>("expected_version")? == 1 && first.input.read<u64>("expected_term_index")? == 0
+        assert first.input.read<u64>("expected_usage_version")? == 0 && first.input.read<u64>("units")? == 1
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        std.sim.ClockCtrl.advance(1000000000+a.due_us*1000)
+        let admin = workload_principal(p,0,.Admin)?
+        assert (try run_command(path,STORE_TEST_KEY,admin,first.op,first.input)) is .Err(e) && e.status == 403
+        let unkeyed = first.input.clone()
+        unkeyed.remove("idempotency_key")
+        assert (try run_command(path,STORE_TEST_KEY,first.who,first.op,unkeyed)) is .Err(e) && e.status == 400
+        let wrong = first.input.clone()
+        wrong.set("expected_reset_at","2027-01-01T00:00:00Z")
+        assert (try run_command(path,STORE_TEST_KEY,first.who,first.op,wrong)) is .Err(e) && e.status == 409
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+        let lost = run_command(path,STORE_TEST_KEY,first.who,first.op,first.input)?
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        let recovered = run_command(path,STORE_TEST_KEY,first.who,first.op,first.input)?
+        assert lost.ordered() == recovered.ordered() && saved.journal_entries == before.journal_entries+1
+        let changed = first.input.clone()
+        changed.number("units",2)
+        assert (try run_command(path,STORE_TEST_KEY,first.who,first.op,changed)) is .Err(e) && e.status == 409
+        let initial = book.clone()
+        let altered = recovered.read<Doc>("event")?
+        altered.set("actor","different-owner")
+        let bad = field("event",altered)
+        assert (try confirm_workload_commerce(path,STORE_TEST_KEY,p,a,mut book,bad)).is_err()
+        let padded = recovered.read<Doc>("event")?
+        padded.set("tenant_id"," tenant-000 ")
+        assert (try confirm_workload_commerce(path,STORE_TEST_KEY,p,a,mut book,field("event",padded))).is_err()
+        assert initial == book
+        let proof = confirm_workload_commerce(path,STORE_TEST_KEY,p,a,mut book,recovered)?
+        assert proof == .Verified(1) && book.usage_version == 1
+        let window = workload_window(p,.Interactive,a.index,1)?
+        record_trial(mut window,a,10,[trial_sample(a,0,2,.LostReply),trial_sample(a,3,9,.Reply)],proof)?
+        let totals = trial_summary(window)?
+        assert totals.on_time == 1 && totals.once == 1 && totals.attempts == 2 && totals.retries == 1
+        assert (try confirm_workload_commerce(path,STORE_TEST_KEY,p,a,mut book,recovered)).is_err()
+        std.sim.ClockCtrl.advance((b.due_us-a.due_us)*1000)
+        assert (try run_command(path,STORE_TEST_KEY,stale.who,stale.op,stale.input)) is .Err(e) && e.status == 409
+        assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+        let next = workload_commerce_call(p,b,book)?
+        assert next.input.read<u64>("expected_usage_version")? == 1
+        assert next.input.require("external_usage_ref")? != first.input.require("external_usage_ref")?
+        let reply = run_command(path,STORE_TEST_KEY,next.who,next.op,next.input)?
+        assert confirm_workload_commerce(path,STORE_TEST_KEY,p,b,mut book,reply)? == .Verified(1)
+        assert book.usage_version == 2
+        let query = next.input.only("tenant_id site_id subscription_id")
+        let balances = run_command(path,STORE_TEST_KEY,next.who,.GetSubscriptionEntitlements,query)?.child("entitlements")
+        assert check_balance(balances,"minutes",2,21598)?
+        let past = next.input.only("tenant_id site_id subscription_id")
+        past.set("at","2026-12-31T23:59:59Z")
+        let prior = run_command(path,STORE_TEST_KEY,next.who,.GetSubscriptionEntitlements,past)?.child("entitlements")
+        assert check_balance(prior,"minutes",0,21600)?
+    }
+}
+
+test "reviewed prior and current bills stay distinct from both signed auditor downloads" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1632)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/commerce/export.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let book = commerce_trial(path,p,wall_seconds()+1)?
+        let owner = workload_principal(p,0,.Owner)?
+        let q = field("tenant_id","tenant-000")
+        q.set("site_id",book.site)
+        q.set("currency","NOK")
+        let saved = inspect_store(path,STORE_TEST_KEY,"")?
+        let rows = run_command(path,STORE_TEST_KEY,owner,.ListSiteBills,q)?.read<Vec<Doc>>("bills")?
+        assert rows.len() == 1 && rows[0].require("billing_period")? == "2026-12"
+        assert rows[0].read<i64>("total_minor")? == 2198 && rows[0].read<u64>("line_count")? == 2
+        q.set("billing_period","2026-12")
+        assert (try run_command(path,STORE_TEST_KEY,owner,.PreviewSiteBill,q)) is .Err(e) && e.status == 409
+        q.set("billing_period","2027-01")
+        let open = run_command(path,STORE_TEST_KEY,owner,.PreviewSiteBill,q)?.read<Doc>("bill")?
+        assert open.read<i64>("total_minor")? == 1998 && open.read<u64>("line_count")? == 1
+        q.set("expected_digest",open.require("digest")?)
+        q.set("idempotency_key","early-issue")
+        assert (try run_command(path,STORE_TEST_KEY,owner,.IssueSiteBill,q)) is .Err(e) && e.status == 409
+        let elapsed = 0u64
+        std.sim.ClockCtrl.advance(1000000000)
+        for i in 0..2 {
+            let slot = workload_slot(p,.Export,i) ?? fail missing("export")
+            std.sim.ClockCtrl.advance((slot.due_us-elapsed)*1000)
+            elapsed = slot.due_us
+            let call = workload_commerce_call(p,slot,book)?
+            let period = if i == 0 { "2026-12" } else { "2027-01" }
+            assert call.who == workload_principal(p,0,.Auditor)? && call.op == .ExportTenantUsageStatements
+            assert call.input.require("billing_period")? == period && !call.input.has("idempotency_key")
+            let outsider = Principal { actor:call.who.actor.clone(),tenant:"tenant-001",role:.Auditor }
+            assert (try run_command(path,STORE_TEST_KEY,outsider,call.op,call.input)) is .Err(e) && e.status == 403
+            let file = run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+            assert file.read<u64>("row_count")? == 1 && file.require("filename")? == "usage-$period.csv"
+            let content = file.read<str>("content")?
+            assert content.starts_with("$EXPECTED_USAGE_HEADER\r\n") && content.contains(",tenant-000,provider,$period,")
+            let copy = book.clone()
+            let altered = file.clone()
+            let more = "$content\r\n"
+            altered.set("content",more)
+            altered.set("sha256",digest(more))
+            assert (try confirm_workload_commerce(path,STORE_TEST_KEY,p,slot,mut book,altered)).is_err()
+            assert book == copy
+            assert confirm_workload_commerce(path,STORE_TEST_KEY,p,slot,mut book,file)? == .Verified(0)
+            assert run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?.ordered() == file.ordered()
+        }
+        assert inspect_store(path,STORE_TEST_KEY,"")? == saved
+    }
+}
+
+test "commercial setup uses a full previous month and keeps every scheduled release before the allowance resets" {
+    let p = workload_plan(.Stress,.Concentrated,24,42)?
+    let leap = exact_second("2028-03-01T00:00:00Z")?
+    let end = exact_second("2028-04-01T00:00:00Z")?
+    let current = commerce_window(p,leap,leap)?
+    assert current.start == leap && current.end == end
+    let prior = usage_month(current.start-1)
+    assert prior.end == leap && prior.end-prior.start == 29*86400
+    assert (try commerce_window(p,leap,leap-1)).is_err()
+    assert (try commerce_window(p,leap,leap+1)).is_err()
+    assert (try commerce_window(p,9223372036,9223372036)).is_err()
+    for size in WorkloadSize.values() {
+        let plan = workload_plan(size,.Distributed,24,0)?
+        let slots = workload_offers(plan,.Interactive)
+        assert slots%400 == 0 && (slots/400*20+plan.shape.customers-1)/plan.shape.customers <= 21600
+    }
+    verify.property(.{ name:"CommerceReset",seed:20270115,trials:48 }) { mut tape =>
+        let lead = 1+tape.pick(172800)
+        (try commerce_window(p,end-lead,leap)).is_ok() == (lead >= 86400)
+    }
+}

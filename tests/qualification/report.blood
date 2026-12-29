@@ -1,0 +1,132 @@
+namespace openmsp
+
+test "mixed report keeps the scheduled denominator, retry history and infinite offered ranks in JSON" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let report = trial_report(p,1)?
+    let first = next_offer(report.cursor) ?? fail missing("first offer")
+    let inspection = workload_slot(p,.Inventory,0) ?? fail missing("inspection")
+    assert first.operation == .Some(.GetAsset) && inspection.operation.is_none()
+    assert (try add_offer_result(mut report,inspection,[],.Dropped)) is .Err(e) && e.status == 409
+    assert next_offer(report.cursor) == .Some(first) && (try finish_trial_report(report)).is_err()
+    let retry: Vec<TrialAttempt> = [trial_sample(first,4,10,.LostReply),trial_sample(first,14,1000000,.Reply)]
+    add_offer_result(mut report,first,retry,.Verified(0))?
+    assert (try add_offer_result(mut report,first,retry,.Verified(0))).is_err()
+    let graph = next_offer(report.cursor) ?? fail missing("graph")
+    add_offer_result(mut report,graph,[trial_sample(graph,0,3000001,.Reply)],.Verified(0))?
+    let ticket = next_offer(report.cursor) ?? fail missing("ticket")
+    add_offer_result(mut report,ticket,[],.Dropped)?
+    let asset = next_offer(report.cursor) ?? fail missing("asset")
+    add_offer_result(mut report,asset,[trial_sample(asset,0,12,.Refused,.NotAdmitted)],.Rejected)?
+    assert (try add_offer_result(mut report,inspection,[],.Inspected(0))).is_err()
+    assert next_offer(report.cursor) == .Some(inspection)
+    add_offer_result(mut report,inspection,[],.Inspected(inspection.due_us))?
+    assert (try finish_trial_report(report)).is_err()
+    let history = next_offer(report.cursor) ?? fail missing("history")
+    add_offer_result(mut report,history,[trial_sample(history,0,15,.Timeout,.Unknown)],.Unresolved)?
+    assert next_offer(report.cursor).is_none()
+    let out = parse(std.json.encode(finish_trial_report(report)?))?
+    let all = out.read<TrialSummary>("summary")?
+    assert out.num("seconds") == 1 && all.slots == 6 && all.inspected == 1 && all.offered == 5
+    assert out.read<u64>("late_inspections")? == 0
+    assert all.attempts == 5 && all.launched == 4 && all.retries == 1 && all.lost_replies == 1
+    assert all.successful == 2 && all.on_time == 1 && all.late == 1 && all.rejected == 1
+    assert all.failed == 1 && all.dropped == 1 && all.unresolved == 1 && all.unknown_admission == 1
+    assert all.success_us.p50 == .Some(1000000) && all.success_us.p99 == .Some(3000001)
+    assert all.offered_us.n == 5 && all.offered_us.finite == 2 && all.offered_us.p50.is_none()
+    let offered = out.child("summary").child("offered_us")
+    assert offered.has("p99") && offered.value("p99").is_null()
+    let lanes = out.read<Doc>("lanes")?
+    assert lanes.fields.len() == 2 && lanes.child("Inventory").child("operations").fields.is_empty()
+    let ui = lanes.read<Doc>("Interactive")?
+    let summary = ui.read<TrialSummary>("summary")?
+    assert summary.slots == 5 && summary == ui.child("cohorts").read<TrialSummary>("Ordinary")?
+    let reads = ui.child("operations").read<TrialSummary>("GetAsset")?
+    assert reads.offered == 2 && reads.lost_replies == 1 && reads.on_time == 1 && reads.failed == 1
+    assert ui.child("deadlines_us").num("GetAsset") == 1000000
+    assert ui.child("deadlines_us").num("GetServiceSubgraph") == 3000000
+    assert ui.child("deadlines_us").num("GetPerformanceHistory") == 2000000
+    assert (try add_offer_result(mut report,history,[],.Dropped)).is_err()
+    assert finish_trial_report(report)?.ordered() == out.ordered()
+}
+
+test "one minute includes all eight lanes, changed inventory, idle polls and a single merged latency distribution" {
+    let p = workload_plan(.Small,.Distributed,1,41)?
+    let report = trial_report(p,60)?
+    let refresh_us = 0u64
+    while next_offer(report.cursor) is .Some(slot) {
+        if slot.lane == .Interactive { add_offer_result(mut report,slot,[],.Dropped)?; continue }
+        let .Some(op) = slot.operation else {
+            let observed = if slot.index == 1 { 3600000001u64 } else { 3600000000u64 }
+            add_offer_result(mut report,slot,[],.Inspected(observed))?
+            continue
+        }
+        let duration = match slot.lane {
+            .Inventory => { refresh_us = 3600000001-slot.due_us; refresh_us }
+            .Telemetry => 60000000u64
+            .Integration | .History => 2000000u64
+            .Worker => 5000000u64
+            .Export | .Import => 3000000u64
+            .Interactive => fail invalid("unexpected foreground offer")
+        }
+        let idle = slot.lane == .Worker && slot.index < 6
+        let changes = if op.route().writes() && !idle { 1u64 } else { 0u64 }
+        add_offer_result(mut report,slot,[trial_sample(slot,0,duration,.Reply)],.Verified(changes))?
+    }
+    let out = finish_trial_report(report)?
+    let total = out.read<TrialSummary>("summary")?
+    assert total.slots == 369 && total.offered == 320 && total.inspected == 49
+    assert out.read<u64>("late_inspections")? == 1
+    assert total.dropped == 300 && total.successful == 14 && total.on_time == 13 && total.late == 1
+    assert total.failed == 6 && total.no_change == 6 && total.success_us.p50 == .Some(5000000)
+    assert total.success_us.p95 == .Some(refresh_us) && total.offered_us.p50.is_none()
+    let lanes = out.read<Doc>("lanes")?
+    assert lanes.fields.len() == 8
+    let inventory = lanes.read<Doc>("Inventory")?
+    assert inventory.text("deadline_origin") == "hour_start"
+    assert inventory.child("deadlines_us").num("IngestAssertions") == 3600000000
+    assert inventory.child("cohorts").read<TrialSummary>("Background")?.late == 1
+    let workers = lanes.child("Worker").child("operations").read<TrialSummary>("ClaimDelivery")?
+    assert workers.offered == 12 && workers.once == 6 && workers.no_change == 6
+    assert lanes.child("Interactive").child("cohorts").read<TrialSummary>("Provider")?.dropped > 0
+}
+
+test "each lane is bounded before dispatch and an offer due at the cutoff belongs to the next window" {
+    let p = workload_plan(.Reference,.Concentrated,1,522)?
+    assert (try trial_report(p,0)).is_err() && (try trial_report(p,std.u64.MAX)).is_err()
+    let _ = trial_report(p,8)?
+    assert (try trial_report(p,9)).is_err()
+    let small = workload_plan(.Small,.Distributed,1,42)?
+    let _ = trial_report(small,3600)?
+    assert (try trial_report(small,3601)).is_err()
+    let edge = workload_slot(p,.Interactive,1000) ?? fail missing("cutoff")
+    assert edge.due_us == 1000000
+    let report = trial_report(p,1)?
+    while next_offer(report.cursor) is .Some(slot) {
+        assert slot.due_us < edge.due_us
+        add_offer_result(mut report,slot,[],.Dropped)?
+    }
+    assert (try add_offer_result(mut report,edge,[],.Dropped)).is_err()
+    let ui = finish_trial_report(report)?.child("lanes").read<Doc>("Interactive")?
+    assert ui.read<TrialSummary>("summary")?.dropped == 1000
+    for name in ["Provider","Quiet","Hot","Ordinary"] {
+        assert ui.child("cohorts").read<TrialSummary>(name)?.dropped > 0
+    }
+}
+
+priv fn trial_cutoff_case(size: WorkloadSize,lane: WorkloadLane,seed: u64,pick: u64) -> bool fails { Fault } {
+    let p = workload_plan(size,.Distributed,24,seed)?
+    let index = pick%workload_offers(p,lane)
+    let slot = workload_slot(p,lane,index) ?? return false
+    trial_prefix_count(p,lane,slot.due_us)? == index && trial_prefix_count(p,lane,slot.due_us+1)? == index+1
+}
+
+test "the first excluded index changes by one across generated release instants" {
+    verify.property(.{ name:"TrialCutoff",seed:20261229,trials:48 }) { mut tape =>
+        let sizes = WorkloadSize.values()
+        let lanes = WorkloadLane.values()
+        let size = sizes[tape.pick(sizes.len())]
+        let lane = lanes[tape.pick(lanes.len())]
+        let seed = tape.pick(1000000)
+        trial_cutoff_case(size,lane,seed,tape.pick(20001)) ?? false
+    }
+}

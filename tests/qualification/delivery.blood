@@ -1,0 +1,162 @@
+namespace openmsp
+
+priv fn scheduled_delivery(p: WorkloadPlan,route: WorkloadDelivery,lane: WorkloadLane,i: u64)
+    -> WorkloadCall needs { std.sim.ClockCtrl } fails { Fault } {
+    let slot = workload_slot(p,lane,i) ?? fail missing("scheduled delivery")
+    std.sim.ClockCtrl.set_wall_base((1800000000000000000u64+slot.due_us*1000).to_i64())
+    workload_delivery_call(p,slot,route)?
+}
+
+priv fn run_delivery_offer(path: str,call: WorkloadCall)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    run_command(path,STORE_TEST_KEY,call.who,call.op,call.input)?
+}
+
+test "scheduled alarm and offline delivery retain one queued event across a failure and exact retries" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(43)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/delivery/qualification.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        let tenant = workload_tenant(0)
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,wall_seconds())?
+        let route = install_workload_delivery(path,STORE_TEST_KEY,p,0)?
+        let before = stored_text(path,tenant)?
+        assert install_workload_delivery(path,STORE_TEST_KEY,p,0)? == route
+        let initial = scheduled_delivery(p,route,.Worker,0)?
+        assert initial.op == .ClaimDelivery && !initial.input.has("idempotency_key")
+        assert initial.who == workload_principal(p,0,.Worker)?
+        let peers = initial.input.read<Vec<ApprovedPeer>>("destinations")?
+        assert peers.len() == 1 && peers[0].id == route.subscription && peers[0].version == 1
+        assert peers[0].url == "https://offline.invalid/tenant-000" && peers[0].secret_ref_uri.is_empty()
+        let idle = run_delivery_offer(path,initial)?
+        assert workload_delivery_outcome(initial,idle)? == .Idle
+        assert workload_delivery_finish(initial,idle,true)?.is_none()
+        assert stored_text(path,tenant)? == before
+
+        let ingest = scheduled_delivery(p,route,.Integration,0)?
+        assert ingest.op == .IngestAlarm && ingest.who == initial.who && ingest.input.has("idempotency_key")
+        let alarm = run_delivery_offer(path,ingest)?
+        let id = alarm.child("alarm").require("id")?
+        assert workload_delivery_outcome(ingest,alarm)? == .Enqueued(id.clone())
+        let queued = stored_text(path,tenant)?
+        assert run_delivery_offer(path,ingest)?.ordered() == alarm.ordered()
+        let conflict_call = ingest.clone()
+        conflict_call.input.set("specific_problem","changed")
+        let conflict_result = try run_delivery_offer(path,conflict_call)
+        assert conflict_result is .Err(e) && e.status == 409
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { pending:1 }
+        assert stored_text(path,tenant)? == queued
+
+        let poll = scheduled_delivery(p,route,.Worker,12)?
+        let claim = run_delivery_offer(path,poll)?
+        let item = claim.read<Doc>("delivery")?
+        let delivery_id = item.require("id")?
+        assert parse(item.require("payload")?)?.child("event").text("id") == id
+        assert workload_delivery_outcome(poll,claim)? == .Claimed(delivery_id.clone(),1)
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { sending:1 }
+        let wrong = claim.clone()
+        let forged = item.clone()
+        forged.set("callback_url","https://foreign.invalid/receive")
+        wrong.put("delivery",forged)
+        assert (try workload_delivery_finish(poll,wrong,true)).is_err()
+        let payload = parse(item.require("payload")?)?
+        let event = payload.read<Doc>("event")?
+        event.set("tenant_id","tenant-001")
+        payload.put("event",event)
+        forged.set("callback_url",peers[0].url)
+        forged.set("payload",payload.ordered())
+        wrong.put("delivery",forged)
+        assert (try workload_delivery_finish(poll,wrong,true)).is_err()
+
+        let failure = workload_delivery_finish(poll,claim,false)? ?? fail missing("failure report")
+        assert failure.op == .CompleteDelivery && failure.who == poll.who && failure.input.num("http_status") == 503
+        let refused = run_delivery_offer(path,failure)?
+        assert workload_delivery_outcome(failure,refused)? == .Retry
+        let premature = refused.clone()
+        premature.put("status",DeliveryStatus.DeadLetter)
+        assert (try workload_delivery_outcome(failure,premature)).is_err()
+        let deferred = stored_text(path,tenant)?
+        assert run_delivery_offer(path,failure)?.ordered() == refused.ordered()
+        let changed = workload_delivery_finish(poll,claim,true)? ?? fail missing("altered report")
+        let reused = try run_delivery_offer(path,changed)
+        assert reused is .Err(e) && e.status == 409
+        assert (try workload_delivery_outcome(changed,refused)).is_err()
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { pending:1 }
+        assert stored_text(path,tenant)? == deferred
+
+        let next = scheduled_delivery(p,route,.Worker,13)?
+        let replacement = run_delivery_offer(path,next)?
+        assert workload_delivery_outcome(next,replacement)? == .Claimed(delivery_id.clone(),2)
+        let success = workload_delivery_finish(next,replacement,true)? ?? fail missing("success report")
+        assert success.input.num("http_status") == 204 && success.input.text("lease") != failure.input.text("lease")
+        assert success.input.require("idempotency_key")? != failure.input.require("idempotency_key")?
+        let delivered = run_delivery_offer(path,success)?
+        assert workload_delivery_outcome(success,delivered)? == .Delivered
+        assert (try workload_delivery_outcome(failure,delivered)).is_err()
+        assert (try workload_delivery_outcome(success,field("status",DeliveryStatus.Delivered))).is_err()
+        let unkeyed = success.clone()
+        unkeyed.input.remove("idempotency_key")
+        assert (try workload_delivery_outcome(unkeyed,delivered)).is_err()
+        let closed = stored_text(path,tenant)?
+        assert run_delivery_offer(path,success)?.ordered() == delivered.ordered()
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { delivered:1 }
+        let last = scheduled_delivery(p,route,.Worker,14)?
+        assert workload_delivery_outcome(last,run_delivery_offer(path,last)?)? == .Idle
+        assert stored_text(path,tenant)? == closed
+
+        let second = scheduled_delivery(p,route,.Integration,1)?
+        let another = run_delivery_offer(path,second)?
+        assert another.child("alarm").require("id")? != id
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { pending:1,delivered:1 }
+        let retire = field("subscription_id",route.subscription)
+        retire.number("expected_version",1)
+        let _ = run_command(path,STORE_TEST_KEY,workload_principal(p,0,.Admin)?,.UnregisterHubSubscription,retire)?
+        let inactive = stored_text(path,tenant)?
+        assert (try install_workload_delivery(path,STORE_TEST_KEY,p,0)).is_err()
+        let unavailable = run_delivery_offer(path,last)?
+        assert unavailable.num("unavailable") == 1
+        assert (try workload_delivery_outcome(last,unavailable)).is_err()
+        assert (try workload_delivery_backlog(path,STORE_TEST_KEY,p,route)).is_err()
+        assert stored_text(path,tenant)? == inactive
+    }
+}
+
+test "paired delivery schedules preserve the same tenant identity, actor and request" {
+    let p = workload_plan(.Reference,.Distributed,24,42)?
+    let pair = workload_plan(.Reference,.Concentrated,24,42)?
+    verify.property(.{ name:"DeliveryBinding",seed:20261229,trials:48 }) { mut tape =>
+        let lane = if tape.pick(2) == 0 { WorkloadLane.Worker } else { WorkloadLane.Integration }
+        paired_delivery_binding(p,pair,lane,tape.pick(workload_offers(p,lane))) ?? false
+    }
+}
+
+priv fn paired_delivery_binding(p: WorkloadPlan,pair: WorkloadPlan,lane: WorkloadLane,index: u64) -> bool fails { Fault } {
+    let slot = workload_slot(p,lane,index) ?? return false
+    let other = workload_slot(pair,lane,index) ?? return false
+    let route = WorkloadDelivery { customer:slot.customer,subscription:"events" }
+    let call = workload_delivery_call(p,slot,route)?
+    let second = workload_delivery_call(pair,other,route)?
+    slot == other && call.op == second.op && call.who == second.who && call.input.ordered() == second.input.ordered()
+}
+
+test "delivery offers bind a real background slot to its own customer" {
+    let p = workload_plan(.Medium,.Concentrated,1,42)?
+    for lane in [WorkloadLane.Integration,.Worker] {
+        let slot = workload_slot(p,lane,0) ?? fail missing("background offer")
+        let route = WorkloadDelivery { customer:slot.customer,subscription:"events" }
+        let call = workload_delivery_call(p,slot,route)?
+        assert call.who == workload_principal(p,slot.customer,.Worker)?
+        assert call.input.text("tenant_id") == workload_tenant(slot.customer)
+        let altered = slot
+        altered.due_us += 1
+        assert (try workload_delivery_call(p,altered,route)).is_err()
+        let foreign = route.clone()
+        foreign.customer = (slot.customer+1)%30
+        assert (try workload_delivery_call(p,slot,foreign)).is_err()
+    }
+    let other = workload_slot(p,.History,0) ?? fail missing("history offer")
+    let route = WorkloadDelivery { customer:other.customer,subscription:"events" }
+    assert (try workload_delivery_call(p,other,route)).is_err()
+}

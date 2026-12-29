@@ -1,0 +1,246 @@
+namespace openmsp
+
+@derive(Eq)
+priv struct WorkloadDelivery {
+    priv customer: u64
+    priv subscription: str
+}
+
+@derive(Eq,Show)
+priv enum WorkloadDeliveryOutcome { Enqueued(str), Idle, Claimed(str,u64), Retry, Delivered, DeadLetter }
+
+@derive(Copy,Eq,Show)
+priv struct WorkloadBacklog {
+    priv pending: u64 = 0
+    priv sending: u64 = 0
+    priv delivered: u64 = 0
+    priv dead_letter: u64 = 0
+}
+
+priv fn workload_delivery_url(tenant: str) -> str { "https://offline.invalid/$tenant" }
+
+priv fn workload_delivery_peer(tenant: str,id: str) -> ApprovedPeer {
+    ApprovedPeer { id:id.clone(),version:1,url:workload_delivery_url(tenant),secret_ref_uri:"" }
+}
+
+priv fn workload_delivery_subscription(tenant: str) -> Doc {
+    let q = field("tenant_id",tenant)
+    q.set("tmf_api_code",event_topic(.Alarms))
+    q.set("callback_url",workload_delivery_url(tenant))
+    q.set("query_filter","eventType=${event_code(.Alarm)}&contains=qualification-alarm-$tenant-")
+    q.set("idempotency_key","qualification-hub-$tenant")
+    q
+}
+
+priv fn check_workload_destination(path: str,secret: str,admin: Principal,id: str)
+    -> str needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let q = workload_delivery_subscription(admin.tenant)
+    let query = field("subscription_id",id)
+    query.set("tenant_id",admin.tenant)
+    let reply = run_command(path,secret,admin,.GetHubSubscription,query)?
+    let row = reply.read<Doc>("subscription")?
+    let policy = DeliveryPolicy {}
+    if !approved(workload_delivery_peer(admin.tenant,id),.Event,row,"") ||
+        row.text("tenant_id") != admin.tenant || row.text("tmf_api_code") != q.text("tmf_api_code") ||
+        row.text("query_filter") != q.text("query_filter") || row.read<DeliveryPolicy>("delivery_policy")? != policy {
+        fail conflict("The scheduled alarm destination changed.")
+    }
+    reply.read<Doc>("consistency")?.ordered()
+}
+
+/// A registration receipt can outlive its route. Check current consent
+/// and the original pin before using the result of a repeated setup.
+priv fn install_workload_delivery(path: str,secret: str,p: WorkloadPlan,customer: u64)
+    -> WorkloadDelivery needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let admin = workload_principal(p,customer,.Admin)?
+    let saved = run_command(path,secret,admin,.RegisterHubSubscription,workload_delivery_subscription(admin.tenant))?
+    let id = saved.child("subscription").require("id")?
+    let _ = check_workload_destination(path,secret,admin,id)?
+    WorkloadDelivery { customer,subscription:id }
+}
+
+priv struct WorkloadAlarm {
+    priv identity: str
+    priv resource: str
+    priv severity: str = "MAJOR"
+    priv problem: str = "Sensor offline"
+}
+
+priv fn workload_alarm(tenant: str,index: u64) -> WorkloadAlarm {
+    WorkloadAlarm { identity:"qualification-alarm-$tenant-$index",resource:"urn:qualification:$tenant:sensor" }
+}
+
+priv fn workload_delivery_call(p: WorkloadPlan,slot: WorkloadSlot,route: WorkloadDelivery) -> WorkloadCall fails { Fault } {
+    if workload_slot(p,slot.lane,slot.index) != .Some(slot) || slot.customer != route.customer ||
+        route.subscription.trim().is_empty() || slot.role != .Worker { fail invalid("Unbound delivery offer.") }
+    let who = workload_principal(p,slot.customer,.Worker)?
+    let q = field("tenant_id",who.tenant)
+    let op = match slot.lane {
+        .Integration => {
+            let alarm = workload_alarm(who.tenant,slot.index)
+            q.set("idempotency_key",alarm.identity)
+            q.set("external_alarm_id",alarm.identity)
+            q.set("dedup_fingerprint",alarm.identity)
+            q.set("affected_resource_uri",alarm.resource)
+            q.set("perceived_severity",alarm.severity)
+            q.set("specific_problem",alarm.problem)
+            Operation.IngestAlarm
+        }
+        .Worker => {
+            q.put<Vec<ApprovedPeer>>("destinations",[workload_delivery_peer(who.tenant,route.subscription)])
+            Operation.ClaimDelivery
+        }
+        _ => fail invalid("Expected an integration or worker offer.")
+    }
+    if slot.operation != .Some(op) { fail invalid("Unexpected scheduled delivery operation.") }
+    WorkloadCall { who,op,input:q }
+}
+
+// An event and the stored alarm can agree on a different incident.
+// Reconstruct the scheduled input independently of both.
+priv fn workload_alarm_id(tenant: str,row: Doc) -> str fails { Fault } {
+    let fingerprint = row.read<str>("dedup_fingerprint")?
+    let suffix = fingerprint.strip_prefix("qualification-alarm-$tenant-") ?? fail conflict("Unexpected alarm source.")
+    let index = std.num.parse_u64(suffix) ?? fail conflict("Unexpected alarm identity.")
+    let alarm = workload_alarm(tenant,index)
+    if row.text("tenant_id") != tenant || fingerprint != alarm.identity || row.text("external_alarm_id") != alarm.identity ||
+        row.text("affected_resource_uri") != alarm.resource || row.text("perceived_severity") != alarm.severity ||
+        row.text("specific_problem") != alarm.problem || row.has("alarm_type") || row.has("probable_cause") ||
+        row.has("connector_binding_id") || row.has("source_connector_binding_id") ||
+        row.text("alarm_state") != "RAISED" || row.read<u64>("version")? != 1 ||
+        !row.read<str>("suppressed_by_maint_id")?.is_empty() { fail conflict("Unexpected scheduled alarm.") }
+    let _ = row.require("work_item_id")?
+    row.require("id")?
+}
+
+priv fn workload_claim_outcome(call: WorkloadCall,reply: Doc) -> WorkloadDeliveryOutcome fails { Fault } {
+    let peers = call.input.read<Vec<ApprovedPeer>>("destinations")?
+    if call.input.has("idempotency_key") || peers.len() != 1 || peers[0].id.is_empty() ||
+        reply.read<u64>("unavailable")? != 0 || reply.read<u64>("expired_deliveries")? != 0 ||
+        reply.read<u64>("cancelled_deliveries")? != 0 { fail conflict("Delivery route unavailable or work expired.") }
+    let tenant = call.who.tenant
+    let peer = workload_delivery_peer(tenant,peers[0].id)
+    if peers[0].version != peer.version || peers[0].url != peer.url || peers[0].secret_ref_uri != peer.secret_ref_uri {
+        fail conflict("Unexpected delivery pin.")
+    }
+    if reply.has("idle") {
+        if !reply.read<bool>("idle")? || reply.has("delivery") || reply.has("audit_seal") { fail conflict("Inconsistent idle poll.") }
+        return .Idle
+    }
+    let row = reply.read<Doc>("delivery")?
+    let attempt = row.read<u64>("attempt_count")?
+    let policy = DeliveryPolicy {}
+    if row.text("tenant_id") != tenant || row.text("lease_actor") != call.who.actor ||
+        row.text("subscription_id") != peer.id || row.read<u64>("subscription_version")? != peer.version ||
+        row.text("callback_url") != peer.url || row.has("hmac_secret_ref_uri") || row.has("lease_hash") ||
+        row.read<DeliveryStatus>("status")? != .Sending || attempt == 0 || attempt > policy.max_attempts ||
+        row.read<u64>("jetstream_seq")? == 0 || row.read<u64>("next_attempt_at")? == 0 {
+        fail conflict("Unexpected delivery claim.")
+    }
+    let _ = row.require("lease")?
+    let body = parse(row.require("payload")?)?
+    if body.text("eventType") != event_code(.Alarm) { fail conflict("Unexpected alarm event.") }
+    let _ = body.require("eventId")?
+    let _ = workload_alarm_id(tenant,body.read<Doc>("event")?)?
+    .Claimed(row.require("id")?,attempt)
+}
+
+priv fn workload_completion_key(id: str,attempt: u64) -> str { "qualification-complete-$id-$attempt" }
+
+priv fn workload_completion_outcome(input: Doc,reply: Doc) -> WorkloadDeliveryOutcome fails { Fault } {
+    let id = input.require("delivery_id")?
+    let _ = input.require("lease")?
+    let key = input.require("idempotency_key")?
+    let code = input.read<u64>("http_status")?
+    let status = reply.read<DeliveryStatus>("status")?
+    let policy = DeliveryPolicy {}
+    for attempt in 1..=policy.max_attempts {
+        if key != workload_completion_key(id,attempt) { continue }
+        if code == 204 && status == .Delivered { return .Delivered }
+        if code == 503 && status == .Pending && attempt < policy.max_attempts { return .Retry }
+        if code == 503 && status == .DeadLetter && attempt == policy.max_attempts { return .DeadLetter }
+        break
+    }
+    fail conflict("Delivery report does not match the offline receiver.")
+}
+
+/// Separate a durable enqueue, a lease and the offline receiver's final
+/// outcome. Replayed replies describe the same effect as the original.
+priv fn workload_delivery_outcome(call: WorkloadCall,reply: Doc) -> WorkloadDeliveryOutcome fails { Fault } {
+    if call.who.role != .Worker || call.input.require("tenant_id")? != call.who.tenant { fail denied() }
+    let sequence = reply.child("consistency").read<u64>("jetstream_seq")?
+    if call.op != .ClaimDelivery || !reply.has("idle") {
+        let seal = reply.read<Doc>("audit_seal")?
+        if sequence == 0 || seal.read<u64>("tenant_seq")? != sequence || seal.text("entry_hash_sha256").is_empty() {
+            fail conflict("Missing evidence for scheduled delivery change.")
+        }
+    }
+    match call.op {
+        .IngestAlarm => {
+            let row = reply.read<Doc>("alarm")?
+            if row.text("dedup_fingerprint") != call.input.require("idempotency_key")? ||
+                reply.read<bool>("deduplicated")? || reply.read<bool>("suppressed_by_maintenance")? ||
+                reply.text("correlated_work_item_id") != row.require("work_item_id")? { fail conflict("Unexpected alarm ingestion.") }
+            .Enqueued(workload_alarm_id(call.who.tenant,row)?)
+        }
+        .ClaimDelivery => workload_claim_outcome(call,reply)?
+        .CompleteDelivery => workload_completion_outcome(call.input,reply)?
+        _ => fail invalid("Expected a scheduled alarm, claim or delivery report.")
+    }
+}
+
+/// Supply only a synthetic response. Both outcomes for the same lease
+/// have one key so a changed report cannot replay as another attempt.
+priv fn workload_delivery_finish(call: WorkloadCall,reply: Doc,success: bool) -> Option<WorkloadCall> fails { Fault } {
+    if call.op != .ClaimDelivery { fail invalid("Expected a delivery claim.") }
+    let outcome = workload_delivery_outcome(call,reply)?
+    if outcome == .Idle { return .None }
+    let .Claimed(id,attempt) = outcome else { fail conflict("Missing delivery claim.") }
+    let q = field("delivery_id",id)
+    q.set("tenant_id",call.who.tenant)
+    q.set("lease",reply.child("delivery").require("lease")?)
+    q.number("http_status",if success { 204u64 } else { 503u64 })
+    q.set("idempotency_key",workload_completion_key(id,attempt))
+    .Some(WorkloadCall { who:call.who.clone(),op:.CompleteDelivery,input:q })
+}
+
+/// Inspect between batches. At one event per minute a 24-hour schedule
+/// fits in three 500-row pages. Never combine different journal positions.
+priv fn workload_delivery_backlog(path: str,secret: str,p: WorkloadPlan,route: WorkloadDelivery)
+    -> WorkloadBacklog needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let admin = workload_principal(p,route.customer,.Admin)?
+    if route.subscription.trim().is_empty() || p.hours == 0 || p.hours > 24 { fail invalid("Invalid delivery window.") }
+    let position = check_workload_destination(path,secret,admin,route.subscription)?
+    let q = field("tenant_id",admin.tenant)
+    q.set("subscription_id",route.subscription)
+    let counts = WorkloadBacklog {}
+    let seen = Set.new<str>()
+    let events = Set.new<u64>()
+    for i in 0..3 {
+        let paging = field("page_size",500u64)
+        paging.number("offset",i*500)
+        q.put("page",paging)
+        let reply = run_command(path,secret,admin,.ListWebhookDeliveries,q)?
+        if position != reply.read<Doc>("consistency")?.ordered() { fail conflict("Delivery queue changed during review.") }
+        let total = reply.child("page").read<u64>("total_count")?
+        if total > p.hours*60 || total < seen.len() { fail conflict("Unexpected alarm fanout.") }
+        let rows = reply.read<Vec<Doc>>("deliveries")?
+        if rows.len() != std.num.min(500,total-seen.len()) { fail conflict("Incomplete delivery page.") }
+        for row in rows {
+            if row.text("subscription_id") != route.subscription || !seen.insert(row.require("id")?) ||
+                !events.insert(row.read<u64>("jetstream_seq")?) { fail conflict("Unexpected or repeated alarm delivery.") }
+            match row.read<DeliveryStatus>("status")? {
+                .Pending => counts.pending += 1
+                .Sending => counts.sending += 1
+                .Delivered => {
+                    if row.read<u64>("last_http_status")? != 204 { fail conflict("Unexpected offline response.") }
+                    counts.delivered += 1
+                }
+                .DeadLetter => counts.dead_letter += 1
+                .Cancelled => fail conflict("Scheduled delivery was cancelled.")
+            }
+        }
+        if seen.len() == total { return counts }
+    }
+    fail conflict("Too many scheduled deliveries.")
+}

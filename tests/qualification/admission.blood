@@ -1,0 +1,148 @@
+namespace openmsp
+
+priv fn admission_slot(p: WorkloadPlan,i: u64,lane: WorkloadLane = .Interactive) -> WorkloadSlot fails { Fault } {
+    workload_slot(p,lane,i) ?? fail missing("scheduled offer")
+}
+
+test "hot requests share a company limit across classes and leave protected workers available" {
+    let p = workload_plan(.Medium,.Concentrated,1,42)?
+    let report = trial_report(p,1)?
+    let gate = workload_admission(report,8)?
+    let hot = admission_slot(p,0)?
+    let deferred = admission_slot(p,4)?
+    let provider = admission_slot(p,47)?
+    let inspection = admission_slot(p,28,.Inventory)?
+    assert hot.cohort == .Hot && deferred.customer == hot.customer && provider.cohort == .Provider
+    assert provider.customer == hot.customer && inspection.customer == hot.customer
+    let now = 1000000u64
+    assert admit_offer(mut gate,hot,now)? == .Launch
+    let before = gate.active.clone()
+    for slot in [deferred,provider,inspection] {
+        assert admit_offer(mut gate,slot,now)? == .Backpressure(.Company)
+        assert (try complete_offer(mut gate,slot)).is_err()
+        assert gate.active == before
+    }
+    // The other two hot companies and an ordinary company fill the
+    // general workers. A fifth foreground request cannot borrow a reserve.
+    for i in [1u64,6,2] { assert admit_offer(mut gate,admission_slot(p,i)?,now)? == .Launch }
+    let extra = admission_slot(p,3)?
+    assert admit_offer(mut gate,extra,now)? == .Backpressure(.Class)
+    let quiet = admission_slot(p,9)?
+    let directory = admission_slot(p,58)?
+    assert quiet.cohort == .Quiet && directory.cohort == .Provider
+    assert admit_offer(mut gate,quiet,now)? == .Launch
+    assert admit_offer(mut gate,directory,now)? == .Launch
+    assert admit_offer(mut gate,admission_slot(p,69)?,now)? == .Backpressure(.Class)
+    for i in [0u64,2] { assert admit_offer(mut gate,admission_slot(p,i,.Inventory)?,now)? == .Launch }
+    assert gate.active.len() == 8 && admit_offer(mut gate,extra,now)? == .Backpressure(.Capacity)
+    assert admit_offer(mut gate,hot,now)? == .Active && gate.active.len() == 8
+    assert complete_offer(mut gate,hot)? && !complete_offer(mut gate,hot)?
+    assert admit_offer(mut gate,deferred,now+1)? == .Launch && gate.active.len() == 8
+    assert admit_offer(mut gate,hot,now+2)? == .Settled && !complete_offer(mut gate,hot)?
+    assert gate.active.len() == 8 && admit_offer(mut gate,deferred,now+2)? == .Active
+}
+
+test "one company overlaps inspection with a read and records a delayed second read exactly once" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let report = trial_report(p,1)?
+    let gate = workload_admission(report,2)?
+    let a = admission_slot(p,0)?
+    let b = admission_slot(p,1)?
+    let inspection = admission_slot(p,0,.Inventory)?
+    assert admit_offer(mut gate,a,a.due_us)? == .Launch
+    assert admit_offer(mut gate,b,b.due_us)? == .Backpressure(.Class)
+    assert admit_offer(mut gate,inspection,inspection.due_us)? == .Launch
+    assert complete_offer(mut gate,inspection)? && gate.active == [a]
+    assert complete_offer(mut gate,a)?
+    let launch = 1000000u64
+    assert admit_offer(mut gate,b,launch)? == .Launch
+    assert admit_offer(mut gate,b,launch)? == .Active
+    assert complete_offer(mut gate,b)? && !complete_offer(mut gate,b)?
+    while next_offer(report.cursor) is .Some(slot) {
+        if slot == inspection {
+            add_offer_result(mut report,slot,[],.Inspected(slot.due_us))?
+        } else if slot == a || slot == b {
+            let start = if slot == a { 0u64 } else { launch-slot.due_us }
+            let end = if slot == a { launch-slot.due_us } else { start+1 }
+            add_offer_result(mut report,slot,[trial_sample(slot,start,end,.Reply)],.Verified(0))?
+        } else {
+            assert complete_offer(mut gate,slot,.Dropped)?
+            assert !complete_offer(mut gate,slot,.Dropped)? && (try complete_offer(mut gate,slot)).is_err()
+            assert admit_offer(mut gate,slot,launch)? == .Settled
+            add_offer_result(mut report,slot,[],.Dropped)?
+        }
+    }
+    let result = finish_trial_report(report)?.read<TrialSummary>("summary")?
+    assert result.offered == 5 && result.dropped == 3 && result.inspected == 1
+    assert result.attempts == 2 && result.successful == 2 && result.lag_us.p99 == .Some(launch-b.due_us)
+    assert gate.active.is_empty() && (try workload_admission(report,2)).is_err()
+
+    let shared = workload_admission(trial_report(p,8)?,2)?
+    let provider = admission_slot(p,36)?
+    assert provider.cohort == .Provider
+    assert admit_offer(mut shared,a,provider.due_us)? == .Launch
+    assert admit_offer(mut shared,provider,provider.due_us)? == .Backpressure(.Class)
+    assert complete_offer(mut shared,a)? && admit_offer(mut shared,provider,provider.due_us)? == .Launch
+}
+
+test "invalid worker limits, altered identities and early or mismatched completions preserve permits" {
+    let p = workload_plan(.Medium,.Concentrated,1,42)?
+    let report = trial_report(p,1)?
+    for workers in [0u64,1,2,3,129,std.u64.MAX] { assert (try workload_admission(report,workers)).is_err() }
+    let advanced = trial_report(p,1)?
+    let first = next_offer(advanced.cursor) ?? fail missing("first release")
+    retire_offer(mut advanced.cursor,first)?
+    assert (try workload_admission(advanced,8)).is_err()
+    let gate = workload_admission(report,128)?
+    let slot = admission_slot(p,0)?
+    assert (try admit_offer(mut gate,slot,0)).is_err()
+    assert (try complete_offer(mut gate,slot)).is_err() && gate.active.is_empty()
+    assert admit_offer(mut gate,slot,slot.due_us)? == .Launch
+    let other = slot
+    other.customer += 1
+    let forged = slot
+    forged.cohort = .Provider
+    let beyond = admission_slot(p,100)?
+    for invalid_slot in [other,forged,beyond] {
+        assert (try admit_offer(mut gate,invalid_slot,std.u64.MAX)).is_err()
+        assert (try complete_offer(mut gate,invalid_slot)).is_err()
+    }
+    assert (try complete_offer(mut gate,slot,.Dropped)).is_err() && gate.active == [slot]
+    assert complete_offer(mut gate,slot)? && gate.active.is_empty()
+    assert (try complete_offer(mut gate,slot,.Dropped)).is_err()
+    assert admit_offer(mut gate,slot,std.u64.MAX)? == .Settled
+}
+
+priv fn protected_trial(seed: u64,workers: u64) -> bool fails { Fault } {
+    let p = workload_plan(.Reference,.Concentrated,1,seed)?
+    let gate = workload_admission(trial_report(p,1)?,workers)?
+    let now = 1000000u64
+    let targets = Set.new<u64>()
+    for i in 0..400 {
+        let slot = admission_slot(p,i)?
+        if slot.cohort != .Hot { continue }
+        match admit_offer(mut gate,slot,now)? {
+            .Launch => { let _ = targets.insert(slot.customer) }
+            .Backpressure(_) => {}
+            .Active | .Settled => return false
+        }
+    }
+    if gate.active.is_empty() || gate.active.len()+3 > workers || targets.len() > 3 { return false }
+    for cohort in [WorkloadCohort.Quiet,.Provider,.Background] {
+        let lane = if cohort == .Background { WorkloadLane.Inventory } else { WorkloadLane.Interactive }
+        let protected = for i in 0..400 {
+            let slot = admission_slot(p,i,lane)?
+            if slot.cohort == cohort && !targets.contains(slot.customer) { break slot }
+        } else { return false }
+        if admit_offer(mut gate,protected,now)? != .Launch { return false }
+        let _ = targets.insert(protected.customer)
+    }
+    gate.active.len() <= workers
+}
+
+test "generated concentrations leave room for unrelated quiet, provider and background work" {
+    verify.property(.{ name:"OfferReserves",seed:20261229,trials:32 }) { mut tape =>
+        let seed = tape.pick(1000000)
+        protected_trial(seed,4+tape.pick(125)) ?? false
+    }
+}

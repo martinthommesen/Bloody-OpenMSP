@@ -1,0 +1,121 @@
+namespace openmsp
+
+priv const REFRESH_HOUR_US: u64 = 3600000000
+
+priv struct TrialReport {
+    priv seconds: u64
+    priv cursor: WorkloadCursor
+    priv windows: Vec<TrialWindow> = []
+    priv late_inspections: u64 = 0
+}
+
+// Find the first excluded index without enumerating a full day of demand.
+// One slot past the cap suffices to distinguish overflow from an exact fit.
+priv fn trial_prefix_count(p: WorkloadPlan,lane: WorkloadLane,end_us: u64) -> u64 fails { Fault } {
+    let low = 0u64
+    let high = std.num.min(workload_offers(p,lane),MAX_TRIAL_SLOTS+1)
+    while low < high {
+        let mid = (low+high)/2
+        let slot = workload_slot(p,lane,mid) ?? fail invalid("Missing scheduled offer.")
+        if slot.due_us < end_us { low = mid+1 } else { high = mid }
+    }
+    low
+}
+
+priv fn trim_trial_cursor(mut cursor: WorkloadCursor,end_us: u64) fails { Fault } {
+    let i = cursor.pending.len()
+    while i > 0 {
+        i -= 1
+        if cursor.pending[i].due_us >= end_us { let _ = cursor.pending.remove(i) ?? fail conflict("Missing trial offer.") }
+    }
+}
+
+/// Keep the first release of each active lane. Reject oversize selections
+/// before dispatch so every offer stays in the denominator.
+priv fn trial_report(p: WorkloadPlan,seconds: u64) -> TrialReport fails { Fault } {
+    if p.hours == 0 || p.hours > 24 || seconds == 0 || seconds > p.hours*3600 {
+        fail invalid("Select a positive number of seconds within the workload schedule.")
+    }
+    let end_us = seconds*1000000
+    let report = TrialReport { seconds,cursor:workload_cursor(p) }
+    trim_trial_cursor(mut report.cursor,end_us)?
+    for slot in report.cursor.pending {
+        let count = trial_prefix_count(p,slot.lane,end_us)?
+        report.windows.push(workload_window(p,slot.lane,0,count)?)
+    }
+    report
+}
+
+// Fix budgets before seeing any response. A refresh shares one hourly
+// cutoff across all inventory slots, including unchanged inspections.
+priv fn trial_budget_us(p: WorkloadPlan,operation: Option<Operation>,due_us: u64) -> u64 fails { Fault } {
+    let remaining = REFRESH_HOUR_US-due_us%REFRESH_HOUR_US
+    let .Some(op) = operation else { return remaining }
+    match op {
+        .GetAsset | .GetNode | .GetWorkItem | .GetMonitor | .GetTenant | .GetSupportAccess => 1000000
+        .ListWorkItems | .ListAssets | .ListNodes | .GetPerformanceHistory | .ListAuthorizedTenants |
+            .CreateWorkItem | .UpdateWorkItem | .SetTeamMember | .IngestAlarm => 2000000
+        .GetServiceSubgraph | .GetBlastRadius | .ListSwarmChildren | .BroadcastSwarmUpdate |
+            .DecideApprovalRequest | .RecordEntitlementUsage | .ExportTenantUsageStatements | .ImportAssetPurchase => 3000000
+        .ClaimDelivery => 5000000
+        .RecordMonitorFrame => p.shape.period_secs*1000000
+        .IngestAssertions => remaining
+        _ => fail invalid("Missing scheduled operation deadline.")
+    }
+}
+
+/// Only the cursor needs a working copy. A refused observation leaves
+/// both schedule order and all previously recorded rows intact.
+priv fn add_offer_result(mut report: TrialReport,slot: WorkloadSlot,attempts: Vec<TrialAttempt>,proof: TrialProof)
+    fails { Fault } {
+    let next = report.cursor.clone()
+    retire_offer(mut next,slot)?
+    trim_trial_cursor(mut next,report.seconds*1000000)?
+    let budget = trial_budget_us(next.plan,slot.operation,slot.due_us)?
+    let index = for i in 0..report.windows.len() {
+        if report.windows[i].lane == slot.lane { break i }
+    } else { fail conflict("Missing trial lane.") }
+    record_trial(mut report.windows[index],slot,budget,attempts,proof)?
+    if proof is .Inspected(at) && at-slot.due_us > budget { report.late_inspections += 1 }
+    report.cursor = next
+}
+
+priv fn trial_lane_result(run: TrialWindow) -> Doc fails { Fault } {
+    let lane = field("summary",trial_summary(run)?)
+    let cohorts = Map.new<str,TrialSummary>()
+    let operations = Map.new<str,TrialSummary>()
+    let deadlines = Doc {}
+    for row in run.rows {
+        let cohort = row.cohort.wire()
+        if !cohorts.contains(cohort) {
+            cohorts.insert(cohort,trial_summary(run,.Some(row.cohort))?)
+        }
+        if row.operation is .Some(op) && !operations.contains(op.wire()) {
+            deadlines.number(op.wire(),trial_budget_us(run.plan,row.operation,0)?)
+            operations.insert(op.wire(),trial_summary(run,.None,row.operation)?)
+        }
+    }
+    lane.put("cohorts",cohorts)
+    lane.put("operations",operations)
+    lane.put("deadlines_us",deadlines)
+    lane.set("deadline_origin",if run.lane == .Inventory { "hour_start" } else { "scheduled" })
+    lane
+}
+
+/// Merge the actual observations once so that every percentile uses
+/// individual samples and every missed offer stays in its own denominator.
+priv fn finish_trial_report(report: TrialReport) -> Doc fails { Fault } {
+    let customers = trial_customers(report)?
+    let lanes = Doc {}
+    let rows: Vec<TrialRow> = []
+    for run in report.windows {
+        lanes.put(run.lane.wire(),trial_lane_result(run)?)
+        for row in run.rows { rows.push(row.clone()) }
+    }
+    let result = field("seconds",report.seconds)
+    result.number("late_inspections",report.late_inspections)
+    result.put("summary",summarize_trial_rows(rows,.None,.None)?)
+    result.put("lanes",lanes)
+    result.put("customers",customers)
+    result
+}

@@ -1,0 +1,237 @@
+namespace openmsp
+
+/// One registered site. Asset positions follow the generated inventory,
+/// independent of the order in which ListAssets returns UUIDs.
+priv struct WorkloadSite {
+    priv site_row: Doc
+    priv purchase_id: str
+    priv asset_ids: Vec<str>
+    priv connector_id: str
+    priv connector_version: u64
+    priv assertion_count: u64
+    priv fingerprint: str = ""
+}
+
+// A no-command inspection cannot look up an opaque ID. Keep the order
+// verified at setup so even swapping two distinct IDs invalidates the copy.
+priv fn workload_site_fingerprint(b: WorkloadSite) -> str {
+    digest(encode_parts([b.site_row.ordered(),b.purchase_id.clone(),std.json.encode(b.asset_ids),
+        b.connector_id.clone(),"${b.connector_version}","${b.assertion_count}"]))
+}
+
+priv fn workload_site_number(p: WorkloadPlan,offer: WorkloadSlot) -> u64 fails { Fault } {
+    if workload_slot(p,offer.lane,offer.index) != .Some(offer) { fail invalid("Expected the scheduled site offer.") }
+    match offer.target {
+        .Asset(i) => i/20
+        .Node(i) => i/80
+        .Company => {
+            let op = offer.operation ?? fail invalid("Missing site operation.")
+            if !(op is .ListAssets | .ListNodes | .ImportAssetPurchase) { fail invalid("Expected a site offer.") }
+            0
+        }
+        _ => fail invalid("Expected an inventory target.")
+    }
+}
+
+priv fn bound_workload_site(p: WorkloadPlan,offer: WorkloadSlot,b: WorkloadSite) -> InventorySite fails { Fault } {
+    let site = inventory_site(p,offer.customer,workload_site_number(p,offer)?) ?? fail missing("scheduled site")
+    let _ = service_id_field(b.site_row,"id")?
+    if b.site_row.text("tenant_id") != site.tenant || b.site_row.text("code") != site.code ||
+        b.site_row.read<SiteStatus>("status")? != .Active || b.site_row.read<u64>("version")? == 0 || b.asset_ids.len() != 20 ||
+        b.assertion_count != 80+site.edge_count || b.fingerprint != workload_site_fingerprint(b) {
+        fail conflict("The installed site does not match this inventory.")
+    }
+    site
+}
+
+priv fn workload_assertions(mut q: Doc,id: str,version: u64,key: str) fails { Fault } {
+    if id.is_empty() || id != id.trim() || version == 0 { fail invalid("Missing inventory connector binding.") }
+    q.set("connector_binding_id",id)
+    q.number("connector_binding_version",version)
+    q.set("idempotency_key",key)
+}
+
+/// The same connector supplies the original observation and every refresh.
+/// An unchanged inspection never becomes a command.
+priv fn workload_site_call(p: WorkloadPlan,offer: WorkloadSlot,b: WorkloadSite) -> WorkloadCall fails { Fault } {
+    let site = bound_workload_site(p,offer,b)?
+    let op = offer.operation ?? fail invalid("An unchanged inspection has no command.")
+    let input = field("tenant_id",site.tenant)
+    match op {
+        .GetAsset | .ListAssets => {
+            input.set("site_id",b.site_row.text("id"))
+            if op == .GetAsset {
+                let .Asset(i) = offer.target else { fail invalid("Missing asset target.") }
+                input.set("asset_id",b.asset_ids.get(i%20) ?? fail missing("asset binding"))
+                let _ = service_id_field(input,"asset_id")?
+            }
+        }
+        .ListNodes => {}
+        .GetNode | .GetServiceSubgraph | .GetBlastRadius | .IngestAssertions => {
+            let .Node(i) = offer.target else { fail invalid("Missing node target.") }
+            let uri = inventory_uri(site.tenant,i)
+            if op == .GetNode { input.set("sid_uri",uri) }
+            else if op == .GetServiceSubgraph { input.set("root_sid_uri",uri) }
+            else if op == .GetBlastRadius { input.put<Vec<str>>("target_sid_uris",[uri]) }
+            else {
+                let node = inventory_node(site,i%80) ?? fail missing("inventory node")
+                let hour = offer.index/(p.shape.customers*p.shape.records)
+                node.attributes.set("maintenance_group","refresh-$hour")
+                input.put<Vec<Doc>>("assertions",[inventory_node_assertion(node)])
+                workload_assertions(mut input,b.connector_id,b.connector_version,"refresh-${offer.index}")?
+            }
+        }
+        _ => fail invalid("Expected an inventory read or a scheduled assertion.")
+    }
+    if op is .ListAssets | .ListNodes { input.put("page",field("page_size",20u64)) }
+    WorkloadCall { who:workload_principal(p,offer.customer,offer.role)?,op,input }
+}
+
+priv fn review_workload_purchase(path: str,secret: str,who: Principal,site: Doc,q: Doc,key: str) -> WorkloadCall
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let reply = run_command(path,secret,who,.PreviewAssetPurchase,q)?
+    let summary = reply.read<Doc>("preview")?
+    let amount = q.read<u64>("amount_minor")?
+    if summary.text("site_id") != site.require("id")? || summary.read<u64>("site_version")? != site.read<u64>("version")? ||
+        summary.text("purchase_ref") != q.require("purchase_ref")? || summary.text("sha256") != digest(intake_source(q)?) ||
+        summary.read<u64>("batch_quantity")? != 20 || summary.read<u64>("batch_amount_minor")? != amount ||
+        reply.read<Vec<Doc>>("units")?.len() != 20 { fail conflict("Review the scheduled delivery against its site and order.") }
+    let input = q.clone()
+    input.set("review_token",reply.require("review_token")?)
+    input.set("idempotency_key",key)
+    WorkloadCall { who:who.clone(),op:.ImportAssetPurchase,input }
+}
+
+priv fn workload_purchase_input(p: WorkloadPlan,offer: WorkloadSlot,b: WorkloadSite) -> (Principal,Doc,str) fails { Fault } {
+    let site = bound_workload_site(p,offer,b)?
+    if offer.lane != .Import || offer.operation != .Some(.ImportAssetPurchase) { fail invalid("Expected a scheduled purchase.") }
+    let q = inventory_site_purchase(site,b.site_row.text("id"))?
+    let key = "import-${site.tenant}-${offer.index}"
+    q.set("purchase_ref","PO-$key")
+    q.set("evidence_reference","deliveries/$key")
+    let lines = q.read<Vec<OrderedAssetLine>>("lines")?
+    for line in mut lines {
+        for unit in mut line.units {
+            unit.serial.push("-import-${offer.index}")
+            unit.asset_tag.push("-import-${offer.index}")
+        }
+    }
+    q.put("lines",lines)
+    (workload_principal(p,offer.customer,offer.role)?,q,key)
+}
+
+/// Prepare once before dispatch. Retry the resulting call unchanged because
+/// previewing again after a successful receipt would see a duplicate order.
+priv fn prepare_workload_purchase(path: str,secret: str,p: WorkloadPlan,offer: WorkloadSlot,b: WorkloadSite) -> WorkloadCall
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let (admin,order,key) = workload_purchase_input(p,offer,b)?
+    review_workload_purchase(path,secret,admin,b.site_row,order,key)?
+}
+
+priv fn workload_asset_matches(item: InventoryAsset,site_id: str,row: Doc,suffix: str = "") -> bool fails { Fault } {
+    row.text("tenant_id") == item.tenant && row.text("site_id") == site_id && row.text("purchase_site_id") == site_id &&
+        row.read<AssetStatus>("status")? == .InStock && row.read<u64>("version")? == 1 &&
+        row.text("serial") == "${item.unit.serial}$suffix" && row.text("asset_tag") == "${item.unit.asset_tag}$suffix" &&
+        row.text("manufacturer") == item.manufacturer && row.text("model") == item.model && row.text("sku") == item.sku &&
+        row.read<u64>("unit_amount_minor")? == item.unit_amount_minor
+}
+
+priv fn workload_asset_ids(site: InventorySite,id: str,purchase: str,rows: Vec<Doc>) -> Vec<str> fails { Fault } {
+    if rows.len() != 20 { fail conflict("Expected twenty received assets.") }
+    let units = Map.new<str,u64>()
+    let seen = Set.new<str>()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.text("purchase_id") != purchase || !seen.insert(service_id_field(row,"id")?) {
+            fail conflict("Unexpected installed asset.")
+        }
+        units.insert(row.read<str>("serial")?,i)
+    }
+    let ids: Vec<str> = []
+    for i in 0..20 {
+        let item = workload_equipment(site,i)
+        let at = units.remove(item.unit.serial) ?? fail missing("expected equipment")
+        if !workload_asset_matches(item,id,rows[at])? { fail conflict("Unexpected equipment at this position.") }
+        ids.push(rows[at].require("id")?)
+    }
+    ids
+}
+
+// Setup commands commit separately. A previous run may already have
+// received the order. Reconcile its original receipt before binding IDs.
+priv fn install_workload_assets(path: str,secret: str,who: Principal,site: InventorySite,row: Doc) -> (str,Vec<str>)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let id = service_id_field(row,"id")?
+    let q = inventory_site_purchase(site,id)?
+    let find = q.only("tenant_id site_id source purchase_ref")
+    let existing = run_command(path,secret,who,.ListAssetPurchases,find)?.read<Vec<Doc>>("purchases")?
+    let purchase = if existing.is_empty() {
+        let call = review_workload_purchase(path,secret,who,row,q,"stock-${site.number}")?
+        let result = run_command(path,secret,call.who,call.op,call.input)?
+        result.read<Doc>("purchase")?.require("id")?
+    } else {
+        if existing.len() != 1 { fail conflict("Ambiguous inventory purchase.") }
+        existing[0].require("id")?
+    }
+    let read = q.only("tenant_id site_id")
+    read.set("purchase_id",purchase)
+    let detail = run_command(path,secret,who,.GetAssetPurchase,read)?
+    let receipts = detail.read<Vec<Doc>>("receipts")?
+    let order = detail.read<Doc>("purchase")?
+    let identity = "tenant_id site_id source supplier purchase_ref currency evidence_reference"
+    if receipts.len() != 1 || order.text("id") != purchase || receipts[0].text("purchase_id") != purchase ||
+        receipts[0].text("sha256") != digest(intake_source(q)?) ||
+        receipts[0].text("recorded_by") != who.actor || receipts[0].time("received_at")? != q.time("received_at")? ||
+        order.only(identity).ordered() != q.only(identity).ordered() || order.time("purchased_at")? != q.time("purchased_at")? ||
+        order.read<u64>("received_quantity")? != 20 || order.read<u64>("received_amount_minor")? != q.read<u64>("amount_minor")? {
+        fail conflict("The recorded delivery differs from the inventory fixture.")
+    }
+    let rows = run_command(path,secret,who,.ListAssets,read)?.read<Vec<Doc>>("assets")?
+    let ids = workload_asset_ids(site,id,purchase,rows)?
+    if ids != receipts[0].read<Vec<str>>("asset_ids")? { fail conflict("Asset order differs from the original receipt.") }
+    (purchase,ids)
+}
+
+priv fn install_workload_site(path: str,secret: str,p: WorkloadPlan,customer: u64,number: u64) -> WorkloadSite
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let site = inventory_site(p,customer,number) ?? fail invalid("Site is outside the scheduled inventory.")
+    let admin = workload_principal(p,customer,.Admin)?
+    let registration = inventory_site_registration(site)
+    registration.set("idempotency_key","site-$number")
+    let saved = run_command(path,secret,admin,.RegisterSite,registration)?.read<Doc>("site")?
+    let lookup = field("tenant_id",site.tenant)
+    lookup.set("site_id",service_id_field(saved,"id")?)
+    let site_row = run_command(path,secret,admin,.GetSite,lookup)?.read<Doc>("site")?
+    if site_row.text("tenant_id") != site.tenant || site_row.text("id") != lookup.text("site_id") ||
+        site_row.text("code") != site.code || site_row.text("name") != registration.text("name") ||
+        site_row.read<SiteStatus>("status")? != .Active || site_row.read<u64>("version")? != saved.read<u64>("version")? {
+        fail conflict("The registered site has changed.")
+    }
+    let (purchase_id,asset_ids) = install_workload_assets(path,secret,admin,site,site_row)?
+    let setup = field("tenant_id",site.tenant)
+    setup.set("name","Inventory feed ${site.code}")
+    setup.set("connector_type","inventory")
+    setup.set("execution_plane","CONTROL_PLANE")
+    setup.set("idempotency_key","feed-$number")
+    let installed = run_command(path,secret,admin,.RegisterConnectorBinding,setup)?.read<Doc>("binding")?
+    let connector_id = service_id_field(installed,"id")?
+    let query = field("tenant_id",site.tenant)
+    query.set("connector_binding_id",connector_id)
+    let connector = run_command(path,secret,admin,.GetConnectorBinding,query)?.read<Doc>("binding")?
+    let connector_version = connector.read<u64>("version")?
+    let identity = "name connector_type execution_plane"
+    if connector.text("tenant_id") != site.tenant || connector.text("id") != connector_id || !connector.read<bool>("enabled")? ||
+        connector.only(identity).ordered() != setup.only(identity).ordered() ||
+        connector_version == 0 || connector_version != installed.read<u64>("version")? {
+        fail conflict("The inventory connector has changed.")
+    }
+    let worker = workload_principal(p,customer,.Worker)?
+    let q = inventory_assertions(site)?
+    workload_assertions(mut q,connector_id,connector_version,"assertions-$number")?
+    let result = run_command(path,secret,worker,.IngestAssertions,q)?
+    let assertion_count = result.read<u64>("accepted_count")?
+    if assertion_count != 80+site.edge_count { fail conflict("Incomplete inventory assertions.") }
+    let binding = WorkloadSite { site_row,purchase_id,asset_ids,connector_id,connector_version,assertion_count }
+    binding.fingerprint = workload_site_fingerprint(binding)
+    binding
+}

@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MonitorOfferModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MonitorRetry { Identical, ChangedValue, StaleRevision, OtherWorker, OtherCompany, WrongBinding, LastFresh, Expired }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MonitorOfferCase {
+    priv retry: MonitorRetry = .Identical
+    priv other_site: bool = false
+    priv restored: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MonitorOfferEdit { Retry(MonitorRetry), SwitchSite, Restore }
+
+impl verify.Named<MonitorOfferEdit> for MonitorOfferModel {
+    fn action_name(_m: Self,a: MonitorOfferEdit) -> str { std.text.show(a) }
+}
+
+priv fn check_monitor_offer(s: MonitorOfferCase) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let i = if s.other_site { 3u64 } else { 0 }
+    let n = if s.other_site { 42u64 } else { 295 }
+    let slot = workload_slot(p,.History,i) ?? return false
+    if slot.target != .Monitor(n) || slot.operation != .Some(.GetPerformanceHistory) { return false }
+    let site = inventory_site(p,0,n/10) ?? return false
+    let t = inventory_trial(site)
+    let bank = load_monitor_bank(mut t,p,0,n,1)?
+    let at = t.now
+    let prime = telemetry_prime(p,bank,at)?
+    let ack = observe_telemetry(mut t,prime)?
+    if ack.num("monitors") != 1 || ack.num("samples") != 4 || ack.read<bool>("duplicate")? { return false }
+    if s.restored { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let before = std.json.encode(t.data)
+    let changed = prime.input.clone()
+    let rows = changed.read<Vec<Doc>>("readings")?
+    if rows.len() != 1 { return false }
+    match s.retry {
+        .Identical => {}
+        .ChangedValue | .StaleRevision => {
+            if s.retry == .ChangedValue {
+                let values = rows[0].child("values")
+                values.put("ready",field("value",0u64))
+                rows[0].put("values",values)
+            } else { rows[0].number("expected_version",2) }
+            changed.put("readings",rows)
+            if !refused_command(mut t,prime.op,changed,409) { return false }
+        }
+        .OtherWorker | .OtherCompany => {
+            if s.retry == .OtherWorker { t.who.actor = "not-the-source" }
+            else { t.who.tenant = "tenant-001" }
+            if !refused_command(mut t,prime.op,changed,403) { return false }
+        }
+        .WrongBinding => {
+            let misplaced = bank.clone()
+            misplaced[0].index += 1
+            if (try telemetry_offer(p,slot,misplaced,at+1)).is_ok() { return false }
+        }
+        .LastFresh | .Expired => {
+            let observed = at+60
+            let call = workload_frame(p,bank,observed,1)?
+            t.now = observed+179
+            if s.retry == .Expired {
+                t.now += 1
+                if !refused_command(mut t,call.op,call.input,409) { return false }
+                // Recover with the next period's observation at the same receipt time.
+                observed += 60
+                call = workload_frame(p,bank,observed,2)?
+            }
+            let saved = observe_telemetry(mut t,call)?
+            if saved.num("samples") != 4 || saved.num("observed_at") != observed || saved.read<bool>("duplicate")? { return false }
+            let accepted = std.json.encode(t.data)
+            t.now = observed+180
+            let retry = observe_telemetry(mut t,call)?
+            return retry.flag("duplicate") && retry.read<u64>("samples")? == 0 &&
+                accepted == std.json.encode(t.data) && verify_journal(t).flag("chain_intact")
+        }
+    }
+    let replay = observe_telemetry(mut t,prime)?
+    if !replay.flag("duplicate") || replay.read<u64>("samples")? != 0 { return false }
+    let read = telemetry_offer(p,slot,bank,at+1)?
+    if read.who.role != .Operator || read.who.tenant != t.tenant || read.input.text("monitor_id") != bank[0].id ||
+        read.input.text("metric_key") != "work" || read.op != .GetPerformanceHistory { return false }
+    t.now = at + 1 + slot.due_us/1000000
+    let response = observe_telemetry(mut t,read)?
+    let points = response.read<Vec<openmsp.telemetry.Point>>("points")?
+    points.len() == 1 && points[0].sample.observed_at == at && points[0].sample.value == .Some(116*(20+n%7)) &&
+        points[0].status.quality == .Baseline && before == std.json.encode(t.data) && verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<MonitorOfferCase,MonitorOfferEdit> for MonitorOfferModel {
+    fn init(_m: Self,mut out: Vec<MonitorOfferCase>) { out.push(MonitorOfferCase {}) }
+    fn actions(_m: Self,_s: MonitorOfferCase,mut out: Vec<MonitorOfferEdit>) {
+        out.push(.SwitchSite)
+        out.push(.Restore)
+        for retry in MonitorRetry.values() { out.push(.Retry(retry)) }
+    }
+    fn step(_m: Self,s: MonitorOfferCase,a: MonitorOfferEdit) -> Option<MonitorOfferCase> {
+        let next = s
+        match a {
+            .Retry(retry) => next.retry = retry
+            .SwitchSite => next.other_site = !s.other_site
+            .Restore => next.restored = !s.restored
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MonitorOfferCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_monitor_offer(s) ?? false) {
+            errors.push(verify.FailureId.invariant("MonitorOffer",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a primed monitor rejects expired observations and retains accepted points across retries" {
+    let spec = verify.spec<MonitorOfferModel,MonitorOfferCase,MonitorOfferEdit>(MonitorOfferModel {})
+    let run = spec.try_explore(.{ name:"MonitorOffer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 320
+}

@@ -1,0 +1,227 @@
+namespace openmsp
+
+priv const WORKLOAD_FRAME_SIZE: u64 = 128
+
+@derive(Copy,Eq,Show,std.Enum)
+priv enum WorkloadSize { Small, Medium, Reference, Stress }
+
+@derive(Copy,Eq,Show)
+priv enum WorkloadPlacement { Distributed, Concentrated }
+
+@derive(Copy,Eq,Show,std.Enum,WireName)
+priv enum WorkloadLane { Interactive, Inventory, Telemetry, Integration, Worker, Export, Import, History }
+
+@derive(Copy,Eq,Show,WireName)
+priv enum WorkloadCohort { Ordinary, Hot, Quiet, Provider, Background }
+
+/// Indices refer to existing records within one customer. A frame names
+/// its first monitor and count. Company jobs use the offer ID for setup.
+@derive(Copy,Eq,Show)
+priv enum WorkloadTarget { Company, Asset(u64), Node(u64), Ticket(u64), Team(u64), Monitor(u64), Frame(u64,u64) }
+
+@derive(Copy,Eq,Show)
+priv struct WorkloadSlot {
+    priv lane: WorkloadLane
+    priv index: u64
+    priv due_us: u64
+    priv customer: u64
+    priv cohort: WorkloadCohort
+    priv role: Role
+    priv operation: Option<Operation>
+    priv target: WorkloadTarget
+}
+
+@derive(Copy,Eq)
+priv struct WorkloadShape {
+    priv customers: u64
+    priv records: u64
+    priv edges_per_record: u64 = 3
+    priv rate: u64
+    priv monitors: u64
+    priv measures: u64 = 4
+    priv period_secs: u64 = 60
+}
+
+@derive(Copy,Eq)
+priv struct WorkloadPlan {
+    priv shape: WorkloadShape
+    priv placement: WorkloadPlacement
+    priv hours: u64
+    priv seed: u64
+}
+
+priv fn workload_plan(size: WorkloadSize,placement: WorkloadPlacement,hours: u64,seed: u64) -> WorkloadPlan fails { Fault } {
+    if hours == 0 || hours > 24 { fail invalid("Schedule 1 to 24 whole hours.") }
+    if size == .Small && placement == .Concentrated { fail invalid("Concentration needs more than one customer.") }
+    let shape = match size {
+        .Small => WorkloadShape { customers:1,records:3000,edges_per_record:2,rate:5,monitors:300 }
+        .Medium => WorkloadShape { customers:30,records:10000,rate:100,monitors:1000 }
+        .Reference => WorkloadShape { customers:300,records:30000,rate:1000,monitors:3000 }
+        .Stress => WorkloadShape { customers:1000,records:50000,edges_per_record:6,rate:5000,monitors:10000,measures:6,period_secs:30 }
+    }
+    WorkloadPlan { shape:shape,placement:placement,hours:hours,seed:seed }
+}
+
+// One period in seconds, offers per period and a distinct timing stream.
+priv fn workload_cadence(s: WorkloadShape,lane: WorkloadLane) -> (u64,u64,u64) {
+    match lane {
+        .Interactive => (1,s.rate,0)
+        .Inventory => (3600,s.customers*s.records,1)
+        .Telemetry => (s.period_secs,s.customers*((s.monitors+WORKLOAD_FRAME_SIZE-1)/WORKLOAD_FRAME_SIZE),2)
+        .Integration => (60,s.customers,3)
+        .Worker => (5,s.customers,4)
+        .Export => (600,s.customers,5)
+        .Import => (3600,s.customers,6)
+        .History => (60,s.customers,7)
+    }
+}
+
+priv fn workload_offers(p: WorkloadPlan,lane: WorkloadLane) -> u64 {
+    let (period,count,_) = workload_cadence(p.shape,lane)
+    p.hours*(3600/period)*count
+}
+
+// SplitMix64 indexed by slot and stream keeps replay independent of
+// consumption order. Wrapping is intentional in the mixer alone.
+priv fn workload_draw(p: WorkloadPlan,i: u64,stream: u64) -> u64 {
+    let x = p.seed.wrapping_add((16*i+stream+1).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9)
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb)
+    x ^ (x >> 31)
+}
+
+// The same customer ranks are hot in both trials. Only the allocation
+// of the 360 ordinary offers changes. Carry each rotation across blocks.
+priv fn workload_destination(p: WorkloadPlan,block: u64,pos: u64) -> (WorkloadCohort,u64) {
+    let count = p.shape.customers
+    if pos < 20 { return (.Provider,(block*20+pos)%count) }
+    if count == 1 { return (.Ordinary,0) }
+    let quiet = count/10
+    if pos < 40 { return (.Quiet,(block*20+pos-20)%quiet) }
+    if p.placement == .Distributed {
+        let rank = (block*360+pos-40)%(count-quiet)
+        let cohort = if rank < 3 { WorkloadCohort.Hot } else { WorkloadCohort.Ordinary }
+        return (cohort,quiet+rank)
+    }
+    if pos < 280 { return (.Hot,quiet+(pos-40)%3) }
+    (.Ordinary,quiet+3+(block*120+pos-280)%(count-quiet-3))
+}
+
+priv fn provider_offer(kind: u64) -> (Role,Operation) {
+    match kind {
+        0 | 1 | 2 => (.ProviderOperator,.GetTenant)
+        3 | 4 | 8 => (.ProviderOperator,.GetSupportAccess)
+        5 | 6 | 7 => (.ProviderOperator,.GetWorkItem)
+        9 | 10 => (.ProviderOperator,.ListAuthorizedTenants)
+        11 | 12 => (.ProviderOperator,.ListWorkItems)
+        13 => (.Owner,.ListSwarmChildren)
+        14 => (.Owner,.GetServiceSubgraph)
+        15 => (.Owner,.GetBlastRadius)
+        16 | 17 | 18 => (.Owner,.RecordEntitlementUsage)
+        _ => (.Owner,.BroadcastSwarmUpdate)
+    }
+}
+
+priv fn customer_offer(kind: u64,block: u64,pos: u64) -> (Role,Operation) {
+    match kind {
+        0 | 1 | 2 => (.Operator,.GetAsset)
+        3 | 4 => (.Operator,.GetNode)
+        5 | 6 | 7 => (.Operator,.GetWorkItem)
+        8 => (.Operator,.GetMonitor)
+        9 | 10 => (.Operator,.ListWorkItems)
+        11 => (.Operator,.ListAssets)
+        12 => (.Operator,.ListNodes)
+        13 => (.Operator,.GetPerformanceHistory)
+        14 => (.Operator,.GetServiceSubgraph)
+        15 => (.Operator,.GetBlastRadius)
+        _ => {
+            // Nineteen groups supply 76 customer writes per block. The
+            // four owner writes occupy the separate provider group.
+            let write = (block+(pos/20-1)*4+kind-16)%19
+            if write < 10 { return (.Requester,.CreateWorkItem) }
+            if write < 16 { return (.Operator,.UpdateWorkItem) }
+            if write < 18 { return (.Admin,.SetTeamMember) }
+            (.Admin,.DecideApprovalRequest)
+        }
+    }
+}
+
+priv fn workload_target(s: WorkloadShape,op: Operation,draw: u64,recent: bool) -> WorkloadTarget {
+    match op {
+        .GetAsset => .Asset(draw%(s.records/5))
+        .GetNode | .GetServiceSubgraph | .GetBlastRadius => .Node(draw%(s.records*4/5))
+        .GetWorkItem => {
+            let hot = s.records/250
+            if recent { .Ticket(draw%hot) } else { .Ticket(hot+draw%(s.records/10-hot)) }
+        }
+        .UpdateWorkItem => .Ticket(draw%(s.records/50))
+        .SetTeamMember => .Team(draw%(s.records/100))
+        .GetMonitor | .GetPerformanceHistory => .Monitor(draw%s.monitors)
+        _ => .Company
+    }
+}
+
+/// Indexing one lane never advances another. None marks exhaustion only.
+/// An inspection with no change still occupies a slot, with no command.
+priv fn workload_slot(p: WorkloadPlan,lane: WorkloadLane,i: u64) -> Option<WorkloadSlot> {
+    if i >= workload_offers(p,lane) { return .None }
+    let s = p.shape
+    let (seconds,count,stream) = workload_cadence(s,lane)
+    let period = seconds*1000000
+    let cycle = i/count
+    let offset = i%count
+    let start = period*offset/count
+    let end = period*(offset+1)/count
+    let due = cycle*period+start+workload_draw(p,i,stream)%(end-start)
+    let origin = workload_draw(p,stream,8)%s.customers
+    let row = offset/s.customers
+    let item = WorkloadSlot {
+        lane:lane,index:i,due_us:due,customer:(origin+offset)%s.customers,
+        cohort:.Background,role:.Worker,operation:.None,target:.Company
+    }
+    match lane {
+        .Interactive => {
+            // 73 is coprime to 400, so each position appears exactly once.
+            let block = i/400
+            let pos = (i%400*73+workload_draw(p,block,9)%400)%400
+            let kind = (pos+workload_draw(p,block,10)%20)%20
+            let (cohort,rank) = workload_destination(p,block,pos)
+            let (role,op) = if cohort == .Provider { provider_offer(kind) } else { customer_offer(kind,block,pos) }
+            item.customer = (origin+rank)%s.customers
+            item.cohort = cohort
+            item.role = role
+            item.operation = .Some(op)
+            // Each group has the same three ticket-read positions. Rotate
+            // the 4:1 split so even a fixed group sees both age ranges.
+            let recent = (block+pos/20+kind)%5 != 0
+            item.target = workload_target(s,op,workload_draw(p,i,11),recent)
+        }
+        .Inventory => {
+            let site = row/100
+            let local = row%100
+            if local < 20 {
+                item.target = .Asset(site*20+local)
+            } else {
+                let node = site*80+local-20
+                item.target = .Node(node)
+                // Change two of the 80 CIs per site each hour.
+                if node%40 == (cycle+workload_draw(p,item.customer,12)%40)%40 { item.operation = .Some(.IngestAssertions) }
+            }
+        }
+        .Telemetry => {
+            let first = row*WORKLOAD_FRAME_SIZE
+            item.target = .Frame(first,std.num.min(WORKLOAD_FRAME_SIZE,s.monitors-first))
+            item.operation = .Some(.RecordMonitorFrame)
+        }
+        .Integration => item.operation = .Some(.IngestAlarm)
+        .Worker => item.operation = .Some(.ClaimDelivery)
+        .Export => { item.role = .Auditor; item.operation = .Some(.ExportTenantUsageStatements) }
+        .Import => { item.role = .Admin; item.operation = .Some(.ImportAssetPurchase) }
+        .History => {
+            item.role = .Operator
+            item.operation = .Some(.GetPerformanceHistory)
+            item.target = .Monitor(workload_draw(p,i,13)%s.monitors)
+        }
+    }
+    .Some(item)
+}

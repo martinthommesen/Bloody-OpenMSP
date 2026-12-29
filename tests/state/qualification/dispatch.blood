@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct DispatchModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReportHistory { First, Retry, Changed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DispatchObservation {
+    Exact, Slot, Target, Actor, Role, Tenant, Operation, Key, Lease, Body, Reply,
+    Attempt, Origin, Early, Stopped
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DispatchCase {
+    priv history: ReportHistory = .First
+    priv observed: DispatchObservation = .Exact
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DispatchAction { Submit(ReportHistory), Check(DispatchObservation) }
+
+// Execute an offline claim and a 503 report. A replay confirms the
+// original state. A changed 204 for this same lease must stay refused.
+priv fn dispatch_case_agrees(s: DispatchCase) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let slot = workload_slot(p,.Worker,12) ?? return false
+    let t = history_trial()
+    t.who = workload_principal(p,0,.Admin)?
+    let subscription = workload_delivery_subscription(t.tenant)
+    let registered = commit_test(mut t,.RegisterHubSubscription,subscription)?
+    let route = WorkloadDelivery { customer:0,subscription:registered.child("subscription").require("id")? }
+    let alarm = workload_slot(p,.Integration,0) ?? return false
+    let ingest = workload_delivery_call(p,alarm,route)?
+    t.who = ingest.who.clone()
+    let _ = commit_test(mut t,ingest.op,ingest.input)?
+    let poll = workload_delivery_call(p,slot,route)?
+    validate_offer_call(p,slot,poll)?
+    let leased = commit_test(mut t,poll.op,poll.input)?
+    let origin = 1000u64
+    let at = origin+slot.due_us*1000
+    let claim = capture_dispatch(slot,poll,origin,at,at+1200,.Ok(leased.clone()))?
+    let original = workload_delivery_finish(poll,leased,false)? ?? return false
+    validate_worker_report(p,slot,claim,original,origin)?
+    let saved = commit_test(mut t,original.op,original.input)?
+    if workload_delivery_outcome(original,saved)? != .Retry { return false }
+    let before = std.json.encode(t.data)
+    let report = workload_delivery_finish(poll,leased,s.history == .Changed)? ?? return false
+    validate_worker_report(p,slot,claim,report,origin)?
+    let answer: Result<Doc,Fault> = .Ok(saved.clone())
+    if s.history != .First { answer = try commit_test(mut t,report.op,report.input) }
+    if before != std.json.encode(t.data) { return false }
+    let captured = capture_dispatch(slot,report,origin,at+2000,at+3999,move answer)?
+    if captured.attempt.start_us != slot.due_us+2 || captured.attempt.end_us != slot.due_us+3 { return false }
+    if s.history == .Changed {
+        if captured.attempt.result != .Refused || !(captured.answer is .Err(e) && e.status == 409) { return false }
+    } else if captured.attempt.result != .Reply || checked_offer_reply(captured,slot,report)?.ordered() != saved.ordered() {
+        return false
+    }
+    let candidate = report.clone()
+    let offered = slot
+    match s.observed {
+        .Exact => {}
+        .Slot => offered.index += 1
+        .Target => offered.target = .Team(0)
+        .Actor => candidate.who.actor = "another-worker"
+        .Role => candidate.who.role = .Owner
+        .Tenant => candidate.input.set("tenant_id","tenant-001")
+        .Operation => candidate.op = .ClaimDelivery
+        .Key => candidate.input.set("idempotency_key","other-key")
+        .Lease => candidate.input.set("lease","another-lease")
+        .Body => {
+            candidate.input.number("http_status",if s.history == .Changed { 503u64 } else { 204u64 })
+            captured.call = candidate.clone()
+        }
+        .Reply => { captured.answer = .Ok(field("status",DeliveryStatus.Delivered)) }
+        .Attempt => captured.attempt.end_us += 1
+        .Origin => captured.origin_ns += 1
+        .Early => return (try capture_dispatch(slot,report,origin,at-1,at+1,.Ok(saved))) is .Err(e) && e.status == 409
+        .Stopped => return (try capture_dispatch(slot,report,origin,at,at,.Ok(saved))) is .Err(e) && e.status == 409
+    }
+    if s.observed is .Slot | .Target | .Actor | .Role | .Tenant | .Operation | .Key | .Lease {
+        if (try validate_worker_report(p,offered,claim,candidate,origin)).is_ok() { return false }
+    }
+    let observed = try checked_offer_reply(captured,offered,candidate)
+    if before != std.json.encode(t.data) { return false }
+    if s.observed != .Exact || s.history == .Changed { return observed is .Err(e) && e.status == 409 }
+    observed is .Ok(row) && row.ordered() == saved.ordered()
+}
+
+impl verify.Named<DispatchAction> for DispatchModel {
+    fn action_name(_m: Self,a: DispatchAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<DispatchCase,DispatchAction> for DispatchModel {
+    fn init(_m: Self,mut out: Vec<DispatchCase>) { out.push(DispatchCase {}) }
+    fn actions(_m: Self,_s: DispatchCase,mut out: Vec<DispatchAction>) {
+        for history in ReportHistory.values() { out.push(.Submit(history)) }
+        for observed in DispatchObservation.values() { out.push(.Check(observed)) }
+    }
+    fn step(_m: Self,s: DispatchCase,a: DispatchAction) -> Option<DispatchCase> {
+        let next = s
+        match a {
+            .Submit(history) => next.history = history
+            .Check(observed) => next.observed = observed
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: DispatchCase,mut errors: Vec<verify.FailureId>) {
+        if !(dispatch_case_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("measured dispatch",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the exact timed report or its authorized replay can supply a dispatch reply" {
+    let spec = verify.spec<DispatchModel,DispatchCase,DispatchAction>(DispatchModel {})
+    let run = spec.try_explore(.{ name:"measured dispatch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 45 && run.space.generated_edges() == 810
+}

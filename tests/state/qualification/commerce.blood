@@ -1,0 +1,132 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CommercialWorkloadModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommercialOffer { Allowance, Prior, Current }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommercialObservation { Direct, Reopen, WrongRole, OtherCustomer, Early, ChangedReply, MissingProof }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CommercialTrial {
+    priv offer: CommercialOffer = .Allowance
+    priv observation: CommercialObservation = .Direct
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CommercialChoice { Select(CommercialOffer), Observe(CommercialObservation) }
+
+impl verify.Named<CommercialChoice> for CommercialWorkloadModel {
+    fn action_name(_m: Self,a: CommercialChoice) -> str { std.text.show(a) }
+}
+
+priv fn model_commerce_statement(mut t: Tx,month: UsageMonth) -> WorkloadStatement fails { Fault } {
+    let row = monthly_statement(mut t,stamp(month.start)[0..7].clone())?
+    let query = field("statement_id",row.require("id")?)
+    let proof = commit_test(mut t,.VerifyUsageStatementSignature,query)?
+    checked_workload_statement(t.tenant,month,row,proof)?
+}
+
+priv fn commercial_trial_valid(s: CommercialTrial) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let item = match s.offer {
+        .Allowance => workload_slot(p,.Interactive,69)
+        .Prior => workload_slot(p,.Export,0)
+        .Current => workload_slot(p,.Export,1)
+    }
+    let slot = item ?? return false
+    let t = inventory_trial(inventory_site(p,0,0) ?? return false)
+    let start = t.now+1
+    let month = commerce_window(p,start,t.now)?
+    let previous = usage_month(month.start-1)
+    let site = site_fixture(mut t,"","desk")?
+    let closed = model_commerce_statement(mut t,previous)?
+    let open = model_commerce_statement(mut t,month)?
+    t.who = workload_principal(p,0,.Owner)?
+    let input = workload_allowance_plan(t.tenant)
+    let plan = apply_reviewed_plan(mut t,input)?.read<Doc>("plan")?
+    let sale = sold_contract(mut t,subscription_order(site,plan,2,previous.start,"desk"))?
+    let book = WorkloadCommerce {
+        customer:0,start,site,subscription:sale.require("id")?,plan_id:plan.require("id")?,closed,open
+    }
+    match s.observation {
+        .WrongRole => slot.role = .Admin
+        .OtherCustomer => slot.customer = 1
+        .Early => slot.due_us -= 1
+        _ => {}
+    }
+    if s.observation is .WrongRole | .OtherCustomer | .Early {
+        return (try workload_commerce_call(p,slot,book)).is_err()
+    }
+    let call = workload_commerce_call(p,slot,book)?
+    t.who = call.who.clone()
+    t.now = start+slot.due_us/1000000
+    let before = t.seq()
+    let reply = commit_test(mut t,call.op,call.input)?
+    let snapshot = std.json.encode(t.data)
+    if s.observation == .Reopen {
+        t.data = std.json.decode<Partition>(snapshot) ?? return false
+        if commit_test(mut t,call.op,call.input)?.ordered() != reply.ordered() { return false }
+    }
+    let original = book.clone()
+    let accepted = s.observation is .Direct | .Reopen
+    if s.offer == .Allowance {
+        if call.who.role != .Owner || call.op != .RecordEntitlementUsage || t.seq() != before+1 { return false }
+        let query = call.input.only("tenant_id site_id subscription_id")
+        let events = commit_test(mut t,.ListEntitlementUsage,query)?
+        let balance = commit_test(mut t,.GetSubscriptionEntitlements,query)?.read<Doc>("entitlements")?
+        if s.observation == .ChangedReply {
+            let event = reply.read<Doc>("event")?
+            event.number("usage_version",2)
+            reply.put("event",event)
+        }
+        if s.observation == .MissingProof { events.remove("events") }
+        let proof = try confirm_commerce_use(mut book,slot,call,reply,events,balance,t.now)
+        if accepted {
+            let .Ok(confirmed) = proof else { return false }
+            if confirmed != .Verified(1) || book.usage_version != 1 || (try workload_commerce_call(p,slot,book)).is_ok() { return false }
+        } else if proof.is_ok() || book != original { return false }
+    } else {
+        if call.who.role != .Auditor || call.op != .ExportTenantUsageStatements || t.seq() != before { return false }
+        let expected = if s.offer == .Prior { book.closed.clone() } else { book.open.clone() }
+        if call.input.require("billing_period")? != expected.period { return false }
+        if s.observation == .ChangedReply { reply.number("row_count",2) }
+        if s.observation == .MissingProof { reply.remove("sha256") }
+        let proof = try confirm_commerce_file(expected,reply)
+        if accepted {
+            let .Ok(confirmed) = proof else { return false }
+            if confirmed != .Verified(0) { return false }
+        } else if proof.is_ok() { return false }
+    }
+    snapshot == std.json.encode(t.data)
+}
+
+impl verify.Model<CommercialTrial,CommercialChoice> for CommercialWorkloadModel {
+    fn init(_m: Self,mut out: Vec<CommercialTrial>) { out.push(CommercialTrial {}) }
+    fn actions(_m: Self,_s: CommercialTrial,mut out: Vec<CommercialChoice>) {
+        for offer in CommercialOffer.values() { out.push(.Select(offer)) }
+        for observation in CommercialObservation.values() { out.push(.Observe(observation)) }
+    }
+    fn step(_m: Self,s: CommercialTrial,a: CommercialChoice) -> Option<CommercialTrial> {
+        let next = s
+        match a {
+            .Select(offer) => next.offer = offer
+            .Observe(observation) => next.observation = observation
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CommercialTrial,mut errors: Vec<verify.FailureId>) {
+        if !(commercial_trial_valid(s) ?? false) {
+            errors.push(verify.FailureId.invariant("CommercialOffer",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: owner changes and signed downloads accept only the exact offer with intact confirmation" {
+    let spec = verify.spec<CommercialWorkloadModel,CommercialTrial,CommercialChoice>(CommercialWorkloadModel {})
+    let run = spec.try_explore(.{ name:"CommercialOffer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 21 && run.space.generated_edges() == 210
+}

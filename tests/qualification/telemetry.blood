@@ -1,0 +1,288 @@
+namespace openmsp
+
+// Setup runs in a disposable transaction. A failed registration discards
+// the fixture. All observed requests use the command rollback boundary.
+priv fn load_monitor_bank(mut t: Tx,p: WorkloadPlan,customer: u64,first: u64,count: u64)
+    -> Vec<InstalledMonitor> fails { Fault } {
+    let rows: Vec<InstalledMonitor> = []
+    let site = Doc {}
+    t.who = workload_principal(p,customer,.Admin)?
+    for i in first..(first+count) {
+        let spec = workload_monitor(p,customer,i)?
+        if spec.site.code != site.text("code") {
+            t.op = .RegisterSite
+            let q = inventory_site_registration(spec.site)
+            q.set("idempotency_key","monitor-site-${spec.site.number}")
+            site = execute(mut t,q)?.child("site")
+        }
+        let q = monitor_setup(spec,site)?
+        t.op = .RegisterMonitor
+        let registration = execute(mut t,q)?
+        rows.push(installed_monitor(spec,site,registration)?)
+    }
+    rows
+}
+
+priv fn observe_telemetry(mut t: Tx,call: WorkloadCall) -> Doc fails { Fault } {
+    t.who = call.who.clone()
+    commit_test(mut t,call.op,call.input)?
+}
+
+test "a delayed paired frame is late at 179 seconds and refused at 180 without changing its observation time" {
+    let p = pilot_request(["paired","distributed","20","42"])?.plan
+    let slot = workload_slot(p,.Telemetry,1) ?? fail missing("paired frame")
+    assert slot.customer == 7 && slot.due_us == 8647047 && slot.target == .Frame(0,5)
+    let site = inventory_site(p,slot.customer,0) ?? fail missing("first site")
+    let primed = inventory_trial(site)
+    primed.now = PILOT_START-60
+    let bank = load_monitor_bank(mut primed,p,slot.customer,0,5)?
+    let baseline = telemetry_prime(p,bank,primed.now)?
+    assert observe_telemetry(mut primed,baseline)?.num("samples") == 20
+    let budget = trial_budget_us(p,slot.operation,slot.due_us)?
+    assert budget == 60000000
+
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        for age in [179u64,180] {
+            // A second send to the accepted transaction would test replay instead of expiry.
+            let t = primed.clone()
+            std.sim.ClockCtrl.set_wall_base(((PILOT_START+age)*1000000000).to_i64())
+            t.now = wall_seconds()
+            let call = telemetry_offer(p,slot,bank,PILOT_START)?
+            assert call.input.read<u64>("observed_at")? == PILOT_START
+            validate_offer_call(p,slot,call)?
+            let start = age*1000000000
+            let answer = try observe_telemetry(mut t,call)
+            let sent = capture_dispatch(slot,call,0,start,start+1000,move answer)?
+            if age == 179 {
+                let reply = checked_offer_reply(sent,slot,call)?
+                assert reply.num("samples") == 20 && !reply.read<bool>("duplicate")?
+                t.who = workload_principal(p,slot.customer,.Operator)?
+                let due = PILOT_START+slot.due_us/1000000
+                let proof = confirm_telemetry_snapshot(mut t,p,bank,call,reply,due)?
+                assert proof == .Verified(1) && trial_status(slot,budget,[sent.attempt],proof)? == .Late
+            } else {
+                assert sent.answer is .Err(e) && e.status == 409 && e.code == "aborted" &&
+                    e.message == sample_error(.Stale).message
+                assert sent.attempt.admission == .Unknown && sent.attempt.result == .Refused
+                let result = failed_pilot_attempt(sent.attempt)?
+                assert result.stop == .None && trial_status(slot,budget,result.attempts,result.proof)? == .Rejected
+                assert std.json.encode(t.data) == std.json.encode(primed.data)
+                assert std.json.encode(t.directory) == std.json.encode(primed.directory)
+            }
+        }
+    }
+}
+
+test "the full scheduled frame binds 128 distinct monitors and feeds both operator read paths" {
+    let plan = workload_plan(.Small,.Distributed,1,42)?
+    let site = inventory_site(plan,0,0) ?? fail missing("first site")
+    let t = inventory_trial(site)
+    let all = load_monitor_bank(mut t,plan,0,0,129)?
+    let bank = all.slice(0,128)
+    let epoch = t.now+60
+    let slot = workload_slot(plan,.Telemetry,0) ?? fail missing("first frame")
+    assert slot.target == .Frame(0,128) && slot.due_us == 2763858
+    let short = all.slice(0,127)
+    assert telemetry_prime(plan,short,t.now)?.input.items("readings").len() == 127
+    assert (try telemetry_prime(plan,all,t.now)).is_err()
+    assert (try telemetry_offer(plan,slot,short,epoch)).is_err()
+    assert (try telemetry_offer(plan,slot,all,epoch)).is_err()
+    let request = telemetry_offer(plan,slot,bank,epoch)?
+    assert request.who.role == .Worker && request.who.tenant == site.tenant && request.who.actor == "collector-tenant-000"
+    assert request.op == .RecordMonitorFrame && !request.input.has("idempotency_key")
+    let rows = request.input.read<Vec<Doc>>("readings")?
+    assert rows.len() == 128
+    let ids = Set.new<str>()
+    for i in 0..rows.len() {
+        assert rows[i].text("monitor_id") == bank[i].id && ids.insert(bank[i].id.clone())
+        assert rows[i].read<u64>("expected_version")? == 1 && rows[i].child("values").fields.len() == 4
+    }
+    t.now = epoch + slot.due_us/1000000
+    let fresh = observe_telemetry(mut t,request)?
+    assert fresh.read<u64>("observed_at")? == epoch && !fresh.read<bool>("duplicate")?
+    assert fresh.num("samples") == 512 && fresh.num("monitors") == 128
+    let before = std.json.encode(t.data)
+    let replay = observe_telemetry(mut t,request)?
+    assert replay.flag("duplicate") && replay.read<u64>("samples")? == 0 && before == std.json.encode(t.data)
+
+    let detail = workload_slot(plan,.Interactive,59) ?? fail missing("monitor read")
+    assert detail.target == .Monitor(67) && detail.operation == .Some(.GetMonitor)
+    t.now = epoch + detail.due_us/1000000
+    let lookup = telemetry_offer(plan,detail,[bank[67].clone()],epoch)?
+    assert lookup.who.role == .Operator && lookup.who.actor == "operator-tenant-000"
+    let monitor = observe_telemetry(mut t,lookup)?.child("monitor")
+    assert monitor.text("id") == bank[67].id && monitor.text("tenant_id") == site.tenant
+    assert monitor.text("resource_uri") == inventory_uri(site.tenant,487)
+    assert monitor.items("signals").len() == 4 && monitor.text("health") == "HEALTHY"
+    let history = workload_slot(plan,.Interactive,64) ?? fail missing("interactive history")
+    assert history.target == .Monitor(38) && history.operation == .Some(.GetPerformanceHistory)
+    t.now = epoch + history.due_us/1000000
+    let read = telemetry_offer(plan,history,[bank[38].clone()],epoch)?
+    let series = observe_telemetry(mut t,read)?
+    let points = series.read<Vec<openmsp.telemetry.Point>>("points")?
+    assert points.len() == 1 && points[0].sample.observed_at == epoch && points[0].status.quality == .Baseline
+    assert points[0].sample.value == .Some(117*23) && series.num("profile_version") == 1
+    assert series.child("window").num("baselines") == 1 && before == std.json.encode(t.data)
+    assert (try telemetry_offer(plan,history,[bank[39].clone()],epoch)).is_err()
+}
+
+test "only an exact binding to an active site and the returned monitor revision can enter the fixture" {
+    let p = workload_plan(.Medium,.Distributed,1,42)?
+    let spec = workload_monitor(p,7,12)?
+    let t = inventory_trial(spec.site)
+    t.who = workload_principal(p,7,.Admin)?
+    let site = scoped_call(mut t,"RegisterSite",inventory_site_registration(spec.site))?.child("site")
+    let q = monitor_setup(spec,site)?
+    let reply = commit_test(mut t,.RegisterMonitor,q)?
+    let installed = installed_monitor(spec,site,reply)?
+    assert installed.customer == 7 && installed.index == 12 && installed.version == 1 && installed.site_id == site.text("id")
+    assert installed.source_actor == "collector-tenant-007" && installed.tenant == "tenant-007"
+    let before = std.json.encode(t.data)
+    assert commit_test(mut t,.RegisterMonitor,q)?.ordered() == reply.ordered() && before == std.json.encode(t.data)
+    let changed = q.clone()
+    changed.set("name","A different sensor")
+    assert refused_command(mut t,.RegisterMonitor,changed,409)
+    let other = workload_monitor(p,8,12)?
+    assert (try monitor_setup(other,site)).is_err()
+    assert (try monitor_setup(workload_monitor(p,7,2)?,site)).is_err()
+    let paused = site.clone()
+    paused.set("status","SUSPENDED")
+    assert (try monitor_setup(spec,paused)).is_err()
+    for key in ["tenant_id","source_actor","resource_uri","site_id","code","id"] {
+        let row = reply.child("monitor")
+        row.set(key,"")
+        assert (try installed_monitor(spec,site,field("monitor",row))).is_err()
+    }
+    let row = reply.child("monitor")
+    row.number("version",2)
+    assert (try installed_monitor(spec,site,field("monitor",row))).is_err()
+    let wrong = reply.child("monitor")
+    wrong.put("profile",Doc {})
+    assert (try installed_monitor(spec,site,field("monitor",wrong))).is_err()
+    assert (try telemetry_prime(p,[installed.clone()],t.now-1)).is_err()
+    assert (try telemetry_prime(p,[installed.clone()],std.u64.MAX)).is_err()
+    assert before == std.json.encode(t.data)
+}
+
+test "a six-measure tail raises and clears a site alarm and retains a gap and counter reset" {
+    let p = workload_plan(.Stress,.Concentrated,1,42)?
+    let tail = workload_slot(p,.Telemetry,78999) ?? fail missing("stress tail")
+    assert tail.target == .Frame(9984,16)
+    let spec = workload_monitor(p,tail.customer,9984)?
+    let t = inventory_trial(spec.site)
+    let bank = load_monitor_bank(mut t,p,tail.customer,9984,16)?
+    let epoch = t.now+30
+    let start = telemetry_prime(p,bank,t.now)?
+    assert observe_telemetry(mut t,start)?.num("samples") == 96
+    for cycle in 0..4 {
+        let slot = workload_slot(p,.Telemetry,78999+cycle*79000) ?? fail missing("stress offer")
+        let call = telemetry_offer(p,slot,bank,epoch)?
+        t.now = epoch+slot.due_us/1000000
+        let response = observe_telemetry(mut t,call)?
+        assert response.num("observed_at") == epoch+30*cycle && response.num("samples") == 96
+        assert response.read<u64>("raised")? == (if cycle == 1 { 16u64 } else { 0 })
+        assert response.read<u64>("cleared")? == (if cycle == 3 { 16u64 } else { 0 })
+    }
+    assert t.all("monitor_alert").len() == 16
+    for alert in t.all("monitor_alert") { assert alert.text("status") == "RECOVERED" }
+    t.who = workload_principal(p,tail.customer,.Operator)?
+    let q = field("monitor_id",bank[0].id)
+    q.set("tenant_id",t.tenant)
+    q.set("metric_key","work")
+    let raw = commit_test(mut t,.GetPerformanceHistory,q)?
+    let points = raw.read<Vec<openmsp.telemetry.Point>>("points")?
+    assert points.len() == 5 && points[0].status.quality == .Baseline
+    assert points[1].status.quality == .Current && points[4].status.quality == .Discontinuity
+    assert raw.child("window").num("discontinuities") == 1
+    q.set("metric_key","response")
+    let gap = commit_test(mut t,.GetPerformanceHistory,q)?
+    assert gap.child("window").num("absent") == 1
+    q.set("view","SUMMARY")
+    let summary = commit_test(mut t,.GetPerformanceHistory,q)?
+    assert summary.child("summary").num("bucket_limit") == 168 && summary.items("buckets").len() > 0
+}
+
+test "frame rejection discards provisional writes and preserves the original worker's replay" {
+    let p = workload_plan(.Medium,.Distributed,1,42)?
+    let site = inventory_site(p,1,0) ?? fail missing("company site")
+    let t = inventory_trial(site)
+    let bank = load_monitor_bank(mut t,p,1,0,2)?
+    let first = telemetry_prime(p,[bank[0].clone()],t.now)?
+    let both = telemetry_prime(p,bank,t.now)?
+    assert observe_telemetry(mut t,first)?.num("samples") == 4
+    assert refused_command(mut t,both.op,both.input,409)
+    let keyed = both.input.clone()
+    keyed.set("idempotency_key","unsupported")
+    assert refused_command(mut t,both.op,keyed,400)
+    t.who.actor = "collector-tenant-000"
+    assert refused_command(mut t,first.op,first.input,403)
+    t.who = workload_principal(p,0,.Worker)?
+    assert refused_command(mut t,first.op,first.input,403)
+    t.who = workload_principal(p,1,.Admin)?
+    assert refused_command(mut t,first.op,first.input,403)
+    assert observe_telemetry(mut t,first)?.flag("duplicate")
+    t.now += 60
+    let retry = telemetry_prime(p,bank,t.now)?
+    let stale = retry.input.read<Vec<Doc>>("readings")?
+    stale.sort_by { a,b => a.text("monitor_id").cmp(b.text("monitor_id")) }
+    stale[1].number("expected_version",2)
+    let wrong = retry.input.clone()
+    wrong.put("readings",stale)
+    assert refused_command(mut t,retry.op,wrong,409)
+    assert observe_telemetry(mut t,retry)?.num("samples") == 8
+    let repeated = bank.clone()
+    repeated[1].id = bank[0].id.clone()
+    assert (try telemetry_prime(p,repeated,t.now)).is_err()
+    let foreign = bank.clone()
+    foreign[1].customer = 0
+    assert (try telemetry_prime(p,foreign,t.now)).is_err()
+    let reversed = bank.clone()
+    reversed.reverse()
+    assert (try telemetry_prime(p,reversed,t.now)).is_err()
+}
+
+test "schedule guards reject changed targets, missing or excess bindings and overflowing clocks" {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    assert (try workload_monitor(p,1,0)).is_err()
+    assert (try workload_monitor(p,0,300)).is_err()
+    let spec = workload_monitor(p,0,295)?
+    let t = inventory_trial(spec.site)
+    let bank = load_monitor_bank(mut t,p,0,295,1)?
+    let slot = workload_slot(p,.History,0) ?? fail missing("background history")
+    let altered = slot
+    altered.role = .Admin
+    assert (try telemetry_offer(p,altered,bank,t.now)).is_err()
+    assert (try telemetry_offer(p,slot,bank,std.u64.MAX)).is_err()
+    assert (try telemetry_offer(p,slot,[],t.now)).is_err()
+    let frame = workload_slot(p,.Telemetry,2) ?? fail missing("small tail")
+    assert (try telemetry_offer(p,frame,bank,t.now)).is_err()
+    let ticket = workload_slot(p,.Interactive,2) ?? fail missing("unrelated command")
+    assert (try telemetry_offer(p,ticket,bank,t.now)).is_err()
+    assert (try telemetry_prime(p,[],t.now)).is_err()
+}
+
+priv fn monitor_position_valid(size: WorkloadSize,seed: u64,customer: u64,index: u64) -> bool fails { Fault } {
+    let p = workload_plan(size,.Distributed,1,seed)?
+    let placed = customer%p.shape.customers
+    let ordinal = index%p.shape.monitors
+    let m = workload_monitor(p,placed,ordinal)?
+    let per_site = if size == .Stress { 20u64 } else { 10 }
+    let expected = if size == .Stress { 6u64 } else { 4 }
+    let asset = inventory_asset(m.site,ordinal%per_site) ?? return false
+    let current = workload_monitor(workload_plan(size,.Distributed,1,42)?,placed,ordinal)?
+    if m.site.number != ordinal/per_site || m.site.tenant != workload_tenant(placed) || m.resource_uri != asset.ci_uri ||
+        m.profile.measures.len() != expected || current.profile != m.profile || current.resource_uri != m.resource_uri { return false }
+    validate_monitor_policy(m.profile)?
+    m.profile.interval_secs == (if size == .Stress { 30u64 } else { 60 }) &&
+        m.profile.summary == .Some(openmsp.telemetry.SummaryPlan { bucket_secs:3600,bucket_limit:168 })
+}
+
+test "monitor assignments follow the inventory independent of schedule seed" {
+    verify.property(.{ name:"MonitorPlacement",seed:20261230,trials:40 }) { mut tape =>
+        let sizes = WorkloadSize.values()
+        let size = sizes[tape.pick(sizes.len())]
+        let seed = tape.pick(100000)
+        let customer = tape.pick(1000)
+        monitor_position_valid(size,seed,customer,tape.pick(10000)) ?? false
+    }
+}

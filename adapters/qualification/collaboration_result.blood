@@ -1,0 +1,146 @@
+namespace openmsp
+
+priv struct GrantReadback {
+    priv audit: Doc
+    priv detail: Doc
+    priv access: Doc
+}
+
+priv struct BroadcastReadback {
+    priv audit: Doc
+    priv roster: Doc
+    priv master: Doc
+    priv opted_in: Doc
+    priv opted_out: Doc
+}
+
+priv fn collaboration_audit_query(reply: Doc) -> Doc fails { Fault } {
+    let seq = reply.read<Doc>("audit_seal")?.read<u64>("tenant_seq")?
+    if seq == 0 { fail invalid("A committed vote or broadcast needs a journal entry.") }
+    let q = field("from_seq",seq)
+    q.number("to_seq",seq)
+    q
+}
+
+// Both commands end with the decision or broadcast itself. A later
+// unrelated write can advance the head before the auditor reads this entry.
+priv fn collaboration_change(call: WorkloadCall,reply: Doc,audit: Doc,kind: str,id: str) -> Change fails { Fault } {
+    let entries = audit.read<Vec<Doc>>("entries")?
+    if !ticket_position_matches(reply,audit)? || entries.len() != 1 { fail conflict("Missing committed change.") }
+    let seal = reply.read<Doc>("audit_seal")?
+    let hash = entries[0].read<str>("hash")?
+    let change = entries[0].read<Change>("seal")?
+    if hash != seal.read<str>("entry_hash_sha256")? || digest(std.json.encode(change)) != hash ||
+        change.tenant_seq != seal.read<u64>("tenant_seq")? || change.tenant_id != call.input.require("tenant_id")? ||
+        change.actor != call.who.actor || change.operation != call.op.wire() || change.deleted ||
+        change.collection != kind || change.entity_id != id { fail conflict("Unexpected committed change.") }
+    change
+}
+
+priv fn approval_confirmation(secret: str,review: WorkloadApproval,call: WorkloadCall,reply: Doc,fresh: GrantReadback,now: u64)
+    -> TrialProof fails { Fault } {
+    let change = collaboration_change(call,reply,fresh.audit,"approval",review.id)?
+    let row = reply.read<Doc>("approval")?
+    let decided = row.time("resolved_at")?
+    if !ticket_position_matches(reply,fresh.detail)? || !ticket_position_matches(reply,fresh.access)? ||
+        row.ordered() != fresh.detail.read<Doc>("approval")?.ordered() || decided != change.occurred_at || decided > now {
+        return .Incorrect
+    }
+    let end = decided+TRIAL_ACCESS_SECONDS
+    if now >= end { return .Unresolved }
+    let grant = std.json.decode<TrialElevation>(row.require("current_payload_json")?) ?? return .Incorrect
+    let access = fresh.access
+    if access.read<TicketAccessState>("state")? != .Active || !access.read<bool>("may_read")? ||
+        access.time("expires_at")? != end || access.read<ElevationPolicy>("mode")? != grant.mode ||
+        access.read<bool>("requires_ticket")? != grant.ticket_policy.requires_ticket ||
+        access.read<u64>("max_duration_seconds")? != grant.ticket_policy.max_duration_seconds { return .Incorrect }
+
+    // The withdrawal token binds the operator and exact request stamp.
+    // A replacement lease can share the original deadline and policy.
+    let t = Tx { tenant:review.proposer.tenant.clone(),who:review.proposer.clone(),op:.GetSupportAccess,now,secret:secret.clone() }
+    defer std.text.zeroize(mut t.secret)
+    let expected = SupportAccess { policy:grant.ticket_policy,state:.Active,expires_at:end,request_stamp:grant.request_stamp }
+    if !std.crypto.ct_eq(access.read<str>("policy_token")?,ticket_policy_token(t,expected)) ||
+        !std.crypto.ct_eq(access.read<str>("withdrawal_token")?,withdrawal_token(t,expected)) { return .Incorrect }
+    .Verified(1)
+}
+
+priv fn confirm_workload_approval(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,review: WorkloadApproval,reply: Doc)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    if !(workload_approval_result(p,slot,review,reply) ?? false) { return .Incorrect }
+    let call = workload_approval_call(p,slot,review)?
+    let query = collaboration_audit_query(reply) ?? return .Incorrect
+    let auditor = workload_principal(p,slot.customer,.Auditor)?
+    let audit = run_command(path,secret,auditor,.ListAuditEntries,query)?
+    let detail = run_command(path,secret,call.who,.GetApprovalRequest,call.input.only("tenant_id approval_request_id"))?
+    let access = run_command(path,secret,review.proposer,.GetSupportAccess,call.input.only("tenant_id"))?
+    let fresh = GrantReadback { audit,detail,access }
+    approval_confirmation(secret,review,call,reply,fresh,wall_seconds()) ?? .Incorrect
+}
+
+priv fn reserved_timeline_empty(reply: Doc,listing: Doc) -> bool fails { Fault } {
+    let page = listing.read<Doc>("page")?
+    ticket_position_matches(reply,listing)? && !page.has("next_page_token") &&
+        page.read<u64>("total_count")? == 0 && listing.read<Vec<Doc>>("entries")?.is_empty()
+}
+
+priv fn broadcast_confirmation(call: WorkloadCall,swarm: WorkloadSwarm,reply: Doc,fresh: BroadcastReadback)
+    -> TrialProof fails { Fault } {
+    let change = collaboration_change(call,reply,fresh.audit,"broadcast",reply.read<str>("operation_id")?)?
+    let list = WorkloadCall { who:call.who.clone(),op:.ListSwarmChildren,input:call.input.only("tenant_id master_work_item_id") }
+    verify_workload_swarm(list,swarm,fresh.roster)?
+    if !ticket_position_matches(reply,fresh.roster)? || !reserved_timeline_empty(reply,fresh.master)? ||
+        !reserved_timeline_empty(reply,fresh.opted_out)? { return .Incorrect }
+
+    // A peer has its own epoch and sequence. Only local timeline positions
+    // can be compared directly to the master company's broadcast position.
+    let current = fresh.opted_in.read<Doc>("consistency")?
+    if !digest_text(current.read<str>("store_epoch_id")?) || current.read<u64>("jetstream_seq")? == 0 ||
+        (swarm.opted_in.tenant == change.tenant_id && !ticket_position_matches(reply,fresh.opted_in)?) { return .Incorrect }
+    let page = fresh.opted_in.read<Doc>("page")?
+    let notes = fresh.opted_in.read<Vec<Doc>>("entries")?
+    let body = call.input.read<str>("sanitized_public_message_md")?
+    let posted = stamp(change.occurred_at)
+    let found = false
+    for note in notes {
+        if note.read<str>("tenant_id")? != swarm.opted_in.tenant || note.read<str>("work_item_id")? != swarm.opted_in.ticket ||
+            note.read<TicketAudience>("visibility")? != .PublicRequester || note.read<str>("entry_type")? != "comment" ||
+            note.read<str>("author_pseudonym_id")? != call.who.actor || note.read<Role>("author_kind")? != call.who.role {
+            return .Incorrect
+        }
+        if note.read<str>("body_tokenized_md")? != body { continue }
+        declared_members(note,"tenant_id id version created_at updated_at work_item_id visibility entry_type author_pseudonym_id author_kind body_tokenized_md")?
+        if found || note.read<str>("created_at")? != posted || note.read<str>("updated_at")? != posted ||
+            note.read<u64>("version")? != 1 || !openmsp.input.exact_line(note.read<str>("id")?) { return .Incorrect }
+        found = true
+    }
+    let total = page.read<u64>("total_count")?
+    if notes.len() == 500 && total > 500 && page.text("next_page_token") == "500" { return .Unresolved }
+    if !found || notes.len() > 500 || total != notes.len() || page.has("next_page_token") { return .Incorrect }
+    .Verified(1)
+}
+
+priv fn workload_requester_timeline(path: str,secret: str,who: Principal,ticket: str)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let q = field("tenant_id",who.tenant)
+    q.set("work_item_id",ticket)
+    q.put("page",field("page_size",500u64))
+    run_command(path,secret,who,.ListTimelineEntries,q)?
+}
+
+priv fn confirm_workload_swarm(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,swarm: WorkloadSwarm,reply: Doc)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let call = workload_swarm_call(p,slot,swarm) ?? return .Incorrect
+    if call.op != .BroadcastSwarmUpdate || (try verify_workload_swarm(call,swarm,reply)).is_err() { return .Incorrect }
+    let query = collaboration_audit_query(reply) ?? return .Incorrect
+    let auditor = workload_principal(p,slot.customer,.Auditor)?
+    let local = workload_principal(p,slot.customer,.Requester)?
+    let recipient = workload_principal(p,workload_swarm_peer(p,slot.customer)?,.Requester)?
+    let audit = run_command(path,secret,auditor,.ListAuditEntries,query)?
+    let roster = run_command(path,secret,call.who,.ListSwarmChildren,call.input.only("tenant_id master_work_item_id"))?
+    let master = workload_requester_timeline(path,secret,local,swarm.master)?
+    let opted_out = workload_requester_timeline(path,secret,local,swarm.opted_out.ticket)?
+    let opted_in = workload_requester_timeline(path,secret,recipient,swarm.opted_in.ticket)?
+    let fresh = BroadcastReadback { audit,roster,master,opted_in,opted_out }
+    broadcast_confirmation(call,swarm,reply,fresh) ?? .Incorrect
+}

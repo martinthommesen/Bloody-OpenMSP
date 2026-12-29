@@ -1,0 +1,176 @@
+namespace openmsp
+
+priv struct ObserverSample {
+    priv slot: WorkloadSlot
+    priv call: WorkloadCall
+    priv reply: Doc
+    priv swarm: Option<WorkloadSwarm>
+}
+
+// A second, legally approved shift begins after the sampled reads. The
+// first company's support and detail responses stay valid in isolation.
+priv fn observer_second_shift(path: str,p: WorkloadPlan,start: u64)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let owner = workload_principal(p,1,.Owner)?
+    let reviewer = workload_principal(p,1,.Admin)?
+    let shift = workload_shift(p,1,start)?
+    shift.set("operator_actor",workload_principal(p,0,.ProviderOperator)?.actor)
+    shift.set("starts_at",stamp(start+30))
+    shift.set("idempotency_key","second-company")
+    let proposed = run_command(path,STORE_TEST_KEY,owner,.ProposeOperatorAssignment,shift)?
+    let q = field("assignment_id",proposed.child("assignment").require("id")?)
+    let detail = run_command(path,STORE_TEST_KEY,reviewer,.GetOperatorAssignment,q)?
+    let _ = run_command(path,STORE_TEST_KEY,reviewer,.DecideOperatorAssignment,workload_vote(detail)?)?
+}
+
+priv fn observer_samples(path: str,p: WorkloadPlan) -> (u64,Vec<ObserverSample>)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+    initialize_disposable_store(path,STORE_TEST_KEY)?
+    let start = wall_seconds()+1
+    for i in 0..2 { install_workload_company(path,STORE_TEST_KEY,p,i,start)? }
+    let roster = install_workload_swarm(path,STORE_TEST_KEY,p,0)?
+    observer_second_shift(path,p,start)?
+    std.sim.ClockCtrl.advance(21000000000)
+    let samples: Vec<ObserverSample> = []
+    for index in [1649u64,1526,672,92] {
+        let slot = workload_slot(p,.Interactive,index) ?? fail missing("observer offer")
+        let list = slot.operation == .Some(.ListSwarmChildren)
+        let swarm: Option<WorkloadSwarm> = if list { .Some(roster.clone()) } else { .None }
+        let call = workload_observer(p,slot,if list { roster.master.clone() } else { "" })?
+        samples.push(ObserverSample { slot,reply:read_as_observer(path,call)?,call,swarm })
+    }
+    (start,samples)
+}
+
+priv fn observer_credit(p: WorkloadPlan,slot: WorkloadSlot,proof: TrialProof) -> TrialSummary fails { Fault } {
+    let window = workload_window(p,.Interactive,slot.index,1)?
+    let attempt = TrialAttempt { admission:.Admitted,result:.Reply,start_us:slot.due_us,end_us:slot.due_us+1 }
+    record_trial(mut window,slot,10,[attempt],proof)?
+    trial_summary(window)?
+}
+
+test "scheduled observers earn credit only for this operator's exact shift or this owner's current swarm" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let p = workload_plan(.Medium,.Distributed,1,953)?
+        let path = "/observer/authority.db"
+        let (start,samples) = observer_samples(path,p)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        let operations = [Operation.GetTenant,.GetSupportAccess,.ListAuthorizedTenants,.ListSwarmChildren]
+        assert samples.len() == operations.len()
+        for i in 0..samples.len() {
+            let x = samples[i]
+            assert x.slot.customer == 0 && x.call.op == operations[i] && x.slot.due_us < 20000000
+            let proof = confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,x.call,x.reply,x.swarm)?
+            assert proof == .Verified(0) && observer_credit(p,x.slot,proof)?.successful == 1
+            let leaked = x.reply.clone()
+            leaked.set("review_token","private")
+            let refused = confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,x.call,leaked,x.swarm)?
+            assert refused == .Incorrect
+            let summary = observer_credit(p,x.slot,refused)?
+            assert summary.answered == 1 && summary.incorrect == 1 && summary.successful == 0
+            assert confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,x.call,x.reply,x.swarm)? == proof
+        }
+        let owner = samples[3]
+        let write = owner.call.clone()
+        write.op = .BroadcastSwarmUpdate
+        write.input.set("sanitized_public_message_md","Unexpected update")
+        write.input.set("idempotency_key","unexpected-broadcast")
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,owner.slot,start,write,owner.reply,owner.swarm)? == .Incorrect
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,owner.slot,start,owner.call,owner.reply)? == .Incorrect
+        let members = owner.reply.clone()
+        let rows = members.read<Vec<Doc>>("children")?
+        assert rows.len() == 2
+        rows.reverse()
+        members.put("children",rows)
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,owner.slot,start,owner.call,members,owner.swarm)? == .Verified(0)
+        rows[0].put("status",std.json.Value.Null)
+        members.put("children",rows)
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,owner.slot,start,owner.call,members,owner.swarm)? == .Incorrect
+        let support = samples[1]
+        let forged = support.reply.clone()
+        forged.set("policy_token",digest("different policy"))
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,support.slot,start,support.call,forged)? == .Incorrect
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+
+        let _ = workload_swarm_ticket(path,STORE_TEST_KEY,p,0,"later","Another incident")?
+        let changed = inspect_store(path,STORE_TEST_KEY,"")?
+        let stale = confirm_workload_observer(path,STORE_TEST_KEY,p,support.slot,start,support.call,support.reply)?
+        assert stale == .Unresolved && observer_credit(p,support.slot,stale)?.successful == 0
+        std.sim.ClockCtrl.advance(10000000000)
+        let two = read_as_observer(path,samples[2].call)?
+        assert two.read<Vec<Doc>>("tenants")?.len() == 2
+        for i in 0..3 {
+            let x = samples[i]
+            let reply = read_as_observer(path,x.call)?
+            assert confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,x.call,reply)? == .Incorrect
+        }
+        std.sim.ClockCtrl.advance(3570000000000)
+        let list = samples[2]
+        let empty = read_as_observer(path,list.call)?
+        assert empty.read<Vec<Doc>>("tenants")?.is_empty()
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,list.slot,start,list.call,empty)? == .Incorrect
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,list.slot,start,list.call,two)? == .Incorrect
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,list.slot,start,list.call,list.reply)? == .Unresolved
+        assert confirm_workload_observer(path,STORE_TEST_KEY,p,owner.slot,start,owner.call,owner.reply,owner.swarm)? == .Unresolved
+        assert inspect_store(path,STORE_TEST_KEY,"")? == changed
+    }
+}
+
+// The first wall reading checks the offer. Each subsequent transaction
+// takes its own time after acquiring the store.
+priv layer EndObserverShift(calls: std.sync.Atomic<u64>,move eligible: u64,move end: u64): std.sys.Clock
+    needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        if calls.fetch_add(1,.Relaxed) < eligible { return std.sys.Clock.wall() }
+        std.time.Timestamp { ns:end.to_i64()*1000000000 }
+    }
+    ..
+}
+
+priv fn confirm_at_shift_end(path: str,p: WorkloadPlan,start: u64,x: ObserverSample,calls: std.sync.Atomic<u64>,eligible: u64)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    provide { EndObserverShift(calls,eligible,start+3600) } {
+        confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,x.call,x.reply,x.swarm)?
+    }
+}
+
+test "an owner can confirm a swarm after expiry while an unconfirmed provider reply earns no credit" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let p = workload_plan(.Medium,.Distributed,1,953)?
+        let path = "/observer/boundary.db"
+        let (start,samples) = observer_samples(path,p)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        for x in samples {
+            for eligible in [0u64,1,2] {
+                let calls = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move calls) }
+                let proof = confirm_at_shift_end(path,p,start,x,calls,eligible)?
+                let summary = observer_credit(p,x.slot,proof)?
+                if x.call.op == .ListSwarmChildren || (x.call.op == .ListAuthorizedTenants && eligible == 2) {
+                    assert proof == .Verified(0) && summary.successful == 1
+                } else {
+                    assert proof == .Unresolved && summary.unresolved == 1 && summary.successful == 0 && summary.incorrect == 0
+                }
+            }
+        }
+        std.sim.ClockCtrl.advance(3580000000000)
+        assert wall_seconds() == start+3600
+        for x in samples {
+            let wrong = x.call.clone()
+            wrong.who.actor = "another"
+            assert confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,wrong,x.reply,x.swarm)? == .Incorrect
+            let changed = x.call.clone()
+            changed.input.set("tenant_id","tenant-001")
+            assert confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,changed,x.reply,x.swarm)? == .Incorrect
+            if x.call.op is .GetTenant | .GetSupportAccess {
+                assert (try read_as_observer(path,x.call)) is .Err(e) && e.status == 403
+            }
+            if x.call.op == .ListSwarmChildren {
+                assert confirm_workload_observer(path,STORE_TEST_KEY,p,x.slot,start,x.call,x.reply)? == .Incorrect
+                assert read_as_observer(path,x.call)?.ordered() == x.reply.ordered()
+            }
+        }
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+    }
+}

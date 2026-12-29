@@ -1,0 +1,162 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TicketPreparationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketEvidence {
+    Intact, MissingNote, Repeated, Swapped, WrongActor, WrongCompany, WrongTicket,
+    WrongTime, PublicNote, OtherText, OtherTransition, OtherRevision, ChangedAfterCommit
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TicketPreparationCase {
+    priv closed: bool
+    priv evidence: TicketEvidence = .Intact
+}
+
+priv fn history_confirmation_agrees(s: TicketPreparationCase) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let t = history_trial()
+    let ticket = workload_ticket(p,0,if s.closed { 299u64 } else { 0u64 },HISTORY_START)?
+    let final_row = seed_history_trial(mut t,ticket)?
+    let id = final_row.require("id")?
+    let current = commit_test(mut t,.GetWorkItem,field("id_or_display_key",id))?.read<Doc>("work_item")?
+    let activity = commit_test(mut t,.ListTimelineEntries,field("work_item_id",id))?
+    let rows = activity.read<Vec<Doc>>("entries")?
+    if rows.len() != 4 || ticket.closed != s.closed { return false }
+    let before = std.json.encode(t.data)
+    match s.evidence {
+        .Intact => {}
+        .MissingNote => {
+            let _ = rows.remove(2) ?? return false
+            activity.put("page",field("total_count",3u64))
+        }
+        .Repeated => { let id = rows[1].require("id")?; rows[2].set("id",id) }
+        .Swapped => rows.reverse()
+        .WrongActor => rows[2].set("author_pseudonym_id","other")
+        .WrongCompany => rows[1].set("tenant_id","tenant-001")
+        .WrongTicket => rows[0].set("work_item_id","other")
+        .WrongTime => rows[3].set("created_at",stamp(ticket.opened))
+        .PublicNote => rows[2].set("visibility","PUBLIC_REQUESTER")
+        .OtherText => rows[2].set("body_tokenized_md","A different report.")
+        .OtherTransition => rows[0].set("from_lifecycle_state","OPEN")
+        .OtherRevision => { final_row.number("version",3); current.number("version",3) }
+        .ChangedAfterCommit => current.number("priority",ticket.priority%5+1)
+    }
+    activity.put("entries",rows)
+    let observed = try verified_history_binding(ticket,id,final_row,current,activity)
+    if before != std.json.encode(t.data) { return false }
+    if s.evidence != .Intact { return observed is .Err(e) && e.status == 409 }
+    let .Ok(binding) = observed else { return false }
+    binding == workload_ticket_binding(ticket,final_row)? && binding.index == ticket.index && binding.id == id
+}
+
+impl verify.Named<TicketEvidence> for TicketPreparationModel {
+    fn action_name(_m: Self,a: TicketEvidence) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TicketPreparationCase,TicketEvidence> for TicketPreparationModel {
+    fn init(_m: Self,mut out: Vec<TicketPreparationCase>) {
+        for closed in [false,true] { out.push(TicketPreparationCase { closed }) }
+    }
+    fn actions(_m: Self,_s: TicketPreparationCase,mut out: Vec<TicketEvidence>) {
+        for evidence in TicketEvidence.values() { out.push(evidence) }
+    }
+    fn step(_m: Self,s: TicketPreparationCase,a: TicketEvidence) -> Option<TicketPreparationCase> {
+        .Some(TicketPreparationCase { closed:s.closed,evidence:a })
+    }
+    fn check(_m: Self,s: TicketPreparationCase,mut errors: Vec<verify.FailureId>) {
+        if !(history_confirmation_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ticket preparation",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: bind a historical ticket only after its current row and all four entries agree" {
+    let spec = verify.spec<TicketPreparationModel,TicketPreparationCase,TicketEvidence>(TicketPreparationModel {})
+    let run = spec.try_explore(.{ name:"ticket preparation",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 26 && run.space.generated_edges() == 338
+}
+
+@derive(Copy)
+priv struct TicketCreationModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SubmissionEvidence {
+    Original, LongerTitle, Duplicate, Missing, OtherTitle, OtherVersion, Truncated,
+    WrongTotal, WrongEpoch, Behind, OtherSeal
+}
+
+priv fn submission_proof_agrees(s: SubmissionEvidence) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let call = workload_ticket_call(p,ticket_run_offer(p,6)?)?
+    let t = history_trial()
+    t.who = call.who.clone()
+    let reply = commit_test(mut t,call.op,call.input)?
+    let extra = call.input.clone()
+    extra.set("idempotency_key","second-request")
+    if s is .LongerTitle | .Duplicate {
+        if s == .LongerTitle { extra.set("title","Service interruption reported at desk 60") }
+        let _ = commit_test(mut t,call.op,extra)?
+    }
+    let before = std.json.encode(t.data)
+    let replay = commit_test(mut t,call.op,call.input)?
+    if replay.ordered() != reply.ordered() { return false }
+    let query = field("search_query",call.input.require("title")?)
+    query.set("requester_pseudonym_id",call.who.actor)
+    let listing = commit_test(mut t,.ListWorkItems,query)?
+    let rows = listing.read<Vec<Doc>>("work_items")?
+    let page = listing.read<Doc>("page")?
+    let position = listing.read<Doc>("consistency")?
+    if rows.len() != (if s is .LongerTitle | .Duplicate { 2u64 } else { 1u64 }) { return false }
+    match s {
+        .Original | .LongerTitle | .Duplicate => {}
+        .Missing => { let _ = rows.remove(0) ?? return false; page.number("total_count",0) }
+        .OtherTitle => rows[0].set("title","A different ticket")
+        .OtherVersion => rows[0].number("version",2)
+        .Truncated => { page.set("next_page_token","1"); page.number("total_count",2) }
+        .WrongTotal => page.number("total_count",2)
+        .WrongEpoch => position.set("store_epoch_id",digest("other epoch"))
+        .Behind => position.number("jetstream_seq",0)
+        .OtherSeal => {
+            let seal = replay.read<Doc>("audit_seal")?
+            seal.number("tenant_seq",2)
+            replay.put("audit_seal",seal)
+        }
+    }
+    listing.put("work_items",rows)
+    listing.put("page",page)
+    listing.put("consistency",position)
+    let expected: TrialProof = match s {
+        .Original | .LongerTitle => TrialProof.Verified(1)
+        .Truncated | .OtherVersion => .Unresolved
+        _ => .Incorrect
+    }
+    ticket_creation_proof(replay,listing)? == expected && before == std.json.encode(t.data)
+}
+
+impl verify.Named<SubmissionEvidence> for TicketCreationModel {
+    fn action_name(_m: Self,a: SubmissionEvidence) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SubmissionEvidence,SubmissionEvidence> for TicketCreationModel {
+    fn init(_m: Self,mut out: Vec<SubmissionEvidence>) { out.push(.Original) }
+    fn actions(_m: Self,_s: SubmissionEvidence,mut out: Vec<SubmissionEvidence>) {
+        for evidence in SubmissionEvidence.values() { out.push(evidence) }
+    }
+    fn step(_m: Self,_s: SubmissionEvidence,a: SubmissionEvidence) -> Option<SubmissionEvidence> { .Some(a) }
+    fn check(_m: Self,s: SubmissionEvidence,mut errors: Vec<verify.FailureId>) {
+        if !(submission_proof_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("ticket submission",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: confirm one exact requester submission after a retry against a complete visible page" {
+    let spec = verify.spec<TicketCreationModel,SubmissionEvidence,SubmissionEvidence>(TicketCreationModel {})
+    let run = spec.try_explore(.{ name:"ticket submission",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 11 && run.space.generated_edges() == 121
+}

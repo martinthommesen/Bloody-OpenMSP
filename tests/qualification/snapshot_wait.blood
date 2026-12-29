@@ -1,0 +1,65 @@
+namespace openmsp
+
+// The reader locks SQLite's PENDING_BYTE as part of its shared range.
+// Release that byte on the first wait without scheduling a second task.
+priv const SNAPSHOT_PENDING_BYTE: u64 = 0x40000000
+
+priv layer ReleaseSnapshotLock(writer: std.os.Fd): std.sys.Clock needs { std.sys.Clock,std.sys.Fs } {
+    fn sleep(d: std.time.Duration) {
+        let _ = try std.sys.Fs.lock(writer,.RangeUnlock { start:SNAPSHOT_PENDING_BYTE,len:1 })
+        std.sys.Clock.sleep(d)
+    }
+    ..
+}
+
+test "a busy confirmation waits for its snapshot without claiming another delivery" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(106)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/confirmation/blocked.db"
+        let key = STORE_TEST_KEY
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        initialize_disposable_store(path,key)?
+        install_workload_company(path,key,p,0,wall_seconds())?
+        let route = install_workload_delivery(path,key,p,0)?
+        for i in 0..2 {
+            let alarm = scheduled_delivery(p,route,.Integration,i)?
+            let _ = run_delivery_offer(path,alarm)?
+        }
+        let slot = workload_slot(p,.Worker,24) ?? fail missing("scheduled poll")
+        let call = scheduled_delivery(p,route,.Worker,slot.index)?
+        let reply = run_delivery_offer(path,call)?
+        let expiry = reply.read<Doc>("delivery")?.read<u64>("next_attempt_at")?
+        let before = std.sys.Fs.read(path)?
+        {
+            let salt = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+            let writer = open_partition_access(path,salt,true)?
+            defer bsqlite.Database.close(move writer)
+            let start = std.sys.Clock.now()
+            let blocked = try confirm_workload_worker(path,key,p,slot,route,call,reply)
+            assert blocked is .Err(e) && e.status == 503 && e.code == "store_busy"
+            assert std.sys.Clock.now()-start == 1000000000
+            let _ = writer.exec("ROLLBACK")?
+        }
+        assert std.sys.Fs.read(path)? == before
+        for crossing in [false,true] {
+            if crossing {
+                let now = std.sys.Clock.wall().ns.to_u64()
+                let last = expiry*1000000000-2000000
+                assert now < last
+                std.sim.ClockCtrl.advance(last-now)
+            }
+            let writer = std.sys.Fs.open(path,.ReadWrite)?
+            defer std.sys.close_quiet(move writer)
+            std.sys.Fs.lock(writer,.RangeExclusive { start:SNAPSHOT_PENDING_BYTE,len:1 })?
+            let start = std.sys.Clock.now()
+            provide { ReleaseSnapshotLock(writer) } {
+                let proof = confirm_workload_worker(path,key,p,slot,route,call,reply)?
+                assert proof == (if crossing { TrialProof.Unresolved } else { .Verified(0) })
+            }
+            assert std.sys.Clock.now()-start == 4000000
+            assert std.sys.Fs.read(path)? == before
+        }
+        assert workload_delivery_backlog(path,key,p,route)? == WorkloadBacklog { pending:1,sending:1 }
+    }
+}

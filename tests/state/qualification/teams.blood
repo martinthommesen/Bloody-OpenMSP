@@ -1,0 +1,129 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TeamOfferModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TeamAttempt { Exact, Stale, OtherRole, ConflictingReplay, NoChange, WrongReply, WrongTarget }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TeamOfferCase {
+    priv second: bool = false
+    priv restored: bool = false
+    priv attempt: TeamAttempt = .Exact
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TeamOfferEdit { Invert, Restore, Attempt(TeamAttempt) }
+
+impl verify.Named<TeamOfferEdit> for TeamOfferModel {
+    fn action_name(_m: Self,a: TeamOfferEdit) -> str { std.text.show(a) }
+}
+
+priv fn roster_model_offer(mut t: Tx,p: WorkloadPlan,team: InstalledTeam,index: u64) -> TeamOffer fails { Fault } {
+    let slot = workload_slot(p,.Interactive,index) ?? fail missing("team offer")
+    t.who = team_slot_actor(p,slot,team)?
+    let listing = commit_test(mut t,.ListTeams,workload_team_filter(team))?
+    team_member_proposal(p,slot,team,t.who,listing)?
+}
+
+priv fn check_team_offer(s: TeamOfferCase) -> bool fails { Fault } {
+    let p = workload_plan(.Small,.Distributed,1,42)?
+    let site = inventory_site(p,0,20) ?? return false
+    let t = inventory_trial(site)
+    let create = workload_team_setup(p,0,20)?
+    t.who = create.who.clone()
+    let row = commit_test(mut t,create.op,create.input)?
+    let team = workload_team_binding(p,0,20,row)?
+    let seed = workload_team_seed(p,team)?
+    let _ = commit_test(mut t,seed.op,seed.input)?
+    if s.second {
+        let first = roster_model_offer(mut t,p,team,29)?
+        let _ = commit_test(mut t,first.call.op,first.call.input)?
+    }
+    let index = if s.second { 32u64 } else { 29 }
+    let v = if s.second { 3u64 } else { 2 }
+    let edit = roster_model_offer(mut t,p,team,index)?
+    let q = edit.call.input.clone()
+    if edit.call.who.role != .Admin || edit.call.who.tenant != site.tenant || edit.call.op != .SetTeamMember ||
+        q.read<u64>("expected_version")? != v || q.text("team_id") != team.id || q.read<bool>("is_lead")? == s.second ||
+        q.text("subject_pseudonym_id") != "operator-tenant-000" { return false }
+    let prior = t.seq()
+    match s.attempt {
+        .Stale => {
+            let stale = q.clone()
+            stale.number("expected_version",v-1)
+            if !refused_command(mut t,.SetTeamMember,stale,409) { return false }
+        }
+        .OtherRole => {
+            t.who = workload_principal(p,0,.Operator)?
+            if !refused_command(mut t,.SetTeamMember,q,403) { return false }
+            t.who = edit.call.who.clone()
+        }
+        .NoChange => q.toggle("is_lead",s.second)
+        .WrongTarget => {
+            let wrong = team.clone()
+            wrong.index = 21
+            let slot = workload_slot(p,.Interactive,index) ?? return false
+            if (try team_slot_actor(p,slot,wrong)).is_ok() { return false }
+        }
+        .Exact | .WrongReply | .ConflictingReplay => {}
+    }
+    let saved = commit_test(mut t,.SetTeamMember,q)?
+    if s.restored { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let snapshot = std.json.encode(t.data)
+    if s.attempt == .ConflictingReplay {
+        let changed = q.clone()
+        changed.toggle("is_lead",s.second)
+        if !refused_command(mut t,.SetTeamMember,changed,409) { return false }
+    }
+    let reply = commit_test(mut t,.SetTeamMember,q)?
+    if reply.ordered() != saved.ordered() { return false }
+    if s.attempt == .WrongReply {
+        let corrupt = reply.child("team")
+        corrupt.number("version",v+2)
+        reply.put("team",corrupt)
+    }
+    let listing = commit_test(mut t,.ListTeams,workload_team_filter(team))?
+    let proof = team_member_outcome(edit,reply,listing)?
+    let expected = match s.attempt {
+        .NoChange => TrialProof.Verified(0)
+        .WrongReply => TrialProof.Incorrect
+        _ => TrialProof.Verified(1)
+    }
+    let current = t.get("team",team.id)?
+    let lead = current.read<Doc>("members")?.read<bool>("operator-tenant-000")?
+    current.num("version") == v+1 && current.child("members").fields.len() == 1 &&
+        lead == (if s.attempt == .NoChange { s.second } else { !s.second }) && t.seq() == prior+1 &&
+        proof == expected && std.json.encode(t.data) == snapshot && verify_journal(t).flag("chain_intact")
+}
+
+impl verify.Model<TeamOfferCase,TeamOfferEdit> for TeamOfferModel {
+    fn init(_m: Self,mut out: Vec<TeamOfferCase>) { out.push(TeamOfferCase {}) }
+    fn actions(_m: Self,_s: TeamOfferCase,mut out: Vec<TeamOfferEdit>) {
+        out.push(.Invert)
+        out.push(.Restore)
+        for attempt in TeamAttempt.values() { out.push(.Attempt(attempt)) }
+    }
+    fn step(_m: Self,s: TeamOfferCase,a: TeamOfferEdit) -> Option<TeamOfferCase> {
+        let next = s
+        match a {
+            .Invert => next.second = !s.second
+            .Restore => next.restored = !s.restored
+            .Attempt(value) => next.attempt = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TeamOfferCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_team_offer(s) ?? false) {
+            errors.push(verify.FailureId.invariant("TeamOffer",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: repeated team edits keep one responder and credit only a confirmed change of leadership" {
+    let spec = verify.spec<TeamOfferModel,TeamOfferCase,TeamOfferEdit>(TeamOfferModel {})
+    let run = spec.try_explore(.{ name:"TeamOffer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 252
+}

@@ -1,0 +1,173 @@
+namespace openmsp
+
+priv struct ObserverIntent {
+    priv read: WorkloadCall
+    priv company: Doc
+    priv start: u64
+    priv end: u64
+    priv swarm: Option<WorkloadSwarm>
+}
+
+// Rebuild the scheduled read before opening the store. A supplied command
+// or an owner broadcast must never turn verification into a write.
+priv fn observer_intent(p: WorkloadPlan,slot: WorkloadSlot,start: u64,call: WorkloadCall,swarm: Option<WorkloadSwarm>)
+    -> ObserverIntent fails { Fault } {
+    let read = match swarm {
+        .None => workload_observer(p,slot)?
+        .Some(roster) => {
+            if slot.operation != .Some(.ListSwarmChildren) { fail invalid("Unexpected observer roster.") }
+            workload_swarm_call(p,slot,roster)?
+        }
+    }
+    if read.op.route().writes() || call.op != read.op || call.who != read.who || call.input.ordered() != read.input.ordered() {
+        fail invalid("Expected the scheduled observer and exact input.")
+    }
+    let shift = workload_shift(p,slot.customer,start)?
+    ObserverIntent { read,company:workload_company(p,slot.customer)?,start,end:shift.time("ends_at")?,swarm:swarm.clone() }
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct ObserverPosition {
+    priv store_epoch_id: str
+    priv jetstream_seq: u64
+}
+
+priv fn observer_position(reply: Doc) -> ObserverPosition fails { Fault } {
+    let position = reply.read<ObserverPosition>("consistency")?
+    if !digest_text(position.store_epoch_id) || position.jetstream_seq == 0 { fail invalid("Invalid observer position.") }
+    position
+}
+
+priv fn observer_companies(page: Doc) -> Vec<Doc> fails { Fault } {
+    declared_members(page,"tenants page consistency")?
+    let meta = page.read<Doc>("page")?
+    declared_members(meta,"total_count")?
+    let rows = page.read<Vec<Doc>>("tenants")?
+    if meta.read<u64>("total_count")? != rows.len() { fail conflict("Incomplete observer directory.") }
+    rows
+}
+
+// Removing just the two dates leaves the exact public GetTenant summary.
+priv fn observer_company(intent: ObserverIntent,page: Doc) -> Doc fails { Fault } {
+    let rows = observer_companies(page)?
+    if rows.len() != 1 { fail conflict("Expected exactly one eligible company.") }
+    let row = rows[0].clone()
+    if row.text("assignment_starts_at") != stamp(intent.start) || row.text("assignment_ends_at") != stamp(intent.end) {
+        fail conflict("Unexpected provider shift.")
+    }
+    row.remove("assignment_starts_at")
+    row.remove("assignment_ends_at")
+    observer_company_summary(intent,row)?
+    row
+}
+
+priv fn observer_company_summary(intent: ObserverIntent,row: Doc) fails { Fault } {
+    declared_members(row,"id slug provider_id display_name status version created_at updated_at")?
+    let id = intent.company.require("slug")?
+    let created = row.time("created_at")?
+    if row.text("id") != id || row.text("slug") != id || row.text("provider_id") != "provider" ||
+        row.text("display_name") != intent.company.require("display_name")? || row.text("status") != "ACTIVE" ||
+        row.read<u64>("version")? != 1 || created > intent.start || row.text("created_at") != stamp(created) ||
+        row.text("updated_at") != stamp(created) { fail conflict("Unexpected assigned company.") }
+}
+
+priv fn observer_tenant(reply: Doc) -> Doc fails { Fault } {
+    declared_members(reply,"tenant provider_name consistency")?
+    if reply.text("provider_name") != "OpenMSP" { fail conflict("Unexpected provider.") }
+    reply.read<Doc>("tenant")?
+}
+
+priv fn observer_terms(intent: ObserverIntent,reply: Doc) -> bool fails { Fault } {
+    declared_members(reply,"state mode max_duration_seconds requires_ticket may_read policy_token assignment_ends_at consistency")?
+    reply.read<TicketAccessState>("state")? == .Standard && reply.read<ElevationPolicy>("mode")? == .ClientCustomerLockbox &&
+        reply.read<u64>("max_duration_seconds")? == 3600 && !reply.read<bool>("requires_ticket")? && reply.read<bool>("may_read")? &&
+        digest_text(reply.read<str>("policy_token")?) && reply.text("assignment_ends_at") == stamp(intent.end)
+}
+
+priv fn observer_roster(call: WorkloadCall,roster: WorkloadSwarm,reply: Doc) fails { Fault } {
+    verify_workload_swarm(call,roster,reply)?
+    // A delivery status belongs only to a broadcast, even if null.
+    for row in reply.read<Vec<Doc>>("children")? {
+        if row.has("status") { fail invalid("Unexpected delivery status.") }
+    }
+}
+
+// Expiry can prevent a repeat read. Reject errors already visible in the
+// captured reply without substituting another principal or a historical clock.
+priv fn expired_observer(intent: ObserverIntent,reply: Doc) -> TrialProof fails { Fault } {
+    let _ = observer_position(reply)?
+    match intent.read.op {
+        .GetTenant => observer_company_summary(intent,observer_tenant(reply)?)?
+        .GetSupportAccess => { if !observer_terms(intent,reply)? { return .Incorrect } }
+        .ListAuthorizedTenants => { let _ = observer_company(intent,reply)? }
+        _ => return .Incorrect
+    }
+    .Unresolved
+}
+
+priv fn observer_proof(intent: ObserverIntent,reply: Doc,current: Doc,eligibility: Option<Doc>,ended: bool = false)
+    -> TrialProof fails { Fault } {
+    let position = observer_position(reply)?
+    let latest = observer_position(current)?
+    if position.store_epoch_id != latest.store_epoch_id || position.jetstream_seq > latest.jetstream_seq { return .Incorrect }
+    let later = position.jetstream_seq < latest.jetstream_seq
+    if intent.swarm is .Some(roster) {
+        observer_roster(intent.read,roster,reply)?
+        observer_roster(intent.read,roster,current)?
+        if later { return .Unresolved }
+        return .Verified(0)
+    }
+    let listing = intent.read.op == .ListAuthorizedTenants
+    let page = if listing { reply.clone() } else { eligibility.clone() ?? return .Incorrect }
+    let directory = observer_position(page)?
+    if intent.read.op == .GetTenant &&
+        (directory.store_epoch_id != position.store_epoch_id || directory.jetstream_seq < position.jetstream_seq) { return .Incorrect }
+    // The directory succeeds with an empty page when the shift ends
+    // between transactions. Keep any contradiction in the detail we did read.
+    if ended {
+        let companies = if listing { observer_companies(current)? } else { observer_companies(page)? }
+        if companies.is_empty() {
+            if !listing && !later && current.ordered() != reply.ordered() { return .Incorrect }
+            return expired_observer(intent,reply)?
+        }
+    }
+    let company = observer_company(intent,page)?
+    match intent.read.op {
+        .ListAuthorizedTenants => {}
+        .GetSupportAccess => { if !observer_terms(intent,reply)? { return .Incorrect } }
+        .GetTenant => {
+            if observer_tenant(reply)?.ordered() != company.ordered() { return .Incorrect }
+            if directory.jetstream_seq > position.jetstream_seq { return .Unresolved }
+        }
+        _ => return .Incorrect
+    }
+    if later { return .Unresolved }
+    if current.ordered() != reply.ordered() { return .Incorrect }
+    .Verified(0)
+}
+
+/// Charge the same-principal confirmation separately. Neither detail
+/// exposes the full interval, so also check the unfiltered directory.
+priv fn confirm_workload_observer(path: str,secret: str,p: WorkloadPlan,slot: WorkloadSlot,start: u64,
+    call: WorkloadCall,reply: Doc,swarm: Option<WorkloadSwarm> = .None)
+    -> TrialProof needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let intent = observer_intent(p,slot,start,call,swarm) ?? return .Incorrect
+    let now = wall_seconds()
+    if now < intent.start { return .Incorrect }
+    let assigned = intent.read.who.role == .ProviderOperator
+    if assigned && now >= intent.end { return expired_observer(intent,reply) ?? .Incorrect }
+    let detail = intent.read.op is .GetTenant | .GetSupportAccess
+    let current = run_command(path,secret,intent.read.who,intent.read.op,intent.read.input) catch {
+        problem => {
+            if detail && assigned && problem.status == 403 && wall_seconds() >= intent.end {
+                return expired_observer(intent,reply) ?? .Incorrect
+            }
+            fail problem
+        }
+    }
+    let eligibility: Option<Doc> = if detail {
+        .Some(run_command(path,secret,intent.read.who,.ListAuthorizedTenants,Doc {})?)
+    } else { .None }
+    observer_proof(intent,reply,current,eligibility,assigned && wall_seconds() >= intent.end) ?? .Incorrect
+}
