@@ -1,0 +1,145 @@
+namespace openmsp
+
+test "TMF621 detail selects the same public fields as a collection and keeps the full edit validator separate" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/ticket-fields.db")?
+        provide { Web(server.clone()) } {
+            let path = example_ticket()?
+            let before = stored_text(server.path,"acme")?
+            let directory = stored_text(server.path,"_provider")?
+            let full = exchange(http.TestReq.get(path),200)
+            let row = full.json<Doc>()?
+            let href = row.require("href")?
+            assert full.header("ETag") == .Some("\"1\"") && row.has("description")
+            let selected = "$path&fields=name,status"
+            let detail = exchange(http.TestReq.get(selected).header("If-None-Match","\"1\""),200)
+            let tag = (detail.header("ETag") ?? fail missing("selected ticket validator")).to_owned()
+            let expected = field("id",row.require("id")?)
+            expected.set("@type","TroubleTicket")
+            expected.set("href",href)
+            expected.set("name","WiFi down")
+            expected.set("status","acknowledged")
+            assert detail.json<Doc>()?.ordered() == expected.ordered()
+            assert tag != "\"1\"" && detail.header("Location") == .Some(href)
+            let page = exchange(http.TestReq.get("$TICKET_API?tenantId=acme&fields=name,status"),200)
+            let rows = page.json<Vec<Doc>>()?
+            assert rows.len() == 1 && rows[0].ordered() == expected.ordered()
+
+            let cached = exchange(http.TestReq.get(selected).header("If-None-Match","\"0\", W/$tag"),304)
+            assert cached.body_text()?.is_empty() && cached.header("ETag") == .Some(tag.clone())
+            let plain = exchange(http.TestReq.get(path).header("If-None-Match",tag),200)
+            assert plain.header("ETag") == full.header("ETag") && plain.body_text()? == full.body_text()?
+            let party = exchange(http.TestReq.get("$path&fields=relatedParty").header("If-None-Match",tag),200)
+            assert party.json<Doc>()?.ordered() == row.only("id @type href relatedParty").ordered()
+            assert party.header("ETag") != .Some(tag.clone())
+            for names in ["","relatedParty.id,tenant_id,description_tokenized_md","id,href,id"] {
+                let identity = exchange(http.TestReq.get("$path&fields=$names"),200)
+                assert identity.json<Doc>()?.ordered() == row.only("id @type href").ordered()
+            }
+            let _ = exchange(http.TestReq.get("$selected&fields=priority"),400)
+            let hidden = exchange(http.TestReq.get(selected).header("If-None-Match","*"),404,TEST_CLIENT)
+            assert hidden.header("ETag").is_none() && !hidden.body_text()?.contains("WiFi down")
+            let _ = exchange(rename_with(path,tag),412)
+            let _ = exchange(rename_with(selected,"$tag, W/\"1\""),412)
+            assert stored_text(server.path,"acme")? == before && stored_text(server.path,"_provider")? == directory
+
+            let changed = exchange(rename_with(path,"$tag, \"1\""),200)
+            assert changed.header("ETag") == .Some("\"2\"") && changed.json<Doc>()?.has("description")
+            let after = stored_text(server.path,"acme")?
+            let _ = exchange(rename_with(path,"\"1\""),412)
+            let latest = exchange(http.TestReq.get(selected).header("If-None-Match",tag),200)
+            expected.set("name","After")
+            assert latest.json<Doc>()?.ordered() == expected.ordered() && latest.header("ETag") != .Some(tag)
+            assert stored_text(server.path,"acme")? == after
+        }
+    }
+}
+
+test "TMF638 field validators follow the authorized inventory link and expire with the selected status" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/service-fields.db")?
+        server.keys.insert("local-admin",Principal { role:.Admin,tenant:"acme",actor:"reviewer" })
+        let sid = "cold/room"
+        let input = field<Vec<Doc>>("assertions",[inventory_link_node(sid,"Cooler",true)])
+        let _ = test_owner(server,.IngestAssertions,input)?
+        provide { Web(server.clone()) } {
+            let create = field("slug","other")
+            create.set("display_name","Other")
+            let _ = exchange(http.TestReq.post("/rpc/CreateTenant").json(create),200)
+            input.set("tenant_id","other")
+            let _ = exchange(http.TestReq.post("/rpc/IngestAssertions").json(input),200)
+        }
+        let before = stored_text(server.path,"acme")?
+        let elsewhere = stored_text(server.path,"other")?
+        provide { Web(server.clone()) } {
+            let page = exchange(http.TestReq.get("$SERVICE_LINKS?tenantId=acme&fields=status"),200)
+            let rows = page.json<Vec<Doc>>()?
+            assert rows.len() == 1 && rows[0].text("id") == sid && rows[0].text("status") == "active"
+            let href = rows[0].require("href")?
+            let path = "$href?tenantId=acme"
+            let full = exchange(http.TestReq.get(path),200)
+            let full_tag = (full.header("ETag") ?? fail missing("service validator")).to_owned()
+            let only = "$path&fields=status"
+            let first = exchange(http.TestReq.get(only).header("If-None-Match",full_tag),200)
+            let tag = (first.header("ETag") ?? fail missing("selected service validator")).to_owned()
+            assert first.json<Doc>()?.ordered() == rows[0].ordered() && first.header("Location") == .Some(href.clone())
+            assert tag != full_tag && !rows[0].has("name") && rows[0].fields.len() == 4
+            let cached = exchange(http.TestReq.get(only).header("If-None-Match",tag),304)
+            assert cached.header("ETag") == .Some(tag.clone()) && cached.body_text()?.is_empty()
+            let wrong = only.replace(SERVICE_LINKS,RESOURCE_LINKS)
+            assert exchange(http.TestReq.get(wrong).header("If-None-Match","*"),404).header("ETag").is_none()
+            let other = "$href?tenantId=other&fields=status"
+            let denied = http.TestReq.get(other).header("If-None-Match",tag)
+            assert exchange(move denied,403,"local-admin").header("ETag").is_none()
+            let visible = exchange(http.TestReq.get(other).header("If-None-Match",tag),200)
+            assert visible.body_text()? == first.body_text()? && visible.header("ETag") != .Some(tag.clone())
+            std.sim.ClockCtrl.advance(600000000000)
+            let expired = exchange(http.TestReq.get(only).header("If-None-Match",tag),200)
+            assert expired.header("ETag") != .Some(tag)
+            let stale = expired.json<Doc>()?
+            assert stale.text("status") == "inactive" && stale.fields.len() == 4 && !stale.has("name")
+        }
+        assert stored_text(server.path,"acme")? == before && stored_text(server.path,"other")? == elsewhere
+    }
+}
+
+test "usage detail fields select JSON only and cannot validate a CSV attachment" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let server = transport_fixture("/tmf/usage-fields.db")?
+        let saved = test_owner(server,.GenerateTenantUsageStatement,field("billing_period","2027-01"))?
+        let id = saved.child("statement").require("id")?
+        let path = "$USAGE_API/$id?tenantId=acme"
+        provide { Web(move server) } {
+            let selected = "$path&fields=description,signature"
+            let detail = exchange(http.TestReq.get(selected),200)
+            let tag = (detail.header("ETag") ?? fail missing("usage validator")).to_owned()
+            let row = detail.json<Doc>()?
+            assert row.text("description") == "2027-01" && row.fields.len() == 4 && !row.has("signature")
+            let _ = exchange(http.TestReq.get("$selected&format=csv").header("If-None-Match",tag),400)
+            let _ = exchange(http.TestReq.get(selected).header("Accept","text/csv"),400)
+            let csv = exchange(http.TestReq.get("$path&format=csv").header("If-None-Match",tag),200)
+            assert csv.header("Content-Type") == .Some("text/csv; charset=utf-8")
+            assert csv.header("ETag") != .Some(tag) && csv.body_text()?.contains(saved.child("statement").require("statement_sha256")?)
+        }
+    }
+}
+
+test "every TMF JSON item GET advertises fields alongside the conditional read header" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/discover-fields.db")?
+        provide { Web(move server) } {
+            for api in tmf_resources() {
+                let spec = exchange(http.TestReq.get("/openapi/tmf/${api.code}.json"),200).json<Doc>()?
+                let item = spec.child("paths").child("/tmf-api/${api.path}/{id}")
+                let params = item.child("get").items("parameters")
+                let fields = params.filter { p => p.text("name") == "fields" }
+                let headers = params.filter { p => p.text("name") == "If-None-Match" }
+                assert fields.len() == 1 && fields[0].text("in") == "query" && !fields[0].read<bool>("required")?
+                assert fields[0].child("schema").text("type") == "string"
+                assert headers.len() == 1 && headers[0].text("in") == "header"
+                for p in item.child("patch").items("parameters") { assert p.text("name") != "fields" }
+            }
+        }
+    }
+}
