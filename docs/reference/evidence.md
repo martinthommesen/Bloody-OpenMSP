@@ -66,7 +66,11 @@ Pass a covered `tenant_seq` as an unsigned integer. Returns `anchor`, the entry 
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Choose `billing_period` in `YYYY-MM` format or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid. Returns the latest saved `statement` or issues one if absent. For an intentional recalculation set `allow_new_revision` to true and supply `expected_revision` to reject a changed statement.
+Choose `billing_period` in `YYYY-MM` format or omit it for the current UTC month. Supply both `period_start` and `period_end` to select an exact UTC month by its boundaries. An equivalent offset or all-zero fraction is valid.
+
+The first call issues a `statement`. Later calls for the same month return the latest saved statement unless you set `allow_new_revision` to `true` to recalculate it. This optional JSON boolean defaults to `false`.
+
+To check the latest revision before retrieval or recalculation, supply `expected_revision` as an unsigned 64-bit integer. If no statement exists or its latest revision differs, the command returns 409. On a fresh request, a wrong type for either control, including a quoted value or `null`, returns 400. Neither error saves a statement or retry receipt.
 
 ## ListTenantUsageStatements
 
