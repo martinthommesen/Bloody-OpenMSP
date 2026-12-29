@@ -67,9 +67,13 @@ A failed local transaction can discard its provisional writes. It cannot undo a 
 
 ## Read a collection
 
-Use the [partition methods](../kernel/selection.blood) after checking the caller's scope. Use `t.data.has(kind,id)` for a membership check and `t.get(kind,id)` for an owned copy you can edit. Use `t.data.lookup(kind,id)` to borrow one record, as when [checking a statement against the journal](../domains/usage/revisions.blood). `t.find(kind,key,value)` returns the first matching record. `t.select(kind) { row => … }` visits the collection in map order and copies only matches. Its predicate borrows each record and can propagate a failure. Use `t.all(kind)` when the caller needs the whole snapshot, such as a sweep that changes the collection.
+Use the [partition methods](../kernel/selection.blood) after checking the caller's scope. Check membership with `t.data.has(kind,id)` or require a record with `require_row(t,kind,id)?` to return a 404 when it is missing. Use `t.data.lookup(kind,id)` to borrow one record, as when [checking a statement against the journal](../domains/usage/revisions.blood). Use `t.get(kind,id)` for an owned copy you can edit.
 
-Use `t.data.visit(kind) { row => … }` to compute a total or a projection without copying source records. Use `t.data.scan { kind,id,row => … }` when order across collections matters or a record must [match its stored ID](../domains/finance/credits/history.blood). The ID can itself contain a slash. A failed visitor stops the scan. Discard any partial results it produced.
+`t.data.find_text(kind,key,value)` borrows the first match in map order. `t.find(kind,key,value)` returns an editable copy or a 404. Both compare strings exactly. As with `Doc.text`, an empty string also matches missing and non-string fields. Validate request fields before searching.
+
+`t.select(kind) { row => … }` visits the collection in map order and copies only matches. Its predicate borrows each record and can propagate a failure. Use `t.all(kind)` when the caller needs the whole snapshot, such as a sweep that changes the collection.
+
+`t.data.count(kind)` counts every row of that kind in the partition, including hidden records. Use `t.data.visit(kind) { row => … }` to apply visibility rules while computing a total or a projection without copying source records. Use `t.data.scan { kind,id,row => … }` when order across collections matters or a record must [match its stored ID](../domains/finance/credits/history.blood). The ID can itself contain a slash. A failed visitor stops the scan. Discard any partial results it produced.
 
 Use [indexed reads](../kernel/indexed_reads.blood) for work references, published editions, overrides and inventory candidates. Keep the [index maintenance rules](../kernel/lookups.blood) together with the key format. Index hits identify candidates. Callers still check tenant scope, role and current visibility.
 
