@@ -16,7 +16,8 @@ These rows reveal transfer size and order to the database operator. Keep the tok
 From the checkout root, [select the PostgreSQL client](postgres-preflight.md) and run the offline checks.
 
 ```sh
-blood test tests/postgres/transfer_progress.blood tests/state/record_completion.blood --engine native
+blood test tests/postgres/transfer_progress.blood
+blood test tests/state/record_completion.blood --engine native
 ```
 
 Require exhaustive `Proved` for [RecordCompletion](../../tests/state/record_completion.blood) across 168 states and 2,352 generated edges. With one to four owners, stage the next owner, discard the trial or inspect any of 12 cases. Only a complete sequence, verified end of input, exact count and matching bindings may pass. All other cases must return a conflict. The model excludes SQL constraints, concurrent writers, commit outcomes and durability.
