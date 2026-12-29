@@ -2,10 +2,10 @@
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
-Run both offline checks from the checkout root.
+Run both offline checks from the checkout root. Let Blood select the engine for the worker tests because the malformed status test uses `std.Tape`.
 
 ```sh
-blood test tests/worker/delivery_candidates.blood --engine native
+blood test tests/worker/delivery_candidates.blood
 blood test tests/state/delivery_candidates.blood --engine native
 ```
 
