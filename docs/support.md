@@ -6,7 +6,8 @@ A shop still cannot take payments after a carrier reports recovery. A branch emp
 
 Open **Cases and notices** and choose a site. Narrow the list to the delivery you need. A site viewer can read notices and mark them as read. This changes only that reader’s inbox. With support access you can also see cases, customer deadlines and their status.
 
-- To report a problem, choose **Report a problem**. Select the delivery and check the available support duties. Choose the duty, enter a subject and describe the symptoms. Use **Submit request** once. If the connection drops, check your cases before trying again.
+- Choose **Report a problem** and select the affected service. If it has several support duties, choose one and select **Check available support**. The form opens only when you can request support for that duty. Use **Change duty** to check another one.
+- Enter a subject and describe the symptoms. Use **Submit request** once. If support becomes unavailable before submission, the request is not saved. Contact your provider for help. If the connection drops, check your cases before trying again.
 - To follow up about a shared outage, open the monitored incident and choose **Report a related problem**. To follow up after a private case closes, use **Open a follow-up**. The conversation stays private in either case.
 - To read a reply, open your case. The newest message appears first. **Needs your reply** shows reports waiting for your information. **Awaiting provider** shows other open reports where you sent the last message.
 
@@ -15,11 +16,11 @@ Provider staff can filter by **Needs a reply**. Use **Send reply** to write to t
 ## Ask for help through the API
 
 1. Select the company site. Use a client or requester account with both `VIEW` and `SUPPORT` at that site.
-2. Find the affected [delivery](service-map.md). Check its current version and [support coverage](agreement-workspace.md) for the duty you need.
+2. Find the affected [delivery](service-map.md) and its current version. Call [GetSupportCoverage](reference/agreements.md#getsupportcoverage) with the site, delivery, duty, `service_version` and `check_intake` set to `true`. If `coverage.report_available` is false, contact your provider before writing a report.
 3. Use [RequestServiceSupport](reference/assurance.md#requestservicesupport). Supply a plain subject and the symptoms, location and business impact. Leave out passwords and personal data. A word containing `@` is redacted. Other text can still identify people.
 4. Save the returned case reference. Use the same idempotency key and unchanged input if the response was lost. Use a new key for each new report or reply.
 
-The site and connected inputs must have current [support sign-off](readiness.md). A purchased delivery must retain an active assignment with current acceptance and readiness. For a service with no purchase history the agreement can grant support directly. A restriction on automated case creation or announcements leaves a valid customer support grant intact.
+The site and connected inputs must have current [support sign-off](readiness.md). Once a delivery has an accepted purchase assignment, support requires an active assignment with current sign-off. If no assignment was ever accepted, the [support agreement](agreement-workspace.md) can grant support directly. A restriction on automated case creation or announcements leaves a valid customer support grant intact. See [how to verify availability](verification/support-availability.md).
 
 ## Continue the conversation
 
