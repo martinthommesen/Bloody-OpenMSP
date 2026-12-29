@@ -175,6 +175,8 @@ Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patc
 
 ### Subscribe to events
 
+An owner must include the company slug in the `tenantId` query parameter on both hub requests. For example, register with `POST /tmf-api/troubleTicket/v5/hub?tenantId=acme`. Use the returned `id` in `DELETE /tmf-api/troubleTicket/v5/hub/{id}?tenantId=acme` to unsubscribe. A company administrator can omit `tenantId` for their own company and receives 403 if they select another.
+
 A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. Supply an exact [HTTPS destination and optional string filter](worker.md#event-contract). Use `callback` and `query` on the TMF hub or `callback_url` and `query_filter` on `RegisterHubSubscription`. An invalid host or filter returns 400 and leaves the tenant journal unchanged.
 
 Reads and events use the same work kind or inventory layer. Company-wide hub callbacks exclude work tied to a site order or a service case. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the [provider read check](runtime.md#check-readiness).
