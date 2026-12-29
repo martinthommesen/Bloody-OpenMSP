@@ -1,0 +1,162 @@
+namespace openmsp
+
+priv fn outcome_scope_query(t: Tx,site: str) -> Doc {
+    let q = field("site_id",site)
+    q.set("tenant_id",t.tenant)
+    q.put("kind",DecisionKind.Outcome)
+    q
+}
+
+priv fn listed_outcome_work(mut t: Tx,scope: DecisionScope) -> Vec<Doc> fails { Fault } {
+    let q = outcome_scope_query(t,scope.site_id)
+    q.set("service_id",scope.service_id)
+    let result = commit_test(mut t,.ListServiceDecisionScopes,q)?
+    for row in result.read<Vec<Doc>>("scopes")? {
+        if row.read<DecisionScope>("scope")? == scope { return row.read<Vec<Doc>>("outcome_work")? }
+    }
+    fail missing("outcome scope")
+}
+
+priv fn activate_other_delivery(mut t: Tx,f: ActivationFixture) -> str fails { Fault } {
+    let order = fulfill_purchase(mut t,f.offer,"other-delivery")?
+    t.now += 1
+    let _ = monitor_sample(mut t,f.primary,"DECLARED",true)?
+    let request = assignment_request(order,f.alternate,f.handover)?
+    let pending = scoped_call(mut t,"ProposeServiceActivation",request)?.read<Doc>("activation")?
+    t.who = site_principal("lee")
+    let vote = assignment_consent(assignment_view(mut t,pending)?)?
+    let _ = scoped_call(mut t,"DecideServiceActivation",vote)?
+    t.who = f.authority.clone()
+    order.require("subscription_id")?
+}
+
+test "scope pages keep incident choices specific to the delivery, current term and open work" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    let first = period_incident(mut s.t,s.d)?
+    let resolved = period_incident(mut s.t,s.d)?
+    period_work_state(mut s.t,resolved,"RESOLVED")?
+    let other = s.d.clone()
+    other.service = other.activation.alternate.require("id")?
+    let early = period_incident(mut s.t,other)?
+    let subscription = activate_other_delivery(mut s.t,other.activation)?
+    let second = period_incident(mut s.t,other)?
+    let third = period_incident(mut s.t,other)?
+    let before = std.json.encode(s.t.data)
+    let directory = std.json.encode(s.t.directory)
+    let q = outcome_scope_query(s.t,s.d.site)
+    let all = commit_test(mut s.t,.ListServiceDecisionScopes,q)?.read<Vec<Doc>>("scopes")?
+    assert all.len() == 4
+    let seen = Set.new<str>()
+    for row in all {
+        let scope = row.read<DecisionScope>("scope")?
+        let primary = scope.service_id == s.d.service
+        assert primary || scope.service_id == other.service
+        if primary { assert scope.subscription_id == s.d.subscription }
+        else { assert scope.subscription_id == subscription }
+        assert seen.insert(row.require("scope_token")?)
+        let picks = row.read<Vec<Doc>>("outcome_work")?
+        let ids = picks.map { work => work.text("id") }
+        let expected: Vec<str> = if primary { [first.clone()] } else { [second.clone(),third.clone()] }
+        assert ids == expected
+        if !primary { assert s.t.get("work_agreement",early)?.read<openmsp.terms.Subject>("subject")?.at < scope.starts_at }
+    }
+    q.set("service_id",other.service)
+    let filtered = commit_test(mut s.t,.ListServiceDecisionScopes,q)?.read<Vec<Doc>>("scopes")?
+    assert filtered.len() == 2
+    for row in filtered {
+        let scope = row.read<DecisionScope>("scope")?
+        assert scope.service_id == other.service && seen.contains(row.require("scope_token")?)
+    }
+    s.t.who = outcome_staff("another")
+    let fresh = commit_test(mut s.t,.ListServiceDecisionScopes,q)?.read<Vec<Doc>>("scopes")?
+    assert fresh.len() == filtered.len()
+    for i in 0..fresh.len() {
+        assert !seen.contains(fresh[i].require("scope_token")?)
+        assert fresh[i].read<DecisionScope>("scope")? == filtered[i].read<DecisionScope>("scope")?
+    }
+    assert before == std.json.encode(s.t.data) && directory == std.json.encode(s.t.directory)
+    s.t.who = agreement_owner()
+    period_work_state(mut s.t,first,"RESOLVED")?
+    assert listed_outcome_work(mut s.t,s.d.scope)?.is_empty()
+
+    // A broken assignment on a later delivery must still reject the first page.
+    let last = all[3].read<DecisionScope>("scope")?
+    let index = s.t.get("service_activation_index",last.service_id)?
+    index.put<Vec<str>>("activation_ids",[])
+    s.t.data.rows.insert("service_activation_index/${last.service_id}",index)
+    q.remove("service_id")
+    q.put("page",field("page_size",1u64))
+    assert refused_command(mut s.t,.ListServiceDecisionScopes,q,409)
+}
+
+test "an exhausted outcome page still validates the decision ledger and agreement IDs before paging" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    let q = outcome_scope_query(s.t,s.d.site)
+    q.put("page",field("offset",2u64))
+    let read = Operation.ListServiceDecisionScopes
+    s.t.data.rows.insert("work_agreement/broken",field("id"," "))
+    assert refused_command(mut s.t,read,q,400)
+    let record = s.t.get("service_decision",s.id)?
+    record.number("revision",2)
+    s.t.data.rows.insert("service_decision/${s.id}",record)
+    assert refused_command(mut s.t,read,q,409)
+    q.put("page",field("page_token","bad"))
+    assert refused_command(mut s.t,read,q,409)
+    q.set("kind","UNKNOWN")
+    assert refused_command(mut s.t,read,q,400)
+    let before = std.json.encode(s.t.data)
+    let directory = std.json.encode(s.t.directory)
+    q.remove("page")
+    q.put("kind",DecisionKind.Period)
+    let ordinary = commit_test(mut s.t,read,q)?.read<Vec<Doc>>("scopes")?
+    assert ordinary.len() == 2 && !ordinary[0].has("outcome_work")
+    q.put("kind",DecisionKind.Outcome)
+    q.set("service_id","absent")
+    assert commit_test(mut s.t,read,q)?.read<Vec<Doc>>("scopes")?.is_empty()
+    assert before == std.json.encode(s.t.data) && directory == std.json.encode(s.t.directory)
+}
+
+priv fn scope_read_allocations(t: Tx,q: Doc,total: u64) -> u64 fails { Fault } {
+    let site = q.require("site_id")?
+    let start = std.perf.heap_allocs()
+    let result = list_decision_scopes(t,q,site)?
+    let used = std.perf.heap_allocs()-start
+    if result.child("page").read<u64>("total_count")? != total { fail conflict("Unexpected scope count.") }
+    used
+}
+
+test "an exhausted scope page does not copy incident payloads" {
+    let s = outcome_case()?
+    let rich = s.t.clone()
+    let work = rich.get("work_item",s.work)?
+    let impacted: Vec<str> = []
+    for i in 0..64 { impacted.push("sid:service:synthetic-office-$i") }
+    work.put("impacted_cfs_uris",impacted)
+    rich.data.rows.insert("work_item/${s.work}",work)
+    let q = outcome_scope_query(s.t,s.d.site)
+    let selected = scope_read_allocations(rich,q,2)? - scope_read_allocations(s.t,q,2)?
+    q.put("page",field("offset",2u64))
+    let exhausted = scope_read_allocations(rich,q,2)? - scope_read_allocations(s.t,q,2)?
+    q.remove("kind")
+    let ordinary = scope_read_allocations(rich,q,2)? - scope_read_allocations(s.t,q,2)?
+    assert selected > ordinary
+    assert exhausted == ordinary
+}
+
+test "decoding a larger outcome ledger costs the same for two and four eligible scopes" {
+    let s = outcome_case()?
+    propose_departure(mut s)?
+    let _ = activate_other_delivery(mut s.t,s.d.activation)?
+    // The approval enlarges the stored evidence. The same incident remains in use.
+    let proposed = s.t.clone()
+    approve_departure(mut s)?
+    s.t.who = agreement_owner()
+    let q = outcome_scope_query(s.t,s.d.site)
+    let site = scope_read_allocations(s.t,q,4)? - scope_read_allocations(proposed,q,4)?
+    q.set("service_id",s.d.service)
+    let service = scope_read_allocations(s.t,q,2)? - scope_read_allocations(proposed,q,2)?
+    assert service > 0
+    assert site == service
+}
