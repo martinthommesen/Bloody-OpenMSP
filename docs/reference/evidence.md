@@ -32,7 +32,7 @@ Send `browser_device_fingerprint` for base64 `aes256_gcm_key_material`, `tenant_
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Supply optional inclusive `from_seq` and `to_seq` bounds for a page of `entries`. Set `descending` to true to reverse the order or `verify` to include whole-chain `verification`, including `sealed_through` and any pending range. For a monitoring comparison, `seal.entity_id` names the block and `seal.member_index` gives the absolute zero-based interval in that change. Other rows can omit the index.
+Supply inclusive `from_seq` and `to_seq` bounds as unsigned integers for a page of `entries`. Omit a bound or use zero to leave that end open. Use JSON booleans for `descending` and `verify`. Set `descending` to true to reverse the order or `verify` to true to include whole-chain `verification`, including `sealed_through` and any pending range. For a monitoring comparison, `seal.entity_id` names the block and `seal.member_index` gives the absolute zero-based interval in that change. Other rows can omit the index.
 
 For directory writes, `seal.provisioning_role` distinguishes a SCIM credential from an owner or administrator. When the role is `scim`, `seal.actor` is the [public credential ID](../protocols.md#provision-people-and-groups). Older provisioning entries may contain only an authentication lookup value. The view substitutes `unattributed` and sets `attribution_unavailable: true` on those entries. Do not guess the credential from its description or issuer. The original hash remains available. Use `VerifyAuditChain` and inclusion proofs to check the sealed history, since the redacted view cannot reproduce that hash.
 
@@ -46,19 +46,21 @@ Check `chain_intact` in the response. The verifier walks the journal and recorde
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply `max_batch_entries` to bound the next range. A positive size is capped at 100,000. Omit it or use zero to cover all pending entries. Send `expected_from_seq` to require the same first pending entry. Returns `anchor` or `no_unanchored_entries` when only previous seals remain.
+Use unsigned integers for `max_batch_entries` and `expected_from_seq`. On a fresh request a malformed control returns 400 even on an idle poll. A positive size is capped at 100,000. Omit it or use zero to cover all pending entries. Send `expected_from_seq` to require the same first pending entry.
+
+Check `anchor` or `no_unanchored_entries`. A successful poll with an idempotency key saves its reply even when nothing is pending. Reuse the key only to retrieve that reply. Changing the request under a used key returns 409. To check for new entries, omit the key or use a fresh one.
 
 ## ListMerkleAnchors
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Read a page of `anchors` and find the inclusive `from_seq` to `to_seq` interval covering an entry. Set `verify` to true to include whole-chain `verification`.
+Read a page of `anchors` and find the inclusive `from_seq` to `to_seq` interval covering an entry. Set `verify` to the JSON boolean `true` to include whole-chain `verification`.
 
 ## GetMerkleProof
 
 Read · Access `audit` · Scope `tenant` · Retry `read_only`
 
-Pass a covered `tenant_seq`. Returns `anchor`, the entry and leaf hashes, `proof_path` and `proof_verified` after checking inclusion. An entry outside every sealed range has no proof yet.
+Pass a covered `tenant_seq` as an unsigned integer. Returns `anchor`, the entry and leaf hashes, `proof_path` and `proof_verified` after checking inclusion. An entry outside every sealed range has no proof yet.
 
 ## GenerateTenantUsageStatement
 
