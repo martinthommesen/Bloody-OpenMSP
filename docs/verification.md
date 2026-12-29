@@ -53,6 +53,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Resume an import](verification/stage-stream.md) | Save each confirmed position, recover after lost output and [test interrupted transfers](verification/record-stream.md). |
 | [Staging receipt](verification/record-stage.md) | Check the result after a retry or lost response. |
 | [Compare a completed transfer](verification/verify-stage.md) | Read the isolated target without installing anything. [Check every scope as the owner](verification/stage-owner.md) against the same transfer fingerprint. |
+| [Rehearse a failed handoff](verification/stage-fence.md) | Block a late write and reopen the original only after checking both copies and shutting down the target. |
 | [Record commands](verification/record-commands.md) | Check which commands can start, the selected company and the write lock requirement. |
 | [Detail selections](verification/record-detail-index.md) | Check the counts and order of display keys, site grants and topology facts. |
 | [Ticket detail](verification/record-work-detail.md) | Compare visibility, support access and timer projection for ID and display key reads. |
