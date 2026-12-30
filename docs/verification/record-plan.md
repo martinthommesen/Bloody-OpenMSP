@@ -77,7 +77,7 @@ Require 25 output rows in each plan. Inspect the membership range, record index 
 
 ## Check point reads with a populated directory
 
-The company setting stays on scope `a`. The fixture switches the directory setting from empty scope `d` to populated scope `b`. Each scope ID repeats its letter 64 times. The same family and row ID now exist in both visible scopes. The fixture runs the exact unlocked `lookup_record` query that [loads directory settings and approvals](../../adapters/database/postgres/transactions.blood).
+The company setting stays on scope `a`. The fixture switches the directory setting from empty scope `d` to populated scope `b`. Each scope ID repeats its letter 64 times. The same family and row ID now exist in both visible scopes. The fixture runs the exact unlocked `lookup_record` query used for individual records, including operator schedules and deferred settings. These plans exclude the [paired provider query](record-commands.md#check-the-provider-directory).
 
 | Plan | Scope | Row ID input | Expected rows |
 | --- | --- | --- | --- |

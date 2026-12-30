@@ -3,6 +3,7 @@
 The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry point. Run the offline controls from the checkout root with the [pinned toolchain](../toolchain.md).
 
 ```sh
+blood test tests/postgres/directory_pair.blood tests/state/record_directory_pair.blood --engine native
 blood test tests/postgres/records.blood tests/postgres/zones.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
 blood test tests/postgres/descriptors.blood tests/state/record_descriptors.blood --engine native
 blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
@@ -98,6 +99,14 @@ Require an exhaustive `Proved` verdict for [RecordPoint](../../tests/state/recor
 The model uses synthetic records and a fixed clock. It excludes encryption, database I/O, concurrent changes and provider login. A separate test checks retired hubs and hidden paging and service routes after selection. The transfer still rejects these subscription shapes.
 
 One additional example combines a suspended company, a requested sequence ahead of the store and a numeric alarm ID. Restore access, then remove the sequence requirement. The full and projected reads must return the same faults in order, first 403, then 409 and finally 400. The alarm projection must stay empty and the stored evidence must remain unchanged on each refusal. Correct the ID and require the same alarm from both reads.
+
+## Check the provider directory
+
+The [directory query](../../adapters/database/postgres/directory_pair.blood) reads the provider checkpoint and the selected company's settings in one serializable snapshot. The checkpoint can occupy the full 4 MiB field allowance. Settings up to 16,384 bytes travel with it. Larger settings require a second lookup at the same address and revision. A missing company still passes through the provider assignment check before the command requires settings.
+
+Require an exhaustive `Proved` verdict for [DirectoryPair](../../tests/state/record_directory_pair.blood) with 40 states and 520 edges. Cross five checkpoint cases with eight settings cases. Replace either input, including a corrected retry. Check the authenticated position, inline settings, deferred revision or absence, the first fault and unchanged input rows. This model covers decoding. It excludes SQL execution, the second lookup and authorization.
+
+Run the [private assertion controls](postgres-runner.md#check-the-temporary-comparisons) to exercise those paths. The [comparison](../../tests/postgres/directory_pair.blood) checks the directory against separate lookups at 16,384 and 16,385 bytes and with two 4 MiB fields. These sizes include padding outside the envelopes. It compares staff and provider reads with the local store, including an unassigned actor and the instant an assignment ends. For a missing company, expect 403 for the unassigned provider and 404 for the local operator. The fixture checks a subsequent valid read and rolls back the entire import. It excludes changes to an assignment during a lock wait and makes no latency claim.
 
 ## Compare company settings on both stores
 
