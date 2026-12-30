@@ -1,0 +1,151 @@
+namespace openmsp
+
+priv struct RegionStockSample {
+    priv site: InventorySite
+    priv registration: RegionRegistration
+    priv reply: Doc
+    priv expected: WorkloadSite
+    priv epoch: str
+    priv end: u64
+}
+
+// Independent witnesses for the projected rights and the purchase order.
+// Each sample stops after the connector. The live trial supplies the later
+// checkpoint after the worker has submitted all five batches.
+priv fn region_stock_sample(number: u64) -> RegionStockSample fails { Fault } {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let site = inventory_site(p,299,number) ?? fail missing("regional site")
+    let t = inventory_trial(site)
+    t.who = workload_principal(p,299,.Admin)?
+    let saved = commit_test(mut t,.RegisterSite,workload_site_registration(site))?
+    let id = saved.read<Doc>("site")?.require("id")?
+    let lookup = field("tenant_id",site.tenant)
+    lookup.set("site_id",id)
+    let site_row = commit_test(mut t,.GetSite,lookup)?.read<Doc>("site")?
+    let order = inventory_site_purchase(site,id)?
+    let _ = review_stock(mut t,mut order)?
+    order.set("idempotency_key","stock-$number")
+    let bought = commit_test(mut t,.ImportAssetPurchase,order)?
+    let purchase_id = bought.read<Doc>("purchase")?.require("id")?
+    let asset_ids = bought.read<Doc>("receipt")?.read<Vec<str>>("asset_ids")?
+    let setup = commit_test(mut t,.RegisterConnectorBinding,workload_connector_registration(site))?
+    let connector_id = setup.read<Doc>("binding")?.require("id")?
+    let expected = WorkloadSite { site_row,purchase_id,asset_ids,connector_id,connector_version:1,assertion_count:380 }
+    expected.fingerprint = workload_site_fingerprint(expected)
+    t.now = 1800000060
+    let epoch = t.epoch()
+    let end = t.seq()
+    let (first,last) = region_stock_keys(mut t,site)?
+    let registration = region_registration(t,site,first,last,epoch,end)?
+    t.who = workload_principal(p,299,.Operator)?
+    let query = region_stock_query(site,registration)?
+    let reply = selected_asset_page(t,query)?
+    if reply.ordered() != commit_test(mut t,.ListAssets,query)?.ordered() { fail conflict("regional asset projection") }
+    RegionStockSample { site,registration,reply,expected,epoch,end }
+}
+
+test "regional inventory needs both administrator receipts for that site and exact input" {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let site = inventory_site(p,299,295) ?? fail missing("regional site")
+    let other = inventory_site(p,299,296) ?? fail missing("other site")
+    let t = inventory_trial(site)
+    t.who = workload_principal(p,299,.Admin)?
+    let _ = commit_test(mut t,.RegisterSite,workload_site_registration(site))?
+    let _ = commit_test(mut t,.RegisterConnectorBinding,workload_connector_registration(site))?
+    let _ = commit_test(mut t,.RegisterConnectorBinding,workload_connector_registration(other))?
+    t.now = 1800000060
+    let before = std.json.encode(t.data)
+    let (first,last) = region_stock_keys(mut t,site)?
+    let (missing_site,foreign) = region_stock_keys(mut t,other)?
+    let epoch = t.epoch()
+    let end = t.seq()
+    assert (try region_registration(t,site,missing_site,last,epoch,end)).is_err()
+    assert (try region_registration(t,site,first,foreign,epoch,end)).is_err()
+    let changed = last.clone()
+    changed.fingerprint = digest("different input")
+    assert (try region_registration(t,site,first,changed,epoch,end)).is_err()
+    assert (try region_registration(t,site,first,last,digest("other epoch"),end)).is_err()
+    assert (try region_registration(t,site,first,last,epoch,end-1)).is_err()
+    let valid = region_registration(t,site,first,last,epoch,end)?
+    assert valid.site_row.text("code") == site.code && valid.connector_version == 1
+    assert std.json.encode(t.data) == before
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RegionStockEdit {
+    Exact, Short, Duplicate, Reordered, Company, Site, Origin, MissingPurchase, SplitPurchase,
+    WrongSerial, WrongTag, MissingPrice, WrongLine, Currency, Extra, Installed, Revision,
+    QuotedCount, More, Epoch, Behind, Audit
+}
+
+priv fn region_stock_agrees(c: RegionStockSample,edit: RegionStockEdit) -> bool fails { Fault } {
+    let reply = c.reply.clone()
+    let rows = reply.read<Vec<Doc>>("assets")?
+    let meta = reply.read<Doc>("page")?
+    let position = reply.read<Doc>("consistency")?
+    if rows.len() != 20 || c.end == 0 { return false }
+    match edit {
+        .Exact => {}
+        .Short => { let _ = rows.pop() ?? return false }
+        .Duplicate => rows[19] = rows[18].clone()
+        .Reordered => rows.swap(18,19)
+        .Company => rows[19].set("tenant_id","tenant-298")
+        .Site => rows[19].set("site_id","elsewhere")
+        .Origin => rows[19].set("purchase_site_id","elsewhere")
+        .MissingPurchase => { for row in mut rows { row.set("purchase_id","") } }
+        .SplitPurchase => rows[19].set("purchase_id","other")
+        .WrongSerial => rows[19].set("serial","different")
+        .WrongTag => rows[19].set("asset_tag","different")
+        .MissingPrice => rows[19].remove("unit_amount_minor")
+        .WrongLine => rows[19].set("line_ref","line-5")
+        .Currency => rows[19].set("currency","EUR")
+        .Extra => rows[19].set("custodian_ref","unexpected")
+        .Installed => rows[19].put("status",AssetStatus.Installed)
+        .Revision => rows[19].number("version",2)
+        .QuotedCount => meta.set("total_count","20")
+        .More => meta.set("next_page_token","20")
+        .Epoch => position.set("store_epoch_id",digest("different"))
+        .Behind => position.number("jetstream_seq",c.end-1)
+        .Audit => reply.put("audit_seal",field("tenant_seq",c.end))
+    }
+    reply.put("assets",rows)
+    reply.put("page",meta)
+    reply.put("consistency",position)
+    let before = reply.ordered()
+    let candidate = try region_stock_binding(c.site,c.registration,reply,c.epoch,c.end)
+    if before != reply.ordered() { return false }
+    if edit != .Exact { return candidate.is_err() }
+    let .Ok(b) = candidate else { return false }
+    b.site_row.ordered() == c.expected.site_row.ordered() && b.asset_ids == c.expected.asset_ids &&
+        b.purchase_id == c.expected.purchase_id && b.connector_id == c.expected.connector_id &&
+        b.connector_version == 1 && b.assertion_count == 380 && b.fingerprint == c.expected.fingerprint
+}
+
+priv struct RegionStockModel { priv samples: Vec<RegionStockSample> }
+
+impl verify.Named<RegionStockEdit> for RegionStockModel {
+    fn action_name(_m: Self,a: RegionStockEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RegionStockEdit,RegionStockEdit> for RegionStockModel {
+    fn init(_m: Self,mut out: Vec<RegionStockEdit>) { out.push(.Exact) }
+    fn actions(_m: Self,_s: RegionStockEdit,mut out: Vec<RegionStockEdit>) {
+        for edit in RegionStockEdit.values() { out.push(edit) }
+    }
+    fn step(_m: Self,_s: RegionStockEdit,a: RegionStockEdit) -> Option<RegionStockEdit> { .Some(a) }
+    fn check(m: Self,s: RegionStockEdit,mut errors: Vec<verify.FailureId>) {
+        for sample in m.samples {
+            if !(region_stock_agrees(sample,s) ?? false) {
+                errors.push(verify.FailureId.invariant("RegionStock",.Custom("${sample.site.code} ${std.text.show(s)}")))
+            }
+        }
+    }
+}
+
+test "model: regional stock requires a full staff page and recovers receipt order for both businesses" {
+    let model = RegionStockModel { samples:[region_stock_sample(296)?,region_stock_sample(299)?] }
+    let spec = verify.spec<RegionStockModel,RegionStockEdit,RegionStockEdit>(model)
+    let run = spec.try_explore(.{ name:"RegionStock",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 22 && run.space.generated_edges() == 484
+}
