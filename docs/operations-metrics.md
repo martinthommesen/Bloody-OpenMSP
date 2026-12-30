@@ -17,7 +17,7 @@ Select one company slug and an optional deadline horizon in seconds from 1 throu
 
 1. Use a separate [gateway profile](transport.md#start-the-gateway) with its own address, pinned collector peer and keys. Use loopback and synthetic data for evaluation. Protect access to the process and store as you would an owner account.
 2. Generate a separate token with `./openmsp generate-key`. Put it in `OPENMSP_METRICS_TOKEN` and supply it privately to the collector. Keep it separate from the database key and every application bearer. Restart the listener to rotate it.
-3. Start `./openmsp metrics-gateway acme metrics.json 900`. The listener uses the [same mutual TLS requirements](transport.md#enforced-profile-and-limits) as the gateway. Its only route is `GET /metrics`. Send the token as an HTTP bearer, without a query or body. The normal application gateway and workspace do not expose this route.
+3. Start `./openmsp metrics-gateway acme metrics.json 900`. The profile path after the company slug is required. Omit the final `900` to use the [default deadline window](#read-locally). The listener uses the [same mutual TLS requirements](transport.md#enforced-profile-and-limits) as the gateway. Its only route is `GET /metrics`. Send the token as an HTTP bearer, without a query or body. The normal application gateway and workspace do not expose this route.
 
 The listener selects the company and window at startup. It never reads `OPENMSP_KEYS`. It runs a fixed read as the local owner identity `local-metrics`. Company suspension and required support elevation apply on every read. A collector with no compatible post-quantum TLS profile can consume local output in the protected environment. Keep the transport requirements intact.
 
