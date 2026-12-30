@@ -1,0 +1,112 @@
+namespace openmsp
+
+test "linked lists resolve work references but compare action and execution IDs as filters" {
+    let t = trial_tx()
+    let missing_work = field("work_item_id","INC-404")
+    for op in [Operation.ListAgentExecutions,.ListApprovalRequests,.ListAgentActions] {
+        assert refused_command(mut t,op,missing_work,404)
+    }
+    let execution = field("agent_execution_id","absent")
+    for op in [Operation.ListApprovalRequests,.ListAgentActions] {
+        assert commit_test(mut t,op,execution)?.child("page").read<u64>("total_count")? == 0
+    }
+    let action = field("agent_action_id","absent")
+    assert commit_test(mut t,.ListAgentActions,action)?.child("page").read<u64>("total_count")? == 0
+}
+
+test "execution status narrows a visible ticket before paging and rejects mistyped filters" {
+    let t = agent_fixture()?
+    let q = field("work_item_id","INC-1")
+    let run = commit_test(mut t,.CreateAgentExecution,q)?.child("execution")
+    let cancel = field("agent_execution_id",run.require("id")?)
+    cancel.number("expected_version",run.read<u64>("version")?)
+    let _ = commit_test(mut t,.CancelAgentExecution,cancel)?
+    t.who = Principal { actor:"client",role:.Client,tenant:"acme" }
+    q.put("page",field("page_size",1u64))
+    assert commit_test(mut t,.ListAgentExecutions,q)?.child("page").num("total_count") == 2
+    q.toggle("status",true)
+    assert refused_command(mut t,.ListAgentExecutions,q,400)
+    q.set("status","cancelled")
+    assert refused_command(mut t,.ListAgentExecutions,q,400)
+    q.put("status",field("CANCELLED",Doc {}))
+    assert refused_command(mut t,.ListAgentExecutions,q,400)
+    q.set("status","CANCELLED")
+    let result = commit_test(mut t,.ListAgentExecutions,q)?
+    let rows = result.read<Vec<Doc>>("executions")?
+    assert result.child("page").num("total_count") == 1 && rows.len() == 1
+    assert rows[0].text("id") == run.text("id") && rows[0].text("status") == "CANCELLED"
+}
+
+test "action filters require strings even when a wrapped tag names a real tool or state" {
+    let t = agent_fixture()?
+    let approval = submitted_action(mut t)?
+    let q = field("agent_execution_id",approval.require("agent_execution_id")?)
+    for key in ["status","execution_plane","mcp_tool_name"] {
+        let value = approval.require(key)?
+        q.put(key,field(value,field("extra",true)))
+        assert refused_command(mut t,.ListAgentActions,q,400)
+        q.set(key,value)
+    }
+    let actions = commit_test(mut t,.ListAgentActions,q)?.read<Vec<Doc>>("actions")?
+    assert actions.len() == 1 && actions[0].text("approval_request_id") == approval.require("id")?
+}
+
+test "approval selectors distinguish pending access from an expired action on the same ticket" {
+    let t = agent_fixture()?
+    let action = submitted_action(mut t)?
+    t.now = action.time("expires_at")?
+    let reviewer = t.who.clone()
+    elevation_case_tenant(mut t,.ClientCustomerLockbox)
+    t.who = Principal { actor:"technician",role:.Operator,tenant:"acme" }
+    let access = request_elevation(mut t)?.require("pending_approval_request_id")?
+    t.who = reviewer
+    let q = field("work_item_id","INC-1")
+    assert commit_test(mut t,.ListApprovalRequests,q)?.child("page").num("total_count") == 2
+    q.put<Vec<str>>("subject_kind",["ACTION"])
+    assert refused_command(mut t,.ListApprovalRequests,q,400)
+    q.set("subject_kind","ACTION")
+    q.number("agent_execution_id",1)
+    assert refused_command(mut t,.ListApprovalRequests,q,400)
+    q.set("agent_execution_id",action.require("agent_execution_id")?)
+    q.fields.insert("status",.Null)
+    assert refused_command(mut t,.ListApprovalRequests,q,400)
+    q.set("status","expired")
+    assert commit_test(mut t,.ListApprovalRequests,q)?.read<Vec<Doc>>("items")?.is_empty()
+    q.set("status","EXPIRED")
+    let expired = commit_test(mut t,.ListApprovalRequests,q)?.read<Vec<Doc>>("items")?
+    assert expired.len() == 1 && expired[0].text("id") == action.text("id") && expired[0].text("status") == "EXPIRED"
+    q.set("status","PENDING")
+    assert commit_test(mut t,.ListApprovalRequests,q)?.read<Vec<Doc>>("items")?.is_empty()
+    q.remove("agent_execution_id")
+    q.set("subject_kind","JIT")
+    let pending = commit_test(mut t,.ListApprovalRequests,q)?.read<Vec<Doc>>("items")?
+    assert pending.len() == 1 && pending[0].text("id") == access
+}
+
+test "delivery selectors distinguish a retired subscription from a pending one" {
+    let t = trial_tx()
+    let first = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?.child("subscription").require("id")?
+    let second = commit_test(mut t,.RegisterHubSubscription,hub_input("TMF621"))?.child("subscription").require("id")?
+    let _ = swarm_ticket(mut t,"Delayed orders")?
+    let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",first))?
+    let q = field("subscription_id",Doc {})
+    t.who.role = .Operator
+    assert refused_command(mut t,.ListWebhookDeliveries,q,403)
+    t.who.role = .Admin
+    assert refused_command(mut t,.ListWebhookDeliveries,q,400)
+    q.set("subscription_id",first)
+    q.number("status",0)
+    assert refused_command(mut t,.ListWebhookDeliveries,q,400)
+    q.set("status","CANCELLED")
+    assert refused_command(mut t,.ListWebhookDeliveries,q,400)
+    q.put("status",field("cancelled",Doc {}))
+    assert refused_command(mut t,.ListWebhookDeliveries,q,400)
+    q.set("status","cancelled")
+    let retired = commit_test(mut t,.ListWebhookDeliveries,q)?.read<Vec<Doc>>("deliveries")?
+    assert retired.len() == 1 && retired[0].text("subscription_id") == first && retired[0].text("status") == "cancelled"
+    q.set("subscription_id",second)
+    assert commit_test(mut t,.ListWebhookDeliveries,q)?.read<Vec<Doc>>("deliveries")?.is_empty()
+    q.set("status","pending")
+    let live = commit_test(mut t,.ListWebhookDeliveries,q)?.read<Vec<Doc>>("deliveries")?
+    assert live.len() == 1 && live[0].text("subscription_id") == second && live[0].text("status") == "pending"
+}

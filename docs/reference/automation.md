@@ -26,7 +26,7 @@ Supply `agent_execution_id` to read `execution`. The underlying work must still 
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Returns a page of visible `executions`. Filter by `work_item_id` (ID or display key) or `status` (`RUNNING`, `CANCELLED` or `COMPLETED`).
+Returns a page of visible `executions`. Filter by `work_item_id` (ID or display key), `status` or both. Omit `status` for all states or send exactly `RUNNING`, `CANCELLED` or `COMPLETED`. Any other value, including an empty string or `null`, returns 400 before the work item lookup. A reference to a missing or hidden work item returns 404.
 
 ## CancelAgentExecution
 
@@ -66,7 +66,9 @@ For `service.changeProfile` see [permitted inputs and approval](../managed-chang
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of visible `items`. Filter by `work_item_id` (ID or display key), `agent_execution_id`, `subject_kind` or `status`. Eligibility and expiry can change while a form is open. A pending action with missing or inconsistent records has `preview_blocked` set to true. Withhold decisions and request a new proposal.
+Read a page of visible `items`. Combine any of `agent_execution_id`, `subject_kind` and `status` as exact text filters. Empty, padded or non-string values return 400. Unmatched text returns an empty page. You can also supply `work_item_id` (ID or display key). After validating the text filters, the command returns 404 for a missing or hidden ticket.
+
+Use `subject_kind` to distinguish an `ACTION` from a `JIT` access request. Filter by the current status, including `EXPIRED` once a pending request reaches its deadline. Eligibility and expiry can change while a form is open. A pending action with missing or inconsistent records has `preview_blocked` set to true. Withhold decisions and request a new proposal.
 
 ## GetApprovalRequest
 
@@ -84,7 +86,7 @@ Send `approval_request_id`, `expected_version` and `expected_payload_digest`. Fo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions`. Supply exact nonempty strings for the filters you want. Omit the rest. A malformed filter returns 400 even on an empty collection. A valid unmatched ID gives zero matches. Visibility and all filters apply before counting and pagination.
+Read a page of `actions`. Send each filter as a string and omit unused filters. A malformed filter returns 400 even on an empty collection. A missing or hidden work item returns 404. An unknown action or execution ID returns an empty page. Visibility and all filters apply before counting and pagination.
 
 | Filter | Accepted values |
 | --- | --- |
