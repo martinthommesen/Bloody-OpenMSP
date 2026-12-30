@@ -1,12 +1,27 @@
 namespace openmsp
 
+priv fn record_assertion_write(op: Operation) -> bool {
+    op is .IngestAssertions | .StreamEdgeAssertions
+}
+
+// Only fresh requests reach this selection. A replay must retain the
+// original acknowledgement even if the binding has since been disabled.
+priv fn record_assertion_source(t: Tx,q: Doc) -> (Option<str>,Option<u64>) fails { Fault } {
+    let chunk: Option<u64> = match t.op {
+        .IngestAssertions => .None
+        .StreamEdgeAssertions => .Some(edge_chunk_index(t,q)?)
+        _ => fail conflict("expected an assertion write")
+    }
+    (assertion_binding(t.who.role,q)?,chunk)
+}
+
 priv struct RecordAssertionInputs {
     priv count: u64
     priv aliases: Vec<str>
 }
 
 priv fn record_assertion_inputs(t: Tx,q: Doc,position: RecordPosition,keyed: bool) -> RecordAssertionInputs fails { Fault } {
-    if t.op != .IngestAssertions || !t.data.journal.is_empty() || t.data.archived.count != position.sequence {
+    if !record_assertion_write(t.op) || !t.data.journal.is_empty() || t.data.archived.count != position.sequence {
         fail conflict("unexpected assertion checkpoint")
     }
     let batch = assertion_batch(t,q)?
@@ -28,9 +43,15 @@ priv fn record_assertion_inputs(t: Tx,q: Doc,position: RecordPosition,keyed: boo
 
 // Import and readback admit only ticket and alarm hubs. No TMF638 or
 // TMF639 event can enqueue a delivery in this projection.
-priv fn check_assertion_effects(t: Tx,count: u64,reply: Doc) -> Map<str,Vec<u64>> fails { Fault } {
+priv fn check_assertion_effects(t: Tx,count: u64,reply: Doc,chunk: Option<u64>) -> Map<str,Vec<u64>> fails { Fault } {
+    if (t.op == .StreamEdgeAssertions) != chunk.is_some() { fail conflict("unexpected assertion source") }
+    if chunk is .Some(index) {
+        let accepted = reply.read<u64>("total_accepted") ?? fail conflict("missing edge count")
+        let echoed = reply.read<u64>("last_acked_chunk_index") ?? fail conflict("missing edge acknowledgement")
+        if accepted != count || echoed != index { fail conflict("inconsistent edge acknowledgement") }
+    }
     let seal = reply.child("audit_seal")
-    if t.op != .IngestAssertions || count == 0 || t.data.journal.len() != count ||
+    if count == 0 || t.data.journal.len() != count ||
         count > std.u64.MAX-t.data.archived.count || (reply.read<u64>("accepted_count") ?? 0) != count ||
         (reply.read<u64>("latest_jetstream_seq") ?? 0) != t.seq() ||
         reply.child("consistency").ordered() != current_position(t).ordered() ||
@@ -43,13 +64,14 @@ priv fn check_assertion_effects(t: Tx,count: u64,reply: Doc) -> Map<str,Vec<u64>
 priv fn process_record_assertions(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,move plan: AuthorizedCommand,
     position: RecordPosition,next: Option<str>) -> Doc needs { openmsp.postgres.Pg,std.sys.Random }
     fails { Fault,openmsp.postgres.Error } {
-    if assertion_binding(t.who.role,q)? is .Some(id) {
+    let (binding,chunk) = record_assertion_source(t,q)?
+    if binding is .Some(id) {
         load_document(mut db,t.secret,t.tenant,mut t.data,"binding",id)?
     }
     let batch = record_assertion_inputs(t,q,position,next.is_some())?
     for uri in batch.aliases { load_document(mut db,t.secret,t.tenant,mut t.data,"alias",uri)? }
     let reply = execute_authorized(mut t,q,move plan)?
-    let groups = check_assertion_effects(t,batch.count,reply)?
+    let groups = check_assertion_effects(t,batch.count,reply,chunk)?
     let receipts = stage_record_reply(mut db,t,position,next)?
     save_prefix(mut db,t.secret,t.tenant,position,t.data.journal,batch.count,receipts)?
     append_assertion_pairs(mut db,t,position.rows)?
