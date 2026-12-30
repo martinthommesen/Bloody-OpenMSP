@@ -248,13 +248,14 @@ test "a related report submits the published duty from the checked form and rema
     }
 }
 
-priv fn pin_supplier_schedule(mut t: Tx,site: str,duty: str = "repair") fails { Fault } {
+priv fn pin_report_schedule(mut t: Tx,site: str,side: openmsp.terms.Promise,duty: str = "repair") fails { Fault } {
     t.zones.insert("Etc/UTC",time.TimeZone.utc())
     let hours = field("name","Remote dispatch")
     hours.set("iana_timezone","Etc/UTC")
     let id = agreement_call(mut t,"UpsertBusinessCalendar",hours)?.child("calendar").require("id")?
-    let supplier = agreement_party_id(mut t,"dispatch","SUPPLIER")?
-    let term = obligation_clause(supplier,site,true)
+    let inbound = side == .Supplier
+    let party = agreement_party_id(mut t,"dispatch",if inbound { "SUPPLIER" } else { "PROVIDER" })?
+    let term = obligation_clause(party,site,inbound)
     term.set("duty",duty)
     let clocks = term.read<Vec<Doc>>("clocks")?
     for clock in mut clocks {
@@ -278,7 +279,7 @@ test "an unavailable supplier schedule blocks only the selected report and stays
     t.who = site_principal("viewer")
     let original = scoped_call(mut t,"GetSupportCoverage",plain)?.child("coverage")
     t.who = agreement_owner()
-    pin_supplier_schedule(mut t,d.item.site)?
+    pin_report_schedule(mut t,d.item.site,.Supplier)?
     t.who = site_principal("lee")
     assert report_available(mut t,q)?
     let before = std.json.encode(t.data)
@@ -306,7 +307,7 @@ test "a withdrawn customer duty returns the same denial with or without the inde
     let t = trial_tx()
     let d = supported_delivery(mut t,false,false)?
     let customer = publish_repair_duty(mut t,d.item.site)?
-    pin_supplier_schedule(mut t,d.item.site,"Repair HVAC")?
+    pin_report_schedule(mut t,d.item.site,.Supplier,"Repair HVAC")?
     let q = request_for(d)
     q.set("duty","Repair HVAC")
     t.who = site_principal("lee")
@@ -323,5 +324,126 @@ test "a withdrawn customer duty returns the same denial with or without the inde
         let result = try commit_test(mut t,.RequestServiceSupport,q)
         assert result is .Err(e) && e.status == 403 && e.code == "permission_denied" && e.message == "access denied"
         assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    }
+}
+
+test "a missing customer schedule refuses both coverage reads until its original zone returns" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,false,false)?
+    pin_report_schedule(mut t,d.item.site,.Customer,"Repair HVAC")?
+    t.who = site_principal("lee")
+    let q = request_for(d)
+    q.set("duty","Repair HVAC")
+    let plain = q.only("site_id service_id duty")
+    let original = scoped_call(mut t,"GetSupportCoverage",plain)?.child("coverage")
+    assert original.read<Vec<Doc>>("targets")?.len() == 2 && report_available(mut t,q)?
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let _ = t.zones.remove("Etc/UTC")
+    for input in [plain.clone(),report_check(q)] {
+        let read = try commit_test(mut t,.GetSupportCoverage,input)
+        assert read is .Err(e) && e.status == 400 && e.code == "invalid_argument" && e.message == "invalid time zone"
+    }
+    assert refused_command(mut t,.RequestServiceSupport,q,400)
+    assert report_available(mut t,request_for(d))?
+    t.zones.insert("Etc/UTC",time.TimeZone.utc())
+    assert scoped_call(mut t,"GetSupportCoverage",plain)?.child("coverage").ordered() == original.ordered()
+    assert report_available(mut t,q)?
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+    let id = scoped_call(mut t,"RequestServiceSupport",q)?.child("case").require("id")?
+    assert single_report(t,id,"Repair HVAC")?
+}
+
+test "a reporter can change duty on the same related case when the customer calendar is unavailable" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(551)
+        std.sim.ClockCtrl.set_wall_base(1800000006000000000)
+        let s = office_server()?
+        service_desk_users(mut s)
+        let t = trial_tx()
+        t.secret = s.secret.clone()
+        let d = supported_delivery(mut t)?
+        let site = d.item.site
+        let _ = commerce_grant(mut t,"pat",site,["VIEW"])?
+        let _ = apply_reviewed_policy(mut t,action_configuration(d.item))?
+        response_sample(mut t,d.item,false)?
+        let incident = t.all("service_case")[0].require("id")?
+        pin_report_schedule(mut t,site,.Customer,"Repair HVAC")?
+        save_office_company(s,t)?
+        provide { Web(s.clone()) } {
+            let lee = office_login("lee")?
+            let pat = office_login("pat")?
+            let path = "$CASES_URL&site=$site&tab=report&service=${d.item.service.text("id")}&related=$incident"
+            let before = std.json.encode(order_storage(s)?)
+            let selected = app_param(path,"duty","Repair HVAC")
+            let result = visit(selected,lee)
+            assert result.status == 200
+            let page = html.decode_entities(result.body_text()?)
+            assert page.contains("Support duty · Repair HVAC") && page.contains("href='$path'>Change duty")
+            assert page.contains("We could not check support for this duty.") && page.contains("Contact your provider")
+            for hidden in ["open_report","<textarea","invalid time zone","Etc/UTC","Remote dispatch",d.supplier.clone()] {
+                assert !page.contains(hidden)
+            }
+            let picker = visit(path,lee).body_text()?
+            assert hidden_value(picker,"related")? == incident && picker.contains("repair")
+            let form = visit("$path&duty=repair",lee).body_text()?
+            assert form.contains("open_report") && hidden_value(form,"duty")? == "repair"
+            assert hidden_value(form,"related_case_id")? == incident
+            assert visit(selected,pat).status == 403
+            assert std.json.encode(order_storage(s)?) == before
+        }
+    }
+}
+
+priv enum ReportRead { Normal, Stale, Malformed, Reject(Operation,Fault) }
+
+priv layer ReportCalendarReads(source: Tx,mode: ReportRead): WorkspaceQueries {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let q = page_query(tenant,method,input)?
+        match mode {
+            .Normal => {}
+            .Stale => if method == .GetSupportCoverage { q.number("service_version",0) }
+            .Malformed => if method == .GetSupportCoverage { return field("coverage",field("report_available","true")) }
+            .Reject(op,problem) => if method == op { fail problem.clone() }
+        }
+        let trial = source.clone()
+        trial.op = method
+        let reply = execute(mut trial,q)?
+        if std.json.encode(trial.data) != std.json.encode(source.data) ||
+            std.json.encode(trial.directory) != std.json.encode(source.directory) { fail conflict("report read changed state") }
+        reply
+    }
+}
+
+priv fn checked_report_page(t: Tx,request: Doc,mode: ReportRead) -> str fails { Fault } {
+    let query = field("tab","report")
+    query.set("site",request.require("site_id")?)
+    query.set("service",request.require("service_id")?)
+    query.set("duty",request.require("duty")?)
+    let c = ViewContext { person:t.who.clone(),tenant:t.tenant.clone(),organization:"Acme",
+        query,now:t.now,csrf:"form",action_key:"key",page:.Cases }
+    provide { ReportCalendarReads(t.clone(),mode.clone()) } {
+        case_workspace(c)?.into_str()
+    }
+}
+
+test "report guidance only handles the exact zone refusal from the selected coverage query" {
+    let t = trial_tx()
+    let d = supported_delivery(mut t,false,false)?
+    t.who = site_principal("lee")
+    let q = request_for(d)
+    assert checked_report_page(t,q,.Normal)?.contains("open_report")
+    let stale = try checked_report_page(t,q,.Stale)
+    assert stale is .Err(e) && e.status == 409 && e.message == "review the current service"
+    let malformed = try checked_report_page(t,q,.Malformed)
+    assert malformed is .Err(e) && e.status == 400 && e.message == "invalid report_available"
+    let other = try checked_report_page(t,q,.Reject(.ListSupportDuties,invalid("invalid time zone")))
+    assert other is .Err(e) && e.status == 400 && e.message == "invalid time zone"
+    for error in [denied(),invalid("invalid time zone name"),
+        Fault { status:503,code:"store_busy",message:"Retry" },
+        Fault { status:409,code:"invalid_argument",message:"invalid time zone" },
+        Fault { status:400,code:"other",message:"invalid time zone" }] {
+        let result = try checked_report_page(t,q,.Reject(.GetSupportCoverage,error.clone()))
+        assert result is .Err(e) && e.status == error.status && e.code == error.code && e.message == error.message
     }
 }
