@@ -1,0 +1,171 @@
+namespace openmsp
+
+test "descriptor reads admit the right company and leave SCIM credentials outside the comparison" {
+    let local = field("tenant_id","acme")
+    let west = field("tenant_id","west")
+    for role in Role.values() {
+        let company = if role == .Owner { "*" } else if role == .ProviderOperator { "_provider" } else { "acme" }
+        let who = Principal { role,tenant:company,actor:"reader" }
+        for op in [Operation.Schema,.GetScimServiceProviderConfig,.GetGroup] {
+            let result = try record_command_scope(who,op,local)
+            assert !op.route().writes()
+            if op != .Schema && role == .Scim {
+                assert result is .Err(e) && e.status == 400 && e.message == "command outside record qualification"
+            } else if (role is .Owner | .Admin) ||
+                (op == .Schema && (role is .Operator | .ProviderOperator | .Client | .Requester)) {
+                assert result is .Ok(tenant) && tenant == "acme"
+            } else { assert result is .Err(e) && e.status == 403 }
+            if role == .Owner {
+                assert (try record_command_scope(who,op,Doc {})) is .Err(e) && e.status == 400
+            } else if role != .ProviderOperator {
+                assert (try record_command_scope(who,op,west)) is .Err(e) && e.status == 403
+            }
+        }
+    }
+    for op in [Operation.GetUser,.ListGroups,.ListUsers,.ListScimTokens,.ProvisionGroup] {
+        assert (try record_command_scope(agreement_owner(),op,local)) is .Err(e) && e.status == 400
+    }
+}
+
+priv struct DescriptorTrial {
+    priv pin: str
+    priv reads: Vec<ServiceRead>
+    priv expired: ServiceRead
+}
+
+priv fn descriptor_trial(s: Server) -> DescriptorTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    approve_record_shift(s)?
+    let token = directory_client(s)?
+    defer std.text.zeroize(mut token)
+    let account = test_owner(s,.ProvisionUser,field("userName","river"))?
+    let other = test_owner(s,.ProvisionGroup,field("displayName","Other"))?
+    let member = field("value",account.require("id")?)
+    let team = field("displayName","Support")
+    team.put<Vec<Doc>>("members",[member.clone()])
+    let group = test_owner(s,.ProvisionGroup,team)?
+    let id = group.require("id")?
+    assert id != other.require("id")? && group.read<Vec<Doc>>("members")?.len() == 1
+    assert group.items("members")[0].ordered() == member.ordered()
+    group.remove("audit_seal")
+    let position = group.read<Doc>("consistency")?
+    let schema = field("methods",command_descriptions())
+    schema.put("consistency",position)
+    let config = scim_capabilities()?
+    assert config.child("patch").flag("supported") && config.child("filter").num("maxResults") == 500
+    config.put("consistency",position)
+    let before = inspect_store(s.path,s.secret,"")?
+    let admin = Principal { tenant:"acme",actor:"company",role:.Admin }
+    let reader = Principal { tenant:"acme",actor:"customer",role:.Requester }
+    let foreign = Principal { tenant:"west",actor:"company",role:.Admin }
+    let scim = Principal { tenant:"acme",actor:digest(token),role:.Scim }
+    let q = field("id",id)
+    q.set("idempotency_key","observe")
+    let reads: Vec<ServiceRead> = []
+    for who in [agreement_owner(),admin.clone()] {
+        reads.push(checked_setting(s,who,.Schema,q,.Ok(schema.clone())))
+        reads.push(checked_setting(s,who,.GetScimServiceProviderConfig,q,.Ok(config.clone())))
+        reads.push(checked_setting(s,who,.GetGroup,q,.Ok(group.clone())))
+    }
+    reads.push(checked_setting(s,assigned_responder(),.Schema,q,.Ok(schema.clone())))
+    reads.push(checked_setting(s,reader,.Schema,q,.Ok(schema.clone())))
+    reads.push(checked_setting(s,admin,.GetGroup,field("id"," $id "),.Ok(group.clone())))
+    let include = q.clone()
+    include.set("attributes","members.value,meta.location")
+    let selected = group.only("id schemas members consistency")
+    selected.put("meta",field("location","/scim/v2/Groups/$id"))
+    reads.push(checked_setting(s,admin,.GetGroup,include,.Ok(selected)))
+    let exclude = q.clone()
+    exclude.set("excludedAttributes","members")
+    let limited = group.clone()
+    limited.remove("members")
+    reads.push(checked_setting(s,admin,.GetGroup,exclude,.Ok(limited)))
+    reads.push(checked_setting(s,admin,.GetGroup,field("id",1u64),.Err(invalid("missing or invalid id"))))
+    reads.push(checked_setting(s,admin,.GetGroup,field("id","absent"),.Err(missing("group"))))
+    let unknown = field("attributes","userName")
+    reads.push(checked_setting(s,admin,.GetGroup,unknown,.Err(invalid("unsupported SCIM attribute path"))))
+    let bad = field("id","unreadable")
+    bad.set("attributes","displayName")
+    bad.set("excludedAttributes","members")
+    reads.push(checked_setting(s,admin,.GetGroup,bad,.Err(invalid("choose attributes or excludedAttributes"))))
+    let ahead = bad.clone()
+    ahead.put("consistency",field("min_jetstream_seq",position.num("jetstream_seq")+1))
+    reads.push(checked_setting(s,admin,.GetGroup,ahead,.Err(conflict("replica behind requested sequence"))))
+    let wrong = field("consistency",field("expected_store_epoch_id","other"))
+    reads.push(checked_setting(s,admin,.Schema,wrong,.Err(conflict("store epoch changed"))))
+    reads.push(checked_setting(s,reader,.GetGroup,bad,.Err(denied())))
+    reads.push(checked_setting(s,foreign,.GetScimServiceProviderConfig,q,.Err(denied())))
+    reads.push(checked_setting(s,admin,.Schema,bad,.Ok(schema)))
+    reads.push(checked_setting(s,admin,.GetScimServiceProviderConfig,bad,.Ok(config.clone())))
+    reads.push(checked_setting(s,admin,.GetGroup,q,.Ok(group.clone())))
+
+    // A real issued token succeeds on v25. An empty credential selection
+    // would report an ordinary denial even while the token is valid.
+    let _ = checked_setting(s,scim,.GetGroup,q,.Ok(group))
+    let _ = checked_setting(s,scim,.GetScimServiceProviderConfig,q,.Ok(config))
+    for op in [Operation.GetGroup,.GetScimServiceProviderConfig] {
+        assert (try record_command_scope(scim,op,q)) is .Err(e) && e.status == 400
+    }
+    let clock = std.sys.Clock.wall().ns
+    let expired = provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(clock+3600000000000)
+        let _ = checked_setting(s,scim,.GetGroup,q,.Err(denied()))
+        checked_setting(s,assigned_responder(),.Schema,q,.Err(denied()))
+    }
+    assert inspect_store(s.path,s.secret,"")? == before
+    DescriptorTrial { pin:before.snapshot_id.clone(),reads,expired }
+}
+
+test "v25 returns the selected SCIM fields and checks the current reader even with a repeated key" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sys.SimRandom } {
+        std.sim.TapeCtrl.seed(7831)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = descriptor_trial(transport_fixture("/descriptors.db")?)?
+        assert sample.reads.len() == 22
+    }
+}
+
+priv fn compare_record_descriptors(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = transport_fixture(path)?
+    let sample = descriptor_trial(s)?
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        let before = stage_alert_states(mut db,s,sample.pin)?
+        let marks = trial_progress_rows(mut db)?
+        assert marks.len() == 3
+        for call in sample.reads { compare_observation_call(mut db,call)? }
+        let clock = std.sys.Clock.wall().ns
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(clock+3600000000000)
+            compare_observation_call(mut db,sample.expired)?
+        }
+        assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+
+        // The extra group is sealed at revision two but says version one.
+        // Only an authorized, well-formed group read should reach the row.
+        selected_company(mut db,s.secret,"acme")?
+        let key = record_location(s.secret,"acme",RecordKey { family:"group",id:"unreadable" })
+        let broken = field("id","unreadable")
+        broken.set("tenant_id","acme")
+        broken.number("version",1)
+        store_record(mut db,s.secret,"acme",key,2,broken)?
+        let changed = alert_trial_contents(mut db,s.secret)?
+        assert changed != before
+        let repeated = 0u64
+        for call in sample.reads {
+            if call.input.text("id") == "unreadable" {
+                compare_observation_call(mut db,call)?
+                repeated += 1
+            }
+        }
+        assert repeated == 5
+        let admin = Principal { tenant:"acme",actor:"company",role:.Admin }
+        expect_assertion_read_failure(mut db,admin,.GetGroup,field("id","unreadable"),"record does not match its address")?
+        assert alert_trial_contents(mut db,s.secret)? == changed && trial_progress_rows(mut db)? == marks
+    }
+    expect_empty_acme_target(config,s.secret)?
+    let _ = inspect_store(s.path,s.secret,sample.pin)?
+}

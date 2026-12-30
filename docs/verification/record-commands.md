@@ -4,6 +4,7 @@ The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry po
 
 ```sh
 blood test tests/postgres/records.blood tests/postgres/zones.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
+blood test tests/postgres/descriptors.blood tests/state/record_descriptors.blood --engine native
 blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
 blood test tests/inventory/polling.blood tests/postgres/inventory_source.blood tests/state/record_inventory_source.blood --engine native
 blood test tests/inventory/retention.blood tests/postgres/retained_inventory.blood tests/state/record_retained_inventory.blood --engine native
@@ -19,6 +20,7 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 
 | Commands | What to verify |
 | --- | --- |
+| [`Schema`](../reference/evidence.md#schema), [`GetScimServiceProviderConfig`](../reference/directory.md#getscimserviceproviderconfig), [`GetGroup`](../reference/directory.md#getgroup) | Check [discovery and group projection](record-descriptors.md) under current company access. The SCIM comparisons require an owner or company administrator. |
 | `ListAlarms`, `GetAlarm` | Read an [ordered page](alarm-index.md) or a single row. |
 | `ListConnectorBindings`, `ListPartyRoles` | Check administrative access to [company lists](record-company-lists.md) before paging. |
 | `ListSlaPolicies`, `ListBusinessCalendars` | Return policies and calendars in insertion order for staff. |
@@ -73,11 +75,11 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify West, name East or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections.
 
-Of 480 commands, the table covers 45 without a detail selector, comprising 37 reads and eight writes. The remaining 435 fail that check. Eight of the eleven detail collections can pass with the correct read-only command. Two command names require a selector, bringing the total to 47 distinct names and leaving 433 outside the comparison. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters.
+Of 480 commands, the table covers 48 without a detail selector, comprising 40 reads and eight writes. The remaining 432 fail that check. Eight of the eleven detail collections can pass with the correct read-only command. Two command names require a selector, bringing the total to 50 distinct names and leaving 430 outside the comparison. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters.
 
-The adapter calls `record_read` both when checking scope and when loading records. The model independently maps each of the 37 read names to one of 19 paths, including the exact company collection, document kind, connection report or site detail where applicable. The read selector must reject the other 443 operations with 400, including the eight commands admitted separately as writes. Matching a path cannot establish that the database loaded the right rows. Use the staged comparisons below to check the replies.
+The adapter calls `record_read` both when checking scope and when loading records. The model independently maps each of the 40 read names to one of 20 paths, including the exact company collection, document kind, connection report or site detail where applicable. The read selector must reject the other 440 operations with 400, including the eight commands admitted separately as writes. Matching a path cannot establish that the database loaded the right rows. Use the staged comparisons below to check the replies.
 
-The model uses an administrator for seven administrative reads, `GetSite`, `GetSubscription`, both bill reads and the three connection reads. It uses a worker for `GetAgentAction`, `GetOrderDispatchProgress` and both delivery commands, a requester for `AcknowledgeServiceNotice`, an edge principal for `StreamEdgeAssertions`, an owner for `ListAgreementParties` and an operator otherwise. The owner must select one company and can name West or East. Other principals can use only West. All calls must preserve the input. The TMF669 detail adds an administrator check and requires the operator to be denied. The model excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
+The model uses an administrator for nine administrative reads, `GetSite`, `GetSubscription`, both bill reads and the three connection reads. It uses a worker for `GetAgentAction`, `GetOrderDispatchProgress` and both delivery commands, a requester for `AcknowledgeServiceNotice`, an edge principal for `StreamEdgeAssertions`, an owner for `ListAgreementParties` and an operator otherwise. The owner must select one company and can name West or East. Other principals can use only West. All calls must preserve the input. The TMF669 detail adds an administrator check and requires the operator to be denied. The model excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
 
 For a hub list, require a sealed count even for zero hubs. [Readback](record-members.md) checks the physical totals. A list reads the declared members in order. It does not recount the table or qualify delivery history. `ListWebhookDeliveries` remains closed because the staged queue can omit completed jobs.
 
@@ -89,7 +91,7 @@ For a hub list, require a sealed count even for zero hubs. [Readback](record-mem
 
 ## Check a single document
 
-The [transaction](../../adapters/database/postgres/transactions.blood) checks authority and consistency before selecting the requested document. The handler still determines what the caller may see. A policy, hub or binding uses the supplied identifier as written. An alarm trims surrounding space. An enrollment or assignment rejects padding and unknown fields.
+The [transaction](../../adapters/database/postgres/transactions.blood) checks authority and consistency before selecting the requested document. The handler still determines what the caller may see. A policy, hub or binding uses the supplied identifier as written. An alarm trims surrounding space. An enrollment or assignment rejects padding and unknown fields. A [SCIM group](record-descriptors.md) has a separate check for field selection before the ID lookup.
 
 Require an exhaustive `Proved` verdict for [RecordPoint](../../tests/state/record_points.blood) with 54 states and 486 transitions. Each of six commands starts with a selected row and an unrelated row. Try an existing, missing, omitted, numeric or padded ID, an extra field, another company, a suspended company and a requester. From each state, try each input again. Compare the reply or complete fault with the full handler. A valid request must select exactly one unchanged row. Rejections must select none. The directory, journal and receipts must remain unchanged.
 

@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv struct RecordDescriptorModel {
+    priv source: Tx
+    priv group: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DescriptorReader { Owner, Admin, Operator }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DescriptorScope { Active, Suspended, Conflicting, Ahead }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum DescriptorInput { Current, Absent, Padded, Numeric, Members, Conflicting }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct DescriptorCase {
+    priv op: Operation
+    priv reader: DescriptorReader = .Admin
+    priv scope: DescriptorScope = .Active
+    priv input: DescriptorInput = .Current
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum DescriptorStep { Reader(DescriptorReader), Scope(DescriptorScope), Input(DescriptorInput) }
+
+// Substitute a frozen partition for SQL. Count misses as probes too.
+priv fn projected_descriptor(mut t: Tx,source: Tx,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    match record_read(t.op)? {
+        .Descriptor => {}
+        .Point(point) => project_source_record(mut t,source,record_point_key(point,q)?,mut reads)
+        _ => fail conflict("expected a descriptor or group read")
+    }
+    let before = t.data.clone()
+    let reply = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(before,t.data,true) { fail conflict("descriptor read changed selected records") }
+    reply?
+}
+
+priv fn descriptor_agrees(m: RecordDescriptorModel,s: DescriptorCase) -> bool fails { Fault } {
+    let full = m.source.clone()
+    let who = match s.reader {
+        .Owner => agreement_owner()
+        .Admin => full.who.clone()
+        .Operator => Principal { tenant:"acme",actor:"desk",role:.Operator }
+    }
+    let q = field("tenant_id","acme")
+    q.set("idempotency_key","read")
+    q.set("id",m.group)
+    match s.scope {
+        .Active => {}
+        .Suspended => put_row(mut full.directory,"tenant","acme",field("status","SUSPENDED"))
+        .Conflicting => q.set("target_tenant_id","west")
+        .Ahead => q.put("consistency",field("min_jetstream_seq",full.seq()+1))
+    }
+    match s.input {
+        .Current => {}
+        .Absent => q.set("id","absent")
+        .Padded => q.set("id"," ${m.group} ")
+        .Numeric => q.number("id",1)
+        .Members => q.set("attributes","members.value,meta.location")
+        .Conflicting => {
+            q.set("attributes","displayName")
+            q.set("excludedAttributes","members")
+        }
+    }
+    let probes: Vec<str> = []
+    let status = if (s.reader == .Operator && s.op != .Schema) || (s.scope is .Suspended | .Conflicting) { 403u64 }
+        else if s.scope == .Ahead { 409u64 }
+        else if s.op != .GetGroup { 200u64 }
+        else if s.input is .Conflicting | .Numeric { 400u64 }
+        else if s.input == .Absent { probes.push("group/absent"); 404u64 }
+        else { probes.push("group/${m.group}"); 200u64 }
+    let selected = work_detail_snapshot(full,who)
+    selected.op = s.op
+    let reads: Vec<str> = []
+    let input = q.clone()
+    let answer = try projected_descriptor(mut selected,full,q,mut reads)
+    let call = ServiceRead { who,op:s.op,input,answer }
+    let expected = service_readback(full,call)?
+    let code = match expected { .Ok(_) => 200u64, .Err(e) => e.status }
+    code == status && same_service_answer(call,expected) && reads == probes &&
+        call.input.ordered() == q.ordered() && same_alarm_partition(selected.directory,full.directory,true) &&
+        selected.seq() == full.seq() && selected.data.journal.is_empty() && selected.data.receipts.is_empty()
+}
+
+impl verify.Named<DescriptorStep> for RecordDescriptorModel {
+    fn action_name(_m: Self,a: DescriptorStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<DescriptorCase,DescriptorStep> for RecordDescriptorModel {
+    fn init(_m: Self,mut out: Vec<DescriptorCase>) {
+        for op in [Operation.Schema,.GetScimServiceProviderConfig,.GetGroup] { out.push(DescriptorCase { op }) }
+    }
+    fn actions(_m: Self,_s: DescriptorCase,mut out: Vec<DescriptorStep>) {
+        for role in DescriptorReader.values() { out.push(.Reader(role)) }
+        for scope in DescriptorScope.values() { out.push(.Scope(scope)) }
+        for input in DescriptorInput.values() { out.push(.Input(input)) }
+    }
+    fn step(_m: Self,s: DescriptorCase,a: DescriptorStep) -> Option<DescriptorCase> {
+        let next = s
+        match a {
+            .Reader(value) => next.reader = value
+            .Scope(value) => next.scope = value
+            .Input(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: DescriptorCase,mut errors: Vec<verify.FailureId>) {
+        if !(descriptor_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordDescriptors",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: descriptors require current scope and only a valid group request reaches a document" {
+    let source = trial_tx()
+    let account = commit_test(mut source,.ProvisionUser,field("userName","river"))?
+    let data = field("displayName","Support")
+    data.put<Vec<Doc>>("members",[field("value",account.require("id")?)])
+    let group = commit_test(mut source,.ProvisionGroup,data)?.require("id")?
+    let _ = commit_test(mut source,.ProvisionGroup,field("displayName","Other"))?
+    let model = RecordDescriptorModel { source,group }
+    let spec = verify.spec<RecordDescriptorModel,DescriptorCase,DescriptorStep>(model)
+    let run = spec.try_explore(.{ name:"RecordDescriptors",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 216 && run.space.generated_edges() == 2808
+}
