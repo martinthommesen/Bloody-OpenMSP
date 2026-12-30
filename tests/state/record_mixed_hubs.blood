@@ -1,0 +1,170 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum MixedProbe { Both, AlarmOnly, Idle, Stale, Complete, WrongWorker, Expired, Acknowledge }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MixedCase {
+    priv jobs: u64 = 2
+    priv probe: MixedProbe = .Both
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MixedStep { Jobs(u64), Probe(MixedProbe) }
+
+@derive(Copy)
+priv struct MixedModel {}
+
+priv fn mixed_ack_matches(stored: Tx,position: RecordPosition) -> bool fails { Fault } {
+    let alarms = stored.all("alarm")
+    if alarms.is_empty() { return false }
+    let input = alarm_ack(alarms[0].require("id")?,1,true)
+    input.set("idempotency_key","mixed")
+    let pending = Tx { op:.AcknowledgeAlarm,who:Principal { tenant:"acme",actor:"day",role:.Operator },
+        tenant:stored.tenant.clone(),secret:stored.secret.clone(),directory:stored.directory.clone(),now:stored.now }
+    let reply = run_alarm_projection(mut pending,stored,input)?
+    if !alarm_pair_matches(stored,pending,reply)? { return false }
+    let p = position.clone()
+    let before = std.json.encode(p)
+    let n = p.jobs.len()
+    let result = try refresh_delivery_index(mut p,pending)
+    if n == 16 { return result is .Err(e) && e.status == 409 && std.json.encode(p) == before }
+    if result.is_err() || p.jobs.len() != n+1 { return false }
+    let delivery = p.jobs[n]
+    delivery.ordinal == stored.data.rows.len() && delivery.subscription == p.jobs[1].subscription &&
+        delivery.id == pending.data.journal[1].change.entity_id
+}
+
+// Each case starts from a freshly reconstructed source. The first job
+// belongs to the ticket, even with the alarm peer listed first.
+priv fn mixed_agrees(s: MixedCase) -> bool fails { Fault } {
+    let t = mixed_hub_queue(s.jobs)?
+    let before = std.json.encode(t.data)
+    let admitted = try worker_checkpoint(t)
+    if s.jobs == 17 { return admitted is .Err(e) && e.status == 409 && std.json.encode(t.data) == before }
+    let .Ok(p) = admitted else { return false }
+    if p.jobs.len() != s.jobs { return false }
+    if s.probe == .Acknowledge {
+        return mixed_ack_matches(t,p)? && std.json.encode(t.data) == before
+    }
+    let hubs = t.all("subscription")
+    if hubs.len() != 3 || p.jobs[0].subscription != hubs[1].require("id")? ||
+        p.jobs[1].subscription != hubs[0].require("id")? { return false }
+    let ask: Doc = match s.probe {
+        .Both => mixed_approvals(hubs)?
+        .Idle => alarm_destinations(hubs[2])?
+        .AlarmOnly => alarm_destinations(hubs[0])?
+        .Stale => alarm_destinations(hubs[1],true)?
+        _ => alarm_destinations(hubs[1])?
+    }
+    let reply = compare_worker_projection(mut t,.ClaimDelivery,ask)?
+    if s.probe is .Idle | .Stale {
+        let missing: u64 = if s.probe == .Idle { 0 } else { 1 }
+        return reply.flag("idle") && reply.read<u64>("unavailable")? == missing && std.json.encode(t.data) == before
+    }
+    let grant = reply.read<Doc>("delivery")?
+    let index: u64 = if s.probe == .AlarmOnly { 1 } else { 0 }
+    let id = p.jobs[index].id
+    let original = t.get("delivery",id)?
+    if grant.require("id")? != id || grant.require("payload")? != original.require("payload")? ||
+        reply.read<u64>("unavailable")? != 0 || grant.num("attempt_count") != 1 ||
+        original.read<DeliveryStatus>("status")? != .Sending || t.seq() != p.sequence+1 { return false }
+    let leased = worker_checkpoint(t)?
+    check_restored_partition(t,leased)?
+    if s.probe is .Both | .AlarmOnly { return leased.jobs.len() == s.jobs }
+    let report = delivery_report(grant,204)
+    report.set("idempotency_key","completed")
+    if s.probe is .Expired | .WrongWorker {
+        let current = std.json.encode(t.data)
+        if s.probe == .Expired { t.now = grant.read<u64>("next_attempt_at")? }
+        else { t.who = record_worker("night") }
+        let denied = try compare_worker_projection(mut t,.CompleteDelivery,report)
+        return denied is .Err(e) && e.status == 403 && std.json.encode(t.data) == current
+    }
+    let done = compare_worker_projection(mut t,.CompleteDelivery,report)?
+    let saved = std.json.encode(t.data)
+    let replay = compare_worker_projection(mut t,.CompleteDelivery,report)?
+    report.number("http_status",503)
+    let changed = try compare_worker_projection(mut t,.CompleteDelivery,report)
+    let queue = delivery_index(t.data)?
+    done.read<DeliveryStatus>("status")? == .Delivered && replay.ordered() == done.ordered() &&
+        changed is .Err(e) && e.status == 409 && saved == std.json.encode(t.data) &&
+        queue.len()+1 == s.jobs && queue[0] == p.jobs[1] && t.seq() == p.sequence+2 &&
+        t.get("delivery",id)?.require("payload")? == grant.require("payload")?
+}
+
+impl verify.Named<MixedStep> for MixedModel {
+    fn action_name(_m: Self,a: MixedStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<MixedCase,MixedStep> for MixedModel {
+    fn init(_m: Self,mut out: Vec<MixedCase>) { out.push(MixedCase {}) }
+    fn actions(_m: Self,_s: MixedCase,mut out: Vec<MixedStep>) {
+        for n in [2u64,15,16,17] { out.push(.Jobs(n)) }
+        for probe in MixedProbe.values() { out.push(.Probe(probe)) }
+    }
+    fn step(_m: Self,s: MixedCase,a: MixedStep) -> Option<MixedCase> {
+        let next = s
+        match a {
+            .Jobs(n) => next.jobs = n
+            .Probe(probe) => next.probe = probe
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MixedCase,mut errors: Vec<verify.FailureId>) {
+        if !(mixed_agrees(s) ?? false) { errors.push(verify.FailureId.invariant("MixedHubs",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: mixed ticket and alarm jobs preserve approvals, order and one queue limit" {
+    let spec = verify.spec<MixedModel,MixedCase,MixedStep>(MixedModel {})
+    let run = spec.try_explore(.{ name:"MixedHubs",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 384
+}
+
+@derive(Copy)
+priv struct HubLimitModel {}
+
+priv fn mixed_hub_limit(n: u64) -> bool fails { Fault } {
+    let t = fixture()
+    for i in 0..n {
+        let hub = hub_input(if i%2 == 0 { "TMF621" } else { "TMF642" })
+        hub.toggle("active",true)
+        let _ = t.save("subscription","route-$i",hub)
+    }
+    let before = std.json.encode(t.data)
+    let admitted = try delivery_index(t.data)
+    let memberships = try expected_record_members(t.tenant,t.data)
+    if before != std.json.encode(t.data) { return false }
+    if n > 128 {
+        return admitted is .Err(a) && a.status == 409 && memberships is .Err(b) && b.status == 409
+    }
+    let .Ok(groups) = memberships else { return false }
+    let hubs = groups.get_view(ALARM_HUBS) ?? return false
+    if !(admitted is .Ok(jobs) && jobs.is_empty()) || hubs.len() != n { return false }
+    for i in 0..n { if hubs[i] != i { return false } }
+    true
+}
+
+impl verify.Named<u64> for HubLimitModel {
+    fn action_name(_m: Self,n: u64) -> str { "$n hubs" }
+}
+
+impl verify.Model<u64,u64> for HubLimitModel {
+    fn init(_m: Self,mut out: Vec<u64>) { out.push(0) }
+    fn actions(_m: Self,_s: u64,mut out: Vec<u64>) {
+        for n in [0u64,1,127,128,129] { out.push(n) }
+    }
+    fn step(_m: Self,_s: u64,n: u64) -> Option<u64> { .Some(n) }
+    fn check(_m: Self,n: u64,mut errors: Vec<verify.FailureId>) {
+        if !(mixed_hub_limit(n) ?? false) { errors.push(verify.FailureId.invariant("HubLimit",.Custom("$n hubs"))) }
+    }
+}
+
+test "model: count both hub types in the same bounded selection even with no jobs" {
+    let spec = verify.spec<HubLimitModel,u64,u64>(HubLimitModel {})
+    let run = spec.try_explore(.{ name:"HubLimit",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 5 && run.space.generated_edges() == 25
+}
