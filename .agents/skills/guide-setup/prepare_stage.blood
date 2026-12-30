@@ -1,0 +1,137 @@
+namespace pgcheck
+
+// A reservation gives the operator a recovery location even if initialization
+// stops halfway through. Only the second notice identifies a stopped target.
+@derive(Copy,Eq,std.Json)
+@std.Json(rename_all:"SCREAMING_SNAKE_CASE")
+priv enum StageNoticeState { Reserved, Stopped }
+
+@derive(std.Json)
+priv struct StageDirectory {
+    priv device: str
+    priv inode: str
+}
+
+@derive(std.Json)
+priv struct StageNotice {
+    priv format: str
+    priv state: StageNoticeState
+    priv socket: str
+    priv owner: str
+    priv postgres: str
+    priv root: StageDirectory
+    priv data: Option<StageDirectory>
+}
+
+priv fn stage_directory(info: std.sys.Stat) -> StageDirectory {
+    // Keep the full Linux file identity through JSON readers that round numbers.
+    StageDirectory { device:"${info.dev}",inode:"${info.inode}" }
+}
+
+priv fn stage_notice(path: str,tools: PrepareTools,root: std.sys.Stat,data: Option<std.sys.Stat>)
+    -> bool needs { std.sys.Stdio } {
+    let target: Option<StageDirectory> = if data is .Some(info) { .Some(stage_directory(info)) } else { .None }
+    let notice = StageNotice {
+        format:"openmsp-stage/1",state:if target.is_some() { .Stopped } else { .Reserved },
+        socket:path.clone(),owner:tools.user.clone(),postgres:tools.version.clone(),
+        root:stage_directory(root),data:target
+    }
+    std.sys.Stdio.write_out("${std.json.encode(notice)}\n") ?? return false
+    true
+}
+
+priv fn private_stage_dir(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let info = workspace(path) ?? return .None
+    if info.mode & 0o7777 != 0o700 { return .None }
+    .Some(info)
+}
+
+priv fn stage_stopped(path: str,root: std.sys.Stat,data: std.sys.Stat) -> bool needs { std.sys.Fs } {
+    let current = private_stage_dir(path) ?? return false
+    let cluster = private_stage_dir("$path/data") ?? return false
+    if !same_file(root,current) || !same_file(data,cluster) { return false }
+    for entry in ["data/postmaster.pid",".s.PGSQL.$PORT",".s.PGSQL.${PORT}.lock"] {
+        match try std.sys.Fs.stat("$path/$entry") {
+            .Err(e) => if e.kind != .NotFound { return false }
+            .Ok(_) => return false
+        }
+    }
+    true
+}
+
+priv enum PrepareOutcome { NotReady, Failed(PrepareStep), Verified }
+
+priv fn release_target(path: str,tools: PrepareTools,root: std.sys.Stat,data: std.sys.Stat,
+    outcome: PrepareOutcome,stopped: bool) -> u8 needs { std.sys.Fs,std.sys.Stdio } {
+    if !stopped || !stage_stopped(path,root,data) {
+        std.sys.Stdio.eprintln("Cannot confirm shutdown and directory identity. Inspect the reserved target before any restart.")
+        return 1
+    }
+    match outcome {
+        .NotReady => std.sys.Stdio.eprintln("The private server did not become ready. Keep the target for inspection.")
+        .Failed(step) => std.sys.Stdio.eprintln("Setup failed at ${std.text.show(step)}. Keep the target for inspection.")
+        .Verified => {
+            if stage_notice(path,tools,root,.Some(data)) { return 0 }
+            std.sys.Stdio.eprintln("Cannot write the stopped target details. Keep the reservation for inspection.")
+        }
+    }
+    1
+}
+
+priv fn populate_stage(c: Cluster,tools: PrepareTools,root: std.sys.Stat)
+    -> u8 needs { std.sys.Fs,std.sys.Stdio,std.sys.Env,std.sys.Process } {
+    if !initialize(c,tools.user) {
+        std.sys.Stdio.eprintln("Initialization failed. Keep the reserved directory for inspection.")
+        return 1
+    }
+    let data = private_stage_dir("${c.root}/data") ?? {
+        std.sys.Stdio.eprintln("Cannot confirm a private data directory. Inspect the reserved target.")
+        return 1
+    }
+    if !stage_stopped(c.root,root,data) {
+        std.sys.Stdio.eprintln("The new cluster is not ready for an exclusive start. Inspect the reserved directory.")
+        return 1
+    }
+    let server = launch_postgres(c) ?? {
+        std.sys.Stdio.eprintln("Cannot launch the private server. Inspect the reserved directory.")
+        return 1
+    }
+    // Every path after launch retains the same foreground process handle
+    // until stop consumes it, including readiness and database failures.
+    let outcome = if !await_ready(c,mut server) { PrepareOutcome.NotReady }
+    else if prepare_database(c,tools) is .Some(step) { PrepareOutcome.Failed(step) }
+    else { PrepareOutcome.Verified }
+    let stopped = stop(move server)
+    release_target(c.root,tools,root,data,outcome,stopped)
+}
+
+pub fn prepare_stage(args: Vec<str>) -> u8 needs { std.sys.Fs,std.sys.Env,std.sys.Process,std.sys.Stdio } {
+    let tools = prepare_tools(args) ?? {
+        std.sys.Stdio.eprintln("From the checkout root use prepare-stage --synthetic POSTGRES_BIN CLIENT_LIB OS_USERNAME in a clean environment.")
+        std.sys.Stdio.eprintln("Check the unprivileged Linux account, matching PostgreSQL tools, schema and preflight build.")
+        return 2
+    }
+    let temp = std.sys.Fs.stat("/tmp") ?? {
+        std.sys.Stdio.eprintln("Cannot inspect /tmp.")
+        return 1
+    }
+    if temp.kind != .Dir || temp.mode & 0o1000 == 0 || (std.sys.Fs.resolve("/tmp") ?? "") != "/tmp" {
+        std.sys.Stdio.eprintln("Use a host with a sticky /tmp directory.")
+        return 1
+    }
+    let dir = std.r#test.TempDir.new_in("/tmp","openmsp-stage") ?? {
+        std.sys.Stdio.eprintln("Cannot reserve a private directory under /tmp.")
+        return 1
+    }
+    let path = dir.keep()
+    let root = private_stage_dir(path) ?? {
+        std.sys.Stdio.eprintln("Cannot verify the new directory at $path.")
+        return 1
+    }
+    if !stage_notice(path,tools,root,.None) {
+        std.sys.Stdio.eprintln("Cannot write the reservation. No cluster was initialized at $path.")
+        return 1
+    }
+    let target = Cluster { root:path,bin:tools.bin.clone(),lib:tools.lib.clone() }
+    populate_stage(target,tools,root)
+}
