@@ -1,0 +1,134 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TicketFanoutModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketWrite { Create, Edit, Comment, Transition, Equivalent, Restricted }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketFilter { All, Local, Status, Unknown, Match, Exclude }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TicketFanoutCase {
+    priv write: TicketWrite = .Create
+    priv filter: TicketFilter = .All
+    priv active: bool = true
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketFanoutStep { Write(TicketWrite), Filter(TicketFilter), Active(bool) }
+
+priv fn ticket_event_request(mut t: Tx,write: TicketWrite) -> (Operation,Doc) fails { Fault } {
+    if write == .Create { return (Operation.CreateWorkItem,audit_incident(1)) }
+    let item = work_record(t,audit_incident(1))?
+    if write == .Restricted {
+        // Closing a resolved service case is allowed. The company-wide
+        // hub has no authority over that work or its timeline.
+        item.set("visibility","MSP_INTERNAL")
+        item.set("service_case_id","case")
+        item.put("lifecycle_state",WorkStatus.Resolved)
+    }
+    let request = field("work_item_id",t.add("work_item",item).require("id")?)
+    if write == .Comment {
+        request.set("body_md","A regular note")
+        request.set("visibility","PUBLIC_REQUESTER")
+        return (Operation.AppendTimelineEntry,request)
+    }
+    request.number("expected_version",1)
+    if write == .Edit {
+        request.set("title","Updated")
+        return (Operation.UpdateWorkItem,request)
+    }
+    let target = match write {
+        .Transition => "IN_PROGRESS"
+        .Equivalent => "ACKNOWLEDGED"
+        .Restricted => "CLOSED"
+        _ => fail conflict("expected a transition")
+    }
+    request.set("target_lifecycle_state",target)
+    (Operation.TransitionWorkItem,request)
+}
+
+priv fn check_ticket_fanout(s: TicketFanoutCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let q = hub_input("TMF621")
+    let query = match s.filter {
+        .All => ""
+        .Local => "eventType=io.openmsp.v1.work_item.upserted"
+        .Status => "eventType=TroubleTicketStatusChangeEvent"
+        .Unknown => "eventType=troubleTicketStatusChangeEvent"
+        .Match => "eventType=TroubleTicketStatusChangeEvent&contains=iNpRoGrEsS"
+        .Exclude => "eventType=TroubleTicketStatusChangeEvent&contains=Incident%201"
+    }
+    if !query.is_empty() { q.set("query_filter",query) }
+    let sub = commit_test(mut t,.RegisterHubSubscription,q)?.child("subscription")
+    if sub.text("query_filter") != query { return false }
+    let route = sub.require("id")?
+    if !s.active { let _ = commit_test(mut t,.UnregisterHubSubscription,field("subscription_id",route))? }
+    let (op,input) = ticket_event_request(mut t,s.write)?
+    input.set("idempotency_key","write-once")
+    let offset = t.data.journal.len()
+    let answer = commit_test(mut t,op,input)?
+    let sealed = std.json.encode(t.data)
+    if commit_test(mut t,op,input)?.ordered() != answer.ordered() || std.json.encode(t.data) != sealed { return false }
+    let typed = s.active && s.write == .Transition && (s.filter is .All | .Status | .Match)
+    let local = s.active && !(s.write is .Comment | .Restricted) && (s.filter is .All | .Local)
+    let count = (if typed { 1u64 } else { 0u64 }) + (if local { 1u64 } else { 0u64 })
+    let rows = t.all("delivery")
+    if rows.len() != count { return false }
+    for row in rows {
+        if row.text("subscription_id") != route || row.text("status") != "pending" { return false }
+    }
+    if count == 0 { return true }
+    let ticket = answer.read<Doc>("work_item")?
+    if typed && !ticket_event_matches(t.data,rows[0],ticket.require("id")?,"inProgress")? { return false }
+    if !local { return true }
+
+    // This fixture has no pages or timers. A transition appends its
+    // history before saving work, even if the public status is unchanged.
+    let index = offset + (if s.write is .Transition | .Equivalent { 1u64 } else { 0u64 })
+    if index >= t.data.journal.len() { return false }
+    let entry = t.data.journal[index]
+    let change = entry.change
+    if change.collection != "work_item" || change.deleted || change.entity_id != ticket.require("id")? ||
+        change.tenant_id != t.tenant || change.occurred_at != t.now || change.tenant_seq != index+1 ||
+        rows[count-1].read<u64>("jetstream_seq")? != change.tenant_seq { return false }
+    if typed && rows[0].read<u64>("jetstream_seq")? != index { return false }
+    let expected = field("eventType","io.openmsp.v1.work_item.upserted")
+    expected.set("eventTime",stamp(change.occurred_at))
+    expected.set("eventId",entry.hash)
+    expected.put("event",ticket)
+    parse(rows[count-1].require("payload")?)?.ordered() == expected.ordered()
+}
+
+impl verify.Model<TicketFanoutCase,TicketFanoutStep> for TicketFanoutModel {
+    fn init(_m: Self,mut out: Vec<TicketFanoutCase>) { out.push(TicketFanoutCase {}) }
+    fn actions(_m: Self,_s: TicketFanoutCase,mut out: Vec<TicketFanoutStep>) {
+        for write in TicketWrite.values() { out.push(.Write(write)) }
+        for filter in TicketFilter.values() { out.push(.Filter(filter)) }
+        out.push(.Active(true))
+        out.push(.Active(false))
+    }
+    fn step(_m: Self,s: TicketFanoutCase,a: TicketFanoutStep) -> Option<TicketFanoutCase> {
+        let next = s
+        match a {
+            .Write(write) => next.write = write
+            .Filter(filter) => next.filter = filter
+            .Active(active) => next.active = active
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TicketFanoutCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_ticket_fanout(s) ?? false) {
+            errors.push(verify.FailureId.invariant("TicketFanout",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: ticket hubs filter each envelope once and replay cannot publish again" {
+    let spec = verify.spec<TicketFanoutModel,TicketFanoutCase,TicketFanoutStep>(TicketFanoutModel {})
+    let run = spec.try_explore(.{ name:"TicketFanout",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 72 && run.space.generated_edges() == 1008
+}

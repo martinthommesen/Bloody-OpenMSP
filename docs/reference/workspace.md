@@ -18,6 +18,8 @@ Write · Access `any` · Scope `tenant` · Retry `replay`
 
 Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2, severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version. Requesters can submit incidents and orders but cannot set assignments or select an SLA policy.
 
+Only a trouble ticket accepts the optional [reported type](../verification/ticket-type.md) in `ticket_type`. Use a business label such as `Bill Dispute` on one line with 1–128 Unicode characters, visible text and no surrounding whitespace. The ticket retains the exact label, including case and internal spaces. Omit it to leave the type unspecified. The label can reach readers and subscribed systems, so keep personal details and secrets out. The label leaves work assignment, priority and work kind unchanged. A subscription’s `contains` filter can match the label or the field name `ticket_type` in a local work event.
+
 ## GetWorkItem
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
@@ -40,6 +42,8 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Returns the revised `work_item`. Accepted order inputs are immutable.
 
+Leave out `ticket_type` on edits and transitions. Both commands reject attempts to set, replace or clear the reported type on a current, editable ticket with 400.
+
 To replace the affected services, set `update_impacted_cfs_uris` to `true` and pass `replace_impacted_cfs_uris` as an array of strings. Use `[]` to clear the list. Omit the flag or set it to `false` to keep the list. On tickets linked to a service case, always omit the flag.
 
 For a current, editable ticket, a non-boolean flag returns 400. A missing or invalid replacement list also returns 400 when the flag is `true`. Both errors leave the revision unchanged.
@@ -48,7 +52,7 @@ For a current, editable ticket, a non-boolean flag returns 400. A missing or inv
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. The [affected service rules](#updateworkitem) also apply here. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
+Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. The [reported type and affected service rules](#updateworkitem) also apply here. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
 
 ## AppendTimelineEntry
 

@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TicketStatusModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TicketStatusPair {
+    priv initial: WorkStatus = .Open
+    priv target: WorkStatus = .InProgress
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketStatusStep { Initial(WorkStatus), Target(WorkStatus) }
+
+// The public vocabulary is smaller than the lifecycle. Empty denotes
+// a state that no trouble ticket can have.
+priv fn expected_ticket_status(state: WorkStatus) -> str {
+    match state.code() {
+        "OPEN" | "ACKNOWLEDGED" => "acknowledged"
+        "IN_PROGRESS" => "inProgress"
+        "WAITING_CUSTOMER" | "WAITING_CHANGE" | "WAITING_VENDOR" | "PENDING" | "AWAITING_CLIENT_INFO" => "pending"
+        "HELD" | "AWAITING_CLIENT_SIGN_OFF" => "held"
+        "REJECTED" => "rejected"
+        "CANCELLED" => "cancelled"
+        "CLOSED" => "closed"
+        "RESOLVED" => "resolved"
+        _ => ""
+    }
+}
+
+priv fn check_ticket_pair(s: TicketStatusPair) -> bool fails { Fault } {
+    let t = trial_tx()
+    let input = work_record(t,audit_incident(1))?
+    input.put("lifecycle_state",s.initial)
+    let id = t.add("work_item",input).require("id")?
+    let hub = hub_input("TMF621")
+    hub.set("query_filter","eventType=TroubleTicketStatusChangeEvent")
+    let _ = commit_test(mut t,.RegisterHubSubscription,hub)?
+    let q = field("work_item_id",id)
+    q.number("expected_version",1)
+    q.put("target_lifecycle_state",s.target)
+    q.set("status_change_reason","Reviewed")
+    let old = expected_ticket_status(s.initial)
+    let next = expected_ticket_status(s.target)
+    if !old.is_empty() && !next.is_empty() {
+        let patch = try tmf_transition(.TroubleTicket,s.initial,next)
+        let local = try tmf_transition(.TroubleTicket,s.initial,s.target.code())
+        if old == next {
+            if !(patch is .Err(e) && e.status == 409) { return false }
+            if !(local is .Err(e) && e.status == 409) { return false }
+        } else {
+            let target = match next {
+                "acknowledged" => "OPEN"
+                "inProgress" => "IN_PROGRESS"
+                _ => std.text.upper(next)
+            }
+            if !(patch is .Ok(value) && value == target) { return false }
+            let expected = if s.target == .Acknowledged { "OPEN" } else { s.target.code() }
+            if !(local is .Ok(code) && code == expected) { return false }
+        }
+    }
+    let current = Lifecycle { kind:.TroubleTicket,state:s.initial }
+    let attempt = AttemptMove { by:.Staff,next:s.target }
+    if old.is_empty() || next.is_empty() || !expect_move(current,attempt) {
+        return refused_command(mut t,.TransitionWorkItem,q,409)
+    }
+    let saved = commit_test(mut t,.TransitionWorkItem,q)?.read<Doc>("work_item")?
+    if saved.read<WorkStatus>("lifecycle_state")? != s.target || t.all("timeline").len() != 1 { return false }
+    let rows = t.all("delivery")
+    for api in tmf_resources() {
+        if api.code != "TMF621" { continue }
+        if tmf_view(api,saved).text("status") != next { return false }
+        if old == next { return rows.is_empty() }
+        return rows.len() == 1 && ticket_event_matches(t.data,rows[0],id,next)?
+    }
+    false
+}
+
+impl verify.Model<TicketStatusPair,TicketStatusStep> for TicketStatusModel {
+    fn init(_m: Self,mut out: Vec<TicketStatusPair>) { out.push(TicketStatusPair {}) }
+    fn actions(_m: Self,_s: TicketStatusPair,mut out: Vec<TicketStatusStep>) {
+        for state in WorkStatus.values() {
+            out.push(.Initial(state))
+            out.push(.Target(state))
+        }
+    }
+    fn step(_m: Self,s: TicketStatusPair,a: TicketStatusStep) -> Option<TicketStatusPair> {
+        let next = s
+        match a {
+            .Initial(state) => next.initial = state
+            .Target(state) => next.target = state
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TicketStatusPair,mut errors: Vec<verify.FailureId>) {
+        if !(check_ticket_pair(s) ?? false) {
+            errors.push(verify.FailureId.invariant("TicketStatus",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a ticket transition publishes exactly the visible change in status" {
+    let spec = verify.spec<TicketStatusModel,TicketStatusPair,TicketStatusStep>(TicketStatusModel {})
+    let run = spec.try_explore(.{ name:"TicketStatus",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 484 && run.space.generated_edges() == 21296
+}

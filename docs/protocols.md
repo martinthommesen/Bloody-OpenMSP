@@ -151,6 +151,8 @@ Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any 
 
 [Request handling](../adapters/tmf/http.blood) still checks the caller’s role and company. A requester cannot read or change service problems or change requests. Hub registration has [its own requirements](#subscribe-to-events).
 
+When the resource or hub handler rejects a request, it returns an [error object](verification/tmf-errors.md) with `@type`, `code`, `reason`, `message` and a string `status`. Use the HTTP status and OpenMSP `code` to choose a recovery action. Errors before dispatch can have a different format.
+
 ### Read a collection or item
 
 Collections use `tenantId`, `limit` and `offset`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array.
@@ -169,13 +171,50 @@ Creation, hub registration, merge patch and ordered JSON Patch share the [docume
 
 On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 
-When [creating a ticket](../tests/tmf/creation.blood), use the same company in the `tenantId` query, body and any `relatedParty` with role `customer`. A disagreement returns 403. Retry with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
+When [creating a ticket](#select-the-customer-for-a-trouble-ticket), retry the same request with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
 
 For an editable ticket, problem or change, read the full item without `fields` and send its current strong `ETag` in `If-Match`. A tag from a partial GET alone returns 412. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting.
 
 Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 
+Send `status` on a trouble ticket only to request a change. A target that maps to the current public status returns 409 and discards the entire patch. For example, a ticket waiting for its vendor displays `pending`. Sending either `pending` or `WAITING_CUSTOMER` preserves the vendor wait and the service clock. Use `TransitionWorkItem` for a deliberate move between two local waits. Omit `status` when editing another field. To check it without changing it, use a JSON Patch `test` operation.
+
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
+
+### Select the customer for a trouble ticket
+
+An owner can select a company on `POST /tmf-api/troubleTicket/v5/troubleTicket` with the following body. Use the company slug as the organization ID. A successful request returns 201 and the ticket’s `href`.
+
+```json
+{
+  "@type": "TroubleTicket",
+  "name": "Restore cooling",
+  "description": "Cold room alarm",
+  "severity": "major",
+  "ticketType": "incident",
+  "relatedParty": [
+    {
+      "@type": "RelatedPartyRefOrPartyRoleRef",
+      "role": "customer",
+      "partyOrPartyRole": {
+        "@type": "PartyRef",
+        "@referredType": "Organization",
+        "id": "acme"
+      }
+    }
+  ]
+}
+```
+
+The [TMF621 v5.0.1 related party](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2880-L2919) allows [party or role references](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2698-L2728). OpenMSP supports an organization as the ticket customer. Each entry needs a role. For `customer` (case-insensitive), supply both `@type` values exactly as shown and include `@referredType` set to `Organization` to identify the kind of party. A `PartyRoleRef`, a person, a flat customer `id` or a malformed reference returns 400. Other roles do not select a company.
+
+OpenMSP requires `name`. It accepts `description`, `severity` and [`ticketType`](verification/ticket-type.md) as optional fields. The [TMF621 v5.0.1 creation schema](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L3709-L3812) requires those three fields. Use `/openapi/tmf/TMF621.json` for the local schema and the [tested example](../tests/tmf/customer.blood).
+
+Use `ticketType` for a public business label such as `Bill Dispute`. Supply one visible line of up to 128 Unicode characters without padding. The label stays with the ticket and cannot be edited. The label leaves work assignment, priority and work kind unchanged. Authorized readers and subscribed receivers can see it. A `contains` filter on a local work event can match the label or the field name `ticket_type`. Earlier versions ignored this field on creation. A retry with the old key and a newly recognized label can return 409. Check the original ticket before sending a new request.
+
+You can omit `relatedParty` when the company is already selected. A company credential defaults to its own tenant. An owner must select one through the query, body or customer. An assigned provider operator must use the `tenantId` query and have current access. The [creation checks](../tests/tmf/creation.blood) require the query and body `tenantId` and **every** supplied customer to agree. Conflicting companies return 403. A customer reference grants no access.
+
+When upgrading a client, move the customer ID to `partyOrPartyRole.id` and refresh cached tickets once without `If-None-Match`. Full revision tags on existing tickets stay the same. The [ticket responses](../tests/tmf/customer.blood) derive one customer from the saved company and omit caller-supplied party metadata. PATCH cannot change the customer. Service orders, problems and changes keep their flat customer ID.
 
 ### Subscribe to events
 
@@ -186,6 +225,8 @@ Register with `POST /tmf-api/troubleTicket/v5/hub?tenantId=acme` and a fresh `Id
 Only the trouble ticket hub supports [TMF621 v5.0.1 `hubGet`](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L40-L54). To check the current registration, call `GET /tmf-api/troubleTicket/v5/hub/{id}?tenantId=acme` with the exact returned ID. An active subscription returns 200 with `@type` set to `Hub`, `id`, the saved `callback` and the original `query` if supplied. A missing, retired or unrelated subscription returns 404. A keyed POST retry can still return the original ID after cancellation. Use [GetHubSubscription](reference/delivery.md#gethubsubscription) to inspect the inactive record.
 
 A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. Supply an exact [HTTPS destination and optional string filter](worker.md#event-contract). Use `callback` and `query` on the TMF hub or `callback_url` and `query_filter` on `RegisterHubSubscription`. An invalid host or filter returns 400 and leaves the tenant journal unchanged.
+
+To subscribe to [trouble ticket status changes](verification/ticket-status-events.md), set `query` to `eventType=TroubleTicketStatusChangeEvent`. An unfiltered TMF621 subscription also receives local work updates. When a transition changes the public status, expect two deliveries on that subscription. Use `eventType=io.openmsp.v1.work_item.upserted` to keep just the local updates.
 
 Reads and events use the same work kind or inventory layer. Company-wide hub callbacks exclude work tied to a site order or a service case. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the [provider read check](runtime.md#check-readiness).
 

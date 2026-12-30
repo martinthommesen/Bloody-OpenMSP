@@ -93,6 +93,9 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Support availability](verification/support-availability.md) | Check the selected duty before composing a report and recheck it on submission. |
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
 | [TM Forum field selection](verification/tmf-fields.md) | Check cached item reads, selected fields and full revision tags before a patch. |
+| [Reported ticket type](verification/ticket-type.md) | Verify the public label through ticket creation, replay and visibility changes. |
+| [Ticket status events](verification/ticket-status-events.md) | Match notifications to public status changes and confirm delivery to each active subscriber. |
+| [TM Forum errors](verification/tmf-errors.md) | Check HTTP status, error fields and unchanged records after rejection. |
 | [Worker queue selection](verification/delivery-candidates.md) | Check lease order, retirement, malformed rows and allocations during an idle poll. |
 | [Requests, incidents and response times](verification/service-desk.md) | Exercise ticket changes, prioritization, duty clocks, paging and technician schedules. |
 | [Service agreements, cases and notices](verification/agreements.md) | Follow a service promise through entitlement, impact, outreach and recovery. |

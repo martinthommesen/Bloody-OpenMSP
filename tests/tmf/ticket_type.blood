@@ -1,0 +1,152 @@
+namespace openmsp
+
+test "a ticket label can select a local work event by name or value exactly once" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(366)
+        let s = transport_fixture("/tmf/label-filter.db")?
+        let ids: Vec<str> = []
+        for term in ["ticket_type","ZebraDesk"] {
+            let input = hub_input("TMF621")
+            input.set("query_filter","eventType=io.openmsp.v1.work_item.upserted&contains=$term")
+            let sub = test_owner(s,.RegisterHubSubscription,input)?.child("subscription")
+            ids.push(sub.require("id")?)
+        }
+        let body = field("name","Printer offline")
+        body.set("idempotencyKey","unclassified")
+        provide { Web(s.clone()) } {
+            let _ = exchange(http.TestReq.post(TICKET_API).json(body),201,TEST_CLIENT)
+            assert order_storage(s)?.all("delivery").is_empty()
+            body.set("ticketType","ZebraDesk")
+            body.set("idempotencyKey","classified")
+            let created = exchange(http.TestReq.post(TICKET_API).json(body),201,TEST_CLIENT)
+            let id = created.json<Doc>()?.require("id")?
+            let before = std.sys.Fs.read(s.path)?
+            let retry = exchange(http.TestReq.post(TICKET_API).json(body),201,TEST_CLIENT)
+            assert retry.body_text()? == created.body_text()? && std.sys.Fs.read(s.path)? == before
+            let deliveries = order_storage(s)?.all("delivery")
+            assert deliveries.len() == 2
+            for sub in ids {
+                let hits: u64 = 0
+                for delivery in deliveries {
+                    if delivery.text("subscription_id") != sub { continue }
+                    let envelope = parse(delivery.require("payload")?)?
+                    assert envelope.text("eventType") == "io.openmsp.v1.work_item.upserted"
+                    let row = envelope.child("event")
+                    assert row.text("id") == id && row.text("ticket_type") == "ZebraDesk"
+                    hits += 1
+                }
+                assert hits == 1
+            }
+        }
+    }
+}
+
+test "the reported ticket type survives authorized detail, field selection and a later rename" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(353)
+        let s = transport_fixture("/tmf/classification.db")?
+        let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
+        let body = field("name","Duplicate charge")
+        body.set("description","Check the second invoice")
+        body.set("severity","Minor")
+        body.set("ticketType","Bill Dispute")
+        body.set("idempotencyKey","billing-review")
+        provide { Web(s.clone()) } {
+            let created = exchange(http.TestReq.post(TICKET_API).json(body),201,TEST_CLIENT)
+            let original = created.json<Doc>()?
+            let href = original.require("href")?
+            let path = "$href?tenantId=acme"
+            let before = std.sys.Fs.read(s.path)?
+            let detail = exchange(http.TestReq.get(href),200,TEST_CLIENT)
+            let row = detail.json<Doc>()?
+            assert row.read<str>("ticketType")? == "Bill Dispute" && !row.has("ticket_type")
+            assert row.ordered() == original.ordered() && row.text("@type") == "TroubleTicket"
+            let selected = exchange(http.TestReq.get("$href?fields=ticketType"),200,TEST_CLIENT)
+            let expected = row.only("id @type href ticketType")
+            assert selected.json<Doc>()?.ordered() == expected.ordered()
+            let page = exchange(http.TestReq.get("$TICKET_API?fields=ticketType"),200,TEST_CLIENT).json<Vec<Doc>>()?
+            assert page.len() == 1 && page[0].ordered() == expected.ordered()
+            let tag = (selected.header("ETag") ?? fail missing("ticket validator")).to_owned()
+            let _ = exchange(rename_with(path,tag),412)
+            let _ = exchange(http.TestReq.get("$href?tenantId=west"),403,TEST_CLIENT)
+            let _ = exchange(edits(path,r#"{"ticketType":"Service"}"#,1,MERGE_JSON),400)
+            let _ = exchange(edits(path,r#"[{"op":"remove","path":"/ticketType"}]"#),400)
+            assert std.sys.Fs.read(s.path)? == before
+
+            let edit = exchange(rename_with(path,"\"1\""),200)
+            assert edit.header("ETag") == .Some("\"2\"") && edit.json<Doc>()?.text("ticketType") == "Bill Dispute"
+            let saved = std.sys.Fs.read(s.path)?
+            let retry = exchange(http.TestReq.post(TICKET_API).json(body),201,TEST_CLIENT)
+            assert retry.body_text()? == created.body_text()? && retry.header("ETag") == created.header("ETag")
+            body.set("ticketType","Bill dispute")
+            let _ = exchange(http.TestReq.post(TICKET_API).json(body),409,TEST_CLIENT)
+            let now = exchange(http.TestReq.get(href),200,TEST_CLIENT).json<Doc>()?
+            assert now.text("name") == "After" && now.text("ticketType") == "Bill Dispute"
+            assert std.sys.Fs.read(s.path)? == saved
+            let deliveries = order_storage(s)?.all("delivery")
+            assert deliveries.len() == 2
+            for delivery in deliveries {
+                let event = parse(delivery.require("payload")?)?.child("event")
+                assert event.text("ticket_type") == "Bill Dispute" && event.text("id") == row.text("id")
+            }
+        }
+    }
+}
+
+test "an unclassified ticket reopens without an invented type and its creation key cannot add one" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/unclassified.db")?
+        let q = field("name","Repair the freezer")
+        q.set("idempotencyKey","freezer")
+        let ticket = provide { Web(s.clone()) } {
+            exchange(http.TestReq.post(TICKET_API).json(q),201,TEST_CLIENT).json<Doc>()?
+        }
+        let sealed = inspect_store(s.path,s.secret,"")?
+        provide { Web(s.clone()) } {
+            let href = ticket.require("href")?
+            let row = exchange(http.TestReq.get(href),200,TEST_CLIENT).json<Doc>()?
+            assert row.ordered() == ticket.ordered() && !row.has("ticketType")
+            let replay = exchange(http.TestReq.post(TICKET_API).json(q),201,TEST_CLIENT)
+            assert replay.json<Doc>()?.ordered() == ticket.ordered()
+            q.set("ticketType","Equipment fault")
+            let _ = exchange(http.TestReq.post(TICKET_API).json(q),409,TEST_CLIENT)
+        }
+        assert inspect_store(s.path,s.secret,sealed.snapshot_id)? == sealed
+        let work = order_storage(s)?.get("work_item",ticket.require("id")?)?
+        assert !work.has("ticket_type")
+    }
+}
+
+test "a classification cannot change the work kind, be reassigned or bypass work visibility" {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let q = field("kind","PROBLEM")
+    q.set("ticket_type","CHANGE")
+    q.set("title","Room too warm")
+    assert refused_command(mut t,.CreateWorkItem,q,400)
+    t.who = Principal { tenant:"acme",role:.Requester,actor:"guest" }
+    q.put("kind",WorkKind.TroubleTicket)
+    let work = commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+    assert work.read<WorkKind>("kind")? == .TroubleTicket && work.text("ticket_type") == "CHANGE"
+    let watch = field<Vec<str>>("subscribed_collections",["WORK_ITEMS"])
+    let snap = commit_test(mut t,.BootstrapSyncSnapshot,watch)?
+    let rows = snap.items("work_items")
+    assert rows.len() == 1 && rows[0].text("ticket_type") == "CHANGE"
+    let guest = t.who.clone()
+    t.who = admin
+    let edit = field("work_item_id",work.require("id")?)
+    edit.number("expected_version",1)
+    edit.set("ticket_type","Service request")
+    edit.set("title","Replacement")
+    assert refused_command(mut t,.UpdateWorkItem,edit,400)
+    edit.set("target_lifecycle_state","IN_PROGRESS")
+    assert refused_command(mut t,.TransitionWorkItem,edit,400)
+    edit.remove("ticket_type")
+    edit.set("visibility","MSP_INTERNAL")
+    let changed = commit_test(mut t,.TransitionWorkItem,edit)?.child("work_item")
+    assert changed.read<u64>("version")? == 2 && changed.text("ticket_type") == "CHANGE"
+    t.who = guest
+    let deltas = commit_test(mut t,.StreamDeltas,resume_request(watch,snap))?.items("deltas")
+    assert deltas.len() == 1 && deltas[0].text("kind") == "TOMBSTONE_SCOPE"
+    assert !deltas[0].has("work_item") && !deltas[0].has("ticket_type")
+}
