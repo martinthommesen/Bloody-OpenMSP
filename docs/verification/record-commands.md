@@ -5,6 +5,7 @@ The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry po
 ```sh
 blood test tests/postgres/records.blood tests/postgres/zones.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
 blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
+blood test tests/inventory/polling.blood tests/postgres/inventory_source.blood tests/state/record_inventory_source.blood --engine native
 blood test tests/inventory/retention.blood tests/postgres/retained_inventory.blood tests/state/record_retained_inventory.blood --engine native
 blood test tests/postgres/work_detail.blood tests/postgres/review_details.blood tests/state/record_reviews.blood --engine native
 blood test tests/postgres/command_rollback.blood tests/state/record_command_rollback.blood --engine native
@@ -23,6 +24,7 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 | [`GetMonitorEnrollment`](../reference/performance.md#getmonitorenrollment), [`GetOperatorAssignment`](../reference/organization.md#getoperatorassignment) | Check administrative access and the exact ID. Derive the assignment state and eligibility for a review token at read time. |
 | `GetWorkItem`, `GetAsset`, `GetNode` | Check [ticket visibility](record-work-detail.md), [site grants](record-asset-detail.md) and [current topology](record-node-detail.md) on selected records. |
 | `ListAssets` | Supply `site_id` and an optional `page`. Check the [inventory order and visible count](record-asset-page.md) for staff and site viewers. Other asset filters and company-wide listings remain outside the comparison. |
+| [`GetInventorySource`](../reference/inventory.md#getinventorysource) | Check the [source summary](#check-an-inventory-source) against the current site, collection schedule and expected installation. |
 | [`GetInventorySnapshot`](../reference/inventory.md#getinventorysnapshot), [`ListInventoryHistory`](../reference/inventory.md#listinventoryhistory) | Check [retained observations](#read-retained-observations) by source and sequence. |
 | [`GetApprovalRequest`](../reference/automation.md#getapprovalrequest), [`GetAgentExecution`](../reference/automation.md#getagentexecution) | Read [a review or execution](#check-linked-reviews) only when its ticket is visible. |
 | `ListNodeAssertions` | Return [observations for one subject](record-assertion-history.md), including withdrawals of outgoing relationships. |
@@ -56,9 +58,9 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 ## Check route coverage
 
-The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify West, name East or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 32 commands in the table can pass without a detail selector. They comprise 26 reads and six writes. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command.
+The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify West, name East or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 33 commands in the table can pass without a detail selector. They comprise 27 reads and six writes. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command.
 
-The adapter calls `record_read` both when checking scope and when loading records. The model independently maps each of the 26 read names to one of 13 paths, including the exact company collection or document kind where applicable. The read selector must reject the other 454 operations with 400, including the six commands admitted separately as writes. Matching a path cannot establish that the database loaded the right rows. Use the staged comparisons below to check the replies.
+The adapter calls `record_read` both when checking scope and when loading records. The model independently maps each of the 27 read names to one of 14 paths, including the exact company collection or document kind where applicable. The read selector must reject the other 453 operations with 400, including the six commands admitted separately as writes. Matching a path cannot establish that the database loaded the right rows. Use the staged comparisons below to check the replies.
 
 The model uses an administrator for seven administrative reads, a worker for both delivery commands, an owner for `ListAgreementParties` and an operator otherwise. The owner must select one company and can name West or East. Other principals can use only West. All calls must preserve the input. The TMF669 detail adds an administrator check and requires the operator to be denied. The model excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
 
@@ -87,6 +89,16 @@ Run [the private database trial](postgres-runner.md#exercise-the-private-databas
 For the five individual lookups, require 38 matching replies or faults before the shift ends and two at its exact end. The proposal must then show as expired without a review token. The assigned operator must lose access to the SLA policy.
 
 For each transfer, check that the records, memberships and three progress rows stay unchanged. Closing each session rolls back its staged copy. A fresh connection must find an empty target. Recheck the populated source against its original snapshot pin. This tests reads inside the staging transaction. It excludes committed recovery and concurrent writers. The two offline tests check the local replies and the limits on which subscriptions can enter the trial.
+
+## Check an inventory source
+
+Before opening [an earlier report](#read-retained-observations), check the current site and the collection status. The [source reader](../../adapters/database/postgres/inventory_source.blood) requires site staff. Even a client with site access must get 403 before any source lookup. For staff, reject an unexpected field before looking up the trimmed `source_id`. The two history commands below check source existence first.
+
+A successful source detail needs four or five lookups after authorization. Read the source, its site and the latest header if present. Only an active scheduled source needs the poll for its current revision. A disabled source or suspended site pauses scheduled collection. A missing poll or a poll from a previous site revision gives `PENDING`. Check the manifest last and return it when present. An invalid current poll must stop the read before that lookup.
+
+Require a nonempty exhaustive `Proved` verdict for [InventorySource](../../tests/state/record_inventory_source.blood). Cross three readers (administrator, operator and client), five requests (exact, padded, absent source, extra field and numeric ID) and 15 evidence cases. These cover direct submission, paused collection, poll outcomes, a resumed site, missing site data and malformed intervals and polls. Change any one dimension at a time, including repeats. Expect 225 states and 5,175 transitions. Check the ordered lookups. Compare the reply or fault with the complete handler and require unchanged input and stored state. The model uses synthetic records at a fixed time. It excludes database I/O, encryption and concurrent changes.
+
+The first [offline scenario](../../tests/postgres/inventory_source.blood) creates a synthetic installation through the ordinary commands. Check a change to scheduled polling, the instant a lease expires, suspension and resumption. A second scenario corrects a stale consistency request and a malformed ID and checks the end of a provider assignment. The [ordinary read controls](postgres-runner.md#check-the-temporary-comparisons) add two matching source replies and seven matching faults to the retained observations trial below. Both staged sources use direct submission without a manifest. Check the latest header on one and its absence on the other. These comparisons exclude reconciliation and review decisions.
 
 ## Read retained observations
 
