@@ -1,0 +1,119 @@
+namespace openmsp
+
+priv fn expect_assertion_read_failure(mut db: openmsp.postgres.Session,client: Principal,op: Operation,q: Doc,expected: str)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = assertion_trial_image(mut db)?
+    let refused = try {
+        let _ = process_record_command(mut db,STORE_TEST_KEY,"acme",client,op,q)?
+        false
+    } catch {
+        Fault { status,code,message } if status == 409 && code == "aborted" && message == expected => true
+        _ => ?
+    }
+    assert refused && assertion_trial_image(mut db)? == before
+}
+
+// Both extra positions have a real record and a valid binding. Neither
+// may disappear behind the requested page or the old count.
+priv fn refuse_uncounted_observations(mut db: openmsp.postgres.Session,saved: Partition,client: Principal)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let sensor = saved.select("assertion") { row => row.text("subject_uri") == RECORD_RESOURCE }
+    assert sensor.len() == 1
+    let row = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"assertion",id:sensor[0].require("id")? })
+    let nodes = detail_selection("assertion",digest(RECORD_SERVICE))
+    let absent = detail_selection("assertion",record_assertion_key("sid:unsealed",true))
+    let sizes = Map.new<str,u64>()
+    sizes.insert(nodes.clone(),2)
+    add_member(mut db,STORE_TEST_KEY,"acme",mut sizes,nodes,row)?
+    add_member(mut db,STORE_TEST_KEY,"acme",mut sizes,absent,row)?
+    for (op,q) in [
+        (Operation.GetNode,field("sid_uri",RECORD_SERVICE)),
+        (Operation.ListNodeAssertions,observation_page(RECORD_SERVICE,1)),
+        (Operation.ListNodeAssertions,observation_page("sid:unsealed",1))
+    ] {
+        expect_assertion_read_failure(mut db,client,op,q,"inconsistent fact count")?
+    }
+
+    // Seal a real observation under a different row ID. First establish
+    // that the document check rejects it. A surplus must fail earlier.
+    let probe = field("sid_uri","sid:changed-address")
+    let selection = detail_selection("assertion",digest("sid:changed-address"))
+    let index = record_location(STORE_TEST_KEY,"acme",member_count_key("assertion",selection))
+    let misplaced = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"assertion",id:"other" })
+    store_record(mut db,STORE_TEST_KEY,"acme",misplaced,1,sensor[0])?
+    add_member(mut db,STORE_TEST_KEY,"acme",mut sizes,selection,misplaced)?
+    store_record(mut db,STORE_TEST_KEY,"acme",index,1,1u64)?
+    expect_assertion_read_failure(mut db,client,.GetNode,probe,"record does not match its address")?
+    add_member(mut db,STORE_TEST_KEY,"acme",mut sizes,selection,row)?
+    expect_assertion_read_failure(mut db,client,.GetNode,probe,"inconsistent fact count")?
+}
+
+priv fn refuse_changed_large_observation(mut db: openmsp.postgres.Session,observation: Doc)
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let row = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"assertion",id:observation.require("id")? })
+    let refused = try {
+        let _ = member_document(mut db,STORE_TEST_KEY,"acme",row,"2","")?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == "unexpected record revision" => true
+        _ => ?
+    }
+    assert refused
+}
+
+// A nonempty revision and an empty inline field request a separate
+// lookup. No payload should be opened during the prefix check.
+priv fn joined_fact_row(index: RecordLocation,tenant: str,position: u64) -> Vec<str> {
+    let fields = fact_prefix_row(index,tenant,position,"fact-$position")
+    fields.push("1")
+    fields.push("")
+    fields
+}
+
+test "a valid last assertion cannot hide a surplus member at position 500" {
+    let key = detail_selection("assertion",digest("room"))
+    let index = record_location(STORE_TEST_KEY,"acme",member_count_key("assertion",key))
+    for shape in [FactColumns.Bindings,.Joined] {
+        let rows: Vec<Vec<str>> = []
+        for i in 0..500 {
+            let fields = if shape is .Joined { joined_fact_row(index,"acme",i) }
+                else { fact_prefix_row(index,"acme",i,"fact-$i") }
+            rows.push(fields)
+        }
+        verify_fact_prefix(STORE_TEST_KEY,index,.Some(500),rows,shape)?
+        let extra = fact_prefix_row(index,"acme",500,"extra")
+        if shape is .Joined {
+            extra.push("")
+            extra.push("")
+        }
+        rows.push(extra)
+        let check = try verify_fact_prefix(STORE_TEST_KEY,index,.Some(500),rows,shape)
+        assert check is .Err(e) && e.status == 409 && e.message == "inconsistent fact count"
+        let _ = rows.pop() ?? fail conflict("missing surplus")
+        verify_fact_prefix(STORE_TEST_KEY,index,.Some(500),rows,shape)?
+    }
+}
+
+test "joined facts require the full prefix before checking for missing records" {
+    let key = detail_selection("assertion",digest("room"))
+    let index = record_location(STORE_TEST_KEY,"acme",member_count_key("assertion",key))
+    let sample: Vec<Vec<str>> = [fact_prefix_row(index,"acme",0,"fact-0")]
+    for width in 4..=7 {
+        let keys = try verify_fact_prefix(STORE_TEST_KEY,index,.Some(1),sample,.Bindings)
+        let joined = try verify_fact_prefix(STORE_TEST_KEY,index,.Some(1),sample,.Joined)
+        assert keys.is_ok() == (width == 4) && joined.is_ok() == (width == 6)
+        sample[0].push("1")
+    }
+    let rows: Vec<Vec<str>> = [joined_fact_row(index,"acme",0),joined_fact_row(index,"acme",1)]
+    rows[0][4] = ""
+    rows[1][1] = "node"
+    let bad = try verify_fact_prefix(STORE_TEST_KEY,index,.Some(2),rows,.Joined)
+    assert bad is .Err(e) && e.status == 409 && e.message == "invalid fact member"
+    rows[1][1] = "assertion"
+    let missing = try verify_fact_prefix(STORE_TEST_KEY,index,.Some(2),rows,.Joined)
+    assert missing is .Err(e) && e.status == 409 && e.message == "incomplete record page"
+    rows[0][4] = "1"
+    verify_fact_prefix(STORE_TEST_KEY,index,.Some(2),rows,.Joined)?
+}
