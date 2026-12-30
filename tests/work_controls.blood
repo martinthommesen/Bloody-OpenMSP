@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv fn impacted_incident() -> Doc {
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title","Service interruption")
+    q.put<Vec<str>>("impacted_cfs_uris",["sid:old"])
+    q
+}
+
+priv fn impact_edit(transition: bool) -> Doc {
+    let q = field("work_item_id","INC-1")
+    q.set("title","Corrected impact")
+    q.number("expected_version",1)
+    q.put<Vec<str>>("replace_impacted_cfs_uris",["sid:new"])
+    if transition { q.set("target_lifecycle_state","ACKNOWLEDGED") }
+    q.set("idempotency_key","reviewed-impact")
+    q
+}
+
+test "invalid impact edits preserve the reviewed version and allow a corrected transition" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("work-impact")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("work.db")?)?
+        let original = test_owner(s,.CreateWorkItem,impacted_incident())?.child("work_item")
+        let before = inspect_store(s.path,s.secret,"")?
+        for op in [Operation.UpdateWorkItem,Operation.TransitionWorkItem] {
+            let edit = impact_edit(op == .TransitionWorkItem)
+            edit.set("update_impacted_cfs_uris","true")
+            let refused = try test_owner(s,op,edit)
+            assert refused is .Err(e) && e.status == 400 && e.message.contains("update_impacted_cfs_uris")
+            assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        }
+        let read = field("id_or_display_key","INC-1")
+        assert test_owner(s,.GetWorkItem,read)?.child("work_item").ordered() == original.ordered()
+        let fixed = impact_edit(true)
+        fixed.toggle("update_impacted_cfs_uris",true)
+        let saved = test_owner(s,.TransitionWorkItem,fixed)?
+        assert test_owner(s,.TransitionWorkItem,fixed)?.ordered() == saved.ordered()
+        let work = test_owner(s,.GetWorkItem,read)?.child("work_item")
+        assert work.read<u64>("version")? == 2 && work.require("lifecycle_state")? == "ACKNOWLEDGED"
+        assert work.read<Vec<str>>("impacted_cfs_uris")? == ["sid:new"]
+        assert test_owner(s,.ListTimelineEntries,fixed.only("work_item_id"))?.read<Vec<Doc>>("entries")?.len() == 1
+    }
+}
+
+test "empty swarms require a reviewed public message before recording a broadcast" {
+    let t = trial_tx()
+    let master = swarm_ticket(mut t,"Outage")?
+    let q = field("master_work_item_id",master.require("id")?)
+    q.set("idempotency_key","notice")
+    t.who.role = .Client
+    assert refused_command(mut t,.BroadcastSwarmUpdate,q,403)
+    t.who.role = .Admin
+    assert refused_command(mut t,.BroadcastSwarmUpdate,q,400)
+    q.set("sanitized_public_message_md","Ask ops@example.invalid")
+    assert refused_command(mut t,.BroadcastSwarmUpdate,q,400)
+    q.set("sanitized_public_message_md","Investigating")
+    let sent = commit_test(mut t,.BroadcastSwarmUpdate,q)?
+    assert sent.read<u64>("updated_child_ticket_count")? == 0 && sent.read<Vec<Doc>>("outcomes")?.is_empty()
+    let child = swarm_ticket(mut t,"No service")?
+    let _ = commit_test(mut t,.AttachToMajorIncidentSwarm,member_link(master,child,true)?)?
+    assert commit_test(mut t,.BroadcastSwarmUpdate,q)?.ordered() == sent.ordered()
+    assert t.all("broadcast").len() == 1 && t.all("timeline").is_empty()
+}
+
+test "a mistyped resolution choice leaves both companies unchanged until corrected" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("work-swarm")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("swarm.db")?)?
+        let owner = Principal { role:.Owner,tenant:"*",actor:"operator" }
+        let tenant = field("slug","bravo")
+        tenant.set("display_name","Bravo")
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,tenant)?
+        let master = test_owner(s,.CreateWorkItem,impacted_incident())?.child("work_item")
+        let ticket = impacted_incident()
+        ticket.set("tenant_id","bravo")
+        let child = run_command(s.path,s.secret,owner,.CreateWorkItem,ticket)?.child("work_item")
+        let link = member_link(master,child,true)?
+        link.set("child_tenant_id","bravo")
+        let _ = test_owner(s,.AttachToMajorIncidentSwarm,link)?
+        let q = link.only("master_work_item_id")
+        q.set("sanitized_public_message_md","Service restored")
+        q.set("idempotency_key","restore")
+        q.set("resolve_all_children","true")
+        let before = inspect_store(s.path,s.secret,"")?
+        let rejected = try test_owner(s,.BroadcastSwarmUpdate,q)
+        assert rejected is .Err(e) && e.status == 400 && e.message.contains("resolve_all_children")
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        q.toggle("resolve_all_children",true)
+        let sent = test_owner(s,.BroadcastSwarmUpdate,q)?
+        assert sent.read<u64>("updated_child_ticket_count")? == 1
+        assert test_owner(s,.BroadcastSwarmUpdate,q)?.ordered() == sent.ordered()
+        let read = field("tenant_id","bravo")
+        read.set("work_item_id",child.require("id")?)
+        let entries = run_command(s.path,s.secret,owner,.ListTimelineEntries,read)?.read<Vec<Doc>>("entries")?
+        assert entries.len() == 1 && entries[0].require("body_tokenized_md")? == "Service restored"
+        assert entries[0].require("to_lifecycle_state")? == "RESOLVED"
+    }
+}

@@ -32,13 +32,17 @@ Returns a page of `work_items`. Narrow the result with `search_query`, `kinds`, 
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to true and provide `replace_impacted_cfs_uris` to replace the service list. Returns the revised `work_item`. Accepted order inputs are immutable.
+Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Returns the revised `work_item`. Accepted order inputs are immutable.
+
+To replace the affected services, set `update_impacted_cfs_uris` to `true` and pass `replace_impacted_cfs_uris` as an array of strings. Use `[]` to clear the list. Omit the flag or set it to `false` to keep the list. On tickets linked to a service case, always omit the flag.
+
+For a current, editable ticket, a non-boolean flag returns 400. A missing or invalid replacement list also returns 400 when the flag is `true`. Both errors leave the revision unchanged.
 
 ## TransitionWorkItem
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
+Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. The [affected service rules](#updateworkitem) also apply here. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
 
 ## AppendTimelineEntry
 
