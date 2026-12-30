@@ -72,11 +72,11 @@ owner_psql() {
 require_layout() {
     local result
     if result=$(owner_psql qualification -Atqc \
-        'SELECT attached::text, isolated::text FROM work.record_layout') &&
-        test "$result" = 'true|true'; then
+        'SELECT attached::text, isolated::text, record_format FROM work.record_layout') &&
+        test "$result" = 'true|true|record-qualification/12'; then
         return 0
     fi
-    printf '%s\n' 'Could not confirm attached and isolated record partitions.' >&2
+    printf '%s\n' 'Could not confirm the required record layout.' >&2
     return 1
 }
 stop_trial() {
@@ -95,7 +95,9 @@ clean_pg timeout 60s ./bin/postgres-preflight "$SOCKET" "$ACCOUNT" "$ACCOUNT"
 require_layout
 ```
 
-The preflight must print `PostgreSQL peer and read-only transaction verified.` and exit 0. The owner check `require_layout` must exit 0 silently. It accepts only one row with both flags true. Stop on any error or mismatch, even if the parent tables appear empty. Leave the schema and permissions fixed unless the exercise explicitly changes them.
+The preflight must print `PostgreSQL peer and read-only transaction verified.` and exit 0. The owner check `require_layout` must exit 0 silently. It requires exactly one row with both flags true and `record_format` equal to `record-qualification/12`. A missing column, empty format or other mismatch stops the trial before you load a key, even if all four tables appear empty.
+
+Preserve older targets. The [record format](../../adapters/database/postgres/records.blood) also determines the stored company and row identifiers. Never edit a constraint or view to make a target pass. For a new trial, prepare a fresh cluster with the current schema. Keep the layout and permissions fixed unless the exercise explicitly changes them.
 
 Keep this shell and its functions for the [staging command](stage-cli.md#install-and-repeat) and [owner check](stage-owner.md). Each new application connection still checks its peer, login and transaction settings.
 

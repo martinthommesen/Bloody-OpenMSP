@@ -15,7 +15,7 @@ Follow the [account and installation checks](postgres-runner.md#exercise-the-pri
 
 For a separate target installation, append its absolute binary directory after the username. The runner accepts 17 to 17, 18 to 18 and a logical upgrade from 17 to 18. Keep `--stream` first after the argument separator. Either timing mode prevents a stream run.
 
-Record the two private paths the runner prints before startup. In each phase the owner checks the [record layout and grants](postgres-runner.md#check-the-record-layout) before the restricted client connects. The runner requires both `attached` and `isolated` from `work.record_layout`. The full dump uses `--quote-all-identifiers --load-via-partition-root` so the target routes each row through its own partition rules.
+Record the two private paths the runner prints before startup. In each phase the owner checks the [record layout and grants](postgres-runner.md#check-the-record-layout) before the restricted client connects. Both flags must be true and the format must be `record-qualification/12`. The full dump uses `--quote-all-identifiers --load-via-partition-root` so the target routes each row through its own partition rules.
 
 | Phase | What the runner checks |
 | --- | --- |
@@ -23,7 +23,7 @@ Record the two private paths the runner prints before startup. In each phase the
 | Reopen | The source server restarts on the same data. A [read-only test](../../tests/postgres/stage_readback.blood) reconstructs the evidence without importing again. Both fingerprints must match Fresh and the owner query must pass before the dump. |
 | Restored | The target restores the private dump. The same read-only test and owner query must agree with Fresh. |
 
-Each native run must report one uncached direct pass. The restricted client checks the [contents of all five scopes](return-records.md). The owner also checks for extra scopes that row security could hide. The runner supplies the inventory fingerprint to the [owner SQL](../../tests/postgres/return_inventory.sql). It requires exit zero and exactly two rows, each containing `1`.
+Each native run must report one uncached direct pass. The restricted client checks the [contents of all five scopes](return-records.md). The runner supplies the inventory fingerprint to the [owner SQL](../../tests/postgres/return_inventory.sql). In one read-only transaction the owner [rechecks the session and layout](../../tests/postgres/private_owner.sql) and looks for extra scopes that row security could hide. Require exit zero and exactly two rows, each containing `1`.
 
 Require exit zero and this final line on standard error after both clusters stop and both private directories have been removed.
 

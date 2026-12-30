@@ -25,7 +25,9 @@ These checks use typed outcomes and simulated output. They exclude server execut
 
 If `stage-stream` fails to write a receipt, it stops and the confirmed scope stays committed. If the commit response is lost, the attempted scope may be absent or already committed. Keep both stores isolated. [Recover the stream](stage-stream.md#recover-an-interrupted-stream) with the same frozen source, key, trusted snapshot ID and target.
 
-If no attempt produced an intact receipt, retry with `--begin`. Otherwise use `--after` with the latest intact receipt across all attempts. The [prefix check](../../adapters/database/postgres/stage_prefix.blood) reads the [transfer header](../../adapters/database/postgres/transfer.blood) only after confirming that the record partitions are attached and isolated. An empty parent scan alone cannot establish that a scope is empty. Recovery verifies each committed scope’s progress binding and rejects records or memberships in any uncommitted scope. After a successful trial pass, the stream reissues any missing receipt before committing another scope.
+Repeat [`require_layout`](stage-lab.md#start-an-empty-cluster) on the original target. Stop on a mismatch. The [prefix check](../../adapters/database/postgres/stage_prefix.blood) requires attached, isolated partitions and the current membership format before reading the [transfer header](../../adapters/database/postgres/transfer.blood). An empty parent scan alone cannot establish that a scope is empty.
+
+If no attempt produced an intact receipt, retry with `--begin`. Otherwise use `--after` with the latest intact receipt across all attempts. Recovery verifies each committed scope’s progress binding and rejects records or memberships in any uncommitted scope. After a successful trial pass, the stream reissues any missing receipt before committing another scope.
 
 ## Live interruption exercise
 
