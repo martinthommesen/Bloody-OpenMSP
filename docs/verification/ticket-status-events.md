@@ -1,4 +1,18 @@
-# Verify ticket status notifications
+# Verify ticket creation and status notifications
+
+## Check an opening
+
+Use a disposable company and a synthetic ticket. Leave the delivery worker stopped. Register a [TMF621 hub](../protocols.md#subscribe-to-events) with `query` set to `eventType=TroubleTicketCreateEvent`.
+
+1. Create a trouble ticket with a fresh key. Read it with `fields=status,creationDate` before editing it. Save the ticket ID and those two values.
+2. As an administrator, call [ListWebhookDeliveries](../reference/delivery.md#listwebhookdeliveries) with the new subscription ID. Expect one pending delivery. Repeat the creation request with the same key and inputs. The same delivery ID should remain. The list omits event types and bodies.
+3. [Approve a synthetic receiver](../worker.md#approve-a-destination) for this subscription. Use the mutual TLS configuration without the two signing fields and run one worker cycle. At the receiver, inspect the [creation notice](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L3274-L3291). Its `@type` and `eventType` are both `TroubleTicketCreateEvent`. Check `correlationId` against the ticket ID. Under `event.troubleTicket`, compare `status` and `creationDate` with the read in step 1. Expect `acknowledged` and the opening time. The [delivery test](../../tests/tmf/creation_delivery.blood) checks the list and worker views offline.
+
+A new ticket opened by an alarm also produces this notice. Editing a ticket or linking an alarm to an existing one must not produce another opening notice. A ticket tied to a site order or service case stays outside this company hub.
+
+Repeat with a fresh, unfiltered subscription and a new ticket. The [outbox](../../domains/deliveries/outbox.blood) queues a local update followed by the notice. Look for two delivery IDs with the same `jetstream_seq` in step 2. Both point to the opening journal entry. The local event ID is its hash. The creation event ID is the digest of the encoded pair `[eventType, entry hash]`. Each matching subscription gets a separate delivery of the same event. Delivery order at the receiver can differ.
+
+## Check a status change
 
 Register a [TMF621 hub](../protocols.md#subscribe-to-events) with `query` set to `eventType=TroubleTicketStatusChangeEvent`. Approve the [worker destination](../worker.md#approve-a-destination) separately. Move an incident from open to in progress. Check the receiver for one [status event](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L3679-L3708). This example uses synthetic identifiers.
 
@@ -46,7 +60,7 @@ Only a transition between different projected statuses produces the status event
 Use the [pinned Blood toolchain](../toolchain.md) from the checkout root.
 
 ```sh
-blood test tests/tmf/status_event.blood tests/worker/ticket_status.blood --engine native
+blood test tests/tmf/creation_event.blood tests/tmf/creation_delivery.blood tests/tmf/status_event.blood tests/worker/ticket_status.blood --engine native
 blood test tests/state/tmf/ticket_status.blood tests/state/tmf/ticket_fanout.blood tests/state/discovery.blood --engine native
 blood test tests/workflow_regressions.blood tests/recovery/settlement.blood tests/worker/event_body.blood --engine native
 ```
@@ -56,7 +70,7 @@ Require a nonempty exhaustive `Proved` result for each model.
 | Model | Finite inputs and expected outcome |
 | --- | --- |
 | [TicketStatus](../../tests/state/tmf/ticket_status.blood) | 484 states and 21,296 edges. Set either starting or requested state to any of the 22 local lifecycle states. Check both public and local target spellings. Require the patch adapter to return 409 for the same public status and select the expected local target for a distinct one. Compare the separate staff command with the independent transition table and ticket spelling. Invalid states and refused moves must preserve both partitions. Each accepted move adds one timeline entry. The status-only subscription gets exactly one notification when the projected status changes. |
-| [TicketFanout](../../tests/state/tmf/ticket_fanout.blood) | 72 states and 1,008 edges. Combine creation, edit, comment, change, equivalent status or restricted case closure with six filters and active or retired registration. Check all events, local upserts, status events, a case mismatch, a matching text fragment and a title absent from the status body. Compare each complete envelope and delivery sequence with its own journal entry. A keyed retry must leave the partition unchanged. |
+| [TicketFanout](../../tests/state/tmf/ticket_fanout.blood) | 108 states and 1,836 edges. Combine six actions with nine filters and active or retired registration. Check creation, edits, comments, public and equivalent status changes and restricted case closure. Compare the full local update and both notice types with their source entries. Check event names, case-sensitive selection, matching text, titles absent from notices and distinct delivery IDs. A keyed retry must leave the partition unchanged. |
 
 The [HTTP and outbox checks](../../tests/tmf/status_event.blood) register three matching receivers and retire one before the first transition. The two active subscriptions must have the same event ID and bytes with different delivery IDs. Retiring the second receiver cancels its pending delivery. Only the remaining subscription gets the next change. The checks also compare the reopened queue with the authorized read and reject altered history.
 

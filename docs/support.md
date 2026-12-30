@@ -9,9 +9,10 @@ Open **Cases and notices** and choose a site. You can filter the list by service
 - Choose **Report a problem**. If you filtered by delivery, the form uses that service. From **All services**, select the affected service and choose **Check available support**. If a duty picker appears, select a duty and choose **Check available support**. The form opens only when you can request support for that duty. Use **Change duty** to check another one.
 - Enter a subject and describe the symptoms. Use **Submit request** once. If support becomes unavailable before submission, the request is not saved. Contact your provider for help. If the connection drops, check your cases before trying again.
 - To follow up about a shared outage, open the monitored incident and choose **Report a related problem**. To follow up after a private case closes, use **Open a follow-up**. The conversation stays private in either case.
-- To read a reply, open your case. The newest message appears first. **Needs your reply** shows reports waiting for your information. **Awaiting provider** shows other open reports where you sent the last message.
+- Use **Needs your reply** to find reports waiting for your information. **Awaiting provider** shows other open reports where you sent the last message.
+- Open a private case to read the newest message first. On an open case, the reply form follows that message. Choose **Next** to read earlier messages. Those pages are read-only. Choose **Latest messages** to return to the conversation and reply. If the page is empty, choose **First page**.
 
-Provider staff can filter by **Needs a reply**. Use **Send reply** to write to the reporter and **Open internal ticket** for private provider work. Files on that ticket are visible only to provider staff. **Resolve case** separates the customer response from the internal reason and evidence. Refresh before resubmitting if the ticket or conversation has changed.
+Provider staff can filter by **Needs a reply**. Use **Send reply** to write to the reporter and **Open internal ticket** for private provider work. Files on that ticket are visible only to provider staff. Review the latest messages before choosing **Resolve case**. Write the customer response separately from the internal reason and evidence. If the ticket or conversation changes, refresh and review it before resubmitting.
 
 ## Ask for help through the API
 

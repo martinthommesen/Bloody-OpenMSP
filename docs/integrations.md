@@ -28,11 +28,22 @@ A compatible connector starts with no tool access. Select the intended tools und
 
 Choose **Subscriptions → Register subscription**. Select the event API and optionally a matching event type and text fragment. Enter the callback URL, optional signing reference and [delivery policy](worker.md#event-contract). The form supplies the root path `/` when the URL has no path. Check the callback and policy on the detail page, then approve the event destination in the deployment.
 
+For trouble tickets, choose `TroubleTicketCreateEvent` for openings or `TroubleTicketStatusChangeEvent` for public status changes. Leaving the event type blank can deliver both a ticket notice and a local update for one action. [Compare the choices](protocols.md#subscribe-to-events) with the receiver operator.
+
 The active list can be filtered by API. **View deliveries** filters by subscription ID. The **Deliveries** tab also shows paging outcomes and lets administrators filter by status. Each row shows the attempt count, the last response when available, and retry or lease timing for open attempts. The workspace omits event bodies and lease credentials.
 
 Once the cause of a failure is resolved, review the dead-letter queue for that subscription. **Replay all dead letters** resets attempts for every current dead letter in it and preserves delivery IDs for receiver deduplication. To stop a subscription, type its ID under **Retire subscription**. New work stops, pending deliveries are cancelled and active leases may finish. The delivery history still links to retired subscriptions. Configure paging routes separately through [team paging](on-call.md#send-a-page-outside-the-workspace).
 
 Edits and destructive actions carry a revision and a retry key. After a stale-version warning, reopen the current record before making a new decision. A retry of the original saved submission cannot repeat its effects.
+
+### Resolve a missing callback path
+
+**Missing callback path** means the subscription can queue events, but the built-in worker cannot match the saved URL. The [TMF hub](protocols.md#subscribe-to-events) and `RegisterHubSubscription` preserve the trimmed address. For example, `https://notify.example.test:3443` and `https://notify.example.test:3443/` are distinct. A worker configured for `/` skips the first address and counts it under [`unavailable_subscriptions`](worker.md#read-cycle-counters).
+
+1. Open **View deliveries** on the original subscription. Check pending work, dead letters and in-flight attempts with the receiver operator. Replaying a dead letter keeps it on the same subscription.
+2. Confirm the intended path with the receiver. Choose **register a replacement** and enter the full URL, including `/` for a root receiver. Check the event filter, signing reference and delivery policy. If using the API, use a fresh key. Changing the callback under the original key returns 409.
+3. Ask the deployment operator to [approve the new ID and version](worker.md#approve-a-destination) with the exact path, port and signing reference. Check a new matching event at the receiver. Both active subscriptions can queue the same event during the change.
+4. Reconcile the original queue before deciding whether to retire it. Existing deliveries do not move to the replacement. Retirement cancels pending deliveries and prevents further retries. In-flight attempts may still finish.
 
 ## Use the commands
 

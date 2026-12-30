@@ -40,7 +40,7 @@ Write · Access `admin` · Scope `tenant` · Retry `replay`
 
 Pass `tmf_api_code` and an HTTPS `callback_url` of at most [2,048 bytes](../integrations.md) with an exact lowercase host and a plain path. Omit port 443, user information, query and fragment. Include the final `/` when the receiver accepts events at the root path. The worker must match the saved address [exactly](../worker.md#event-contract).
 
-Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.upserted&contains=VPN`. Add `hmac_secret_ref_uri` for signing. The default `delivery_policy` allows five attempts with a 60-second lease and a retry delay starting at five seconds. A request for 31 seconds records an effective 32-second lease. A required webhook over 4,194,304 serialized UTF-8 bytes rejects the originating command. [Review size and timing](../worker.md#event-contract) before retrying. Returns `subscription`.
+Optional `query_filter` is a string, such as `eventType=io.openmsp.v1.work_item.upserted&contains=VPN`. An unfiltered TMF621 subscription receives both the local update and a notice when a ticket opens. [Select the ticket event](../protocols.md#subscribe-to-events) to limit deliveries. Add `hmac_secret_ref_uri` for signing. The default `delivery_policy` allows five attempts with a 60-second lease and a retry delay starting at five seconds. A request for 31 seconds records an effective 32-second lease. A required webhook over 4,194,304 serialized UTF-8 bytes rejects the originating command. [Review size and timing](../worker.md#event-contract) before retrying. Returns `subscription`.
 
 ## GetHubSubscription
 

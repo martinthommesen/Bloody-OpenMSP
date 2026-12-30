@@ -1,6 +1,6 @@
 namespace openmsp
 
-// Neither work upserts nor status events grant access to site records.
+// A company subscription never grants access to site records.
 priv fn hub_work_kind(row: Doc) -> Option<WorkKind> {
     if row.has("site_order_id") || row.has("service_case_id") { return .None }
     let kind = row.read<WorkKind>("kind") ?? return .None
@@ -49,19 +49,50 @@ priv fn enqueue_event(mut t: Tx,subscriptions: Vec<Doc>,entry: Entry,row: Doc) f
         if row.text("entry_type") != "status_change" { return }
         let .Some(notice) = published_ticket_status(t,entry,row)? else { return }
         let (code,ticket) = notice
-        let event = event_code(.TicketStatus)
-        let body = event_envelope(entry,event)
-        body.set("@type",event)
-        body.set("correlationId",ticket.id)
-        body.put("event",field("troubleTicket",ticket))
-        return queue_hub_matches(mut t,subscriptions,code,event,c.tenant_seq,std.json.encode(body))?
+        return queue_ticket_notice(mut t,subscriptions,code,entry,.TicketStatus,ticket.id,ticket)?
     }
     let code = event_api(c.collection, row)
     if code.is_empty() { return }
+    let created = published_ticket_creation(t.tenant,code,entry,row)?
     let event = event_code(event_for(c,row))
     let body = event_envelope(entry,event)
     body.put("event",row)
     queue_hub_matches(mut t,subscriptions,code,event,c.tenant_seq,std.json.encode(body))?
+    if created is .Some(ticket) {
+        queue_ticket_notice(mut t,subscriptions,code,entry,.TicketCreate,ticket.id,ticket)?
+    }
+}
+
+priv fn queue_ticket_notice<T: std.Json>(mut t: Tx,subscriptions: Vec<Doc>,code: str,entry: Entry,
+    kind: HubEvent,id: str,ticket: T) fails { Fault } {
+    let event = event_code(kind)
+    let body = event_envelope(entry,event)
+    // The upsert and creation describe the same journal entry. Receivers
+    // must be able to deduplicate retries without discarding either event.
+    if kind == .TicketCreate { body.set("eventId",digest(encode_parts([event.clone(),entry.hash.clone()]))) }
+    body.set("@type",event)
+    body.set("correlationId",id)
+    body.put("event",field("troubleTicket",ticket))
+    queue_hub_matches(mut t,subscriptions,code,event,entry.change.tenant_seq,std.json.encode(body))?
+}
+
+priv fn published_ticket_creation(tenant: str,code: str,entry: Entry,row: Doc)
+    -> Option<TicketCreateSnapshot> fails { Fault } {
+    let c = entry.change
+    if c.collection != "work_item" || row.read<u64>("version")? != 1 { return .None }
+    for api in tmf_resources() {
+        if api.code != code || !published_by(.TicketCreate,api) { continue }
+        if !matches_recorded_change(tenant,c,row) || entry.hash != digest(std.json.encode(c)) ||
+            row.text("created_at") != stamp(c.occurred_at) {
+            fail conflict("inconsistent ticket creation history")
+        }
+        let status = ticket_status(row.read<WorkStatus>("lifecycle_state")?) ?? fail conflict("invalid opening ticket status")
+        return .Some(TicketCreateSnapshot {
+            kind:api.entity.clone(),id:c.entity_id.clone(),href:tmf_href(api,c.entity_id),
+            status,created:stamp(c.occurred_at)
+        })
+    }
+    .None
 }
 
 // The latest work row establishes scope. Only the append-only entry
@@ -73,9 +104,8 @@ priv fn published_ticket_status(t: Tx,entry: Entry,row: Doc) -> Option<(str,Tick
     for api in tmf_resources() {
         if api.collection != .Work(kind) || !published_by(.TicketStatus,api) { continue }
         let c = entry.change
-        if c.tenant_id != t.tenant || row.text("tenant_id") != t.tenant || work.text("tenant_id") != t.tenant ||
-            c.entity_id != row.text("id") || work.text("id") != id ||
-            c.payload_hash != digest(std.json.encode(row)) || entry.hash != digest(std.json.encode(c)) {
+        if !matches_recorded_change(t.tenant,c,row) || entry.hash != digest(std.json.encode(c)) ||
+            work.text("tenant_id") != t.tenant || work.text("id") != id {
             fail conflict("inconsistent ticket status history")
         }
         let .Some(ticket) = ticket_status_snapshot(api,entry,row,id)? else { return .None }
