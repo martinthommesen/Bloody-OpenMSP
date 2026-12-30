@@ -1,0 +1,173 @@
+namespace openmsp
+
+priv struct ReviewDetailRead {
+    priv at: i64
+    priv call: ServiceRead
+}
+
+priv fn review_detail_read(s: Server,who: Principal,op: Operation,q: Doc,expected: Result<Doc,Fault>) -> ReviewDetailRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    ReviewDetailRead { at:std.sys.Clock.wall().ns,call:checked_setting(s,who,op,q,expected) }
+}
+
+priv fn review_ticket_access(s: Server,who: Principal,ticket: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let access = run_command(s.path,s.secret,who,.GetSupportAccess,Doc {})?
+    let q = access.only("policy_token")
+    q.set("verified_work_item_id",ticket)
+    q.set("idempotency_key","access-${who.actor}")
+    q.set("justification","Inspect the reported delay")
+    q.number("duration_seconds",300)
+    run_command(s.path,s.secret,who,.RequestJitElevation,q)?
+}
+
+priv fn review_detail_trial(s: Server) -> (str,Vec<ReviewDetailRead>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let admin = Principal { tenant:"acme",actor:"reviewer",role:.Admin }
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let waiting = Principal { tenant:"acme",actor:"waiting",role:.Operator }
+    let client = Principal { tenant:"acme",actor:"viewer",role:.Client }
+    let requester = s.keys.get(TEST_CLIENT) ?? fail missing("requester")
+    let foreign = Principal { tenant:"west",actor:"reviewer",role:.Admin }
+    let id = pending_scale(s)?
+    let edit = field("work_item_id","INC-1")
+    edit.number("expected_version",1)
+    edit.set("visibility","MSP_INTERNAL")
+    let ticket = test_owner(s,.UpdateWorkItem,edit)?.child("work_item")
+    let other = test_owner(s,.CreateWorkItem,audit_incident(2))?.child("work_item")
+    assert ticket.text("display_key") == "INC-1" && other.text("display_key") == "INC-2"
+    let other_id = other.require("id")?
+
+    // A public ticket backs both an earlier support request and another
+    // operator's current lease. Neither is the ticket under review.
+    let requested = review_ticket_access(s,waiting,other_id)?
+    assert requested.text("state") == "PENDING"
+    let support_id = requested.require("pending_approval_request_id")?
+    edit_support_rules(s,.SelfServiceTicketVerified)?
+    let lease = review_ticket_access(s,staff,other_id)?
+    let ends = lease.time("expires_at")?
+    assert lease.text("state") == "ACTIVE" && ends == wall_seconds()+300
+    let position = lease.read<Doc>("consistency")?
+    let before = inspect_store(s.path,s.secret,"")?
+
+    // Check the committed evidence independently of either detail handler.
+    let data = order_storage(s)?
+    let approval = data.get("approval",id)?
+    let action = data.get("action",approval.require("agent_action_id")?)?
+    let execution_id = approval.require("agent_execution_id")?
+    let execution = data.get("execution",execution_id)?
+    let work = ticket.require("id")?
+    assert approval.text("work_item_id") == work && execution.text("work_item_id") == work
+    assert execution.read<ExecutionStatus>("status")? == .Running && action.read<ActionStatus>("status")? == .Pending
+    assert action.text("approval_request_id") == id && action.text("agent_execution_id") == execution_id
+    assert action.text("work_item_id") == work && action.require("payload_digest")? == approval.require("payload_digest")?
+    assert approval.read<AgentTool>("mcp_tool_name")? == .ScaleDeployment && !approval.has("preview_blocked")
+    assert approval.text("status") == "PENDING" && approval.require("proposed_by")? != admin.actor
+    assert approval.read<PolicyDecision>("policy")?.outcome == .RequireHumanApproval
+    let preview = reviewed_change(approval)?
+    assert preview.effect is .Scale(5) && preview.input.target_uris == ["sid:queue"] && preview.input.expected_revision == "r5"
+    let expires = approval.time("expires_at")?
+    assert expires == wall_seconds()+3600 && action.time("expires_at")? == expires
+    let support = data.get("approval",support_id)?
+    assert support.text("subject_kind") == "JIT" && !support.has("agent_action_id")
+    assert support.text("work_item_id") == other_id && support.text("requester_pseudonym_id") == waiting.actor
+
+    let review = Operation.GetApprovalRequest
+    let run = Operation.GetAgentExecution
+    let request = field("approval_request_id",id)
+    let trace = field("agent_execution_id",execution_id)
+    let pending = setting_reply("approval",approval,position)
+    let running = setting_reply("execution",execution,position)
+    let access = field("approval_request_id",support_id)
+    let earlier = setting_reply("approval",support,position)
+    let ignored = request.clone()
+    ignored.number("work_item_id",1)
+    let malformed = trace.clone()
+    malformed.number("work_item_id",1)
+    let unknown = trace.clone()
+    unknown.set("work_item_id","INC-404")
+    let reads: Vec<ReviewDetailRead> = [
+        review_detail_read(s,admin,review,request,.Ok(pending.clone())),
+        review_detail_read(s,admin,run,trace,.Ok(running.clone())),
+        review_detail_read(s,admin,review,ignored,.Ok(pending.clone())),
+        review_detail_read(s,client,review,request,.Err(missing("approval"))),
+        review_detail_read(s,client,review,access,.Ok(earlier.clone())),
+        review_detail_read(s,client,run,malformed,.Err(missing("execution"))),
+        review_detail_read(s,admin,run,malformed,.Err(invalid("missing or invalid work_item_id"))),
+        review_detail_read(s,admin,run,unknown,.Err(missing("work item"))),
+        review_detail_read(s,admin,review,field("approval_request_id","absent"),.Err(missing("approval"))),
+        review_detail_read(s,admin,run,field("agent_execution_id","absent"),.Err(missing("execution")))
+    ]
+    for key in [work,"INC-1"," INC-1 "] {
+        let q = trace.clone()
+        q.set("work_item_id",key)
+        reads.push(review_detail_read(s,admin,run,q,.Ok(running.clone())))
+    }
+    for key in [other_id,"INC-2"] {
+        let q = trace.clone()
+        q.set("work_item_id",key)
+        reads.push(review_detail_read(s,admin,run,q,.Err(denied())))
+    }
+    let ahead = field("consistency",field("min_jetstream_seq",std.u64.MAX))
+    for op in [review,run] {
+        let q = if op == review { request.clone() } else { trace.clone() }
+        reads.push(review_detail_read(s,admin,op,ahead,.Err(conflict("replica behind requested sequence"))))
+        reads.push(review_detail_read(s,foreign,op,q,.Err(denied())))
+        reads.push(review_detail_read(s,waiting,op,q,.Err(denied())))
+        reads.push(review_detail_read(s,requester,op,q,.Err(denied())))
+    }
+
+    std.sim.ClockCtrl.set_wall_base((ends-1).to_i64()*1000000000)
+    reads.push(review_detail_read(s,staff,review,access,.Ok(earlier)))
+    reads.push(review_detail_read(s,staff,review,request,.Ok(pending.clone())))
+    reads.push(review_detail_read(s,staff,run,trace,.Ok(running)))
+    std.sim.ClockCtrl.set_wall_base(ends.to_i64()*1000000000)
+    reads.push(review_detail_read(s,staff,review,request,.Err(denied())))
+    reads.push(review_detail_read(s,staff,run,trace,.Err(denied())))
+    std.sim.ClockCtrl.set_wall_base((expires-1).to_i64()*1000000000)
+    reads.push(review_detail_read(s,admin,review,request,.Ok(pending)))
+    std.sim.ClockCtrl.set_wall_base(expires.to_i64()*1000000000)
+    let expired = approval.clone()
+    expired.set("status","EXPIRED")
+    reads.push(review_detail_read(s,admin,review,request,.Ok(setting_reply("approval",expired,position))))
+    assert inspect_store(s.path,s.secret,"")? == before
+    (before.snapshot_id.clone(),reads)
+}
+
+test "linked review and execution reads preserve the proposal, ticket visibility and independent deadlines" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/review/local.db")?
+        let (_,reads) = review_detail_trial(s)?
+        assert reads.len() == 30
+        for read in reads {
+            let call = read.call
+            if call.answer.is_ok() { assert record_command_scope(call.who,call.op,call.input)? == "acme" }
+        }
+    }
+}
+
+priv fn compare_record_review_details(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let clock = std.sys.Clock.wall().ns
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(clock)
+        let s = transport_fixture(path)?
+        let (pin,reads) = review_detail_trial(s)?
+        {
+            let db = openmsp.postgres.connect(config)?
+            defer openmsp.postgres.close(move db)?
+            let before = stage_alert_states(mut db,s,pin)?
+            let marks = trial_progress_rows(mut db)?
+            assert marks.len() == 3
+            for read in reads {
+                std.sim.ClockCtrl.set_wall_base(read.at)
+                compare_observation_call(mut db,read.call)?
+            }
+            assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+        }
+        expect_empty_acme_target(config,s.secret)?
+        let _ = inspect_store(path,s.secret,pin)?
+    }
+}
