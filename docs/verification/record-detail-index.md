@@ -1,6 +1,6 @@
 # Check detail selections after a PostgreSQL transfer
 
-Use a fresh, empty [qualification schema](../../adapters/database/postgres/schema.sql) and a verified synthetic v25 source. Keep earlier databases intact. The `work.members` table accepts nine families. Alarms, subscriptions, assets and [timeline entries](record-timeline.md) account for four. The five detail families below give six kinds of selection because assertions have separate groups for node observations and outgoing relationships.
+Use a fresh, empty [qualification schema](../../adapters/database/postgres/schema.sql) and a verified synthetic v25 source. Keep earlier databases intact. The `work.members` table accepts 15 families. Alarms, subscriptions, assets and [timeline entries](record-timeline.md) account for four and [company lists](record-company-lists.md) add six. The five detail families below give six kinds of selection because assertions have separate groups for node observations and outgoing relationships.
 
 The `openmsp` role can read and insert memberships only for the selected tenant. It can update only the `revision` and `sealed` columns on that tenant’s `alarm`, `position`, `delivery`, `fact_count` and `timeline_count` rows in `work.records`.
 

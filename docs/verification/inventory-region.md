@@ -57,7 +57,7 @@ inventory_trial install
 inventory_counts
 ```
 
-Use the extended test deadline only for the live trial. Keep the database timeouts unchanged. Require exit 0, one executed and passed test, no cached verdict, skip or refusal, and one `OPENMSP_REGION=` line with a 64-character lowercase hexadecimal digest. Save the digest privately outside the cluster. The owner query must return `1|3|1,6|7230|1900|800|100|1900`. The three progress rows cover the provider directory, the company and the completion marker at ordinal zero.
+Use the extended test deadline only for the live trial. Keep the database timeouts unchanged. Require exit 0, one executed and passed test, no cached verdict, skip or refusal, and one `OPENMSP_REGION=` line with a 64-character lowercase hexadecimal digest. Save the digest privately outside the cluster. The owner query must return `1|3|1,6|7242|1900|800|100|1900`. The record total includes six [company list counts](record-company-lists.md) each for the provider and the company. The three progress rows cover the provider directory, the company and the completion marker at ordinal zero.
 
 The [installer](../../tests/postgres/region/install.blood) uses the distributed one-hour plan, schedule seed 42 and dataset seed 20261229. It registers the company, checks an approved shift and verifies five purchases and feeds. The frozen local snapshot and [stage comparison](verify-stage.md) must agree on both owners before the first batch. Each worker call adds 380 observations at simulated second 1800000000. Repeating the call must recover the saved answer. Changing one lifetime under the same key must return 409 without advancing the company.
 

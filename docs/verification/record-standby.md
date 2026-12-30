@@ -169,7 +169,7 @@ expect_refusal other_server
 clean_pg timeout 60s ./bin/postgres-preflight "$CANDIDATE" "$ACCOUNT" "$ACCOUNT"
 ```
 
-The wrong server account must fail. Require the [successful session message](postgres-preflight.md) for the correct one. Check attachment and isolation again on the promoted server before trusting its inventory. Use the original inventory fingerprint when prompted. The subshell selects the new socket without changing the cleanup paths.
+The wrong server account must fail. Require the [successful session message](postgres-preflight.md) for the correct one. Check [attachment, isolation and record format](postgres-runner.md#check-the-record-layout) again on the promoted server before trusting its inventory. Use the original inventory fingerprint when prompted. The subshell selects the new socket without changing the cleanup paths.
 
 ```sh
 (

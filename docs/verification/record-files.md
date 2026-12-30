@@ -69,7 +69,7 @@ installed=$(ticket_file_image)
 [[ $installed =~ ^1\|3\|2\|1\|1\|[0-9a-f]{64}$ ]]
 ```
 
-For **each** invocation require exit 0, one executed and passing test, no skips, refusals or cache hits and exactly one `PostgreSQL ticket attachment verified.` line. An offline pass alone cannot establish recovery. The owner checks one source, three transfer markers, two checkpoints and one declaration and body. Keep the digest private. The comparison aggregates all four logical tables in memory. It reads records and memberships through their parents, so check partition attachment and isolation before trusting the digest.
+For **each** invocation require exit 0, one executed and passing test, no skips, refusals or cache hits and exactly one `PostgreSQL ticket attachment verified.` line. An offline pass alone cannot establish recovery. The owner checks one source, three transfer markers, two checkpoints and one declaration and body. Keep the digest private. The comparison aggregates all four logical tables in memory. It reads records and memberships through their parents, so check [attachment, isolation and record format](postgres-runner.md#check-the-record-layout) before trusting the digest.
 
 The [live test](../../tests/postgres/file_recovery.blood) checks the committed records, order and receipt before retrying. The [rollback check](../../tests/postgres/file_rollback.blood) collides with the second row position of another upload, then tries a separate transaction with an error after both rows are present. Both commits must fail. A second connection must see the original image during the complete provisional write and after each rollback.
 

@@ -58,6 +58,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Compare a completed transfer](verification/verify-stage.md) | Read the isolated target without installing anything. [Check every scope as the owner](verification/stage-owner.md) against the same transfer fingerprint. |
 | [Rehearse a failed handoff](verification/stage-fence.md) | Block a late write and reopen the original only after checking both copies and shutting down the target. |
 | [Record commands](verification/record-commands.md) | Check which commands can start, the selected company and the write lock requirement. |
+| [Company lists](verification/record-company-lists.md) | Verify six ordered lists, empty counts, access and smaller retries for large records. |
 | [Read a frozen alarm](verification/checked-alarm.md) | Withdraw write access, verify the caller and [repeat the read from the CLI](verification/checked-alarm-cli.md) without opening the source. |
 | [Detail selections](verification/record-detail-index.md) | Check the counts and order of display keys, site grants and topology facts. |
 | [Ticket detail](verification/record-work-detail.md) | Compare visibility, support access and timer projection for ID and display key reads. |
@@ -84,7 +85,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
 | [Projected time zones](verification/record-zones.md) | Require the same calendar and roster time zones for fresh commands and retries. |
 | [Sealed field capacity](verification/record-capacity.md) | Reserve space for alarm acknowledgements, nested payloads and delivery leases. |
-| [Selection reconciliation](verification/record-members.md) | Detect omitted, surplus or misplaced members of an alarm page or active delivery list. |
+| [Selection reconciliation](verification/record-members.md) | Detect omitted, surplus or misplaced members across every indexed collection. |
 | [Delivery leases](verification/record-deliveries.md) | Check the active queue, stale destinations, lease replacement and exact completion retries. |
 | [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
 | [Paired command measurements](verification/record-measure.md) | Time seven alarm, ticket and delivery requests in both orders and keep refusal evidence. |

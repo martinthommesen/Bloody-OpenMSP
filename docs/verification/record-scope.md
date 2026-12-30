@@ -10,13 +10,13 @@ The [scope check](../../tests/postgres/rows.blood) groups visible rows in `work.
 | Provider | Provider | Provider only |
 | Acme | Acme and provider | Acme only |
 | West | West and provider | West only |
-| North, when present only in the directory | North's empty position and hub count, plus provider | None |
+| North, when present only in the directory | North’s position, hub count and six empty company list counts, plus provider | None |
 
 The other two tables describe the whole import. Even with no company selected, the role sees the same authenticated header in `work.source_snapshot` and all five rows in `work.transfer_progress`. The [progress check](../../tests/postgres/scope_progress.blood) verifies one binding for each of the four owners and the completion binding at position 0.
 
 The live check requires `SELECT` and `INSERT` on both tables. It rejects any `UPDATE`, `REFERENCES`, `DELETE`, `TRUNCATE` or `TRIGGER` privilege on either table.
 
-Acme starts with 51 memberships. Three alarms belong to 16 selections each. An active subscription and two ticket display keys account for the rest. West has one ticket display key and the provider has no members. Each of the three tickets also has three [empty timeline counts](record-timeline.md) in `work.records`. The first note adds memberships only for readers who can see it. The test adds one synthetic subscription and one membership to each of West and the provider, repeats every selected read, then rolls back. A fresh connection must see the original counts.
+Each owner has six [company list counts](record-company-lists.md) even when all six are zero. Acme starts with 51 memberships. Three alarms belong to 16 selections each. An active subscription and two ticket display keys account for the rest. West has one ticket display key and the provider has no members. Each of the three tickets also has three [empty timeline counts](record-timeline.md) in `work.records`. The first note adds memberships only for readers who can see it. The test adds one synthetic subscription and one membership to each of West and the provider, repeats every selected read, then rolls back. A fresh connection must see the original counts.
 
 The [scope model](../../tests/state/record_scope.blood) checks the comparison used by the live test over five selections and all 16 subsets of four owners independently for records and members. It requires an exhaustive `Proved` result with 1,280 states and 16,640 generated edges. Separate examples reject incorrect counts, repeated or unknown owners and malformed groups. The model excludes SQL execution. The live check covers read visibility under the adapter's settings. It does not establish application authorization or isolation from a caller allowed to choose arbitrary database settings.
 

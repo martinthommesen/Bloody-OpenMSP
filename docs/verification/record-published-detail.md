@@ -31,7 +31,7 @@ The work and alarm model excludes SQL and provider shifts. The database comparis
 
 ## Compare a party role
 
-The [record handler](../../adapters/database/postgres/transactions.blood) pairs the role selector with `ListPartyRoles`. The comparison admits no unrestricted role list or role writes. A missing key gives 404. To distinguish a lost row from one that never existed, [reconcile the complete transfer](verify-stage.md).
+The [record handler](../../adapters/database/postgres/transactions.blood) pairs the role selector with `ListPartyRoles`. Without a selector, administrators can [page the company’s roles](record-company-lists.md). Role writes remain outside the comparison. A missing key gives 404. To distinguish a lost row from one that never existed, [reconcile the complete transfer](verify-stage.md).
 
 Require exhaustive `Proved` for [RoleDetail](../../tests/state/record_party_detail.blood) over 150 states and 2,400 transitions. A company administrator, owner selecting that company, operator, client and another company's administrator each try six keys. Select a revised manual grant, a group grant, a revoked grant, a padded key, an empty key or an unknown key. Repeat each under current access, a suspended company, a future sequence, a wrong epoch or a malformed minimum. Each transition changes one choice or repeats it.
 

@@ -33,7 +33,7 @@ The [restore reader](../../adapters/database/postgres/restore_window.blood) requ
 
 See [the five restore plans](record-plan.md#inspect-ordered-restore-reads) to check lookup costs and visibility separately.
 
-Creating a company writes the directory first. Until its first local write, the company may have no v25 partition. Use the verified directory and stored owner list to create its empty checkpoint in the same transaction. A missing checkpoint after import is an error. The [company checks](../../tests/postgres/owners.blood) require an empty list and a missing alarm response for North, whose source consists of one directory entry. West's [support grant](../../tests/postgres/access.blood) belongs to an actor with a trailing space. The shorter actor has no grant.
+Creating a company writes the directory first. Until its first local write, the company may have no v25 partition. Use the verified directory and stored owner list to create its empty checkpoint, hub count and six [company list counts](record-company-lists.md) in the same transaction. A missing checkpoint after import is an error. The [company checks](../../tests/postgres/owners.blood) require an empty list and a missing alarm response for North, whose source consists of one directory entry. West's [support grant](../../tests/postgres/access.blood) belongs to an actor with a trailing space. The shorter actor has no grant.
 
 ## Retry an interrupted import
 
