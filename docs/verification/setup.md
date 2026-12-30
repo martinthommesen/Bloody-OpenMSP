@@ -12,7 +12,7 @@ blood test tests/state/native_selection.blood --engine native
 
 ## Set up a contributor machine
 
-For a compiler-free host, [stage a Linux release](../deployment/native.md), then [check the runtime](../deployment/verify-runtime.md). The [Kubernetes Job](../deployment/kubernetes.md) uses the same command in a disposable namespace.
+For a compiler-free host, [stage a Linux release](../deployment/native.md), then [check the installed release](../deployment/verify-release.md) against the digest you saved during staging. The [Kubernetes Job](../deployment/kubernetes.md) uses the same command in a disposable namespace.
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |

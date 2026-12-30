@@ -75,15 +75,18 @@ kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get pods -l batch.kube
 Verify the Job UID owns exactly one observed Pod. Check the admission record, node, image reference, runtime identity, working directory, arguments, resource limits and actual mounts. Require one completed container named `check`, zero restarts and exit code zero. Using the verified Pod name, compare the log with the expected single line `{"ready":true,"release_sha256":"<pin>"}` followed by one LF. Use the approved native digest for `<pin>`. A generic readiness line or another release fails the trial.
 
 ```bash
-set -euo pipefail
-umask 077
-expected=$(mktemp)
-printf '{"ready":true,"release_sha256":"%s"}\n' "${MANIFEST_SHA256:?select the approved native release}" > "$expected"
-kubectl --context "$LAB_CONTEXT" -n openmsp-qualification logs "${CHECK_POD:?select the verified Pod}" -c check |
-    cmp "$expected" -
+(
+    set -euo pipefail
+    umask 077
+    expected=$(mktemp)
+    trap 'rm -f -- "$expected"' EXIT
+    printf '{"ready":true,"release_sha256":"%s"}\n' "${MANIFEST_SHA256:?select the approved native release}" > "$expected"
+    kubectl --context "$LAB_CONTEXT" -n openmsp-qualification logs "${CHECK_POD:?select the verified Pod}" -c check |
+        cmp "$expected" -
+)
 ```
 
-Require the pipeline to exit zero. After the comparison remove the temporary file named by `$expected`. If the bytes differ, verify the native staging record and the specific image on that node. Keep the approved pin fixed during diagnosis.
+Require the comparison to exit zero. The subshell removes its temporary file on exit. If the bytes differ, verify the native staging record and the specific image on that node. Keep the approved pin fixed during diagnosis.
 
 The [Job controller](https://kubernetes.io/docs/concepts/workloads/controllers/job/) can start a program twice even with one completion, parallelism one and restart policy `Never`. Scratch belongs to the individual Pod. Reject multiple starts or incomplete observations. The Job disables failure retries and sets a 180-second deadline. A timeout leaves the result uncertain. Inspect the existing Job, Pod conditions, exit status and events before considering another attempt. Check scheduling and image preload for pending Pods, memory and scratch pressure for termination, and release dependencies for nonzero exits. Never switch to an online pull or add a persistent store.
 
