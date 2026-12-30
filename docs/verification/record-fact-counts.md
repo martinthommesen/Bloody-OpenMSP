@@ -4,7 +4,7 @@ For this private [PostgreSQL comparison](../adr/0006-record-storage.md), install
 
 ## Check the subject history
 
-A fresh [IngestAssertions](../reference/context.md#ingestassertions) command appends every observation to the journal. For each subject, the [writer](../../adapters/database/postgres/fact_counts.blood) appends observations in journal order to the two [imported selections](../../adapters/database/postgres/bootstrap.blood). A predicate puts the row in the outgoing selection. Other rows enter the node selection. Future observations and retirements count in both cases.
+A fresh [IngestAssertions](../reference/context.md#ingestassertions) or [StreamEdgeAssertions](../reference/automation.md#streamedgeassertions) command appends every observation to the journal. For each subject, the [writer](../../adapters/database/postgres/fact_counts.blood) appends observations in journal order to the two [imported selections](../../adapters/database/postgres/bootstrap.blood). A predicate puts the row in the outgoing selection. Other rows enter the node selection. Future observations and retirements count in both cases.
 
 The source collection determines which count can change. Each populated assertion selection has a sealed `fact_count` with revision equal to its length, from 1 through 500. [Ticket histories](record-timeline.md) have separate `timeline_count` rows. Other counts stay in `selection` at revision zero, including the mandatory counts for empty subscription and site lists.
 

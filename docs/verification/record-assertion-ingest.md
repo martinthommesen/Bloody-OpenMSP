@@ -4,6 +4,7 @@ Run the [offline trial](../../tests/postgres/assertion_ingest.blood) from the ch
 
 ```sh
 blood test tests/postgres/assertion_ingest.blood --engine native
+blood test tests/postgres/edge_chunks.blood --engine native
 ```
 
 ## Check the source
@@ -29,3 +30,14 @@ A final batch contains a service observation followed by sensor observation 501.
 Use a [separate transaction](../../tests/postgres/assertion_ingest/capacity.blood) to reach the outgoing limit. Start with one edge, refuse 500 more and confirm rollback. Retry with the same key and 499 edges. Check the count, replay and newest-first page against the source.
 
 See the finite checks for [assertion history](record-assertion-history.md), [assertion writes](record-assertion-writes.md), [fact counts](record-fact-counts.md) and [node detail](record-node-detail.md). This trial covers one synthetic company and its provider. Subscriber delivery, concurrent writers and recovery of committed assertions after restart remain outside this trial.
+
+## Compare an edge chunk
+
+The same assertion controls start a [separate transaction](../../tests/postgres/edge_chunks.blood) with one existing observation. Compare 16 calls with v25. The collector uses the west zone and an enabled version-two binding. Give the chunk the largest unsigned 64-bit index.
+
+1. Reject eleven requests before accepting the corrected chunk. Check role, company, zone, omitted and quoted indices, missing binding, wrong binding zone or plane, stale and disabled bindings and a cross-company edge. Require the exact faults and the original sealed records and membership bindings after each attempt.
+2. Submit a service, its relationship to a resource and the resource through aliases. Check three accepted observations, the echoed index, operation, actor, provenance and journal seal. The generation must advance from one to two. Verify the new receipt key at the next ordinal.
+3. Reuse the key with a different zone and no index. Expect 409 before either input check. Replay the original request and read both subject histories. None of these four calls may change the saved image.
+4. Rebuild the company and compare it with v25. Check the provider and transfer progress independently. Close without committing and verify the empty target on a new connection.
+
+The staged trial uses a synthetic principal and a fixed clock. It excludes network authentication, concurrent chunks, commit uncertainty and restart.
