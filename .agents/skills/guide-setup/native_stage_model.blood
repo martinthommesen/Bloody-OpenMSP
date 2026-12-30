@@ -74,18 +74,70 @@ test "model: only an approved x86-64 executable or PIE passes the staging input 
     assert run.space.states_len() == 27 && run.space.generated_edges() == 324
 }
 
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RuntimeStep { Ready, Extra }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RuntimeAnswer { Exact, Empty, Wrong, Mixed, Trailing, MissingLf, InvertedExit, OtherExit, Signal, TimedOut, Unavailable }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RuntimeCase { priv step: RuntimeStep, priv answer: RuntimeAnswer = .Exact }
+
 @derive(Copy,Eq,Show)
-priv enum Probe { Ready, Dirty, Root, LibraryPath, LocalOnly, FailedStart, TimedOut, WrongProgram }
+priv enum Probe { Ready, Dirty, Root, LibraryPath, LocalOnly, FailedStart, TimedOut, WrongProgram, Runtime(RuntimeCase) }
+
+priv fn runtime_reply(step: RuntimeStep,answer: RuntimeAnswer) -> std.sys.Output fails { std.sys.IoError } {
+    let extra = step == .Extra
+    let out = if extra {
+        let fault = "{\"status\":400,\"code\":\"invalid_argument\",\"message\":\"verify-runtime takes no arguments\"}\n"
+        std.sys.Output { status:.Code { code:1 },stdout:"",stderr:fault }
+    } else { std.sys.Output { status:.Code { code:0 },stdout:"{\"ready\":true}\n",stderr:"" } }
+    match answer {
+        .Exact => {}
+        .Empty => { out.stdout = ""; out.stderr = "" }
+        .Wrong => {
+            if extra { out.stderr = out.stderr.replace("400","409") }
+            else { out.stdout = "{\"ready\":false}\n" }
+        }
+        .Mixed => {
+            if extra { out.stdout = "private diagnostic" } else { out.stderr = "private diagnostic" }
+        }
+        .Trailing => {
+            if extra { out.stderr.push("private diagnostic") } else { out.stdout.push("private diagnostic") }
+        }
+        .MissingLf => { out.stdout = out.stdout.trim(); out.stderr = out.stderr.trim() }
+        .InvertedExit => out.status = .Code { code:if extra { 0 } else { 1 } }
+        .OtherExit => out.status = .Code { code:2 }
+        .Signal => out.status = .Signal { number:9 }
+        .TimedOut => out.timed_out = true
+        .Unavailable => fail std.sys.io(.NotFound,"private diagnostic")
+    }
+    out
+}
+
+priv fn staged_reply(probe: Probe,call: u64,args: Vec<str>) -> std.sys.Output fails { std.sys.IoError } {
+    if call == 0 {
+        if args != ["methods","--json"] { fail std.sys.io(.Invalid,"expected registry") }
+        let methods = r#"[{"name":"CreateTenant","write":true,"domain":"directory"},{"name":"UpsertBusinessCalendar","write":true},{"name":"ListBusinessCalendars","write":false}]"#
+        let stdout = if probe == .WrongProgram { "[]" } else { methods }
+        let status: std.sys.Exit = .Code { code:if probe == .FailedStart { 1 } else { 0 } }
+        return std.sys.Output { status,stdout,stderr:"private child diagnostic",timed_out:probe == .TimedOut }
+    }
+    let step = RuntimeStep.at(call-1) ?? fail std.sys.io(.Invalid,"unexpected command")
+    let expected: Vec<str> = if step == .Ready { ["verify-runtime"] } else { ["verify-runtime","extra"] }
+    if args != expected { fail std.sys.io(.Invalid,"unexpected runtime arguments") }
+    let answer = if probe is .Runtime(s) && s.step == step { s.answer } else { RuntimeAnswer.Exact }
+    runtime_reply(step,answer)?
+}
 
 // Keep all child processes synthetic. Directory creation, writes, permissions,
 // link handling and digest verification use real files on Linux.
-priv layer BuildTools(probe: Probe): std.sys.Process needs { std.sys.Process } {
+priv layer BuildTools(probe: Probe,move destination: str,calls: std.sync.Atomic<u64>): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let env = cmd.env ?? fail std.sys.io(.Invalid,cmd.program)
         for item in env {
             if item.starts_with("OPENMSP_") { fail std.sys.io(.Invalid,cmd.program) }
         }
-        let status: std.sys.Exit = .Code { code:0 }
         let stdout = match cmd.program {
             "/usr/bin/id" => if probe == .Root { "0" } else { "1000" }
             "/usr/bin/uname" => "x86_64"
@@ -99,24 +151,76 @@ priv layer BuildTools(probe: Probe): std.sys.Process needs { std.sys.Process } {
                 else if probe == .LocalOnly { "(NEEDED) Shared library: [libssl.so.3]" }
                 else { "(NEEDED) Shared library: [libssl.so.3]\n(NEEDED) Shared library: [libpq.so.5]" }
             _ => {
-                if cmd.program != "${cmd.cwd}/openmsp" || cmd.args != ["methods","--json"] ||
-                    !env.is_empty() || cmd.timeout_ns != 30000000000 {
+                if cmd.program != "$destination/openmsp" || cmd.cwd != destination || !env.is_empty() ||
+                    cmd.timeout_ns != 30000000000 || !(cmd.stdout is .Capture) || !(cmd.stderr is .Capture) {
                     fail std.sys.io(.Invalid,cmd.program)
                 }
-                if probe == .FailedStart { status = .Code { code:1 } }
-                if probe == .WrongProgram { "[]" }
-                else { r#"[{"name":"CreateTenant","write":true,"domain":"directory"},{"name":"UpsertBusinessCalendar","write":true},{"name":"ListBusinessCalendars","write":false}]"# }
+                return staged_reply(probe,calls.fetch_add(1,.Relaxed),cmd.args)?
             }
         }
-        let timed_out = probe == .TimedOut && cmd.program == "${cmd.cwd}/openmsp"
-        std.sys.Output { status,stdout,stderr:"private child diagnostic",timed_out }
+        std.sys.Output { status:.Code { code:0 },stdout,stderr:"private child diagnostic" }
     }
     ..
 }
 
+// The layer borrows the counter through a view for the whole invocation.
+priv fn simulated_stage(paths: StagePaths,pin: str,probe: Probe,calls: std.sync.Atomic<u64>)
+    -> Result<str,Stop> needs { std.sys.Fs,std.sys.Process } {
+    provide { BuildTools(probe,paths.destination.clone(),calls) } { try stage(paths,pin) }
+}
+
 priv fn attempt(root: str,out: str,pin: str,probe: Probe) -> Result<str,Stop> needs { std.sys.Fs,std.sys.Process } {
     let paths = StagePaths { checkout:root.clone(),destination:out.clone(),zones:"$root/zones" }
-    provide { BuildTools(probe) } { try stage(paths,pin) }
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    simulated_stage(paths,pin,probe,calls)
+}
+
+priv fn simulated_smoke(probe: Probe,calls: std.sync.Atomic<u64>) -> Result<(),Stop> needs { std.sys.Process } {
+    provide { BuildTools(probe,"/new release",calls) } { try smoke("/new release") }
+}
+
+priv fn command_sequence(probe: Probe,success: bool,count: u64) -> bool needs { std.sys.Process } {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let result = simulated_smoke(probe,calls)
+    if calls.load(.Relaxed) != count { return false }
+    if success { result.is_ok() } else { result is .Err(.Smoke) }
+}
+
+@derive(Copy)
+priv struct RuntimeModel {}
+
+impl verify.Named<RuntimeAnswer> for RuntimeModel {
+    fn action_name(_m: Self,a: RuntimeAnswer) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RuntimeCase,RuntimeAnswer> for RuntimeModel {
+    fn init(_m: Self,mut out: Vec<RuntimeCase>) {
+        for step in RuntimeStep.values() { out.push(RuntimeCase { step }) }
+    }
+    fn actions(_m: Self,_s: RuntimeCase,mut out: Vec<RuntimeAnswer>) {
+        for answer in RuntimeAnswer.values() { out.push(answer) }
+    }
+    fn step(_m: Self,s: RuntimeCase,a: RuntimeAnswer) -> Option<RuntimeCase> {
+        .Some(RuntimeCase { step:s.step,answer:a })
+    }
+    fn check(_m: Self,s: RuntimeCase,mut errors: Vec<verify.FailureId>) {
+        let success = s.answer == .Exact
+        let count = if success || s.step == .Extra { 3u64 } else { 2 }
+        provide { std.sys.Process.Test } {
+            if !command_sequence(.Runtime(s),success,count) {
+                errors.push(verify.FailureId.invariant("staged runtime commands",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: the staged runtime must report readiness and reject extra input in order" {
+    let spec = verify.spec<RuntimeModel,RuntimeCase,RuntimeAnswer>(RuntimeModel {})
+    let run = spec.try_explore(.{ name:"staged runtime commands",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 22 && run.space.generated_edges() == 242
 }
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
@@ -195,10 +299,10 @@ priv fn verify_paths(root: str,parent: str,pin: str)
 
 test "native staging never replaces an occupied path or issues a failed installation" {
     provide { std.sys.Process.Test } {
-        let ready = provide { BuildTools(.Ready) } { try smoke("/release") }
-        let timed_out = provide { BuildTools(.TimedOut) } { try smoke("/release") }
-        assert ready.is_ok()
-        assert timed_out is .Err(.Smoke)
+        assert command_sequence(.Ready,true,3)
+        assert command_sequence(.FailedStart,false,1)
+        assert command_sequence(.TimedOut,false,1)
+        assert command_sequence(.WrongProgram,false,1)
     }
     if std.os.target() is .Linux {
         provide { std.sys.Host } {
@@ -247,6 +351,17 @@ test "native staging never replaces an occupied path or issues a failed installa
                 verify_paths(root,parent,pin)?
                 assert attempt(root,"$parent/wrong",pin,.WrongProgram) is .Err(.Smoke)
                 assert !std.sys.Fs.exists("$parent/wrong/SHA256SUMS")?
+                let refusals: Vec<RuntimeCase> = [
+                    RuntimeCase { step:.Ready,answer:.TimedOut },
+                    RuntimeCase { step:.Extra,answer:.Wrong }
+                ]
+                for s in refusals {
+                    let partial = "$parent/${std.text.show(s.step)}"
+                    assert attempt(root,partial,pin,.Runtime(s)) is .Err(.Smoke)
+                    assert std.sys.Fs.exists("$partial/openmsp")? && !std.sys.Fs.exists("$partial/SHA256SUMS")?
+                    assert attempt(root,partial,pin,.Ready) is .Err(.Destination)
+                    assert !std.sys.Fs.exists("$partial/SHA256SUMS")?
+                }
                 let installed = "$parent/new release"
                 let .Ok(receipt) = attempt(root,installed,pin,.Ready) else { fail Stop.Smoke }
                 let sums = std.sys.Fs.read_text("$installed/SHA256SUMS")?
