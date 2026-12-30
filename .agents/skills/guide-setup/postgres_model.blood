@@ -1,6 +1,7 @@
 namespace pgcheck
 
 priv const SUCCESS: str = "ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0"
+priv const ROLLBACK_TEST: str = "tests/postgres/rollback_timeout.blood"
 
 test "only an uncached nonempty native selection can qualify a PostgreSQL run" {
     assert passed_tests("$SUCCESS\n") == .Some(2u64)
@@ -55,10 +56,11 @@ test "temporary comparisons run once before fresh installation without timing th
                         assert !env.contains("OPENMSP_TEST_MEASURE=1") && !env.contains("OPENMSP_TEST_CYCLES=1")
                         assert cmd.args == ["test","tests/postgres/live.blood","--engine","native","--show-output"]
                     } else {
-                        assert stage == .Live && !env.contains("OPENMSP_TEST_RECOVERY=$choice")
+                        assert !env.contains("OPENMSP_TEST_RECOVERY=$choice")
+                        assert stage == (if phase == .Reopen && calls == 2 { Stage.Rollback } else { Stage.Live })
                     }
                 }
-                assert calls == (if phase == .Fresh { 2u64 } else { 1u64 })
+                assert calls == (if phase == .Restored { 1u64 } else { 2u64 })
             }
         }
     }
@@ -82,10 +84,46 @@ test "only explicit measurement reaches the fresh native test" {
                 let enabled = phase == .Fresh && stage == .Live
                 let env = cmd.env ?? []
                 assert env.contains("OPENMSP_TEST_MEASURE=1") == enabled
-                assert cmd.args.contains("--show-output") == (stage == .Controls || enabled)
+                assert cmd.args.contains("--show-output") == ((stage is .Controls | .Rollback) || enabled)
             }
         }
     }
+}
+
+test "the rollback timeout runs once between reopened alarm readback and the owner inventory" {
+    provide { std.sys.Env.Test } {
+        for mode in Timing.values() {
+            for stream in [false,true] {
+                if stream && mode != .Off { continue }
+                let t = if stream { stream_trial() } else { trial() }
+                t.measure = mode
+                for phase in Phase.values() {
+                    let stages: Vec<Stage> = []
+                    for stage in Stage.values() {
+                        if needed(phase,stage,t.stream) { stages.push(stage) }
+                    }
+                    let found = 0u64
+                    for i in 0..stages.len() {
+                        let cmd = stage_command(t,phase,stages[i])
+                        if !cmd.args.contains(ROLLBACK_TEST) { continue }
+                        found += 1
+                        assert !stream && phase == .Reopen && i > 0 && i+1 < stages.len()
+                        assert stages[i-1] == .Live && stages[i+1] == .Records
+                        let expected = stage_command(t,phase,.Live)
+                        expected.args = ["test",ROLLBACK_TEST,"--engine","native","--show-output"]
+                        assert cmd == expected
+                    }
+                    assert found == (if !stream && phase == .Reopen { 1u64 } else { 0u64 })
+                }
+            }
+        }
+    }
+}
+
+priv fn rollback_fixture() -> str {
+    let name = "openmsp.a real idle timeout blocks a normal command refusal on the reopened alarm fixture"
+    let one = SUCCESS.replace("=2","=1")
+    "query-v2 test scope=reaching\n$name (depth 0, Direct) native\n  pass cases=1\nPostgreSQL command rollback timeout verified.\n\n$one"
 }
 
 priv fn control_fixture(timed: bool) -> str {
@@ -461,13 +499,20 @@ test "readiness requires the owned postmaster, exact data and socket paths and n
 priv enum Response { Good, Failed, TimedOut, Missing, Wrong }
 
 @derive(Copy,Eq,Hash,Show)
-priv struct Attempt { priv phase: Phase, priv stage: Stage, priv answer: Response, priv measure: Timing }
+priv struct Attempt {
+    priv phase: Phase
+    priv stage: Stage
+    priv answer: Response
+    priv measure: Timing
+    priv stream: bool = false
+}
 
 priv fn expected_stages(phase: Phase,stream: bool = false) -> Vec<Stage> {
     match phase {
         .Fresh if stream => [.Inspect,.Create,.Schema,.Grants,.Client,.Live,.Records]
         .Fresh => [.Inspect,.Create,.Schema,.Grants,.Client,.Controls,.Live,.Records]
-        .Reopen => [.Inspect,.Grants,.Client,.Live,.Records,.Dump]
+        .Reopen if stream => [.Inspect,.Grants,.Client,.Live,.Records,.Dump]
+        .Reopen => [.Inspect,.Grants,.Client,.Live,.Rollback,.Records,.Dump]
         .Restored => [.Inspect,.Create,.Restore,.Grants,.Client,.Live,.Records]
     }
 }
@@ -499,7 +544,7 @@ test "the full custom archive routes through the parents and restores ownership 
 priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Option<str>): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let i = calls.fetch_add(1,.Relaxed)
-        let stage = expected_stages(s.phase).get(i) ?? fail std.sys.io(.Invalid,cmd.program)
+        let stage = expected_stages(s.phase,s.stream).get(i) ?? fail std.sys.io(.Invalid,cmd.program)
         let answer = if stage == s.stage { s.answer } else { Response.Good }
         let env = cmd.env ?? fail std.sys.io(.Invalid,cmd.program)
         let root = if s.phase == .Restored { "/tmp/new" } else { "/tmp/test" }
@@ -508,7 +553,7 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
         let libs = if target_tools { "/target/lib:/build/lib" } else { "/build/lib" }
         assert cmd.timeout_ns > 0
         assert env.contains("LD_LIBRARY_PATH=$libs")
-        let native = stage is .Controls | .Live
+        let native = stage is .Controls | .Live | .Rollback
         assert env.contains("BLOOD_CACHE_DIR=/private/build") == native
         assert env.contains("BLOOD_PKG_CACHE=/private/packages") == native
         assert env.contains("OPENMSP_TEST_MEASURE=1") == (measuring && s.measure == .Paired)
@@ -526,8 +571,9 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
             let controls = if s.measure == .Off { "controls" } else { "timing-controls" }
             assert env.contains("OPENMSP_TEST_RECOVERY=$controls") == (stage == .Controls)
             assert settings == (if stage == .Controls || s.phase != .Fresh || measuring { 3u64 } else { 2u64 })
-            let args: Vec<str> = ["test","tests/postgres/live.blood","--engine","native"]
-            if measuring || stage == .Controls { args.push("--show-output") }
+            let selection = if stage == .Rollback { ROLLBACK_TEST } else { "tests/postgres/live.blood" }
+            let args: Vec<str> = ["test",selection,"--engine","native"]
+            if measuring || (stage is .Controls | .Rollback) { args.push("--show-output") }
             assert cmd.args == args
             assert env.contains("OPENMSP_TEST_SOCKET=$root") && env.contains("OPENMSP_TEST_USER=qa-user")
             assert env.contains("BLOOD_NO_VERDICT_CACHE=1") && env.contains("BLOOD_TOOLCHAIN_AUTO=0")
@@ -578,12 +624,14 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
             .Live if measuring => measured_fixture()
             .Live if s.measure != .Off => SUCCESS.replace("=2","=1")
             .Live => SUCCESS
+            .Rollback => rollback_fixture()
             .Records => "$root/data|peer:qa-user|qa-user|qualification|23|5|50|4|0,1,2,3,4|$FIRST_TRANSFER"
         }
         if stage == s.stage && replacement is .Some(reply) { good = reply.clone() }
         let stdout = match answer {
             .Missing => ""
             .Wrong if stage == .Controls => control_fixture(s.measure == .Off)
+            .Wrong if stage == .Rollback => good.replace("verified.","pending.")
             .Wrong if stage == .Grants => good.replace(",records.sealed.UPDATE","")
             .Wrong if stage == .Records && s.phase != .Fresh => good.replace("|23|","|24|")
             .Wrong => "wrong"
@@ -593,6 +641,47 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
         std.sys.Output { status,stdout,stderr:"",timed_out:answer == .TimedOut }
     }
     ..
+}
+
+priv fn rollback_observed(raw: str,accepted: bool,calls: std.sync.Atomic<u64>) -> bool needs { std.sys.Process,std.sys.Env } {
+    let attempt = Attempt { phase:.Reopen,stage:.Rollback,answer:.Good,measure:.Off }
+    let original = Counts { tests:2,records:23,replies:5,members:50,completion:FIRST_TRANSFER }
+    let progress = Progress { baseline:.Some(original.clone()) }
+    let result: Result<u64,Stage> = provide { FakePostgres(attempt,calls,.Some(raw.clone())) } {
+        try qualification(trial(),.Reopen,mut progress)
+    }
+    if progress.stream.is_some() || progress.baseline != .Some(original) || !progress.report.is_empty() { return false }
+    if accepted { return result is .Ok(2) && calls.load(.Relaxed) == 7 }
+    result is .Err(.Rollback) && calls.load(.Relaxed) == 5
+}
+
+priv fn checked_rollback(raw: str,accepted: bool) -> bool {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.sys.Process.Test,std.sys.Env.Test } {
+        std.sys.Env.Test.set("LD_LIBRARY_PATH","/build/lib")
+        std.sys.Env.Test.set("LIBRARY_PATH","/build/lib")
+        std.sys.Env.Test.set("BLOOD_CACHE_DIR","/private/build")
+        std.sys.Env.Test.set("BLOOD_PKG_CACHE","/private/packages")
+        rollback_observed(raw,accepted,calls)
+    }
+}
+
+test "reopen needs the direct rollback marker and one uncached pass before inventory or dump" {
+    let raw = rollback_fixture()
+    let one = SUCCESS.replace("=2","=1")
+    assert checked_rollback(raw,true) && checked_rollback("$raw\n",true)
+    for bad in ["",one,control_fixture(false),control_fixture(true),measured_fixture(),
+        raw.replace(one,SUCCESS),raw.replace("scope=reaching","scope=local"),
+        raw.replace("listed=0","listed=1"),raw.replace("picked=1","picked=2"),
+        raw.replace("openmsp.","other."),raw.replace("idle timeout","other test"),raw.replace("depth 0","depth 1"),
+        raw.replace("Direct","TransitiveDef"),raw.replace("native","vm"),raw.replace("cases=1","cases=2"),
+        raw.replace("PostgreSQL command rollback timeout verified.",""),raw.replace("verified.","pending."),
+        raw.replace("executed=1","executed=0"),raw.replace("passed=1","passed=0"),raw.replace("failed=0","failed=1"),
+        raw.replace("skipped=0","skipped=1"),raw.replace("refused=0","refused=1"),"$raw cached=1",
+        "$raw\n$raw","\n$raw","$raw\n\n","$raw ","$raw\nprivate diagnostic"] {
+        assert bad != raw && checked_rollback(bad,false)
+    }
 }
 
 priv fn observed(s: Attempt,calls: std.sync.Atomic<u64>) -> bool needs { std.sys.Process, std.sys.Env } {
@@ -654,7 +743,9 @@ impl verify.Model<Attempt,Response> for Qualification {
         for reply in Response.values() { out.push(reply) }
     }
     fn step(_m: Self,s: Attempt,a: Response) -> Option<Attempt> {
-        .Some(Attempt {phase:s.phase,stage:s.stage,answer:a,measure:s.measure})
+        let next = s
+        next.answer = a
+        .Some(next)
     }
     fn check(m: Self,s: Attempt,mut failures: Vec<verify.FailureId>) {
         if !m.passed.contains(s) {
@@ -697,7 +788,7 @@ test "model: fresh, reopened and restored comparisons require all stages and con
     let spec = verify.spec<Qualification,Attempt,Response>(Qualification {passed})
     let run = spec.try_explore(.{name:"PostgresQualification",deadlock:true})
     run.verdict.assert_proved()
-    assert run.space.states_len() == 315 && run.space.generated_edges() == 1575
+    assert run.space.states_len() == 330 && run.space.generated_edges() == 1650
 }
 
 priv layer FreshCluster: std.sys.Process needs { std.sys.Process } {
