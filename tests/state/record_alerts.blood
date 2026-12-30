@@ -1,0 +1,115 @@
+namespace openmsp
+
+priv struct RecordAlertModel { priv source: Tx }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordAlertAccess { Current, LastSecond, Expired, Unassigned }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordAlertCase {
+    priv access: RecordAlertAccess = .Current
+    priv archive: bool = false
+    priv later: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordAlertStep { Access(RecordAlertAccess), Tab, Page }
+
+// Keep ten seconds on the approved shift and five on the ticket lease.
+// Every observation starts from the same company snapshot.
+priv fn record_alert_model() -> RecordAlertModel fails { Fault } {
+    let t = adjacent_shifts(.SelfServiceTicketVerified)?
+    let q = support_request(mut t)?
+    q.number("duration_seconds",5)
+    let lease = commit_test(mut t,.RequestJitElevation,q)?
+    if lease.time("expires_at")? != t.now+5 { fail conflict("expected a five-second lease") }
+    t.who = fixture().who
+    let _ = commit_test(mut t,.IngestAlarm,disk_issue("sid:raised","active"))?
+    let issue = disk_issue("sid:updated","repeat")
+    let _ = commit_test(mut t,.IngestAlarm,issue)?
+    let updated = commit_test(mut t,.IngestAlarm,issue)?.child("alarm")
+    if updated.text("alarm_state") != "UPDATED" { fail conflict("expected an updated alarm") }
+    let closed = disk_issue("sid:cleared","past")
+    let _ = commit_test(mut t,.IngestAlarm,closed)?
+    closed.set("alarm_state","CLEARED")
+    let _ = commit_test(mut t,.IngestAlarm,closed)?
+    t.who = assigned_responder()
+    RecordAlertModel { source:t }
+}
+
+// Use the real selection and application rules on a full snapshot.
+// Only the live comparison exercises indexed membership and SQL.
+priv layer ModelAlertQueries(source: Tx,s: RecordAlertCase): WorkspaceQueries {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let q = record_alert_query(tenant,method,input)?
+        let page = field("page_size",25u64)
+        page.number("offset",if s.later { 25u64 } else { 0u64 })
+        let expected = field("tenant_id","acme")
+        expected.put("page",page)
+        if s.archive { expected.put<Vec<str>>("states",["CLEARED"]) }
+        else { expected.put<Vec<str>>("states",["RAISED","UPDATED"]) }
+        let scope = try record_command_scope(source.who,method,q)
+        if method != .ListAlarms || q.ordered() != expected.ordered() ||
+            !(scope is .Ok(id) && id == source.tenant) { fail conflict("unexpected alert query") }
+        let t = source.clone()
+        t.op = method
+        let result = try execute(mut t,q)
+        if std.json.encode(t.data) != std.json.encode(source.data) ||
+            std.json.encode(t.directory) != std.json.encode(source.directory) { fail conflict("alert read changed state") }
+        result?
+    }
+}
+
+priv fn record_alert_observation(m: RecordAlertModel,s: RecordAlertCase) -> bool fails { Fault } {
+    let t = m.source.clone()
+    match s.access {
+        .Current => {}
+        .LastSecond => t.now += 4
+        .Expired => t.now += 5
+        .Unassigned => t.who = assigned_responder("other")
+    }
+    if s.access != .Unassigned { let _ = checked_assignment(t,t.who.actor)? }
+    let c = record_alert_context(t.who,"acme",s.archive,if s.later { 25u64 } else { 0u64 },t.now)?
+    let result = provide { ModelAlertQueries(t,s) } { try alert_page(c) }
+    if s.access is .Expired | .Unassigned { return record_alert_denied(result) }
+    let .Ok(view) = result else { return false }
+    let body = view.into_str()
+    if !s.later { return !body.contains("First page") && alert_states_match(body,s.archive) }
+    let count = if s.archive { "1 item" } else { "2 items" }
+    body.contains(count) && body.contains("First page") && !body.contains("sid:cleared") &&
+        !body.contains("sid:raised") && !body.contains("sid:updated")
+}
+
+impl verify.Named<RecordAlertStep> for RecordAlertModel {
+    fn action_name(_m: Self,a: RecordAlertStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordAlertCase,RecordAlertStep> for RecordAlertModel {
+    fn init(_m: Self,mut out: Vec<RecordAlertCase>) { out.push(RecordAlertCase {}) }
+    fn actions(_m: Self,_s: RecordAlertCase,mut out: Vec<RecordAlertStep>) {
+        for value in RecordAlertAccess.values() { out.push(.Access(value)) }
+        out.push(.Tab)
+        out.push(.Page)
+    }
+    fn step(_m: Self,s: RecordAlertCase,a: RecordAlertStep) -> Option<RecordAlertCase> {
+        let next = s
+        match a {
+            .Access(value) => next.access = value
+            .Tab => next.archive = !s.archive
+            .Page => next.later = !s.later
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordAlertCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_alert_observation(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("Alerts query",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: Alerts uses the selected company and current authority on both tabs and retries" {
+    let spec = verify.spec<RecordAlertModel,RecordAlertCase,RecordAlertStep>(record_alert_model()?)
+    let run = spec.try_explore(.{name:"Alerts query",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}

@@ -1,0 +1,107 @@
+namespace openmsp
+
+// A fresh connection cannot see the uncommitted fixture. Borrow the
+// staging session only for the component's actual ListAlarms request.
+priv layer StagedAlertQueries(session: std.sync.Mutex<openmsp.postgres.Session>,secret: str,who: Principal): WorkspaceQueries
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let q = record_alert_query(tenant,method,input)?
+        let answer = std.sync.Mutex.with<openmsp.postgres.Session,Result<Doc,Fault>>(session,|mut db: openmsp.postgres.Session| {
+            try {
+                process_record_command(mut db,secret,tenant,who,method,q) catch {
+                    Fault { status,code,message } => fail Fault { status,code,message }
+                    openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+                    openmsp.postgres.Error.Conflict => fail record_problem(.Conflict)
+                    openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+                }
+            }
+        })
+        answer?
+    }
+}
+
+priv fn compare_staged_alerts(session: std.sync.Mutex<openmsp.postgres.Session>,s: Server)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let clock = std.sys.Clock.wall().ns
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        // The approval ends one hour after fixture setup.
+        std.sim.ClockCtrl.set_wall_base(clock+3599000000000)
+        for expired in [false,true] {
+            if expired { std.sim.ClockCtrl.advance(1000000000) }
+            for archive in [false,true] {
+                let c = record_alert_context(assigned_responder(),"acme",archive,0,wall_seconds())?
+                let local = provide { SessionQueries(s,c.person) } { try alert_page(c) }
+                let records = provide { StagedAlertQueries(session,s.secret,c.person) } { try alert_page(c) }
+                let check = if expired { AlertPageCheck.Denied } else { AlertPageCheck.Populated(archive) }
+                check_alert_pages(move local,move records,check)?
+            }
+        }
+    }
+    assert std.sys.Clock.wall().ns == clock
+}
+
+priv fn alert_trial_contents(mut db: openmsp.postgres.Session,secret: str)
+    -> str needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let directory = owner_contents(mut db,secret,"_provider")?
+    let company = owner_contents(mut db,secret,"acme")?
+    digest(encode_parts([directory,company]))
+}
+
+priv fn stage_alert_states(mut db: openmsp.postgres.Session,s: Server,pin: str)
+    -> str needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let source = open_verified_source(s.path,s.secret,pin)?
+    defer close_verified_source(move source)
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    if plan != .Install { fail conflict("expected an empty alert target") }
+    assert transfer_source(mut db,mut source,plan)? == 2
+    alert_trial_contents(mut db,s.secret)?
+}
+
+priv fn expect_no_alert_transfer(config: openmsp.postgres.Config,secret: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    let empty = read_transfer(mut db,secret)?.is_none() && trial_progress_rows(mut db)?.is_empty()
+    assert empty
+    for owner in ["_provider","acme"] {
+        selected_company(mut db,secret,owner)?
+        let _ = resume_contents(mut db,record_scope(secret,owner),owner,false)?
+    }
+    openmsp.postgres.commit(mut db)?
+}
+
+// Extract the linear session even when a page fails. Closing rolls back
+// both owners, including the transfer header and completion evidence.
+priv fn rollback_alert_states(config: openmsp.postgres.Config,s: Server,pin: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    let before = stage_alert_states(mut db,s,pin) catch {
+        e => {
+            openmsp.postgres.close(move db)?
+            fail e
+        }
+    }
+    let session = std.sync.Mutex.new<openmsp.postgres.Session>(move db)
+    let pages = try compare_staged_alerts(session,s)
+    let staged = std.sync.Mutex.into_inner(move session)
+    defer openmsp.postgres.close(move staged)?
+    pages?
+    let unchanged = alert_trial_contents(mut staged,s.secret)? == before
+    assert unchanged
+    expect_no_alert_transfer(config,s.secret)?
+}
+
+priv fn compare_record_alert_states(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = transport_fixture(path)?
+    seed_alert_states(s)?
+    approve_record_shift(s)?
+    let before = inspect_store(s.path,s.secret,"")?
+    rollback_alert_states(config,s,before.snapshot_id)?
+    expect_no_alert_transfer(config,s.secret)?
+    let _ = inspect_store(s.path,s.secret,before.snapshot_id)?
+}

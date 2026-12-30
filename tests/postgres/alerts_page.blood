@@ -1,0 +1,133 @@
+namespace openmsp
+
+priv fn seed_alert_states(s: Server) needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault } {
+    let first = test_owner(s,.IngestAlarm,disk_issue("sid:raised","new"))?.child("alarm")
+    assert first.text("alarm_state") == "RAISED"
+    let issue = disk_issue("sid:updated","repeat")
+    let prior = test_owner(s,.IngestAlarm,issue)?.child("alarm")
+    let updated = test_owner(s,.IngestAlarm,issue)?.child("alarm")
+    assert updated.text("alarm_state") == "UPDATED"
+    let same = prior.require("id")? == updated.require("id")? && updated.read<u64>("version")? == 2
+    assert same
+    let last = test_owner(s,.IngestAlarm,disk_issue("sid:cleared","done"))?.child("alarm")
+    let clear = field("alarm_id",last.require("id")?)
+    clear.number("expected_version",last.read<u64>("version")?)
+    let archived = test_owner(s,.ClearAlarm,clear)?.child("alarm")
+    assert archived.text("alarm_state") == "CLEARED"
+}
+
+priv fn alert_states_match(body: str,archive: bool) -> bool {
+    if archive {
+        return body.contains("1 item") && body.contains("sid:cleared") &&
+            !body.contains("sid:raised") && !body.contains("sid:updated")
+    }
+    body.contains("2 items") && body.contains("sid:raised") &&
+        body.contains("sid:updated") && !body.contains("sid:cleared")
+}
+
+test "the Alerts component separates raised and updated alarms from cleared alarms" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/alerts/reader.db")?
+        seed_alert_states(s)?
+        let who = Principal { actor:"watch",tenant:"acme",role:.Operator }
+        let before = inspect_store(s.path,s.secret,"")?
+        provide { SessionQueries(s,who) } {
+            let active = record_alert_context(who,"acme",false,0,wall_seconds())?
+            let cleared = record_alert_context(who,"acme",true,0,wall_seconds())?
+            let first = alert_page(active)?.into_str()
+            let second = alert_page(cleared)?.into_str()
+            let current = alert_states_match(first,false)
+            let archive = alert_states_match(second,true)
+            assert current && archive
+        }
+        let _ = inspect_store(s.path,s.secret,before.snapshot_id)?
+    }
+}
+
+test "the record Alerts exercise accepts only the public tenant alarm list" {
+    let method = operation("ListAlarms")?
+    let route = method.route()
+    assert route.domain == .Alarm && route.access == .Operations && route.scope == .Tenant && route.retry == .ReadOnly
+    let input = field("tenant_id","west")
+    let q = record_alert_query("acme",method,input)?
+    let selected = q.text("tenant_id") == "acme" && input.text("tenant_id") == "west" &&
+        record_command_scope(assigned_responder(),method,q)? == "acme"
+    assert selected
+    assert (try record_command_scope(west_responder(),method,q)) is .Err(e) && e.status == 403
+    let detail = try record_alert_query("acme",.GetAlarm,input)
+    let change = try record_alert_query("acme",.AcknowledgeAlarm,input)
+    assert detail is .Err(e) && e.status == 400 && e.message == "expected the alert list"
+    assert change is .Err(e) && e.status == 400 && e.message == "Read-only method required."
+    assert !record_alert_denied(.Err(record_problem(.Failed)))
+}
+
+priv fn record_alert_context(who: Principal,company: str,archive: bool,offset: u64,now: u64)
+    -> ViewContext fails { Fault } {
+    let screen = choose_screen("alerts",who)?
+    if screen != .Alerts { fail conflict("expected the Alerts screen") }
+    let tab = if archive { "&tab=cleared" } else { "" }
+    let query = query_params("tenant=$company$tab&offset=$offset")?
+    let tenant = workspace_scope(who,query,screen)?
+    ViewContext { person:who.clone(),tenant,organization:company.clone(),page:screen,
+        query,now,csrf:"form",action_key:"key" }
+}
+
+priv fn record_alert_query(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+    let q = page_query(tenant,method,input)?
+    if method != .ListAlarms { fail invalid("expected the alert list") }
+    q
+}
+
+// Only the component runs here. The enclosing screen needs a separate
+// directory command to load its organization.
+priv layer RecordAlertQueries(config: openmsp.postgres.Config,secret: str,who: Principal): WorkspaceQueries
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    fn get(tenant: str,method: Operation,input: Doc) -> Doc fails { Fault } {
+        let q = record_alert_query(tenant,method,input)?
+        run_record_command(config,secret,who,method,q)?
+    }
+}
+
+priv fn record_alert_denied(result: Result<html.Html,Fault>) -> bool {
+    result is .Err(e) && e.status == 403 && e.code == "permission_denied" && e.message == "access denied"
+}
+
+priv enum AlertPageCheck { Active(Doc), Empty, Cleared, Later, Denied, Populated(bool) }
+
+priv fn compare_record_alerts(stores: AlarmSessions,who: Principal,company: str,check: AlertPageCheck)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault } {
+    let offset = if check is .Later { 25u64 } else { 0u64 }
+    let archive = check is .Cleared
+    let c = record_alert_context(who,company,archive,offset,wall_seconds())?
+    let local = provide { SessionQueries(stores.local,c.person) } { try alert_page(c) }
+    let records = provide { RecordAlertQueries(stores.config,stores.local.secret,c.person) } { try alert_page(c) }
+    check_alert_pages(move local,move records,check)?
+}
+
+priv fn check_alert_pages(move local: Result<html.Html,Fault>,move records: Result<html.Html,Fault>,check: AlertPageCheck)
+    needs { std.test.Asserts } fails { Fault } {
+    if check is .Denied {
+        let rejected = record_alert_denied(local) && record_alert_denied(records)
+        assert rejected
+        return
+    }
+    let .Ok(original) = local else { fail conflict("expected the local Alerts component") }
+    let .Ok(projected) = records else { fail conflict("expected the record Alerts component") }
+    // Report only the outcome of each check. Both renderings contain private form values.
+    let body = projected.into_str()
+    let same = original.into_str() == body
+    assert same
+    let matches = match check {
+        .Active(row) => body.contains("3 items") && body.contains("sid:array") && body.contains("sid:remote") &&
+            body.contains(row.require("id")?) && body.contains(row.require("work_item_id")?)
+        .Empty => body.contains("0 items") && body.contains("No active alerts")
+        .Cleared => body.contains("0 items") && body.contains("No cleared alerts")
+        .Later => body.contains("3 items") && body.contains("First page") && !body.contains("sid:array")
+        .Populated(archive) => alert_states_match(body,archive)
+        .Denied => false
+    }
+    assert matches
+}

@@ -19,3 +19,23 @@ The live check requires `SELECT` and `INSERT` on both tables. It rejects any `UP
 Acme starts with 51 memberships. Three alarms belong to 16 selections each. An active subscription and two ticket display keys account for the rest. West has one ticket display key and the provider has no members. Each of the three tickets also has three [empty timeline counts](record-timeline.md) in `work.records`. The first note adds memberships only for readers who can see it. The test adds one synthetic subscription and one membership to each of West and the provider, repeats every selected read, then rolls back. A fresh connection must see the original counts.
 
 The [scope model](../../tests/state/record_scope.blood) checks the comparison used by the live test over five selections and all 16 subsets of four owners independently for records and members. It requires an exhaustive `Proved` result with 1,280 states and 16,640 generated edges. Separate examples reject incorrect counts, repeated or unknown owners and malformed groups. The model excludes SQL execution. The live check covers read visibility under the adapter's settings. It does not establish application authorization or isolation from a caller allowed to choose arbitrary database settings.
+
+## Compare the Alerts component
+
+The fresh alarm run also renders the [Alerts list](../../workspace/components/operations.blood) with the same principal, clock, company, tab and page on each store. The [test reader](../../tests/postgres/alerts_page.blood) accepts only `ListAlarms`. It reuses the workspace's [read check and company selection](../../workspace/commands.blood). The surrounding screen needs `GetTenant` for its organization header, so this comparison ends at the component. It never submits a form or changes the active store.
+
+The [live comparison](../../tests/postgres/access.blood) requires identical markup on success and the same access denial on rejection. Check all eight attempts.
+
+- Acme’s assigned operator sees three active alarms, an empty cleared tab and a way back from an offset beyond the end. Selecting West fails.
+- West’s own operator sees an empty active list at the last second of the ticket lease. At expiry the same request fails.
+- Acme’s provider operator loses access at shift end. Restoring the initial test clock restores the original list.
+
+Require unchanged v25 evidence and the same database records and memberships for every owner. Keep the rendered markup private. It includes form values.
+
+Run the offline checks with the [pinned toolchain](../toolchain.md) from the checkout root.
+
+```sh
+blood test tests/postgres/alerts_page.blood tests/state/record_alerts.blood --engine native
+```
+
+The [model](../../tests/state/record_alerts.blood) requires an exhaustive `Proved` result for **16 states and 96 transitions**. It combines four access conditions, two tabs and two offsets. It checks the selected company, 25-row request, state filters, rendered items or refusal and unchanged company and directory. The local controls populate both tabs. The model excludes SQL, the page header, browser sessions and actions.
