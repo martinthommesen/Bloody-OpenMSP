@@ -25,7 +25,7 @@ Run the command from the checkout root in Bash or PowerShell. It checks, tests a
 
 Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts](docs/workspace.md#compare-two-companies). See a branch stay connected on backup radio and a cold store open a case when the temperature rises. The accounts share a disposable workspace that resets on restart. Stop the demo with Ctrl+C.
 
-[Find a runbook or prepare a service request](docs/knowledge.md) from a question. Search results in **Knowledge** show article excerpts. **Get help** also shows the version of each article it cites.
+[Find a runbook or prepare a service request](docs/knowledge.md) from a question. **Knowledge** search, **Get help** and **Related reading** show the revision they cite. If the article has changed, review the latest instructions before acting.
 
 [Rehearse an incident queue migration](docs/incident-queue.md) with a synthetic export. Check one company's mappings, missing records and file coverage without creating tickets or starting a worker.
 
