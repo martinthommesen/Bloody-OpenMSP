@@ -5,6 +5,7 @@
 ```sh
 blood test tests/postgres/node_detail.blood
 blood test tests/state/record_node_detail.blood --engine native
+blood test tests/postgres/subject_inputs.blood tests/state/record_subject_inputs.blood --engine native
 ```
 
 ## What the record adapter reads
@@ -14,6 +15,19 @@ After authorization, the [loader](../../adapters/database/postgres/node_detail.b
 Each selection has at most 500 rows. An empty selection has no count. When a subject receives its first node observation, the [writer](record-fact-counts.md) must add the count and the member together. A stored zero, a larger count, a repeated row or a misplaced member causes a 409 conflict. Discard that transaction. Do not truncate history to fit the qualification limit. An absent current node returns 404.
 
 The [stored node reader](../../adapters/database/postgres/membership.blood) runs first. The [assertion reader](../../adapters/database/postgres/assertion_members.blood) checks the [complete selection](record-fact-counts.md#check-a-complete-selection) before opening any observation. Both paths verify position and identity and read sealed values over 16 KiB individually in the same snapshot. The limits on a query and on rows per selection do not bound peak memory to the size of one page.
+
+## Check alias and count lookup
+
+After authorization, `GetNode` and [ListNodeAssertions](record-assertion-history.md) use [one query](../../adapters/database/postgres/subject_inputs.blood) to check the literal name. A leading `~` remains part of a command's subject. [Published inventory detail](record-inventory-detail.md) retains its own selector rules.
+
+- If an alias exists, authenticate that record and read the resolved subject's counts separately. A corrupt or misplaced alias must fail. Counts for the alias spelling cannot supply the result.
+- Otherwise, return two count slots in order. For `GetNode` they cover stored nodes and node observations. For history they cover node observations and outgoing observations. Open each count only when its selection is due. A failure while reading the first count, membership or record must take precedence over a malformed second count. History checks journal order after both reads.
+
+The response has three text fields per row. An alias can use the full 4 MiB field limit. A direct count has an empty revision and payload only when absent. A revision with no payload requires a point lookup of a count over 16 KiB in the same snapshot. Check the revision again before opening it. An absent assertion count still requires the complete prefix check.
+
+Require exhaustive `Proved` for [SubjectInputs](../../tests/state/record_subject_inputs.blood) with **40 states and 880 transitions**. Cross both commands with twenty cases. Four cover aliases, four cover present or absent counts and three select large counts. The other nine exercise swapped seals, another tenant, changed revision or family, missing or duplicate slots, row width, an absent revision and competing errors. Each step selects either command or any case. Check the resolved subject, count decisions, exact failure and a corrected retry after refusal. This model excludes arbitrary data, SQL execution, transaction cleanup, concurrent writes and timing.
+
+The [native controls](../../tests/postgres/subject_inputs.blood) check literal and aliased names, empty history and missing, stale or misplaced large counts. In the [live node fixture](../../tests/postgres/node_detail.blood), both commands must follow a real alias despite an invalid count for its spelling. A foreign-owner alias must fail. An oversized first count with a missing member must expose the membership error ahead of an invalid second count. Verify unchanged records and memberships after each refusal and discard the transaction.
 
 ## What the checks establish
 

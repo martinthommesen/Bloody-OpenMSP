@@ -6,6 +6,8 @@ Run [ListNodeAssertions](../reference/context.md#listnodeassertions) against a f
 
 The [read path](../../adapters/database/postgres/assertion_history.blood) checks the company and current access before resolving the trimmed subject or its alias. It retrieves up to 500 node observations and 500 outgoing observations. The [two counts](record-fact-counts.md) include superseded reports, future observations and retirements. Use a fresh target when the record format changes.
 
+Run the shared [alias and count checks](record-node-detail.md#check-alias-and-count-lookup). A direct subject returns both count slots together. Finish the node observation read before opening the outgoing count. Even an absent count requires checking for unexpected members.
+
 The [source check](../../adapters/database/postgres/assertion_order.blood) requires each version-one observation to point to its own journal change. Positions must increase in source order. Gaps for other collections are valid. A swap between a node and an edge can preserve both individual selections while changing the result, so check the complete order during import and readback.
 
 At query time, reject an invalid selection, a repeated ID or a journal position that repeats, decreases within a selection or exceeds the company checkpoint. Merge the two streams in increasing position order. The [domain handler](../../domains/topology.blood) selects the exact subject, reverses the rows once and applies the caller’s page. An unknown subject returns an empty page. Discard the private transaction on error.

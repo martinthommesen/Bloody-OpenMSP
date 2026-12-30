@@ -1,0 +1,119 @@
+namespace openmsp
+
+test "a command treats a leading tilde as a literal subject and still follows a real alias" {
+    let t = trial_tx()
+    let literal = "~${digest("sensor")}"
+    let mapping = field("alias_uri","~room/π")
+    mapping.set("canonical_sid_uri",literal)
+    let _ = commit_test(mut t,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[mapping]))?
+    let node = evidence_node(literal,"RESOURCE")
+    let sensor = evidence_node("sensor","RESOURCE")
+    record_incident_context(mut t,[node.clone(),sensor.clone(),evidence_edge(node,"DEPENDS_ON",sensor)])?
+    let before = std.json.encode(t.data)
+    let direct = selected_node_read(t,field("sid_uri",literal))?
+    let alias = selected_node_read(t,field("sid_uri"," ~room/π "))?
+    assert direct.child("node").require("sid_uri")? == literal && alias.ordered() == direct.ordered()
+    let history = selected_assertion_read(t,observation_page(literal,2))?
+    assert history.items("assertions").len() == 2 &&
+        history.ordered() == selected_assertion_read(t,observation_page(" ~room/π ",2))?.ordered()
+    let empty = selected_assertion_read(t,observation_page("~missing",1))?
+    assert empty.items("assertions").is_empty() && empty.child("page").read<u64>("total_count")? == 0
+    assert std.json.encode(t.data) == before
+}
+
+priv fn subject_test_index(family: str,key: str) -> RecordLocation {
+    record_location(STORE_TEST_KEY,"acme",member_count_key(family,detail_selection(family,key)))
+}
+
+// Run only inside the existing disposable, rollback-only node transaction.
+priv fn compare_subject_inputs(mut db: openmsp.postgres.Session,client: Principal,reads: Vec<ServiceRead>)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    // The literal alias key has a bad count. Both commands must
+    // follow the alias before looking up the subject's selections.
+    let shadow = subject_test_index("assertion",digest(SERVICE_LABEL))
+    store_record(mut db,STORE_TEST_KEY,"acme",shadow,1,2u64)?
+    let rejected = try {
+        let _ = sealed_member_count(mut db,STORE_TEST_KEY,"acme",shadow)?
+        false
+    } catch {
+        Fault { status,message,.. } => status == 409 && message == "invalid selection length"
+        _ => ?
+    }
+    assert rejected
+    let image = assertion_trial_image(mut db)?
+    let matched = 0u64
+    for read in reads {
+        let column = if read.op == .GetNode { "sid_uri" } else { "subject_uri" }
+        if read.input.text(column).trim() == SERVICE_LABEL && read.answer.is_ok() {
+            compare_observation_call(mut db,read)?
+            matched += 1
+        }
+    }
+    assert matched == 2 && image == assertion_trial_image(mut db)?
+
+    let stale = field("tenant_id","west")
+    stale.set("id","sid:other-owner")
+    stale.set("canonical_sid_uri",RECORD_SERVICE)
+    stale.number("version",1)
+    let key = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"alias",id:"sid:other-owner" })
+    store_record(mut db,STORE_TEST_KEY,"acme",key,1,stale)?
+    let message = "record does not match its address"
+    expect_assertion_read_failure(mut db,client,.GetNode,field("sid_uri","sid:other-owner"),message)?
+    expect_assertion_read_failure(mut db,client,.ListNodeAssertions,observation_page("sid:other-owner",1),message)?
+
+    // JSON whitespace makes a valid seal larger than the inline budget.
+    // Its missing member must win over the second count's bad revision.
+    for history in [false,true] {
+        let id = if history { "sid:no-observation" } else { "sid:no-node" }
+        let family = if history { "assertion" } else { "node" }
+        let first = subject_test_index(family,digest(id))
+        let revision = if history { 1u64 } else { 0u64 }
+        let record = prepare_record(STORE_TEST_KEY,"acme",first,revision,1u64)?
+        record.sealed.push(std.text.repeat(" ",16384))
+        assert open_member_count(STORE_TEST_KEY,"acme",first,read_sealed("$revision",record.sealed)?)? == 1
+        store_prepared_record(mut db,move record,.None)?
+        let second = subject_test_index("assertion",record_assertion_key(id,history))
+        store_record(mut db,STORE_TEST_KEY,"acme",second,1,2u64)?
+        if history {
+            expect_assertion_read_failure(mut db,client,.ListNodeAssertions,observation_page(id,1),"inconsistent fact count")?
+        } else {
+            expect_assertion_read_failure(mut db,client,.GetNode,field("sid_uri",id),"incomplete record page")?
+        }
+    }
+}
+
+priv fn subject_test_counts(kind: SubjectRead) -> Vec<Vec<str>> fails { Fault } {
+    let bucket = digest("rack")
+    let history = kind == .History
+    let first = subject_test_index(if history { "assertion" } else { "node" },bucket)
+    let second = subject_test_index("assertion",if history { encode_parts(["outgoing",bucket.clone()]) } else { bucket.clone() })
+    let revision = if history { 1u64 } else { 0u64 }
+    let a = encrypt(STORE_TEST_KEY,"acme",record_binding(first,revision),1u64,[1u8;44])?
+    let b = encrypt(STORE_TEST_KEY,"acme",record_binding(second,2),2u64,[2u8;44])?
+    [["1","$revision",std.json.encode(a)],["2","2",std.json.encode(b)]]
+}
+
+test "a deferred subject count requires the same revision and a present authenticated value" {
+    let t = trial_tx()
+    for kind in SubjectRead.values() {
+        let rows = subject_test_counts(kind)?
+        let first = read_sealed(rows[0][1],rows[0][2])?
+        let direct = subject_inputs(t,"rack",kind)
+        let alias = record_location(t.secret,t.tenant,RecordKey { family:"alias",id:"rack" })
+        rows[0][2] = ""
+        let (subject,inputs) = resolve_subject_inputs(mut t,"rack",kind,alias,move direct,rows)?
+        assert subject == "rack"
+        let .Large(expected) = subject_count_read(t,inputs.first)? else { fail missing("large count") }
+        let index = inputs.first.index
+        let absent = try large_subject_count(t,index,expected,.None)
+        assert absent is .Err(e) && e.status == 409 && e.message == "missing referenced record"
+        let changed = try large_subject_count(t,index,"3",.Some(first.clone()))
+        assert changed is .Err(e) && e.status == 409 && e.message == "unexpected record revision"
+        let other = try large_subject_count(t,inputs.second.index,expected,.Some(first.clone()))
+        assert other is .Err(e) && e.status == 409
+        assert large_subject_count(t,index,expected,.Some(first))? == 1
+        assert subject_count_read(t,inputs.second)? == .Known(.Some(2))
+        assert t.data.rows.is_empty()
+    }
+}
