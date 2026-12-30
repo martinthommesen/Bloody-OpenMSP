@@ -8,7 +8,10 @@ priv enum ProblemReview {
     Current, MissingProblem, MissingTarget, Zero, Text, StaleProblem, StaleTarget,
     Reversed, SelfLink, WrongKind, NoScope, DifferentScope,
     HiddenProblem, HiddenTarget, OtherTenant, Requester,
-    WithoutVersions, WithoutVersionsNoScope, WithoutVersionsDifferentScope
+    WithoutVersions, WithoutVersionsNoScope, WithoutVersionsDifferentScope,
+    WithoutVersionsEmptyTarget, WithoutVersionsStoredProblemAlias,
+    WithoutVersionsStoredTargetAlias, WithoutVersionsAliasMismatch,
+    WithoutVersionsNoProblemScope
 }
 
 @derive(Copy,Eq,Hash,Show)
@@ -25,9 +28,162 @@ impl verify.Named<ProblemLinkStep> for ProblemLinkModel {
     fn action_name(_m: Self,a: ProblemLinkStep) -> str { std.text.show(a) }
 }
 
+priv fn model_register_alias(mut t: Tx,alias_uri: str,canonical: str,revision: str = "") -> Doc fails { Fault } {
+    let row = field("alias_uri",alias_uri)
+    row.set("canonical_sid_uri",canonical)
+    if !revision.is_empty() { row.set("revision",revision) }
+    let _ = commit_test(mut t,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[row]))?
+    t.get("alias",alias_uri)?
+}
+
+priv fn model_preview(mut t: Tx,a: Doc,b: Doc,kind: str,resource: str) -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let seq = t.seq()
+    let q = field("source_work_item_id",a.require("id")?)
+    q.set("target_work_item_id",b.require("id")?)
+    let reply = commit_test(mut t,.PreviewProblemLink,q)?
+    let source = reply.child("source")
+    let target = reply.child("target")
+    source.text("id") == a.text("id") && source.text("display_key") == a.text("display_key") &&
+        source.read<u64>("version")? == a.read<u64>("version")? &&
+        target.text("id") == b.text("id") && target.text("display_key") == b.text("display_key") &&
+        target.text("title") == b.text("title") && target.text("lifecycle_state") == b.text("lifecycle_state") &&
+        target.read<u64>("version")? == b.read<u64>("version")? &&
+        reply.text("link_kind") == kind && reply.text("primary_resource_uri") == resource &&
+        before == std.json.encode(t.data) && directory == std.json.encode(t.directory) &&
+        seq == t.seq() && verify_journal(t).flag("chain_intact")
+}
+
+priv fn model_preview_refused(mut t: Tx,a: Doc,b: Doc,ref: str,status: u64) -> bool fails { Fault } {
+    let q = field("source_work_item_id",a.require(ref)?)
+    q.set("target_work_item_id",b.require(ref)?)
+    refused_command(mut t,.PreviewProblemLink,q,status)
+}
+
+priv fn model_alias_refused(mut t: Tx,a: Doc,b: Doc,kind: str,ref: str,reviewed: bool,key: str) -> bool fails { Fault } {
+    let q = problem_pair(a.require(ref)?,b.require(ref)?,kind)
+    q.set("idempotency_key",key)
+    if !reviewed {
+        q.remove("expected_problem_version")
+        q.remove("expected_target_version")
+    }
+    let preview = field("source_work_item_id",a.require("id")?)
+    preview.set("target_work_item_id",b.require("id")?)
+    refused_command(mut t,.LinkWorkItems,q,400) && refused_command(mut t,.PreviewProblemLink,preview,400)
+}
+
+priv fn model_alias_success(mut t: Tx,a: Doc,b: Doc,kind: str,ref: str,key: str,resource: str) -> bool fails { Fault } {
+    if !model_preview(mut t,a,b,kind,resource)? { return false }
+    let q = field("link_kind",kind)
+    q.set("source_work_item_id",a.require(ref)?)
+    q.set("target_work_item_id",b.require(ref)?)
+    q.set("idempotency_key",key)
+    let link = commit_test(mut t,.LinkWorkItems,q)?.child("link")
+    if link.text("link_kind") != kind || link.text("source_work_item_id") != a.text("id") ||
+        link.text("target_work_item_id") != b.text("id") { return false }
+    let snapshot = std.json.encode(t.data)
+    let replay = commit_test(mut t,.LinkWorkItems,q)?.child("link")
+    if replay.ordered() != link.ordered() || snapshot != std.json.encode(t.data) { return false }
+    let duplicate = q.clone()
+    duplicate.remove("idempotency_key")
+    if commit_test(mut t,.LinkWorkItems,duplicate)?.child("link").ordered() != link.ordered() ||
+        snapshot != std.json.encode(t.data) { return false }
+    let reviewed = problem_pair(a.require(ref)?,b.require(ref)?,kind)
+    if commit_test(mut t,.LinkWorkItems,reviewed)?.child("link").ordered() != link.ordered() ||
+        snapshot != std.json.encode(t.data) { return false }
+    let changed = q.clone()
+    changed.set("source_work_item_id",a.require(if ref == "id" { "display_key" } else { "id" })?)
+    if !refused_command(mut t,.LinkWorkItems,changed,409) { return false }
+    t.data = std.json.decode<Partition>(snapshot) ?? return false
+    t.all("link").len() == 1 && snapshot == std.json.encode(t.data) &&
+        work_by_ref(t,a.text("id"))?.ordered() == a.ordered() &&
+        work_by_ref(t,b.text("id"))?.ordered() == b.ordered() && verify_journal(t).flag("chain_intact")
+}
+
+priv fn model_empty_target_case(s: ProblemLinkCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = investigation_item(.Problem,"Suspected cause")
+    work.set("visibility","TENANT_INTERNAL")
+    let target = investigation_item(.Change,"Target")
+    target.set("visibility","TENANT_INTERNAL")
+    let a = commit_test(mut t,.CreateWorkItem,work)?.child("work_item")
+    let b = commit_test(mut t,.CreateWorkItem,target)?.child("work_item")
+    let ref = if s.alias { "display_key" } else { "id" }
+    let blank = investigation_item(.Change,"Blank target")
+    blank.set("primary_resource_uri","")
+    blank.set("visibility","TENANT_INTERNAL")
+    let blank_item = commit_test(mut t,.CreateWorkItem,blank)?.child("work_item")
+    let spaces = investigation_item(.Change,"Spaced target")
+    spaces.set("primary_resource_uri","   ")
+    spaces.set("visibility","TENANT_INTERNAL")
+    let spaced_item = commit_test(mut t,.CreateWorkItem,spaces)?.child("work_item")
+    if !blank_item.has("primary_resource_uri") || blank_item.text("primary_resource_uri") != "" ||
+        !spaced_item.has("primary_resource_uri") || spaced_item.text("primary_resource_uri") != "" { return false }
+    if !model_alias_refused(mut t,a,blank_item,"mitigated_by",ref,false,"empty-target")? ||
+        !model_alias_refused(mut t,a,blank_item,"mitigated_by",ref,true,"empty-target")? ||
+        !model_alias_refused(mut t,a,spaced_item,"mitigated_by",ref,false,"empty-target")? ||
+        !model_alias_refused(mut t,a,spaced_item,"mitigated_by",ref,true,"empty-target")? { return false }
+    if t.all("link").len() != 0 || !verify_journal(t).flag("chain_intact") { return false }
+    model_alias_success(mut t,a,b,"mitigated_by",ref,"empty-target","sid:lab:west")?
+}
+
+priv fn model_alias_resource_case(s: ProblemLinkCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = investigation_item(.Problem,"Suspected cause")
+    work.set("visibility","TENANT_INTERNAL")
+    let target = investigation_item(.Change,"Target")
+    target.set("visibility","TENANT_INTERNAL")
+    if s.review is .WithoutVersionsStoredProblemAlias | .WithoutVersionsAliasMismatch {
+        work.set("primary_resource_uri","db-alias")
+    } else if s.review == .WithoutVersionsStoredTargetAlias {
+        target.set("primary_resource_uri","db-alias")
+    }
+    let a = commit_test(mut t,.CreateWorkItem,work)?.child("work_item")
+    let b = commit_test(mut t,.CreateWorkItem,target)?.child("work_item")
+    let ref = if s.alias { "display_key" } else { "id" }
+    let mapping = model_register_alias(mut t,"db-alias","sid:lab:west")?
+    if s.review == .WithoutVersionsAliasMismatch {
+        let revision = mapping.require("revision")?
+        let _ = model_register_alias(mut t,"db-alias","sid:lab:east",revision)?
+        let east = investigation_item(.Change,"East target")
+        east.set("primary_resource_uri","sid:lab:east")
+        east.set("visibility","TENANT_INTERNAL")
+        let east_item = commit_test(mut t,.CreateWorkItem,east)?.child("work_item")
+        if !model_alias_refused(mut t,a,b,"mitigated_by",ref,false,"alias-mismatch")? ||
+            !model_alias_refused(mut t,a,b,"mitigated_by",ref,true,"alias-mismatch")? { return false }
+        if t.all("link").len() != 0 || !verify_journal(t).flag("chain_intact") { return false }
+        return model_alias_success(mut t,a,east_item,"mitigated_by",ref,"alias-mismatch","sid:lab:east")?
+    }
+    let key = if s.review == .WithoutVersionsStoredProblemAlias { "stored-problem-alias" } else { "stored-target-alias" }
+    model_alias_success(mut t,a,b,"mitigated_by",ref,key,"sid:lab:west")?
+}
+
+priv fn model_optional_scope_case(s: ProblemLinkCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = investigation_item(.Problem,"Suspected cause")
+    work.set("visibility","TENANT_INTERNAL")
+    work.remove("primary_resource_uri")
+    let target = investigation_item(.Change,"Target")
+    target.set("visibility","TENANT_INTERNAL")
+    let a = commit_test(mut t,.CreateWorkItem,work)?.child("work_item")
+    let b = commit_test(mut t,.CreateWorkItem,target)?.child("work_item")
+    let ref = if s.alias { "display_key" } else { "id" }
+    model_alias_success(mut t,a,b,"mitigated_by",ref,"optional-scope","sid:lab:west")?
+}
+
 /// Retry the corrected input with the same key after each rejection.
 /// Each successful pair must survive reload without a second write.
 priv fn reviewed_pair(s: ProblemLinkCase) -> bool fails { Fault } {
+    if s.change {
+        match s.review {
+            .WithoutVersionsEmptyTarget => return model_empty_target_case(s)?
+            .WithoutVersionsStoredProblemAlias | .WithoutVersionsStoredTargetAlias | .WithoutVersionsAliasMismatch =>
+                return model_alias_resource_case(s)?
+            .WithoutVersionsNoProblemScope => return model_optional_scope_case(s)?
+            _ => {}
+        }
+    }
     let t = trial_tx()
     let work = investigation_item(.Problem,"Suspected cause")
     let target = investigation_item(if s.change { WorkKind.Change } else { WorkKind.TroubleTicket },"Target")
@@ -40,7 +196,10 @@ priv fn reviewed_pair(s: ProblemLinkCase) -> bool fails { Fault } {
     let pair = problem_pair(a.require(ref)?,b.require(ref)?,kind)
     pair.set("idempotency_key","review")
     let attempted = pair.clone()
-    let unreviewed = s.review is .WithoutVersions | .WithoutVersionsNoScope | .WithoutVersionsDifferentScope
+    let unreviewed = s.review is .WithoutVersions | .WithoutVersionsNoScope | .WithoutVersionsDifferentScope |
+        .WithoutVersionsEmptyTarget | .WithoutVersionsStoredProblemAlias |
+        .WithoutVersionsStoredTargetAlias | .WithoutVersionsAliasMismatch |
+        .WithoutVersionsNoProblemScope
     if unreviewed {
         attempted.remove("expected_problem_version")
         attempted.remove("expected_target_version")
@@ -71,9 +230,32 @@ priv fn reviewed_pair(s: ProblemLinkCase) -> bool fails { Fault } {
         .HiddenProblem | .HiddenTarget => { t.who.role = .Client; 404 }
         .OtherTenant => { attempted.set("tenant_id","other"); 403 }
         .Requester => { t.who.role = .Requester; 403 }
+        .WithoutVersionsEmptyTarget | .WithoutVersionsStoredProblemAlias |
+        .WithoutVersionsStoredTargetAlias | .WithoutVersionsAliasMismatch |
+        .WithoutVersionsNoProblemScope => 400
     }
     if status != 0 {
         if !refused_command(mut t,.LinkWorkItems,attempted,status) { return false }
+        let preview_refused = match s.review {
+            .Reversed => model_preview_refused(mut t,b,a,ref,400)?
+            .SelfLink => model_preview_refused(mut t,a,a,ref,400)?
+            .HiddenProblem | .HiddenTarget => model_preview_refused(mut t,a,b,ref,404)?
+            .OtherTenant => {
+                let q = field("source_work_item_id",a.require(ref)?)
+                q.set("target_work_item_id",b.require(ref)?)
+                q.set("tenant_id","other")
+                refused_command(mut t,.PreviewProblemLink,q,403)
+            }
+            .Requester => model_preview_refused(mut t,a,b,ref,403)?
+            .NoScope | .DifferentScope | .WithoutVersionsNoScope | .WithoutVersionsDifferentScope => {
+                if s.change {
+                    let other = work_by_ref(t,attempted.require("target_work_item_id")?)?
+                    model_preview_refused(mut t,a,other,ref,400)?
+                } else { true }
+            }
+            _ => true
+        }
+        if !preview_refused { return false }
         t.who.role = .Admin
         attempted = pair
     }
@@ -84,6 +266,8 @@ priv fn reviewed_pair(s: ProblemLinkCase) -> bool fails { Fault } {
     let snapshot = std.json.encode(t.data)
     t.data = std.json.decode<Partition>(snapshot) ?? return false
     let replay = commit_test(mut t,.LinkWorkItems,attempted)?.child("link")
+    let resource = expected.text("primary_resource_uri")
+    if !model_preview(mut t,a,expected,kind,resource)? { return false }
     // A different reference spelling is valid by itself, but changes the
     // request fingerprint under the same receipt key.
     attempted.set("source_work_item_id",a.require(if s.alias { "id" } else { "display_key" })?)
@@ -118,5 +302,5 @@ test "model: problem links respect revision requirements, scope and visibility o
     let spec = verify.spec<ProblemLinkModel,ProblemLinkCase,ProblemLinkStep>(ProblemLinkModel {})
     let run = spec.try_explore(.{ name:"ProblemLinks",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 76 && run.space.generated_edges() == 1596
+    assert run.space.states_len() == 96 && run.space.generated_edges() == 2496
 }

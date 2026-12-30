@@ -10,6 +10,12 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Rehearse [one synthetic incident queue](../incident-queue.md) with an explicit `tenant_id`, source `manifest`, company and team `mapping`, independent `control_totals` and `csv`. The `preview` lists accepted mappings, holds and remedies, the excluded row count, missing source IDs and reconciliation totals. Activation stays blocked. The command creates no tickets, starts no timers and sends no notifications.
 
+## PreviewProblemLink
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply visible `source_work_item_id` (a problem) and `target_work_item_id` (an incident or change), each as an ID or display key. In one tenant snapshot the command returns only `source` (`id`, `display_key`, `version`), `target` (`id`, `display_key`, `title`, `lifecycle_state`, `version`), `link_kind` (`suspected_cause_of` or `mitigated_by`), and `primary_resource_uri` (the current canonical change resource for `mitigated_by`, or the stored incident resource for `suspected_cause_of`, empty when absent), plus the standard command `consistency` field. It resolves current resource aliases for scoped changes, preserves the optional problem scope and blank-resource rules, and rejects a mismatched change resource. Missing, blank, whitespace-only or non-text endpoint fields, a non-problem source, an unsupported target kind, a self-link, a blank change resource or a mismatched resource return 400. A foreign tenant or Requester caller returns 403; hidden or unknown endpoints return 404. Preview takes endpoints only; `LinkWorkItems` revision checks and explicit `link_kind` requirements do not apply. The workspace binds the returned revisions to its review form and displays the returned target resource escaped. Preview creates no link, journal entry or receipt; use [LinkWorkItems](#linkworkitems) to revalidate the current versions and aliases and commit the link.
+
 ## CreateWorkItem
 
 Write · Access `any` · Scope `tenant` · Retry `replay`

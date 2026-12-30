@@ -207,6 +207,8 @@ These 12 operations use directory scope. The other 320 use tenant scope.
 | `organizations` | `replay` | **Admin** `UpdateTenant` · **Owner** `CreateTenant`, `UpdateProvider` |
 | `organizations` | `require_key` | **Owner** `CreateCompanyGroup`, `DeleteCompanyGroup`, `UpdateCompanyGroup` |
 
+The matrix above remains pinned to `6ce6a3490ba50269d2caabe71659f22bf1528ca5` (332 distinct operations from 438 registered commands). Commands added later are documented in the [command reference](reference.md); for example, [`PreviewProblemLink`](reference/workspace.md#previewproblemlink) is not part of this matrix or its counts.
+
 ## Review order
 
 1. Prove the requester Queue and direct New path through the existing shell and backend. Stop for review before expanding the candidate.
