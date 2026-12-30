@@ -1,0 +1,274 @@
+namespace openmsp
+
+priv struct RecordKnowledgeModel { priv duty: Tx }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CitationReader { Owner, Admin, Desk, Assigned, Client, Requester }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LocalCitation { Absent, Public, Company, Internal, WrongKind }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SharedCitation { Absent, Approved, Withdrawn }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CitationLink { None, Id, Display, Private, Missing }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordKnowledgeCase {
+    priv reader: CitationReader = .Desk
+    priv local: LocalCitation = .Public
+    priv shared: SharedCitation = .Absent
+    priv link: CitationLink = .None
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordKnowledgeStep { Reader(CitationReader), Local(LocalCitation), Link(CitationLink), Publish, Withdraw }
+
+priv fn citation_principal(reader: CitationReader) -> Principal {
+    match reader {
+        .Owner => Principal { tenant:"*",actor:"publisher",role:.Owner }
+        .Admin => Principal { tenant:"acme",actor:"admin",role:.Admin }
+        .Desk => Principal { tenant:"acme",actor:"desk",role:.Operator }
+        .Assigned => assigned_responder()
+        .Client => Principal { tenant:"acme",actor:"manager",role:.Client }
+        .Requester => Principal { tenant:"acme",actor:"reporter",role:.Requester }
+    }
+}
+
+// The two owners deliberately use the same article ID. Only the provider
+// copy carries approval evidence and the local FAQ has no sharing draft.
+priv fn citation_source(base: Tx,s: RecordKnowledgeCase) -> Tx {
+    let t = base.clone()
+    t.who = citation_principal(s.reader)
+    t.op = .GetKnowledgeEntry
+    let work = field("id","ticket")
+    work.set("tenant_id","acme")
+    work.set("display_key","INC-1")
+    work.set("requester_pseudonym_id","reporter")
+    work.set("visibility",if s.link == .Private { "MSP_INTERNAL" } else { "PUBLIC_REQUESTER" })
+    put_row(mut t.data,"work_item","ticket",work)
+    if s.local != .Absent {
+        let row = field("id","citation")
+        row.set("tenant_id","acme")
+        row.number("version",2)
+        row.set("title","Advice for [subject:local]")
+        row.set("body_tokenized_markdown","Local instructions")
+        row.set("entry_kind",match s.local {
+            .Company => "faq"
+            .WrongKind => "provider_shared_runbook"
+            _ => "runbook"
+        })
+        row.set("visibility",match s.local {
+            .Company => "TENANT_INTERNAL"
+            .Internal => "MSP_INTERNAL"
+            _ => "PUBLIC_REQUESTER"
+        })
+        match s.link {
+            .None => {}
+            .Id | .Private => row.set("source_work_item_id","ticket")
+            .Display => row.set("source_work_item_id","INC-1")
+            .Missing => row.set("source_work_item_id","gone")
+        }
+        put_row(mut t.data,"knowledge","citation",row)
+    }
+    if s.shared != .Absent {
+        let row = field("id","citation")
+        row.set("tenant_id","_provider")
+        row.set("entry_kind","provider_shared_runbook")
+        row.set("visibility","MSP_INTERNAL")
+        row.set("title","Shared instructions")
+        row.set("body_tokenized_markdown","Reviewed")
+        row.number("version",if s.shared == .Approved { 1u64 } else { 2u64 })
+        row.toggle("approved_for_sharing",s.shared == .Approved)
+        if s.shared == .Withdrawn { row.set("withdrawn_at",stamp(t.now)) }
+        put_row(mut t.directory,"knowledge","citation",row)
+    }
+    t
+}
+
+// Substitute frozen lookups only. Record misses as well as hits and reject
+// any request for the ticket's service policy or calendar.
+priv fn selected_citation(mut t: Tx,whole: Tx,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    if t.who.role == .ProviderOperator && assigned_period(t.directory,t.tenant,t.who.actor,t.now)? is .Some(period) {
+        copy_asset_trial_row(mut t,whole,"operator_assignment",period.assignment_id)
+    }
+    let plan = authorize_command(t,q)?
+    if record_read(t.op)? != .Knowledge { fail conflict("expected a knowledge detail") }
+    let id = q.require("knowledge_entry_id")?
+    project_source_record(mut t,whole,RecordKey { family:"knowledge",id:id.clone() },mut reads)
+    match knowledge_dependency(t,id) {
+        .Provider => {
+            reads.push("_provider/knowledge/$id")
+            if whole.directory.lookup("knowledge",id) is .Some(row) { put_row(mut t.directory,"knowledge",id,row) }
+        }
+        .Ticket(key) => {
+            project_source_record(mut t,whole,RecordKey { family:"work_item",id:key.clone() },mut reads)
+            let next = next_work_detail(t,key,.Ticket)?
+            if next == .Display {
+                reads.push("display/$key")
+                let rows = whole.data.select("work_item") { row => row.text("display_key") == key }
+                let count: Option<u64> = if rows.is_empty() { .None } else { .Some(rows.len()) }
+                if count == .Some(1) { reads.push("member/$key") }
+                install_work_member(mut t,key,count,rows)?
+                next = next_work_detail(t,key,.Display)?
+            }
+            if next != .Complete { fail conflict("unexpected citation dependency") }
+        }
+        .Complete => {}
+    }
+    let data = t.data.clone()
+    let directory = t.directory.clone()
+    let answer = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(t.data,data,true) || !same_alarm_partition(t.directory,directory,true) {
+        fail conflict("citation read changed selected data")
+    }
+    answer?
+}
+
+priv fn citation_agrees(source: Tx,q: Doc,expected: Vec<str>,reply: Result<Doc,Fault>) -> bool fails { Fault } {
+    let t = work_detail_snapshot(source,source.who)
+    t.op = .GetKnowledgeEntry
+    drop_row(mut t.directory,"knowledge","citation")
+    let reads: Vec<str> = []
+    let input = q.clone()
+    let answer = try selected_citation(mut t,source,q,mut reads)
+    let read = ServiceRead { who:t.who.clone(),op:t.op,input,answer }
+    let full = service_readback(source,read)?
+    reads == expected && same_service_answer(read,full) && same_service_answer(read,reply) &&
+        q.ordered() == read.input.ordered() && t.seq() == source.seq() && t.head() == source.head() &&
+        t.data.journal.is_empty() && t.data.receipts.is_empty()
+}
+
+priv fn check_record_citation(m: RecordKnowledgeModel,s: RecordKnowledgeCase) -> bool fails { Fault } {
+    let t = citation_source(m.duty,s)
+    let q = field("knowledge_entry_id"," citation ")
+    q.set("tenant_id","acme")
+    let staff = s.reader is .Owner | .Admin | .Desk | .Assigned
+    let local = s.local == .Public || (s.local == .Company && s.reader != .Requester) || (s.local == .Internal && staff)
+    let reads: Vec<str> = ["knowledge/citation"]
+    if !local {
+        if staff { reads.push("_provider/knowledge/citation") }
+        if !staff || s.shared != .Approved { return citation_agrees(t,q,reads,.Err(missing("knowledge")))? }
+        let row = t.directory.get("knowledge","citation")?
+        row.remove("approved_for_sharing")
+        return citation_agrees(t,q,reads,.Ok(setting_reply("entry",row,current_position(t))))?
+    }
+    let row = t.get("knowledge","citation")?
+    match s.link {
+        .None => {}
+        .Id | .Private => reads.push("work_item/ticket")
+        .Display => {
+            reads.push("work_item/INC-1")
+            reads.push("display/INC-1")
+            reads.push("member/INC-1")
+        }
+        .Missing => {
+            reads.push("work_item/gone")
+            reads.push("display/gone")
+        }
+    }
+    if s.link == .Missing || (s.link == .Private && !staff) { row.remove("source_work_item_id") }
+    let reply = setting_reply("entry",row,current_position(t))
+    if s.reader == .Owner && s.local != .Company {
+        let draft = field("title","[redacted]")
+        draft.set("body_markdown","Local instructions")
+        reply.put("provider_draft",draft)
+    }
+    citation_agrees(t,q,reads,.Ok(reply))?
+}
+
+impl verify.Named<RecordKnowledgeStep> for RecordKnowledgeModel {
+    fn action_name(_m: Self,a: RecordKnowledgeStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordKnowledgeCase,RecordKnowledgeStep> for RecordKnowledgeModel {
+    fn init(_m: Self,mut out: Vec<RecordKnowledgeCase>) { out.push(RecordKnowledgeCase {}) }
+    fn actions(_m: Self,s: RecordKnowledgeCase,mut out: Vec<RecordKnowledgeStep>) {
+        for reader in CitationReader.values() { out.push(.Reader(reader)) }
+        for local in LocalCitation.values() { out.push(.Local(local)) }
+        for link in CitationLink.values() { out.push(.Link(link)) }
+        match s.shared {
+            .Absent => out.push(.Publish)
+            .Approved => out.push(.Withdraw)
+            .Withdrawn => {}
+        }
+    }
+    fn step(_m: Self,s: RecordKnowledgeCase,a: RecordKnowledgeStep) -> Option<RecordKnowledgeCase> {
+        let next = s
+        match a {
+            .Reader(reader) => next.reader = reader
+            .Local(local) => next.local = local
+            .Link(link) => next.link = link
+            .Publish => if s.shared == .Absent { next.shared = .Approved } else { return .None }
+            .Withdraw => if s.shared == .Approved { next.shared = .Withdrawn } else { return .None }
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordKnowledgeCase,mut errors: Vec<verify.FailureId>) {
+        if !(check_record_citation(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordKnowledge",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: citations check both owners, article audience and source work across publication and withdrawal" {
+    let duty = trial_tx()
+    let _ = assign_operator(mut duty,assignment_terms(duty.now))?
+    let model = RecordKnowledgeModel { duty }
+    let spec = verify.spec<RecordKnowledgeModel,RecordKnowledgeCase,RecordKnowledgeStep>(model)
+    let run = spec.try_explore(.{ name:"RecordKnowledge",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 450 && run.space.generated_edges() == 7500
+}
+
+test "knowledge authority and consistency precede the article key and both owner lookups" {
+    let t = citation_source(trial_tx(),RecordKnowledgeCase { link:.Display,shared:.Approved })
+    let q = field("tenant_id","acme")
+    assert citation_agrees(t,q,[],.Err(invalid("missing or invalid knowledge_entry_id")))?
+    q.number("knowledge_entry_id",5)
+    q.put("consistency",field("min_jetstream_seq",t.seq()+1))
+    assert citation_agrees(t,q,[],.Err(conflict("replica behind requested sequence")))?
+    t.who.role = .Worker
+    assert citation_agrees(t,q,[],.Err(denied()))?
+    t.who = assigned_responder()
+    assert citation_agrees(t,q,[],.Err(denied()))?
+    t.who = citation_principal(.Desk)
+    q.set("tenant_id","west")
+    assert citation_agrees(t,q,[],.Err(denied()))?
+    q.set("tenant_id","acme")
+    put_row(mut t.directory,"tenant","acme",field("status","SUSPENDED"))
+    assert citation_agrees(t,q,[],.Err(denied()))?
+    let duty = trial_tx()
+    let _ = assign_operator(mut duty,assignment_terms(duty.now))?
+    let expired = citation_source(duty,RecordKnowledgeCase { reader:.Assigned,shared:.Approved })
+    expired.now += 3600
+    let key = field("knowledge_entry_id","citation")
+    key.set("tenant_id","acme")
+    assert citation_agrees(expired,key,[],.Err(denied()))?
+}
+
+test "a provider copy needs approval and no withdrawal marker while another reporter loses only the ticket link" {
+    let t = citation_source(trial_tx(),RecordKnowledgeCase { local:.Absent,shared:.Approved })
+    let q = field("knowledge_entry_id","citation")
+    let reads: Vec<str> = ["knowledge/citation","_provider/knowledge/citation"]
+    let approved = t.directory.get("knowledge","citation")?
+    for key in ["approved_for_sharing","withdrawn_at","visibility","entry_kind"] {
+        let changed = approved.clone()
+        match key {
+            "approved_for_sharing" => changed.toggle(key,false)
+            "withdrawn_at" => changed.set(key,stamp(t.now))
+            "visibility" => changed.set(key,"PUBLIC_REQUESTER")
+            _ => changed.set(key,"runbook")
+        }
+        put_row(mut t.directory,"knowledge","citation",changed)
+        assert citation_agrees(t,q,reads,.Err(missing("knowledge")))?
+    }
+    let reader = citation_source(trial_tx(),RecordKnowledgeCase { reader:.Requester,link:.Display,shared:.Approved })
+    reader.who.actor = "other"
+    let row = reader.get("knowledge","citation")?
+    row.remove("source_work_item_id")
+    let work: Vec<str> = ["knowledge/citation","work_item/INC-1","display/INC-1","member/INC-1"]
+    assert citation_agrees(reader,q,work,.Ok(setting_reply("entry",row,current_position(reader))))?
+}

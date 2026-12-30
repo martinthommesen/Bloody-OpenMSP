@@ -1,0 +1,241 @@
+namespace openmsp
+
+priv fn cited_article(s: Server,source: str) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let article = article_input("Network checks","Review the signal before replacing equipment.")
+    article.set("source_work_item_id",source)
+    test_owner(s,.UpsertKnowledgeEntry,article)?
+}
+
+priv fn cited_work(s: Server) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let input = field("title","Missing signal")
+    input.put("kind",WorkKind.TroubleTicket)
+    input.set("visibility","MSP_INTERNAL")
+    test_owner(s,.CreateWorkItem,input)?.read<Doc>("work_item")?
+}
+
+test "a cited article opens for both readers but only the operator can see the internal ticket" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/knowledge/citation.db")?
+        let work = cited_work(s)?
+        let display = work.require("display_key")?
+        let saved = cited_article(s,display)?
+        let id = saved.require("knowledge_entry_id")?
+        let position = saved.read<Doc>("consistency")?
+        let before = inspect_store(s.path,s.secret,"")?
+        let row = order_storage(s)?.get("knowledge",id)?
+        assert row.require("source_work_item_id")? == display
+        let hidden = row.clone()
+        hidden.remove("source_work_item_id")
+        let q = field("knowledge_entry_id"," $id ")
+        let op = operation("GetKnowledgeEntry")?
+        let desk = Principal { tenant:"acme",actor:"desk",role:.Operator }
+        let client = Principal { tenant:"acme",actor:"manager",role:.Client }
+        let internal = checked_setting(s,desk,op,q,.Ok(setting_reply("entry",row,position)))
+        let public = checked_setting(s,client,op,q,.Ok(setting_reply("entry",hidden,position)))
+        assert inspect_store(s.path,s.secret,"")? == before && !op.route().writes()
+        for read in [internal,public] {
+            let scoped = try record_command_scope(read.who,read.op,read.input)
+            assert scoped is .Ok(tenant) && tenant == "acme"
+        }
+        for closed in [Operation.ListKnowledgeEntries,.SearchKnowledgeEntries,.UpsertKnowledgeEntry,
+            .PromoteKnowledgeEntry,.WithdrawSharedKnowledgeEntry,.DeleteKnowledgeEntry] {
+            let refused = try record_command_scope(desk,closed,q)
+            assert refused is .Err(e) && e.status == 400 && e.message == "command outside record qualification"
+        }
+    }
+}
+
+priv struct RecordKnowledgeTrial {
+    priv pin: str
+    priv reads: Vec<ServiceRead>
+    priv local: Doc
+    priv publication: Doc
+    priv ticket: Doc
+    priv position: Doc
+}
+
+priv fn knowledge_trial(s: Server) -> RecordKnowledgeTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    approve_record_shift(s)?
+    let ticket = cited_work(s)?
+    let exact = cited_article(s,ticket.require("id")?)?.require("knowledge_entry_id")?
+    let display = cited_article(s,ticket.require("display_key")?)?.require("knowledge_entry_id")?
+    let faq = article_input("Client guide","Check the receipt.","TENANT_INTERNAL","faq")
+    let company = test_owner(s,.UpsertKnowledgeEntry,faq)?.require("knowledge_entry_id")?
+    let owner = citation_principal(.Owner)
+    let desk = citation_principal(.Desk)
+    let client = citation_principal(.Client)
+    let assigned = assigned_responder()
+    let foreign = Principal { tenant:"west",role:.Operator,actor:"desk" }
+    let op = Operation.GetKnowledgeEntry
+
+    let prior = test_owner(s,.PromoteKnowledgeEntry,promote_article(display))?.require("knowledge_entry_id")?
+    let removed = field("knowledge_entry_id",prior)
+    let granted = run_command(s.path,s.secret,desk,op,removed)?.read<Doc>("entry")?
+    assert granted.text("id") == prior && granted.text("entry_kind") == "provider_shared_runbook"
+    let withdrawal = run_command(s.path,s.secret,owner,.WithdrawSharedKnowledgeEntry,withdraw_copy(prior))?
+    assert withdrawal.flag("withdrawn") && withdrawal.num("version") == 2
+    let approved = test_owner(s,.PromoteKnowledgeEntry,promote_article(exact))?
+    let id = approved.require("knowledge_entry_id")?
+    let position = approved.read<Doc>("consistency")?
+    let before = inspect_store(s.path,s.secret,"")?
+
+    let data = order_storage(s)?
+    let local = data.get("knowledge",exact)?
+    let by_key = data.get("knowledge",display)?
+    let publication = order_storage(s,"_provider")?.get("knowledge",id)?
+    assert local.text("source_work_item_id") == ticket.require("id")?
+    assert by_key.text("source_work_item_id") == ticket.require("display_key")?
+    assert publication.flag("approved_for_sharing") && id != prior && !publication.has("withdrawn_at")
+    let entry = publication.only("id title entry_kind tenant_id version updated_at visibility body_tokenized_markdown created_at")
+    let shared = setting_reply("entry",entry,position)
+    let with_link = setting_reply("entry",by_key,position)
+    let editable = with_link.clone()
+    let draft = field("title","Network checks")
+    draft.set("body_markdown","Review the signal before replacing equipment.")
+    editable.put("provider_draft",draft)
+    let masked = local.clone()
+    masked.remove("source_work_item_id")
+    let other = by_key.clone()
+    other.remove("source_work_item_id")
+
+    let q = field("knowledge_entry_id",exact)
+    let key = field("knowledge_entry_id"," $display ")
+    let faq_key = field("knowledge_entry_id",company)
+    let published = field("knowledge_entry_id",id)
+    let stale = field("knowledge_entry_id","")
+    stale.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    let retry = key.clone()
+    retry.set("idempotency_key","revisit")
+    let reads: Vec<ServiceRead> = [
+        checked_setting(s,desk,op,q,.Ok(setting_reply("entry",local,position))),
+        checked_setting(s,assigned,op,key,.Ok(with_link.clone())),
+        checked_setting(s,owner,op,key,.Ok(editable)),
+        checked_setting(s,client,op,q,.Ok(setting_reply("entry",masked,position))),
+        checked_setting(s,citation_principal(.Requester),op,key,.Ok(setting_reply("entry",other,position))),
+        checked_setting(s,citation_principal(.Admin),op,faq_key,.Ok(setting_reply("entry",data.get("knowledge",company)?,position))),
+        checked_setting(s,assigned,op,published,.Ok(shared.clone())),
+        checked_setting(s,desk,op,published,.Ok(shared.clone())),
+        checked_setting(s,owner,op,published,.Ok(shared)),
+        checked_setting(s,desk,op,removed,.Err(missing("knowledge"))),
+        checked_setting(s,client,op,published,.Err(missing("knowledge"))),
+        checked_setting(s,citation_principal(.Requester),op,faq_key,.Err(missing("knowledge"))),
+        checked_setting(s,foreign,op,key,.Err(denied())),
+        checked_setting(s,assigned_responder("off-duty"),op,key,.Err(denied())),
+        checked_setting(s,desk,op,Doc {},.Err(invalid("missing or invalid knowledge_entry_id"))),
+        checked_setting(s,desk,op,stale,.Err(conflict("replica behind requested sequence"))),
+        checked_setting(s,desk,op,field("knowledge_entry_id","absent"),.Err(missing("knowledge"))),
+        checked_setting(s,assigned,op,retry,.Ok(with_link))
+    ]
+    assert inspect_store(s.path,s.secret,"")? == before && reads.len() == 18
+    RecordKnowledgeTrial { pin:before.snapshot_id.clone(),reads,local,publication,ticket,position }
+}
+
+test "approved and withdrawn provider articles remain distinct from cited local articles on v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = knowledge_trial(transport_fixture("/knowledge/share.db")?)?
+        let successes = 0u64
+        for read in trial.reads {
+            if read.answer.is_ok() {
+                assert record_command_scope(read.who,read.op,read.input)? == "acme"
+                successes += 1
+            }
+        }
+        assert successes == 10
+    }
+}
+
+// The trial role can insert but cannot revise articles or work. Use fresh
+// addresses only, with the real inner revision and an optional outer mismatch.
+priv fn insert_citation_control(mut db: openmsp.postgres.Session,family: str,row: Doc,outer: u64)
+    needs { openmsp.postgres.Pg,std.sys.Random,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let owner = row.require("tenant_id")?
+    let key = RecordKey { family:family.clone(),id:row.require("id")? }
+    let address = record_location(STORE_TEST_KEY,owner,key)
+    selected_company(mut db,STORE_TEST_KEY,owner)?
+    assert row.read<u64>("version")? == 1 && lookup_record(mut db,address)?.is_none()
+    store_record(mut db,STORE_TEST_KEY,owner,address,outer,row)?
+}
+
+priv fn citation_control(mut db: openmsp.postgres.Session,who: Principal,id: str,move answer: Result<Doc,Fault>)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { openmsp.postgres.Error } {
+    let input = field("knowledge_entry_id",id)
+    input.set("tenant_id","acme")
+    let read = ServiceRead { who:who.clone(),op:.GetKnowledgeEntry,input,answer }
+    compare_observation_call(mut db,read)?
+}
+
+priv fn check_citation_failures(mut db: openmsp.postgres.Session,trial: RecordKnowledgeTrial)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let desk = citation_principal(.Desk)
+    let client = citation_principal(.Client)
+    let id = "controlled-citation"
+    let work = "controlled-ticket"
+    let broken = conflict("record does not match its address")
+    let provider = trial.publication.clone()
+    provider.set("id",id)
+    insert_citation_control(mut db,"knowledge",provider,2)?
+    let first = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    citation_control(mut db,desk,id,.Err(broken.clone()))?
+    citation_control(mut db,client,id,.Err(missing("knowledge")))?
+    assert alert_trial_contents(mut db,STORE_TEST_KEY)? == first
+
+    // A visible local article suppresses the broken provider lookup, even
+    // when its linked work is gone. Only the link disappears from the reply.
+    let local = trial.local.clone()
+    local.set("id",id)
+    local.set("visibility","MSP_INTERNAL")
+    local.set("source_work_item_id",work)
+    insert_citation_control(mut db,"knowledge",local,1)?
+    let second = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    assert second != first
+    let detached = local.clone()
+    detached.remove("source_work_item_id")
+    citation_control(mut db,desk,id,.Ok(setting_reply("entry",detached,trial.position)))?
+    citation_control(mut db,client,id,.Err(missing("knowledge")))?
+    assert alert_trial_contents(mut db,STORE_TEST_KEY)? == second
+
+    // An unreadable ticket is different from an absent one. An unreadable
+    // local article cannot expose the valid provider copy with the same ID.
+    let ticket = trial.ticket.clone()
+    ticket.set("id",work)
+    ticket.set("display_key","INC-900")
+    insert_citation_control(mut db,"work_item",ticket,2)?
+    let published = trial.publication.require("id")?
+    local.set("id",published)
+    local.remove("source_work_item_id")
+    insert_citation_control(mut db,"knowledge",local,2)?
+    let last = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    assert last != second
+    citation_control(mut db,desk,id,.Err(broken.clone()))?
+    citation_control(mut db,client,id,.Err(missing("knowledge")))?
+    citation_control(mut db,desk,published,.Err(broken))?
+    citation_control(mut db,assigned_responder("off-duty"),published,.Err(denied()))?
+    assert alert_trial_contents(mut db,STORE_TEST_KEY)? == last
+}
+
+priv fn compare_record_knowledge(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = transport_fixture(path)?
+    let trial = knowledge_trial(s)?
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        let before = stage_alert_states(mut db,s,trial.pin)?
+        let marks = trial_progress_rows(mut db)?
+        assert marks.len() == 3
+        for read in trial.reads { compare_observation_call(mut db,read)? }
+        assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+        check_citation_failures(mut db,trial)?
+        assert trial_progress_rows(mut db)? == marks
+    }
+    expect_empty_acme_target(config,s.secret)?
+    let _ = inspect_store(path,s.secret,trial.pin)?
+}
