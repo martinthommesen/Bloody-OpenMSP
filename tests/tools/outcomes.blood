@@ -1,0 +1,112 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ToolReplyCase { Success, Failure, Lost, WrongProfile, Deadline, Late, Withdrawn, Stopped }
+
+priv layer ToolReplyProbe(server: Server,move change: ToolReplyCase): WorkerChannel
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        if peer.kind != .Tool || method != .Post || !headers.contains("Authorization: Bearer $PROVIDER_TEST_KEY\r\n") { fail denied() }
+        let answer = server_outcome(parse(body)?,if change == .Failure { .Failed } else { .Succeeded })?
+        match change {
+            .WrongProfile => {
+                let result = answer.child("result")
+                let receipt = result.read<ToolReceipt>("structuredContent")?
+                receipt.profile = .Some(ProfileConfirmation {
+                    target_uri:"sid:queue",previous_profile:"small",previous_revision:"r5",profile:"large",revision:"r6"
+                })
+                result.put("structuredContent",receipt)
+                answer.put("result",result)
+            }
+            .Deadline => std.sys.Clock.sleep(std.time.nanos(60000000000))
+            .Late => std.sys.Clock.sleep(std.time.nanos(61000000000))
+            .Stopped => withdraw_zone_tool(server,tool_status(server)?)?
+            .Lost => fail conflict("reply lost")
+            _ => {}
+        }
+        mcp_result_packet(answer,ToolTransportCase {},"")
+    }
+}
+
+priv fn tool_once(w: Worker,edge: bool) -> (u8,Cycle)
+    needs { std.tasks.Tasks,std.sys.Fs,std.sys.Clock,std.sys.Random,WorkerCredentials,WorkerChannel,EdgeControl } fails { Fault } {
+    let profile = if edge { std.json.encode(configured_zone(w,worker_endpoint())?) } else { std.json.encode(w.profile) }
+    std.sys.write_text("/tool.json",profile) ?? fail conflict("cannot save worker profile")
+    provide { std.sys.Stdio.Capture } {
+        let code = if edge { edge_cli(["edge","/tool.json","--once"])? } else {
+            worker_cli(["worker","/tool.json","--once"],w.path,w.secret)?
+        }
+        let line = std.sys.Stdio.Capture.stdout_text() ?? fail invalid("invalid worker output")
+        let cycle = std.json.decode<Cycle>(line.trim()) ?? fail invalid("missing worker cycle")
+        (code,cycle)
+    }
+}
+
+priv fn tool_reply_case(change: ToolReplyCase,edge: bool) -> bool fails { Fault } {
+    provide { std.tasks.Tasks.Deterministic,std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,EdgeTestKeys } {
+        let server = transport_fixture("/worker/reply.db")?
+        let w = tool_fixture(server,worker_endpoint(),if edge { "west" } else { "" })?
+        w.profile.orders = false
+        w.profile.timers = false
+        let before = tool_status(server)?
+        let withdrawn = change == .Withdrawn
+        if withdrawn { withdraw_zone_tool(server,before)? }
+        let sends = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move sends) }
+        provide { LocalGateway(server,.Normal),ToolReplyProbe(server,change),CountToolSends(sends) } {
+            let (code,cycle) = tool_once(w,edge)?
+            let expired = change is .Deadline | .Late
+            let review = expired || (change is .Stopped | .WrongProfile | .Lost)
+            let expected = Cycle { tenant_id:"acme" }
+            if !withdrawn { expected.tool_calls = 1 }
+            if review { expected.reviewed_later = 1 }
+            if change == .Failure { expected.tool_failures = 1 }
+            if std.json.encode(cycle) != std.json.encode(expected) || sends.load(.Relaxed) != expected.tool_calls { return false }
+            if code != (if review || change == .Failure { 2 } else { 0 }) { return false }
+            let row = tool_status(server)?
+            let status = if withdrawn { "CANCELLED" } else if review { "REVIEW" } else if change == .Failure { "FAILED" } else { "SUCCEEDED" }
+            let revisions = if withdrawn { 1u64 } else if expired { 2u64 } else { 3u64 }
+            if row.text("id") != before.text("id") || row.text("status") != status || row.num("version") != before.num("version")+revisions ||
+                row.has("delayed_receipt") || row.has("completed_at") != (!review && !withdrawn) { return false }
+            if !withdrawn && row.num("leased_until") != 60 { return false }
+            if withdrawn || expired || change == .Stopped {
+                if row.has("receipt") || row.has("recorded_at") { return false }
+            } else {
+                let receipt = ToolReceipt { agent_action_id:before.require("id")?,outcome:.Unknown }
+                if !review {
+                    receipt.outcome = if change == .Failure { .Failed } else { .Succeeded }
+                    receipt.evidence_reference = "provider/change/31"
+                    receipt.summary = "Checked the replica count."
+                }
+                if std.json.encode(row.read<ToolReceipt>("receipt")?) != std.json.encode(receipt) { return false }
+            }
+            std.sys.Clock.sleep(std.time.nanos(61000000000))
+            let (again,idle) = tool_once(w,edge)?
+            again == 0 && std.json.encode(idle) == std.json.encode(Cycle { tenant_id:"acme" }) &&
+                sends.load(.Relaxed) == expected.tool_calls && tool_status(server)?.ordered() == row.ordered()
+        }
+    }
+}
+
+test "a scale reply carrying profile evidence becomes one unknown receipt" {
+    assert tool_reply_case(.WrongProfile,false)?
+}
+
+test "a tool answer at or after the lease deadline leaves the renewed revision for review" {
+    assert tool_reply_case(.Deadline,false)?
+    assert tool_reply_case(.Late,false)?
+}
+
+test "cancelling a dispatched tool before its reply preserves the stop without another send" {
+    assert tool_reply_case(.Stopped,false)?
+}
+
+test "worker once prints the review and exits two after a lost tool reply" {
+    assert tool_reply_case(.Lost,false)?
+}
+
+test "worker once distinguishes a failed action from success, a withdrawal and an idle restart" {
+    assert tool_reply_case(.Failure,false)?
+    assert tool_reply_case(.Success,false)?
+    assert tool_reply_case(.Withdrawn,false)?
+}
