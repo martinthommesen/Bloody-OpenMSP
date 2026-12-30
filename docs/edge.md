@@ -76,7 +76,7 @@ If the worker rejects `edge.json`, it prints a fault and exits with code 1 befor
 | --- | --- |
 | `gateway.address` and `gateway.identity.peer_name` | Use a numeric IP address with a nonzero port and the gateway's exact lowercase DNS name. |
 | `gateway.timeout_ms` | Use `100` to `30000` milliseconds, inclusive. The default is `10000`. |
-| `zone` | Match the gateway principal's actor and the zone in each tool's `secret_ref_uri`. |
+| `zone` | Match the gateway principal's actor and the zone in each tool's `secret_ref_uri`. Use 1 to 128 ASCII letters, digits, hyphens, underscores, dots or tildes. A lone dot is invalid. Consecutive dots anywhere in a [credential reference](../domains/integrations/destination.blood) cause a credential mapping error, even if the zone matches. For example, use `west.lab` instead of `west..lab`. |
 | `gateway_credential_env` | Choose a different variable from each tool's `credential_env`. Each name starts with `OPENMSP_WORKER_KEY_` followed by one or more uppercase ASCII letters, digits or underscores. The whole name can contain up to 128 characters. |
 | `peers` | Include 1 to 128 entries. Set `kind` to `tool` for each entry. |
 
