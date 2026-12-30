@@ -1,0 +1,130 @@
+namespace openmsp
+
+priv fn sample_ticket_customer(tenant: str) -> Doc {
+    let party = field("@type","RelatedPartyRefOrPartyRoleRef")
+    party.set("role","customer")
+    let organization = field("@type","PartyRef")
+    organization.set("@referredType","Organization")
+    organization.set("id",tenant)
+    party.put("partyOrPartyRole",organization)
+    party
+}
+
+priv fn ticket_for_customers(parties: Vec<Doc>) -> Doc {
+    let body = field("name","Restore cooling")
+    body.set("@type","TroubleTicket")
+    body.set("description","Cold room alarm")
+    body.set("ticketType","incident")
+    body.set("severity","major")
+    body.put("relatedParty",parties)
+    body
+}
+
+priv fn ticket_has_customer(row: Doc,tenant: str) -> bool {
+    let parties = row.items("relatedParty")
+    parties.len() == 1 && parties[0].ordered() == sample_ticket_customer(tenant).ordered()
+}
+
+test "TMF621 selects a company from the organization alone and projects the stored customer on every ticket view" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/ticket-customer.db")?
+        let party = sample_ticket_customer("acme")
+        let reference = party.child("partyOrPartyRole")
+        reference.set("name","Client-supplied label")
+        party.put("partyOrPartyRole",reference)
+        let body = ticket_for_customers([party])
+        provide { Web(s.clone()) } {
+            let post = http.TestReq.post(TICKET_API).header("Idempotency-Key","room").json(body)
+            let created = exchange(move post,201).json<Doc>()?
+            assert ticket_has_customer(created,"acme")
+            let path = "${created.require("href")?}?tenantId=acme"
+            let saved = std.json.encode(order_storage(s)?)
+            let read = exchange(http.TestReq.get(path),200)
+            assert read.json<Doc>()?.ordered() == created.ordered()
+            let selected = exchange(http.TestReq.get("$TICKET_API?tenantId=acme&fields=relatedParty"),200)
+            let rows = selected.json<Vec<Doc>>()?
+            assert rows.len() == 1 && rows[0].ordered() == created.only("id @type href relatedParty").ordered()
+            let _ = exchange(http.TestReq.get(path),404,TEST_CLIENT)
+            body.set("name","Different ticket")
+            let _ = exchange(http.TestReq.post(TICKET_API).header("Idempotency-Key","room").json(body),409)
+            let _ = exchange(edits(path,r#"{"relatedParty":[]}"#,1,MERGE_JSON),400)
+            assert std.json.encode(order_storage(s)?) == saved
+            let changed = exchange(rename_with(path,"\"1\""),200).json<Doc>()?
+            assert changed.text("name") == "After" && ticket_has_customer(changed,"acme")
+        }
+    }
+}
+
+test "malformed ticket references fail before a company default or an earlier party can consume the key" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/malformed-customer.db")?
+        let before = std.json.encode(order_storage(s)?)
+        let good = sample_ticket_customer("acme")
+        let invalid_parties: Vec<Doc> = []
+        for key in ["@type","role","partyOrPartyRole"] {
+            let party = good.clone()
+            party.remove(key)
+            invalid_parties.push(party)
+        }
+        for key in ["@type","@referredType","id"] {
+            let target = good.child("partyOrPartyRole")
+            target.remove(key)
+            let party = good.clone()
+            party.put("partyOrPartyRole",target)
+            invalid_parties.push(party)
+        }
+        for value in [std.json.Value.Null,.Bool(true),.Str(" ")] {
+            let target = good.child("partyOrPartyRole")
+            target.put("id",value)
+            let party = good.clone()
+            party.put("partyOrPartyRole",target)
+            invalid_parties.push(party)
+        }
+        let mixed = good.clone()
+        mixed.set("id","acme")
+        invalid_parties.push(mixed)
+        let wrong = good.clone()
+        wrong.set("@type","RelatedEntity")
+        invalid_parties.push(wrong)
+        let person = good.clone()
+        let target = good.child("partyOrPartyRole")
+        target.set("@referredType","Individual")
+        person.put("partyOrPartyRole",target)
+        invalid_parties.push(person)
+        provide { Web(s.clone()) } {
+            let malformed = field("name","Restore cooling")
+            malformed.put("relatedParty",std.json.Value.Null)
+            let _ = exchange(http.TestReq.post(TICKET_API).header("Idempotency-Key","fix").json(malformed),400,TEST_CLIENT)
+            for party in invalid_parties {
+                let body = ticket_for_customers([good.clone(),party.clone()])
+                let _ = exchange(http.TestReq.post(TICKET_API).header("Idempotency-Key","fix").json(body),400,TEST_CLIENT)
+            }
+            assert std.json.encode(order_storage(s)?) == before
+            let body = ticket_for_customers([good])
+            let post = http.TestReq.post(TICKET_API).header("Idempotency-Key","fix").json(body)
+            assert ticket_has_customer(exchange(move post,201,TEST_CLIENT).json<Doc>()?,"acme")
+        }
+    }
+}
+
+test "other work APIs still use their own flat customer reference" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/tmf/other-customers.db")?
+        let _ = order_offer(s,false)?
+        let flat = parse(r#"{"role":"customer","id":"acme"}"#)?
+        provide { Web(move s) } {
+            for path in ["changeManagement/v5/changeRequest","serviceProblemManagement/v5/serviceProblem","serviceOrdering/v5/serviceOrder"] {
+                let body = field("name","Office access")
+                body.put<Vec<Doc>>("relatedParty",[flat.clone()])
+                if path.starts_with("serviceOrdering/") {
+                    let line = parse(r#"{"id":"vpn","action":"add","service":{"serviceSpecification":{"id":"access.vpn"}}}"#)?
+                    body.put<Vec<Doc>>("serviceOrderItem",[line])
+                }
+                let result = exchange(http.TestReq.post("/tmf-api/$path").json(body),201).json<Doc>()?
+                assert result.only("relatedParty").ordered() == body.only("relatedParty").ordered()
+                body.put<Vec<Doc>>("relatedParty",[sample_ticket_customer("acme")])
+                let _ = exchange(http.TestReq.post("/tmf-api/$path").json(body),400)
+            }
+        }
+    }
+}

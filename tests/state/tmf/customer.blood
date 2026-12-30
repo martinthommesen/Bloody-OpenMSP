@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TicketCustomerModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketCaller { Owner, ScopedOwner, Requester, ForeignQuery }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketPartyCase { Omitted, Home, Other, Repeated, Conflicting, PartyRole, Flat }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TicketCustomerCase {
+    priv caller: TicketCaller = .Owner
+    priv party: TicketPartyCase = .Home
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketCustomerStep { As(TicketCaller), Supply(TicketPartyCase) }
+
+priv fn ticket_party_body(input: TicketPartyCase) -> Doc fails { Fault } {
+    let home = sample_ticket_customer("acme")
+    match input {
+        .Omitted => field("name","Restore cooling")
+        .Home => ticket_for_customers([home])
+        .Other => ticket_for_customers([sample_ticket_customer("west")])
+        .Repeated => ticket_for_customers([home.clone(),home])
+        .Conflicting => ticket_for_customers([home,sample_ticket_customer("west")])
+        .PartyRole => {
+            let role = parse(r#"{"@type":"PartyRoleRef","@referredType":"Customer","id":"acme","partyId":"acme"}"#)?
+            home.put("partyOrPartyRole",role)
+            ticket_for_customers([home])
+        }
+        .Flat => ticket_for_customers([parse(r#"{"role":"customer","id":"acme"}"#)?])
+    }
+}
+
+priv fn ticket_customer_status(s: TicketCustomerCase) -> u16 {
+    if s.party is .PartyRole | .Flat { return 400 }
+    if s.caller == .ForeignQuery || s.party == .Conflicting { return 403 }
+    if s.party == .Other && s.caller != .Owner { return 403 }
+    if s.party == .Omitted && s.caller == .Owner { return 400 }
+    201
+}
+
+priv fn customer_ticket_post(path: str,body: Doc,token: str) -> http.TestRes needs { http.App } {
+    http.call_req(http.TestReq.post(path).header("Idempotency-Key","customer").json(body).bearer(token))
+}
+
+priv fn ticket_customer_agrees(s: TicketCustomerCase) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,std.json.Bad,std.Malformed } {
+    let server = transport_fixture("/model/customer.db")?
+    let _ = test_owner(server,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+    let home = std.json.encode(order_storage(server)?)
+    let west = std.json.encode(order_storage(server,"west")?)
+    let directory = std.json.encode(order_storage(server,"_provider")?)
+    let path = match s.caller {
+        .Owner | .Requester => TICKET_API.clone()
+        .ScopedOwner => "$TICKET_API?tenantId=acme"
+        .ForeignQuery => "$TICKET_API?tenantId=west"
+    }
+    let token = if s.caller is .Requester | .ForeignQuery { TEST_CLIENT } else { TEST_OWNER }
+    let tenant = if s.caller == .Owner && s.party == .Other { "west" } else { "acme" }
+    provide { Web(server.clone()) } {
+        let body = ticket_party_body(s.party)?
+        let result = customer_ticket_post(path,body,token)
+        if result.error.is_some() || result.status != ticket_customer_status(s) { return false }
+        if result.status != 201 {
+            if home != std.json.encode(order_storage(server)?) || west != std.json.encode(order_storage(server,"west")?) ||
+                directory != std.json.encode(order_storage(server,"_provider")?) { return false }
+            path = TICKET_API.clone()
+            body = ticket_party_body(.Home)?
+            result = customer_ticket_post(path,body,token)
+            if result.error.is_some() || result.status != 201 { return false }
+        }
+        let created = result.json<Doc>()?
+        let saved = order_storage(server,tenant)?
+        let work = saved.get("work_item",created.require("id")?)?
+        if saved.count("work_item") != 1 || work.text("tenant_id") != tenant || !ticket_has_customer(created,tenant) { return false }
+        let repeat = customer_ticket_post(path,body,token)
+        if repeat.error.is_some() || repeat.status != 201 || repeat.body_text()? != result.body_text()? { return false }
+        if std.json.encode(saved) != std.json.encode(order_storage(server,tenant)?) ||
+            directory != std.json.encode(order_storage(server,"_provider")?) { return false }
+        if tenant == "west" { home == std.json.encode(order_storage(server)?) }
+        else { west == std.json.encode(order_storage(server,"west")?) }
+    }
+}
+
+impl verify.Named<TicketCustomerStep> for TicketCustomerModel {
+    fn action_name(_m: Self,a: TicketCustomerStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TicketCustomerCase,TicketCustomerStep> for TicketCustomerModel {
+    fn init(_m: Self,mut out: Vec<TicketCustomerCase>) { out.push(TicketCustomerCase {}) }
+    fn actions(_m: Self,_s: TicketCustomerCase,mut out: Vec<TicketCustomerStep>) {
+        for caller in TicketCaller.values() { out.push(.As(caller)) }
+        for party in TicketPartyCase.values() { out.push(.Supply(party)) }
+    }
+    fn step(_m: Self,s: TicketCustomerCase,a: TicketCustomerStep) -> Option<TicketCustomerCase> {
+        let next = s
+        match a {
+            .As(caller) => next.caller = caller
+            .Supply(party) => next.party = party
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TicketCustomerCase,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            if !(ticket_customer_agrees(s) ?? false) {
+                errors.push(verify.FailureId.invariant("TMF621 customer",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: a ticket customer selects one authorized company and a corrected keyed request commits only once" {
+    let spec = verify.spec<TicketCustomerModel,TicketCustomerCase,TicketCustomerStep>(TicketCustomerModel {})
+    let run = spec.try_explore(.{ name:"TMF621 customer",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 308
+}
