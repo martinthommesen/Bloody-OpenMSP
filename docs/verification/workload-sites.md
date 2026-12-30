@@ -5,6 +5,8 @@ Use the [site fixture](../../adapters/qualification/site.blood) to turn [schedul
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
 ```sh
+blood test tests/qualification/site_prefix.blood --engine native
+blood test tests/state/qualification/site_prefix.blood --engine native
 blood test tests/qualification/site.blood --engine native
 blood test tests/state/qualification/site.blood --engine native
 blood test tests/qualification/site_result.blood --engine native
@@ -17,6 +19,14 @@ blood test tests/state/qualification/site_result.blood --engine native
 2. Call `install_workload_site(path,secret,plan,customer,number)?` for each selected site. Store its returned `WorkloadSite` by customer and zero-based site number. Keep the registered site in `site_row`. Each site has 20 purchased units, 80 configuration items and the tier's directed links. The administrator registers the site, reviews the order and registers its inventory connector. The worker supplies that binding and version on the original assertion batch and subsequent updates.
 3. Setup commits one command at a time. If interrupted, retry against the same isolated store before starting the workload. The installer reads back the registered site and connector, checks each received unit against its generated serial, manufacturer, model, SKU, tag and price, then compares all 20 IDs in scheduled order with the original receipt. The order returned by [ListAssets](../reference/assets.md#listassets) cannot change the selected equipment. Stop on a mismatch. Use a fresh store for a new trial.
 4. Load all five sites in a region before evaluating a cross-site traversal. Each tenth link crosses a site boundary. Check endpoint coverage using the [inventory checks](inventory-workloads.md) before drawing conclusions about impact. A single installed site suffices to exercise command dispatch and cannot establish regional completeness.
+
+## Pause before the first observations
+
+Use `prepare_workload_site(path,secret,plan,customer,number)?` when a trial needs the registered site, received equipment and verified connector before collecting observations. The returned `PendingWorkloadSite` holds the generated site and the saved identifiers. Preparation issues no assertion command. Retrying it on a populated store leaves earlier observations in place.
+
+For each site, build `initial_workload_assertions(ready)?` and send that exact request to [IngestAssertions](../reference/context.md#ingestassertions) as `workload_principal(plan,customer,.Worker)?`. Keep the same collector, company, connector revision and retry key if the reply is lost. A Reference region has five separate batches of 380 assertions, each with 80 nodes and 300 links.
+
+Pass the confirmed reply for that request to `accept_workload_site(move ready,reply)?`. It consumes the pending site, checks the accepted count and returns the fingerprinted `WorkloadSite`. Equal counts cannot identify which batch produced a reply. Keep each reply paired with its own request. A missing or malformed count fails with 400 and a different count fails with 409. Neither error undoes a committed command.
 
 ## Resolve an offer
 
@@ -50,6 +60,10 @@ For a command, stop timing the attempt when its reply arrives. Then call [confir
 Record `Verified(0)` for a confirmed read and `Verified(1)` for one confirmed refresh or purchase. Attach a replay to the original offer once. A newer journal position yields `Unresolved`, even for an unrelated write. A different epoch, older position or mismatched evidence yields `Incorrect`. A failed comparison read propagates its fault. Give no credit in these cases.
 
 ## What the checks establish
+
+The [SitePrefix model](../../tests/state/qualification/site_prefix.blood) requires a nonempty exhaustive `Proved` result with 15 states and 90 transitions. One Small site needs 280 assertions, one Reference site needs 380 and one Stress site needs 680. Each step chooses the next site or supplies an exact count, one fewer, one more, a missing count or a numeric string. The model checks the request keys, connector version, ordered asset IDs, fingerprint and unchanged reply. Only the exact count can bind the site. It excludes storage, dispatch and concurrent changes.
+
+The [interruption test](../../tests/qualification/site_prefix.blood) opens the prepared Reference site before any observations exist. The ordinary installer resumes setup. The original collector then replays the same batch and tries a changed connector version under the same key. The replay and refusal must both leave the saved store unchanged.
 
 The [SiteOffer model](../../tests/state/qualification/site.blood) requires a nonempty exhaustive `Proved` result with 60 states and 420 edges. Ten fixed offers cover six operator reads, two owner traversals, a worker refresh and the administrator's purchase input before review. Each has six conditions, comprising a valid offer, wrong role, changed target, exhausted index, foreign company or different site. Actions advance the offer or select any condition. Each state checks acceptance or refusal, unchanged site data and the correctly bound request after correction.
 
