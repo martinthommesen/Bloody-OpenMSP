@@ -1,0 +1,132 @@
+namespace openmsp
+
+priv struct ReportAvailabilityModel {
+    priv delivery: SupportedDelivery
+    priv duty: str
+    priv now: u64
+    priv initial: str
+}
+
+@derive(Copy,Eq,Hash)
+priv enum ReportAuthority { Signed, Withdrawn, Restored, Revoked }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReportAction { Check, Submit, Withdraw, Restore, Revoke }
+
+@derive(Eq,Hash)
+priv struct ReportState {
+    priv snapshot: str
+    priv authority: ReportAuthority = .Signed
+    priv id: str = ""
+    priv broken: str = ""
+}
+
+impl verify.Named<ReportAction> for ReportAvailabilityModel {
+    fn action_name(_m: Self,action: ReportAction) -> str { std.text.show(action) }
+}
+
+priv fn single_report(t: Tx,id: str,duty: str) -> bool fails { Fault } {
+    for kind in ["work_item","work_agreement","service_case","service_case_message"] {
+        if t.all(kind).len() != 1 { return false }
+    }
+    let row = t.get("service_case",id)?
+    let work = t.get("work_item",row.require("work_item_id")?)?
+    let agreement = t.get("work_agreement",work.require("id")?)?
+    row.text("reported_by") == "lee" && row.text("origin") == "CUSTOMER" && row.text("duty") == duty &&
+        work.text("service_case_id") == id && work.text("visibility") == "MSP_INTERNAL" &&
+        work.text("kind") == "TROUBLE_TICKET" && !agreement.read<bool>("automatic")? &&
+        t.all("service_case_message")[0].text("case_id") == id
+}
+
+priv fn report_step(m: ReportAvailabilityModel,s: ReportState,action: ReportAction) -> ReportState fails { Fault } {
+    let t = trial_tx()
+    t.now = m.now
+    t.data = std.json.decode<Partition>(s.snapshot) ?? fail conflict("invalid report snapshot")
+    t.who = agreement_owner()
+    let site = m.delivery.item.site
+    let next = s.clone()
+    match action {
+        .Withdraw => {
+            let q = field("site_id",site)
+            q.number("expected_version",t.get("site_readiness",site)?.read<u64>("version")?)
+            q.set("reason","Review the support arrangements")
+            let _ = scoped_call(mut t,"WithdrawSiteReadiness",q)?
+            next.authority = .Withdrawn
+        }
+        .Restore => {
+            let prior = t.get("site_readiness",site)?
+            let _ = activation_handover(mut t,site,prior.read<Doc>("config")?,prior.read<u64>("version")?)?
+            next.authority = .Restored
+        }
+        .Revoke => {
+            let _ = site_revoke(mut t,m.delivery.grant)?
+            next.authority = .Revoked
+        }
+        .Check => {
+            t.who = site_principal("lee")
+            let q = request_for(m.delivery)
+            q.set("duty",m.duty)
+            if s.authority == .Revoked {
+                if !refused_command(mut t,.GetSupportCoverage,report_check(q),403) { fail conflict("lost grant exposed availability") }
+            } else if report_available(mut t,q)? != (s.authority != .Withdrawn) { fail conflict("wrong availability") }
+            if std.json.encode(t.data) != s.snapshot { fail conflict("checking a duty changed the tenant") }
+            return next
+        }
+        .Submit => {
+            t.who = site_principal("lee")
+            let q = request_for(m.delivery)
+            q.set("duty",m.duty)
+            if s.authority == .Revoked || (s.authority == .Withdrawn && s.id.is_empty()) {
+                let status = if s.authority == .Revoked { 403u64 } else { 409u64 }
+                if !refused_command(mut t,.RequestServiceSupport,q,status) { fail conflict("invalid refusal or partial submission") }
+                return next
+            }
+            let count = t.data.receipts.len()
+            let receipt = scoped_call(mut t,"RequestServiceSupport",q)?.child("case")
+            let id = receipt.require("id")?
+            if !s.id.is_empty() {
+                if id != s.id || std.json.encode(t.data) != s.snapshot { fail conflict("retry changed a report") }
+                return next
+            }
+            if t.data.receipts.len() != count+1 || !single_report(t,id,m.duty)? { fail conflict("report lost its private incident") }
+            next.id = id
+        }
+    }
+    next.snapshot = std.json.encode(t.data)
+    next
+}
+
+impl verify.Model<ReportState,ReportAction> for ReportAvailabilityModel {
+    fn init(m: Self,mut out: Vec<ReportState>) { out.push(ReportState { snapshot:m.initial.clone() }) }
+    fn actions(_m: Self,s: ReportState,mut out: Vec<ReportAction>) {
+        out.push(.Check)
+        out.push(.Submit)
+        match s.authority {
+            .Signed => { out.push(.Withdraw); out.push(.Revoke) }
+            .Withdrawn => out.push(.Restore)
+            .Restored | .Revoked => {}
+        }
+    }
+    fn step(m: Self,s: ReportState,action: ReportAction) -> Option<ReportState> {
+        let next = report_step(m,s,action) catch {
+            problem => ReportState { snapshot:s.snapshot.clone(),broken:problem.message.clone() }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ReportState,mut errors: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() { errors.push(verify.FailureId.invariant("ReportAvailability",.Custom(s.broken.clone()))) }
+    }
+}
+
+test "model: checking, withdrawing and renewing support preserve private intake and authorized replay" {
+    let t = trial_tx()
+    let delivery = supported_delivery(mut t,false,false)?
+    for duty in ["repair","Repair HVAC"] {
+        if duty == "Repair HVAC" { publish_repair_duty(mut t,delivery.item.site)? }
+        let model = ReportAvailabilityModel { delivery:delivery.clone(),duty:duty.clone(),now:t.now,initial:std.json.encode(t.data) }
+        let spec = verify.spec<ReportAvailabilityModel,ReportState,ReportAction>(model)
+        let run = spec.try_explore(.{ name:"ReportAvailability",deadlock:true,max_states:.Some(9) })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 9 && run.space.generated_edges() == 24
+    }
+}
