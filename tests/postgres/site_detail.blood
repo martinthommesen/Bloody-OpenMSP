@@ -31,3 +31,88 @@ test "site rights and subscription terms qualify with their original v25 identit
         }
     }
 }
+
+// Compare the two workspace requests independently. The buyer can open
+// this site's bill, but the client did not delegate access to plan prices.
+priv fn site_detail_reads(s: Server,sale: Doc,annex: str,position: Doc) -> Vec<ServiceRead>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let owner = commerce_reviewer()
+    let admin = Principal { tenant:"acme",actor:"office",role:.Admin }
+    let manager = Principal { tenant:"acme",actor:"manager",role:.Client }
+    let buyer = site_principal("buyer")
+    let site = sale.require("site_id")?
+    let id = sale.require("id")?
+    let query = field("site_id"," $site ")
+    let reads: Vec<ServiceRead> = []
+    for who in [owner.clone(),admin.clone(),manager.clone(),buyer.clone()] {
+        let read = observed_service(s,who,.GetSite,query)
+        let .Ok(answer) = read.answer else { fail conflict("expected site access") }
+        let row = answer.read<Doc>("site")?
+        assert answer.child("consistency").ordered() == position.ordered() && row.require("id")? == site
+        assert row.strings("rights").contains("SUBSCRIPTIONS") == (who.role != .Requester)
+        if who.role == .Requester { assert row.strings("rights") == ["VIEW","BILLING"] }
+        if who.role == .Client { assert row.strings("rights") == ["VIEW","BILLING","ADMINISTER","SUBSCRIPTIONS"] }
+        reads.push(read)
+    }
+
+    let q = contract_query(sale)
+    let keyed = q.clone()
+    keyed.set("idempotency_key","read-contract")
+    let first = observed_service(s,owner,.GetSubscription,keyed)
+    let .Ok(answer) = first.answer else { fail conflict("expected subscription access") }
+    let saved = answer.read<Doc>("subscription")?
+    assert answer.child("consistency").ordered() == position.ordered() && saved.require("id")? == id
+    assert saved.text("status") == "ACTIVE" && saved.text("external_order_ref") == "private-order"
+    assert saved.read<u64>("quantity")? == 1 && saved.read<u64>("monthly_unit_minor")? == 2800
+    let padded = query.clone()
+    padded.set("subscription_id"," $id ")
+    reads.push(first)
+    reads.push(checked_setting(s,admin,.GetSubscription,padded,.Ok(setting_reply("subscription",saved,position))))
+    reads.push(checked_setting(s,owner,.GetSubscription,keyed,.Ok(setting_reply("subscription",saved,position))))
+    let early = q.clone()
+    early.set("at",stamp(FEB_1-1))
+    let pending = saved.clone()
+    pending.set("status","PENDING")
+    pending.toggle("active",false)
+    reads.push(checked_setting(s,manager,.GetSubscription,early,.Ok(setting_reply("subscription",pending,position))))
+
+    let wrong = q.clone()
+    wrong.set("site_id",annex)
+    let bad_time = query.clone()
+    bad_time.set("at","2026-02-01T00:00:00.1Z")
+    let foreign = Principal { tenant:"west",actor:"manager",role:.Client }
+    let stale = field("consistency",field("min_jetstream_seq",std.u64.MAX))
+    reads.push(checked_setting(s,buyer,.GetSubscription,q,.Err(denied())))
+    reads.push(checked_setting(s,site_principal("retired"),.GetSite,query,.Err(denied())))
+    reads.push(checked_setting(s,manager,.GetSubscription,wrong,.Err(denied())))
+    reads.push(checked_setting(s,manager,.GetSubscription,bad_time,.Err(invalid("expected an exact whole second"))))
+    reads.push(checked_setting(s,foreign,.GetSite,query,.Err(denied())))
+    reads.push(checked_setting(s,admin,.GetSubscription,stale,.Err(conflict("replica behind requested sequence"))))
+    assert reads.len() == 14
+    reads
+}
+
+// A foreign payload at a fresh local address can only be observed after
+// site authorization, time validation and contract ID selection succeed.
+priv fn check_contract_failures(mut db: openmsp.postgres.Session,sale: Doc,before: str)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let foreign = sale.clone()
+    foreign.set("tenant_id","west")
+    foreign.set("id","wrong-company-contract")
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    let key = RecordKey { family:"commercial_subscription",id:foreign.require("id")? }
+    let address = record_location(STORE_TEST_KEY,"acme",key)
+    assert lookup_record(mut db,address)?.is_none() && foreign.read<u64>("version")? == 1
+    store_record(mut db,STORE_TEST_KEY,"acme",address,1,foreign)?
+    let added = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    assert added != before
+    let manager = Principal { tenant:"acme",actor:"manager",role:.Client }
+    let query = contract_query(foreign)
+    let malformed = query.clone()
+    malformed.set("at","2026-02-01T00:00:00.1Z")
+    site_detail_failure(mut db,site_principal("buyer"),.GetSubscription,query,denied())?
+    site_detail_failure(mut db,manager,.GetSubscription,malformed,invalid("expected an exact whole second"))?
+    site_detail_failure(mut db,manager,.GetSubscription,query,conflict("record does not match its address"))?
+    assert alert_trial_contents(mut db,STORE_TEST_KEY)? == added
+}
