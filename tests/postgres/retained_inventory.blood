@@ -1,0 +1,141 @@
+namespace openmsp
+
+// Capture 16 repeats the previous device. Its timestamp and sequence
+// advance while its evidence revision stays at 15.
+priv fn retained_inventory_row(site: str,source: str,start: u64,sequence: u64,detail: bool = false) -> Doc {
+    let revision = if sequence == 16 { 15u64 } else { sequence }
+    let payload = field<Vec<Doc>>("equipment",[inventory_equipment("Unit-$revision")])
+    let row = field("source_id",source)
+    row.set("site_id",site)
+    row.set("actor","capture-1")
+    row.number("source_version",1)
+    row.number("manifest_version",0)
+    row.number("sequence",sequence)
+    row.number("evidence_revision",revision)
+    row.number("observed_at",start+sequence)
+    row.number("received_at",start+sequence)
+    row.number("equipment_count",1)
+    row.number("skipped_logical",0)
+    row.set("payload_hash",digest(payload.ordered()))
+    if detail { row.merge(payload,"equipment") }
+    row
+}
+
+priv fn retained_inventory_page(position: Doc,rows: Vec<Doc>,total: u64,next: str = "") -> Doc {
+    let meta = field("total_count",total)
+    if !next.is_empty() { meta.set("next_page_token",next) }
+    let answer = field("snapshots",rows)
+    answer.put("page",meta)
+    answer.put("consistency",position)
+    answer
+}
+
+priv fn retained_inventory_trial(s: Server) -> (str,Vec<ServiceRead>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let staff = Principal { tenant:"acme",role:.Operator,actor:"desk" }
+    let foreign = Principal { tenant:"west",role:.Operator,actor:"desk" }
+    let client = Principal { tenant:"acme",role:.Client,actor:"viewer" }
+    let site = enrolled_office(s)?.require("id")?
+    let _ = purchase_grant(s,site,client.actor,client.role,["VIEW"])?
+    let source = office_source(s,site)?.require("id")?
+    let start = wall_seconds()
+    for sequence in 1..=17 {
+        office_observe(s,source,if sequence == 16 { "Unit-15" } else { "Unit-$sequence" })?
+    }
+    let sibling = inventory_profile(site,"empty")
+    sibling.set("idempotency_key","empty-inventory")
+    let registered = test_owner(s,.RegisterInventorySource,sibling)?
+    let empty = field("source_id",registered.child("source").require("id")?)
+    let position = registered.read<Doc>("consistency")?
+    let before = inspect_store(s.path,s.secret,"")?
+    assert run_command(s.path,s.secret,client,.GetSite,field("site_id",site))?.child("site").text("id") == site
+
+    let snapshot = Operation.GetInventorySnapshot
+    let history = Operation.ListInventoryHistory
+    let latest = field("source_id",source)
+    latest.number("sequence",17)
+    let oldest = field("source_id"," $source ")
+    oldest.number("sequence",2)
+    let replaced = field("source_id",source)
+    replaced.number("sequence",1)
+    let unused = empty.clone()
+    unused.number("sequence",1)
+    let first = field("source_id"," $source ")
+    first.put("page",field("page_size",7u64))
+    let next = field("page_token","7")
+    next.number("offset",1)
+    let rest = field("source_id",source)
+    rest.put("page",next)
+    let headers: Vec<Doc> = []
+    for i in 0..16 { headers.push(retained_inventory_row(site,source,start,17-i)) }
+    let current = setting_reply("snapshot",retained_inventory_row(site,source,start,17,true),position)
+    let prior = setting_reply("snapshot",retained_inventory_row(site,source,start,2,true),position)
+    let reads: Vec<ServiceRead> = [
+        checked_setting(s,staff,snapshot,latest,.Ok(current)),
+        checked_setting(s,staff,snapshot,replaced,.Err(missing("inventory snapshot"))),
+        checked_setting(s,staff,snapshot,unused,.Err(missing("inventory_snapshot"))),
+        checked_setting(s,staff,snapshot,oldest,.Ok(prior)),
+        checked_setting(s,staff,history,first,.Ok(retained_inventory_page(position,headers.slice(0,7),16,"7"))),
+        checked_setting(s,staff,history,rest,.Ok(retained_inventory_page(position,headers.slice(7,16),16))),
+        checked_setting(s,staff,history,empty,.Ok(retained_inventory_page(position,[],0)))
+    ]
+    // For staff, a missing source takes precedence over an extra field,
+    // which in turn takes precedence over a malformed sequence or page.
+    for op in [snapshot,history] {
+        let valid = if op == snapshot { latest.clone() } else { first.clone() }
+        let bad = field("source_id",source)
+        if op == snapshot { bad.set("sequence","wrong") }
+        else { bad.put("page",field("page_token","wrong")) }
+        let error = if op == snapshot { invalid("invalid sequence") } else { invalid("invalid page token") }
+        let extra = bad.clone()
+        extra.toggle("extra",true)
+        let absent = extra.clone()
+        absent.set("source_id","absent")
+        let ahead = absent.clone()
+        ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+        reads.push(checked_setting(s,staff,op,bad,.Err(error)))
+        reads.push(checked_setting(s,staff,op,extra,.Err(invalid("unexpected field extra"))))
+        reads.push(checked_setting(s,staff,op,absent,.Err(missing("inventory_source"))))
+        reads.push(checked_setting(s,staff,op,Doc {},.Err(invalid("missing or invalid source_id"))))
+        reads.push(checked_setting(s,staff,op,ahead,.Err(conflict("replica behind requested sequence"))))
+        reads.push(checked_setting(s,client,op,valid,.Err(denied())))
+        reads.push(checked_setting(s,client,op,Doc {},.Err(denied())))
+        reads.push(checked_setting(s,foreign,op,valid,.Err(denied())))
+    }
+    assert inspect_store(s.path,s.secret,"")? == before
+    (before.snapshot_id.clone(),reads)
+}
+
+test "retained equipment reads preserve the wrapped sequence, evidence and page boundary" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/retained/local.db")?
+        let (_,reads) = retained_inventory_trial(s)?
+        assert reads.len() == 23
+        for read in reads {
+            if read.answer.is_ok() { assert record_command_scope(read.who,read.op,read.input)? == "acme" }
+        }
+    }
+}
+
+priv fn compare_retained_inventory(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let clock = std.sys.Clock.wall().ns
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(clock)
+        let s = transport_fixture(path)?
+        let (pin,reads) = retained_inventory_trial(s)?
+        {
+            let db = openmsp.postgres.connect(config)?
+            defer openmsp.postgres.close(move db)?
+            let before = stage_alert_states(mut db,s,pin)?
+            let marks = trial_progress_rows(mut db)?
+            assert marks.len() == 3
+            for read in reads { compare_observation_call(mut db,read)? }
+            assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+        }
+        expect_empty_acme_target(config,s.secret)?
+        let _ = inspect_store(path,s.secret,pin)?
+    }
+}
