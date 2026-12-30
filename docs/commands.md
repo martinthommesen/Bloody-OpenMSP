@@ -101,7 +101,8 @@ Choose a [record accessor](../kernel/document.blood) that preserves the distinct
 | A required, nonblank label | `q.require("title")?` trims surrounding ASCII whitespace and rejects missing, blank or non-string input. |
 | An exact type | `q.read<u64>("quantity")?` rejects a quoted number, fraction or negative quantity. Validate the allowed range separately. |
 | An exact form choice | `q.named<FinanceTab>("tab")?` uses the spelling produced by `tab.name()`. Use [the choice model](../tests/state/choice_names.blood) for a new control. Keep `read` for uppercase codes and custom JSON names. |
-| A distinction between omission and JSON `null` | Test `q.has("field")` before decoding. A missing field decodes like `null` through `read` alone. |
+| An optional value with a default | `q.optional<u64>("offset")? ?? 0` uses zero only when the field is absent. A supplied `null` or quoted number fails the type check. |
+| An explicit JSON `null` | Test `q.has("field")` before decoding a nullable value. A missing field decodes like `null` through `read` alone. |
 | A display default | `text`, `num` and `flag` can return an empty string, zero or false. `num` also accepts a string of decimal digits. Keep these defaults out of authorization decisions. |
 
 The [record decoder](../kernel/record_json.blood) rejects duplicate names even inside a nested object. The canonical representation sorts object keys and preserves array order and exact numeric spelling. Check the [field model](../tests/state/document.blood) before changing these rules. They affect request receipts and journal evidence.

@@ -122,7 +122,7 @@ Read a page of `party_roles`. A `scim_group_id` marks an assignment managed thro
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Remove a local assignment by `party_role_id`. A synchronized assignment requires a change through its group mapping.
+Remove a local assignment by `party_role_id`. Other grants of the same role remain. An assignment with `scim_group_id` returns 409. To withdraw that group's grants for all members, [remove its mapping](directory.md#deletescimgrouprolemapping).
 
 ## GetSupportAccess
 

@@ -1,0 +1,118 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct GroupRemovalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GroupReference { Unused, Work, Schedule, Policy }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum GroupRemovalAction { Delete, KeyedDelete, Operator, OtherTenant, RevokeLocal, RevokeManaged }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct GroupRemovalState {
+    priv reference: GroupReference
+    priv deleted: bool = false
+    priv revoked: bool = false
+    priv failed: Option<GroupRemovalAction> = .None
+}
+
+impl verify.Named<GroupRemovalAction> for GroupRemovalModel {
+    fn action_name(_m: Self,a: GroupRemovalAction) -> str { std.text.show(a) }
+}
+
+priv fn group_removal_step(s: GroupRemovalState,a: GroupRemovalAction) -> GroupRemovalState fails { Fault } {
+    let t = trial_tx()
+    let actor = commit_test(mut t,.ProvisionUser,field("userName","Toni"))?.require("id")?
+    let grant = field("engaged_subject_id",actor)
+    grant.set("spicedb_relation","viewer")
+    let local = commit_test(mut t,.UpsertPartyRole,grant)?.require("party_role_id")?
+    let request = field("displayName","Operations")
+    request.put<Vec<Doc>>("members",[field("value",actor)])
+    let id = commit_test(mut t,.ProvisionGroup,request)?.require("id")?
+    let _ = commit_test(mut t,.UpsertScimGroupRoleMapping,viewer_mapping(id))?
+    let managed = t.find("role","scim_group_id",id)?.require("id")?
+    let (kind,reference) = match s.reference {
+        .Unused => ("",Doc {})
+        .Work => ("work_item",priority_case(mut t,id,4,false)?)
+        .Schedule => ("schedule",example_rotation(mut t,id)?)
+        .Policy => ("policy",example_escalation(mut t,id)?)
+    }
+    let remove = field("id",id)
+    let revoke = field("party_role_id",local)
+    revoke.set("idempotency_key","local")
+    let prior = if s.revoked { commit_test(mut t,.RevokePartyRole,revoke)? } else { Doc {} }
+    if s.deleted { let _ = commit_test(mut t,.DeleteGroup,remove)? }
+
+    let (op,q,status) = match a {
+        .Delete => (Operation.DeleteGroup,remove,if s.deleted { 404u64 } else { 200u64 })
+        .KeyedDelete => {
+            remove.set("idempotency_key","delete")
+            (Operation.DeleteGroup,remove,400u64)
+        }
+        .Operator => {
+            t.who.role = .Operator
+            (Operation.DeleteGroup,remove,403u64)
+        }
+        .OtherTenant => {
+            remove.set("tenant_id","other")
+            (Operation.DeleteGroup,remove,403u64)
+        }
+        .RevokeManaged => {
+            (Operation.RevokePartyRole,field("party_role_id",managed),if s.deleted { 404u64 } else { 409u64 })
+        }
+        .RevokeLocal => (Operation.RevokePartyRole,revoke,200u64)
+    }
+    if status != 200 {
+        if !refused_command(mut t,op,q,status) { fail conflict("group removal refusal changed") }
+        return s
+    }
+    let before = std.json.encode(t.data)
+    let start = t.seq()
+    let reply = commit_test(mut t,op,q)?
+    if a == .RevokeLocal && s.revoked && (reply.ordered() != prior.ordered() || before != std.json.encode(t.data)) {
+        fail conflict("local grant replay changed")
+    }
+    let next = s
+    if a == .Delete { next.deleted = true } else { next.revoked = true }
+    let delta: u64 = if a == .Delete { 4 } else if s.revoked { 0 } else { 1 }
+    if t.seq() != start+delta || t.data.receipts.len() != (if next.revoked { 1 } else { 0 }) ||
+        t.data.has("role",local) == next.revoked || t.data.has("role",managed) == next.deleted ||
+        t.data.has("group",id) == next.deleted || t.data.has("mapping",id) == next.deleted ||
+        !t.data.has("user",actor) || !t.data.has("subject",actor) { fail conflict("unexpected role or group change") }
+    if !kind.is_empty() && t.get(kind,reference.require("id")?)?.ordered() != reference.ordered() {
+        fail conflict("team reference changed")
+    }
+    if next.deleted && s.reference == .Unused {
+        if t.data.has("team",id) { fail conflict("unused team remains") }
+    } else {
+        let team = t.get("team",id)?
+        let members = team.read<Doc>("members")?
+        if team.read<bool>("scim_managed")? == next.deleted || members.has(actor) == next.deleted ||
+            members.fields.len() != (if next.deleted { 0 } else { 1 }) ||
+            team.num("version") != (if next.deleted { 3 } else { 2 }) { fail conflict("unexpected roster") }
+    }
+    next
+}
+
+impl verify.Model<GroupRemovalState,GroupRemovalAction> for GroupRemovalModel {
+    fn init(_m: Self,mut out: Vec<GroupRemovalState>) {
+        for reference in GroupReference.values() { out.push(GroupRemovalState { reference }) }
+    }
+    fn actions(_m: Self,_s: GroupRemovalState,mut out: Vec<GroupRemovalAction>) {
+        for a in GroupRemovalAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: GroupRemovalState,a: GroupRemovalAction) -> Option<GroupRemovalState> {
+        .Some(group_removal_step(s,a) ?? GroupRemovalState { failed:.Some(a),..s })
+    }
+    fn check(_m: Self,s: GroupRemovalState,mut errors: Vec<verify.FailureId>) {
+        if s.failed.is_some() { errors.push(verify.FailureId.invariant("GroupRemoval",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: SCIM group deletion preserves local grants and keeps only referenced teams" {
+    let spec = verify.spec<GroupRemovalModel,GroupRemovalState,GroupRemovalAction>(GroupRemovalModel {})
+    let run = spec.try_explore(.{ name:"GroupRemoval",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}

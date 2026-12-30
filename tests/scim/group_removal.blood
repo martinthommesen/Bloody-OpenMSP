@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv fn viewer_mapping(group: str) -> Doc {
+    let q = field("group_id",group)
+    q.set("spicedb_relation","viewer")
+    q
+}
+
+priv fn viewer_grant(rows: Vec<Doc>,group: str) -> Doc fails { Fault } {
+    for row in rows {
+        if row.text("scim_group_id") == group && row.text("spicedb_relation") == "viewer" { return row.clone() }
+    }
+    fail missing("viewer grant")
+}
+
+test "deleting one SCIM group keeps assigned work and independently granted roles after reopening" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("group-removal")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("directory.db")?)?
+        let token = directory_client(s)?
+        provide { Web(s.clone()) } {
+            let tenant = field("tenant_id","acme")
+            let config = exchange(http.TestReq.post("/rpc/GetScimServiceProviderConfig").json(tenant),200,token).json<Doc>()?
+            assert config.child("patch").read<bool>("supported")? && config.child("filter").read<u64>("maxResults")? == 500
+            let (user,group) = directory_seed(token)?
+            let actor = user.require("id")?
+            let id = group.require("id")?
+            let support = field("displayName","Support")
+            support.put<Vec<Doc>>("members",[field("value",actor)])
+            let other = test_owner(s,.ProvisionGroup,support)?.require("id")?
+            let _ = test_owner(s,.UpsertScimGroupRoleMapping,viewer_mapping(id))?
+            let keep = test_owner(s,.UpsertScimGroupRoleMapping,viewer_mapping(other))?.child("mapping")
+            let grant = field("engaged_subject_id",actor)
+            grant.set("spicedb_relation","viewer")
+            let local = test_owner(s,.UpsertPartyRole,grant)?.require("party_role_id")?
+            let ticket = audit_incident(1)
+            ticket.set("assigned_team_id",id)
+            let work = test_owner(s,.CreateWorkItem,ticket)?.child("work_item")
+            let roles = test_owner(s,.ListPartyRoles,Doc {})?.items("party_roles")
+            assert roles.len() == 3 && viewer_grant(roles,"")?.text("id") == local
+            let mappings = "/rpc/ListScimGroupRoleMappings"
+            assert exchange(http.TestReq.post(mappings).json(tenant),200).json<Doc>()?.items("mappings").len() == 2
+
+            let initial = stored_text(s.path,"acme")?
+            let directory = stored_text(s.path,"_provider")?
+            let revoke = tenant.clone()
+            revoke.set("party_role_id",viewer_grant(roles,id)?.require("id")?)
+            revoke.set("idempotency_key","revoke")
+            let withdraw = "/rpc/RevokePartyRole"
+            let _ = exchange(http.TestReq.post(withdraw).json(revoke),409)
+            let _ = exchange(http.TestReq.post(mappings).json(tenant),403,token)
+            let remove = field("id",id)
+            remove.set("idempotency_key","delete")
+            let _ = exchange(http.TestReq.post("/rpc/DeleteGroup").json(remove),400,token)
+            remove.remove("idempotency_key")
+            let before = exchange(http.TestReq.post("/rpc/GetGroup").json(remove),200,token).json<Doc>()?
+            assert before.only("id members").ordered() == group.only("id members").ordered()
+            assert initial == stored_text(s.path,"acme")? && directory == stored_text(s.path,"_provider")?
+
+            let _ = exchange(http.TestReq.post("/rpc/DeleteGroup").json(remove),200,token)
+            let _ = exchange(http.TestReq.post("/rpc/GetGroup").json(remove),404,token)
+            let after = exchange(http.TestReq.post(mappings).json(tenant),200).json<Doc>()?.items("mappings")
+            assert after.len() == 1 && after[0].ordered() == keep.ordered()
+            let remaining = test_owner(s,.ListPartyRoles,Doc {})?.items("party_roles")
+            assert remaining.len() == 2 && viewer_grant(remaining,"")?.ordered() == viewer_grant(roles,"")?.ordered()
+            assert viewer_grant(remaining,other)?.ordered() == viewer_grant(roles,other)?.ordered()
+            let profile = scim_result(http.TestReq.get(user.child("meta").require("location")?),token)?
+            assert profile.ordered() == user.ordered()
+            let lookup = field("id_or_display_key",work.require("id")?)
+            assert test_owner(s,.GetWorkItem,lookup)?.child("work_item").text("assigned_team_id") == id
+            let team = field("team_id",id)
+            let saved = test_owner(s,.ListTeams,team)?.items("teams")
+            assert saved.len() == 1 && saved[0].text("id") == id && !saved[0].read<bool>("scim_managed")?
+            assert saved[0].read<Doc>("members")?.fields.is_empty() && saved[0].num("version") == 3
+            team.number("expected_version",2)
+            team.set("subject_pseudonym_id",actor)
+            let prior = stored_text(s.path,"acme")?
+            let stale = try test_owner(s,.SetTeamMember,team)
+            assert stale is .Err(e) && e.status == 409 && prior == stored_text(s.path,"acme")?
+            team.number("expected_version",3)
+            assert test_owner(s,.SetTeamMember,team)?.child("team").child("members").has(actor)
+
+            revoke.set("party_role_id",local)
+            let _ = exchange(http.TestReq.post(withdraw).json(revoke),403,token)
+            let result = exchange(http.TestReq.post(withdraw).json(revoke),200).json<Doc>()?
+            let committed = stored_text(s.path,"acme")?
+            assert exchange(http.TestReq.post(withdraw).json(revoke),200).json<Doc>()?.ordered() == result.ordered()
+            revoke.set("party_role_id","missing")
+            let _ = exchange(http.TestReq.post(withdraw).json(revoke),409)
+            let final_roles = test_owner(s,.ListPartyRoles,Doc {})?.items("party_roles")
+            assert final_roles.len() == 1 && final_roles[0].ordered() == viewer_grant(roles,other)?.ordered()
+            assert committed == stored_text(s.path,"acme")? && directory == stored_text(s.path,"_provider")?
+        }
+    }
+}
