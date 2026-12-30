@@ -151,6 +151,8 @@ Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any 
 
 [Request handling](../adapters/tmf/http.blood) still checks the caller’s role and company. A requester cannot read or change service problems or change requests. Hub registration has [its own requirements](#subscribe-to-events).
 
+When the resource or hub handler rejects a request, it returns an [error object](verification/tmf-errors.md) with `@type`, `code`, `reason`, `message` and a string `status`. Use the HTTP status and OpenMSP `code` to choose a recovery action. Errors before dispatch can have a different format.
+
 ### Read a collection or item
 
 Collections use `tenantId`, `limit` and `offset`. A page starts at zero-based `offset`. The default and maximum `limit` are 500. A limit of zero returns count headers and an empty array.
@@ -202,7 +204,11 @@ An owner can select a company on `POST /tmf-api/troubleTicket/v5/troubleTicket` 
 }
 ```
 
-The [TMF621 v5.0.1 related party](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2880-L2919) allows [party or role references](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2698-L2728). OpenMSP supports an organization as the ticket customer. Each entry needs a role. For `customer` (case-insensitive), supply both `@type` values exactly as shown and include `@referredType` set to `Organization` to identify the kind of party. A `PartyRoleRef`, a person, a flat customer `id` or a malformed reference returns 400. Other roles do not select a company. The local ticket requires `name` and does not store `ticketType`.
+The [TMF621 v5.0.1 related party](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2880-L2919) allows [party or role references](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2698-L2728). OpenMSP supports an organization as the ticket customer. Each entry needs a role. For `customer` (case-insensitive), supply both `@type` values exactly as shown and include `@referredType` set to `Organization` to identify the kind of party. A `PartyRoleRef`, a person, a flat customer `id` or a malformed reference returns 400. Other roles do not select a company.
+
+OpenMSP requires `name`. It accepts `description`, `severity` and [`ticketType`](verification/ticket-type.md) as optional fields. The [TMF621 v5.0.1 creation schema](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L3709-L3812) requires those three fields. Use `/openapi/tmf/TMF621.json` for the local schema and the [tested example](../tests/tmf/customer.blood).
+
+Use `ticketType` for a public business label such as `Bill Dispute`. Supply one visible line of up to 128 Unicode characters without padding. The label stays with the ticket and cannot be edited. It has no effect on routing, priority or work kind. Authorized readers and subscribed receivers can see it. Earlier versions ignored this field on creation. A retry with the old key and a newly recognized label can return 409. Check the original ticket before sending a new request.
 
 You can omit `relatedParty` when the company is already selected. A company credential defaults to its own tenant. An owner must select one through the query, body or customer. An assigned provider operator must use the `tenantId` query and have current access. The [creation checks](../tests/tmf/creation.blood) require the query and body `tenantId` and **every** supplied customer to agree. Conflicting companies return 403. A customer reference grants no access.
 
