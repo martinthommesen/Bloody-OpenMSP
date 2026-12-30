@@ -16,6 +16,8 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 | `IngestAssertions` | Check the [source, aliases and batch](record-assertion-writes.md). Save [both assertion selections](record-fact-counts.md) with the journal, row order and any receipt. |
 | `ListTimelineEntries` | Recheck access to the ticket and [page its visible history](record-timeline.md) in reverse posting order. |
 | `AppendTimelineEntry` | Verify the [ticket, audience and tokenized note](record-note.md) before committing the entry and its memberships. Replay the original entry only after checking current visibility. |
+| `UploadAttachment` | [Store both file records](record-files.md) with their journal entries and any receipt. Recheck the saved ticket on retry. |
+| `CreateAttachmentDownloadUrl`, `ReadAttachment` | Check the ticket and audience. Verify the download grant before loading bytes. |
 | `AcknowledgeAlarm` | Lock the checkpoint, save effects together and replay only under current authority. |
 | `ClaimDelivery`, `CompleteDelivery` | Lock the checkpoint and verify [worker scope and lease ownership](record-deliveries.md). A claim writes even though it has no saved reply. |
 
@@ -41,7 +43,7 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 ## Check route coverage
 
-The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the thirteen commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
+The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the sixteen commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
 
 The model uses an operator for ordinary commands and a worker for the two delivery commands. It excludes login, provider assignments, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the worker path.
 

@@ -63,6 +63,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Note subject lookup](verification/note-subjects.md) | Find the same addressed profiles during lookup and tokenization. |
 | [Ticket notes](verification/record-note.md) | Check a new entry and its saved reply against current ticket and audience rules. |
 | [Ticket history](verification/record-timeline.md) | Page the entries visible to the current reader and reject inconsistent counts or ranks. |
+| [Ticket files on PostgreSQL](verification/record-files.md) | Commit a file with its ticket link and retry receipt. Recheck access after an operator’s shift ends. |
 | [Note recovery](verification/record-note-recovery.md) | Check a keyed note after a confirmed commit, a database restart and a logical restore. |
 | [Asset detail](verification/record-asset-detail.md) | Verify the asset, its site hierarchy and the reader’s current grants. |
 | [Site inventory](verification/record-asset-page.md) | Check page boundaries and which assets and fields each audience can see. |
