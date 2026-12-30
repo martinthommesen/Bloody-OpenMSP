@@ -1,0 +1,149 @@
+namespace openmsp
+
+priv struct TimelinePageModel { priv source: Tx, priv ticket: str }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TimelineQuery {
+    First, Offset, Token, Tail, PastEnd, Empty, Restricted, Missing, Blank, BadToken, BadSize, Ahead, Epoch
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TimelinePageCase {
+    priv reader: WorkReader = .Desk
+    priv query: TimelineQuery = .First
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TimelinePageStep { ReadAs(WorkReader), Page(TimelineQuery) }
+
+priv fn timeline_page_agrees(m: TimelinePageModel,s: TimelinePageCase) -> bool fails { Fault } {
+    let t = m.source.clone()
+    t.who.role = match s.reader {
+        .Desk => Role.Operator
+        .Reporter | .Other => Role.Requester
+        .Client => Role.Client
+        .Auditor => Role.Auditor
+    }
+    if s.reader == .Other { t.who.actor = "another" }
+    let q = field("work_item_id"," INC-1 ")
+    q.set("extra","ignored")
+    let page = field("page_size",2u64)
+    match s.query {
+        .First => q.set("work_item_id",m.ticket)
+        .Offset => page.number("offset",1)
+        .Token => {
+            page.set("page_token","2")
+            page.number("offset",std.u64.MAX)
+        }
+        .Tail => page.number("offset",4)
+        .PastEnd => page.number("offset",std.u64.MAX)
+        .Empty => q.set("work_item_id","INC-2")
+        .Restricted => q.set("work_item_id","INC-3")
+        .Missing => {
+            q.set("work_item_id","absent")
+            page.set("page_token","invalid")
+        }
+        .Blank => q.set("work_item_id"," ")
+        .BadToken => page.set("page_token","18446744073709551616")
+        .BadSize => page.set("page_size","1")
+        .Ahead => q.put("consistency",field("min_jetstream_seq",t.seq()+1))
+        .Epoch => q.put("consistency",field("expected_store_epoch_id","other"))
+    }
+    q.put("page",page)
+    let answer = try projected_timeline_page(t,q)
+    let read = ServiceRead { who:t.who.clone(),op:t.op,input:q,answer }
+    if !same_service_answer(read,service_readback(t,read)?) { return false }
+    if s.reader == .Auditor { return read.answer is .Err(e) && e.status == 403 }
+    if s.query is .Ahead | .Epoch { return read.answer is .Err(e) && e.status == 409 }
+    if s.query == .Blank { return read.answer is .Err(e) && e.status == 400 }
+    if s.query == .Missing || s.reader == .Other || (s.query == .Restricted && s.reader != .Desk) {
+        return read.answer is .Err(e) && e.status == 404
+    }
+    if s.query is .BadToken | .BadSize { return read.answer is .Err(e) && e.status == 400 }
+    let .Ok(reply) = read.answer else { return false }
+    let total = match s.query {
+        .Empty => 0u64
+        .Restricted => 1u64
+        _ => match s.reader { .Desk => 5u64, .Client => 4u64, _ => 3u64 }
+    }
+    reply.child("page").read<u64>("total_count")? == total &&
+        reply.child("consistency").ordered() == current_position(t).ordered()
+}
+
+impl verify.Named<TimelinePageStep> for TimelinePageModel {
+    fn action_name(_m: Self,a: TimelinePageStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TimelinePageCase,TimelinePageStep> for TimelinePageModel {
+    fn init(_m: Self,mut out: Vec<TimelinePageCase>) { out.push(TimelinePageCase {}) }
+    fn actions(_m: Self,_s: TimelinePageCase,mut out: Vec<TimelinePageStep>) {
+        for reader in WorkReader.values() { out.push(.ReadAs(reader)) }
+        for query in TimelineQuery.values() { out.push(.Page(query)) }
+    }
+    fn step(_m: Self,s: TimelinePageCase,a: TimelinePageStep) -> Option<TimelinePageCase> {
+        let next = s
+        match a {
+            .ReadAs(reader) => next.reader = reader
+            .Page(query) => next.query = query
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: TimelinePageCase,mut errors: Vec<verify.FailureId>) {
+        if !(timeline_page_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("TimelinePage",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: indexed timeline windows preserve exact visible history and refusal order on retry" {
+    let t = trial_tx()
+    let first = commit_test(mut t,.CreateWorkItem,audit_incident(1))?.child("work_item")
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(2))?
+    let restricted = audit_incident(3)
+    restricted.set("visibility","MSP_INTERNAL")
+    let _ = commit_test(mut t,.CreateWorkItem,restricted)?
+    let private = note_request("Other ticket","MSP_INTERNAL")
+    private.set("work_item_id","INC-3")
+    let _ = commit_test(mut t,.AppendTimelineEntry,private)?
+    for audience in ["PUBLIC_REQUESTER","TENANT_INTERNAL","PUBLIC_REQUESTER","MSP_INTERNAL","PUBLIC_REQUESTER"] {
+        let note = note_request("Update ${t.seq()}",audience)
+        let _ = commit_test(mut t,.AppendTimelineEntry,note)?
+    }
+    t.op = .ListTimelineEntries
+    let model = TimelinePageModel { source:t,ticket:first.require("id")? }
+    let spec = verify.spec<TimelinePageModel,TimelinePageCase,TimelinePageStep>(model)
+    let run = spec.try_explore(.{ name:"TimelinePage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 65 && run.space.generated_edges() == 1170
+}
+
+test "a requester follows a full visible timeline page to the oldest of 501 tied public notes" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,audit_incident(1))?.child("work_item")
+    t.op = .AppendTimelineEntry
+    let ids: Vec<str> = []
+    for i in 0..501 {
+        let note = entry(mut t,work,"Reading $i","PUBLIC_REQUESTER","",Doc {})?
+        ids.push(note.require("id")?)
+    }
+    let _ = entry(mut t,work,"Hidden","TENANT_INTERNAL","",Doc {})?
+    ids.reverse()
+    t.op = .ListTimelineEntries
+    t.who.role = .Requester
+    let q = field("work_item_id","INC-1")
+    let page = field("page_size",std.u64.MAX)
+    q.put("page",page)
+    let first = projected_timeline_page(t,q)?
+    assert first.ordered() == commit_test(mut t,.ListTimelineEntries,q)?.ordered()
+    assert notes_in_order(first.read<Vec<Doc>>("entries")?,ids.slice(0,500))
+    let meta = first.read<Doc>("page")?
+    assert meta.read<u64>("total_count")? == 501 && meta.require("next_page_token")? == "500"
+    page.set("page_token","500")
+    q.put("page",page)
+    let last = projected_timeline_page(t,q)?
+    assert last.ordered() == commit_test(mut t,.ListTimelineEntries,q)?.ordered()
+    assert notes_in_order(last.read<Vec<Doc>>("entries")?,ids.slice(500,501))
+    assert !last.child("page").has("next_page_token")
+    q.remove("page")
+    assert notes_in_order(projected_timeline_page(t,q)?.read<Vec<Doc>>("entries")?,ids.slice(0,100))
+}

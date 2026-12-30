@@ -20,3 +20,76 @@ test "the record reader admits the same ticket history request as the local comm
     assert std.json.encode(t.data) == before
     assert record_command_scope(t.who,.ListTimelineEntries,q)? == t.tenant
 }
+
+// Keep the full source for authority and ordinal lookup. Only the requested
+// members and the archived position reach the page formatter.
+priv fn projected_timeline_page(t: Tx,q: Doc) -> Doc fails { Fault } {
+    if t.op != .ListTimelineEntries || record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let _ = authorize_command(t,q)?
+    let ticket = work_by_ref(t,q.require("work_item_id")?)?.require("id")?
+    let groups = record_timeline_members(t.tenant,t.data)?
+    let key = timeline_selection(ticket,current_timeline_reader(t))
+    let ids = groups.get_view(key) ?? fail conflict("missing timeline selection")
+    let window = timeline_window(q,.Some(ids.len()))?
+    let rows: Vec<Doc> = []
+    let all = t.data.rows.values_view()
+    for i in window.start..window.stop {
+        if i >= ids.len() || ids[i] >= all.len() { fail conflict("missing selected note") }
+        rows.push(all[ids[i]].clone())
+    }
+    let snapshot = work_detail_snapshot(t,t.who)
+    snapshot.op = t.op
+    record_timeline_page(snapshot,ticket,window,move rows)?
+}
+
+test "an incomplete or substituted timeline window fails before a corrected retry" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,audit_incident(1))?.child("work_item")
+    let ticket = work.require("id")?
+    let first = commit_test(mut t,.AppendTimelineEntry,note_request("First"))?.child("entry")
+    let next = commit_test(mut t,.AppendTimelineEntry,note_request("Next"))?.child("entry")
+    t.who.role = .Requester
+    t.op = .ListTimelineEntries
+    let before = std.json.encode(t.data)
+    let q = field("work_item_id",ticket)
+    assert (try timeline_window(q,.None)) is .Err(e) && e.status == 409
+    let window = timeline_window(q,.Some(2))?
+    let short: Vec<Doc> = [first.clone()]
+    assert (try record_timeline_page(t,ticket,window,move short)) is .Err(e) && e.status == 409
+    for fault in ["duplicate","empty","tenant","ticket","revision","type","private","staff","absent"] {
+        let bad = next.clone()
+        match fault {
+            "duplicate" => bad.set("id",first.text("id"))
+            "empty" => bad.set("id"," ")
+            "tenant" => bad.set("tenant_id","west")
+            "ticket" => bad.set("work_item_id","elsewhere")
+            "revision" => bad.number("version",2)
+            "type" => bad.set("version","1")
+            "private" => bad.set("visibility","MSP_INTERNAL")
+            "staff" => bad.set("visibility","TENANT_INTERNAL")
+            "absent" => bad.remove("visibility")
+            _ => fail invalid("unknown timeline fault")
+        }
+        let rows: Vec<Doc> = [first.clone(),bad]
+        let result = try record_timeline_page(t,ticket,window,move rows)
+        assert result is .Err(e) && e.status == 409
+    }
+    let retry = projected_timeline_page(t,q)?
+    assert retry.ordered() == commit_test(mut t,.ListTimelineEntries,q)?.ordered()
+    assert notes_in_order(retry.read<Vec<Doc>>("entries")?,[next.require("id")?,first.require("id")?])
+    assert before == std.json.encode(t.data)
+}
+
+test "newest first offsets map to bounded posting ranks even at the largest sealed count" (seed: u64,mut tape: std.Tape) {
+    let total = 9223372036854775807u64
+    let offset = if tape.pick(2) == 0 { tape.pick(501) } else { total-tape.pick(501) }
+    let size = 1+tape.pick(1000)
+    let page = field("offset",offset)
+    page.number("page_size",size)
+    let window = timeline_window(field("page",page),.Some(total))?
+    let span = std.num.min(500,std.num.min(size,total-offset))
+    assert window.stop == total-offset && window.start == total-offset-span
+    assert window.meta.read<u64>("total_count")? == total
+    if window.start == 0 { assert !window.meta.has("next_page_token") }
+    else { assert window.meta.require("next_page_token")? == "${offset+span}" }
+}
