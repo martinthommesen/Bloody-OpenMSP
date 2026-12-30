@@ -5,6 +5,7 @@ The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry po
 ```sh
 blood test tests/postgres/records.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
 blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
+blood test tests/inventory/retention.blood tests/postgres/retained_inventory.blood tests/state/record_retained_inventory.blood --engine native
 blood test tests/postgres/command_rollback.blood tests/state/record_command_rollback.blood --engine native
 ```
 
@@ -17,6 +18,7 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 | [`GetMonitorEnrollment`](../reference/performance.md#getmonitorenrollment), [`GetOperatorAssignment`](../reference/organization.md#getoperatorassignment) | Check administrative access and the exact ID. Derive the assignment state and eligibility for a review token at read time. |
 | `GetWorkItem`, `GetAsset`, `GetNode` | Check [ticket visibility](record-work-detail.md), [site grants](record-asset-detail.md) and [current topology](record-node-detail.md) on selected records. |
 | `ListAssets` | Supply `site_id` and an optional `page`. Check the [inventory order and visible count](record-asset-page.md) for staff and site viewers. Other asset filters and company-wide listings remain outside the comparison. |
+| [`GetInventorySnapshot`](../reference/inventory.md#getinventorysnapshot), [`ListInventoryHistory`](../reference/inventory.md#listinventoryhistory) | Check [retained observations](#read-retained-observations) by source and sequence. |
 | `ListNodeAssertions` | Return [observations for one subject](record-assertion-history.md), including withdrawals of outgoing relationships. |
 | `IngestAssertions` | Check the [source, aliases and batch](record-assertion-writes.md). Save [both assertion selections](record-fact-counts.md) with the journal, row order and any receipt. |
 | `ListTimelineEntries` | Recheck access to the ticket and [page its visible history](record-timeline.md) in reverse posting order. |
@@ -48,7 +50,7 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 ## Check route coverage
 
-The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 22 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
+The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 24 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
 
 The model uses an administrator for the five administrative reads above, a worker for both delivery commands and an operator for the other commands. The TMF669 detail adds an administrator check and requires the operator to be denied. It excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
 
@@ -69,6 +71,17 @@ Run [the private database trial](postgres-runner.md#exercise-the-private-databas
 For the five individual lookups, require 38 matching replies or faults before the shift ends and two at its exact end. The proposal must then show as expired without a review token. The assigned operator must lose access to the SLA policy.
 
 For each transfer, check that the records, memberships and three progress rows stay unchanged. Closing each session rolls back its staged copy. A fresh connection must find an empty target. Recheck the populated source against its original snapshot pin. This tests reads inside the staging transaction. It excludes committed recovery and concurrent writers. The two offline tests check the local replies and the limits on which subscriptions can enter the trial.
+
+## Read retained observations
+
+A technician can check which equipment a collector found on an earlier visit. The [record reader](../../adapters/database/postgres/retained_inventory.blood) uses the same [source and sequence checks](../../domains/inventory/observations.blood) as the local store. The staff route admits a client, but inventory requires site staff. Reject the client before reading even the source. For site staff, check that the source exists before checking extra fields or the requested sequence.
+
+- A snapshot needs the source and one numbered slot. Only return the equipment if the saved sequence matches. After 17 captures, sequence 1 must be unavailable even though its slot now contains sequence 17.
+- For history, check the source, the latest marker and up to 16 slots in descending order before paging. Return headers without equipment. A missing marker means no history. A missing expected slot fails the read even if it is outside the requested page.
+
+Require a nonempty exhaustive `Proved` verdict for [RetainedInventory](../../tests/state/record_retained_inventory.blood) with 28 states and 392 transitions. For each command, switch among 14 inputs and compare the selected records with the complete handler. Check replies, faults, row counts, unchanged data and directory, including empty, short, wrapped and incomplete histories, the largest sequence, client access, a suspended company and another tenant. The model uses synthetic rows and a fixed clock. It excludes encryption, database I/O and concurrent writes.
+
+Run [ordinary controls](postgres-runner.md#exercise-the-private-database) to compare the [17 captures](../../tests/postgres/retained_inventory.blood) with the encrypted store. Capture 16 repeats the equipment from capture 15 and keeps its evidence revision. Require five matching successes and 18 matching faults. Check both retained endpoints, the seven and nine headers on successive pages, an empty source, a client with site access, and a stale consistency position. Both owner images and the three progress rows must remain unchanged. After rollback, check the empty target and the original source checkpoint.
 
 ## Check command completion
 
