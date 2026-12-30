@@ -1,6 +1,6 @@
 namespace openmsp
 
-priv fn claimed_record_action(s: Server,planner: Principal,dispatcher: Principal) -> (Doc,Doc)
+priv fn claimed_record_action(s: Server,planner: Principal,dispatcher: Principal) -> Doc
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
     let execution = worker_execution(s)?
     let edit = field("work_item_id","INC-1")
@@ -32,7 +32,7 @@ priv fn claimed_record_action(s: Server,planner: Principal,dispatcher: Principal
     assert saved.text("status") == "LEASED" && saved.num("leased_until") == wall_seconds()+60
     assert saved.text("proposed_by") == planner.actor && saved.text("worker") == dispatcher.actor
     assert saved.has("current_payload_json") && saved.has("lease_hash") && saved.child("policy").has("authorized_blast_radius")
-    (saved,grant.read<Doc>("consistency")?)
+    saved
 }
 
 priv fn expected_action_row(saved: Doc,owner: bool,status: ActionStatus) -> Doc {
@@ -50,23 +50,62 @@ priv fn expected_action_row(saved: Doc,owner: bool,status: ActionStatus) -> Doc 
 }
 
 priv fn action_detail_trial(s: Server) -> (str,Vec<ReviewDetailRead>)
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
     let planner = Principal { tenant:"acme",actor:"planner",role:.Worker }
     let dispatcher = Principal { tenant:"acme",actor:"dispatcher",role:.Worker }
-    let (saved,position) = claimed_record_action(s,planner,dispatcher)?
+    let saved = claimed_record_action(s,planner,dispatcher)?
+    let deadline = saved.read<u64>("leased_until")?
+    // The owner's temporary access is backed by a different ticket.
+    let owner = Principal { tenant:"*",actor:"owner",role:.Owner }
+    let support = test_owner(s,.CreateWorkItem,audit_incident(2))?.child("work_item").require("id")?
+    assert support != saved.require("work_item_id")?
+    edit_support_rules(s,.SelfServiceTicketVerified)?
+    let lease = review_ticket_access(s,owner,support)?
+    let ends = lease.time("expires_at")?
+    assert lease.text("state") == "ACTIVE" && ends == wall_seconds()+300
+    let position = lease.read<Doc>("consistency")?
     let before = inspect_store(s.path,s.secret,"")?
-    let q = field("agent_action_id",saved.require("id")?)
+    let id = saved.require("id")?
+    let q = field("agent_action_id",id)
     q.set("idempotency_key","lost-reply")
     assert saved.child("policy").read<PolicyOutcome>("outcome")? == .RequireHumanApproval
     let worker = expected_action_row(saved,false,.Leased)
     let expected = setting_reply("action",worker,position)
     let other = Principal { tenant:"acme",actor:"other",role:.Worker }
+    let edge = Principal { tenant:"acme",actor:"dispatcher",role:.Edge }
+    let foreign = Principal { tenant:"west",actor:"planner",role:.Worker }
+    let unapproved = Principal { tenant:"*",actor:"other",role:.Owner }
+    let malformed = field("agent_action_id",1u64)
+    let ahead = malformed.clone()
+    ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
     let op = Operation.GetAgentAction
     let reads: Vec<ReviewDetailRead> = [
         review_detail_read(s,planner,op,q,.Ok(expected.clone())),
-        review_detail_read(s,dispatcher,op,q,.Ok(expected)),
-        review_detail_read(s,other,op,q,.Err(missing("action")))
+        review_detail_read(s,dispatcher,op,q,.Ok(expected.clone())),
+        review_detail_read(s,other,op,q,.Err(missing("action"))),
+        review_detail_read(s,owner,op,q,.Ok(setting_reply("action",expected_action_row(saved,true,.Leased),position))),
+        review_detail_read(s,unapproved,op,q,.Err(denied())),
+        review_detail_read(s,edge,op,q,.Err(denied())),
+        review_detail_read(s,foreign,op,q,.Err(denied())),
+        review_detail_read(s,planner,op,ahead,.Err(conflict("replica behind requested sequence"))),
+        review_detail_read(s,planner,op,malformed,.Err(invalid("missing or invalid agent_action_id"))),
+        review_detail_read(s,planner,op,field("agent_action_id","absent"),.Err(missing("action")))
     ]
+    let padded = field("agent_action_id"," $id ")
+    padded.number("work_item_id",1)
+    std.sim.ClockCtrl.set_wall_base((deadline-1).to_i64()*1000000000)
+    reads.push(review_detail_read(s,planner,op,padded,.Ok(expected)))
+    std.sim.ClockCtrl.set_wall_base(deadline.to_i64()*1000000000)
+    let review = setting_reply("action",expected_action_row(saved,false,.Review),position)
+    reads.push(review_detail_read(s,dispatcher,op,q,.Ok(review.clone())))
+    std.sim.ClockCtrl.set_wall_base((ends-1).to_i64()*1000000000)
+    let history = setting_reply("action",expected_action_row(saved,true,.Review),position)
+    reads.push(review_detail_read(s,owner,op,q,.Ok(history)))
+    std.sim.ClockCtrl.set_wall_base(ends.to_i64()*1000000000)
+    reads.push(review_detail_read(s,owner,op,ahead,.Err(denied())))
+    reads.push(review_detail_read(s,owner,op,q,.Err(denied())))
+    reads.push(review_detail_read(s,planner,op,q,.Ok(review)))
+    assert reads.len() == 16
     assert inspect_store(s.path,s.secret,"")? == before
     (before.snapshot_id.clone(),reads)
 }
@@ -76,10 +115,61 @@ test "a worker recovers the status of a claimed private action without recoverin
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let s = transport_fixture("/action/local.db")?
         let (_,reads) = action_detail_trial(s)?
-        assert reads.len() == 3
         for read in reads {
             let call = read.call
-            assert record_command_scope(call.who,call.op,call.input)? == "acme"
+            let scope = try record_command_scope(call.who,call.op,call.input)
+            if call.who.role == .Edge || call.who.tenant == "west" {
+                assert scope is .Err(e) && e.status == 403
+            } else { assert scope is .Ok(tenant) && tenant == "acme" }
         }
+    }
+}
+
+// Only the entitled worker should touch the malformed execution. Both
+// the unrelated worker and the owner must keep their original answers.
+priv fn check_action_execution_failure(mut db: openmsp.postgres.Session,planner: ServiceRead,other: ServiceRead,owner: ServiceRead)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let .Ok(reply) = planner.answer else { fail conflict("missing planner view") }
+    let id = reply.child("action").require("agent_execution_id")?
+    assert other.who.role == .Worker && other.answer is .Err(e) && e.status == 404
+    assert owner.who.role == .Owner && owner.answer.is_ok()
+    let key = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"execution",id })
+    let record = lookup_record(mut db,key)? ?? fail missing("execution")
+    let row = read_document(STORE_TEST_KEY,"acme",key,record)?
+    assert record.revision == 1
+    store_record(mut db,STORE_TEST_KEY,"acme",key,2,row,.Some(1))?
+    let changed = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    compare_observation_call(mut db,other)?
+    compare_observation_call(mut db,owner)?
+    expect_assertion_read_failure(mut db,planner.who,planner.op,planner.input,"record does not match its address")?
+    assert alert_trial_contents(mut db,STORE_TEST_KEY)? == changed
+}
+
+priv fn compare_record_actions(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let clock = std.sys.Clock.wall().ns
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(clock)
+        let s = transport_fixture(path)?
+        let (pin,reads) = action_detail_trial(s)?
+        {
+            let db = openmsp.postgres.connect(config)?
+            defer openmsp.postgres.close(move db)?
+            let before = stage_alert_states(mut db,s,pin)?
+            let marks = trial_progress_rows(mut db)?
+            assert marks.len() == 3
+            for read in reads {
+                std.sim.ClockCtrl.set_wall_base(read.at)
+                compare_observation_call(mut db,read.call)?
+            }
+            assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+            std.sim.ClockCtrl.set_wall_base(clock)
+            check_action_execution_failure(mut db,reads[0].call,reads[2].call,reads[3].call)?
+            assert trial_progress_rows(mut db)? == marks
+        }
+        expect_empty_acme_target(config,s.secret)?
+        let _ = inspect_store(path,s.secret,pin)?
     }
 }
