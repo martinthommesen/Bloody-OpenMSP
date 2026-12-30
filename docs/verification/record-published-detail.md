@@ -1,0 +1,28 @@
+# Compare published work and alarm details
+
+The [TMF reader](../../adapters/tmf/read.blood) passes a typed lookup alongside the collection command. The private PostgreSQL comparison checks the [saved row](../../application/details.blood) that the reader receives before rendering an HTTP response.
+
+| Collection command | Required access | Expected result |
+| --- | --- | --- |
+| [ListWorkItems](../reference/workspace.md#listworkitems) | `any` | Resolve an exact ID or display key. Hidden work and a different work kind both return 404. |
+| [ListAlarms](../reference/incidents.md#listalarms) | `operations` | Resolve the exact alarm ID. A client cannot read the alarm even when authorized to request work. |
+
+An empty ID in a typed detail returns 403. A real collection request omits the lookup. Spaces are significant in a detail key. The [source transaction](../../adapters/database/transactions.blood) authorizes the caller before reading the detail and returns before loading time zones. This preserves saved timer values. [GetWorkItem](record-work-detail.md) projects running timers at the time of the request.
+
+## Run the offline checks
+
+```sh
+blood test tests/postgres/published_detail.blood tests/state/record_published_detail.blood --engine native
+```
+
+The [scenario](../../tests/postgres/published_detail.blood) opens a trouble ticket, problem, change and service order. It checks both key forms against each requested kind. Eight of the 32 combinations must succeed.
+
+Require an exhaustive `Proved` result for 50 states and 750 generated edges in the [model](../../tests/state/record_published_detail.blood). An operator, client, reporter, other requester and auditor can each retry any of ten references. Seven work references cover one public ticket by ID and display key, tenant and MSP visibility, a wrong kind, padding and an empty key. The three alarm references use an exact, padded or empty ID.
+
+The model supplies selected rows from a frozen partition and compares the row or full fault with the authorized source. It checks the saved ticket two hours after opening, the directory, the sequence and the absence of new journal entries and receipts.
+
+## Compare the private database
+
+The fresh [Linux database exercise](postgres-runner.md#exercise-the-private-database) compares 14 reads on the alarm fixture. Check that an operator in another company cannot read the first company's ticket and that the same display key resolves to a different ticket under that operator's own support lease. A blank time zone on one internal detail request detects accidental [zone loading](../../adapters/clock/inputs.blood). The test compares [sealed records](../../tests/postgres/progress.blood) across all three company scopes before and after the reads.
+
+The model excludes SQL and provider shifts. The database comparison covers a trouble ticket and an alarm. These checks exclude HTTP rendering, list pagination, concurrent changes and timing.

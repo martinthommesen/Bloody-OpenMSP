@@ -174,7 +174,7 @@ Use the original authenticated edge zone and the [delayed receipt fields](#recor
 
 Write · Access `edge` · Scope `tenant` · Retry `replay`
 
-Send a chunk of `assertions` with `connector_binding_id`, `connector_binding_version` and `chunk_index`. The binding must belong to the authenticated edge zone. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
+As an edge principal, send a chunk of `assertions` with the exact `connector_binding_id`, its current `connector_binding_version` as an unsigned JSON integer and `chunk_index`. The enabled binding must use `EDGE_MTLS` in the authenticated edge zone. Edge principals cannot submit manually. Inspect `total_accepted` and `last_acked_chunk_index`. See [assertion fields](context.md#ingestassertions).
 
 ## ListSupplierOptions
 

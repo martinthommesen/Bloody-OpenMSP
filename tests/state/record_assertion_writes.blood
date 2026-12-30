@@ -1,0 +1,129 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssertionAuthor { Owner, Admin, Operator, Worker }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssertionAttempt { Keyed, Unkeyed, LateInvalid, ForeignEdge, Rollback, Replay, Changed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssertionWriteCase {
+    priv author: AssertionAuthor = .Operator
+    priv attempt: AssertionAttempt = .Keyed
+    priv aliases: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssertionWriteStep { Author(AssertionAuthor), Attempt(AssertionAttempt), Aliases }
+
+priv fn assertion_write_agrees(sample: AssertionWriteFixture,s: AssertionWriteCase) -> bool fails { Fault } {
+    let t = sample.source.clone()
+    let who = match s.author {
+        .Owner => Principal { tenant:"*",actor:"owner",role:.Owner }
+        .Admin => t.who.clone()
+        .Operator => Principal { tenant:"acme",actor:"desk",role:.Operator }
+        .Worker => Principal { tenant:"acme",actor:"feed",role:.Worker }
+    }
+    let q = assertion_write_input(sample,s.aliases,s.author == .Worker)
+    let replay = s.attempt is .Replay | .Changed
+    if replay {
+        t.who = who.clone()
+        let _ = commit_test(mut t,.IngestAssertions,q)?
+        // The first result predates a later connector revision. A matching
+        // key must return it without evaluating the disabled source again.
+        t.who = sample.source.who.clone()
+        let change = field("connector_binding_id",sample.binding)
+        change.number("expected_version",1)
+        change.toggle("enabled",false)
+        let _ = commit_test(mut t,.UpdateConnectorBinding,change)?
+    }
+    t.who = who
+    t.op = .IngestAssertions
+    t.now += 1
+    match s.attempt {
+        .Unkeyed => q.remove("idempotency_key")
+        .Changed => q.remove("assertions")
+        .LateInvalid | .ForeignEdge => {
+            let rows = q.read<Vec<Doc>>("assertions")?
+            if rows.len() != 3 { return false }
+            if s.attempt == .LateInvalid { rows[2].number("ttl_seconds",315360001) }
+            else {
+                rows[1].set("object_tenant_id","west")
+                rows[1].remove("object_uri")
+            }
+            q.put("assertions",rows)
+        }
+        .Keyed | .Rollback | .Replay => {}
+    }
+    let before = std.json.encode(t.data)
+    let full = t.clone()
+    let expected = try commit_test(mut full,.IngestAssertions,q)
+    let pending = t.clone()
+    pending.data = Partition {}
+    if s.attempt == .Rollback {
+        let discarded = pending.clone()
+        let staged = projected_assertions(mut discarded,t,q)?
+        if !(expected is .Ok(reply) && staged.ordered() == reply.ordered()) ||
+            discarded.data.journal.len() != 3 || discarded.data.receipts.len() != 1 { return false }
+    }
+    let actual = try projected_assertions(mut pending,t,q)
+    if std.json.encode(t.data) != before || !same_alarm_partition(t.directory,full.directory,true) { return false }
+    if s.attempt is .Changed | .LateInvalid | .ForeignEdge {
+        let .Err(a) = actual else { return false }
+        let .Err(b) = expected else { return false }
+        let code = if s.attempt == .Changed { 409u64 } else if s.attempt == .ForeignEdge { 403u64 } else { 400u64 }
+        return a.status == code && std.json.encode(a) == std.json.encode(b) && std.json.encode(full.data) == before &&
+            pending.data.journal.is_empty() && pending.all("assertion").is_empty()
+    }
+    let .Ok(a) = actual else { return false }
+    let .Ok(b) = expected else { return false }
+    if a.ordered() != b.ordered() || pending.seq() != full.seq() || pending.head() != full.head() ||
+        std.json.encode(pending.data.receipts) != std.json.encode(full.data.receipts) { return false }
+    if replay {
+        return pending.data.rows.is_empty() && pending.data.journal.is_empty() && std.json.encode(full.data) == before &&
+            a.num("latest_jetstream_seq") < t.seq()
+    }
+    let journal = full.data.journal
+    let start = t.data.journal.len()
+    if pending.data.journal.len() != 3 || journal.len() != start+3 { return false }
+    for i in 0..3 {
+        if std.json.encode(pending.data.journal[i]) != std.json.encode(journal[start+i]) { return false }
+    }
+    full.all("delivery").is_empty() &&
+        std.json.encode(pending.all("assertion")) == std.json.encode(full.all("assertion")) &&
+        verify_journal(full).flag("chain_intact")
+}
+
+impl verify.Named<AssertionWriteStep> for AssertionWriteFixture {
+    fn action_name(_m: Self,a: AssertionWriteStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<AssertionWriteCase,AssertionWriteStep> for AssertionWriteFixture {
+    fn init(_m: Self,mut out: Vec<AssertionWriteCase>) { out.push(AssertionWriteCase {}) }
+    fn actions(_m: Self,_s: AssertionWriteCase,mut out: Vec<AssertionWriteStep>) {
+        for who in AssertionAuthor.values() { out.push(.Author(who)) }
+        for attempt in AssertionAttempt.values() { out.push(.Attempt(attempt)) }
+        out.push(.Aliases)
+    }
+    fn step(_m: Self,s: AssertionWriteCase,a: AssertionWriteStep) -> Option<AssertionWriteCase> {
+        let next = s
+        match a {
+            .Author(who) => next.author = who
+            .Attempt(attempt) => next.attempt = attempt
+            .Aliases => next.aliases = !s.aliases
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: AssertionWriteCase,mut errors: Vec<verify.FailureId>) {
+        if !(assertion_write_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordAssertionWrites",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: an assertion batch preserves source order and authority through rejection, discard and retry" {
+    let spec = verify.spec<AssertionWriteFixture,AssertionWriteCase,AssertionWriteStep>(assertion_write_fixture()?)
+    let run = spec.try_explore(.{ name:"RecordAssertionWrites",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 56 && run.space.generated_edges() == 672
+}

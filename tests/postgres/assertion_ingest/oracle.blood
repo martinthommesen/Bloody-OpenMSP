@@ -1,0 +1,190 @@
+namespace openmsp
+
+priv const SERVICE_LABEL: str = "~room/π"
+priv const SENSOR_LABEL: str = "probe:2"
+
+priv struct AssertionTrial {
+    priv local: Server
+    priv binding: Doc
+    priv seed: ServiceRead
+    priv checkpoint: str
+}
+
+priv fn named_observation(uri: str,layer: str,name: str) -> Doc {
+    let row = evidence_node(uri,layer)
+    row.set("attributes_json",field("display_name",name).ordered())
+    row
+}
+
+priv fn observation_request(binding: Doc,key: str,rows: Vec<Doc>) -> Doc {
+    let q = binding.clone()
+    q.set("tenant_id","acme")
+    q.set("idempotency_key",key)
+    q.put("assertions",rows)
+    q
+}
+
+priv fn observation_sequence(call: ServiceRead,count: u64) -> u64 needs { std.test.Asserts } fails { Fault } {
+    let .Ok(reply) = call.answer else { fail conflict("expected a committed assertion batch") }
+    let seq = reply.read<u64>("latest_jetstream_seq")?
+    assert reply.read<u64>("accepted_count")? == count && reply.child("audit_seal").read<u64>("tenant_seq")? == seq
+    assert reply.child("consistency").read<u64>("jetstream_seq")? == seq
+    seq
+}
+
+priv fn assertion_trial(path: str) -> AssertionTrial
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let binding = evidence_source(s,"Refrigeration")?
+    let service = field("alias_uri",SERVICE_LABEL)
+    service.set("canonical_sid_uri",RECORD_SERVICE)
+    let probe = field("alias_uri",SENSOR_LABEL)
+    probe.set("canonical_sid_uri",RECORD_RESOURCE)
+    let _ = test_owner(s,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[service,probe]))?
+    let row = named_observation(RECORD_SERVICE,"CUSTOMER_FACING_SERVICE","Original")
+    let seed = observed_service(s,record_worker("collector"),.IngestAssertions,observation_request(binding,"initial",[row]))
+    assert observation_sequence(seed,1)? > 0
+    let checkpoint = inspect_store(path,s.secret,"")?.snapshot_id
+    AssertionTrial { local:s,binding,seed,checkpoint }
+}
+
+priv fn observed_projection(s: Server,who: Principal,alias: str,name: str,priority: u64) -> ServiceRead
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let call = observed_service(s,who,.GetNode,field("sid_uri"," $alias "))
+    let .Ok(reply) = call.answer else { fail missing("projected node") }
+    let node = reply.read<Doc>("node")?
+    let id = if alias == SERVICE_LABEL { RECORD_SERVICE } else { RECORD_RESOURCE }
+    assert node.text("sid_uri") == id && node.text("tenant_id") == "acme" && node.text("display_name") == name
+    assert node.read<u64>("source_priority")? == priority && !node.read<bool>("is_stale")?
+    call
+}
+
+priv fn refused_observation(s: Server,who: Principal,op: Operation,q: Doc,status: u64) -> ServiceRead
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } {
+    let call = observed_service(s,who,op,q)
+    assert call.answer is .Err(e) && e.status == status
+    call
+}
+
+// Keep the calls in command order. In particular, the successful batch
+// immediately reuses the key of the refused batch with a foreign last edge.
+priv fn assertion_examples(trial: AssertionTrial) -> Vec<ServiceRead>
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = trial.local
+    let collector = trial.seed.who
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let client = Principal { tenant:"acme",actor:"collector",role:.Client }
+    let foreign = Principal { tenant:"west",actor:"collector",role:.Worker }
+    let first = named_observation(" ~room/π ","CUSTOMER_FACING_SERVICE","Earlier")
+    let current = named_observation(RECORD_SERVICE,"CUSTOMER_FACING_SERVICE","Current")
+    let probe = named_observation(" probe:2 ","RESOURCE","Probe")
+    let next = named_observation(RECORD_RESOURCE,"RESOURCE","Future")
+    next.set("valid_from",stamp(wall_seconds()+60))
+    let edge = evidence_edge(first,"REALIZED_BY",probe)
+    let back = evidence_edge(probe,"DEPENDS_ON",first)
+    let rows: Vec<Doc> = [first,edge.clone(),probe,current,back,next]
+    let batch = observation_request(trial.binding,"batch",rows)
+    let wrong = rows.clone()
+    let rejected = edge.clone()
+    rejected.set("object_tenant_id","west")
+    wrong.push(rejected)
+    let unbound = observation_request(Doc {},"manual",rows)
+    let stale = batch.clone()
+    stale.number("connector_binding_version",2)
+    let calls: Vec<ServiceRead> = [
+        observed_projection(s,staff,SERVICE_LABEL,"Original",50)?,
+        refused_observation(s,foreign,.IngestAssertions,batch,403),
+        refused_observation(s,collector,.IngestAssertions,unbound,403),
+        refused_observation(s,collector,.IngestAssertions,stale,409),
+        refused_observation(s,collector,.IngestAssertions,observation_request(trial.binding,"batch",wrong),403)
+    ]
+    let _ = inspect_store(s.path,s.secret,trial.checkpoint)?
+    let start = observation_sequence(trial.seed,1)?
+    let posted = observed_service(s,collector,.IngestAssertions,batch)
+    assert observation_sequence(posted,6)? == start+6
+    calls.push(posted.clone())
+    calls.push(observed_projection(s,client,SERVICE_LABEL,"Current",50)?)
+    calls.push(observed_projection(s,staff,SENSOR_LABEL,"Probe",50)?)
+    let retired = evidence_node(SERVICE_LABEL,"CUSTOMER_FACING_SERVICE")
+    retired.set("assertion_kind"," NODE_RETIRE ")
+    edge.set("assertion_kind","EDGE_RETIRE")
+    let retract = observation_request(trial.binding,"withdraw",[retired,edge])
+    let removed = observed_service(s,collector,.IngestAssertions,retract)
+    assert observation_sequence(removed,2)? == start+8
+    calls.push(removed)
+    calls.push(refused_observation(s,staff,.GetNode,field("sid_uri",SERVICE_LABEL),404))
+    let review = named_observation(SERVICE_LABEL,"CUSTOMER_FACING_SERVICE","Confirmed")
+    review.set("freshness_policy","HUMAN_ATTESTED")
+    review.set("source_connector","spoofed")
+    review.number("source_priority",999)
+    let manual = observation_request(Doc {},"confirmed",[review])
+    let confirmed = observed_service(s,staff,.IngestAssertions,manual)
+    assert observation_sequence(confirmed,1)? == start+9
+    calls.push(confirmed)
+    let saved = inspect_store(s.path,s.secret,"")?
+    let changed = batch.clone()
+    changed.set("assertions","invalid")
+    calls.push(refused_observation(s,collector,.IngestAssertions,changed,409))
+    calls.push(refused_observation(s,client,.IngestAssertions,batch,403))
+    let imported = observed_service(s,collector,.IngestAssertions,trial.seed.input)
+    let replay = observed_service(s,collector,.IngestAssertions,batch)
+    assert same_service_answer(trial.seed,imported.answer) && same_service_answer(posted,replay.answer)
+    calls.push(imported)
+    calls.push(replay)
+    calls.push(observed_projection(s,staff,SERVICE_LABEL,"Confirmed",70)?)
+    let _ = inspect_store(s.path,s.secret,saved.snapshot_id)?
+    calls
+}
+
+priv fn check_observation_history(trial: AssertionTrial,data: Partition)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let rows = data.all("assertion")
+    let start = observation_sequence(trial.seed,1)?
+    let kinds = ["NODE_UPSERT","NODE_UPSERT","EDGE_UPSERT","NODE_UPSERT","NODE_UPSERT",
+        "EDGE_UPSERT","NODE_UPSERT"," NODE_RETIRE ","EDGE_RETIRE","NODE_UPSERT"]
+    assert start > 0 && rows.len() == kinds.len() && data.sequence() == start+9 && data.receipts.len() == 4
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let journal = data.journal.get(start-1+i) ?? fail missing("assertion entry")
+        let resource = i == 3 || i == 5 || i == 6
+        assert row.text("assertion_kind") == kinds[i] && row.num("version") == 1 && row.num("assertion_id") == start+i
+        assert row.text("subject_uri") == (if resource { RECORD_RESOURCE } else { RECORD_SERVICE })
+        if i == 2 || i == 5 || i == 8 {
+            assert row.text("predicate") == (if resource { "DEPENDS_ON" } else { "REALIZED_BY" })
+            assert row.text("object_uri") == (if resource { RECORD_SERVICE } else { RECORD_RESOURCE })
+        } else { assert !row.has("predicate") && !row.has("object_uri") }
+        let change = journal.change
+        assert change.collection == "assertion" && change.operation == Operation.IngestAssertions.wire()
+        assert change.tenant_seq == start+i && !change.deleted && matches_recorded_change("acme",change,row)
+        let now = change.occurred_at
+        assert row.time("valid_from")? == (if i == 6 { now+60 } else { now })
+        if i == 9 {
+            assert change.actor == "desk" && row.text("source_connector") == "manual"
+            assert row.read<str>("source_binding_id")?.is_empty() && row.num("source_priority") == 70
+            assert row.num("stale_after") == now+90*86400
+        } else {
+            assert change.actor == "collector" && row.text("source_connector") == "topology"
+            assert row.text("source_binding_id") == trial.binding.require("connector_binding_id")?
+            assert row.num("source_priority") == 50 && row.num("stale_after") == now+600
+        }
+    }
+    // The public history includes the edges that GetNode must skip.
+    let expected = data.select("assertion") { row => row.text("subject_uri") == RECORD_SERVICE }
+    expected.reverse()
+    let history = test_owner(trial.local,.ListNodeAssertions,field("subject_uri",SERVICE_LABEL))?
+    let listed = history.read<Vec<Doc>>("assertions")?
+    assert listed.len() == 7 && std.json.encode(listed) == std.json.encode(expected)
+}
+
+priv fn recorded_observations(trial: AssertionTrial) -> Partition
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = trial.local
+    let checkpoint = inspect_store(s.path,s.secret,"")?
+    let source = open_verified_source(s.path,s.secret,checkpoint.snapshot_id)?
+    defer close_verified_source(move source)
+    let .Some(provider) = next_source_partition(mut source)? else { fail missing("directory") }
+    let .Some(company) = next_source_partition(mut source)? else { fail missing("company") }
+    assert provider.owner == "_provider" && company.owner == "acme" && next_source_partition(mut source)?.is_none()
+    let SourcePartition { data,.. } = move company
+    data
+}

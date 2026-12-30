@@ -1,0 +1,102 @@
+namespace openmsp
+
+priv fn published_detail_input(source: PublishedCollection,tenant: str) -> Doc {
+    let q = field("tenant_id",tenant)
+    if source is .Work(kind) { q.put<Vec<WorkKind>>("kinds",[kind]) }
+    q
+}
+
+// Replace SQL with one frozen partition. Keep the authorized detail read
+// separate from the timer projection and list pagination.
+priv fn selected_published_detail(mut t: Tx,source: Partition,q: Doc,lookup: DetailLookup) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q,.Some(lookup.clone()))? != t.tenant { fail denied() }
+    let _ = authorize_command(t,q)?
+    let id = lookup.id
+    if lookup.source is .Work(_) {
+        if source.lookup("work_item",id) is .Some(row) { put_row(mut t.data,"work_item",id,row) }
+        else {
+            let rows = source.select("work_item") { row => row.text("display_key") == id }
+            let count: Option<u64> = if rows.is_empty() { .None } else { .Some(rows.len()) }
+            install_work_member(mut t,id,count,rows)?
+        }
+    } else if lookup.source == .Alarms && source.lookup("alarm",id) is .Some(row) {
+        put_row(mut t.data,"alarm",id,row)
+    }
+    read_detail(t,q,lookup)?
+}
+
+test "published work must match the requested kind for both exact IDs and display keys" {
+    for kind in WorkKind.values() {
+        let source = trial_tx()
+        let input = field("title","Review network access")
+        input.put("kind",kind)
+        let row = if kind == .ServiceOrder { ordered_fixture(mut source,false,1)? }
+            else { commit_test(mut source,.CreateWorkItem,input)?.read<Doc>("work_item")? }
+        for key in [row.require("id")?,row.require("display_key")?] {
+            for requested in WorkKind.values() {
+                let t = work_detail_snapshot(source,source.who)
+                t.op = .ListWorkItems
+                let lookup = DetailLookup { source:.Work(requested),id:key.clone() }
+                let q = published_detail_input(lookup.source,t.tenant)
+                let answer = try selected_published_detail(mut t,source.data,q,lookup)
+                if kind == requested { assert answer is .Ok(actual) && actual.ordered() == row.ordered() }
+                else { assert answer is .Err(e) && e.status == 404 }
+                assert t.data.rows.len() == 1 && t.data.journal.is_empty() && t.data.receipts.is_empty()
+            }
+        }
+    }
+}
+
+priv fn paired_published_detail(stores: AlarmSessions,who: Principal,source: PublishedCollection,id: str,
+    status: u64,tenant: str = "acme",zone_probe: bool = false) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Clock,std.sys.Env,std.sys.Fs,std.test.Asserts } {
+    let s = stores.local
+    let q = published_detail_input(source,tenant)
+    if zone_probe { q.set("iana_timezone"," ") }
+    let op = collection_read(source).command
+    let detail: Option<DetailLookup> = .Some(DetailLookup { source,id:id.clone() })
+    let expected = try run_command(s.path,s.secret,who,op,q,StoreBudget {},detail)
+    let actual = try run_record_command(stores.config,s.secret,who,op,q,detail)
+    match expected {
+        .Ok(row) => {
+            assert status == 200 && actual is .Ok(saved) && saved.ordered() == row.ordered()
+            row.clone()
+        }
+        .Err(error) => {
+            assert error.status == status && actual is .Err(e) && std.json.encode(e) == std.json.encode(error)
+            Doc {}
+        }
+    }
+}
+
+priv fn compare_record_published_detail(stores: AlarmSessions,work: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Clock,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = progress_records(stores)?
+    let provider = assigned_responder()
+    let requester = stores.local.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let client = Principal { tenant:"acme",actor:"manager",role:.Client }
+    let trouble: PublishedCollection = .Work(.TroubleTicket)
+    let ticket = paired_published_detail(stores,provider,trouble,work,200)
+    assert ticket.text("id") == work && ticket.text("visibility") == "MSP_INTERNAL" && !ticket.has("consistency")
+    let key = ticket.require("display_key")?
+    // The source returns an authorized detail before it parses zone names.
+    assert paired_published_detail(stores,provider,trouble,key,200,"acme",true).ordered() == ticket.ordered()
+    let _ = paired_published_detail(stores,provider,.Work(.Problem),key,404)
+    let _ = paired_published_detail(stores,provider,trouble," $key ",404)
+    let _ = paired_published_detail(stores,provider,trouble,"",403)
+    let _ = paired_published_detail(stores,requester,trouble,key,404)
+    let _ = paired_published_detail(stores,client,trouble,work,404)
+    let _ = paired_published_detail(stores,west_responder(),trouble,key,403)
+    let west = paired_published_detail(stores,west_responder(),trouble,key,200,"west")
+    assert west.text("tenant_id") == "west" && west.require("id")? != work
+    let rows = test_owner(stores.local,.ListAlarms,field("work_item_id",work))?.items("alarms")
+    assert rows.len() == 2
+    let id = rows[0].require("id")?
+    assert paired_published_detail(stores,provider,.Alarms,id,200).ordered() == rows[0].ordered()
+    let _ = paired_published_detail(stores,provider,.Alarms,"$id ",404)
+    let _ = paired_published_detail(stores,provider,.Alarms,"",403)
+    let _ = paired_published_detail(stores,client,.Alarms,id,403)
+    let _ = paired_published_detail(stores,assigned_responder("unassigned"),.Alarms,id,403)
+    assert progress_records(stores)? == before
+}

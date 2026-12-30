@@ -26,7 +26,14 @@ Supply `alias_uri` and `expected_revision` to remove the current mapping. A chan
 
 Write · Access `ingest` · Scope `tenant` · Retry `replay`
 
-Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. For connector input provide `connector_binding_id` and `connector_binding_version`. Customer-facing services can set [one of five environment labels](../actions.md#service-environments) in `attributes_json`. An invalid label rejects the batch. Manual input is limited to owners, administrators and operators. [Validity and freshness](../protocols.md#interpret-assertion-history) govern when each observation appears and when it becomes stale. Returns `accepted_count` and `latest_jetstream_seq`.
+Supply 1–1,000 `assertions` with `assertion_kind`, `subject_layer` and `subject_uri`. An edge also needs `predicate`, `object_layer` and `object_uri` in the same tenant. Customer-facing services can set [one of five environment labels](../actions.md#service-environments) in `attributes_json`. An invalid label rejects the batch.
+
+Choose one source for the whole request.
+
+- For connector evidence, send the enabled binding's exact, nonempty `connector_binding_id` string and current `connector_binding_version` as an unsigned JSON integer. Spaces in the ID matter. A quoted number such as `"1"` fails. Workers must use this path.
+- For manual evidence, omit **both** fields. Only owners, administrators and company operators may submit manually. An empty ID, a null value or a version alone cannot select manual priority.
+
+Returns `accepted_count` and `latest_jetstream_seq`. See [source checks and retries](../verification/record-assertion-writes.md) and [validity and freshness](../protocols.md#interpret-assertion-history).
 
 ## ListNodeAssertions
 

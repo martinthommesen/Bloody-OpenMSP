@@ -1,0 +1,229 @@
+namespace openmsp
+
+priv struct SitePageTrial {
+    priv checkpoint: str
+    priv reads: Vec<ServiceRead>
+    priv absent: ServiceRead
+    priv expired: ServiceRead
+}
+
+// Choose the placements by clear ID after receiving the goods. This leaves
+// stock between two visible units regardless of the generated identifiers.
+priv fn receive_page_units(mut t: Tx,site: str,annex: str) -> (Vec<Doc>,Doc) fails { Fault } {
+    let order = invoice_box(site)?
+    let _ = review_stock(mut t,mut order)?
+    let initial = scoped_call(mut t,"ImportAssetPurchase",order)?
+    let delivery = finish_box(initial.child("purchase"))?
+    let _ = review_stock(mut t,mut delivery,true)?
+    let rest = scoped_call(mut t,"ReceiveAssetPurchase",delivery)?
+    let units = initial.read<Vec<Doc>>("assets")?
+    let delivered = rest.read<Vec<Doc>>("assets")?
+    for row in move delivered { units.push(move row) }
+    if units.len() != 5 { fail conflict("expected five units in the two deliveries") }
+    units.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    let installed = asset_action(mut t,units[0],"INSTALL")?
+    let active = working_fixture(mut t,units[2])?
+    let last = asset_action(mut t,units[3],"INSTALL")?
+    let moved = transfer_stock(mut t,units[4],annex)?
+    ([installed,units[1].clone(),active,last],moved)
+}
+
+priv fn site_page_query(site: str,offset: u64,token: str = "") -> Doc {
+    let q = field("site_id",site)
+    let page = field("page_size",2u64)
+    page.number("offset",offset)
+    if !token.is_empty() { page.set("page_token",token) }
+    q.put("page",page)
+    q
+}
+
+// The expected interval and visible set come from the purchase and
+// placement decisions, independently of list_assets and page_range.
+priv fn expected_site_page(s: Server,who: Principal,q: Doc,rows: Vec<Doc>,lo: u64,hi: u64,position: Doc) -> ServiceRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    if lo > hi || hi > rows.len() { fail conflict("unexpected number of assets in the fixture") }
+    let expected = field("assets",rows.slice(lo,hi))
+    let meta = field("total_count",rows.len())
+    if hi < rows.len() { meta.set("next_page_token","$hi") }
+    expected.put("page",meta)
+    expected.put("consistency",position)
+    let read = observed_service(s,who,.ListAssets,q)
+    assert same_service_answer(read,.Ok(expected))
+    read
+}
+
+priv fn refused_site_page(s: Server,who: Principal,q: Doc,status: u64) -> ServiceRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    let read = observed_service(s,who,.ListAssets,q)
+    assert read.answer is .Err(e) && e.status == status
+    read
+}
+
+priv fn site_page_trial(path: str) -> SitePageTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let t = trial_tx()
+    t.directory = order_storage(s,"_provider")?
+    t.secret = s.secret.clone()
+    t.now = wall_seconds()
+    let sample = record_asset_fixture(mut t)?
+    let site = sample.mounted.require("site_id")?
+    let empty = site_fixture(mut t,"","vacant")?
+    let (units,moved) = receive_page_units(mut t,site,sample.elsewhere)?
+    assert units.len() == 4 && units[1].read<AssetStatus>("status")? == .InStock
+    let all: Vec<Doc> = [sample.mounted.clone(),sample.stock.clone(),units[0].clone(),units[1].clone(),units[2].clone(),units[3].clone()]
+    all.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    let source = t.select("asset") { row => row.text("site_id") == site }
+    assert source.len() == 6 && std.json.encode(source) != std.json.encode(all)
+    let visible: Vec<Doc> = []
+    for row in [sample.mounted.clone(),units[0].clone(),units[2].clone(),units[3].clone()] {
+        assert row.has("purchase_id") && row.has("unit_amount_minor")
+        visible.push(row.only("id site_id tenant_id version manufacturer serial model status"))
+    }
+    visible.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    save_office_company(s,t) ?? fail conflict("could not write site inventory")
+    let checkpoint = inspect_store(path,s.secret,"")?.snapshot_id
+    let position = current_position(t)
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let viewer = site_principal("viewer")
+    let buyer = Principal { tenant:"acme",actor:"buyer",role:.Client }
+    let other = Principal { tenant:"west",actor:"viewer",role:.Requester }
+    let wrong_role = Principal { tenant:"acme",actor:"viewer",role:.Client }
+    let q = field("site_id",site)
+    let padded = field("site_id"," $site ")
+    let annex = field("site_id",sample.elsewhere)
+    let vacant = field("site_id",empty)
+    let missing_site = field("site_id","not-registered")
+    let first = site_page_query(site,0)
+    let next = site_page_query(site,std.u64.MAX,"2")
+    let invalid_token = site_page_query(site,0,"not-a-number")
+    let fresh = q.clone()
+    let minimum = field("min_jetstream_seq",t.seq())
+    minimum.set("expected_store_epoch_id",t.epoch())
+    fresh.put("consistency",minimum)
+    let ahead = q.clone()
+    ahead.put("consistency",field("min_jetstream_seq",t.seq()+1))
+    let replaced = q.clone()
+    replaced.put("consistency",field("expected_store_epoch_id","different"))
+    let reads: Vec<ServiceRead> = [
+        expected_site_page(s,staff,q,all,0,6,position)?,
+        expected_site_page(s,staff,first,all,0,2,position)?,
+        expected_site_page(s,staff,site_page_query(site,1),all,1,3,position)?,
+        expected_site_page(s,staff,next,all,2,4,position)?,
+        expected_site_page(s,staff,site_page_query(site,5),all,5,6,position)?,
+        expected_site_page(s,viewer,padded,visible,0,4,position)?,
+        expected_site_page(s,viewer,first,visible,0,2,position)?,
+        expected_site_page(s,viewer,next,visible,2,4,position)?,
+        expected_site_page(s,viewer,site_page_query(site,std.u64.MAX),visible,4,4,position)?,
+        expected_site_page(s,buyer,fresh,visible,0,4,position)?,
+        expected_site_page(s,staff,annex,[moved],0,1,position)?,
+        expected_site_page(s,viewer,annex,[],0,0,position)?,
+        expected_site_page(s,staff,vacant,[],0,0,position)?,
+        expected_site_page(s,site_principal("regional"),vacant,[],0,0,position)?,
+        refused_site_page(s,viewer,vacant,403),
+        refused_site_page(s,viewer,missing_site,403),
+        refused_site_page(s,other,q,403),
+        refused_site_page(s,wrong_role,invalid_token,403),
+        refused_site_page(s,viewer,invalid_token,400),
+        refused_site_page(s,staff,ahead,409),
+        refused_site_page(s,viewer,replaced,409)
+    ]
+    let absent = expected_site_page(s,staff,missing_site,[],0,0,position)?
+    let expired = provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(1800003600000000000)
+        refused_site_page(s,viewer,first,403)
+    }
+    let _ = inspect_store(path,s.secret,checkpoint)?
+    SitePageTrial { checkpoint,reads,absent,expired }
+}
+
+test "named site inventory pages use ID order, visible totals and live grants on v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = site_page_trial("/site-pages/stock.db")?
+        assert trial.reads.len() == 21
+        assert record_command_scope(trial.absent.who,.ListAssets,trial.absent.input)? == "acme"
+    }
+}
+
+priv fn site_inventory_image(mut db: openmsp.postgres.Session) -> str
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT tenant,selection,position::text,family,row_id,binding FROM work.members ORDER BY tenant,selection,position LIMIT 65",
+        [],6,65)?
+    let units: u64 = 0
+    for row in rows {
+        if row[3] == "asset" { units += 1 }
+    }
+    // Seven staff memberships and four site-visible memberships.
+    assert units == 11 && rows.len() <= 64
+    digest(encode_parts([alarm_record_digest(mut db)?,std.json.encode(rows)]))
+}
+
+priv fn check_site_page_read(mut db: openmsp.postgres.Session,read: ServiceRead)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { openmsp.postgres.Error } {
+    let same = try {
+        let reply = process_record_command(mut db,STORE_TEST_KEY,"acme",read.who,read.op,read.input)?
+        same_service_answer(read,.Ok(reply))
+    } catch {
+        Fault { status,code,message } => same_service_answer(read,.Err(Fault { status,code,message }))
+        _ => ?
+    }
+    assert same
+}
+
+// A sealed zero belongs to an existing site. Even a perfectly formed
+// count is inconsistent when the site in the same snapshot is absent.
+priv fn refuse_surplus_site_count(mut db: openmsp.postgres.Session,absent: ServiceRead,data: Partition)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let selection = record_asset_selection(absent.input.require("site_id")?,false)
+    let address = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"selection",id:selection })
+    assert member_count(mut db,STORE_TEST_KEY,"acme",address)?.is_none()
+    store_record(mut db,STORE_TEST_KEY,"acme",address,0,0u64)?
+    let changed = site_inventory_image(mut db)?
+    let refused = try {
+        let _ = process_record_command(mut db,STORE_TEST_KEY,"acme",absent.who,absent.op,absent.input)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == "asset count does not match the site" => true
+        _ => ?
+    }
+    assert refused && site_inventory_image(mut db)? == changed
+    let incomplete = try {
+        verify_record_members(mut db,STORE_TEST_KEY,"acme",data)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == "unexpected selection records" => true
+        _ => ?
+    }
+    assert incomplete
+}
+
+// Stage the source before installing the durable fixture. Closing without
+// a commit drops every row, including the final surplus count.
+priv fn compare_record_asset_page(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let trial = site_page_trial(path)?
+    let source = open_verified_source(path,STORE_TEST_KEY,trial.checkpoint)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,STORE_TEST_KEY,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    let data = restore_record_partition(mut db,STORE_TEST_KEY,"acme")?
+    assert data.all("asset").len() == 7
+    let before = site_inventory_image(mut db)?
+    for read in trial.reads { check_site_page_read(mut db,read)? }
+    check_site_page_read(mut db,trial.absent)?
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(1800003600000000000)
+        check_site_page_read(mut db,trial.expired)?
+    }
+    assert site_inventory_image(mut db)? == before
+    refuse_surplus_site_count(mut db,trial.absent,data)?
+}

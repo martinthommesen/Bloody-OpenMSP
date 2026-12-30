@@ -1,0 +1,69 @@
+namespace openmsp
+
+// Even a valid count is unsafe to extend if the stored prefix has a gap,
+// a different row or a member beyond its sealed length.
+priv fn verify_fact_prefix(secret: str,index: RecordLocation,count: Option<u64>,rows: Vec<Vec<str>>) fails { Fault } {
+    if index.family != "fact_count" || rows.len() != node_detail_length(count)? {
+        fail conflict("inconsistent fact count")
+    }
+    for i in 0..rows.len() {
+        let fields = rows[i]
+        if fields.len() != 4 || fields[1] != "assertion" { fail conflict("invalid fact member") }
+        let position = std.num.parse_u64(fields[0]) ?? fail conflict("invalid fact position")
+        let row = RecordLocation { scope:index.scope.clone(),family:"assertion",id:fields[2].clone() }
+        if !validate_member(secret,index,row,i,position,fields[3]) { fail conflict("misplaced fact member") }
+    }
+}
+
+// Validate each effect against its journal entry before staging any SQL.
+// Keep offsets into that batch so interleaved subjects retain their order.
+priv fn record_fact_groups(t: Tx) -> Map<str,Vec<u64>> fails { Fault } {
+    let n = t.data.journal.len()
+    if t.op != .IngestAssertions || n == 0 || n > 1000 || t.data.archived.count > std.u64.MAX-n {
+        fail conflict("unexpected assertion batch")
+    }
+    let groups = Map.new<str,Vec<u64>>()
+    let seen = Set.new<str>()
+    for i in 0..n {
+        let change = t.data.journal[i].change
+        if change.deleted || change.collection != "assertion" || change.actor != t.who.actor ||
+            change.operation != t.op.wire() || change.tenant_seq != t.data.archived.count+i+1 ||
+            change.entity_id.is_empty() || !seen.insert(change.entity_id.clone()) {
+            fail conflict("unexpected assertion effect")
+        }
+        let row = t.data.lookup("assertion",change.entity_id) ?? fail conflict("missing assertion effect")
+        let revision = row.read<u64>("version") ?? fail conflict("invalid assertion revision")
+        let position = row.read<u64>("assertion_id") ?? fail conflict("invalid assertion sequence")
+        let kind = assertion_kind(row) ?? fail conflict("invalid assertion kind")
+        if revision != 1 || position != change.tenant_seq || is_edge_assertion(kind) != row.has("predicate") ||
+            !matches_recorded_change(t.tenant,change,row) {
+            fail conflict("inconsistent assertion effect")
+        }
+        if record_detail_key("assertion",row)? is .Some(bucket) {
+            groups.push_entry(detail_selection("assertion",bucket),i)
+        }
+    }
+    groups
+}
+
+// Called under the owner lock after the new assertion rows are present.
+// Advance each seal once. Any failure discards the command transaction.
+priv fn append_record_facts(mut db: openmsp.postgres.Session,t: Tx,groups: Map<str,Vec<u64>>)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let sizes = Map.new<str,u64>()
+    for selection in groups.keys_view() {
+        let offsets = groups.get_view(selection) ?? fail conflict("missing fact group")
+        let index = record_location(t.secret,t.tenant,member_count_key("assertion",selection))
+        let previous = member_count(mut db,t.secret,t.tenant,index)?
+        let start = previous ?? 0
+        let count = start+offsets.len()
+        let revision = member_count_revision(index.family,count,previous)?
+        sizes.insert(selection.clone(),start)
+        for i in 0..offsets.len() {
+            let id = t.data.journal[offsets[i]].change.entity_id
+            let row = record_location(t.secret,t.tenant,RecordKey { family:"assertion",id:id.clone() })
+            add_member(mut db,t.secret,t.tenant,mut sizes,selection,row)?
+        }
+        store_record(mut db,t.secret,t.tenant,index,revision,count,previous)?
+    }
+}

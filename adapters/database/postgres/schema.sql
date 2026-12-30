@@ -21,16 +21,19 @@ CREATE TABLE work.records (
     revision numeric(20,0) NOT NULL CHECK (revision BETWEEN 0 AND 18446744073709551615),
     sealed text NOT NULL CHECK (octet_length(sealed) BETWEEN 1 AND 4194304),
     source boolean NOT NULL DEFAULT true REFERENCES work.source_snapshot (singleton),
-    PRIMARY KEY (tenant, family, row_id)
+    PRIMARY KEY (tenant, family, row_id),
+    CHECK (family <> 'selection' OR revision = 0),
+    CHECK (family <> 'fact_count' OR revision BETWEEN 1 AND 500)
 );
 
 -- Acknowledgements preserve alarm order. Detail selections keep ticket
 -- references, subject candidates and grant histories in source order.
+-- Each site's asset selections follow asset ID order for their audience.
 CREATE TABLE work.members (
     tenant text NOT NULL,
     selection text NOT NULL CHECK (selection ~ '^[0-9a-f]{64}$'),
     position bigint NOT NULL CHECK (position >= 0),
-    family text NOT NULL CHECK (family IN ('alarm', 'subscription', 'work_item', 'node', 'assertion', 'site_grant', 'subject')),
+    family text NOT NULL CHECK (family IN ('alarm', 'subscription', 'work_item', 'node', 'assertion', 'site_grant', 'subject', 'asset')),
     row_id text NOT NULL,
     binding text NOT NULL CHECK (binding ~ '^[0-9a-f]{64}$'),
     PRIMARY KEY (tenant, selection, position),
@@ -51,9 +54,9 @@ CREATE POLICY insert_records ON work.records FOR INSERT TO openmsp
     WITH CHECK (tenant = current_setting('openmsp.tenant', true));
 CREATE POLICY revise_records ON work.records FOR UPDATE TO openmsp
     USING (tenant = current_setting('openmsp.tenant', true)
-        AND family IN ('alarm', 'position', 'delivery'))
+        AND family IN ('alarm', 'position', 'delivery', 'fact_count'))
     WITH CHECK (tenant = current_setting('openmsp.tenant', true)
-        AND family IN ('alarm', 'position', 'delivery'));
+        AND family IN ('alarm', 'position', 'delivery', 'fact_count'));
 CREATE POLICY read_members ON work.members FOR SELECT TO openmsp
     USING (tenant = current_setting('openmsp.tenant', true));
 CREATE POLICY insert_members ON work.members FOR INSERT TO openmsp

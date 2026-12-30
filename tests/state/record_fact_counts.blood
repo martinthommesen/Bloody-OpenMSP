@@ -1,0 +1,162 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct FactCountModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FactCountState {
+    priv count: u64 = 0
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FactCountStep { Append, Pair, Batch, Repeat, Rewind, ZeroPrior, Immutable, Oversize }
+
+impl verify.Named<FactCountStep> for FactCountModel {
+    fn action_name(_m: Self,a: FactCountStep) -> str { std.text.show(a) }
+}
+
+// Zero represents no count row. A stored zero is legal only for an
+// immutable selection. After a refusal the same source can retry.
+priv fn fact_count_step(s: FactCountState,a: FactCountStep) -> FactCountState {
+    let previous: Option<u64> = if s.count == 0 { .None } else { .Some(s.count) }
+    let family = if a == .Immutable { "selection" } else { "fact_count" }
+    let target = match a {
+        .Append => s.count+1
+        .Pair => s.count+2
+        .Batch => s.count+500
+        .Repeat => s.count
+        .Rewind => 0u64
+        .ZeroPrior => {
+            previous = .Some(0)
+            s.count+1
+        }
+        .Immutable => {
+            previous = .Some(s.count)
+            s.count+1
+        }
+        .Oversize => std.u64.MAX
+    }
+    let result = try member_count_revision(family,target,previous)
+    let valid = (a is .Append | .Pair | .Batch) && target <= 500
+    if valid && result is .Ok(revision) && revision == target { return FactCountState { count:target } }
+    if !valid && result is .Err(e) && e.status == 409 { return s }
+    FactCountState { broken:true }
+}
+
+// Pair the first three reachable counts with every prefix through three
+// authenticated members, including a missing seal over existing positions.
+priv fn fact_prefix_agrees(count: u64) -> bool {
+    let key = detail_selection("assertion",digest("room"))
+    let index = record_location(STORE_TEST_KEY,"acme",member_count_key("assertion",key))
+    let stored: Option<u64> = if count == 0 { .None } else { .Some(count) }
+    let rows: Vec<Vec<str>> = []
+    for i in 0..4 {
+        let result = try verify_fact_prefix(STORE_TEST_KEY,index,stored,rows)
+        if i == count {
+            if result.is_err() { return false }
+        } else if !(result is .Err(e) && e.status == 409) { return false }
+        if i < 3 { rows.push(fact_prefix_row(index,"acme",i,"row-$i")) }
+    }
+    true
+}
+
+impl verify.Model<FactCountState,FactCountStep> for FactCountModel {
+    fn init(_m: Self,mut out: Vec<FactCountState>) { out.push(FactCountState {}) }
+    fn actions(_m: Self,_s: FactCountState,mut out: Vec<FactCountStep>) {
+        for step in FactCountStep.values() { out.push(step) }
+    }
+    fn step(_m: Self,s: FactCountState,a: FactCountStep) -> Option<FactCountState> {
+        .Some(fact_count_step(s,a))
+    }
+    fn check(_m: Self,s: FactCountState,mut errors: Vec<verify.FailureId>) {
+        let fixed = try member_count_revision("selection",s.count,.None)
+        let fact = try member_count_revision("fact_count",s.count,.None)
+        let good = if s.count == 0 { fact is .Err(e) && e.status == 409 }
+            else { fact is .Ok(revision) && revision == s.count }
+        let immutable = fixed is .Ok(number) && number == 0
+        if s.broken || s.count > 500 || !immutable || !good || (s.count <= 2 && !fact_prefix_agrees(s.count)) {
+            errors.push(verify.FailureId.invariant("FactCount",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: node fact revisions advance with membership while immutable counts stay at zero" {
+    let spec = verify.spec<FactCountModel,FactCountState,FactCountStep>(FactCountModel {})
+    let run = spec.try_explore(.{ name:"FactCount",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 501 && run.space.generated_edges() == 4008
+}
+
+@derive(Copy)
+priv struct FactBatchModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FactBatchChange { Same, Other, Edge, Foreign, Delete, Missing, Reorder, WrongCommand }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FactBatchCase {
+    priv change: FactBatchChange = .Same
+    priv last: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FactBatchStep { Change(FactBatchChange), Position }
+
+impl verify.Named<FactBatchStep> for FactBatchModel {
+    fn action_name(_m: Self,a: FactBatchStep) -> str { std.text.show(a) }
+}
+
+priv fn fact_batch_agrees(s: FactBatchCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let first = evidence_node("first","RESOURCE")
+    let other = evidence_node("other","RESOURCE")
+    let at = if s.last { 1u64 } else { 0u64 }
+    let rows: Vec<Doc> = [first.clone(),first.clone()]
+    if s.change == .Other { rows[at] = other.clone() }
+    if s.change == .Edge { rows[at] = evidence_edge(first,"DEPENDS_ON",other) }
+    record_incident_context(mut t,rows)?
+    let id = t.data.journal[at].change.entity_id.clone()
+    match s.change {
+        .Same | .Other | .Edge => {}
+        .Foreign => t.data.journal[at].change.tenant_id = "west"
+        .Delete => t.data.journal[at].change.deleted = true
+        .Missing => drop_row(mut t.data,"assertion",id)
+        .Reorder => t.data.journal.reverse()
+        .WrongCommand => t.data.journal[at].change.operation = "CreateWorkItem"
+    }
+    let before = std.json.encode(t.data)
+    let result = try record_fact_groups(t)
+    if before != std.json.encode(t.data) { return false }
+    if !(s.change is .Same | .Other | .Edge) { return result is .Err(e) && e.status == 409 }
+    let .Ok(groups) = result else { return false }
+    let expected = expected_record_members(t.tenant,t.data)?
+    let _ = expected.remove(ALARM_HUBS)
+    groups == expected
+}
+
+impl verify.Model<FactBatchCase,FactBatchStep> for FactBatchModel {
+    fn init(_m: Self,mut out: Vec<FactBatchCase>) { out.push(FactBatchCase {}) }
+    fn actions(_m: Self,_s: FactBatchCase,mut out: Vec<FactBatchStep>) {
+        for change in FactBatchChange.values() { out.push(.Change(change)) }
+        out.push(.Position)
+    }
+    fn step(_m: Self,s: FactBatchCase,a: FactBatchStep) -> Option<FactBatchCase> {
+        let next = s
+        match a {
+            .Change(change) => next.change = change
+            .Position => next.last = !s.last
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: FactBatchCase,mut errors: Vec<verify.FailureId>) {
+        if !(fact_batch_agrees(s) ?? false) { errors.push(verify.FailureId.invariant("FactBatch",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: new subject membership matches restored order or rejects the entire batch" {
+    let spec = verify.spec<FactBatchModel,FactBatchCase,FactBatchStep>(FactBatchModel {})
+    let run = spec.try_explore(.{ name:"FactBatch",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 144
+}

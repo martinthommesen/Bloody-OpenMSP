@@ -12,17 +12,31 @@ priv fn close_record_session(move db: openmsp.postgres.Session) needs { openmsp.
     openmsp.postgres.close(move db) catch { e => fail record_problem(e) }
 }
 
-priv fn record_command_scope(who: Principal,op: Operation,q: Doc) -> str fails { Fault } {
+priv fn record_command_scope(who: Principal,op: Operation,q: Doc,detail: Option<DetailLookup> = .None)
+    -> str fails { Fault } {
+    if detail is .Some(lookup) {
+        if !(lookup.source is .Work(_) | .Nodes(_) | .Alarms) ||
+            op != collection_read(lookup.source).command || op.route().writes() {
+            fail invalid("detail outside record qualification")
+        }
+        return resolve_scope(who,q,op.route())?
+    }
     match op {
-        .ListAlarms | .GetAlarm | .GetAsset | .GetNode | .GetWorkItem => {
+        .ListAlarms | .GetAlarm | .GetAsset | .GetNode | .GetWorkItem | .ListAssets => {
             if op.route().writes() { fail conflict("record read became a write") }
         }
-        .AcknowledgeAlarm | .AppendTimelineEntry | .ClaimDelivery | .CompleteDelivery => {
+        .AcknowledgeAlarm | .AppendTimelineEntry | .ClaimDelivery | .CompleteDelivery | .IngestAssertions => {
             if !op.route().writes() { fail conflict("record write lost its lock requirement") }
         }
         _ => fail invalid("command outside record qualification")
     }
-    resolve_scope(who,q,op.route())?
+    let tenant = resolve_scope(who,q,op.route())?
+    if op == .ListAssets {
+        // A site page cannot answer a tenant-wide or further filtered query.
+        service_input(q,"site_id page")?
+        let _ = q.require("site_id")?
+    }
+    tenant
 }
 
 priv fn record_position(mut db: openmsp.postgres.Session,secret: str,tenant: str,lock: bool)
@@ -112,11 +126,26 @@ priv fn save_alarm_effects(mut db: openmsp.postgres.Session,t: Tx,position: Reco
     }
 }
 
-priv fn process_record_command(mut db: openmsp.postgres.Session,secret: str,tenant: str,who: Principal,op: Operation,q: Doc)
+// As in transact, detail projection uses the list's authority and returns a
+// bare record. Never run the list handler over this partial selection.
+priv fn record_detail(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,lookup: DetailLookup)
+    -> Doc needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    if lookup.id.is_empty() { fail denied() }
+    match lookup.source {
+        .Work(_) => load_record_ticket(mut db,mut t,lookup.id)?
+        .Alarms => load_document(mut db,t.secret,t.tenant,mut t.data,"alarm",lookup.id)?
+        .Nodes(_) => return read_record_inventory_detail(mut db,mut t,q,lookup)?
+        _ => fail invalid("detail outside record qualification")
+    }
+    read_detail(t,q,lookup)?
+}
+
+priv fn process_record_command(mut db: openmsp.postgres.Session,secret: str,tenant: str,who: Principal,op: Operation,q: Doc,
+    detail: Option<DetailLookup> = .None)
     -> Doc needs { openmsp.postgres.Pg,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
     // Staged reads share a session during import. Check every selection
     // before using it to set the database's transaction-local scope.
-    if record_command_scope(who,op,q)? != tenant { fail denied() }
+    if record_command_scope(who,op,q,detail)? != tenant { fail denied() }
     selected_company(mut db,secret,tenant)?
     let t = Tx { secret:secret.clone(),tenant:tenant.clone(),who:who.clone(),op,now:wall_seconds() }
     // A provider operator needs a current directory assignment even to
@@ -127,6 +156,7 @@ priv fn process_record_command(mut db: openmsp.postgres.Session,secret: str,tena
     t.data.archived = record_prefix(position)
     read_record_authority(mut db,mut t)?
     let plan = authorize_command(t,q)?
+    if detail is .Some(lookup) { return record_detail(mut db,mut t,q,lookup)? }
     load_zones(mut t,q,position.zone_names)?
     if op == .AppendTimelineEntry { return process_record_note(mut db,mut t,q,move plan,position)? }
     if !op.route().writes() {
@@ -141,6 +171,7 @@ priv fn process_record_command(mut db: openmsp.postgres.Session,secret: str,tena
             .GetAlarm => load_document(mut db,secret,tenant,mut t.data,"alarm",q.require("alarm_id")?)?
             .GetWorkItem => load_work_detail(mut db,mut t,q)?
             .GetAsset => load_asset_detail(mut db,mut t,q)?
+            .ListAssets => return indexed_assets(mut db,mut t,q)?
             .GetNode => load_node_detail(mut db,mut t,q)?
             _ => fail invalid("missing record projection")
         }
@@ -150,6 +181,9 @@ priv fn process_record_command(mut db: openmsp.postgres.Session,secret: str,tena
     if plan.retry is .Some(identity) {
         if read_record_retry(mut db,mut t,identity.key)? { return execute_authorized(mut t,q,move plan)? }
         next = .Some(identity.key.clone())
+    }
+    if op == .IngestAssertions {
+        return process_record_assertions(mut db,mut t,q,move plan,position,next)?
     }
     if op is .ClaimDelivery | .CompleteDelivery {
         return process_record_delivery(mut db,mut t,q,move plan,position,next)?
@@ -167,13 +201,14 @@ priv fn process_record_command(mut db: openmsp.postgres.Session,secret: str,tena
     reply
 }
 
-priv fn run_record_command(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc)
+priv fn run_record_command(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc,
+    detail: Option<DetailLookup> = .None)
     -> Doc needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } fails { Fault } {
-    let tenant = record_command_scope(who,op,q)?
+    let tenant = record_command_scope(who,op,q,detail)?
     let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
     defer close_record_session(move db)?
     openmsp.postgres.start(mut db) catch { e => fail record_problem(e) }
-    let result = process_record_command(mut db,secret,tenant,who,op,q) catch {
+    let result = process_record_command(mut db,secret,tenant,who,op,q,detail) catch {
         Fault { status,code,message } => fail Fault { status,code,message }
         openmsp.postgres.Error.Conflict => fail record_problem(.Conflict)
         openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)

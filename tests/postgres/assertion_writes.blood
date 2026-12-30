@@ -1,0 +1,184 @@
+namespace openmsp
+
+priv fn assertion_connector(mut t: Tx,edge: bool) -> str fails { Fault } {
+    let setup = field("name","Inventory feed")
+    setup.set("connector_type","topology")
+    setup.set("execution_plane",if edge { "EDGE_MTLS" } else { "CONTROL_PLANE" })
+    if edge { setup.set("edge_zone","west") }
+    commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding").require("id")?
+}
+
+test "only an edge stream in the binding's own zone can accept an edge principal" {
+    let t = trial_tx()
+    let local = assertion_connector(mut t,false)?
+    let zoned = assertion_connector(mut t,true)?
+    let q = field<Vec<Doc>>("assertions",[evidence_node("sid:rack","RESOURCE")])
+    q.set("connector_binding_id",local)
+    q.number("connector_binding_version",1)
+    t.who = Principal { tenant:"acme",actor:"west",role:.Edge }
+    assert refused_command(mut t,.StreamEdgeAssertions,q,403)
+    q.set("connector_binding_id",zoned)
+    t.who.actor = "east"
+    assert refused_command(mut t,.StreamEdgeAssertions,q,403)
+    t.who.actor = "west"
+    let reply = commit_test(mut t,.StreamEdgeAssertions,q)?
+    assert reply.read<u64>("total_accepted")? == 1
+    assert refused_command(mut t,.IngestAssertions,q,403)
+    assert (try record_command_scope(t.who,.IngestAssertions,q)) is .Err(e) && e.status == 403
+}
+
+priv struct AssertionWriteFixture { priv source: Tx, priv binding: str }
+
+priv fn assertion_write_fixture() -> AssertionWriteFixture fails { Fault } {
+    let t = trial_tx()
+    let binding = assertion_connector(mut t,false)?
+    let aliases = parse(r#"{"aliases":[{"alias_uri":"~s/π","canonical_sid_uri":"sid:service"},{"alias_uri":"unit","canonical_sid_uri":"sid:device"}]}"#)?
+    let _ = commit_test(mut t,.UpsertEntityAliases,aliases)?
+    let _ = commit_test(mut t,.RegisterHubSubscription,alarm_subscription())?
+    t.op = .IngestAssertions
+    AssertionWriteFixture { source:t,binding }
+}
+
+priv fn assertion_write_input(sample: AssertionWriteFixture,aliases: bool,connector: bool) -> Doc {
+    let first = evidence_node(if aliases { " ~s/π " } else { "sid:service" },"CUSTOMER_FACING_SERVICE")
+    let target = evidence_node(if aliases { " unit " } else { "sid:device" },"RESOURCE")
+    let link = evidence_edge(first,"REALIZED_BY",target)
+    link.set("object_tenant_id","acme")
+    let last = first.clone()
+    last.set("assertion_kind"," NODE_RETIRE ")
+    last.set("valid_from",stamp(sample.source.now+10))
+    let q = field<Vec<Doc>>("assertions",[first,link,last])
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","ingest")
+    if connector {
+        q.set("connector_binding_id",sample.binding)
+        q.number("connector_binding_version",1)
+    }
+    q
+}
+
+// Substitute the frozen owner for point reads. Only the selected binding
+// and distinct aliases should be needed after routing and replay.
+priv fn projected_assertions(mut t: Tx,source: Tx,q: Doc) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != source.tenant { fail denied() }
+    let position = RecordPosition { sequence:source.seq(),first:source.data.first_hash(),head:source.head(),
+        rows:source.data.rows.len(),receipts:source.data.receipts.len(),generation:1 }
+    t.data.archived = record_prefix(position)
+    let plan = authorize_command(t,q)?
+    if plan.retry is .Some(identity) && source.data.receipts.get_view(identity.key) is .Some(saved) {
+        t.data.receipts.insert(identity.key.clone(),saved.to_owned())
+        return execute_authorized(mut t,q,move plan)?
+    }
+    if assertion_binding(t.who.role,q)? is .Some(id) { copy_asset_trial_row(mut t,source,"binding",id) }
+    let batch = record_assertion_inputs(t,q,position,plan.retry.is_some())?
+    for uri in batch.aliases { copy_asset_trial_row(mut t,source,"alias",uri) }
+    let reply = execute_authorized(mut t,q,move plan)?
+    let _ = check_assertion_effects(t,batch.count,reply)?
+    reply
+}
+
+test "an invalid source wins over a malformed batch and a corrected worker can retry" {
+    let sample = assertion_write_fixture()?
+    let source = sample.source.clone()
+    source.who.role = .Worker
+    let before = std.json.encode(source.data)
+    let q = field("assertions",true)
+    let t = source.clone()
+    t.data = Partition {}
+    assert (try projected_assertions(mut t,source,q)) is .Err(e) && e.status == 403
+    q.set("connector_binding_id"," ${sample.binding} ")
+    assert (try projected_assertions(mut t,source,q)) is .Err(e) && e.status == 404
+    q.set("connector_binding_id",sample.binding)
+    assert (try projected_assertions(mut t,source,q)) is .Err(e) && e.status == 409 && e.message == "disabled or changed connector"
+    t.data = Partition {}
+    q.number("connector_binding_version",1)
+    assert (try projected_assertions(mut t,source,q)) is .Err(e) && e.status == 400 && e.message == "invalid assertions"
+    assert t.data.journal.is_empty() && t.data.receipts.is_empty() && t.all("alias").is_empty()
+    t.data = Partition {}
+    q.put<Vec<Doc>>("assertions",[evidence_node("unit","RESOURCE",315360001),Doc {}])
+    assert (try projected_assertions(mut t,source,q)) is .Err(e) && e.message == "invalid ttl"
+    assert t.data.journal.is_empty() && t.all("alias").is_empty()
+    t.data = Partition {}
+    let reply = projected_assertions(mut t,source,assertion_write_input(sample,true,true))?
+    let rows = t.all("assertion")
+    assert reply.read<u64>("accepted_count")? == 3 && rows.len() == 3
+    assert t.all("alias").len() == 2 && rows[1].text("object_uri") == "sid:device"
+    assert rows[2].text("assertion_kind") == " NODE_RETIRE " && rows[2].time("valid_from")? == t.now+10
+    for i in 0..3 {
+        assert rows[i].text("subject_uri") == "sid:service" && rows[i].num("assertion_id") == source.seq()+i+1
+        assert rows[i].text("source_binding_id") == sample.binding && rows[i].text("source_connector") == "topology"
+    }
+    assert std.json.encode(source.data) == before
+}
+
+test "the whole assertion batch must fit the journal, row order and optional receipt" {
+    let t = trial_tx()
+    t.op = .IngestAssertions
+    let last = std.u64.MAX-1
+    let p = RecordPosition { sequence:std.u64.MAX-1000,head:"",first:"",rows:std.u64.MAX-1000,generation:last,receipts:last }
+    t.data.archived = record_prefix(p)
+    let facts: Vec<Doc> = []
+    let q = field("assertions",facts)
+    assert (try record_assertion_inputs(t,q,p,true)) is .Err(e) && e.status == 400
+    for i in 0..1000 { facts.push(evidence_node("sid:$i","RESOURCE")) }
+    q.put("assertions",facts)
+    let batch = record_assertion_inputs(t,q,p,true)?
+    assert batch.count == 1000 && batch.aliases.len() == 1000
+    facts.push(evidence_node("sid:overflow","RESOURCE"))
+    q.put("assertions",facts)
+    assert (try record_assertion_inputs(t,q,p,true)) is .Err(e) && e.message == "expected 1 to 1000 assertions"
+    q.put<Vec<Doc>>("assertions",[evidence_node("r","RESOURCE"),evidence_node("r","RESOURCE")])
+    p.sequence = last
+    t.data.archived = record_prefix(p)
+    assert (try record_assertion_inputs(t,q,p,true)) is .Err(e) && e.status == 409
+    p.sequence -= 1
+    t.data.archived = record_prefix(p)
+    p.rows = last
+    assert (try record_assertion_inputs(t,q,p,true)) is .Err(e) && e.status == 409
+    p.rows -= 1
+    p.receipts += 1
+    assert (try record_assertion_inputs(t,q,p,true)) is .Err(e) && e.status == 409
+    assert record_assertion_inputs(t,q,p,false)?.aliases.len() == 1
+    p.generation += 1
+    assert (try record_assertion_inputs(t,q,p,false)) is .Err(e) && e.status == 409
+    assert t.data.journal.is_empty() && t.data.receipts.is_empty() && t.data.rows.is_empty()
+}
+
+test "a repeated assertion ID or unrelated effect cannot be stored with a successful reply" {
+    let sample = assertion_write_fixture()?
+    let t = sample.source.clone()
+    t.data = Partition {}
+    let reply = projected_assertions(mut t,sample.source,assertion_write_input(sample,true,false))?
+    let first = t.data.journal[0].change.entity_id
+    for fault in ["repeat","collection","deleted","owner","row","payload","actor","count","position","consistency","seal"] {
+        let attempted = t.clone()
+        let result = reply.clone()
+        match fault {
+            "repeat" => attempted.data.journal[1].change.entity_id = first.clone()
+            "collection" => attempted.data.journal[1].change.collection = "delivery"
+            "deleted" => attempted.data.journal[1].change.deleted = true
+            "owner" => attempted.data.journal[1].change.tenant_id = "west"
+            "row" => drop_row(mut attempted.data,"assertion",first)
+            "payload" => attempted.data.journal[1].change.payload_hash = ""
+            "actor" => attempted.data.journal[1].change.actor = "different"
+            "count" => result.number("accepted_count",2)
+            "position" => result.number("latest_jetstream_seq",1)
+            "consistency" => result.remove("consistency")
+            _ => result.remove("audit_seal")
+        }
+        assert (try check_assertion_effects(attempted,3,result)) is .Err(e) && e.status == 409
+    }
+    let _ = check_assertion_effects(t,3,reply)?
+}
+
+test "qualification rejects node subscribers before an assertion can need a delivery" {
+    let sample = assertion_write_fixture()?
+    assert delivery_index(sample.source.data)?.is_empty()
+    for code in ["TMF638","TMF639"] {
+        let t = sample.source.clone()
+        let _ = commit_test(mut t,.RegisterHubSubscription,hub_input(code))?
+        let before = std.json.encode(t.data)
+        assert (try delivery_index(t.data)) is .Err(e) && e.status == 409
+        assert std.json.encode(t.data) == before
+    }
+}

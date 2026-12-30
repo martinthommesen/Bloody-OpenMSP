@@ -1,0 +1,125 @@
+namespace openmsp
+
+// Use source ordinals in place of SQL. Keep detail authorization and
+// projection distinct from GetNode, which also builds a command envelope.
+priv fn selected_inventory_read(t: Tx,q: Doc,lookup: DetailLookup) -> Doc fails { Fault } {
+    let tenant = record_command_scope(t.who,.ListNodes,q,.Some(lookup.clone()))?
+    if tenant != t.tenant { fail denied() }
+    let selected = Tx { who:t.who.clone(),tenant,op:.ListNodes,now:t.now,secret:t.secret.clone(),directory:t.directory.clone() }
+    selected.data.archived = JournalPrefix { count:t.seq(),first:t.data.first_hash(),head:t.head() }
+    let _ = authorize_command(selected,q)?
+    if plain_inventory_segment(lookup.id) && t.data.lookup("alias",lookup.id) is .Some(row) {
+        put_row(mut selected.data,"alias",lookup.id,row)
+    }
+    let bucket = record_inventory_bucket(selected,lookup.id)?
+    let groups = expected_record_members(t.tenant,t.data)?
+    let rows = t.data.rows.values_view()
+    for family in ["node","assertion"] {
+        let ordinals = groups.get(detail_selection(family,bucket)) ?? continue
+        let _ = node_detail_length(.Some(ordinals.len()))?
+        let page: Vec<Doc> = []
+        for ordinal in ordinals {
+            if ordinal >= rows.len() { fail conflict("missing inventory member") }
+            page.push(rows[ordinal].clone())
+        }
+        stage_node_members(mut selected.data,family,bucket,page)?
+    }
+    read_detail(selected,q,lookup)?
+}
+
+priv struct RecordInventoryRead {
+    priv request: ServiceRead
+    priv lookup: DetailLookup
+}
+
+priv fn observed_inventory_detail(s: Server,who: Principal,layer: InventoryLayer,id: str,status: u64) -> RecordInventoryRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    let lookup = DetailLookup { source:.Nodes(layer),id:id.clone() }
+    let input = field("tenant_id","acme")
+    input.put("sid_layer",layer)
+    let op = collection_read(lookup.source).command
+    let answer = try run_command(s.path,s.secret,who,op,input,StoreBudget {},.Some(lookup.clone()))
+    assert op == .ListNodes
+    if status == 200 {
+        let sid = if layer == .Resource { "sid:room/a" } else { RECORD_SERVICE }
+        assert answer is .Ok(row) && row.text("sid_uri") == sid && !row.has("consistency")
+    } else { assert answer is .Err(e) && e.status == status }
+    RecordInventoryRead { request:ServiceRead { who:who.clone(),op,input,answer },lookup }
+}
+
+priv fn record_inventory_source(path: str) -> (Server,Vec<RecordInventoryRead>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let room = "sid:room/a"
+    let link = inventory_selector(room)
+    let alias = field("alias_uri","db-alias")
+    alias.set("canonical_sid_uri",room)
+    // GetNode follows this alias. A published link must still resolve
+    // the opaque resource, even though its spelling is also an alias.
+    let shadow = field("alias_uri",link)
+    shadow.set("canonical_sid_uri",RECORD_SERVICE)
+    let _ = test_owner(s,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[alias,shadow]))?
+    let nodes: Vec<Doc> = [inventory_link_node(room,"Room"),inventory_link_node(RECORD_SERVICE,"Cooling",true)]
+    let _ = test_owner(s,.IngestAssertions,field<Vec<Doc>>("assertions",nodes))?
+    let staff = Principal { role:.Operator,tenant:"acme",actor:"operator" }
+    let client = Principal { role:.Client,tenant:"acme",actor:"manager" }
+    let requester = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let foreign = Principal { role:.Operator,tenant:"west",actor:"operator" }
+    let reads: Vec<RecordInventoryRead> = [
+        observed_inventory_detail(s,staff,.CustomerFacingService,RECORD_SERVICE,200),
+        observed_inventory_detail(s,client,.Resource,link,200),
+        observed_inventory_detail(s,staff,.Resource,"db-alias",200),
+        observed_inventory_detail(s,staff,.CustomerFacingService,link,404),
+        observed_inventory_detail(s,client,.Resource,room,404),
+        observed_inventory_detail(s,staff,.CustomerFacingService,"~${digest(RECORD_SERVICE)}",404),
+        observed_inventory_detail(s,staff,.Resource,"unknown",404),
+        observed_inventory_detail(s,requester,.Resource,link,403),
+        observed_inventory_detail(s,foreign,.Resource,link,403)
+    ]
+    (s,reads)
+}
+
+test "record inventory details match published links, aliases, collections and access in the local store" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (s,reads) = record_inventory_source("/inventory/local.db")?
+        let t = trial_tx()
+        t.data = order_storage(s)?
+        t.directory = order_storage(s,"_provider")?
+        for example in reads {
+            let read = example.request
+            t.who = read.who.clone()
+            let actual = try selected_inventory_read(t,read.input,example.lookup)
+            assert same_service_answer(read,actual)
+        }
+    }
+}
+
+priv fn compare_record_inventory_detail(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let (s,reads) = record_inventory_source(path)?
+    let report = inspect_store(path,s.secret,"")?
+    let source = open_verified_source(path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    selected_company(mut db,s.secret,"acme")?
+    let before = alarm_record_digest(mut db)?
+    for example in reads {
+        let read = example.request
+        let same = try {
+            let answer = process_record_command(mut db,s.secret,"acme",read.who,read.op,read.input,.Some(example.lookup.clone()))?
+            same_service_answer(read,.Ok(answer))
+        } catch {
+            Fault { status,code,message } => same_service_answer(read,.Err(Fault { status,code,message }))
+            _ => ?
+        }
+        assert same
+    }
+    assert alarm_record_digest(mut db)? == before
+}
