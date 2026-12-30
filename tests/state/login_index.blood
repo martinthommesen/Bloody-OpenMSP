@@ -1,0 +1,487 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LoginIndexModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LoginIndexHistory { Empty, Active, Pause, Unused, Mutated, Regressed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LoginIndexMoment { Base, RetryBefore, RetryAt, ExpiryBefore, ExpiryAt, After }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LoginIndexCase {
+    priv history: LoginIndexHistory = .Empty
+    priv moment: LoginIndexMoment = .Base
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LoginIndexStep { History(LoginIndexHistory), Moment(LoginIndexMoment) }
+
+impl verify.Named<LoginIndexStep> for LoginIndexModel {
+    fn action_name(_m: Self,a: LoginIndexStep) -> str { std.text.show(a) }
+}
+
+priv fn login_index_same(before: LoginBook,after: LoginBook) -> bool {
+    if before.overall != after.overall || before.scopes.len() != after.scopes.len() { return false }
+    for id in before.scopes.keys_view() {
+        if before.scopes.get_cloned(id) != after.scopes.get_cloned(id) { return false }
+    }
+    true
+}
+
+priv fn login_index_active(slot: Attempts,now: u64) -> bool {
+    slot.failures > 0 && now < slot.expires && (slot.retry == 0 || now < slot.retry)
+}
+
+priv fn login_index_reusable_at(slot: Attempts) -> u64 {
+    if slot.failures == 0 { return 0 }
+    if slot.retry > 0 { return std.num.min(slot.retry,slot.expires) }
+    slot.expires
+}
+
+priv fn login_index_membership(book: LoginBook) -> bool {
+    if book.reuse_at.len() != book.scopes.len() { return false }
+    let expected: Vec<(u64,str)> = Vec.new()
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? return false
+        let key: (u64,str) = (login_index_reusable_at(slot),id.clone())
+        if !book.reuse_at.contains(key.clone()) { return false }
+        expected.push(key)
+    }
+    expected.sort()
+    book.reuse_at.to_vec_cloned() == expected
+}
+
+priv fn login_index_oracle_room(book: LoginBook,p: LoginPolicy,now: u64) -> BrowserRoom {
+    if book.scopes.len() < p.capacity { return .Free }
+    let earliest = std.u64.MAX
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? continue
+        if !login_index_active(slot,now) { return .Reuse(id.clone()) }
+        earliest = std.num.min(earliest,login_index_reusable_at(slot))
+    }
+    .Full(earliest)
+}
+
+priv fn login_index_room_matches(actual: BrowserRoom,oracle: BrowserRoom,book: LoginBook,now: u64) -> bool {
+    match actual {
+        .Free => oracle is .Free
+        .Reuse(id) => match book.scopes.get_view(id) {
+            .Some(slot) => {
+                if login_index_active(slot,now) { return false }
+                match oracle {
+                    .Reuse(_) => true
+                    _ => false
+                }
+            }
+            .None => false
+        }
+        .Full(until) => match oracle {
+            .Full(want) => until == want
+            _ => false
+        }
+    }
+}
+
+priv fn login_index_all_active(book: LoginBook,now: u64) -> bool {
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? return false
+        if !login_index_active(slot,now) { return false }
+    }
+    true
+}
+
+priv fn login_index_min_reuse(book: LoginBook) -> u64 {
+    let earliest = std.u64.MAX
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? continue
+        earliest = std.num.min(earliest,login_index_reusable_at(slot))
+    }
+    earliest
+}
+
+priv fn login_index_min_expires(book: LoginBook) -> u64 {
+    let earliest = std.u64.MAX
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? continue
+        earliest = std.num.min(earliest,slot.expires)
+    }
+    earliest
+}
+
+priv fn login_index_future_retry(book: LoginBook,now: u64) -> bool {
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? return false
+        if slot.retry > now { return true }
+    }
+    false
+}
+
+priv fn login_index_retry_guard(book: LoginBook,p: LoginPolicy,now: u64) -> bool {
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? return false
+        if slot.retry > now && now >= book.overall.retry {
+            let probe = book.clone()
+            let calls = 0u64
+            let result = scoped_attempt(mut probe,p,now,id,|| {
+                calls += 1
+                .None
+            })
+            if !(result is .Wait(seconds) && seconds == retry_wait(slot.retry,now)) { return false }
+            if calls != 0 || !login_index_same(book,probe) || !login_index_membership(probe) { return false }
+        }
+    }
+    true
+}
+
+priv fn login_index_invariants(book: LoginBook,p: LoginPolicy,now: u64) -> bool {
+    if book.scopes.len() > p.capacity { return false }
+    if !login_index_membership(book) { return false }
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? return false
+        // A live shared pause still covers future slot retries. A cleared
+        // pause may expose a future slot retry only under clock regression;
+        // the retry guard below owns that case.
+        if slot.retry > now && book.overall.retry > 0 && book.overall.retry < slot.retry { return false }
+    }
+    if now < book.overall.retry { return true }
+    if !login_index_retry_guard(book,p,now) { return false }
+    let actual = browser_room(book,p,now)
+    let oracle = login_index_oracle_room(book,p,now)
+    if !login_index_room_matches(actual,oracle,book,now) { return false }
+    if book.scopes.len() >= p.capacity && login_index_all_active(book,now) {
+        let earliest_reuse = login_index_min_reuse(book)
+        if !(actual is .Full(until) && until == earliest_reuse) { return false }
+        if !login_index_future_retry(book,now) && earliest_reuse != login_index_min_expires(book) { return false }
+    }
+    true
+}
+
+priv fn login_index_build(history: LoginIndexHistory) -> LoginBook {
+    let p = LoginPolicy { capacity:2,failures:3,wait_seconds:1,idle_seconds:3 }
+    let base = 100u64
+    let book = LoginBook {}
+    match history {
+        .Empty => {}
+        .Active => {
+            assert reserve_browser(mut book,p,base,"","a")
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert reserve_browser(mut book,p,base,"","b")
+            assert scoped_attempt(mut book,p,base,"b",|| { .None }) is .Refused
+        }
+        .Pause => {
+            assert reserve_browser(mut book,p,base,"","a")
+            assert reserve_browser(mut book,p,base,"","b")
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert scoped_attempt(mut book,p,base,"b",|| { .None }) is .Wait(seconds) && seconds == 1
+        }
+        .Unused => {
+            assert reserve_browser(mut book,p,base,"","a")
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert reserve_browser(mut book,p,base,"","b")
+        }
+        .Mutated => {
+            assert reserve_browser(mut book,p,base,"","a")
+            assert reserve_browser(mut book,p,base,"","b")
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert scoped_attempt(mut book,p,base,"b",|| { .None }) is .Refused
+            let principal = Principal { tenant:"north",actor:"jo",role:.Client }
+            assert scoped_attempt(mut book,p,base,"a",|| { .Some(principal.clone()) }) is .Accepted(_)
+        }
+        .Regressed => {
+            assert reserve_browser(mut book,p,base,"","a")
+            assert reserve_browser(mut book,p,base,"","b")
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+            assert scoped_attempt(mut book,p,base,"b",|| { .None }) is .Wait(seconds) && seconds == 1
+            assert scoped_attempt(mut book,p,base+3*LOGIN_SECOND,"",|| { .None }) is .Refused
+        }
+    }
+    book
+}
+
+priv fn login_index_case_ok(s: LoginIndexCase) -> bool {
+    let p = LoginPolicy { capacity:2,failures:3,wait_seconds:1,idle_seconds:3 }
+    let base = 100u64
+    let now = match s.moment {
+        .Base => base
+        .RetryBefore => base+LOGIN_SECOND-1
+        .RetryAt => base+LOGIN_SECOND
+        .ExpiryBefore => base+3*LOGIN_SECOND-1
+        .ExpiryAt => base+3*LOGIN_SECOND
+        .After => base+4*LOGIN_SECOND
+    }
+    login_index_invariants(login_index_build(s.history),p,now)
+}
+
+impl verify.Model<LoginIndexCase,LoginIndexStep> for LoginIndexModel {
+    fn init(_m: Self,mut out: Vec<LoginIndexCase>) { out.push(LoginIndexCase {}) }
+    fn actions(_m: Self,_s: LoginIndexCase,mut out: Vec<LoginIndexStep>) {
+        for history in LoginIndexHistory.values() { out.push(.History(history)) }
+        for moment in LoginIndexMoment.values() { out.push(.Moment(moment)) }
+    }
+    fn step(_m: Self,s: LoginIndexCase,a: LoginIndexStep) -> Option<LoginIndexCase> {
+        let next = s
+        match a {
+            .History(value) => next.history = value
+            .Moment(value) => next.moment = value
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LoginIndexCase,mut errors: Vec<verify.FailureId>) {
+        if !login_index_case_ok(s) { errors.push(verify.FailureId.invariant("LoginIndex",.Custom(std.text.show(s)))) }
+    }
+}
+
+priv fn login_index_full(p: LoginPolicy,start: u64) -> LoginBook {
+    let book = LoginBook {}
+    assert reserve_browser(mut book,p,start,"","a")
+    assert scoped_attempt(mut book,p,start,"a",|| { .None }) is .Refused
+    let second = start+2*LOGIN_SECOND
+    assert reserve_browser(mut book,p,second,"","b")
+    assert scoped_attempt(mut book,p,second,"b",|| { .None }) is .Refused
+    book
+}
+
+// Short inline IDs only; production-length IDs have their own budget test.
+@budget(max_heap_allocs:0,max_buffer_copies:0)
+priv fn login_index_repeated_full_room(book: LoginBook,p: LoginPolicy,now: u64,until: u64) -> bool {
+    for _ in 0..64 {
+        if !(browser_room(book,p,now) is .Full(value) && value == until) { return false }
+    }
+    true
+}
+
+@budget(max_heap_allocs:1,max_buffer_copies:0)
+priv fn login_index_long_id_room(book: LoginBook,p: LoginPolicy,now: u64,until: u64) -> bool {
+    browser_room(book,p,now) is .Full(value) && value == until
+}
+
+test "model: reachable histories cover future retries with shared pauses and earliest-expiry waits" {
+    let spec = verify.spec<LoginIndexModel,LoginIndexCase,LoginIndexStep>(LoginIndexModel {})
+    let run = spec.try_explore(.{ name:"LoginIndex",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 36 && run.space.generated_edges() == 432
+}
+
+test "index design preserves full-room waits, callbacks, deadlines and budgets" {
+    let p = LoginPolicy { capacity:2,failures:5,wait_seconds:5,idle_seconds:5 }
+    let start = 17u64
+    let second = start+2*LOGIN_SECOND
+    let first_due = start+5*LOGIN_SECOND
+    let both_due = second+5*LOGIN_SECOND
+    let book = login_index_full(p,start)
+    let before = book.clone()
+    let calls = 0u64
+    let waiting = scoped_attempt(mut book,p,second,"",|| {
+        calls += 1
+        .None
+    })
+    assert waiting is .Wait(seconds) && seconds == 3 && calls == 0
+    assert login_index_same(before,book)
+    assert login_index_room_matches(browser_room(book,p,second),login_index_oracle_room(book,p,second),book,second)
+    let edge = scoped_attempt(mut book,p,first_due-1,"unissued",|| {
+        calls += 1
+        .None
+    })
+    assert edge is .Wait(seconds) && seconds == 1 && calls == 0
+    let principal = Principal { tenant:"north",actor:"jo",role:.Client }
+    let at_deadline = book.clone()
+    let entered = scoped_attempt(mut book,p,first_due,"",|| {
+        calls += 1
+        .Some(principal.clone())
+    })
+    assert entered is .Accepted(who) && who == principal && calls == 1
+    assert login_index_same(at_deadline,book)
+    let prompt = at_deadline.clone()
+    assert reserve_browser(mut prompt,p,first_due,"","spare")
+    assert !prompt.scopes.contains("a") && prompt.scopes.contains("b") && prompt.scopes.contains("spare")
+    let success = before.clone()
+    let overall_before = success.overall
+    let accepted = scoped_attempt(mut success,p,second,"a",|| { .Some(principal.clone()) })
+    assert accepted is .Accepted(who) && who == principal
+    assert !success.scopes.contains("a") && success.scopes.contains("b")
+    assert success.overall == overall_before
+    assert login_index_room_matches(browser_room(success,p,second),login_index_oracle_room(success,p,second),success,second)
+    let failed = before.clone()
+    assert scoped_attempt(mut failed,p,second,"a",|| { .None }) is .Refused
+    assert failed.overall.failures == 3 && failed.overall.expires == both_due
+    assert failed.scopes.get("a")?.expires == both_due
+    let refreshed = scoped_attempt(mut failed,p,second,"",|| { .None })
+    assert refreshed is .Wait(seconds) && seconds == 5
+    let unused = LoginBook {}
+    assert reserve_browser(mut unused,p,start,"","a")
+    assert scoped_attempt(mut unused,p,start,"a",|| { .None }) is .Refused
+    assert reserve_browser(mut unused,p,start,"","b")
+    assert login_index_room_matches(browser_room(unused,p,start),login_index_oracle_room(unused,p,start),unused,start)
+    assert reserve_browser(mut unused,p,start,"","c")
+    assert unused.scopes.len() == 2 && unused.scopes.contains("a") && unused.scopes.contains("c")
+}
+
+test "known and unknown handles honor regressed retry boundaries and preserve fields and index" {
+    let p = LoginPolicy { capacity:2,failures:2,wait_seconds:5,idle_seconds:10 }
+    let base = 100*LOGIN_SECOND
+    let book = LoginBook {}
+    assert reserve_browser(mut book,p,base,"","a")
+    assert reserve_browser(mut book,p,base,"","b")
+    assert scoped_attempt(mut book,p,base,"a",|| { .None }) is .Refused
+    assert scoped_attempt(mut book,p,base,"b",|| { .None }) is .Wait(seconds) && seconds == 5
+    let after = base+10*LOGIN_SECOND
+    assert scoped_attempt(mut book,p,after,"",|| { .None }) is .Refused
+    let before = book.clone()
+    assert login_index_membership(before)
+    let deadline = base+5*LOGIN_SECOND
+    // Both a one-second regression and the last nanosecond before the deadline round up to one second.
+    for tick in [base+4*LOGIN_SECOND,deadline-1] {
+        for id in ["","b"] {
+            let attempt = before.clone()
+            let calls = 0u64
+            let result = scoped_attempt(mut attempt,p,tick,id,|| {
+                calls += 1
+                .None
+            })
+            assert result is .Wait(seconds) && seconds == 1 && calls == 0
+            assert login_index_same(before,attempt)
+            assert attempt.overall == before.overall && attempt.reuse_at == before.reuse_at
+            assert login_index_membership(attempt)
+            assert login_index_room_matches(browser_room(attempt,p,tick),login_index_oracle_room(attempt,p,tick),attempt,tick)
+        }
+    }
+    let principal = Principal { tenant:"north",actor:"jo",role:.Client }
+    // At equality, both handles pass the retry boundary and invoke the callback once.
+    let unknown = before.clone()
+    let unknown_calls = 0u64
+    let unknown_result = scoped_attempt(mut unknown,p,deadline,"",|| {
+        unknown_calls += 1
+        .Some(principal.clone())
+    })
+    assert unknown_result is .Accepted(who) && who == principal && unknown_calls == 1
+    assert login_index_same(before,unknown)
+    assert unknown.reuse_at == before.reuse_at && login_index_membership(unknown)
+    let known = before.clone()
+    let known_calls = 0u64
+    let known_result = scoped_attempt(mut known,p,deadline,"b",|| {
+        known_calls += 1
+        .Some(principal.clone())
+    })
+    assert known_result is .Accepted(who) && who == principal && known_calls == 1
+    assert known.overall == before.overall && !known.scopes.contains("b") && known.scopes.contains("a")
+    assert !known.reuse_at.contains((deadline,"b")) && known.reuse_at.len() == 1
+    assert login_index_membership(known)
+}
+
+test "index membership survives clone, repeated replacements, ties and saturation" {
+    let p = LoginPolicy { capacity:2,failures:4,wait_seconds:1,idle_seconds:3 }
+    let book = LoginBook {}
+    assert reserve_browser(mut book,p,100,"","b")
+    assert reserve_browser(mut book,p,100,"","a")
+    assert login_index_membership(book)
+    assert book.reuse_at.first_cloned() == .Some((0u64,"a"))
+    assert browser_room(book,p,100) is .Reuse(id) && id == "a"
+    let cloned = book.clone()
+    assert cloned.reuse_at == book.reuse_at && login_index_membership(cloned)
+    let before = book.clone()
+    assert reserve_browser(mut cloned,p,100,"","c")
+    assert login_index_membership(cloned) && login_index_membership(book)
+    assert book.reuse_at == before.reuse_at
+    let churn_p = LoginPolicy { capacity:40,failures:50,wait_seconds:1,idle_seconds:3 }
+    let start = 100u64
+    let changing = LoginBook {}
+    for i in 0..40u64 {
+        let id = "slot-$i"
+        assert reserve_browser(mut changing,churn_p,start,"",id)
+    }
+    assert changing.reuse_at.len() == 40 && login_index_membership(changing)
+    let unaffected = changing.scopes.get("slot-1")?
+    let calls = 0u64
+    for i in 1..40u64 {
+        let step = start+i*LOGIN_SECOND
+        let issued = "slot-0"
+        let expected_failures = i
+        let expected_expires = step+3*LOGIN_SECOND
+        let previous_key = if i == 1 { (0u64,issued.clone()) } else { (step+2*LOGIN_SECOND,issued.clone()) }
+        let before_slot = changing.scopes.get(issued)?
+        assert before_slot.failures == i-1 && before_slot.retry == 0 && before_slot.expires > step
+        assert changing.overall.failures == i-1
+        assert changing.reuse_at.contains(previous_key.clone())
+        assert scoped_attempt(mut changing,churn_p,step,issued,|| {
+            calls += 1
+            .None
+        }) is .Refused
+        assert calls == i
+        let slot = changing.scopes.get(issued)?
+        assert changing.overall.failures == expected_failures && changing.overall.retry == 0 &&
+            changing.overall.expires == expected_expires
+        assert slot.failures == expected_failures && slot.retry == 0 && slot.expires == expected_expires
+        assert !changing.reuse_at.contains(previous_key)
+        assert changing.reuse_at.contains((expected_expires,issued.clone()))
+        assert changing.scopes.get("slot-1")? == unaffected
+        assert changing.reuse_at.contains((0u64,"slot-1"))
+        assert login_index_membership(changing) && changing.reuse_at.len() == 40
+    }
+    assert calls == 39
+    let sat_p = LoginPolicy { capacity:2,failures:2,wait_seconds:1,idle_seconds:1 }
+    let sat = LoginBook {}
+    let edge = std.u64.MAX-1
+    assert reserve_browser(mut sat,sat_p,edge,"","a")
+    assert reserve_browser(mut sat,sat_p,edge,"","b")
+    assert scoped_attempt(mut sat,sat_p,edge,"a",|| { .None }) is .Refused
+    assert scoped_attempt(mut sat,sat_p,edge,"b",|| { .None }) is .Wait(seconds) && seconds == 1
+    assert login_index_membership(sat)
+    assert sat.reuse_at.first_cloned() == .Some((std.u64.MAX,"a"))
+    assert browser_room(sat,sat_p,edge) is .Full(until) && until == std.u64.MAX
+    assert browser_room(sat,sat_p,std.u64.MAX) is .Reuse(id) && id == "a"
+    let budget_p = LoginPolicy { capacity:2,failures:5,wait_seconds:5,idle_seconds:5 }
+    let budget_book = login_index_full(budget_p,17)
+    assert login_index_membership(budget_book)
+    assert login_index_repeated_full_room(budget_book,budget_p,17+2*LOGIN_SECOND,17+5*LOGIN_SECOND)
+}
+
+test "production-length ids allocate at most one id per full-room query" {
+    let p = LoginPolicy { capacity:2,failures:5,wait_seconds:5,idle_seconds:5 }
+    let start = 17u64
+    let second = start+2*LOGIN_SECOND
+    let first_due = start+5*LOGIN_SECOND
+    let second_due = second+5*LOGIN_SECOND
+    let id_a = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let id_b = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+    let book = LoginBook {}
+    assert reserve_browser(mut book,p,start,"",id_a)
+    assert scoped_attempt(mut book,p,start,id_a,|| { .None }) is .Refused
+    assert reserve_browser(mut book,p,second,"",id_b)
+    assert scoped_attempt(mut book,p,second,id_b,|| { .None }) is .Refused
+    assert login_index_membership(book)
+    assert book.reuse_at.contains((first_due,id_a.clone()))
+    assert book.reuse_at.contains((second_due,id_b.clone()))
+    assert login_index_long_id_room(book,p,second,first_due)
+}
+
+test "index design keeps saturated retry and expiry boundaries exact" {
+    let p = LoginPolicy { capacity:2,failures:2,wait_seconds:1,idle_seconds:1 }
+    let book = LoginBook {}
+    let now = std.u64.MAX-1
+    assert reserve_browser(mut book,p,now,"","a")
+    assert reserve_browser(mut book,p,now,"","b")
+    assert scoped_attempt(mut book,p,now,"a",|| { .None }) is .Refused
+    assert scoped_attempt(mut book,p,now,"b",|| { .None }) is .Wait(seconds) && seconds == 1
+    assert book.overall.retry == std.u64.MAX
+    assert book.scopes.get("b")?.retry == std.u64.MAX
+    let before = book.clone()
+    let calls = 0u64
+    let principal = Principal { tenant:"north",actor:"jo",role:.Client }
+    let early = scoped_attempt(mut book,p,now,"",|| {
+        calls += 1
+        .Some(principal.clone())
+    })
+    assert early is .Wait(seconds) && seconds == 1 && calls == 0
+    assert login_index_same(before,book)
+    let at = scoped_attempt(mut book,p,std.u64.MAX,"",|| {
+        calls += 1
+        .Some(principal.clone())
+    })
+    assert at is .Accepted(who) && who == principal && calls == 1
+    assert login_index_same(before,book)
+    assert login_index_room_matches(browser_room(before,p,std.u64.MAX),login_index_oracle_room(before,p,std.u64.MAX),before,std.u64.MAX)
+}
