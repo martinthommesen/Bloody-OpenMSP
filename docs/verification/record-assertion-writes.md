@@ -19,6 +19,8 @@ Commit the reply, checkpoint, rows, journal and membership changes together. On 
 ```sh
 blood test tests/postgres/assertion_writes.blood --engine native
 blood test tests/state/record_assertion_writes.blood --engine native
+blood test tests/postgres/assertion_pairs.blood --engine native
+blood test tests/state/record_assertion_pairs.blood --engine native
 blood test tests/postgres/assertion_identity.blood --engine native
 blood test tests/state/assertion_identity.blood --engine native
 ```
@@ -28,6 +30,21 @@ The [native examples](../../tests/postgres/assertion_writes.blood) check source 
 The [model](../../tests/state/record_assertion_writes.blood) requires exhaustive `Proved` with **56 states and 672 transitions**. It crosses four authors, direct or aliased URIs and seven trials. Each trial uses a node, an edge and a future retirement. The trials cover keyed and unkeyed success, a late invalid lifetime, a foreign edge, discard then retry, replay and changed input. The worker uses the connector and the other three authors use manual input.
 
 Each case compares full execution with a projection that substitutes frozen owner rows for database reads. Accepted effects must match the reply, receipt, ordered assertions and journal suffix. Errors must agree exactly and leave the source unchanged. Replay must add no rows or history. This model excludes live SQL, the membership update, concurrent transactions, process failure and restart. A discarded in-memory transaction alone cannot demonstrate database rollback.
+
+## Check grouped inserts
+
+The [writer](../../adapters/database/postgres/assertion_pairs.blood) prepares each row ordinal at revision zero followed by its assertion at revision one. Each value keeps its own [authenticated envelope](../../adapters/database/postgres/records.blood). Six sealed values of at most 1 MiB each fit one insert with 30 bound parameters. A larger value through 4 MiB drains earlier pending records individually and goes in its own insert. The writer also inserts a final group of fewer than six individually. It never retries a failed insert.
+
+For 300 observations with all 600 values at most 1 MiB, expect **100 inserts** for the ordinals and assertions, down from 600. This counts only those statements. It excludes the journal, membership, receipt, other SQL and elapsed time.
+
+The [native checks](../../tests/postgres/assertion_pairs.blood) reopen six values, reject the wrong revision and tenant, check the scalar path selection for a large value and compare seven observations in v25 order. Require exhaustive `Proved` for both [finite models](../../tests/state/record_assertion_pairs.blood).
+
+- `AssertionQueue` has **6 states and 24 transitions**. Each pending count from zero through five takes a sealed size of 1, 1,048,576, 1,048,577 or 4,194,304 bytes. Only a sixth small value completes a group. Large values reset the pending count.
+- `AssertionInsert` has **66 states and 1,122 transitions**. At each of six positions, try an exact result, a swap with the next position including wraparound, a missing, extra or duplicated row, a changed tenant, family, key or revision, and short or long rows. Accept only the exact result and swaps. Each step selects a position or a result, including the current selection.
+
+The models check the grouping decision and returned identities. They exclude arbitrary sizes, all permutations beyond the listed swaps, SQL execution and rollback. The database role and schema stay unchanged. The insert returns identifiers and revisions. The [restore check](../../adapters/database/postgres/readback.blood) opens stored content independently.
+
+Run the [private database exercise](postgres-runner.md#exercise-the-private-database) on Linux. The [initial trial](../../tests/postgres/live.blood) reserves the sixth new ordinal to force a duplicate in the second group. Expect a database failure and a refused commit. After closing, check on a fresh connection that the transfer header is absent and the provider and company have no records or members. Import again without the collision and repeat the same keyed request. Compare both the reply and restored partition with v25, including the seventh observation. Replay and changed input on the same key must preserve the image, with a conflict for the change. Close to roll back this trial too and repeat the empty-store check.
 
 ## Check source identity
 

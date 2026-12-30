@@ -1,0 +1,151 @@
+namespace openmsp
+
+priv fn assertion_pair_request(binding: Doc) -> Doc {
+    let node = named_observation(SERVICE_LABEL,"CUSTOMER_FACING_SERVICE","Cooler")
+    let sensor = evidence_node(SENSOR_LABEL,"RESOURCE")
+    let edge = evidence_edge(node,"REALIZED_BY",sensor)
+    let rows: Vec<Doc> = [node.clone(),edge.clone(),sensor.clone(),edge.clone(),node,edge,sensor]
+    observation_request(binding,"pairs",rows)
+}
+
+test "seven collector observations keep the same order across two triples and a final observation" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = assertion_trial("/pairs/observations.db")?
+        let s = trial.local
+        let who = trial.seed.who
+        let before = recorded_observations(trial)?
+        let q = assertion_pair_request(trial.binding)
+        let result = run_command(s.path,s.secret,who,.IngestAssertions,q)?
+        let after = recorded_observations(trial)?
+        assert result.num("accepted_count") == 7 && after.sequence() == before.sequence()+7
+        assert after.rows.len() == before.rows.len()+7 && after.receipts.len() == before.receipts.len()+1
+        let paths = after.rows.keys_view()
+        for i in 0..7 {
+            let id = after.journal[before.sequence()+i].change.entity_id
+            assert paths[before.rows.len()+i] == "assertion/$id"
+            let row = after.get("assertion",id)?
+            assert row.num("version") == 1 && row.num("assertion_id") == before.sequence()+i+1
+            let subject = if i == 2 || i == 6 { RECORD_RESOURCE } else { RECORD_SERVICE }
+            assert row.text("subject_uri") == subject && row.has("predicate") == (i%2 == 1)
+        }
+        let replay = run_command(s.path,s.secret,who,.IngestAssertions,q)?
+        assert replay.ordered() == result.ordered()
+        let changed = trial.seed.input.clone()
+        changed.set("idempotency_key","pairs")
+        let _ = refused_observation(s,who,.IngestAssertions,changed,409)
+        assert same_alarm_partition(after,recorded_observations(trial)?,true)
+    }
+}
+
+priv fn rollback_assertion_pairs(config: openmsp.postgres.Config,trial: AssertionTrial,occupied: bool)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    install_assertion_trial(mut db,trial)?
+    let s = trial.local
+    let who = trial.seed.who
+    let q = assertion_pair_request(trial.binding)
+    selected_company(mut db,s.secret,"acme")?
+    let before = record_position(mut db,s.secret,"acme",false)?
+    if occupied {
+        // A duplicate ordinal in the second triple must undo the first
+        // triple, the checkpoint, all audit entries and the saved reply.
+        append_row_key(mut db,s.secret,"acme",before.rows+5,"assertion/occupied")?
+        let rejected = try {
+            let _ = process_record_command(mut db,s.secret,"acme",who,.IngestAssertions,q)?
+            false
+        } catch {
+            openmsp.postgres.Error.Failed => true
+            _ => ?
+        }
+        assert rejected
+        assert (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+        return
+    }
+    let accepted = paired_provisional_command(mut db,s,who,.IngestAssertions,q)?
+    let after = record_position(mut db,s.secret,"acme",false)?
+    assert accepted.num("accepted_count") == 7 && after.generation == before.generation+1
+    assert after.sequence == before.sequence+7 && after.rows == before.rows+7 && after.receipts == before.receipts+1
+    let image = assertion_trial_image(mut db)?
+    let replay = paired_provisional_command(mut db,s,who,.IngestAssertions,q)?
+    assert replay.ordered() == accepted.ordered() && assertion_trial_image(mut db)? == image
+    let changed = trial.seed.input.clone()
+    changed.set("idempotency_key","pairs")
+    compare_observation_call(mut db,refused_observation(s,who,.IngestAssertions,changed,409))?
+    assert assertion_trial_image(mut db)? == image
+    let restored = restore_record_partition(mut db,s.secret,"acme")?
+    assert same_alarm_partition(recorded_observations(trial)?,restored,false)
+}
+
+priv fn compare_assertion_pairs(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let trial = assertion_trial(path)?
+    for occupied in [true,false] {
+        rollback_assertion_pairs(config,trial,occupied)?
+        check_assertion_rollback(config,trial)?
+    }
+}
+
+priv struct AssertionInsertTrial {
+    priv params: Vec<str> = []
+    priv rows: Vec<Vec<str>> = []
+}
+
+priv fn assertion_insert_trial() -> AssertionInsertTrial needs { std.sys.Random,std.test.Asserts } fails { Fault } {
+    let sample = assertion_write_fixture()?
+    let t = sample.source.clone()
+    t.data = Partition {}
+    let _ = projected_assertions(mut t,sample.source,assertion_write_input(sample,true,true))?
+    let trial = AssertionInsertTrial {}
+    assert t.data.journal.len() == 3
+    for i in 0..3 {
+        let id = t.data.journal[i].change.entity_id
+        let path = "assertion/$id"
+        let ordinal = sample.source.data.rows.len()+i
+        let slot = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"row_order",id:"$ordinal" })
+        let fact = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"assertion",id:id.clone() })
+        let row = t.data.get("assertion",id)?
+        let order = row_order_address(STORE_TEST_KEY,"acme",ordinal)
+        bind_record(mut trial.params,prepare_record(STORE_TEST_KEY,"acme",order,0,path)?)
+        bind_record(mut trial.params,prepare_record(STORE_TEST_KEY,"acme",fact,1,row)?)
+        trial.rows.push([slot.scope.clone(),"row_order",slot.id.clone(),"0"])
+        trial.rows.push([fact.scope.clone(),"assertion",fact.id.clone(),"1"])
+        let k = 10*i
+        assert trial.params.len() == k+10
+        let a = read_sealed(trial.params[k+3],trial.params[k+4])?
+        let b = read_sealed(trial.params[k+8],trial.params[k+9])?
+        assert a.revision == 0 && b.revision == 1
+        assert decrypt<str>(STORE_TEST_KEY,"acme",record_binding(slot,0),a.box)? == path
+        assert read_document(STORE_TEST_KEY,"acme",fact,b)?.ordered() == row.ordered()
+        assert (try decrypt<Doc>(STORE_TEST_KEY,"acme",record_binding(fact,2),b.box)) is .Err(e) && e.status == 409
+    }
+    trial
+}
+
+test "six bound records reopen under their own revision and must match the entire insert response" {
+    provide { std.sys.Random.Fixed } {
+        let trial = assertion_insert_trial()?
+        assert assertion_inserts_match(trial.params,trial.rows)
+        trial.params.push("extra")
+        assert !assertion_inserts_match(trial.params,trial.rows)
+        trial.params.truncate(29)
+        assert !assertion_inserts_match(trial.params,trial.rows)
+    }
+}
+
+test "a large sealed value stays eligible for scalar insertion and cannot change tenant" {
+    provide { std.sys.Random.Fixed } {
+        let address = record_location(STORE_TEST_KEY,"acme",RecordKey { family:"assertion",id:"large" })
+        assert (try prepare_record(STORE_TEST_KEY,"west",address,1,Doc {})) is .Err(e) && e.status == 403
+        let row = field("value",std.text.repeat("x",800000))
+        let record = prepare_record(STORE_TEST_KEY,"acme",address,1,row)?
+        let bytes = record.sealed.len()
+        assert bytes > 1048576 && bytes <= 4194304
+        assert assertion_insert(5,bytes) == .Single
+    }
+}
