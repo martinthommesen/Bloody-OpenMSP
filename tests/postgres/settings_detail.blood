@@ -4,6 +4,7 @@ priv struct RecordSettingTrial {
     priv local: Server
     priv pin: str
     priv reads: Vec<ServiceRead>
+    priv pages: Vec<ServiceRead>
     priv ends: i64
     priv expired: Vec<ServiceRead>
 }
@@ -68,9 +69,67 @@ priv fn setting_examples(mut reads: Vec<ServiceRead>,s: Server,who: Principal,op
     reads.push(checked_setting(s,limited,op,q,.Err(denied())))
 }
 
-priv fn record_setting_trial(path: str) -> RecordSettingTrial
+priv fn hub_page_reply(position: Doc,rows: Vec<Doc>,total: u64,next: str = "") -> Doc {
+    let reply = field("subscriptions",rows)
+    let meta = field("total_count",total)
+    if !next.is_empty() { meta.set("next_page_token",next) }
+    reply.put("page",meta)
+    reply.put("consistency",position)
+    reply
+}
+
+// Acme exists in the directory before it has a company partition.
+priv fn empty_hub_read(s: Server) -> ServiceRead
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
-    let s = transport_fixture(path)?
+    let before = inspect_store(s.path,s.secret,"")?
+    assert before.partitions == 1
+    let t = Tx { tenant:"acme",who:Principal { tenant:"acme",role:.Admin,actor:"company" },
+        op:.ListHubSubscriptions,now:wall_seconds(),secret:s.secret.clone(),directory:order_storage(s,"_provider")? }
+    let read = checked_setting(s,t.who,t.op,Doc {},.Ok(hub_page_reply(current_position(t),[],0)))
+    assert inspect_store(s.path,s.secret,"")? == before
+    read
+}
+
+priv fn hub_page_examples(s: Server,admin: Principal,ticket: Doc,alarm: Doc,position: Doc) -> Vec<ServiceRead>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    let op = Operation.ListHubSubscriptions
+    let staff = Principal { tenant:"acme",role:.Operator,actor:"desk" }
+    let foreign = Principal { tenant:"west",role:.Admin,actor:"company" }
+    let first = field("page",field("page_size",1u64))
+    first.set("idempotency_key","read-only")
+    let next = field("page_token","1")
+    next.set("offset","ignored")
+    // The alarm moves onto page one only if filtering precedes slicing.
+    let filtered = first.clone()
+    filtered.set("tmf_api_code"," TMF642 ")
+    let end = field("tmf_api_code","TMF621")
+    end.put("page",field("offset",std.u64.MAX))
+    let none = field("tmf_api_code","tmf642")
+    let broken = none.clone()
+    broken.put("page",field("page_token","bad"))
+    let blank = broken.clone()
+    blank.set("tmf_api_code"," ")
+    let ahead = blank.clone()
+    ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    let reads: Vec<ServiceRead> = [
+        checked_setting(s,admin,op,Doc {},.Ok(hub_page_reply(position,[ticket.clone(),alarm.clone()],2))),
+        checked_setting(s,admin,op,first,.Ok(hub_page_reply(position,[ticket.clone()],2,"1"))),
+        checked_setting(s,admin,op,field("page",next),.Ok(hub_page_reply(position,[alarm.clone()],2))),
+        checked_setting(s,admin,op,filtered,.Ok(hub_page_reply(position,[alarm.clone()],1))),
+        checked_setting(s,admin,op,end,.Ok(hub_page_reply(position,[],1))),
+        checked_setting(s,admin,op,none,.Ok(hub_page_reply(position,[],0))),
+        checked_setting(s,admin,op,broken,.Err(invalid("invalid page token"))),
+        checked_setting(s,admin,op,blank,.Err(invalid("missing or invalid tmf_api_code"))),
+        checked_setting(s,admin,op,field("tmf_api_code",1u64),.Err(invalid("missing or invalid tmf_api_code"))),
+        checked_setting(s,admin,op,ahead,.Err(conflict("replica behind requested sequence"))),
+        checked_setting(s,staff,op,blank,.Err(denied())),
+        checked_setting(s,foreign,op,first,.Err(denied()))
+    ]
+    reads
+}
+
+priv fn record_setting_trial(move s: Server) -> RecordSettingTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
     let admin = Principal { tenant:"acme",role:.Admin,actor:"company" }
     let ticket = hub_input("TMF621")
     ticket.set("hmac_secret_ref_uri","openbao://tenants/acme/events")
@@ -86,14 +145,14 @@ priv fn record_setting_trial(path: str) -> RecordSettingTrial
     assert binding.read<u64>("version")? == 2 && !binding.read<bool>("enabled")?
     let enrollment = setting_enrollment(s)?
     let vote = shift_vote(s,admin)?
-    let active = run_command(path,s.secret,admin,.DecideOperatorAssignment,vote)?.read<Doc>("assignment")?
+    let active = run_command(s.path,s.secret,admin,.DecideOperatorAssignment,vote)?.read<Doc>("assignment")?
     let terms = assignment_terms(wall_seconds(),"blair")
     terms.set("idempotency_key","second-shift")
     let proposed = test_owner(s,.ProposeOperatorAssignment,terms)?
     let pending = proposed.read<Doc>("assignment")?
     assert active.read<OperatorStatus>("status")? == .Active && pending.read<OperatorStatus>("status")? == .Proposed
     let position = proposed.read<Doc>("consistency")?
-    let snapshot = inspect_store(path,s.secret,"")?
+    let snapshot = inspect_store(s.path,s.secret,"")?
     let staff = Principal { tenant:"acme",role:.Operator,actor:"desk" }
     let issuer = Principal { tenant:"acme",role:.Admin,actor:pending.require("proposed_by")? }
     let reads: Vec<ServiceRead> = []
@@ -133,6 +192,7 @@ priv fn record_setting_trial(path: str) -> RecordSettingTrial
     }
     assert tokens.len() == 2 && tokens[0] != tokens[1]
 
+    let pages = hub_page_examples(s,admin,hub,alarm,position)
     let ends = active.time("ends_at")?
     assert ends == pending.time("ends_at")?
     let instant = ends.to_i64()*1000000000
@@ -144,15 +204,18 @@ priv fn record_setting_trial(path: str) -> RecordSettingTrial
         expired.push(checked_setting(s,admin,.GetOperatorAssignment,review,.Ok(setting_reply("assignment",closed,position))))
         expired.push(checked_setting(s,assigned_responder(),.GetSlaPolicy,selected,.Err(denied())))
     }
-    assert inspect_store(path,s.secret,"")? == snapshot
-    RecordSettingTrial { local:s,pin:snapshot.snapshot_id.clone(),reads,ends:instant,expired }
+    assert inspect_store(s.path,s.secret,"")? == snapshot
+    RecordSettingTrial { local:s,pin:snapshot.snapshot_id.clone(),reads,pages,ends:instant,expired }
 }
 
 test "v25 returns the current settings and withdraws both review and support access at shift expiry" {
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
-        let sample = record_setting_trial("/settings/reads.db")?
+        let s = transport_fixture("/settings/reads.db")?
+        let _ = empty_hub_read(s)?
+        let sample = record_setting_trial(move s)?
         assert sample.reads.len() == 38 && sample.expired.len() == 2
+        assert sample.pages.len() == 12
         assert delivery_index(order_storage(sample.local)?)?.is_empty()
     }
 }
@@ -183,6 +246,8 @@ test "retired hubs remain readable and team paging stays hidden before record ad
                 assert !route.read<bool>("active")? && route.read<u64>("version")? == 2
                 assert read is .Ok(reply) && reply.child("subscription").ordered() == route.ordered()
             }
+            let listed = test_owner(s,.ListHubSubscriptions,Doc {})?
+            assert listed.read<Vec<Doc>>("subscriptions")?.is_empty() && listed.read<Doc>("page")?.read<u64>("total_count")? == 0
             assert (try delivery_index(source)) is .Err(e) && e.status == 409 && e.code == "aborted" &&
                 e.message == "only active TMF621 and TMF642 hubs are supported"
             assert inspect_store(s.path,s.secret,"")? == pin
@@ -195,7 +260,24 @@ test "retired hubs remain readable and team paging stays hidden before record ad
 priv fn compare_record_settings(config: openmsp.postgres.Config,path: str)
     needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
-    let trial = record_setting_trial(path)?
+    let s = transport_fixture(path)?
+    let empty = empty_hub_read(s)?
+    // Unlike the populated trial, an empty company has no memberships.
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        stage_mixed_hubs(mut db,s)?
+        selected_company(mut db,s.secret,"acme")?
+        let index = record_location(s.secret,"acme",member_count_key("subscription",RECORD_HUBS))
+        assert sealed_member_count(mut db,s.secret,"acme",index)? == .Some(0)
+        let before = assertion_trial_image(mut db)?
+        let marks = trial_progress_rows(mut db)?
+        assert marks.len() == 3
+        compare_observation_call(mut db,empty)?
+        assert assertion_trial_image(mut db)? == before && trial_progress_rows(mut db)? == marks
+    }
+    let trial = record_setting_trial(move s)?
     {
         let db = openmsp.postgres.connect(config)?
         defer openmsp.postgres.close(move db)?
@@ -203,6 +285,7 @@ priv fn compare_record_settings(config: openmsp.postgres.Config,path: str)
         let marks = trial_progress_rows(mut db)?
         assert marks.len() == 3
         for read in trial.reads { compare_observation_call(mut db,read)? }
+        for page in trial.pages { compare_observation_call(mut db,page)? }
         provide { std.sim.SimClockStore,std.sim.SimClock } {
             std.sim.ClockCtrl.set_wall_base(trial.ends)
             for read in trial.expired { compare_observation_call(mut db,read)? }
