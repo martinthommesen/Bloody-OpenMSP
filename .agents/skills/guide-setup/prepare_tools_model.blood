@@ -13,3 +13,183 @@ test "the synthetic switch is the first argument and pg_ctl identifies its own r
     assert tool_version("pg_ctl","pg_ctl (PostgreSQL) 18.7 (Debian 18.7-1.pgdg13+5)") == .Some("18.7")
     assert tool_version("pg_ctl","postgres (PostgreSQL) 18.7").is_none()
 }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ToolCase {
+    Ready17, Ready18, OtherHost, OtherArch, UnknownUid, Root, Reserved, BadFlag, Extra, Relative, Parent, List,
+    Loader, Preload, Database, Application, Redirect, NotDirectory, Schema, Preflight, NotExecutable, Library, Soname,
+    OtherUser, Warning, Unavailable, Timeout, Failed, WrongName, Mixed
+}
+
+priv layer PreparationFiles(s: ToolCase): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        match path {
+            "." => "/checkout"
+            "/selected/bin" | "bin" => "/tools/bin"
+            "/selected/lib" | "/lib/../other" | "/a:/b" => if s == .Redirect { "/tools/lib;/extra" } else { "/tools/lib" }
+            "/checkout/adapters/database/postgres/schema.sql" => if s == .Schema { "/other/schema.sql" } else { path.clone() }
+            "/checkout/bin/postgres-preflight" => {
+                if s == .Preflight { fail std.sys.io(.NotFound,path) }
+                path.clone()
+            }
+            "/tools/lib/libpq.so" | "/tools/lib/libpq.so.5" => {
+                if (s == .Library && path.ends_with(".so")) || (s == .Soname && path.ends_with(".5")) {
+                    fail std.sys.io(.NotFound,path)
+                }
+                "/tools/lib/libpq.so.5.17"
+            }
+            _ => fail std.sys.io(.Invalid,path)
+        }
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        let directory = path == "/tools/bin" || path == "/tools/lib"
+        let executable = path == "/checkout/bin/postgres-preflight" && s != .NotExecutable
+        let kind: std.sys.FileKind = if directory && s != .NotDirectory { .Dir } else { .File }
+        let mode: u16 = if directory || executable { 0o755 } else { 0o644 }
+        std.sys.Stat { kind,len:23,modified:.{ns:0},inode:11,mode }
+    }
+    ..
+}
+
+priv layer PreparationPrograms(s: ToolCase,move at: u64,calls: std.sync.Atomic<u64>): std.sys.Process
+    needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let i = calls.fetch_add(1,.Relaxed)
+        let names: Vec<str> = ["id","postgres","pg_ctl","initdb","psql","pg_dump","pg_restore"]
+        if i >= names.len() { fail std.sys.io(.Invalid,cmd.program) }
+        let name = names[i]
+        let program = if i == 0 { "/usr/bin/id" } else { "/tools/bin/$name" }
+        let args: Vec<str> = if i == 0 { ["-un"] } else { ["--version"] }
+        let env: Vec<str> = ["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC","HOME=/checkout"]
+        if i != 0 { env.push("LD_LIBRARY_PATH=/tools/lib") }
+        if cmd.program != program || cmd.cwd != "/checkout" || cmd.args != args || cmd.env != .Some(env) ||
+            cmd.timeout_ns != 120000000000 || !(cmd.stdout is .Capture) || !(cmd.stderr is .Capture) {
+            fail std.sys.io(.Invalid,cmd.program)
+        }
+        let release = if s == .Ready18 || (s == .Mixed && i == at) { "18.7" } else { "17.12" }
+        let stdout = if i == 0 { "qa-user\n" } else { "$name (PostgreSQL) $release\n" }
+        let reply = std.sys.Output { status:.Code {code:0},stdout,stderr:"" }
+        if i == at {
+            match s {
+                .OtherUser => reply.stdout = "different\n"
+                .Warning => reply.stderr = "unexpected diagnostic"
+                .Unavailable => fail std.sys.io(.NotFound,cmd.program)
+                .Timeout => reply.timed_out = true
+                .Failed => reply.status = .Code {code:1}
+                .WrongName => reply.stdout = "other (PostgreSQL) $release\n"
+                _ => {}
+            }
+        }
+        reply
+    }
+    ..
+}
+
+priv fn controlled_tools(s: ToolCase,at: u64,calls: std.sync.Atomic<u64>) -> Option<PrepareTools>
+    needs { std.sys.Fs,std.sys.Process,std.sys.Env } {
+    let args = preparation_arguments()
+    match s {
+        .Reserved => args[3] = "openmsp"
+        .BadFlag => args[0] = "--resume"
+        .Extra => args.push("/existing")
+        .Relative => args[1] = "bin"
+        .Parent => args[2] = "/lib/../other"
+        .List => args[2] = "/a:/b"
+        _ => {}
+    }
+    let os: std.os.Os = if s == .OtherHost { .MacOs } else { .Linux }
+    let arch: std.os.CpuArch = if s == .OtherArch { .Aarch64 } else { .X86_64 }
+    let uid: Option<u32> = if s == .UnknownUid { .None } else if s == .Root { .Some(0) } else { .Some(1000) }
+    provide { PreparationFiles(s),PreparationPrograms(s,at,calls) } {
+        prepare_tools_on(args,os,.Some(arch),uid)
+    }
+}
+
+priv fn preparation_matches(s: ToolCase,at: u64) -> bool {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let result = provide { std.sys.Process.Test,std.sys.Env.Test,std.sys.Fs.Empty } {
+        std.sys.Env.Test.set("PATH","/untrusted")
+        std.sys.Env.Test.set("HOME","/private")
+        match s {
+            .Loader => std.sys.Env.Test.set("LD_LIBRARY_PATH","")
+            .Preload => std.sys.Env.Test.set("LD_PRELOAD","/other")
+            .Database => std.sys.Env.Test.set("PGFUTURE","")
+            .Application => std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","")
+            _ => {}
+        }
+        controlled_tools(s,at,calls)
+    }
+    let expected = match s {
+        .Ready17 | .Ready18 => 7u64
+        .OtherUser | .Warning => 1
+        .Timeout | .Unavailable | .Failed | .WrongName => at+1
+        // A different first release only becomes visible at the next tool.
+        .Mixed => if at == 1 { 3 } else { at+1 }
+        _ => 0
+    }
+    if calls.load(.Relaxed) != expected { return false }
+    if !(s is .Ready17 | .Ready18) { return result.is_none() }
+    let .Some(ready) = result else { return false }
+    let expected_version = if s == .Ready17 { "17.12" } else { "18.7" }
+    ready.version == expected_version && ready.bin == "/tools/bin" && ready.lib == "/tools/lib" &&
+        ready.user == "qa-user" && ready.preflight == "/checkout/bin/postgres-preflight" &&
+        ready.schema == "/checkout/adapters/database/postgres/schema.sql"
+}
+
+test "synthetic preparation requires clean settings and one literal directory per tool set" {
+    let args = preparation_arguments()
+    for n in 0..args.len() { assert !preparation_invocation(args.slice(0,n)) }
+    assert preparation_invocation(args)
+    for bad in ["","/","relative","/a/../b","/a/./b","/a:/b","/a;/b","/a/\x24ORIGIN","/a\tb","/a\nb","/a\x00b"] {
+        assert !preparation_directory(bad)
+    }
+    assert preparation_directory("/opt/local build/pgsql-17")
+    provide { std.sys.Env.Test } {
+        for name in ["LD_LIBRARY_PATH","LD_PRELOAD","PG","PGSERVICE","OPENMSP_SECRET","OPENMSP_OTHER"] {
+            for value in ["","setting"] {
+                std.sys.Env.Test.set(name,value)
+                assert !preparation_environment()
+            }
+            std.sys.Env.Test.set_bytes(name,b"\xff")?
+            assert !preparation_environment()
+            std.sys.Env.Test.unset(name)
+            assert preparation_environment()
+        }
+    }
+    assert preparation_matches(.Ready17,0)
+    assert preparation_matches(.OtherUser,0)
+    assert preparation_matches(.Mixed,2)
+    assert preparation_matches(.Ready18,0)
+}
+
+@derive(Copy)
+priv struct PrepareToolsModel {}
+
+impl verify.Named<ToolCase> for PrepareToolsModel {
+    fn action_name(_m: Self,a: ToolCase) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ToolCase,ToolCase> for PrepareToolsModel {
+    fn init(_m: Self,mut out: Vec<ToolCase>) { out.push(.Ready17) }
+    fn actions(_m: Self,_s: ToolCase,mut out: Vec<ToolCase>) {
+        for choice in ToolCase.values() { out.push(choice) }
+    }
+    fn step(_m: Self,_s: ToolCase,a: ToolCase) -> Option<ToolCase> { .Some(a) }
+    fn check(_m: Self,s: ToolCase,mut errors: Vec<verify.FailureId>) {
+        let start = if s is .WrongName | .Mixed { 1u64 } else { 0u64 }
+        let end = if s is .Unavailable | .Timeout | .Failed | .WrongName | .Mixed { 7u64 } else { 1u64 }
+        for at in start..end {
+            if !preparation_matches(s,at) {
+                errors.push(verify.FailureId.invariant("PrepareTools",.Custom("${std.text.show(s)} $at")))
+            }
+        }
+    }
+}
+
+test "model: the preparation profile is issued only after every prerequisite" {
+    let spec = verify.spec<PrepareToolsModel,ToolCase,ToolCase>(PrepareToolsModel {})
+    let run = spec.try_explore(.{name:"PrepareTools",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 30 && run.space.generated_edges() == 900
+}
