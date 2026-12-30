@@ -1,0 +1,125 @@
+namespace openmsp
+
+// Replace the database at the actual issuer lookup. Counting attempts
+// also detects repeated reads of an issuer shared by several children.
+priv fn projected_asset_grants(mut t: Tx,source: Tx,id: str,issuer_fault: Option<Fault>) -> u64 fails { Fault } {
+    if !t.data.has("site",id) { return 0 }
+    let key = subject_grant_key(t.who)
+    let rows = source.select("site_grant") { row =>
+        record_detail_key("site_grant",row)? is .Some(value) && value == key
+    }?
+    let attempts = 0u64
+    for parent in stage_asset_grants(mut t,id,rows)? {
+        attempts += 1
+        if issuer_fault is .Some(problem) { fail problem.clone() }
+        copy_asset_trial_row(mut t,source,"site_grant",parent)
+    }
+    attempts
+}
+
+priv struct AssetIssuerTrial {
+    priv child: Doc
+    priv issuer: Doc
+    priv reads: Vec<ReviewDetailRead>
+}
+
+// Freeze both v25 answers at the last live second and at the exclusive end.
+priv fn asset_issuer_trial(s: Server,t: Tx,sample: RecordAssetFixture,position: Doc) -> AssetIssuerTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let child = t.get("site_grant",sample.child)?
+    let issuer = t.get("site_grant",sample.parent)?
+    let ends = child.time("ends_at")?
+    assert ends == t.now+3600 && child.require("parent_grant_id")? == sample.parent
+    let who = site_principal("viewer")
+    let detail = asset_selector(sample.mounted)?
+    let list = field("site_id",detail.require("site_id")?)
+    let row = sample.mounted.only("id site_id tenant_id version manufacturer serial model status")
+    let page = field<Vec<Doc>>("assets",[row.clone()])
+    page.put("page",field("total_count",1u64))
+    page.put("consistency",position)
+    let reads: Vec<ReviewDetailRead> = []
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base((ends-1).to_i64()*1000000000)
+        reads.push(review_detail_read(s,who,.GetAsset,detail,.Ok(setting_reply("asset",row,position))))
+        reads.push(review_detail_read(s,who,.ListAssets,list,.Ok(page)))
+        std.sim.ClockCtrl.set_wall_base(ends.to_i64()*1000000000)
+        reads.push(review_detail_read(s,who,.GetAsset,detail,.Err(denied())))
+        reads.push(review_detail_read(s,who,.ListAssets,list,.Err(denied())))
+    }
+    AssetIssuerTrial { child,issuer,reads }
+}
+
+priv fn asset_issuer_error(read: ServiceRead) -> Fault {
+    if read.answer.is_ok() { conflict("record does not match its address") } else { denied() }
+}
+
+test "asset detail and pages reach a broken issuer only while its child is current" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = record_asset_source("/asset-issuer/source.db")?
+        let matched: Vec<bool> = []
+        for timed in sample.grant.reads {
+            let source = sample.original.clone()
+            let read = timed.call
+            source.now = timed.at.to_u64()/1000000000
+            source.who = read.who.clone()
+            let fault = conflict("record does not match its address")
+            let intact = match read.op {
+                .GetAsset => projected_asset_answer(source,source.who,read.input)?
+                .ListAssets => try selected_asset_page(source,read.input)
+                _ => fail conflict("unexpected asset request")
+            }
+            assert same_service_answer(read,intact)
+            let damaged = match read.op {
+                .GetAsset => projected_asset_answer(source,source.who,read.input,.None,.Some(fault.clone()))?
+                .ListAssets => try selected_asset_page(source,read.input,.Some(fault.clone()))
+                _ => fail conflict("unexpected asset request")
+            }
+            matched.push(damaged is .Err(e) && std.json.encode(e) == std.json.encode(asset_issuer_error(read)))
+            assert same_alarm_partition(sample.original.data,source.data,true)
+            assert same_alarm_partition(sample.original.directory,source.directory,true)
+        }
+        assert matched == [true,true,true,true]
+    }
+}
+
+// Insert one authenticated subject member for a new viewer and a fresh
+// issuer address with a foreign payload. Never revise an imported grant.
+priv fn compare_asset_issuers(mut db: openmsp.postgres.Session,trial: AssetIssuerTrial,before: str)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = STORE_TEST_KEY
+    let who = site_principal("second-viewer")
+    let child = trial.child.clone()
+    child.set("subject",who.actor)
+    child.set("id","second-view")
+    child.set("parent_grant_id","wrong-issuer")
+    let issuer = trial.issuer.clone()
+    issuer.set("id",child.require("parent_grant_id")?)
+    issuer.set("tenant_id","west")
+    let selection = detail_selection("site_grant",subject_grant_key(who))
+    let index = record_location(secret,"acme",member_count_key("site_grant",selection))
+    let member = record_location(secret,"acme",RecordKey { family:"site_grant",id:child.require("id")? })
+    let parent = record_location(secret,"acme",RecordKey { family:"site_grant",id:issuer.require("id")? })
+    selected_company(mut db,secret,"acme")?
+    assert lookup_record(mut db,index)?.is_none() && lookup_record(mut db,member)?.is_none()
+    assert lookup_record(mut db,parent)?.is_none()
+    assert child.read<u64>("version")? == 1 && issuer.read<u64>("version")? == 1
+    store_record(mut db,secret,"acme",member,1,child)?
+    store_record(mut db,secret,"acme",parent,1,issuer)?
+    let sizes = Map.new<str,u64>()
+    add_member(mut db,secret,"acme",mut sizes,selection,member)?
+    store_record(mut db,secret,"acme",index,0,1u64)?
+    let added = alert_trial_contents(mut db,secret)?
+    assert added != before && trial.reads.len() == 4
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        for timed in trial.reads {
+            std.sim.ClockCtrl.set_wall_base(timed.at)
+            compare_observation_call(mut db,timed.call)?
+            let damaged = ServiceRead { who:who.clone(),op:timed.call.op,input:timed.call.input.clone(),
+                answer:.Err(asset_issuer_error(timed.call)) }
+            compare_observation_call(mut db,damaged)?
+        }
+    }
+    assert alert_trial_contents(mut db,secret)? == added
+}
