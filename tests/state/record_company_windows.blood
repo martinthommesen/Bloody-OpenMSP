@@ -1,0 +1,240 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CompanyWindowModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WindowReader { Owner, Admin, Operator, Client }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WindowInput { Complete, First, Next, Past, BadToken, Extra }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CompanyWindowCase {
+    priv op: Operation
+    priv size: u64 = 0
+    priv reader: WindowReader = .Owner
+    priv input: WindowInput = .Complete
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CompanyWindowStep { Size(u64), ReadAs(WindowReader), Page(WindowInput) }
+
+// Stage only the requested ordinals. The full handler below sees the
+// unrelated rows and all pages on either side of this slice.
+priv fn projected_company_window(t: Tx,source: Partition,q: Doc,mut selected: Vec<u64>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let _ = authorize_command(t,q)?
+    let list = company_list(t.op) ?? fail missing("company list")
+    list.check_input(q)?
+    let plan = record_selection_plan(t.tenant,source)?
+    let key = company_selection(list)
+    let ordinals = plan.groups.get_view(key) ?? fail missing("selection")
+    let paths = source.rows.keys_view()
+    if selection_family(plan,paths,key,ordinals)? != list.family() { fail conflict("wrong family") }
+    let (lo,hi,meta) = company_window(q,.Some(ordinals.len()))?
+    let rows: Vec<Doc> = []
+    for i in lo..hi {
+        let slot = ordinals[i]
+        if slot >= paths.len() { fail conflict("missing ordinal") }
+        selected.push(slot)
+        rows.push(source.rows.get(paths[slot]) ?? fail missing("row"))
+    }
+    record_company_page(t,list,meta,rows)
+}
+
+priv fn company_window_agrees(s: CompanyWindowCase) -> bool fails { Fault } {
+    let owner = s.reader == .Owner
+    let admin = owner || s.reader == .Admin
+    let (family,allowed) = match s.op {
+        .ListConnectorBindings => ("binding",admin)
+        .ListPartyRoles => ("role",admin)
+        .ListSlaPolicies => ("sla_policy",true)
+        .ListBusinessCalendars => ("calendar",true)
+        .ListAgreementParties => ("agreement_party",owner)
+        .ListTenantBlueprintOverrides => ("override",s.reader != .Client)
+        _ => return false
+    }
+    let full = trial_tx()
+    full.op = s.op
+    full.who = Principal {
+        actor:"reader",tenant:if owner { "*" } else { "acme" },
+        role:match s.reader {
+            .Owner => Role.Owner
+            .Admin => Role.Admin
+            .Operator => Role.Operator
+            .Client => Role.Client
+        }
+    }
+    let ids = ["z","a","m"]
+    for i in 0..s.size {
+        let id = ids[i]
+        let _ = full.save("other",id,Doc {})
+        let row = field("label",id)
+        if family == "override" {
+            row.set("blueprint_key",id)
+            row.number("compatible_major_version",1)
+        }
+        let _ = full.save(family,id,row)
+    }
+    let q = field("tenant_id","acme")
+    let limit = field("page_size",1u64)
+    match s.input {
+        .Complete => {}
+        .First => q.put("page",limit)
+        .Next => {
+            limit.set("page_token","1")
+            limit.number("offset",99)
+            q.put("page",limit)
+        }
+        .Past => q.put("page",field("offset",std.u64.MAX))
+        .BadToken => q.put("page",field("page_token","bad"))
+        .Extra => q.set("name","other")
+    }
+    let input = q.ordered()
+    let before = full.data.clone()
+    let directory = full.directory.clone()
+    let t = work_detail_snapshot(full,full.who)
+    t.op = s.op
+    let selected: Vec<u64> = []
+    let expected = try execute(mut full,q)
+    let actual = try projected_company_window(t,before,q,mut selected)
+    if !same_alarm_partition(full.data,before,true) || !same_alarm_partition(full.directory,directory,true) ||
+        !same_alarm_partition(t.directory,directory,true) || t.seq() != full.seq() ||
+        !t.data.rows.is_empty() || !t.data.journal.is_empty() || !t.data.receipts.is_empty() || input != q.ordered() {
+        return false
+    }
+    if !allowed || s.input == .BadToken || (s.input == .Extra && s.op == .ListAgreementParties) {
+        let status = if allowed { 400u64 } else { 403u64 }
+        return selected.is_empty() && expected is .Err(a) && actual is .Err(b) &&
+            a.status == status && std.json.encode(a) == std.json.encode(b)
+    }
+    let .Ok(a) = expected else { return false }
+    let .Ok(b) = actual else { return false }
+    if a.ordered() != b.ordered() || b.child("page").num("total_count") != s.size { return false }
+    if s.size == 0 || s.input == .Past { return selected.is_empty() }
+    if s.input == .First || (s.size == 1 && s.input != .Next) { return selected == [1u64] }
+    if s.input == .Next { return if s.size == 1 { selected.is_empty() } else { selected == [3u64] } }
+    selected == [1u64,3u64,5u64]
+}
+
+impl verify.Named<CompanyWindowStep> for CompanyWindowModel {
+    fn action_name(_m: Self,a: CompanyWindowStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CompanyWindowCase,CompanyWindowStep> for CompanyWindowModel {
+    fn init(_m: Self,mut out: Vec<CompanyWindowCase>) {
+        for op in [Operation.ListConnectorBindings,.ListPartyRoles,.ListSlaPolicies,.ListBusinessCalendars,
+            .ListAgreementParties,.ListTenantBlueprintOverrides] { out.push(CompanyWindowCase { op }) }
+    }
+    fn actions(_m: Self,_s: CompanyWindowCase,mut out: Vec<CompanyWindowStep>) {
+        for n in [0u64,1u64,3u64] { out.push(.Size(n)) }
+        for reader in WindowReader.values() { out.push(.ReadAs(reader)) }
+        for input in WindowInput.values() { out.push(.Page(input)) }
+    }
+    fn step(_m: Self,s: CompanyWindowCase,a: CompanyWindowStep) -> Option<CompanyWindowCase> {
+        let next = s
+        match a {
+            .Size(n) => next.size = n
+            .ReadAs(reader) => next.reader = reader
+            .Page(input) => next.input = input
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CompanyWindowCase,mut failures: Vec<verify.FailureId>) {
+        if !(company_window_agrees(s) ?? false) {
+            failures.push(verify.FailureId.invariant(s.op.wire(),.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: company list windows preserve scope, source ordinals and the full total" {
+    let spec = verify.spec<CompanyWindowModel,CompanyWindowCase,CompanyWindowStep>(CompanyWindowModel {})
+    let run = spec.try_explore(.{name:"CompanyWindow",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 432 && run.space.generated_edges() == 5616
+}
+
+// The SQL projection uses an empty body marker for each deferred row.
+// Keep its cost check separate from the cryptographic member checks.
+@derive(Copy)
+priv struct CompanyBodyModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CompanyBody { Inline, Deferred, Malformed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct BodyPair {
+    priv first: CompanyBody = .Inline
+    priv second: CompanyBody = .Inline
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum BodyStep { First(CompanyBody), Second(CompanyBody) }
+
+priv fn company_frame(shape: CompanyBody) -> Vec<str> {
+    match shape {
+        .Inline => ["0","id","tag","1","sealed"]
+        .Deferred => ["0","id","tag","1",""]
+        .Malformed => ["0","id","tag","1"]
+    }
+}
+
+impl verify.Named<BodyStep> for CompanyBodyModel {
+    fn action_name(_m: Self,a: BodyStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<BodyPair,BodyStep> for CompanyBodyModel {
+    fn init(_m: Self,mut out: Vec<BodyPair>) { out.push(BodyPair {}) }
+    fn actions(_m: Self,_s: BodyPair,mut out: Vec<BodyStep>) {
+        for shape in CompanyBody.values() {
+            out.push(.First(shape))
+            out.push(.Second(shape))
+        }
+    }
+    fn step(_m: Self,s: BodyPair,a: BodyStep) -> Option<BodyPair> {
+        let next = s
+        match a {
+            .First(shape) => next.first = shape
+            .Second(shape) => next.second = shape
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: BodyPair,mut failures: Vec<verify.FailureId>) {
+        let rows = [company_frame(s.first),company_frame(s.second)]
+        let trial = try check_deferred_bodies(rows,1)
+        let accepted = if s.first == .Malformed || s.second == .Malformed {
+            trial is .Err(e) && e.status == 409
+        } else if s.first == .Deferred && s.second == .Deferred {
+            trial is .Err(e) && e.status == 400 && (try check_deferred_bodies(rows,500)).is_ok() &&
+                (try check_deferred_bodies(rows.slice(0,1),1)).is_ok()
+        } else { trial.is_ok() }
+        if !accepted { failures.push(verify.FailureId.invariant("CompanyBody",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: an interactive company list admits one deferred body and refuses a partial result" {
+    let spec = verify.spec<CompanyBodyModel,BodyPair,BodyStep>(CompanyBodyModel {})
+    let run = spec.try_explore(.{name:"CompanyBody",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 9 && run.space.generated_edges() == 54
+}
+
+test "a missing list count is not an empty collection and a mismatched family never supplies an ordinal" {
+    let q = Doc {}
+    assert (try company_window(q,.None)) is .Err(e) && e.status == 409
+    let (lo,hi,meta) = company_window(q,.Some(0))?
+    assert lo == 0 && hi == 0 && meta.ordered() == field("total_count",0u64).ordered()
+    let t = trial_tx()
+    let _ = t.save("binding","B",Doc {})
+    let _ = t.save("role","R",Doc {})
+    let snapshot = std.json.encode(t.data)
+    let plan = record_selection_plan(t.tenant,t.data)?
+    let paths = t.data.rows.keys_view()
+    let key = company_selection(.Bindings)
+    assert plan.groups.get(key)? == [0u64]
+    assert (try selection_family(plan,paths,key,[1u64])) is .Err(e) && e.status == 409
+    assert (try selection_family(plan,paths,key,[std.u64.MAX])) is .Err(e) && e.status == 409
+    assert selection_family(plan,paths,key,[0u64])? == "binding"
+    assert std.json.encode(t.data) == snapshot
+}
