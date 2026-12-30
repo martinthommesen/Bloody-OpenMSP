@@ -2,6 +2,8 @@
 
 [Verification guide](../verification.md) · [Portal services](../reference/context.md#listportalservices) · [Create an incident](../reference/workspace.md#createworkitem)
 
+The stock demo has no eligible services, so focus starts on **Title**. To check the selector, use a test company with a subscription or provisioned order. Confirm that `ListPortalServices` returns a service for that company. For a repeatable paging check, the [request fixture](../../tests/workspace/request_service.blood) supplies 27 services to Northstar and one to Frostline. Run the [route scenarios](#verify-the-request-and-retry) to use it without changing your demo store.
+
 As a requester, open **New request** directly. Choose **Affected service (optional)** before typing a report. Keyboard focus should start on that selector when it appears and on **Title** otherwise. The list shows up to 25 services at a time. Compare the service URIs when names match. **Next services** and **Previous services** load another page and clear the form. Leave the choice blank if you are unsure. The form omits this field when the company has no eligible services.
 
 The [ordinary form](../../workspace/components/work.blood) and [Blood Web trial](../../workspace/components/blood_web/request.blood) use the [same choices](../../workspace/components/work/request_service.blood). The trial keeps its renderer on page links. Both submit to the [same handler](../../workspace/work.blood). A selection supplies one exact URI in `impacted_cfs_uris`. Direct callers of `CreateWorkItem` can still supply several URIs. This creates an incident. Use [Cases and notices](../support.md#use-the-workspace) for a private site report.
