@@ -1,0 +1,151 @@
+namespace openmsp
+
+priv fn alarm_trial_args(mode: str) -> Vec<str> {
+    ["checked-alarm","--synthetic","/run/private","postgres","agent",mode.clone()]
+}
+
+test "help identifies a separate synthetic alarm rehearsal outside call and staging" {
+    for mode in ["--prepare","--read"] {
+        let args = alarm_trial_args(mode)
+        assert !stage_requested(args) && !stage_stream_requested(args) && !verify_stage_requested(args)
+        assert HELP.contains("openmsp checked-alarm --synthetic SOCKET_DIR SERVER_OS_ACCOUNT CLIENT_OS_ACCOUNT $mode")
+    }
+}
+
+priv fn alarm_cli_pin(scopes: u64 = 2) -> CheckedAlarm {
+    let comparison = StageComparison {
+        snapshot_id:digest("source"),verified_scopes:scopes,transfer_fingerprint:digest("transfer")
+    }
+    CheckedAlarm { comparison,token:digest("header"),binding:digest("private selection") }
+}
+
+test "only exact synthetic alarm arguments and intact input lines are accepted" (seed: u64,mut tape: std.Tape) {
+    let args = alarm_trial_args(if tape.pick(2) == 0 { "--prepare" } else { "--read" })
+    let (config,_) = checked_alarm_target(args) ?? fail invalid("expected alarm target")
+    assert config.directory == "/run/private" && config.port == 57543 && config.server == "postgres" && config.client == "agent"
+    let at = tape.pick(args.len())
+    let padded = "${args[at]} "
+    args[at] = padded
+    assert checked_alarm_requested(args) == (at != 0) && checked_alarm_target(args).is_none()
+    let pin = alarm_cli_pin()
+    let lines: Vec<str> = [pin.comparison.snapshot_id.clone(),"acme-$seed",fixture().id("alarm"),std.json.encode(pin)]
+    let damaged = tape.pick(lines.len())
+    let replacement = if tape.pick(2) == 0 { " " } else { "\r" }
+    lines[damaged].push(replacement)
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("${std.text.join(lines,"\n")}\n")
+        assert checked_alarm_frame(.Read).is_none()
+        assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+    }
+}
+
+test "a version eight alarm ID requires the RFC variant for preparation and read" {
+    let pin = alarm_cli_pin()
+    for digit in ["0","1","2","3","4","5","6","7","8","9","a","b","c","d","e","f"] {
+        let id = "00000000-0000-8000-${digit}000-000000000000"
+        let selection = "${pin.comparison.snapshot_id}\nacme\n$id\n"
+        for mode in [AlarmCliMode.Prepare,AlarmCliMode.Read] {
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.feed_text(selection)
+                if mode == .Read { std.sys.Stdio.Capture.feed_text("${std.json.encode(pin)}\n") }
+                let trial = checked_alarm_frame(mode)
+                if among(digit,"8 9 a b") {
+                    assert trial is .Some(accepted) && accepted.request.alarm_id == id
+                } else { assert trial.is_none() }
+            }
+        }
+    }
+}
+
+test "the largest alarm selection and receipt fit together and survive a private round trip" {
+    let pin = alarm_cli_pin(65535)
+    let snapshot = pin.comparison.snapshot_id
+    let fingerprint = pin.comparison.transfer_fingerprint
+    let tenant = std.text.repeat("a",64)
+    let id = fixture().id("alarm")
+    let input = "$snapshot\n$tenant\n$id\n"
+    let receipt = "{\"comparison\":{\"snapshot_id\":\"$snapshot\",\"verified_scopes\":65535,\"transfer_fingerprint\":\"$fingerprint\"},\"token\":\"${pin.token}\",\"binding\":\"${pin.binding}\"}\n"
+    assert input.len() == 167 && receipt.len() == 364
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let prepare = checked_alarm_frame(.Prepare) ?? fail invalid("expected a selection")
+        assert prepare.intent is .Prepare(selected) && selected == snapshot
+        assert report_alarm_trial(prepare,.Ok(.Prepared(pin.clone()))) == 0
+        let line = std.sys.Stdio.Capture.stdout_text()?
+        assert line == receipt && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        std.sys.Stdio.Capture.feed_text("$input$line")
+        let read = checked_alarm_frame(.Read) ?? fail invalid("expected a pinned read")
+        assert read.intent is .Read(expected) && expected == pin
+        assert read.request.tenant_id == tenant && read.request.alarm_id == id
+    }
+}
+
+test "a receipt must be one exact canonical line and stdin is bounded even on malformed input" {
+    let pin = alarm_cli_pin()
+    let ticket = std.json.encode(pin)
+    let input = "${pin.comparison.snapshot_id}\nacme\n${fixture().id("alarm")}\n"
+    for bad in [ticket.replace("{\"comparison\"","{\"op\":\"ClearAlarm\",\"comparison\""),
+        ticket.replace("\"verified_scopes\":2","\"verified_scopes\":1,\"verified_scopes\":2"),
+        ticket.replace("\"verified_scopes\":2","\"verified_scopes\":1"),
+        ticket.replace(pin.token,std.text.upper(pin.token)),ticket.replace(pin.binding,""),"null"] {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("$input$bad\n")
+            assert checked_alarm_frame(.Read).is_none()
+        }
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        std.sys.Stdio.Capture.feed([255u8,10u8])
+        assert checked_alarm_frame(.Read).is_none()
+    }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(std.text.repeat("x",1026))
+        assert checked_alarm_frame(.Read).is_none() && std.sys.Stdio.Capture.stdin_left() == 1
+    }
+}
+
+@target(os: "linux")
+test "a stale source and a refused connection stay private with no local read fallback" {
+    provide { std.sys.Host,openmsp.postgres.Pg } {
+        let dir = std.r#test.TempDir.new_in("/tmp","checked-alarm")?
+        defer dir.close_quiet()
+        let path = dir.join("synthetic.db")?
+        initialize_store(path,STORE_TEST_KEY)?
+        let before = std.sys.Fs.read(path)?
+        let args = alarm_trial_args("--prepare")
+        args[2] = dir.path().clone()
+        let (config,_) = checked_alarm_target(args) ?? fail invalid("expected a private target")
+        let pin = alarm_cli_pin()
+        let input = "${pin.comparison.snapshot_id}\nacme\n${fixture().id("alarm")}\n"
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            // Refuse even an otherwise valid connection before the native handshake.
+            std.sys.Env.Test.set("PGSERVICE","offline")
+            std.sys.Env.Test.set("OPENMSP_SECRET",STORE_TEST_KEY)
+            std.sys.Env.Test.set("OPENMSP_DB",path)
+            std.sys.Stdio.Capture.feed_text(input)
+            let stale = checked_alarm_frame(.Prepare) ?? fail invalid("missing selection")
+            assert (try run_alarm_trial(config,stale)) is .Err(e) && e.status == 409
+            std.sys.Stdio.Capture.feed_text(input)
+            assert checked_alarm_cli(args) == 1
+            args[5] = "--read"
+            std.sys.Env.Test.set("OPENMSP_DB","invalid-relative-path")
+            let full = "$input${std.json.encode(pin)}\n"
+            std.sys.Stdio.Capture.feed_text(full)
+            let read = checked_alarm_frame(.Read) ?? fail invalid("missing retained evidence")
+            assert (try run_alarm_trial(config,read)) is .Err(e) && e.status == 503 && e.code == "store_unavailable"
+            std.sys.Stdio.Capture.feed_text(full)
+            assert checked_alarm_cli(args) == 1
+            let refusal = "Frozen alarm check could not be confirmed. Keep both stores isolated.\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == "$refusal$refusal"
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.feed_text(input)
+            assert checked_alarm_cli(args) == 2
+            let usage = "Expected a private frozen alarm selection and the exact receipt for a read.\n"
+            assert std.sys.Stdio.Capture.stderr_text()? == usage
+            std.sys.Stdio.Capture.clear_stderr()
+            std.sys.Stdio.Capture.feed_text(full.replace(fixture().id("alarm"),"00000000-0000-8000-c000-000000000000"))
+            assert checked_alarm_cli(args) == 2 && std.sys.Stdio.Capture.stderr_text()? == usage
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Fs.read(path)? == before
+        }
+    }
+}
