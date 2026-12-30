@@ -1,7 +1,20 @@
 namespace openmsp
 
-@derive(Copy)
-priv struct HandoverOfficeModel {}
+priv const OFFICE_DECISION_BASE_NS: i64 = 1800000000000000000
+
+priv struct OfficeProposalSeed {
+    priv office: HandoverOffice
+    priv id: str
+    priv directory: str
+    priv bytes: Vec<u8>
+    priv elapsed: u64
+    priv tape: std.Tape
+}
+
+priv struct HandoverOfficeModel {
+    priv support: OfficeProposalSeed
+    priv exception: OfficeProposalSeed
+}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
 priv enum OfficeDecision { Support, Exception }
@@ -67,6 +80,46 @@ priv fn propose_site_decision(f: HandoverOffice,variance: bool) -> str
     run_command(f.server.path,f.server.secret,owner,.RequestInventoryException,q)?.child("exception").require("id")?
 }
 
+priv fn restore_site_proposal(seed: OfficeProposalSeed)
+    needs { std.sys.Fs,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault,std.sys.IoError } {
+    std.sys.Fs.make_dir_all(seed.directory)?
+    require_unused_store(seed.office.server.path)?
+    std.sys.Fs.write(seed.office.server.path,seed.bytes)?
+    std.sim.ClockCtrl.set_wall_base(OFFICE_DECISION_BASE_NS)
+    std.sim.ClockCtrl.advance(seed.elapsed)
+    std.sim.TapeCtrl.load_tape(seed.tape.clone())
+}
+
+// Only the proposal kind varies before login. All seed commands have closed their connections.
+priv fn checked_site_proposal(kind: OfficeDecision) -> OfficeProposalSeed
+    needs { std.test.Asserts } fails { Fault,bsqlite.Error,std.sys.IoError,std.os.Errno } {
+    let (seed,wall,next) = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(1471)
+        std.sim.ClockCtrl.set_wall_base(OFFICE_DECISION_BASE_NS)
+        let variance = kind == .Exception
+        let office = handover_office(variance)?
+        let id = propose_site_decision(office,variance)?
+        let directory = std.path.parent_in(std.path.host_flavor(),office.server.path) ?? fail conflict("missing handover directory")
+        assert std.sys.Fs.list(directory)?.len() == 1
+        let bytes = std.sys.Fs.read(office.server.path)?
+        let elapsed = std.sim.ClockCtrl.peek_ns()
+        let (tape,token) = std.sim.TapeCtrl.take_tape()
+        std.sim.TapeCtrl.put_tape(tape.clone(),token)
+        (OfficeProposalSeed { office,id,directory,bytes,elapsed,tape },std.sys.Clock.wall().ns,std.sys.Random.bytes(64)?)
+    }
+    for _attempt in 0..2 {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            restore_site_proposal(seed)?
+            assert std.sys.Clock.now() == seed.elapsed && std.sys.Clock.wall().ns == wall
+            assert std.sys.Random.bytes(64)? == next
+            assert std.sys.Fs.read(seed.office.server.path)? == seed.bytes
+            std.sys.Fs.write(seed.office.server.path,[0u8])?
+            std.sim.ClockCtrl.advance(1)
+        }
+    }
+    move seed
+}
+
 priv fn site_end(input: OfficeDecisionInput) -> bool {
     input is .End | .WrongEndVersion | .StaleEnd
 }
@@ -95,11 +148,12 @@ priv fn office_decision_fields(s: OfficeDecisionCase,page: str,site: str,id: str
     "$form&decision=$choice&review_token=$token&evidence_reference=$note"
 }
 
-priv fn check_site_decision_form(s: OfficeDecisionCase) -> bool
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,bsqlite.Error,std.Malformed } {
+priv fn check_site_decision_form(s: OfficeDecisionCase,seed: OfficeProposalSeed) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault,std.sys.IoError,std.Malformed } {
+    restore_site_proposal(seed)?
     let variance = s.kind == .Exception
-    let f = handover_office(variance)?
-    let id = propose_site_decision(f,variance)?
+    let f = seed.office
+    let id = seed.id
     let actor = match s.who {
         .Reader => "jo"
         .Issuer => TEST_OWNER
@@ -137,18 +191,18 @@ impl verify.Model<OfficeDecisionCase,OfficeDecisionEdit> for HandoverOfficeModel
         match a { .User(who) => next.who = who, .Request(event) => next.input = event }
         .Some(next)
     }
-    fn check(_m: Self,s: OfficeDecisionCase,mut errors: Vec<verify.FailureId>) {
+    fn check(m: Self,s: OfficeDecisionCase,mut errors: Vec<verify.FailureId>) {
+        let seed = match s.kind { .Support => m.support, .Exception => m.exception }
         let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
-            std.sim.TapeCtrl.seed(1471)
-            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
-            check_site_decision_form(s) ?? false
+            check_site_decision_form(s,seed) ?? false
         }
         if !ok { errors.push(verify.FailureId.invariant("site decision submission",.Custom(std.text.show(s)))) }
     }
 }
 
 test "model: support and risk decisions, withdrawals and revocations enforce site grants, version, evidence, current conditions, CSRF and exact retries" {
-    let spec = verify.spec<HandoverOfficeModel,OfficeDecisionCase,OfficeDecisionEdit>(HandoverOfficeModel {})
+    let model = HandoverOfficeModel { support:checked_site_proposal(.Support)?,exception:checked_site_proposal(.Exception)? }
+    let spec = verify.spec<HandoverOfficeModel,OfficeDecisionCase,OfficeDecisionEdit>(move model)
     let run = spec.try_explore(.{ name:"HandoverOffice",deadlock:true })
     run.verdict.assert_proved()
     assert run.space.states_len() == 60 && run.space.generated_edges() == 780
