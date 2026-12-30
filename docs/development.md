@@ -62,6 +62,19 @@ blood --version
 openssl version
 ```
 
+### macOS OpenSSL in CI
+
+Homebrew is for local setup. The [macOS job](../.github/workflows/blood.yml) builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from the 1 December 2026 release archive in a private directory. It checks the compressed bytes against SHA-256 `809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03` before extraction. A failed check stops the job.
+
+Before running Blood, CI selects the private CLI on `PATH` and only that installation’s `lib` directory on `LIBRARY_PATH`. It checks the configuration file, both library links and the exact CLI and runtime versions. A Clang probe imports a symbol from each library. The probe, `libssl` and the CLI must name the same private `libssl.3.dylib` and `libcrypto.3.dylib` in `otool -L`. CI checks the built `openmsp` executable again before the CLI smoke test.
+
+To refresh the pin in a pull request, take these steps.
+
+1. Choose a supported 3.5 LTS patch on the [OpenSSL downloads page](https://openssl-library.org/source/). Review its release notes and immutable release assets. Verify the signature of the named release tarball with a trusted OpenSSL signing key. Compare the output of `shasum -a 256` on the tarball with both the published SHA-256 and the GitHub release asset digest. The automatically generated source snapshots have different digests.
+2. Update the version, release date and digest in the job and this guide. Check that the archive fits the 64 MiB download and 512 MiB expansion limits. Review the Darwin build options, default configuration and library names. Keep the expected checksum in the workflow.
+3. Review the actual setup and final checks before updating the [fixture](../tests/state/macos_openssl.blood). Its two script digests cover the workflow sections with ten spaces of YAML indentation removed and no trailing newline. Update the sample release data and the reviewed digests together. Run `blood test tests/state/macos_openssl.blood tests/state/native_archives.blood tests/state/native_selection.blood --engine native`.
+4. Require a nonempty exhaustive `Proved` result on Linux or macOS. Across 18 states and 324 transitions only the complete matching installation passes. The test uses a tiny local archive, inert files and simulated version and load-path output. Windows checks the reviewed scripts only. Confirm the actual source build, transport tests and final load paths on the Apple Silicon runner and check all three CI jobs.
+
 ## Windows
 
 Install Git for Windows, the **Desktop development with C++** workload, an x64 Windows SDK and LLVM. Put `git.exe`, `clang.exe` and `lld-link.exe` on `PATH`.
