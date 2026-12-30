@@ -24,7 +24,7 @@ Require no failures, skips or refusals and nonempty exhaustive `Proved` for each
 | [Region extent](../../tests/state/record_region_extent.blood) | 72 | 5,184 | Cross zero through six batches and the largest unsigned count with intact evidence or eight changes to counts, jobs, zones and journal hashes. Only the first six intact checkpoints qualify. |
 | [Stock page](../../tests/state/record_region_stock.blood) | 22 | 484 | Compare page and unit evidence with two reviewed purchases. |
 | [Observation layout](../../tests/state/record_region_answers.blood) | 400 | 800 | Independently reconstruct each subject's fact positions and contents in its generated batch. |
-| [Trial selection](record-read-cycles.md) | 170 | 28,900 | Only the requested database exercise may run. |
+| [Trial selection](record-read-cycles.md) | 224 | 50,176 | Only the requested database exercise may run. |
 
 Native tests also check altered replies through the [answer checker](../../tests/postgres/region/answers.blood). Only the live run exercises PostgreSQL, connection renewal and recovery.
 

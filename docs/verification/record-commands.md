@@ -58,7 +58,7 @@ The checks use real alarm handlers and the [command result check](../../adapters
 
 ## Observe a failed rollback
 
-Follow the [private cluster procedure](stage-lab.md) through the preflight after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. The first command below installs the synthetic alarm fixture. Run it once on an empty target. The second selects the [timeout test](../../tests/postgres/rollback_timeout.blood) on that populated target. Keep other sessions out of this trial.
+Follow the [private cluster procedure](stage-lab.md) through the preflight after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) on the empty target, then install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) needs that populated target. Run the three selections in order and stop on any failure.
 
 ```sh
 (
@@ -66,13 +66,14 @@ Follow the [private cluster procedure](stage-lab.md) through the preflight after
     unset OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
+    OPENMSP_TEST_RECOVERY=controls timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit $?
     timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
     export OPENMSP_TEST_RECOVERY=reopen
     timeout 7200s blood test tests/postgres/rollback_timeout.blood --engine native --show-output
 )
 ```
 
-Require exit 0 and one uncached passing test without skips or refusals for each selection. The second must print `PostgreSQL command rollback timeout verified.` Without the reopen profile it checks only profile selection.
+Require exit 0 and one uncached passing test without skips or refusals for each selection. The first must print `PostgreSQL alarm controls verified.` The third must print `PostgreSQL command rollback timeout verified.` Without the reopen profile the timeout test checks only profile selection.
 
 The test requests a sequence ahead of Acme’s alarm list and first confirms 409 `replica behind requested sequence`. It repeats that request with a 12-second pause after reading the checkpoint. The local consistency check still rejects the request. The server’s 10-second idle limit now prevents confirmation of the rollback. The test requires two clock readings, elapsed time between 10 and 30 seconds, 503 `store_unavailable`, a successful read in a fresh session and unchanged Acme record and membership digests.
 

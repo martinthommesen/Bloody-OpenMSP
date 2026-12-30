@@ -8,18 +8,20 @@ Use a disposable Linux x86-64 cluster with the [private exercise settings](postg
 
 Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables.
 
-From the checkout root, clear the other exercise modes and run the native test in a subshell. Even an empty `OPENMSP_TEST_STREAM`, `OPENMSP_TEST_INVENTORY` or `OPENMSP_TEST_CHECKED_ALARM` makes the direct test reject read cycles before it connects to PostgreSQL.
+From the checkout root, run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) before the measured fixture. Set `OPENMSP_TEST_CYCLES` only for the second command. The controls reject even an empty setting for another exercise. Read cycles also reject empty settings for streaming, inventory and the frozen reader. Keep both selections on the same private cluster.
 
 ```sh
 (
-    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
-    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)" OPENMSP_TEST_CYCLES=1
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES
+    unset OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
-    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+    OPENMSP_TEST_RECOVERY=timing-controls timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit $?
+    OPENMSP_TEST_CYCLES=1 timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
 )
 ```
 
-Require one executed, passing test with no skips, refusals or cached verdicts. Look for one `OPENMSP_READ_CYCLES=` line. The ordinary runner's `OPENMSP_MEASURE` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
+Require exit 0 and one passing test per command with no skips, refusals or cached verdicts. The first must print `PostgreSQL timing controls verified.` The second must print one `OPENMSP_READ_CYCLES=` line. The ordinary runner's `OPENMSP_MEASURE` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
 
 ## Check each read starts clean
 
@@ -30,9 +32,9 @@ blood test tests/postgres/renewal.blood
 blood test tests/state/record_read_admission.blood --engine native
 ```
 
-The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 170 states and 28,900 transitions. The recovery setting can be absent, `reopen`, `overlap`, `file-install`, `file-reopen` or invalid. Measurement, cycles and streaming each have three choices. For each of those 162 combinations the model tries seven [inventory settings](inventory-recovery.md) and four [frozen alarm](checked-alarm.md) settings. Inventory can be absent, `install`, `read`, [`region-install`, `region-read`](inventory-region.md), empty or unknown. The trusted snapshot ID can be absent, valid, empty or malformed.
+The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 224 states and 50,176 transitions. The recovery setting can be absent, `controls`, `timing-controls`, `reopen`, `overlap`, `file-install`, `file-reopen` or invalid. Measurement, cycles and streaming each have three choices. For each of those 216 combinations the model tries seven [inventory settings](inventory-recovery.md) and four [frozen alarm](checked-alarm.md) settings. Inventory can be absent, `install`, `read`, [`region-install`, `region-read`](inventory-region.md), empty or unknown. The trusted snapshot ID can be absent, valid, empty or malformed.
 
-Thirteen of the 4,536 decisions succeed. A fresh run with no options, reopen, paired measurement and read cycles select the ordinary alarm exercise. [Overlapping writes](record-competition.md#commit-both-writes) use the same starting fixture on a separate fresh target. Only the stream option selects [stream recovery](record-stream.md). The two file modes select the [ticket attachment exercise](record-files.md). `install` and `read` select the 3,000-item inventory. `region-install` and `region-read` select the five-site region. A valid snapshot ID alone selects the frozen reader. Never combine modes.
+Fifteen of the 6,048 decisions succeed. Both controls modes select only the temporary alarm comparisons. A fresh run with no options, reopen, paired measurement and read cycles select the ordinary alarm exercise. [Overlapping writes](record-competition.md#commit-both-writes) use the same starting fixture on a separate fresh target. Only the stream option selects [stream recovery](record-stream.md). The two file modes select the [ticket attachment exercise](record-files.md). `install` and `read` select the 3,000-item inventory. `region-install` and `region-read` select the five-site region. A valid snapshot ID alone selects the frozen reader. Never combine modes.
 
 The other eight states cross read-only mode with cleared company and directory settings. Only a read-only transaction with both scopes clear may [select the next company](../../adapters/database/postgres/read_cycle.blood). Each check can follow any other, including after rejection.
 
