@@ -1,0 +1,110 @@
+namespace openmsp
+
+// Let a real loss of service publish the notice. The reader has no
+// support or sign-off rights and did not approve the site handover.
+priv fn notice_receipt_source(path: str) -> (Server,Principal,Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let lab = TrainingSession { server:s.clone(),tenant:"acme" }
+    let team = training_department(lab,"facilities","Facilities")?
+    let site = training_site(lab,"dock","Cold store",[team.clone()])?
+    let manager = training_identity(.Manager)
+    manager.tenant = lab.tenant.clone()
+    training_grant(lab,site,.Manager,[.View,.Support,.SignOff])?
+    let sensor = training_monitor(lab,site,"chiller","Temperature",.Temperature)?
+    let service = cooled_delivery(lab,site,"storage","Chilled storage",sensor)?
+    std.sim.ClockCtrl.set_wall_base(std.sys.Clock.wall().ns+60000000000)
+    training_sample(lab,sensor,true)?
+    let accepted = training_support(lab,team,site,[sensor.id.clone()],manager)?
+    training_coverage(lab,site,.Customer)?
+    training_coverage(lab,site,.Supplier)?
+    training_response(lab,service,accepted)?
+    std.sim.ClockCtrl.set_wall_base(std.sys.Clock.wall().ns+60000000000)
+    training_sample(lab,sensor,false)?
+    training_grant(lab,site,.Requester,[.View])?
+    let who = site_principal(training_identity(.Requester).actor)
+    let q = field("site_id",site)
+    let notices = train_as(lab,who,.ListServiceNotices,q)?.read<Vec<Doc>>("notices")?
+    assert notices.len() == 1 && notices[0].text("kind") == "OUTAGE" && !notices[0].has("acknowledged_at")
+    q.set("tenant_id",lab.tenant)
+    q.set("notice_id",notices[0].require("id")?)
+    q.set("idempotency_key","notice-first")
+    (s,who,q)
+}
+
+// Keep the complete command history in append order. A v25 reread
+// enumerates receipt pages in slot order, so compare those keys by value.
+priv fn notice_receipt_calls(s: Server,who: Principal,q: Doc,pin: StoreInspection)
+    -> (Vec<ReviewDetailRead>,Partition)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let t = mixed_ticket_source(s,pin,who)?
+    let op = Operation.AcknowledgeServiceNotice
+    let id = q.require("notice_id")?
+    let reference = receipt_reference(t,id)
+    let rows = t.data.rows.len()
+    let replies = t.data.receipts.len()
+    let seq = t.seq()
+    let grants = t.data.select("site_grant") { row => subject_grant(who,row) }
+    assert grants.len() == 1 && grants[0].text("site_id") == q.require("site_id")?
+    let end = grants[0].time("ends_at")?
+    assert t.all("service_notice_receipt").is_empty()
+    let first = commit_test(mut t,op,q)?
+    let at = stamp(t.now)
+    assert first.require("notice_id")? == id && first.require("acknowledged_at")? == at
+    assert first.child("audit_seal").require("entry_hash_sha256")? == t.head()
+    assert t.seq() == seq+1 && t.data.rows.len() == rows+1 && t.data.receipts.len() == replies+1
+    let row = t.get("service_notice_receipt",reference)?
+    assert row.require("notice_id")? == id && row.require("acknowledged_at")? == at && row.num("version") == 1
+    let change = t.data.journal[seq].change
+    assert change.collection == "service_notice_receipt" && change.entity_id == reference && change.actor == who.actor
+    let calls: Vec<ReviewDetailRead> = [review_detail_read(s,who,op,q,.Ok(first.clone()))]
+    let once = inspect_store(s.path,s.secret,"")?
+    assert once.snapshot_id != pin.snapshot_id
+    let saved = mixed_ticket_source(s,once,who)?
+    assert same_alarm_partition(t.data,saved.data,false)
+
+    std.sim.ClockCtrl.set_wall_base((end-1).to_i64()*1000000000)
+    let changed = q.clone()
+    changed.set("notice_id","unknown")
+    let absent = changed.clone()
+    absent.set("idempotency_key","notice-absent")
+    let unkeyed = q.only("tenant_id site_id notice_id")
+    let other_role = Principal { tenant:"acme",actor:who.actor.clone(),role:.Client }
+    let foreign = Principal { tenant:"west",actor:who.actor.clone(),role:.Requester }
+    calls.push(review_detail_read(s,who,op,q,.Ok(first.clone())))
+    calls.push(review_detail_read(s,who,op,changed,.Err(conflict("idempotency key reused with different input"))))
+    calls.push(review_detail_read(s,who,op,absent,.Err(missing("notice"))))
+    calls.push(review_detail_read(s,who,op,unkeyed,.Err(invalid("supply an idempotency key for this action"))))
+    calls.push(review_detail_read(s,other_role,op,q,.Err(denied())))
+    calls.push(review_detail_read(s,foreign,op,q,.Err(denied())))
+    assert inspect_store(s.path,s.secret,once.snapshot_id)? == once
+
+    // A second key saves a new reply without rewriting the original acknowledgement.
+    t.now = wall_seconds()
+    let again = q.clone()
+    again.set("idempotency_key","notice-again")
+    let next = commit_test(mut t,op,again)?
+    first.remove("audit_seal")
+    assert next.ordered() == first.ordered() && next.require("acknowledged_at")? != stamp(t.now)
+    assert t.seq() == seq+1 && t.data.rows.len() == rows+1 && t.data.receipts.len() == replies+2
+    calls.push(review_detail_read(s,who,op,again,.Ok(next)))
+    let twice = inspect_store(s.path,s.secret,"")?
+    assert twice.snapshot_id != once.snapshot_id
+    std.sim.ClockCtrl.set_wall_base(end.to_i64()*1000000000)
+    calls.push(review_detail_read(s,who,op,q,.Err(denied())))
+    assert inspect_store(s.path,s.secret,twice.snapshot_id)? == twice
+    let full = mixed_ticket_source(s,twice,who)?
+    assert same_alarm_partition(t.data,full.data,false) && same_alarm_partition(t.directory,full.directory,true)
+    let Tx { data,.. } = move t
+    (calls,data)
+}
+
+test "a view-only requester acknowledges a staged service notice once and loses replay at grant expiry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (s,who,q) = notice_receipt_source("/notice/source.db")?
+        let pin = inspect_store(s.path,s.secret,"")?
+        let _ = notice_receipt_calls(s,who,q,pin)?
+        assert record_command_scope(who,.AcknowledgeServiceNotice,q)? == "acme"
+    }
+}
