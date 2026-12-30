@@ -1,0 +1,160 @@
+namespace openmsp
+
+priv struct RecordActionModel { priv source: Tx }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ActionReader { Planner, Dispatcher, Other, Owner, Edge }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ActionEvidence { Intact, MissingExecution, DifferentWork, MissingTicket }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ActionInstant { Before, At, After }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordActionCase {
+    priv reader: ActionReader = .Planner
+    priv evidence: ActionEvidence = .Intact
+    priv instant: ActionInstant = .Before
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordActionStep { Reader(ActionReader), Evidence(ActionEvidence), Instant(ActionInstant) }
+
+priv fn action_read_source() -> Tx fails { Fault } {
+    let t = agent_fixture()?
+    let ticket = work_by_ref(t,"INC-1")?
+    ticket.set("visibility","MSP_INTERNAL")
+    put_row(mut t.data,"work_item",ticket.require("id")?,ticket)
+    t.who = Principal { tenant:"acme",actor:"planner",role:.Worker }
+    let offered = scoped_call(mut t,"EvaluateAgentAction",proposal(t,"sid:db"))?
+    let approval = t.get("approval",offered.require("approval_request_id")?)?
+    t.who = Principal { tenant:"acme",actor:"reviewer",role:.Admin }
+    let _ = decide_action(mut t,approval,true)?
+    t.who = Principal { tenant:"acme",actor:"runner",role:.Worker }
+    let claim = commit_test(mut t,.ClaimAgentAction,action_claim(t))?
+    if !claim.flag("has_action") || claim.child("action").num("leased_until") <= t.now {
+        fail conflict("expected a current action lease")
+    }
+    t
+}
+
+// Use the real link decisions with a frozen source in place of each SQL
+// lookup. Count an attempt even when that document is absent.
+priv fn projected_action(mut t: Tx,whole: Tx,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    if record_read(t.op)? != .Action { fail conflict("expected an action read") }
+    let id = q.require("agent_action_id")?
+    project_source_record(mut t,whole,RecordKey { family:"action",id:id.clone() },mut reads)
+    let ticket = match record_action_link(t,id)? {
+        .Ticket(work) => work.clone()
+        .Execution(execution) => {
+            project_source_record(mut t,whole,RecordKey { family:"execution",id:execution.clone() },mut reads)
+            record_action_ticket(t,id,execution)?
+        }
+    }
+    project_source_record(mut t,whole,RecordKey { family:"work_item",id:ticket },mut reads)
+    let before = t.data.clone()
+    let reply = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(t.data,before,true) { fail conflict("action read changed selected data") }
+    reply?
+}
+
+priv fn action_read_agrees(source: Tx,q: Doc,expected: Vec<str>,reply: Result<Doc,Fault>) -> bool fails { Fault } {
+    let selected = work_detail_snapshot(source,source.who)
+    selected.op = .GetAgentAction
+    let reads: Vec<str> = []
+    let input = q.clone()
+    let answer = try projected_action(mut selected,source,q,mut reads)
+    let call = ServiceRead { who:source.who.clone(),op:selected.op,input,answer }
+    let full = service_readback(source,call)?
+    reads == expected && same_service_answer(call,full) && same_service_answer(call,reply) &&
+        q.ordered() == call.input.ordered() && same_alarm_partition(selected.directory,source.directory,true) &&
+        selected.seq() == source.seq() && selected.data.journal.is_empty() && selected.data.receipts.is_empty()
+}
+
+priv fn record_action_case(source: Tx,s: RecordActionCase) -> bool fails { Fault } {
+    let t = source.clone()
+    let actions = t.all("action")
+    if actions.len() != 1 { return false }
+    let row = actions[0]
+    let id = row.require("id")?
+    let execution = row.require("agent_execution_id")?
+    let work = row.require("work_item_id")?
+    let deadline = row.read<u64>("leased_until")?
+    t.now = match s.instant {
+        .Before => deadline-1
+        .At => deadline
+        .After => deadline+1
+    }
+    match s.evidence {
+        .Intact => {}
+        .MissingExecution => { let _ = t.data.rows.remove("execution/$execution") }
+        .DifferentWork => {
+            let ex = t.get("execution",execution)?
+            ex.set("work_item_id","other")
+            put_row(mut t.data,"execution",execution,ex)
+        }
+        .MissingTicket => { let _ = t.data.rows.remove("work_item/$work") }
+    }
+    t.who = match s.reader {
+        .Planner => Principal { tenant:"acme",actor:"planner",role:.Worker }
+        .Dispatcher => Principal { tenant:"acme",actor:"runner",role:.Worker }
+        .Other => Principal { tenant:"acme",actor:"other",role:.Worker }
+        .Owner => Principal { tenant:"*",actor:"owner",role:.Owner }
+        .Edge => Principal { tenant:"acme",actor:"runner",role:.Edge }
+    }
+    let q = field("agent_action_id"," $id ")
+    q.number("work_item_id",1)
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","status")
+    if s.reader == .Edge { return action_read_agrees(t,q,[],.Err(denied()))? }
+    let reads: Vec<str> = ["action/$id"]
+    if s.reader == .Other { return action_read_agrees(t,q,reads,.Err(missing("action")))? }
+    if s.reader != .Owner {
+        reads.push("execution/$execution")
+        if s.evidence == .MissingExecution { return action_read_agrees(t,q,reads,.Err(missing("execution")))? }
+        if s.evidence == .DifferentWork { return action_read_agrees(t,q,reads,.Err(missing("action")))? }
+    }
+    reads.push("work_item/$work")
+    if s.evidence == .MissingTicket { return action_read_agrees(t,q,reads,.Err(missing("action")))? }
+    let status = if s.instant == .Before { ActionStatus.Leased } else { ActionStatus.Review }
+    let expected = expected_action_row(row,s.reader == .Owner,status)
+    action_read_agrees(t,q,reads,.Ok(setting_reply("action",expected,current_position(t))))?
+}
+
+impl verify.Named<RecordActionStep> for RecordActionModel {
+    fn action_name(_m: Self,a: RecordActionStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordActionCase,RecordActionStep> for RecordActionModel {
+    fn init(_m: Self,mut out: Vec<RecordActionCase>) { out.push(RecordActionCase {}) }
+    fn actions(_m: Self,_s: RecordActionCase,mut out: Vec<RecordActionStep>) {
+        for reader in ActionReader.values() { out.push(.Reader(reader)) }
+        for evidence in ActionEvidence.values() { out.push(.Evidence(evidence)) }
+        for instant in ActionInstant.values() { out.push(.Instant(instant)) }
+    }
+    fn step(_m: Self,s: RecordActionCase,a: RecordActionStep) -> Option<RecordActionCase> {
+        let next = s
+        match a {
+            .Reader(value) => next.reader = value
+            .Evidence(value) => next.evidence = value
+            .Instant(value) => next.instant = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordActionCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_action_case(m.source,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordAction",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: action reads follow the caller's exact links and stop disclosing the lease at its deadline" {
+    let model = RecordActionModel { source:action_read_source()? }
+    let spec = verify.spec<RecordActionModel,RecordActionCase,RecordActionStep>(model)
+    let run = spec.try_explore(.{ name:"RecordAction",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 720
+}
