@@ -15,11 +15,17 @@ Require a nonempty exhaustive `Proved` verdict for each model.
 
 | Model | Bounds | Required result |
 | --- | --- | --- |
-| [RecordPrefix](../../tests/state/record_prefix.blood) | 34 states, 272 edges. One to four scopes and eight actions. | The [admission check](../../adapters/database/postgres/stage_prefix.blood) accepts only a matching receipt at the current position or one behind. Reject residual records or memberships. After either uncertain outcome the model blocks further writes until recovery checks the target, even when the two counts match. |
+| [RecordPrefix](../../tests/state/record_prefix.blood) | 34 states, 272 edges. One to four scopes and eight actions. | The [admission check](../../adapters/database/postgres/stage_prefix.blood) allows `--begin` with zero or one committed scope. `--after` requires a positive ordinal and matching binding for the last committed scope or its immediate predecessor. The next scope must contain no records or memberships. After an uncertain commit the model blocks writes until recovery checks the target, even if the receipt and target positions agree. |
 | [RecordStream](../../tests/state/record_stream.blood) | 24 states, 144 edges. One to four scopes and six incidents. | Stop on failed output. Allow at most one confirmed owner without a receipt. Reissue the missing or terminal receipt. Never finish on an incomplete or failed source read. |
 | [StageStreamCli](../../tests/state/stage_stream_cli.blood) | 53 states, 2,809 edges. Begin, ten ordinal forms crossed with four binding forms, seven output cases and five failures. | The [parser and writer](../../adapters/stage_stream_cli.blood) accept canonical arguments, match the trusted checkpoint and report failures without private details. |
 
 These checks use typed outcomes and simulated output. They exclude server execution, host identity, crash durability, message loss outside the writer, concurrent changes and access to unrelated scopes.
+
+## What a failed stream leaves behind
+
+If `stage-stream` fails to write a receipt, it stops and the confirmed scope stays committed. If the commit response is lost, the attempted scope may be absent or already committed. Keep both stores isolated. [Recover the stream](stage-stream.md#recover-an-interrupted-stream) with the same frozen source, key, trusted snapshot ID and target.
+
+If no attempt produced an intact receipt, retry with `--begin`. Otherwise use `--after` with the latest intact receipt across all attempts. Recovery verifies each committed scope’s progress binding and rejects records or memberships in any uncommitted scope. After a successful trial pass, the stream reissues any missing receipt before committing another scope.
 
 ## Live interruption exercise
 
