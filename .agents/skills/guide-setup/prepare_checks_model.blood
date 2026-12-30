@@ -1,0 +1,172 @@
+namespace pgcheck
+
+priv fn check_fixture() -> PrepareTools {
+    PrepareTools {
+        bin:"/pg/bin",lib:"/pg/lib",user:"qa-user",version:"17.12"
+        schema:"/src/adapters/database/postgres/schema.sql",preflight:"/src/bin/postgres-preflight"
+    }
+}
+
+priv fn required_checks() -> Vec<PrepareStep> {
+    [.Inspect,.Create,.Preflight,.Schema,.Grants,.Client,.Empty]
+}
+
+priv fn check_wire(step: PrepareStep) -> str {
+    match step {
+        .Inspect => "/tmp/stage/data|peer:qa-user|qa-user"
+        .Create => "created"
+        .Preflight => "PostgreSQL peer and read-only transaction verified."
+        .Schema => "installed"
+        .Grants => "$PRIOR_GRANTS,transfer_progress.INSERT,transfer_progress.SELECT"
+        .Client => "peer:qa-user"
+        .Empty => "/tmp/stage/data|peer:qa-user|qa-user|qualification|0|0|0|0"
+    }
+}
+
+priv fn check_child(step: PrepareStep,cmd: std.sys.Command) {
+    assert cmd.cwd == "/tmp/stage" && cmd.stdout is .Capture && cmd.stderr is .Capture
+    let env = cmd.env ?? []
+    assert env == ["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC","HOME=/tmp/stage","LD_LIBRARY_PATH=/pg/lib"]
+    if step == .Preflight {
+        assert cmd.program == "/src/bin/postgres-preflight" && cmd.timeout_ns == 60_000_000_000
+        assert cmd.args == ["/tmp/stage","qa-user","qa-user"]
+        return
+    }
+    assert cmd.program == "/pg/bin/psql" && cmd.timeout_ns == 120_000_000_000
+    let login = if step == .Client { "openmsp" } else { "qa-user" }
+    let db = if step is .Inspect | .Create { "postgres" } else { "qualification" }
+    let target = "dbname=$db require_auth=none requirepeer=qa-user passfile=/tmp/stage/unused connect_timeout=5"
+    let options: Vec<str> = ["-w","-h","/tmp/stage","-p","57543","-U",login,"-d",target,"-X","-qAt","-v","ON_ERROR_STOP=1"]
+    assert cmd.args.len() >= options.len()+2
+    for i in 0..options.len() { assert cmd.args[i] == options[i] }
+    let sql = cmd.args[cmd.args.len()-1]
+    match step {
+        .Inspect => assert sql.contains("data_checksums")
+        .Create => assert sql == "SELECT 'created'" && cmd.args.contains("CREATE DATABASE qualification TEMPLATE template0")
+        .Preflight => assert false
+        .Schema => assert sql == "SELECT 'installed'" && cmd.args.contains("/src/adapters/database/postgres/schema.sql")
+        .Grants => assert sql.contains("aclexplode")
+        .Client => assert sql.contains("rolbypassrls")
+        .Empty => {
+            assert cmd.args.len() == options.len()+2 && cmd.args[options.len()] == "-c"
+            assert sql.contains("current_setting('data_directory')") && sql.contains("system_user")
+            assert sql.contains("current_user") && sql.contains("current_database()")
+            for table in ["records","members","source_snapshot","transfer_progress"] {
+                assert sql.contains("(SELECT count(*) FROM work.$table)")
+                assert sql.contains("NOT row_security_active('work.$table'::regclass)")
+            }
+        }
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CheckAnswer { Exact, Unavailable, Exit, Timeout, Absent, Wrong, Truncated, Trailing, Diagnostic }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CheckAttempt { priv step: PrepareStep, priv answer: CheckAnswer }
+
+priv layer CheckProcess(attempt: CheckAttempt,calls: std.sync.Atomic<u64>,wrong: str): std.sys.Process
+    needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let index = calls.fetch_add(1,.Relaxed)
+        let step = required_checks().get(index) ?? fail std.sys.io(.Invalid,cmd.program)
+        check_child(step,cmd)
+        let line = check_wire(step)
+        let result = std.sys.Output {status:.Code {code:0},stdout:"$line\n",stderr:""}
+        if step == attempt.step {
+            match attempt.answer {
+                .Exact => {}
+                .Unavailable => fail std.sys.io(.Invalid,cmd.program)
+                .Exit => result.status = .Code {code:1}
+                .Timeout => result.timed_out = true
+                .Absent => result.stdout = ""
+                .Wrong => result.stdout = wrong.clone()
+                .Truncated => result.stdout = line.clone()
+                .Trailing => result.stdout.push("\n")
+                .Diagnostic => result.stderr = "private child diagnostic"
+            }
+        }
+        result
+    }
+    ..
+}
+
+priv fn checked_attempt(s: CheckAttempt,wrong: str = "wrong\n") -> bool {
+    let c = Cluster {root:"/tmp/stage",bin:"/pg/bin",lib:"/pg/lib"}
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let result = provide { std.sys.Process.Test,std.sys.Env.Test } {
+        provide { CheckProcess(s,calls,wrong) } { prepare_database(c,check_fixture()) }
+    }
+    let steps = required_checks()
+    if s.answer == .Exact { return result.is_none() && calls.load(.Relaxed) == steps.len() }
+    for i in 0..steps.len() {
+        if steps[i] == s.step { return result == .Some(s.step) && calls.load(.Relaxed) == i+1 }
+    }
+    false
+}
+
+test "preparation rejects a different owner or database and nonzero owner totals in any table" {
+    let s = CheckAttempt {step:.Empty,answer:.Wrong}
+    let owner = "/tmp/stage/data|peer:qa-user|qa-user|qualification"
+    for counts in ["1|0|0|0","0|1|0|0","0|0|1|0","0|0|0|1","0|0|0"] {
+        assert checked_attempt(s,"$owner|$counts\n")
+    }
+    for wrong in [owner.replace("stage","other"),owner.replace("peer:qa-user","peer:other"),
+        owner.replace("|qa-user|","|other|"),owner.replace("qualification","postgres")] {
+        assert checked_attempt(s,"$wrong|0|0|0|0\n")
+    }
+    assert checked_attempt(CheckAttempt {step:.Grants,answer:.Wrong},"$PRIOR_GRANTS\n")
+    assert checked_attempt(CheckAttempt {step:.Client,answer:.Wrong},"peer:other\n")
+    assert checked_attempt(CheckAttempt {step:.Preflight,answer:.Wrong},"PostgreSQL peer and read-only transaction verified.\r\n")
+    assert checked_attempt(CheckAttempt {step:.Empty,answer:.Exact})
+}
+
+test "incomplete preparation inputs stop before any owner command" {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let attempt = CheckAttempt {step:.Inspect,answer:.Exact}
+    provide { std.sys.Process.Test,std.sys.Env.Test } {
+        provide { CheckProcess(attempt,calls,"") } {
+            let c = Cluster {root:"/tmp/stage",bin:"/pg/bin",lib:"/pg/lib"}
+            let tools = check_fixture()
+            tools.schema = ""
+            assert prepare_database(c,tools) == .Some(.Schema)
+            tools.preflight = ""
+            assert prepare_database(c,tools) == .Some(.Preflight)
+            c.lib = "/other"
+            assert prepare_database(c,check_fixture()) == .Some(.Inspect)
+            c.lib = "/pg/lib"
+            c.root = ""
+            assert prepare_database(c,check_fixture()) == .Some(.Inspect)
+        }
+    }
+    assert calls.load(.Relaxed) == 0
+}
+
+@derive(Copy)
+priv struct PrepareChecks {}
+
+impl verify.Model<CheckAttempt,CheckAnswer> for PrepareChecks {
+    fn init(_m: Self,mut out: Vec<CheckAttempt>) {
+        for step in required_checks() { out.push(CheckAttempt {step,answer:.Exact}) }
+    }
+    fn actions(_m: Self,_s: CheckAttempt,mut out: Vec<CheckAnswer>) {
+        for answer in CheckAnswer.values() { out.push(answer) }
+    }
+    fn step(_m: Self,s: CheckAttempt,a: CheckAnswer) -> Option<CheckAttempt> {
+        .Some(CheckAttempt {step:s.step,answer:a})
+    }
+    fn check(_m: Self,s: CheckAttempt,mut broken: Vec<verify.FailureId>) {
+        if !checked_attempt(s) {
+            broken.push(verify.FailureId.invariant("PrepareChecks",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: preparation requires seven exact replies and stops at the first failed step" {
+    let spec = verify.spec<PrepareChecks,CheckAttempt,CheckAnswer>(PrepareChecks {})
+    let run = spec.try_explore(.{name:"PrepareChecks",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 63 && run.space.generated_edges() == 567
+}
