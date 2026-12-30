@@ -1,6 +1,8 @@
-# Inspect a late alarm page in PostgreSQL
+# Inspect alarm pages and point reads in PostgreSQL
 
 Use this optional [SQL fixture](../../tests/postgres/plan.sql) to see how many records PostgreSQL examines to return 25 alarm memberships. A query can use both primary indexes and still scan most of a tenant's alarms for each member. Compare the first and last pages of the [adapter query](../../adapters/database/postgres/membership.blood) with a plain join in the same snapshot.
+
+Then check whether [single-record reads](../../adapters/database/postgres/records.blood) use the full key when both the company and directory contain 30,000 records.
 
 ## Start with an empty database
 
@@ -33,9 +35,11 @@ env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PREFIX/lib" \
 
 Use a new process each time. A failed guard raises a division error. Any SQL error stops the file and disconnects, abandoning the transaction. To check refusal, substitute `application_name=wrong` on a fresh setup. Require a nonzero exit before the first insert and unchanged counts.
 
-On success require exit 0, `private_peer`, `empty_store`, `one_visible` and `separated` all equal to 1, then `ROLLBACK` and `rolled_back` equal to 1. The unscoped source header anchors records and progress through foreign keys. Memberships require a matching record. The fixture uses a placeholder header and never admits application commands. Row security alone can hide an occupied store. After interruption, confirm the session has ended before checking the counts. Discard the trial on any discrepancy.
+Require exit 0 and a result of 1 for every guard. Check `private_peer`, `empty_store`, `one_visible` and `separated` before the plans. After all eleven plans check `company_hit`, `directory_hit` and `directory_miss`, then `ROLLBACK` and `rolled_back`.
 
-## Compare the eight plans
+The unscoped source header anchors records and progress through foreign keys. Memberships require a matching record. The fixture uses a placeholder header and never admits application commands. Row security alone can hide an occupied store. After interruption, confirm the session has ended before checking the counts. Discard the trial on any discrepancy.
+
+## Compare the eight page plans
 
 Each tenant has 30,000 alarm records and 30,000 members. Both use the same row IDs, positions and selection ID. Every payload is 2,156 bytes of compressible text. The fixture leaves planner statistics untouched between insertion and measurement. The first seven plans leave the directory unset to isolate the effect of setting it in plan 8.
 
@@ -49,10 +53,30 @@ Each tenant has 30,000 alarm records and 30,000 members. Both use the same row I
 
 Require 25 output rows in each plan. Inspect the membership range, record index condition, actual rows **per loop**, loop count, rows discarded by the join and buffer hits and reads. Look for a lookup by tenant, family and row ID that returns one record per member even on the final page. Keep all plans, execution times, server settings and the checkout revision together. An unexpected scan warrants investigation even if the elapsed time is short.
 
-## Earlier results
+## Check point reads with a populated directory
+
+The company setting stays on scope `a`. The fixture switches the directory setting from empty scope `d` to populated scope `b`. Each scope ID repeats its letter 64 times. The same family and row ID now exist in both visible scopes. The fixture runs the exact unlocked `lookup_record` query that [loads directory settings and approvals](../../adapters/database/postgres/transactions.blood).
+
+| Plan | Scope | Row ID input | Expected rows |
+| --- | --- | --- | --- |
+| 9 | Company | 29,999 | 1 |
+| 10 | Directory | 29,999 | 1 |
+| 11 | Directory | 30,000, just beyond the end | 0 |
+
+The fixture converts each input to hexadecimal and pads it to 64 digits. Inspect the actual rows, loops, buffer hits and reads, and rows removed by filters. Look for all three columns (`tenant`, `family`, `row_id`) in the index condition, including for the miss. The fixture repeats each query outside `EXPLAIN` and checks the result count with psql's `ROW_COUNT`. A passing count can still hide a scan.
+
+The two scopes reuse synthetic alarm rows. These plans cannot establish behavior under concurrent policy changes or across hundreds of companies. The [live exercise](postgres-runner.md) covers [assigned access](../../tests/postgres/access.blood) and [missing records](../../tests/postgres/owners.blood). The [record identity](record-order.md) and [envelope](records.md) models check exact ownership and binding.
+
+## Observed plans
+
+On Linux x86-64 with `record-qualification/10`, PostgreSQL 17.12 and 18.7 each returned 25 rows for every page. Each point read used `records_pkey` with all three key columns and one loop. Both hits touched four shared buffers each. The miss touched three. These were buffer hits in a newly populated fixture. Cold storage can behave differently.
+
+The owner counted zero rows in all four tables before and after the trial on each server. A separate run on each version substituted key 29,999 for the intended directory miss in both statements. The last count guard stopped the script. The owner again found all four tables empty after disconnect.
+
+### Earlier page comparisons
 
 These results date from `record-qualification/4`, before the addition of `work.transfer_progress`. Independent counts before and after rollback found all three tables in that schema empty. Use the [four counts](#start-with-an-empty-database) for the current schema.
 
-Two runs per server on fresh Linux clusters returned 25 rows for each of the eight plans. PostgreSQL 18.7 discarded 749,675 candidates on each plain-join tail run. PostgreSQL 17.12 already used the full record key. Both versions read one record per member with the correlated lookup, including the directory case. Plan choices can change with schema, statistics and server settings.
+Two runs per server on fresh Linux clusters returned 25 rows for each of the eight page plans. PostgreSQL 18.7 discarded 749,675 candidates on each plain-join tail run. PostgreSQL 17.12 already used the full record key. Both versions read one record per member with the correlated lookup, including the empty directory case. Those runs excluded the three point reads. Plan choices can change with schema, statistics and server settings.
 
 Use the [membership](record-members.md) and [scope](record-scope.md) checks for the Blood invariants. Their models exclude SQL execution. This exercise skips envelope authentication, large-record fallback and command authorization. Use the [paired command comparison](record-measure.md) for application timings.
