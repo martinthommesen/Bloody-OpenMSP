@@ -1,0 +1,87 @@
+namespace openmsp
+
+// Compare with the exact source entry, including when two changes have
+// the same timestamp and the work item has moved on before the claim.
+priv fn ticket_event_matches(data: Partition,delivery: Doc,id: str,status: str) -> bool fails { Fault } {
+    let sequence = delivery.read<u64>("jetstream_seq")?
+    for i in 0..data.journal.len() {
+        let entry = data.journal[i]
+        if entry.change.tenant_seq != sequence { continue }
+        if entry.change.collection != "timeline" || entry.change.tenant_id != delivery.text("tenant_id") { return false }
+        let source = data.get("timeline",entry.change.entity_id)?
+        if source.text("entry_type") != "status_change" || source.text("work_item_id") != id { return false }
+        let time = stamp(entry.change.occurred_at)
+        let ticket = field("id",id)
+        ticket.set("@type","TroubleTicket")
+        ticket.set("href","$TICKET_API/$id")
+        ticket.set("status",status)
+        ticket.set("statusChangeDate",time)
+        let expected = field("@type","TroubleTicketStatusChangeEvent")
+        expected.set("eventType","TroubleTicketStatusChangeEvent")
+        expected.set("eventId",entry.hash)
+        expected.set("correlationId",id)
+        expected.set("eventTime",time)
+        expected.put("event",field("troubleTicket",ticket))
+        return parse(delivery.require("payload")?)?.ordered() == expected.ordered()
+    }
+    false
+}
+
+test "TMF621 a filtered receiver can follow a status change to the same public ticket" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let server = hub_server()?
+        provide { Web(server.clone()) } {
+            let registration = field("callback",HUB_RECEIVER)
+            registration.set("query","eventType=TroubleTicketStatusChangeEvent")
+            let post = http.TestReq.post("$TICKET_HUB?tenantId=acme").json(registration)
+            let sub = exchange(move post,201).json<Doc>()?.require("id")?
+            let create = http.TestReq.post("$TICKET_API?tenantId=acme").json(field("name","Pump failure"))
+            let ticket = exchange(move create,201).json<Doc>()?
+            let id = ticket.require("id")?
+            let path = "$TICKET_API/$id?tenantId=acme"
+            assert worker_events(server)?.is_empty()
+            std.sim.ClockCtrl.advance(5000000000)
+            let body = field("status","inProgress")
+            body.set("statusChangeReason","Do not expose this reason")
+            let edit = http.TestReq.patch(path).header("If-Match","\"1\"").json(body)
+            let changed = exchange(move edit,200).json<Doc>()?
+            assert changed.text("status") == "inProgress" && changed.text("statusChangeDate") == stamp(1800000005)
+            let saved = order_storage(server)?
+            let rows = saved.all("delivery")
+            assert rows.len() == 1
+            assert rows[0].text("subscription_id") == sub && ticket_event_matches(saved,rows[0],id,"inProgress")?
+            let nested = parse(rows[0].require("payload")?)?.child("event").child("troubleTicket")
+            let get = http.TestReq.get("$path&fields=status,statusChangeDate")
+            assert exchange(move get,200,"hub-admin").json<Doc>()?.ordered() == nested.ordered()
+            let stale = http.TestReq.patch(path).header("If-Match","\"1\"").json(body)
+            let _ = exchange(move stale,412)
+            assert std.json.encode(order_storage(server)?) == std.json.encode(saved)
+        }
+    }
+}
+
+test "a waiting ticket has the same pending status on the public item and collection" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = hub_server()?
+        let item = test_owner(server,.CreateWorkItem,audit_incident(1))?.child("work_item")
+        let id = item.require("id")?
+        let input = field("work_item_id",id)
+        let version = 1u64
+        provide { Web(server.clone()) } {
+            for target in ["WAITING_CUSTOMER","WAITING_VENDOR","WAITING_CHANGE"] {
+                input.number("expected_version",version)
+                input.set("target_lifecycle_state",target)
+                let saved = test_owner(server,.TransitionWorkItem,input)?.child("work_item")
+                assert saved.text("lifecycle_state") == target
+                let get = http.TestReq.get("$TICKET_API/$id?fields=status")
+                let value = exchange(move get,200,"hub-admin").json<Doc>()?
+                assert value.text("status") == "pending"
+                let list = http.TestReq.get("$TICKET_API?fields=status")
+                let tickets = exchange(move list,200,"hub-admin").json<Vec<Doc>>()?
+                assert tickets.len() == 1 && tickets[0].ordered() == value.ordered()
+                version += 1
+            }
+        }
+    }
+}
