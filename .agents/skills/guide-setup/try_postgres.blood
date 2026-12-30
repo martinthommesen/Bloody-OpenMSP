@@ -253,15 +253,28 @@ priv fn inventory_query() -> str {
        AND EXISTS (SELECT FROM progress)"#
 }
 
-priv fn stage_command(t: Trial,phase: Phase,stage: Stage,expected: str = "") -> std.sys.Command needs { std.sys.Env } {
-    let c = cluster(t,phase)
-    let user = if stage == .Client { "openmsp" } else { t.user.clone() }
+priv fn connection_args(c: Cluster,owner: str,stage: Stage) -> Vec<str> {
+    let user = if stage == .Client { "openmsp" } else { owner.clone() }
     let db = if stage is .Inspect | .Create { "postgres" } else { "qualification" }
-    let target = "dbname=$db require_auth=none requirepeer=${t.user} passfile=${c.root}/unused connect_timeout=5"
+    let target = "dbname=$db require_auth=none requirepeer=$owner passfile=${c.root}/unused connect_timeout=5"
     let args: Vec<str> = ["-w","-h",c.root.clone(),"-p",PORT,"-U",user,"-d",target]
     if !(stage is .Dump | .Restore) {
         for flag in ["-X","-qAt","-v","ON_ERROR_STOP=1"] { args.push(flag.clone()) }
     }
+    args
+}
+
+priv fn owner_query(c: Cluster,user: str,sql: str) -> std.sys.Command needs { std.sys.Env } {
+    let args = connection_args(c,user,.Records)
+    args.push("-c")
+    args.push(sql.clone())
+    pg_command(c,"psql",args)
+}
+
+priv fn stage_command(t: Trial,phase: Phase,stage: Stage,expected: str = "") -> std.sys.Command needs { std.sys.Env } {
+    let c = cluster(t,phase)
+    if stage == .Records && !t.stream { return owner_query(c,t.user,inventory_query()) }
+    let args = connection_args(c,t.user,stage)
     match stage {
         .Inspect => {
             args.push("-c")
@@ -314,17 +327,13 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage,expected: str = "") -> 
             return cmd
         }
         .Records => {
-            if t.stream {
-                args.push("-v")
-                args.push("expected=$expected")
-                args.push("-f")
-                args.push(t.owner_sql.clone())
-                let cmd = pg_command(c,"psql",args)
-                cmd.stderr = .MergeStdout
-                return cmd
-            }
-            args.push("-c")
-            args.push(inventory_query())
+            args.push("-v")
+            args.push("expected=$expected")
+            args.push("-f")
+            args.push(t.owner_sql.clone())
+            let cmd = pg_command(c,"psql",args)
+            cmd.stderr = .MergeStdout
+            return cmd
         }
     }
     pg_command(c,"psql",args)
@@ -618,6 +627,17 @@ priv fn counts(raw: str,identity: str,tests: u64) -> Option<Counts> {
     .Some(Counts {tests,records,replies,members,completion:completion.clone()})
 }
 
+priv fn setup_reply(c: Cluster,user: str,stage: Stage) -> Option<str> {
+    match stage {
+        .Inspect => .Some("${c.root}/data|peer:$user|$user")
+        .Create => .Some("created")
+        .Schema => .Some("installed")
+        .Grants => .Some("database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT,transfer_progress.INSERT,transfer_progress.SELECT")
+        .Client => .Some("peer:$user")
+        .Records | .Live | .Dump | .Restore => .None
+    }
+}
+
 priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
     needs { std.sys.Process, std.sys.Env } fails { Stage } {
     let c = cluster(t,phase)
@@ -639,12 +659,8 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
         }
         let raw = output(stage_command(t,phase,stage),!(t.stream && stage == .Live)) ?? fail stage
         let expected = match stage {
-            .Inspect => "${c.root}/data|peer:${t.user}|${t.user}"
-            .Create => "created"
-            .Schema => "installed"
+            .Inspect | .Create | .Schema | .Grants | .Client => setup_reply(c,t.user,stage) ?? fail stage
             .Dump | .Restore => ""
-            .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT,transfer_progress.INSERT,transfer_progress.SELECT"
-            .Client => "peer:${t.user}"
             .Live => {
                 if t.stream {
                     receipt = .Some(stream_receipt(raw,phase) ?? fail stage)
@@ -695,13 +711,18 @@ priv fn stop(move server: std.sys.IoChild) -> bool needs { std.sys.Process } {
     (server.close_exit() ?? return false) is .Code {code:0}
 }
 
+priv fn launch_postgres(c: Cluster) -> Option<std.sys.IoChild> needs { std.sys.Env,std.sys.Process } {
+    let cmd = pg_command(c,"postgres",["-D","${c.root}/data"])
+    cmd.timeout_ns = 0
+    let server = std.sys.spawn_io(cmd,.{stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? return .None
+    .Some(move server)
+}
+
 // None means the cluster may still be in use. Never restart or remove it.
 priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress) -> Option<u64>
     needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
     let c = cluster(t,phase)
-    let cmd = pg_command(c,"postgres",["-D","${c.root}/data"])
-    cmd.timeout_ns = 0
-    let server = std.sys.spawn_io(cmd,.{stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? {
+    let server = launch_postgres(c) ?? {
         std.sys.Stdio.eprintln("Cannot start the private PostgreSQL server.")
         return .Some(0)
     }
