@@ -1,0 +1,136 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordPrefixModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PrefixCase {
+    priv total: u64
+    priv durable: u64 = 0
+    priv receipt: u64 = 0
+    priv recheck: bool = false
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PrefixAction { Confirm, Conflict, Refuse, LostBefore, LostAfter, Record, Member, Recover }
+
+priv fn prefix_snapshot(s: PrefixCase) -> StageSnapshot fails { Fault } {
+    let count = s.durable
+    let token = if count == 0 { "" } else { digest("header") }
+    let terminal = if count == s.total { "1" } else { "0" }
+    check_stage_extent(token,[["$count","$count",terminal]])?
+}
+
+// Probe every possible receipt and every owner against this durable state.
+// A witness can be read back but cannot be installed a second time.
+priv fn prefix_case_agrees(s: PrefixCase) -> bool fails { Fault } {
+    if s.broken || s.total == 0 || s.total > 4 || s.durable > s.total ||
+        s.receipt > s.durable || s.durable-s.receipt > 1 { return false }
+    // A lost reply can leave equal counts. Equality alone never authorizes
+    // another write until the caller has reopened and checked the target.
+    if (!s.recheck && s.durable != s.receipt) || (s.recheck && s.receipt == s.total) { return false }
+    let snapshot = prefix_snapshot(s)?
+    if snapshot.prefix.count != s.durable || snapshot.complete != (s.durable == s.total) { return false }
+    let scopes: Vec<str> = ["_provider"]
+    for i in 1..s.total { scopes.push("owner-$i") }
+    for ordinal in 0..=s.total {
+        let intent: StageIntent = if ordinal == 0 { .Begin } else {
+            let binding = transfer_progress_binding(STORE_TEST_KEY,digest("header"),ordinal,scopes[ordinal-1])?
+            .After { ordinal,binding }
+        }
+        let accepted = try check_stage_intent(STORE_TEST_KEY,snapshot,intent,scopes)
+        if ordinal == s.durable || ordinal+1 == s.durable {
+            if accepted.is_err() { return false }
+        } else if !(accepted is .Err(e) && e.status == 409) { return false }
+        if ordinal == 0 { continue }
+        let trial = stage_scope_plan(snapshot,snapshot.prefix,ordinal,.Trial)?
+        if ordinal <= s.durable {
+            if !can_resume_transfer(trial,1) || can_resume_transfer(trial,2) { return false }
+        } else if trial != .Install { return false }
+        let mode: StageScopeMode = if ordinal == s.total { .Finish } else { .Append }
+        let write = try stage_scope_plan(snapshot,snapshot.prefix,ordinal,mode)
+        if ordinal == s.durable+1 {
+            if !(write is .Ok(.Install)) { return false }
+        } else if !(write is .Err(e) && e.status == 409) { return false }
+    }
+    true
+}
+
+priv fn prefix_attempt(s: PrefixCase,a: PrefixAction) -> PrefixCase fails { Fault } {
+    let next = s
+    if a == .Recover {
+        // Reopen and verify the prefix before collecting a lost receipt.
+        if !prefix_case_agrees(s)? { fail conflict("unverified recovery") }
+        next.receipt = s.durable
+        next.recheck = false
+        return next
+    }
+    if s.recheck || s.durable == s.total { return s }
+    let snapshot = prefix_snapshot(s)?
+    let ordinal = s.durable+1
+    let mode: StageScopeMode = if ordinal == s.total { .Finish } else { .Append }
+    if stage_scope_plan(snapshot,snapshot.prefix,ordinal,mode)? != .Install { fail conflict("wrong scope") }
+    let records = if a == .Record { "true" } else { "false" }
+    let members = if a == .Member { "true" } else { "false" }
+    let empty = try check_empty_stage_rows([[records,members]])
+    if a is .Record | .Member {
+        if empty is .Err(e) && e.status == 409 { return s }
+        fail conflict("overwrote an unverified scope")
+    }
+    empty?
+    let outcome: Result<(),openmsp.postgres.Error> = match a {
+        .Confirm => .Ok(())
+        .Conflict => .Err(.Conflict)
+        .Refuse => .Err(.Failed)
+        .LostBefore | .LostAfter => .Err(.Uncertain)
+        .Record | .Member | .Recover => fail conflict("unexpected commit attempt")
+    }
+    let answer = try confirmed_stage_prefix(ordinal,digest("header"),outcome)
+    if a == .Confirm {
+        let .Ok(report) = answer else { fail conflict("missing confirmed scope") }
+        if report.count != ordinal || report.token != digest("header") { fail conflict("changed prefix") }
+        next.durable = ordinal
+        next.receipt = ordinal
+    } else {
+        let .Err(e) = answer else { fail conflict("unconfirmed receipt") }
+        let code = if a == .Conflict { "store_busy" } else if a == .Refuse { "store_unavailable" } else { "commit_unknown" }
+        if e.status != 503 || e.code != code { fail conflict("wrong commit failure") }
+        if a is .LostBefore | .LostAfter { next.recheck = true }
+        if a == .LostAfter { next.durable = ordinal }
+    }
+    next
+}
+
+impl verify.Named<PrefixAction> for RecordPrefixModel {
+    fn action_name(_m: Self,a: PrefixAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PrefixCase,PrefixAction> for RecordPrefixModel {
+    fn init(_m: Self,mut out: Vec<PrefixCase>) {
+        for total in 1..=4 { out.push(PrefixCase { total }) }
+    }
+    fn actions(_m: Self,_s: PrefixCase,mut out: Vec<PrefixAction>) {
+        for a in PrefixAction.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: PrefixCase,a: PrefixAction) -> Option<PrefixCase> {
+        let next = prefix_attempt(s,a) ?? PrefixCase { total:s.total,broken:true }
+        if s.recheck && a != .Recover && next != s { next.broken = true }
+        if !s.recheck && s.durable < s.total && (a is .LostBefore | .LostAfter) {
+            if !next.recheck || next.receipt != s.receipt { next.broken = true }
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PrefixCase,mut errors: Vec<verify.FailureId>) {
+        if !(prefix_case_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordPrefix",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only verified prefixes admit one owner and uncertain commits require fresh evidence" {
+    let spec = verify.spec<RecordPrefixModel,PrefixCase,PrefixAction>(RecordPrefixModel {})
+    let run = spec.try_explore(.{ name:"RecordPrefix",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 34 && run.space.generated_edges() == 272
+}

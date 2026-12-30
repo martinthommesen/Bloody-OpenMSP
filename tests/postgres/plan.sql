@@ -36,20 +36,32 @@ SELECT 1 / (
         SELECT FROM pg_class
         WHERE relkind IN ('r', 'p', 'm', 'f')
           AND relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
-          AND oid NOT IN ('work.records'::regclass, 'work.members'::regclass, 'work.source_snapshot'::regclass)
+          AND oid NOT IN ('work.records'::regclass, 'work.members'::regclass,
+                          'work.source_snapshot'::regclass, 'work.transfer_progress'::regclass)
     )
     AND row_security_active('work.records'::regclass)
     AND row_security_active('work.members'::regclass)
     AND NOT row_security_active('work.source_snapshot'::regclass)
+    AND NOT row_security_active('work.transfer_progress'::regclass)
+    AND has_table_privilege('work.transfer_progress', 'SELECT')
+    AND has_table_privilege('work.transfer_progress', 'INSERT')
+    AND NOT has_any_column_privilege('work.transfer_progress', 'UPDATE,REFERENCES')
+    AND NOT has_table_privilege('work.transfer_progress', 'DELETE,TRUNCATE,TRIGGER')
     AND EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND convalidated
                 AND conrelid = 'work.records'::regclass AND confrelid = 'work.source_snapshot'::regclass)
     AND EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND convalidated
                 AND conrelid = 'work.members'::regclass AND confrelid = 'work.records'::regclass)
+    AND EXISTS (SELECT FROM pg_constraint WHERE contype = 'f' AND convalidated
+                AND conrelid = 'work.transfer_progress'::regclass AND confrelid = 'work.source_snapshot'::regclass
+                AND conkey = ARRAY(SELECT attnum FROM pg_attribute WHERE attrelid = conrelid AND attname = 'token')
+                AND confkey = ARRAY(SELECT attnum FROM pg_attribute WHERE attrelid = confrelid AND attname = 'token'))
     AND NOT EXISTS (SELECT FROM work.source_snapshot)
+    AND NOT EXISTS (SELECT FROM work.transfer_progress)
 )::int AS empty_store;
 
 SELECT version(), current_setting('shared_buffers'), current_setting('jit'), current_setting('plan_cache_mode');
-INSERT INTO work.source_snapshot (singleton, sealed) VALUES (true, 'placeholder');
+INSERT INTO work.source_snapshot (singleton, sealed, token)
+VALUES (true, 'placeholder', encode(sha256(convert_to('placeholder', 'UTF8')), 'hex'));
 
 SELECT set_config('openmsp.tenant', repeat('a', 64), true);
 INSERT INTO work.records (tenant, family, row_id, revision, sealed)
@@ -94,4 +106,5 @@ SELECT set_config('openmsp.directory', repeat('d', 64), true);
 EXPLAIN (ANALYZE, BUFFERS) EXECUTE read_page(repeat('a',64),repeat('c',64),'alarm',29975,30000);
 
 ROLLBACK;
-SELECT 1 / (NOT EXISTS (SELECT FROM work.source_snapshot))::int AS rolled_back;
+SELECT 1 / (NOT EXISTS (SELECT FROM work.source_snapshot)
+            AND NOT EXISTS (SELECT FROM work.transfer_progress))::int AS rolled_back;

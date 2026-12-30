@@ -1,0 +1,100 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordStreamModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct StreamCase {
+    priv total: u64
+    priv durable: u64 = 0
+    priv received: u64 = 0
+    priv broken: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StreamIncident { Confirm, StopOutput, LostBeforeCommit, LostAfterCommit, StillReading, FailedSource }
+
+// Each step reaches at most one new receipt. A lost commit response
+// leaves either durable state possible, with the old external receipt.
+priv fn stream_turn(s: StreamCase,a: StreamIncident) -> StreamCase fails { Fault } {
+    let broken = StreamCase { total:s.total,broken:true }
+    let owners: Vec<str> = []
+    for id in ["_provider","acme","west","north"] {
+        if owners.len() < s.total { owners.push(id.clone()) }
+    }
+    let pin = digest("frozen")
+    let token = digest("sealed")
+    let intent: StageIntent = if s.received == 0 { .Begin } else {
+        .After { ordinal:s.received,binding:transfer_progress_binding(STORE_TEST_KEY,token,s.received,owners[s.received-1])? }
+    }
+    for n in 1..=s.total {
+        let cursor = if n == s.total { SourceCursor.Finished } else { SourceCursor.Reading(n) }
+        if n == s.total && a is .StillReading | .FailedSource {
+            cursor = if a == .StillReading { SourceCursor.Reading(n) } else { SourceCursor.Failed }
+            let refused = try stage_work(.Trial,s.durable,n,s.total,cursor)
+            if refused is .Err(e) && e.status == 409 { return s }
+            return broken
+        }
+        if stage_work(.Trial,s.durable,n,s.total,cursor)? != .Trial { return broken }
+    }
+    let replay = replay_stage_progress(intent,s.durable,s.total)
+    if replay != (s.received < s.durable || s.durable == s.total) { return broken }
+    let next = s
+    if !replay {
+        for i in 0..s.durable {
+            let n = i+1
+            if stage_work(.Commit,s.durable,n,s.total,.Reading(n))? != .Skip { return broken }
+        }
+        let n = s.durable+1
+        let cursor = if n == s.total { SourceCursor.Finished } else { SourceCursor.Reading(n) }
+        let work = stage_work(.Commit,s.durable,n,s.total,cursor)?
+        if !(work is .Commit(complete) && complete == (n == s.total)) { return broken }
+        if a == .LostBeforeCommit { return s }
+        next.durable = n
+        if a == .LostAfterCommit { return next }
+    }
+    let prefix = StagePrefix { count:next.durable,token:token.clone() }
+    let ordinal = if s.received == s.total { s.total } else { s.received+1 }
+    let expected = StageProgress {
+        snapshot_id:pin.clone(),ordinal,complete:ordinal==s.total,
+        binding:transfer_progress_binding(STORE_TEST_KEY,token,ordinal,owners[ordinal-1])?
+    }
+    let sent = provide { StreamTestWriter(expected,a != .StopOutput) } {
+        try publish_stage_progress(STORE_TEST_KEY,pin,owners,prefix)
+    }
+    if a == .StopOutput {
+        if !(sent is .Err(e) && e.status == 409) { return broken }
+    } else {
+        if sent.is_err() { return broken }
+        next.received = ordinal
+    }
+    next
+}
+
+impl verify.Named<StreamIncident> for RecordStreamModel {
+    fn action_name(_m: Self,a: StreamIncident) -> str { std.text.show(a) }
+}
+
+impl verify.Model<StreamCase,StreamIncident> for RecordStreamModel {
+    fn init(_m: Self,mut out: Vec<StreamCase>) {
+        for total in 1..=4 { out.push(StreamCase { total }) }
+    }
+    fn actions(_m: Self,_s: StreamCase,mut out: Vec<StreamIncident>) {
+        for incident in StreamIncident.values() { out.push(incident) }
+    }
+    fn step(_m: Self,s: StreamCase,a: StreamIncident) -> Option<StreamCase> {
+        .Some(stream_turn(s,a) ?? StreamCase { total:s.total,broken:true })
+    }
+    fn check(_m: Self,s: StreamCase,mut errors: Vec<verify.FailureId>) {
+        if s.broken || s.received > s.durable || s.durable > s.total || s.durable > s.received+1 {
+            errors.push(verify.FailureId.invariant("RecordStream",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: progress tracks confirmed scopes with at most one unpublished owner and exact final replay" {
+    let spec = verify.spec<RecordStreamModel,StreamCase,StreamIncident>(RecordStreamModel {})
+    let run = spec.try_explore(.{ name:"RecordStream",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 144
+}

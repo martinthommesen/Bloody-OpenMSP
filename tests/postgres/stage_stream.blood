@@ -1,0 +1,84 @@
+namespace openmsp
+
+test "the stream keeps numeric partitions before directory-only companies and verifies EOF on every pass" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = cutover_fixture("/stream/source.db")?
+        let owner = Principal { actor:"tester",role:.Owner,tenant:"*" }
+        let q = field("slug","0")
+        q.set("display_name","Zero")
+        let _ = run_command(s.path,s.secret,owner,.CreateTenant,q)?
+        let admin = Principal { actor:"dispatcher",role:.Admin,tenant:"0" }
+        let _ = run_command(s.path,s.secret,admin,.CreateWorkItem,repeated_ticket("numeric"))?
+        let _ = test_owner(s,.SealMerkleAnchor,field("idempotency_key","receipt"))?
+        let _ = cutover_ticket(s)?
+        let before = std.sys.Fs.read(s.path)?
+        let report = inspect_store(s.path,s.secret,"")?
+        let plan = stage_inventory(s.path,s.secret,report.snapshot_id)?
+        let stored: Vec<str> = ["0","_provider","acme","west"]
+        let scopes: Vec<str> = ["0","north","_provider","acme","west"]
+        assert plan.header.source == report && plan.header.owners == stored && plan.scopes == scopes
+        assert plan.digests.len() == 5 && plan.digests[1] == transfer_content(Partition {})
+        assert plan.digests[3] != plan.digests[1]
+        for damaged in [false,true] {
+            let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+            defer close_verified_source(move source)
+            if damaged { source.parts[0] = "other" }
+            let walk = StageWalk {}
+            for i in 0..4 {
+                let item = planned_stage_owner(mut source,mut walk,plan,i)?
+                assert item.owner == scopes[i] && source.cursor is .Reading(_)
+            }
+            let last = try planned_stage_owner(mut source,mut walk,plan,4)
+            if damaged {
+                assert last is .Err(e) && e.status == 409 && source.cursor is .Failed
+            } else {
+                assert last is .Ok(item) && item.owner == "west" && source.cursor is .Finished
+            }
+        }
+        for update in [false,true] {
+            let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+            defer close_verified_source(move source)
+            let walk = StageWalk {}
+            let altered = plan.clone()
+            if update { altered.digests[0] = digest("other content") } else { altered.scopes[0] = "north" }
+            assert (try planned_stage_owner(mut source,mut walk,altered,0)) is .Err(e) && e.status == 409
+        }
+        assert (try stage_inventory(s.path,s.secret,digest("different source"))) is .Err(e) && e.status == 409
+        assert std.sys.Fs.read(s.path)? == before
+    }
+}
+
+priv layer StreamTestWriter(expected: StageProgress,accept: bool): ProgressWriter {
+    fn emit(progress: StageProgress) -> bool { accept && progress == expected }
+}
+
+test "a commit pass cannot skip a predecessor or treat a partial source as complete" {
+    assert (try stage_work(.Commit,0,2,3,.Reading(2))).is_err()
+    assert (try stage_work(.Commit,0,1,3,.Finished)).is_err()
+    assert (try stage_work(.Commit,2,3,3,.Reading(3))).is_err()
+    assert (try stage_work(.Commit,2,3,3,.Failed)).is_err()
+    assert stage_work(.Commit,2,3,3,.Finished)? == .Commit(true)
+}
+
+test "a stopped writer can accept the exact same confirmed owner without disclosing the database token" (seed: u64,mut tape: std.Tape) {
+    let scopes: Vec<str> = ["north","_provider","acme","west"]
+    let ordinal = 1+tape.pick(scopes.len())
+    let token = digest("private-$seed")
+    let prefix = StagePrefix { count:ordinal,token:token.clone() }
+    let pin = digest("pinned-$seed")
+    let binding = transfer_progress_binding(STORE_TEST_KEY,token,ordinal,scopes[ordinal-1])?
+    let receipt = StageProgress { snapshot_id:pin.clone(),ordinal,binding,complete:ordinal==scopes.len() }
+    let encoded = std.json.encode(receipt)
+    assert !encoded.contains(token) && !encoded.contains(scopes[ordinal-1]) && !encoded.contains(STORE_TEST_KEY)
+    provide { StreamTestWriter(receipt,false) } {
+        let stopped = try publish_stage_progress(STORE_TEST_KEY,pin,scopes,prefix)
+        assert stopped is .Err(e) && e.status == 409 && e.message == "could not publish confirmed stage progress"
+    }
+    provide { StreamTestWriter(receipt,true) } {
+        publish_stage_progress(STORE_TEST_KEY,pin,scopes,prefix)?
+        for count in [0u64,scopes.len()+1,std.u64.MAX] {
+            let invalid = StagePrefix { count,token:token.clone() }
+            assert (try publish_stage_progress(STORE_TEST_KEY,pin,scopes,invalid)).is_err()
+        }
+    }
+}

@@ -24,30 +24,37 @@ priv fn transfer_binding(secret: str) -> Purpose {
     record_binding(record_location(secret,"_provider",RecordKey { family:"transfer",id:"source" }),0)
 }
 
-priv fn read_transfer(mut db: openmsp.postgres.Session,secret: str)
-    -> Option<TransferHeader> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
-    let rows = openmsp.postgres.query(mut db,c"SELECT sealed FROM work.source_snapshot WHERE singleton",[],1,1)?
-    if rows.is_empty() { return .None }
-    let box = std.json.decode<Envelope>(rows[0][0]) ?? fail conflict("invalid transfer header")
-    .Some(decrypt<TransferHeader>(secret,"_provider",transfer_binding(secret),box)?)
+priv fn open_transfer_header(secret: str,token: str,sealed: str) -> TransferHeader fails { Fault } {
+    if !std.crypto.ct_eq(token,digest(sealed)) { fail conflict("invalid transfer header token") }
+    let box = std.json.decode<Envelope>(sealed) ?? fail conflict("invalid transfer header")
+    decrypt<TransferHeader>(secret,"_provider",transfer_binding(secret),box)?
 }
 
-// The target has one immutable source. A failed transaction leaves no
-// header. A lost COMMIT response requires a full readback before success.
+priv fn read_transfer(mut db: openmsp.postgres.Session,secret: str)
+    -> Option<TransferHeader> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,c"SELECT token,sealed FROM work.source_snapshot WHERE singleton",[],2,1)?
+    if rows.is_empty() { return .None }
+    .Some(open_transfer_header(secret,rows[0][0],rows[0][1])?)
+}
+
+// An aborted first transaction leaves no header. An existing one can
+// enter atomic reconciliation only after the completion record exists.
 priv fn begin_transfer(mut db: openmsp.postgres.Session,secret: str,report: StoreInspection,owners: Vec<str>)
     -> TransferPlan needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
     let expected = TransferHeader { schema:RECORD_SCHEMA,source:report.clone(),owners:owners.clone() }
     let plan = transfer_plan(expected,read_transfer(mut db,secret)?)
     match plan {
         .Refuse => fail conflict("database already contains another source snapshot")
-        .Reconcile => return plan
+        .Reconcile => require_transfer_completion(mut db,secret)?
         .Install => {
             let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
             let box = encrypt(secret,"_provider",transfer_binding(secret),expected,random)?
+            let sealed = sealed_parameter(box)?
+            let token = digest(sealed)
             let rows = openmsp.postgres.query(mut db,
-                c"INSERT INTO work.source_snapshot (sealed) VALUES ($1) RETURNING singleton::text",
-                [sealed_parameter(box)?],1,1)?
-            if rows.len() != 1 || rows[0][0] != "true" { fail conflict("missing transfer header") }
+                c"INSERT INTO work.source_snapshot (token,sealed) VALUES ($1,$2) RETURNING token",
+                [token.clone(),sealed],1,1)?
+            if rows.len() != 1 || !std.crypto.ct_eq(rows[0][0],token) { fail conflict("missing transfer header") }
         }
     }
     plan
@@ -80,7 +87,7 @@ priv fn directory_only_companies(directory: Partition,owners: Vec<str>) -> Vec<s
 // A directory with no extra companies is distinct from a missing directory.
 priv fn verified_transfer_scopes(expected: u64,verified: u64,directory_only: Option<u64>) -> u64 fails { Fault } {
     let extra = directory_only ?? fail conflict("missing source directory")
-    if expected == 0 || expected != verified || extra > std.u64.MAX-verified {
+    if expected == 0 || expected != verified || verified > MAX_TRANSFER_ORDINAL || extra > MAX_TRANSFER_ORDINAL-verified {
         fail conflict("incomplete source inventory")
     }
     verified+extra
@@ -88,6 +95,8 @@ priv fn verified_transfer_scopes(expected: u64,verified: u64,directory_only: Opt
 
 priv fn transfer_source(mut db: openmsp.postgres.Session,mut source: VerifiedSource,plan: TransferPlan)
     -> u64 needs { openmsp.postgres.Pg,std.sys.Random,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    let token = read_transfer_token(mut db)?
+    let staged = 0u64
     let verified = 0u64
     let directory_only: Option<u64> = .None
     loop {
@@ -97,14 +106,32 @@ priv fn transfer_source(mut db: openmsp.postgres.Session,mut source: VerifiedSou
         if owner == "_provider" {
             let companies = directory_only_companies(data,source.owners)?
             for id in companies {
-                transfer_owner(mut db,source.secret,plan,id,Partition {})?
+                staged = transfer_scope(mut db,source.secret,plan,token,staged,id,Partition {})?
             }
             directory_only = .Some(companies.len())
         }
-        transfer_owner(mut db,source.secret,plan,owner,move data)?
+        staged = transfer_scope(mut db,source.secret,plan,token,staged,owner,move data)?
         verified += 1
     }
-    verified_transfer_scopes(source.report.partitions,verified,directory_only)?
+    let scopes = verified_transfer_scopes(source.report.partitions,verified,directory_only)?
+    let rows = openmsp.postgres.query(mut db,c"SELECT count(*)::text FROM work.transfer_progress WHERE ordinal > 0",[],1,1)?
+    check_transfer_extent(source.cursor,scopes,staged,rows)?
+    match plan {
+        .Install => append_transfer_progress(mut db,source.secret,token,0,"")?
+        .Reconcile => verify_transfer_progress(mut db,source.secret,token,0,"")?
+        .Refuse => fail conflict("refused source transfer")
+    }
+    scopes
+}
+
+priv fn transfer_scope(mut db: openmsp.postgres.Session,secret: str,plan: TransferPlan,token: str,
+    staged: u64,owner: str,move data: Partition)
+    -> u64 needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let ordinal = next_transfer_ordinal(staged)?
+    if plan == .Reconcile { verify_transfer_progress(mut db,secret,token,ordinal,owner)? }
+    transfer_owner(mut db,secret,plan,owner,move data)?
+    if plan == .Install { append_transfer_progress(mut db,secret,token,ordinal,owner)? }
+    ordinal
 }
 
 priv fn transfer_owner(mut db: openmsp.postgres.Session,secret: str,plan: TransferPlan,owner: str,move data: Partition)

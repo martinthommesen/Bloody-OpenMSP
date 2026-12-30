@@ -2,11 +2,14 @@
 
 Use `stage-records` for one offline qualification trial on Linux x86-64. The [command](../../adapters/stage_cli.blood) reads a frozen v25 copy and writes to a private PostgreSQL database. It leaves the active store and service configuration unchanged. Keep real customer data out of the trial. By supplying `--synthetic` you confirm the copy contains only test data. The command cannot establish where the data came from.
 
+For one commit per scope and recovery from a saved receipt, use [the stream procedure](stage-stream.md). Decide before loading the target. A partial stream cannot pass an atomic comparison.
+
 ## Prepare both stores
 
 1. [Start a private qualification cluster](stage-lab.md). Compile both executables, verify the login and install the [schema](../../adapters/database/postgres/schema.sql) **before loading a key**. Use the same dedicated Bash shell and keep other sessions disconnected.
 2. In a **separate private source shell**, stop writers and [record a checkpoint](../store-recovery.md#record-a-checkpoint) for the synthetic store. Restore a consistent copy to a private directory. Keep the source and copy offline. Return to the trial shell without exporting any key. Set `RESTORED_DB` to the copy's absolute filename and `TRUSTED_ID` to the independently retained `snapshot_id`, all 64 lowercase hexadecimal characters. Use the original key only for this synthetic store.
 3. Check the [record adapter limits](../adr/0006-record-storage.md). For example, the [delivery comparison](record-deliveries.md) supports only active TMF642 hubs and up to 16 pending or sending jobs per company. An unsupported fixture can fail even if the source passes `verify-store`.
+4. Before either import, count the provider directory and every company in the fixture, including suspended companies and those without a local partition. The required [read-only comparison](verify-stage.md) and [owner check](stage-owner.md) cover at most 65,535 scopes. The `partitions` count alone can miss directory-only companies. A larger trial cannot complete these checks.
 
 ## Install and repeat
 
@@ -57,7 +60,7 @@ Require `stage_status` to be zero and a single JSON receipt for each call. The s
 | `reconciled` | `false` | `true` |
 | `verified_scopes` | Positive count of the provider and each company, including directory-only companies | Same count |
 
-**Require the [database owner’s independent count](stage-owner.md).** Supply the exact `verified_scopes` from the replay. Keep the destination out of service.
+[Check the completed transfer](verify-stage.md) in a read-only session. Require the same snapshot ID and count as the replay. Give the [database owner](stage-owner.md) the count and fingerprint from that comparison. Keep the destination out of service.
 
 Exit 2 indicates unsupported host, account or arguments. Exit 1 indicates an unconfirmed operation or output error. If a call times out or the result is uncertain, preserve both stores and follow the [interruption procedure](record-stage.md#handle-an-interruption). After verifying the target and original inputs, repeat the key prompt and trusted pair in the same shell. If the shell ended, [recover the original cluster](stage-lab.md#recover-an-interrupted-shell) first. If the initial receipt was lost after commit, two successful retries can both return `reconciled` true. Never reset the target to reproduce the first receipt.
 

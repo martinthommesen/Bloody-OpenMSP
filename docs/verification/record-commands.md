@@ -23,7 +23,7 @@ The private [`run_record_command` entry point](../../adapters/database/postgres/
 
 ## Handle a failed command
 
-Before connecting, `run_record_command` returns 400 for an unsupported command or a mismatched detail selector. A principal restricted to one company gets 403 when selecting another company. Inside the transaction the adapter resolves the company again and checks current access. Domain faults keep their status, code and message.
+Before connecting, `run_record_command` returns 400 for an unsupported command or a mismatched detail selector. A principal restricted to one company gets 403 when selecting another company. Inside the transaction the adapter resolves the company again. Missing or invalid [transfer completion evidence](record-completion.md) returns 409 before company selection. Commands that pass this check still require current access. Domain faults keep their status, code and message.
 
 The adapter reports three [database client failures](../../adapters/database/postgres/client/protocol.blood) with status 503.
 

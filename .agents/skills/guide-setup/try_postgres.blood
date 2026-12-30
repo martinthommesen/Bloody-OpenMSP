@@ -196,6 +196,38 @@ priv fn grant_query() -> str {
         AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member='openmsp'::regrole)"#
 }
 
+// A passing native test can run without the database. As owner, check the
+// whole fixture, including North's empty scope. A sixth ordinal proves excess.
+priv fn inventory_query() -> str {
+    r#"WITH header AS (
+        SELECT token FROM work.source_snapshot
+        WHERE singleton AND token=encode(sha256(convert_to(sealed,'UTF8')),'hex')
+    ), scopes AS (
+        SELECT tenant,count(*) FILTER (WHERE family='position') AS checkpoints,
+               count(*) FILTER (WHERE family='position' AND revision>0) AS active
+        FROM work.records GROUP BY tenant
+    ), progress AS (
+        SELECT string_agg(ordinal::text,',' ORDER BY ordinal) AS ordinals,
+               encode(sha256(convert_to(string_agg(token||binding,'' ORDER BY ordinal),'UTF8')),'hex') AS fingerprint
+        FROM (SELECT ordinal,token,binding FROM work.transfer_progress ORDER BY ordinal LIMIT 6) AS entries
+        HAVING count(DISTINCT ordinal)=count(*) AND count(DISTINCT binding)=count(*)
+           AND bool_and((token=(SELECT token FROM header) AND binding ~ '^[0-9a-f]{64}$') IS TRUE)
+    )
+    SELECT current_setting('data_directory'),system_user,current_user,current_database(),count(*),
+           count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members),
+           (SELECT count(*) FROM scopes),(SELECT ordinals FROM progress),(SELECT fingerprint FROM progress)
+    FROM work.records
+    HAVING count(*) FILTER (WHERE family='alarm') = 3 AND count(*) FILTER (WHERE family='delivery') = 2
+       AND count(*) FILTER (WHERE family='reply') >= 4 AND (SELECT count(*) FROM work.source_snapshot)=1
+       AND (SELECT count(DISTINCT (tenant,row_id)) FROM work.members WHERE family='alarm') = 3
+       AND EXISTS (SELECT FROM work.members WHERE family='subscription')
+       AND (SELECT bool_and(checkpoints=1 AND active=1) FROM scopes)
+       AND NOT EXISTS (SELECT FROM work.members m WHERE NOT EXISTS (SELECT FROM scopes s WHERE s.tenant=m.tenant))
+       AND NOT row_security_active('work.records'::regclass) AND NOT row_security_active('work.members'::regclass)
+       AND NOT row_security_active('work.source_snapshot'::regclass) AND NOT row_security_active('work.transfer_progress'::regclass)
+       AND EXISTS (SELECT FROM progress)"#
+}
+
 priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
     let c = cluster(t,phase)
     let user = if stage == .Client { "openmsp" } else { t.user.clone() }
@@ -257,16 +289,8 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
             return cmd
         }
         .Records => {
-            // A native test can pass with the live adapter disabled. Count as
-            // the owner so the app's transaction-local tenant is unnecessary.
             args.push("-c")
-            let sql = "SELECT current_setting('data_directory'),system_user,current_user,current_database(),count(*),"
-            sql.push(" count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members) FROM work.records")
-            sql.push(" HAVING count(*) FILTER (WHERE family='alarm') = 3 AND count(*) FILTER (WHERE family='delivery') = 2")
-            sql.push(" AND count(*) FILTER (WHERE family='reply') >= 4 AND (SELECT count(*) FROM work.source_snapshot)=1")
-            sql.push(" AND (SELECT count(DISTINCT (tenant,row_id)) FROM work.members WHERE family='alarm') = 3")
-            sql.push(" AND EXISTS (SELECT FROM work.members WHERE family='subscription')")
-            args.push(sql)
+            args.push(inventory_query())
         }
     }
     pg_command(c,"psql",args)
@@ -499,8 +523,14 @@ priv fn measurement(raw: str,mode: Timing = .Paired) -> Option<str> {
     .Some(canonical)
 }
 
-@derive(Copy,Eq)
-priv struct Counts { priv tests: u64, priv records: u64, priv replies: u64, priv members: u64 }
+@derive(Eq)
+priv struct Counts {
+    priv tests: u64
+    priv records: u64
+    priv replies: u64
+    priv members: u64
+    priv completion: str
+}
 
 priv struct Progress {
     priv baseline: Option<Counts> = .None
@@ -510,12 +540,16 @@ priv struct Progress {
 priv fn counts(raw: str,identity: str,tests: u64) -> Option<Counts> {
     let values = raw.strip_prefix("$identity|") ?? return .None
     let parts = values.split("|")
-    if parts.len() != 3 { return .None }
+    if parts.len() != 6 { return .None }
     let records = std.num.parse_u64(parts[0]) ?? return .None
     let replies = std.num.parse_u64(parts[1]) ?? return .None
     let members = std.num.parse_u64(parts[2]) ?? return .None
-    if records == 0 || replies == 0 || members == 0 || values != "$records|$replies|$members" { return .None }
-    .Some(Counts {tests,records,replies,members})
+    let completion = parts[5]
+    if completion.len() != 64 || !std.enc.is_lower_hex(completion) { return .None }
+    // This fixture has four scopes. The terminal row is separate from those four.
+    if records == 0 || replies == 0 || members == 0 ||
+        values != "$records|$replies|$members|4|0,1,2,3,4|$completion" { return .None }
+    .Some(Counts {tests,records,replies,members,completion:completion.clone()})
 }
 
 priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
@@ -531,7 +565,7 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
             .Create => "created"
             .Schema => "installed"
             .Dump | .Restore => ""
-            .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT"
+            .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT,transfer_progress.INSERT,transfer_progress.SELECT"
             .Client => "peer:${t.user}"
             .Live => {
                 if phase == .Fresh && t.measure != .Off {
@@ -644,7 +678,7 @@ priv fn exercise(t: Trial,mut progress: Progress) -> Option<u64> needs { std.sys
         let passed = after_shutdown(c,run_phase(t,phase,mut progress)) ?? return .None
         if passed == 0 { return .Some(0) }
     }
-    let observed = progress.baseline ?? return .Some(0)
+    let .Some(observed) = progress.baseline else { return .Some(0) }
     .Some(observed.tests)
 }
 

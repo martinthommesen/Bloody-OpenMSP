@@ -35,10 +35,12 @@ Every restored owner also has to pass [selection reconciliation](record-members.
 
 The [live comparison](postgres-runner.md#exercise-the-private-database) first removes an active subscription from the incoming records. This must reject the import, including the provider rows already staged. A fresh transaction must still find an empty target.
 
-The [transfer](../../adapters/database/postgres/transfer.blood) writes one encrypted header with the source report and ordered owner list. The [schema](../../adapters/database/postgres/schema.sql) requires this header before a record can exist. The application role cannot replace it. Treat the source snapshot ID as a pin obtained independently from a trusted copy.
+Obtain the source snapshot ID independently from a trusted copy. The [transfer](../../adapters/database/postgres/transfer.blood) writes one encrypted header with the source report and ordered owner list. The [schema](../../adapters/database/postgres/schema.sql) requires this header before a record can exist. The application role cannot replace it.
+
+Before selecting a company, a record command checks the [completion binding](record-completion.md) at position 0 against the header token. A missing or invalid binding blocks the command. This check does not scan the owners.
 
 - If the transaction aborted, restart the complete read from that snapshot. The comparison stages all owners in one transaction.
-- If the commit reply was lost, retry against the same database. The importer must find the same header, the initial generation for every owner and matching ordered content. It reads the existing records without writing.
+- If the commit reply was lost, retry against the same database. Full reconciliation checks the header, the total scope count and each owner's binding at its original position. Every owner must still have its initial generation and matching ordered content. The importer reads the existing records without writing.
 - If any command has stored a new receipt, even without changing an alarm or adding a journal entry, the old retry must fail. Keep both stores intact and reconcile intervening writes before considering another transfer.
 
 The [retry tests](../../tests/postgres/transfer.blood) compare ciphertext digests before and after both the successful reconciliation and the refused attempts. These checks cover the owners in the source. They exclude unlisted owners, a malicious administrator reverting a complete snapshot, resumable batches, live source fencing and activation of another store.

@@ -1,0 +1,87 @@
+namespace openmsp
+
+// One 128-byte pair per scope plus the completion pair fits in 8 MiB.
+priv const MAX_COMPARISON_SCOPES: u64 = 65535
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct StageComparison {
+    priv snapshot_id: str
+    priv verified_scopes: u64
+    priv transfer_fingerprint: str
+}
+
+@derive(Copy)
+priv struct ComparisonBudget {
+    priv scopes: u64
+    priv pairs: u64
+}
+
+priv fn comparison_budget(snapshot: StageSnapshot) -> ComparisonBudget fails { Fault } {
+    let scopes = snapshot.prefix.count
+    if !snapshot.complete || !digest_text(snapshot.prefix.token) || scopes == 0 || scopes > MAX_COMPARISON_SCOPES {
+        fail conflict("expected a complete transfer within comparison limits")
+    }
+    ComparisonBudget { scopes,pairs:scopes+1 }
+}
+
+priv fn check_comparison_inventory(budget: ComparisonBudget,verified: u64,rows: Vec<Vec<str>>) fails { Fault } {
+    if verified != budget.scopes || rows.len() != 1 || rows[0].len() != 4 {
+        fail conflict("unexpected comparison inventory")
+    }
+    let expected = "${budget.pairs}"
+    for i in 0..4 {
+        if rows[0][i] != expected { fail conflict("invalid transfer fingerprint inputs") }
+    }
+}
+
+priv fn comparison_receipt(pin: str,budget: ComparisonBudget,rows: Vec<Vec<str>>) -> StageComparison fails { Fault } {
+    if rows.len() != 1 || rows[0].len() != 1 || !digest_text(rows[0][0]) {
+        fail conflict("invalid transfer fingerprint")
+    }
+    StageComparison { snapshot_id:pin.clone(),verified_scopes:budget.scopes,transfer_fingerprint:rows[0][0].clone() }
+}
+
+priv fn confirmed_comparison(move receipt: StageComparison,outcome: Result<(),openmsp.postgres.Error>)
+    -> StageComparison fails { Fault } {
+    if outcome is .Err(e) { fail stage_problem(e) }
+    move receipt
+}
+
+// Both statements see the same serializable snapshot. Verify every row
+// before allowing string_agg to buffer any token and binding pairs.
+priv fn compare_progress(mut db: openmsp.postgres.Session,pin: str,token: str,budget: ComparisonBudget,verified: u64)
+    -> StageComparison needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let counts = openmsp.postgres.query(mut db,
+        c"SELECT count(*)::text,count(DISTINCT ordinal)::text,count(DISTINCT binding)::text,(count(*) FILTER (WHERE ordinal BETWEEN 0 AND $1::bigint AND convert_to(token,'UTF8')=convert_to($2::text,'UTF8') AND octet_length(binding)=64 AND octet_length(translate(binding,'0123456789abcdef',''))=0))::text FROM work.transfer_progress",
+        ["$verified",token.clone()],4,1)?
+    check_comparison_inventory(budget,verified,counts)?
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT encode(sha256(convert_to(string_agg(token||binding,'' ORDER BY ordinal),'UTF8')),'hex') FROM (SELECT ordinal,token,binding FROM work.transfer_progress ORDER BY ordinal LIMIT $1::bigint) AS witnesses",
+        ["${budget.pairs}"],1,1)?
+    comparison_receipt(pin,budget,rows)?
+}
+
+priv fn verify_stage(config: openmsp.postgres.Config,path: str,secret: str,expected: str)
+    -> StageComparison needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random } fails { Fault } {
+    let source = open_verified_source(path,secret,expected)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config) catch { e => fail stage_problem(e) }
+    defer close_record_session(move db)?
+    try {
+        openmsp.postgres.start(mut db,true)?
+        openmsp.postgres.check_qualification(mut db,true)?
+        let header = TransferHeader { schema:RECORD_SCHEMA,source:source.report.clone(),owners:source.owners.clone() }
+        let snapshot = stage_snapshot(mut db,secret,header)?
+        let budget = comparison_budget(snapshot)?
+        let verified = transfer_source(mut db,mut source,.Reconcile)?
+        let receipt = compare_progress(mut db,source.report.snapshot_id,snapshot.prefix.token,budget,verified)?
+        let outcome = try openmsp.postgres.commit(mut db)
+        confirmed_comparison(move receipt,outcome)?
+    } catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Conflict => fail stage_problem(.Conflict)
+        openmsp.postgres.Error.Uncertain => fail stage_problem(.Uncertain)
+        openmsp.postgres.Error.Failed => fail stage_problem(.Failed)
+    }
+}
