@@ -13,6 +13,8 @@ The workspace, local CLI and RPC gateway read the same articles. Search looks fo
 
 The misspelling should find **Namespace setup** with `trigram_rank` 1 and `lexical_rank` 0. Use the result's `id` as `knowledge_entry_id` in `GetKnowledgeEntry`. Check that `entry.version` still equals the cited version before highlighting text. The bytes from `snippet_start_byte` inclusive to `snippet_end_byte` exclusive in `entry.body_tokenized_markdown` equal `snippet_md`. Display it as untrusted text. An edit or deletion can invalidate a citation.
 
+In **Knowledge**, each ranked excerpt shows its article revision. A search result, a **Get help** suggestion or a link under [**Related reading**](analysis.md#follow-the-evidence) opens the current article if you still have access. If a notice says the article changed, review the new instructions before acting. A deleted or restricted article may no longer be available. Search again for a current alternative.
+
 ### Tune the ranking
 
 `SearchKnowledgeEntries` accepts `query_text` and `RouteConversationalIntent` accepts `user_utterance`. Each accepts an optional `entry_kind` filter and a `retrieval` object. The settings apply only to that call. Unknown retrieval fields, wrong types and values outside the bounds fail validation.
