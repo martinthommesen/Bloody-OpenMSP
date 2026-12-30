@@ -44,7 +44,9 @@ Supply `tenant_id`, `expected_version` and the settings to change. Use `white_la
 
 Write · Access `owner` · Scope `directory` · Retry `replay`
 
-Send `tenant_id` and `expected_version` to enter `OFFBOARDING`. This closes normal tenant access and prevents later settings changes. The command does not destroy the store. Requests for external key shredding fail.
+Send `tenant_id` and the current `expected_version` to enter `OFFBOARDING`. This closes normal tenant access and prevents later settings changes. The store remains intact.
+
+Omit `shred_openbao_transit_kek` or set it to the JSON boolean `false`. On a fresh request, `true` returns 409 because external key shredding is unavailable. Non-boolean values, including `"true"` and `null`, return 400. Neither rejection starts offboarding or saves a retry receipt.
 
 ## UpsertTeam
 
