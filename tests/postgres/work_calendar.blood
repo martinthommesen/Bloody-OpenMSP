@@ -1,0 +1,153 @@
+namespace openmsp
+
+priv struct TimedTicket {
+    priv local: Server
+    priv checkpoint: str
+    priv reader: Principal
+    priv ticket: Doc
+    priv policy: Doc
+    priv calendar: Doc
+    priv query: Doc
+    priv reply: Doc
+}
+
+priv fn check_office_timer(ticket: Doc,active: u64,due: str) needs { std.test.Asserts } fails { Fault } {
+    let timers = ticket.read<Vec<ServiceTimer>>("sla_timers")?
+    assert timers.len() == 1
+    let timer = timers[0]
+    assert timer.metric_kind == .Resolution && timer.target_duration_secs == 10800
+    assert timer.clock_running && !timer.breached && timer.accumulated_active_secs == active
+    assert timer.projected_breach_at == due
+}
+
+// Open on Monday at the first instant of coverage. Three hours of service
+// require all three weekday windows through Wednesday at 09:00 UTC.
+priv fn work_calendar_source(path: str) -> TimedTicket
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let start = std.time.parse_rfc3339("2026-11-02T08:00:00Z") ?? fail invalid("invalid test date")
+    std.sim.ClockCtrl.set_wall_base(start.ns)
+    let local = transport_fixture(path)?
+    let hours = field("name","Weekday support")
+    hours.set("iana_timezone","UTC")
+    hours.set("weekly_windows_json",r#"[{"days":[1,2,3,4,5],"start":"08:00","end":"09:00"}]"#)
+    let calendar = test_owner(local,.UpsertBusinessCalendar,hours)?.read<Doc>("calendar")?
+    let terms = field("name","Office resolution")
+    terms.set("calendar_id",calendar.require("id")?)
+    terms.put<Vec<TargetRule>>("target_rules",[TargetRule { resolution_target_secs:10800 }])
+    let policy = test_owner(local,.UpsertSlaPolicy,terms)?.read<Doc>("sla_policy")?
+    let issue = field("title","Printer offline")
+    issue.put("kind",WorkKind.TroubleTicket)
+    issue.set("sla_policy_id",policy.require("id")?)
+    let ticket = test_owner(local,.CreateWorkItem,issue)?.read<Doc>("work_item")?
+    assert ticket.text("sla_policy_id") == policy.require("id")? && policy.text("calendar_id") == calendar.require("id")?
+    assert ticket.text("created_at") == "2026-11-02T08:00:00Z" && ticket.text("display_key") == "INC-1"
+    check_office_timer(ticket,0,"2026-11-04T09:00:00Z")?
+    let before = inspect_store(path,local.secret,"")?
+    std.sim.ClockCtrl.advance(7200000000000)
+    assert stamp(wall_seconds()) == "2026-11-02T10:00:00Z"
+    let reader = Principal { tenant:"acme",role:.Operator,actor:"desk" }
+    let query = field("tenant_id","acme")
+    query.set("id_or_display_key",ticket.require("id")?)
+    let reply = run_command(path,local.secret,reader,.GetWorkItem,query)?
+    query.set("id_or_display_key","INC-1")
+    assert run_command(path,local.secret,reader,.GetWorkItem,query)?.ordered() == reply.ordered()
+    assert !reply.has("audit_seal") && reply.child("work_item").require("id")? == ticket.require("id")?
+    check_office_timer(reply.child("work_item"),3600,"2026-11-04T09:00:00Z")?
+    assert inspect_store(path,local.secret,"")? == before
+    TimedTicket { local,checkpoint:before.snapshot_id.clone(),reader,ticket,policy,calendar,query,reply }
+}
+
+test "a ticket opened at 08:00 accrues one business hour by 10:00 and needs both clock records" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let sample = work_calendar_source("/work-clock/local.db")?
+        let t = trial_tx()
+        t.now = wall_seconds()
+        t.data = order_storage(sample.local)?
+        t.directory = order_storage(sample.local,"_provider")?
+        let selected = work_detail_snapshot(t,sample.reader)
+        assert projected_work_detail(mut selected,t.data,sample.query)?.ordered() == sample.reply.ordered()
+        assert selected.data.rows.len() == 3
+        assert selected.get("work_item",sample.ticket.require("id")?)?.ordered() == sample.ticket.ordered()
+        let TimedTicket { policy,calendar,reader,query,.. } = move sample
+        for (kind,row) in [("sla_policy",policy),("calendar",calendar)] {
+            let id = row.require("id")?
+            assert selected.get(kind,id)?.ordered() == row.ordered()
+            let reduced = t.data.clone()
+            drop_row(mut reduced,kind,id)
+            let fresh = work_detail_snapshot(t,reader)
+            let answer = try projected_work_detail(mut fresh,reduced,query)
+            assert answer is .Err(e) && e.status == 404 && e.message == "$kind not found"
+            assert fresh.data.journal.is_empty() && fresh.data.receipts.is_empty()
+        }
+    }
+}
+
+// The role cannot update tickets, policies or calendars. Stage separate
+// copies under new IDs so the original timer remains fixed across reads.
+priv fn check_work_clock_dependencies(mut db: openmsp.postgres.Session,sample: TimedTicket)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = sample.local.secret
+    let ticket = sample.ticket.clone()
+    ticket.set("id","control-ticket")
+    ticket.set("display_key","INC-2")
+    ticket.set("sla_policy_id","control-terms")
+    let item = record_location(secret,"acme",RecordKey { family:"work_item",id:"control-ticket" })
+    store_record(mut db,secret,"acme",item,ticket.read<u64>("version")?,ticket)?
+    let terms = sample.policy.clone()
+    terms.set("id","control-terms")
+    terms.set("calendar_id","continuous")
+    let policy = record_location(secret,"acme",RecordKey { family:"sla_policy",id:"control-terms" })
+    store_record(mut db,secret,"acme",policy,terms.read<u64>("version")?,terms)?
+    let query = sample.query.clone()
+    query.set("id_or_display_key","control-ticket")
+    let broken = alarm_record_digest(mut db)?
+    let refused = try {
+        let _ = process_record_command(mut db,secret,"acme",sample.reader,.GetWorkItem,query)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 404 && message == "calendar not found" => true
+        _ => ?
+    }
+    assert refused && alarm_record_digest(mut db)? == broken
+
+    let hours = sample.calendar.clone()
+    hours.set("id","continuous")
+    hours.set("weekly_windows_json","[]")
+    let calendar = record_location(secret,"acme",RecordKey { family:"calendar",id:"continuous" })
+    store_record(mut db,secret,"acme",calendar,hours.read<u64>("version")?,hours)?
+    let changed = alarm_record_digest(mut db)?
+    let continuous = process_record_command(mut db,secret,"acme",sample.reader,.GetWorkItem,query)?
+    check_office_timer(continuous.child("work_item"),7200,"2026-11-02T11:00:00Z")?
+    assert alarm_record_digest(mut db)? == changed
+}
+
+// Keep the parent fixture's clock intact. Closing without a commit rolls
+// back the entire transfer and all three synthetic control rows.
+priv fn compare_record_work_calendar(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        let sample = work_calendar_source(path)?
+        let secret = sample.local.secret
+        let source = open_verified_source(path,secret,sample.checkpoint)?
+        defer close_verified_source(move source)
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        let plan = begin_transfer(mut db,secret,source.report,source.owners)?
+        assert plan == .Install
+        transfer_source(mut db,mut source,plan)?
+        selected_company(mut db,secret,"acme")?
+        let before = alarm_record_digest(mut db)?
+        for key in ["id","display_key"] {
+            let query = sample.query.clone()
+            query.set("id_or_display_key",sample.ticket.require(key)?)
+            let actual = process_record_command(mut db,secret,"acme",sample.reader,.GetWorkItem,query)?
+            assert actual.ordered() == sample.reply.ordered()
+            check_office_timer(actual.child("work_item"),3600,"2026-11-04T09:00:00Z")?
+            assert alarm_record_digest(mut db)? == before
+        }
+        check_work_clock_dependencies(mut db,sample)?
+    }
+}

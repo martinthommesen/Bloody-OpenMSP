@@ -1,0 +1,266 @@
+namespace openmsp
+
+@derive(Copy,Eq,std.Enum,std.Json)
+priv enum CompetitionJob { AcmeFirst, WestFirst, AcmeSecond, AcmePage }
+
+priv enum CompetitionReply { Read { backend: u64,body: Doc }, Refused(u64) }
+
+priv struct CompetitionWindow {
+    priv job: CompetitionJob
+    priv started: u64
+    priv finished: u64
+    priv answer: CompetitionReply
+}
+
+@derive(Copy)
+priv struct CompetitionClock {
+    priv started: u64
+    priv opened: u64
+    priv closing: u64
+    priv finished: u64
+}
+
+@derive(Copy,std.Json)
+priv struct CompetitionReading {
+    priv job: CompetitionJob
+    priv offset_ns: u64
+    priv elapsed_ns: u64
+    priv matched: bool
+    priv status: u64
+}
+
+@derive(std.Json)
+priv struct RecordCompetition {
+    priv total_ns: u64
+    priv open_ns: u64
+    priv close_ns: u64
+    priv jobs: Vec<CompetitionReading>
+    priv cross_company_overlap: bool
+    priv unchanged: bool
+    priv valid: bool
+}
+
+priv fn competition_request(job: CompetitionJob) -> (Principal,Operation,Doc) {
+    let q = field("tenant_id",if job == .WestFirst { "west" } else { "acme" })
+    if job == .AcmePage {
+        q.put("page",field("page_size",2u64))
+        return (assigned_responder(),.ListAlarms,q)
+    }
+    q.set("id_or_display_key",if job == .AcmeSecond { "INC-2" } else { "INC-1" })
+    let who = if job == .WestFirst { west_responder() } else { assigned_responder() }
+    (who,.GetWorkItem,q)
+}
+
+// Resolve both companies' INC-1 independently in the frozen v25 store.
+priv fn competition_oracle(s: Server) -> Vec<Doc>
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let expected: Vec<Doc> = []
+    for job in CompetitionJob.values() {
+        let (who,op,q) = competition_request(job)
+        if op.route().writes() { fail conflict("expected a serial read") }
+        expected.push(run_command(s.path,s.secret,who,op,q)?)
+    }
+    if expected.len() != 4 { fail conflict("expected four read jobs") }
+    let first = expected[0].read<Doc>("work_item")?
+    let west = expected[1].read<Doc>("work_item")?
+    let second = expected[2].read<Doc>("work_item")?
+    if first.require("tenant_id")? != "acme" || first.require("display_key")? != "INC-1" ||
+        west.require("tenant_id")? != "west" || west.require("display_key")? != "INC-1" ||
+        west.require("id")? == first.require("id")? ||
+        second.require("tenant_id")? != "acme" || second.require("display_key")? != "INC-2" {
+        fail conflict("serial tickets do not match the requested companies and display keys")
+    }
+    let alarms = expected[3].read<Vec<Doc>>("alarms")?
+    let page = expected[3].read<Doc>("page")?
+    if alarms.len() != 2 || page.read<u64>("total_count")? != 3 || page.text("next_page_token") != "2" {
+        fail conflict("expected the first two alarms")
+    }
+    for alarm in alarms {
+        if alarm.require("tenant_id")? != "acme" { fail conflict("unexpected alarm company") }
+    }
+    if alarms[0].require("work_item_id")? != first.require("id")? ||
+        alarms[1].require("work_item_id")? != second.require("id")? {
+        fail conflict("serial alarm links do not match the two tickets")
+    }
+    expected
+}
+
+priv fn competition_transaction(mut db: openmsp.postgres.Session,secret: str,who: Principal,op: Operation,q: Doc)
+    -> CompetitionReply needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Random,std.sys.Fs }
+    fails { Fault,openmsp.postgres.Error } {
+    openmsp.postgres.start(mut db,true)?
+    let company = record_command_scope(who,op,q)?
+    if op.route().writes() { fail conflict("expected a read") }
+    let identity = openmsp.postgres.query(mut db,
+        c"SELECT pg_catalog.pg_backend_pid()::text,pg_catalog.current_setting('transaction_read_only')",[],2,1)?
+    if identity.len() != 1 || identity[0][1] != "on" { fail conflict("expected a read-only transaction") }
+    let backend = std.num.parse_u64(identity[0][0]) ?? fail conflict("invalid database process")
+    let body = process_record_command(mut db,secret,company,who,op,q)?
+    openmsp.postgres.commit(mut db)?
+    .Read { backend,body }
+}
+
+priv fn timed_competition_read(session: std.sync.Mutex<openmsp.postgres.Session>,secret: str,job: CompetitionJob)
+    -> CompetitionWindow needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Random,std.sys.Fs } {
+    std.sync.Mutex.with<openmsp.postgres.Session,CompetitionWindow>(session,|mut db: openmsp.postgres.Session| {
+        let (who,op,q) = competition_request(job)
+        let started = std.perf.now_ns()
+        let answer = competition_transaction(mut db,secret,who,op,q) catch {
+            Fault { status,.. } => CompetitionReply.Refused(status)
+            openmsp.postgres.Error.Failed | openmsp.postgres.Error.Conflict | openmsp.postgres.Error.Uncertain => CompetitionReply.Refused(503)
+        }
+        CompetitionWindow { job,started,finished:std.perf.now_ns(),answer }
+    })
+}
+
+priv fn competition_reads(sessions: [std.sync.Mutex<openmsp.postgres.Session>],secret: str)
+    -> Vec<CompetitionWindow> needs { std.tasks.Tasks,openmsp.postgres.Pg,std.sys.Clock,std.sys.Random,std.sys.Fs } {
+    let jobs = CompetitionJob.values()
+    let windows: Vec<CompetitionWindow> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<CompetitionWindow,std.tasks.NoError>>()
+        for i in 0..sessions.len() {
+            let task: std.tasks.Task<CompetitionWindow,std.tasks.NoError> = fork {
+                timed_competition_read(sessions[i],secret,jobs[i])
+            }
+            tasks.push_linear(move task)
+        }
+        for task in move tasks { windows.push(std.tasks.Task.join_ok<CompetitionWindow>(move task)) }
+    }
+    windows
+}
+
+priv fn close_competition(move sessions: Vec<std.sync.Mutex<openmsp.postgres.Session>>)
+    needs { openmsp.postgres.Pg } fails { Fault } {
+    let failed = false
+    for session in move sessions {
+        let db = std.sync.Mutex.into_inner(move session)
+        if (try openmsp.postgres.close(move db)).is_err() { failed = true }
+    }
+    if failed { fail conflict("could not close all read sessions") }
+}
+
+// Env is confined to the coordinator. Each task borrows one different
+// session exclusively. Join before closing even on a timeout or refusal.
+priv fn competition_batch(stores: AlarmSessions) -> (Vec<CompetitionWindow>,u64,u64)
+    needs { std.tasks.Tasks,openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock }
+    fails { Fault,openmsp.postgres.Error } {
+    let sessions = Vec.new_linear<std.sync.Mutex<openmsp.postgres.Session>>()
+    defer close_competition(move sessions)?
+    for _ in CompetitionJob.values() {
+        let db = openmsp.postgres.connect(stores.config)?
+        sessions.push_linear(std.sync.Mutex.new<openmsp.postgres.Session>(move db))
+    }
+    let opened = std.perf.now_ns()
+    let windows = try {
+        with_timeout(std.time.seconds(12)) {
+            competition_reads(sessions.view_linear(),stores.local.secret)
+        }
+    } catch { std.tasks.Timeout {} => fail conflict("record reads timed out") }
+    // The deferred close runs after this sample and before the caller's final one.
+    (windows,opened,std.perf.now_ns())
+}
+
+priv fn competition_ns(start: u64,end: u64) -> u64 {
+    if end > start { end-start } else { 0 }
+}
+
+priv fn summarize_competition(expected: Vec<Doc>,windows: Vec<CompetitionWindow>,clock: CompetitionClock,unchanged: bool)
+    -> RecordCompetition {
+    let jobs = CompetitionJob.values()
+    let total_ns = competition_ns(clock.started,clock.finished)
+    let open_ns = competition_ns(clock.started,clock.opened)
+    let close_ns = competition_ns(clock.closing,clock.finished)
+    let timed = clock.started > 0 && open_ns > 0 && clock.opened < clock.closing && close_ns > 0
+    let valid = unchanged && timed && expected.len() == jobs.len() && windows.len() == jobs.len()
+    let report = RecordCompetition { total_ns,open_ns,close_ns,jobs:[],cross_company_overlap:false,unchanged,valid }
+    let backends: Vec<u64> = []
+    for i in 0..windows.len() {
+        let w = windows[i]
+        let elapsed_ns = competition_ns(w.started,w.finished)
+        let attributed = i < jobs.len() && w.job == jobs[i] && i < expected.len()
+        let (status,matched) = match w.answer {
+            .Refused(code) => (code,false)
+            .Read { backend,body } => {
+                if backend == 0 || backends.contains(backend) { report.valid = false }
+                backends.push(backend)
+                (200u64,attributed && body.ordered() == expected[i].ordered())
+            }
+        }
+        if !matched || elapsed_ns == 0 || w.started < clock.opened || w.finished > clock.closing { report.valid = false }
+        let offset_ns = competition_ns(clock.started,w.started)
+        report.jobs.push(CompetitionReading { job:w.job,offset_ns,elapsed_ns,matched,status })
+        for j in 0..i {
+            let prior = windows[j]
+            if (w.job == .WestFirst) != (prior.job == .WestFirst) &&
+                std.num.max(w.started,prior.started) < std.num.min(w.finished,prior.finished) {
+                report.cross_company_overlap = true
+            }
+        }
+    }
+    report
+}
+
+priv fn compare_record_competition(stores: AlarmSessions) -> RecordCompetition
+    needs { std.tasks.Tasks,openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let snapshot = inspect_store(s.path,s.secret,"")?.snapshot_id
+    let before = progress_records(stores)?
+    let expected = competition_oracle(s)?
+    let started = std.perf.now_ns()
+    let (windows,opened,closing) = competition_batch(stores)?
+    let clock = CompetitionClock { started,opened,closing,finished:std.perf.now_ns() }
+    let _ = inspect_store(s.path,s.secret,snapshot)?
+    summarize_competition(expected,windows,clock,progress_records(stores)? == before)
+}
+
+test "a concurrent read must match its own authorized company, ticket and complete reply" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/competition/source.db")?
+        let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+        for (uri,key) in [("sid:array","disk-a"),("sid:remote","remote"),("sid:array","disk-b")] {
+            let _ = test_owner(s,.IngestAlarm,disk_issue(uri,key))?
+        }
+        setup_record_shift(s)?
+        let snapshot = inspect_store(s.path,s.secret,"")?.snapshot_id
+        let expected = competition_oracle(s)?
+        let _ = inspect_store(s.path,s.secret,snapshot)?
+        let west = expected[1].child("work_item")
+        let jobs = CompetitionJob.values()
+        let windows: Vec<CompetitionWindow> = []
+        for i in 0..4 {
+            windows.push(CompetitionWindow { job:jobs[i],started:10+i,finished:20+i,
+                answer:.Read { backend:i+1,body:expected[i].clone() } })
+        }
+        let clock = CompetitionClock { started:2,opened:6,closing:26,finished:32 }
+        let good = summarize_competition(expected,windows,clock,true)
+        assert good.valid && good.total_ns == 30 && good.cross_company_overlap && good.jobs.len() == 4
+        assert good.open_ns == 4 && good.close_ns == 6
+        assert good.jobs[1].status == 200 && good.jobs[1].offset_ns == 9
+        assert good.jobs[1].elapsed_ns == 10 && good.jobs[1].matched
+        let encoded = std.json.encode(good)
+        assert encoded.starts_with(r#"{"total_ns":30,"open_ns":4,"close_ns":6,"jobs":["#)
+        assert encoded.contains(r#"{"job":"AcmeFirst","offset_ns":8,"elapsed_ns":10,"matched":true,"status":200}"#)
+        assert encoded.ends_with(r#"],"cross_company_overlap":true,"unchanged":true,"valid":true}"#)
+        assert !encoded.contains(west.require("id")?)
+        let tight = CompetitionClock { started:2,opened:10,closing:23,finished:32 }
+        assert summarize_competition(expected,windows,tight,true).valid
+        tight.opened += 1
+        assert !summarize_competition(expected,windows,tight,true).valid
+        tight.opened = 10
+        tight.closing -= 1
+        assert !summarize_competition(expected,windows,tight,true).valid
+        windows[1].answer = .Read { backend:2,body:expected[0].clone() }
+        assert !summarize_competition(expected,windows,clock,true).valid
+        let changed = expected[1].clone()
+        changed.put("consistency",field("jetstream_seq",0u64))
+        windows[1].answer = .Read { backend:2,body:changed }
+        assert !summarize_competition(expected,windows,clock,true).valid
+        windows[1].answer = .Refused(403)
+        let refused = summarize_competition(expected,windows,clock,true)
+        assert !refused.valid && refused.jobs[1].status == 403 && !refused.jobs[1].matched
+        check_refused_competition(refused)?
+    }
+}

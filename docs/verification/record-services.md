@@ -34,4 +34,6 @@ The [model](../../tests/state/record_service_transfer.blood) requires `Proved` o
 
 The [private Linux exercise](postgres-runner.md#exercise-the-private-database) uses a fresh transaction before the alarm seed. It stages the [verified source](../../adapters/database/postgres/transfer.blood), [restores both owners](../../adapters/database/postgres/readback.blood) and compares ordered records, lookups, journals and the eight answers. It redirects the private ticket only in memory. Closing the session rolls back the staged records and transfer header.
 
-The model uses simulated storage, one active company at setup, a fixed time and no saved replies or pending deliveries. It excludes SQL execution, concurrent changes and recovery across restart. The private exercise runs the service reads in memory on restored data. [Live PostgreSQL command coverage](../adr/0006-record-storage.md) remains limited to the alarm and delivery comparisons. This fixture supplies no service cutover or durability evidence.
+Before rollback, repeat both [ticket detail reads](record-work-detail.md) through the record adapter on the same transaction. The requester must see the public ticket and receive 404 for the hidden one. The other six reads run on the restored in-memory partitions.
+
+The model uses simulated storage, one active company at setup, a fixed time and no saved replies or pending deliveries. It excludes SQL execution, concurrent changes and recovery across restart. This fixture supplies no service cutover or durability evidence.

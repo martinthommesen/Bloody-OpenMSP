@@ -1,0 +1,179 @@
+namespace openmsp
+
+// Build the candidate from just the documents the production reader asks
+// for. The complete partition supplies an independent GetWorkItem control.
+priv fn projected_work_detail(mut t: Tx,source: Partition,q: Doc) -> Doc fails { Fault } {
+    let plan = authorize_command(t,q)?
+    let key = work_detail_key(t,q)?
+    let step = WorkDetailNeed.Ticket
+    loop {
+        match step {
+            .Ticket => {
+                if (try source.get("work_item",key)).ok() is .Some(row) { put_row(mut t.data,"work_item",key,row) }
+            }
+            .Display => {
+                let rows = source.select("work_item") { row => row.text("display_key") == key }
+                let count: Option<u64> = if rows.is_empty() { .None } else { .Some(rows.len()) }
+                install_work_member(mut t,key,count,rows)?
+            }
+            .Policy(id) => put_row(mut t.data,"sla_policy",id,source.get("sla_policy",id)?)
+            .Calendar(id) => put_row(mut t.data,"calendar",id,source.get("calendar",id)?)
+            .Complete => break
+        }
+        step = next_work_detail(t,key,step)?
+    }
+    execute_authorized(mut t,q,move plan)?
+}
+
+priv fn work_detail_snapshot(source: Tx,who: Principal) -> Tx {
+    let head = record_prefix(RecordPosition {
+        sequence:source.seq(),head:source.head(),first:source.data.first_hash()
+    })
+    Tx { who:who.clone(),op:.GetWorkItem,tenant:source.tenant.clone(),secret:source.secret.clone(),
+        now:source.now,directory:source.directory.clone(),data:Partition { archived:head } }
+}
+
+priv fn work_detail_source() -> Tx fails { Fault } {
+    let t = trial_tx()
+    monday(mut t)?
+    let hours = morning_schedule(mut t)?
+    let office = service_target(mut t,"Support",10800,hours.require("id")?)?.require("id")?
+    let input = parse(r#"{"name":"On hold","pause_on_states":["OPEN"],"target_rules":[{"resolution_target_secs":300}]}"#)?
+    let paused = commit_test(mut t,.UpsertSlaPolicy,input)?.child("sla_policy").require("id")?
+    let _ = service_ticket(mut t,office)?
+    let _ = choose_clock(mut t,"")?
+    let _ = service_ticket(mut t,office)?
+    let _ = service_ticket(mut t,paused)?
+    let _ = service_ticket(mut t,office)?
+    let _ = request_move(mut t,"INC-4","RESOLVED","Restored")?
+    let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Inspection","visibility":"TENANT_INTERNAL"}"#)?
+    let _ = commit_test(mut t,.CreateWorkItem,ticket)?
+    ticket.set("visibility","MSP_INTERNAL")
+    ticket.set("sla_policy_id",office)
+    let _ = commit_test(mut t,.CreateWorkItem,ticket)?
+    t.op = .GetWorkItem
+    t
+}
+
+test "one display ticket must match its company and index even when an access check preloaded a ticket" {
+    let source = work_detail_source()?
+    let t = work_detail_snapshot(source,source.who)
+    let row = work_by_ref(source,"INC-2")?
+    let other = work_by_ref(source,"INC-1")?
+    let foreign = row.clone()
+    foreign.set("tenant_id","west")
+    install_work_member(mut t,"INC-2",.None,[])?
+    assert (try install_work_member(mut t,"INC-2",.Some(0),[])) is .Err(e) && e.status == 409
+    assert (try install_work_member(mut t,"INC-2",.Some(1),[])) is .Err(e) && e.status == 409
+    assert (try install_work_member(mut t,"INC-2",.Some(2),[row.clone(),other.clone()])) is .Err(e) && e.status == 409
+    assert (try install_work_member(mut t,"INC-2",.Some(1),[other.clone()])) is .Err(e) && e.status == 409
+    assert (try install_work_member(mut t,"INC-2",.Some(1),[foreign])) is .Err(e) && e.status == 409
+    assert t.data.rows.is_empty()
+    put_row(mut t.data,"work_item",row.require("id")?,row)
+    let already = std.json.encode(t.data)
+    assert (try install_work_member(mut t,"INC-2",.None,[])) is .Err(e) && e.status == 409
+    let shifted = other.clone()
+    shifted.set("display_key","INC-2")
+    assert (try install_work_member(mut t,"INC-2",.Some(1),[shifted])) is .Err(e) && e.status == 409
+    let changed = row.clone()
+    changed.set("visibility","MSP_INTERNAL")
+    assert (try install_work_member(mut t,"INC-2",.Some(1),[changed])) is .Err(e) && e.status == 409
+    assert std.json.encode(t.data) == already
+    let reply = projected_work_detail(mut t,source.data,field("id_or_display_key"," INC-2 "))?
+    assert reply.child("work_item").ordered() == row.ordered() && t.data.rows.len() == 3
+    assert next_work_detail(t,row.require("id")?,.Ticket)? == .Policy(row.require("sla_policy_id")?)
+}
+
+test "missing tickets and stale or invalid work reads never return a partial reply" {
+    let source = work_detail_source()?
+    let before = std.json.encode(source.data)
+    let input = field("id_or_display_key","INC-2")
+    let stale = input.clone()
+    stale.put("consistency",field("min_jetstream_seq",source.seq()+1))
+    for q in [Doc {},field("id_or_display_key","  "),field("id_or_display_key","absent"),stale] {
+        let t = work_detail_snapshot(source,source.who)
+        let full = source.clone()
+        let .Err(expected) = try execute(mut full,q) else { fail conflict("invalid work input accepted") }
+        let actual = try projected_work_detail(mut t,source.data,q)
+        assert actual is .Err(e) && std.json.encode(e) == std.json.encode(expected)
+        assert t.data.rows.is_empty() && t.data.journal.is_empty() && t.data.receipts.is_empty()
+        assert std.json.encode(full.data) == before
+    }
+    let copy = work_detail_snapshot(source,source.who)
+    copy.op = .ListWorkItems
+    assert (try work_detail_key(copy,input)) is .Err(e) && e.status == 400
+    let retry = work_detail_snapshot(source,source.who)
+    let actual = projected_work_detail(mut retry,source.data,input)?
+    let full = source.clone()
+    assert actual.ordered() == execute(mut full,input)?.ordered() && std.json.encode(source.data) == before
+}
+
+// The service fixture is deliberately uncommitted. Read its public and
+// private tickets inside the same transaction, then let the caller roll back.
+priv fn compare_staged_work_detail(mut db: openmsp.postgres.Session,sample: ServiceSource)
+    needs { openmsp.postgres.Pg,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    let count = 0u64
+    for read in sample.reads {
+        if read.op != .GetWorkItem { continue }
+        let matched = try {
+            let actual = process_record_command(mut db,sample.original.secret,"acme",read.who,read.op,read.input)?
+            same_service_answer(read,.Ok(actual))
+        } catch {
+            Fault { status,code,message } => same_service_answer(read,.Err(Fault { status,code,message }))
+            _ => ?
+        }
+        if !matched { fail conflict("staged ticket differs from its local response") }
+        count += 1
+    }
+    if count != 2 { fail conflict("expected two staged ticket checks") }
+}
+
+priv fn paired_work_detail(stores: AlarmSessions,who: Principal,q: Doc,status: u64) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Clock,std.sys.Env,std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let local = stores.local
+    let expected = try run_command(local.path,local.secret,who,.GetWorkItem,q)
+    let stored = try run_record_command(stores.config,local.secret,who,.GetWorkItem,q)
+    match expected {
+        .Ok(reply) => {
+            let .Ok(actual) = stored else { fail conflict("record detail refused an authorized local read") }
+            assert status == 200 && actual.ordered() == reply.ordered() && !reply.has("audit_seal")
+            reply.clone()
+        }
+        .Err(error) => {
+            assert error.status == status && stored is .Err(actual) && std.json.encode(actual) == std.json.encode(error)
+            Doc {}
+        }
+    }
+}
+
+priv fn compare_record_work_detail(stores: AlarmSessions,work: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Clock,std.sys.Env,std.sys.Fs,std.test.Asserts } fails { Fault } {
+    let provider = assigned_responder()
+    let requester = stores.local.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let q = field("tenant_id","acme")
+    q.set("id_or_display_key",work)
+    let found = paired_work_detail(stores,provider,q,200)?
+    let ticket = found.read<Doc>("work_item")?
+    assert ticket.require("id")? == work && ticket.text("visibility") == "MSP_INTERNAL"
+    let _ = paired_work_detail(stores,requester,q,404)?
+    q.set("id_or_display_key",ticket.require("display_key")?)
+    assert paired_work_detail(stores,provider,q,200)?.ordered() == found.ordered()
+    let _ = paired_work_detail(stores,requester,q,404)?
+    let _ = paired_work_detail(stores,assigned_responder("unassigned"),q,403)?
+    let invalid = q.clone()
+    invalid.put("consistency",field("expected_store_epoch_id","another epoch"))
+    let _ = paired_work_detail(stores,provider,invalid,409)?
+    let invalid_zone = q.clone()
+    invalid_zone.set("iana_timezone"," ")
+    let _ = paired_work_detail(stores,provider,invalid_zone,400)?
+    let _ = paired_work_detail(stores,provider,field("tenant_id","acme"),400)?
+    q.set("id_or_display_key","missing")
+    let _ = paired_work_detail(stores,provider,q,404)?
+    q.set("tenant_id","west")
+    q.set("id_or_display_key","INC-1")
+    let west = paired_work_detail(stores,west_responder(),q,200)?.read<Doc>("work_item")?
+    assert west.text("tenant_id") == "west" && west.require("id")? != work
+    q.set("id_or_display_key",west.require("id")?)
+    assert paired_work_detail(stores,west_responder(),q,200)?.child("work_item").ordered() == west.ordered()
+    let _ = paired_work_detail(stores,requester,q,403)?
+}

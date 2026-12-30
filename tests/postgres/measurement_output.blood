@@ -1,0 +1,114 @@
+namespace openmsp
+
+@derive(std.Json)
+priv struct RecordExercise {
+    priv paired: RecordMeasurements
+    priv competition: RecordCompetition
+}
+
+// Encode only the aggregates. An interruption must propagate with its
+// original cause without including error text in the measurements.
+priv enum CompetitionOutcome {
+    Completed(RecordCompetition)
+    Interrupted(Fault)
+    Database(openmsp.postgres.Error)
+}
+
+@derive(std.Json)
+priv struct CompletedPairs {
+    priv paired: RecordMeasurements
+}
+
+// A failed diagnostic write must not hide the original error.
+priv fn retain_completed_pairs(move paired: RecordMeasurements) needs { std.sys.Stdio } {
+    let prior = CompletedPairs { paired }
+    let _ = output("OPENMSP_COMPETITION_FAILURE=${std.json.encode(prior)}")
+}
+
+priv fn report_measured_competition(move paired: RecordMeasurements,move outcome: CompetitionOutcome)
+    needs { std.sys.Stdio } fails { Fault,openmsp.postgres.Error } {
+    if !paired.valid || paired.trials.len() != RECORD_SLOTS*RecordWorkload.values().len() {
+        fail conflict("expected complete paired measurements")
+    }
+    let competition = match outcome {
+        .Completed(batch) => batch
+        .Interrupted(error) => { retain_completed_pairs(move paired); fail error }
+        .Database(error) => { retain_completed_pairs(move paired); fail error }
+    }
+    let jobs = CompetitionJob.values().len()
+    if competition.jobs.len() > jobs {
+        retain_completed_pairs(move paired)
+        fail conflict("too many competition measurements")
+    }
+    let report = RecordExercise { paired,competition }
+    if !report.competition.valid || report.competition.jobs.len() != jobs {
+        let _ = output("OPENMSP_COMPETITION_FAILURE=${std.json.encode(report)}")
+        fail conflict("invalid competition measurements")
+    }
+    if output("OPENMSP_MEASURE=${std.json.encode(report)}") != 0 { fail conflict("cannot write measurements") }
+}
+
+priv fn completed_measurement_pairs() -> RecordMeasurements {
+    let trials: Vec<RecordPair> = []
+    for work in RecordWorkload.values() {
+        for trial in 0..RECORD_SLOTS {
+            let status = if work == .CompleteDeliveryRefused { 404u64 } else { 0u64 }
+            let reading = RecordReading { elapsed_us:10+trials.len(),clock_valid:true,fault_status:status,expected:true }
+            trials.push(RecordPair { workload:work,trial,record_first:records_first(trial),v25:reading,record:reading,matched:true })
+        }
+    }
+    summarize_record_trials(move trials,true)
+}
+
+priv fn check_refused_competition(refused: RecordCompetition) needs { std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let paired = completed_measurement_pairs()
+    assert paired.valid && paired.trials.len() == 49
+    provide { std.sys.Stdio.Capture } {
+        let failed = try {
+            report_measured_competition(paired.clone(),.Completed(refused.clone()))?
+            false
+        } catch {
+            Fault { status, .. } => status == 409
+            _ => ?
+        }
+        assert failed && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        let line = std.sys.Stdio.Capture.stdout_text() ?? fail invalid("missing competition evidence")
+        assert line.split("\n").len() == 2 && line.ends_with("\n") && !line.contains("OPENMSP_MEASURE=")
+        let json = line.strip_prefix("OPENMSP_COMPETITION_FAILURE=") ?? fail invalid("missing failure marker")
+        let report = parse(json.trim())?
+        assert report.fields.len() == 2 && report.child("paired").ordered() == parse(std.json.encode(paired))?.ordered()
+        let batch = report.child("competition")
+        assert batch.ordered() == parse(std.json.encode(refused))?.ordered()
+        let jobs = batch.items("jobs")
+        assert jobs.len() == 4 && jobs[1].text("job") == "WestFirst"
+        assert jobs[1].num("status") == 403 && !jobs[1].read<bool>("matched")?
+    }
+}
+
+test "an interrupted competition retains all paired times and propagates the original fault without its text" {
+    let paired = completed_measurement_pairs()
+    let issue = invalid("private setup detail")
+    provide { std.sys.Stdio.Capture } {
+        let failed = try {
+            report_measured_competition(paired.clone(),.Interrupted(issue.clone()))?
+            false
+        } catch {
+            Fault { status,code,message } => status == issue.status && code == issue.code && message == issue.message
+            _ => ?
+        }
+        assert failed && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        let line = std.sys.Stdio.Capture.stdout_text()?
+        assert line == "OPENMSP_COMPETITION_FAILURE={\"paired\":${std.json.encode(paired)}}\n"
+        assert !line.contains("private setup detail") && !line.contains("OPENMSP_MEASURE=")
+    }
+    provide { std.sys.Stdio.Full } {
+        let preserved = try {
+            report_measured_competition(move paired,.Database(.Uncertain))?
+            false
+        } catch {
+            openmsp.postgres.Error.Uncertain => true
+            _ => ?
+        }
+        assert preserved
+    }
+}

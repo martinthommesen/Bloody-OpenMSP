@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv struct NoteRecoveryModel {
+    priv prior: Tx
+    priv reply: Doc
+    priv snapshot: str
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum NoteRecovery { Stored, Checked, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NoteImage { Exact, RowOrder, Body, Link, ReceiptOrder, Missing, Fingerprint, Reply }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum NoteRecoveryAction { Inspect(NoteImage), Replay, Conflict, Expired, Close }
+
+// Start from a real encrypted fixture. Apply the command to its decoded
+// partition as well, preserving append order rather than v25 page order.
+priv fn offline_note_recovery() -> NoteRecoveryModel needs { std.test.Asserts } fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(120)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/recovery/notes.db")?
+        let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+        setup_record_shift(s)?
+        std.sim.ClockCtrl.advance(2000000000)
+        let prior = west_note_context(s)?
+        let q = recovery_note_input("west","INC-1")
+        let reply = run_command(s.path,s.secret,prior.who,.AppendTimelineEntry,q)?
+        let t = prior.clone()
+        assert commit_test(mut t,.AppendTimelineEntry,q)?.ordered() == reply.ordered()
+        check_restored_partition(t,worker_checkpoint(t)?)?
+        NoteRecoveryModel { prior,reply,snapshot:std.json.encode(t.data) }
+    }
+}
+
+priv fn perturb_note_image(mut data: Partition,image: NoteImage,prior: Tx,q: Doc) fails { Fault } {
+    let identity = request_identity(prior,q,"")? ?? fail missing("note key")
+    match image {
+        .Exact => {}
+        .RowOrder => {
+            let first = data.rows.keys().get(0) ?? fail missing("first row")
+            let row = data.rows.remove(first) ?? fail missing("current row")
+            data.rows.insert(first,row)
+        }
+        .Body => {
+            let id = prior.id("timeline")
+            let row = data.get("timeline",id)?
+            row.set("body_tokenized_md","different")
+            put_row(mut data,"timeline",id,row)
+        }
+        .Link => {
+            if data.journal.len() <= prior.seq() { fail missing("note audit") }
+            data.journal[prior.seq()].change.previous_hash = ""
+        }
+        .ReceiptOrder => {
+            let first = prior.data.receipts.keys().get(0) ?? fail missing("earlier key")
+            let earlier = data.receipts.remove(first) ?? fail missing("earlier receipt")
+            data.receipts.insert(first,earlier)
+        }
+        .Missing => { let _ = data.receipts.remove(identity.key) ?? fail missing("note receipt") }
+        .Fingerprint | .Reply => {
+            let receipt = data.receipts.get(identity.key) ?? fail missing("note receipt")
+            if image == .Fingerprint { receipt.fingerprint = digest("different request") }
+            else { receipt.result.remove("audit_seal") }
+            data.receipts.insert(identity.key.clone(),receipt)
+        }
+    }
+}
+
+priv fn recover_note_step(m: NoteRecoveryModel,a: NoteRecoveryAction) -> NoteRecovery fails { Fault } {
+    let t = m.prior.clone()
+    t.data = std.json.decode<Partition>(m.snapshot) ?? return .Broken
+    let q = recovery_note_input("west","INC-1")
+    if a is .Inspect(image) {
+        perturb_note_image(mut t.data,image,m.prior,q)?
+        let before = std.json.encode(t.data)
+        let accepted = matches_recovered_note(m.prior,q,m.reply,t.data)?
+        if accepted != (image == .Exact) || before != std.json.encode(t.data) { return .Broken }
+        return if accepted { NoteRecovery.Checked } else { NoteRecovery.Stored }
+    }
+    t.now = 1800000299
+    match a {
+        .Replay => {
+            if commit_test(mut t,.AppendTimelineEntry,q)?.ordered() != m.reply.ordered() { return .Broken }
+        }
+        .Conflict => {
+            if !refused_command(mut t,.AppendTimelineEntry,changed_record_note(q),409) { return .Broken }
+        }
+        .Expired => {
+            t.now += 1
+            if !refused_command(mut t,.AppendTimelineEntry,q,403) { return .Broken }
+        }
+        .Close => {}
+        .Inspect(_) => return .Broken
+    }
+    if std.json.encode(t.data) != m.snapshot { return .Broken }
+    .Stored
+}
+
+impl verify.Named<NoteRecoveryAction> for NoteRecoveryModel {
+    fn action_name(_m: Self,a: NoteRecoveryAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<NoteRecovery,NoteRecoveryAction> for NoteRecoveryModel {
+    fn init(_m: Self,mut out: Vec<NoteRecovery>) { out.push(.Stored) }
+    fn actions(_m: Self,s: NoteRecovery,mut out: Vec<NoteRecoveryAction>) {
+        if s == .Stored {
+            for image in NoteImage.values() { out.push(.Inspect(image)) }
+        } else {
+            out.push(.Replay)
+            out.push(.Conflict)
+            out.push(.Expired)
+            out.push(.Close)
+        }
+    }
+    fn step(m: Self,_s: NoteRecovery,a: NoteRecoveryAction) -> Option<NoteRecovery> {
+        .Some(recover_note_step(m,a) ?? NoteRecovery.Broken)
+    }
+    fn check(_m: Self,s: NoteRecovery,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("note recovery",.Custom("incorrect note or retry"))) }
+    }
+}
+
+test "model: a recovered note needs the original row, chain, receipt and current authority" {
+    let spec = verify.spec<NoteRecoveryModel,NoteRecovery,NoteRecoveryAction>(offline_note_recovery()?)
+    let run = spec.try_explore(.{ name:"note recovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 12
+}

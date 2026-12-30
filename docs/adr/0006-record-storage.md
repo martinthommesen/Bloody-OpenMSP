@@ -1,4 +1,4 @@
-# Compare an indexed alarm transaction with the local store
+# Compare indexed command transactions with the local store
 
 A responder can list a page of alarms for one incident, inspect one alarm and acknowledge it. The acknowledgement may need a journal entry, one notification per active hub and a saved reply. If the response is lost, a retry must respect the responder's current access and must never queue those notifications twice.
 
@@ -25,6 +25,12 @@ Compare replies and read back committed records from both stores.
 5. Return a result only after a confirmed commit. A failed statement closes the transaction to further work. If the commit outcome is uncertain, reconnect and reconcile using the original request and key. Never assume that a disconnected server rolled back.
 
 The company checkpoint preserves journal order. It also serializes writers for a hot company. [Two-session checks](../verification/progress.md) distinguish that contention from an unrelated company's lock. They cannot establish throughput or fairness.
+
+The same [transaction boundary](../verification/record-commands.md) serves ticket, asset and topology detail reads. A [bounded selection](../verification/record-detail-index.md) preserves source order for display keys, grants and facts. Candidate rows alone cannot establish visibility or current state. The application and domain handlers make those decisions. An oversized bucket stops the transfer before commit, since dropping a late grant or retirement could change the answer.
+
+The [note transaction](../verification/record-note.md) resolves one visible ticket, applies the audience policy and looks up just the distinct candidate email hashes. The saved result, note and journal position commit together. Recheck access to the original ticket on a retry. The [recovery exercise](../verification/record-note-recovery.md) reads the same note after restart and logical restore.
+
+Use a fresh disposable cluster for `record-qualification/5`. The email-hash selection changes the record schema. Keep any prior fixture intact and import from the verified source again. The comparison does not modify the v25 store format.
 
 The [worker comparison](../verification/record-deliveries.md) uses `ClaimDelivery` and `CompleteDelivery` with active TMF642 hubs and at most 16 pending or sending jobs. Check the [alarm and delivery byte limits](../verification/record-capacity.md#which-fixtures-qualify) even when the queue is empty. Keep that small ordered queue in the encrypted checkpoint. Refuse a seventeenth job before commit. A claim has no saved reply. A worker must never send on an unconfirmed claim. The test [commits the first claim](../verification/record-lease-recovery.md) and checks the lease after restart. It rolls back the later worker changes in PostgreSQL. It does not contact a receiver.
 

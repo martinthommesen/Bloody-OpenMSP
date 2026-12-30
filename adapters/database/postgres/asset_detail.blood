@@ -1,0 +1,101 @@
+namespace openmsp
+
+// A viewer needs the named site and their grants before the asset. Staff
+// follow a placement through current parent IDs, never its saved labels.
+priv enum AssetDetailRead { Site(str), Asset(str,AssetScope), Space(str,str,u64), Done }
+
+priv fn asset_grant_key(p: Principal) -> str {
+    encode_parts([p.actor.clone(),p.role.label()])
+}
+
+priv fn stage_asset_grants(mut t: Tx,site_id: str,rows: Vec<Doc>) -> Vec<str> fails { Fault } {
+    let site = t.get("site",site_id)?
+    let ids = Set.new<str>()
+    for row in rows {
+        check_detail_position("site_grant",ids.len())?
+        let id = service_id_field(row,"id") ?? fail conflict("invalid site grant ID")
+        if row.text("tenant_id") != t.tenant || !subject_grant(t.who,row) ||
+            t.data.has("site_grant",id) || !ids.insert(id) {
+            fail conflict("inconsistent site grant selection")
+        }
+    }
+
+    // Preserve selection order. Only the domain decides whether a grant
+    // is live and whether it needs a well-formed, current issuing grant.
+    let parents: Vec<str> = []
+    for row in rows {
+        put_row(mut t.data,"site_grant",row.text("id"),row)
+        if !grant_matches(row,site) || !row.has("parent_grant_id") { continue }
+        let parent = row.require("parent_grant_id") ?? continue
+        if ids.insert(parent.clone()) { parents.push(parent) }
+    }
+    parents
+}
+
+priv fn load_asset_site(mut db: openmsp.postgres.Session,mut t: Tx,id: str)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    load_document(mut db,t.secret,t.tenant,mut t.data,"site",id)?
+    if !t.data.has("site",id) { return }
+    let key = detail_selection("site_grant",asset_grant_key(t.who))
+    let index = record_location(t.secret,t.tenant,RecordKey { family:"selection",id:key.clone() })
+    let count = member_count(mut db,t.secret,t.tenant,index)? ?? 0
+    if count == 0 { return }
+    check_detail_position("site_grant",count-1)?
+    let rows = read_members(mut db,t.secret,t.tenant,index,"site_grant",0,count)?
+    for parent in stage_asset_grants(mut t,id,rows)? {
+        load_document(mut db,t.secret,t.tenant,mut t.data,"site_grant",parent)?
+        if t.data.lookup("site_grant",parent) is .Some(row) && subject_grant(t.who,row) {
+            fail conflict("parent missing from the subject's grant selection")
+        }
+    }
+}
+
+// Done stops prefetch only. The caller always runs get_asset to authorize
+// the exact projection or return its original failure, in command order.
+priv fn asset_detail_body(t: Tx,q: Doc) -> AssetDetailRead {
+    let scope = asset_scope(t,q) ?? return .Done
+    let id = q.require("asset_id") ?? return .Done
+    .Asset(id,scope)
+}
+
+priv fn first_asset_detail(t: Tx,q: Doc) -> AssetDetailRead fails { Fault } {
+    if t.op != .GetAsset { fail invalid("expected a single asset detail request") }
+    if site_staff(t) { return asset_detail_body(t,q) }
+    let id = q.require("site_id") ?? return .Done
+    .Site(id)
+}
+
+priv fn next_asset_detail(t: Tx,q: Doc,step: AssetDetailRead) -> AssetDetailRead {
+    match step {
+        .Site(_) => asset_detail_body(t,q)
+        .Asset(id,scope) => {
+            if scope is .Site(_) { return .Done }
+            let row = asset_record(t,id,scope) ?? return .Done
+            let room = row.require("space_id") ?? return .Done
+            let site = row.require("site_id") ?? return .Done
+            .Space(room,site,1)
+        }
+        .Space(id,site,depth) => {
+            if depth >= SPACE_DEPTH_LIMIT { return .Done }
+            let room = space_record(t,site,id) ?? return .Done
+            let parent = room.require("parent_space_id") ?? return .Done
+            if t.data.has("site_space",parent) { return .Done }
+            .Space(parent,site.clone(),depth+1)
+        }
+        .Done => .Done
+    }
+}
+
+priv fn load_asset_detail(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let step = first_asset_detail(t,q)?
+    loop {
+        match step {
+            .Site(id) => load_asset_site(mut db,mut t,id)?
+            .Asset(id,_) => load_document(mut db,t.secret,t.tenant,mut t.data,"asset",id)?
+            .Space(id,_,_) => load_document(mut db,t.secret,t.tenant,mut t.data,"site_space",id)?
+            .Done => return
+        }
+        step = next_asset_detail(t,q,step)
+    }
+}

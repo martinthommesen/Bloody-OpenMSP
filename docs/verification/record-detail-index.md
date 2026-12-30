@@ -1,0 +1,34 @@
+# Check detail selections after a PostgreSQL transfer
+
+Use a fresh, empty [qualification schema](../../adapters/database/postgres/schema.sql) and a verified synthetic v25 source. Keep earlier databases intact. The membership constraint accepts the following five detail families in addition to alarms and subscriptions. It leaves the application role, row policies and update privileges unchanged.
+
+## Compare candidates with the source
+
+Run these checks from the checkout root with the [pinned toolchain](../toolchain.md).
+
+```sh
+blood test tests/postgres/detail_index.blood --engine native
+blood test tests/state/record_detail_index.blood --engine native
+```
+
+The [index](../../adapters/database/postgres/detail_index.blood) groups rows within one owner. Each selection uses an encoded pair of family and key. Alarm filters use three fields and the hub list uses a fixed name. The database sees an opaque selection ID, the member family and the position. It can observe group sizes.
+
+| Family | Key | Limit per owner and key |
+| --- | --- | --- |
+| `subject` | Tenant-specific email hash | One profile. A missing email hash creates no selection. Refuse malformed or repeated hashes and an erased profile that still carries one. |
+| `work_item` | Exact display key | One ticket. Reject a duplicate even if the source lookup points to the last ticket. |
+| `node` | Digest of `sid_uri` | 500 stored nodes |
+| `assertion` | Digest of `subject_uri` for rows without a predicate | 500 facts, including future and retirement records |
+| `site_grant` | Encoded pair of subject and role | 64 grants, including company-wide, expired and revoked grants |
+
+Keep the [v25 lookup rules](../../kernel/indexed_reads.blood). Resolve an exact work ID before looking up its display key. Preserve source order within each subject family and check the requested identity during projection. A digest only selects candidates. Apply [current authority](../../domains/sites/authority.blood) to grants, including the parent of a delegated grant. Membership alone grants no access.
+
+## Verify and recover
+
+Run the [private database comparison](postgres-runner.md#exercise-the-private-database) to exercise [import](../../adapters/database/postgres/bootstrap.blood) and [readback](record-order.md). Import seals a count for each populated detail selection and binds every position to its owner, selection and row. A key with no candidates has no detail selection. The [hub count](record-members.md) remains mandatory even when zero.
+
+The [verifier](../../adapters/database/postgres/verify_members.blood) derives the selections again from the restored rows. Require exact physical totals, authenticated counts and complete documents in source order. On a missing, substituted or surplus member, an invalid key or a list over its limit, abandon the transaction. Correct the synthetic source or use a fresh target and repeat the complete transfer. Never truncate a selection to qualify it.
+
+The [model](../../tests/state/record_detail_index.blood) requires a nonempty exhaustive `Proved` result over 40 states and 320 transitions. Each of the five families starts with one candidate and an unrelated row. Every state can retry with one candidate, a repeated or different key, a missing, blank, padded or non-text field, or a foreign owner. The production grouping must preserve the exact ordinals on success, reject invalid or ambiguous input and leave the partition unchanged.
+
+The [native scenarios](../../tests/postgres/detail_index.blood) check each family limit and the next candidate, a corrected retry, reversed facts, excluded edges and two roles for one subject. The finite model excludes SQL execution, concurrent writes, larger histories and authorization decisions. These checks establish no production capacity or timing bound.

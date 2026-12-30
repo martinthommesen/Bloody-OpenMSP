@@ -1,0 +1,129 @@
+namespace openmsp
+
+priv struct RecordAssetModel {
+    priv snapshot: Tx
+    priv sample: RecordAssetFixture
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssetDetailScenario {
+    Current, Revoked, Expired, Suspended, MissingParent, MissingRoom, Retired, Cycle, DifferentSite, Deepest, TooDeep
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssetDetailCase {
+    priv staff: bool
+    priv scenario: AssetDetailScenario = .Current
+}
+
+// Corrupt and extreme layouts exist only on the private model copy. The
+// command must resolve the current chain before it can describe a space.
+priv fn asset_layout_trial(mut t: Tx,f: RecordAssetFixture,a: AssetDetailScenario) fails { Fault } {
+    let root = t.get("site_space",f.root)?
+    match a {
+        .Current => {}
+        .Revoked => { let _ = site_revoke(mut t,f.parent)? }
+        .Expired => t.now += 3600
+        .Suspended => {
+            let id = f.mounted.require("site_id")?
+            let row = t.get("site",id)?
+            row.set("status","SUSPENDED")
+            put_row(mut t.data,"site",id,row)
+        }
+        .MissingParent => drop_row(mut t.data,"site_grant",f.parent)
+        .MissingRoom => drop_row(mut t.data,"site_space",f.root)
+        .Retired => {
+            root.set("status","RETIRED")
+            put_row(mut t.data,"site_space",f.root,root)
+        }
+        .Cycle => {
+            root.set("parent_space_id",f.mounted.require("space_id")?)
+            put_row(mut t.data,"site_space",f.root,root)
+        }
+        .DifferentSite => {
+            root.set("site_id",f.elsewhere)
+            put_row(mut t.data,"site_space",f.root,root)
+        }
+        .Deepest | .TooDeep => {
+            let depth = if a == .Deepest { 16u64 } else { 17u64 }
+            let row = root.clone()
+            for n in 2..depth {
+                let id = "ancestor/$n"
+                row.set("parent_space_id"," $id ")
+                put_row(mut t.data,"site_space",row.require("id")?,row)
+                row = root.clone()
+                row.set("id",id)
+            }
+            put_row(mut t.data,"site_space",row.require("id")?,row)
+        }
+    }
+}
+
+priv fn expected_asset_status(s: AssetDetailCase) -> u64 {
+    if s.staff {
+        return match s.scenario {
+            .MissingRoom | .DifferentSite => 403
+            .Retired | .Cycle | .TooDeep => 409
+            _ => 200
+        }
+    }
+    match s.scenario {
+        .Revoked | .Expired | .Suspended => 403
+        .MissingParent => 404
+        _ => 200
+    }
+}
+
+priv fn asset_detail_agrees(m: RecordAssetModel,s: AssetDetailCase) -> bool fails { Fault } {
+    let t = m.snapshot.clone()
+    asset_layout_trial(mut t,m.sample,s.scenario)?
+    if !s.staff { t.who = site_principal("viewer") }
+    let q = asset_selector(m.sample.mounted)?
+    let control = t.clone()
+    let answer = try commit_test(mut control,.GetAsset,q)
+    if !same_alarm_partition(control.data,t.data,true) || !same_alarm_partition(control.directory,t.directory,true) {
+        return false
+    }
+    let expected = expected_asset_status(s)
+    match answer {
+        .Err(issue) => { if issue.status != expected { return false } }
+        .Ok(reply) => {
+            if expected != 200 || reply.has("current_space_path") != s.staff { return false }
+            if !s.staff && reply.child("asset").has("purchase_id") { return false }
+            if s.staff && s.scenario == .Deepest && reply.items("current_space_path").len() != 16 { return false }
+        }
+    }
+    let read = ServiceRead { who:t.who.clone(),op:.GetAsset,input:q.clone(),answer }
+    same_service_answer(read,projected_asset_answer(t,t.who,q)?)
+}
+
+impl verify.Named<AssetDetailScenario> for RecordAssetModel {
+    fn action_name(_m: Self,a: AssetDetailScenario) -> str { std.text.show(a) }
+}
+
+impl verify.Model<AssetDetailCase,AssetDetailScenario> for RecordAssetModel {
+    fn init(_m: Self,mut out: Vec<AssetDetailCase>) {
+        for staff in [false,true] { out.push(AssetDetailCase { staff }) }
+    }
+    fn actions(_m: Self,_s: AssetDetailCase,mut out: Vec<AssetDetailScenario>) {
+        for choice in AssetDetailScenario.values() { out.push(choice) }
+    }
+    fn step(_m: Self,s: AssetDetailCase,a: AssetDetailScenario) -> Option<AssetDetailCase> {
+        .Some(AssetDetailCase { staff:s.staff,scenario:a })
+    }
+    fn check(m: Self,s: AssetDetailCase,mut errors: Vec<verify.FailureId>) {
+        if !(asset_detail_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("asset detail projection",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: staff locations and delegated asset summaries survive bounded record reads" {
+    let t = trial_tx()
+    let sample = record_asset_fixture(mut t)?
+    let model = RecordAssetModel { snapshot:t,sample }
+    let spec = verify.spec<RecordAssetModel,AssetDetailCase,AssetDetailScenario>(model)
+    let run = spec.try_explore(.{ name:"asset detail projection",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 22 && run.space.generated_edges() == 242
+}

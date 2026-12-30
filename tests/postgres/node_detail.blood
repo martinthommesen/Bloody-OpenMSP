@@ -1,0 +1,193 @@
+namespace openmsp
+
+// Reconstruct just the two ordered pages from the source ordinals used
+// at readback. The live test below obtains them through the SQL adapter.
+priv fn selected_node_read(t: Tx,q: Doc) -> Doc fails { Fault } {
+    let tenant = record_command_scope(t.who,.GetNode,q)?
+    if tenant != t.tenant { fail denied() }
+    let selected = Tx { who:t.who.clone(),tenant,secret:t.secret.clone(),now:t.now,op:.GetNode,directory:t.directory.clone() }
+    selected.data.archived = JournalPrefix { count:t.seq(),first:t.data.first_hash(),head:t.head() }
+    let plan = authorize_command(selected,q)?
+    let id = q.require("sid_uri")?
+    if t.data.has("alias",id) { put_row(mut selected.data,"alias",id,t.get("alias",id)?) }
+    let bucket = digest(canonical(selected,id))
+    let groups = expected_record_members(t.tenant,t.data)?
+    let rows = t.data.rows.values_view()
+    for family in ["node","assertion"] {
+        let ordinals = groups.get(detail_selection(family,bucket)) ?? continue
+        let _ = node_detail_length(.Some(ordinals.len()))?
+        let page: Vec<Doc> = []
+        for ordinal in ordinals {
+            if ordinal >= rows.len() { fail conflict("missing subject member") }
+            page.push(rows[ordinal].clone())
+        }
+        stage_node_members(mut selected.data,family,bucket,page)?
+    }
+    let before = std.json.encode(selected.data)
+    let directory = std.json.encode(selected.directory)
+    let result = try execute_authorized(mut selected,q,move plan)
+    if before != std.json.encode(selected.data) || directory != std.json.encode(selected.directory) {
+        fail conflict("node read changed stored data")
+    }
+    result?
+}
+
+priv fn record_node_source(path: str) -> (Server,Vec<ServiceRead>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let _ = order_offer(s,false)?
+    let id = submit_lines(s,[ordered_line("initial","ADD",RECORD_SERVICE)])?
+    assert claim_saved(s,id)?.text("action") == "progress"
+    let alias = field("alias_uri","~room/π")
+    alias.set("canonical_sid_uri",RECORD_SERVICE)
+    let _ = test_owner(s,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[alias]))?
+    // The first observation exceeds the inline envelope limit. The
+    // second one has the same effective time and must win in source order.
+    let earlier = evidence_node(RECORD_SERVICE,"CUSTOMER_FACING_SERVICE")
+    earlier.set("attributes_json",field("display_name",std.text.repeat("a",13000)).ordered())
+    let service = evidence_node(RECORD_SERVICE,"CUSTOMER_FACING_SERVICE")
+    service.set("attributes_json",field("display_name","Cooler").ordered())
+    let unit = evidence_node(RECORD_RESOURCE,"RESOURCE")
+    let edge = evidence_edge(service,"REALIZED_BY",unit)
+    let batch = field<Vec<Doc>>("assertions",[earlier,unit,edge,service])
+    assert test_owner(s,.IngestAssertions,batch)?.num("accepted_count") == 4
+    let staff = Principal { tenant:"acme",role:.Operator,actor:"operator" }
+    let client = Principal { tenant:"acme",role:.Client,actor:"manager" }
+    let requester = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let foreign = Principal { tenant:"west",role:.Operator,actor:"operator" }
+    let lookup = field("sid_uri",RECORD_SERVICE)
+    let direct = observed_service(s,staff,.GetNode,lookup)
+    let .Ok(reply) = direct.answer else { fail missing("managed service") }
+    let node = reply.read<Doc>("node")?
+    assert node.text("display_name") == "Cooler" && node.text("sid_uri") == RECORD_SERVICE
+    assert !node.require("operation_id")?.is_empty() && node.text("tenant_id") == "acme"
+    let through_alias = observed_service(s,client,.GetNode,field("sid_uri","  ~room/π "))
+    assert same_service_answer(direct,through_alias.answer)
+    let resource = observed_service(s,staff,.GetNode,field("sid_uri",RECORD_RESOURCE))
+    assert resource.answer is .Ok(r) && r.child("node").text("sid_uri") == RECORD_RESOURCE
+    let absent = observed_service(s,staff,.GetNode,field("sid_uri","sid:missing"))
+    let malformed = observed_service(s,staff,.GetNode,Doc {})
+    let refused = observed_service(s,requester,.GetNode,lookup)
+    let wrong_owner = observed_service(s,foreign,.GetNode,lookup)
+    let ahead = lookup.clone()
+    ahead.put("consistency",field("min_jetstream_seq",reply.child("consistency").read<u64>("jetstream_seq")?+1))
+    let stale = observed_service(s,staff,.GetNode,ahead)
+    assert absent.answer is .Err(e) && e.status == 404
+    assert malformed.answer is .Err(e) && e.status == 400
+    assert refused.answer is .Err(e) && e.status == 403
+    assert wrong_owner.answer is .Err(e) && e.status == 403
+    assert stale.answer is .Err(e) && e.status == 409
+    (s,[direct,resource,absent,malformed,refused,wrong_owner,stale,through_alias])
+}
+
+test "record GetNode restores an ordered service with observations and keeps authorization and consistency" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (s,reads) = record_node_source("/nodes/local.db")?
+        let t = trial_tx()
+        t.data = order_storage(s)?
+        t.directory = order_storage(s,"_provider")?
+        for read in reads {
+            t.who = read.who.clone()
+            let scope = try record_command_scope(t.who,.GetNode,read.input)
+            if read.answer is .Err(e) && e.status == 403 {
+                assert scope is .Err(f) && f.status == 403
+            } else { assert scope is .Ok(id) && id == "acme" }
+            let actual = try selected_node_read(t,read.input)
+            assert same_service_answer(read,actual)
+        }
+    }
+}
+
+test "record GetNode refuses unqualified lengths and accepts a corrected page" {
+    assert node_detail_length(.None)? == 0 && node_detail_length(.Some(500))? == 500
+    for count in [0u64,501,std.u64.MAX] {
+        assert (try node_detail_length(.Some(count))) is .Err(e) && e.status == 409
+    }
+    let t = trial_tx()
+    let rows: Vec<Doc> = []
+    for i in 0..500 {
+        let fact = evidence_node(RECORD_RESOURCE,"RESOURCE")
+        fact.set("attributes_json",field("display_name","unit-$i").ordered())
+        rows.push(fact)
+    }
+    record_incident_context(mut t,rows)?
+    let q = field("sid_uri",RECORD_RESOURCE)
+    let selected = selected_node_read(t,q)?
+    assert selected.child("node").text("display_name") == "unit-499"
+    assert selected.ordered() == commit_test(mut t,.GetNode,q)?.ordered()
+    record_incident_context(mut t,[evidence_node(RECORD_RESOURCE,"RESOURCE")])?
+    let before = std.json.encode(t.data)
+    assert (try selected_node_read(t,q)) is .Err(e) && e.status == 409
+    assert before == std.json.encode(t.data)
+}
+
+test "a misplaced subject member invalidates even a page with a valid matching fact" (seed: u64,mut tape: std.Tape) {
+    let t = trial_tx()
+    let sid = "~room/$seed"
+    let rows: Vec<Doc> = []
+    let count = 2+tape.pick(8)
+    for i in 0..count {
+        let fact = evidence_node(sid,"RESOURCE")
+        fact.set("attributes_json",field("display_name","unit-$i").ordered())
+        rows.push(fact)
+    }
+    record_incident_context(mut t,rows)?
+    let before = std.json.encode(t.data)
+    let page = t.all("assertion")
+    let at = tape.pick(count)
+    page[at].set("subject_uri","other")
+    let data = Partition {}
+    let result = try stage_node_members(mut data,"assertion",digest(sid),page)
+    assert result is .Err(e) && e.status == 409
+    let corrected = selected_node_read(t,field("sid_uri",sid))?
+    assert corrected.child("node").text("display_name") == "unit-${count-1}" && before == std.json.encode(t.data)
+}
+
+// This comparison must finish before installing the persistent fixture.
+// Closing without COMMIT discards the transfer and the misplaced member.
+priv fn compare_record_node_detail(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let (s,reads) = record_node_source(path)?
+    let report = inspect_store(path,s.secret,"")?
+    let source = open_verified_source(path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,s.secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    selected_company(mut db,s.secret,"acme")?
+    let before = alarm_record_digest(mut db)?
+    for read in reads {
+        let same = try {
+            let answer = process_record_command(mut db,s.secret,"acme",read.who,read.op,read.input)?
+            same_service_answer(read,.Ok(answer))
+        } catch {
+            Fault { status,code,message } => same_service_answer(read,.Err(Fault { status,code,message }))
+            _ => ?
+        }
+        assert same
+    }
+    assert alarm_record_digest(mut db)? == before
+    // The resource already has a valid observation. A stored service
+    // under its node key must not be ignored in favor of that observation.
+    let selection = detail_selection("node",digest(RECORD_RESOURCE))
+    let index = record_location(s.secret,"acme",RecordKey { family:"selection",id:selection.clone() })
+    let row = record_location(s.secret,"acme",RecordKey { family:"node",id:RECORD_SERVICE.clone() })
+    let sizes = Map.new<str,u64>()
+    add_member(mut db,s.secret,"acme",mut sizes,selection,row)?
+    store_record(mut db,s.secret,"acme",index,0,1u64)?
+    let altered = alarm_record_digest(mut db)?
+    let operator = Principal { tenant:"acme",role:.Operator,actor:"operator" }
+    let refused = try {
+        let _ = process_record_command(mut db,s.secret,"acme",operator,.GetNode,field("sid_uri",RECORD_RESOURCE))?
+        false
+    } catch {
+        Fault { status,message,.. } => status == 409 && message == "invalid node selection member"
+        _ => ?
+    }
+    assert refused && alarm_record_digest(mut db)? == altered
+}

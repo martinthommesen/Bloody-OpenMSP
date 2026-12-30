@@ -1,0 +1,77 @@
+namespace openmsp
+
+@derive(Eq)
+priv enum WorkDetailNeed { Ticket, Display, Policy(str), Calendar(str), Complete }
+
+priv fn work_detail_key(t: Tx,q: Doc) -> str fails { Fault } {
+    if t.op != .GetWorkItem { fail invalid("expected a single work item") }
+    q.require("id_or_display_key")?
+}
+
+// An elevation check can already have loaded the supporting ticket.
+// Its in-memory display lookup cannot substitute for a missing index.
+priv fn install_work_member(mut t: Tx,key: str,count: Option<u64>,rows: Vec<Doc>) fails { Fault } {
+    let prior = t.data.lookups.work.get_view(key)
+    if count.is_none() && rows.is_empty() && prior.is_none() { return }
+    if count != .Some(1) || rows.len() != 1 { fail conflict("expected one work display entry") }
+    let row = rows[0]
+    let id = row.text("id")
+    if id.is_empty() || id != id.trim() || row.text("tenant_id") != t.tenant || row.text("display_key") != key ||
+        (prior is .Some(existing) && existing != id) { fail conflict("work display entry does not match the ticket") }
+    if t.data.lookup("work_item",id) is .Some(saved) {
+        if saved.ordered() != row.ordered() { fail conflict("inconsistent supporting ticket") }
+        return
+    }
+    put_row(mut t.data,"work_item",id,row)
+}
+
+priv fn next_work_detail(t: Tx,key: str,step: WorkDetailNeed) -> WorkDetailNeed fails { Fault } {
+    match step {
+        .Ticket => if !t.data.has("work_item",key) { return .Display }
+        .Display => {}
+        .Policy(id) => {
+            let calendar = t.get("sla_policy",id)?.text("calendar_id")
+            if calendar.is_empty() { return .Complete }
+            return .Calendar(calendar)
+        }
+        .Calendar(_) | .Complete => return .Complete
+    }
+    // A note needs visibility on its ticket but never reads its timers.
+    if t.op != .GetWorkItem { return .Complete }
+    // Let GetWorkItem return the ordinary masked result. Hidden work does
+    // not need a clock, and a detached timer uses the domain's default.
+    let .Ok(row) = try work_by_ref(t,key) else { return .Complete }
+    if !row.has("sla_timers") || terminal(row.text("lifecycle_state")) { return .Complete }
+    let policy = row.text("sla_policy_id")
+    if policy.is_empty() { return .Complete }
+    .Policy(policy)
+}
+
+/// Prepare only the dependencies of the authorized GetWorkItem read.
+/// The application still owns the response and its consistency position.
+priv fn load_work_detail(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let key = work_detail_key(t,q)?
+    load_record_ticket(mut db,mut t,key)?
+}
+
+priv fn load_record_ticket(mut db: openmsp.postgres.Session,mut t: Tx,key: str)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let step = WorkDetailNeed.Ticket
+    loop {
+        match step {
+            .Ticket => load_document(mut db,t.secret,t.tenant,mut t.data,"work_item",key)?
+            .Display => {
+                let index = record_location(t.secret,t.tenant,RecordKey { family:"selection",id:detail_selection("work_item",key) })
+                let count = member_count(mut db,t.secret,t.tenant,index)?
+                let rows = if count == .Some(1) { read_members(mut db,t.secret,t.tenant,index,"work_item",0,1)? }
+                    else { [] }
+                install_work_member(mut t,key,count,rows)?
+            }
+            .Policy(id) => load_document(mut db,t.secret,t.tenant,mut t.data,"sla_policy",id)?
+            .Calendar(id) => load_document(mut db,t.secret,t.tenant,mut t.data,"calendar",id)?
+            .Complete => return
+        }
+        step = next_work_detail(t,key,step)?
+    }
+}

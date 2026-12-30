@@ -1,0 +1,117 @@
+namespace openmsp
+
+priv struct RecordNoteModel { priv source: Tx }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NoteAuthor { Reporter, Client, Operator }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NoteTrial { Keyed, Unkeyed, Rollback, Retry, Changed, Private }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordNoteCase {
+    priv author: NoteAuthor = .Reporter
+    priv audience: u64 = 0
+    priv trial: NoteTrial = .Keyed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordNoteStep { Author(NoteAuthor), Audience, Trial(NoteTrial) }
+
+priv fn record_note_agrees(source: Tx,s: RecordNoteCase) -> bool fails { Fault } {
+    let stored = source.clone()
+    let role = match s.author {
+        .Reporter => Role.Requester
+        .Client => Role.Client
+        .Operator => Role.Operator
+    }
+    let q = record_note_input()
+    let replay = s.trial is .Retry | .Changed
+    if replay {
+        stored.who.role = role
+        let _ = commit_test(mut stored,.AppendTimelineEntry,q)?
+    }
+    if s.audience != 0 {
+        stored.who.role = .Admin
+        let edit = field("work_item_id","INC-1")
+        edit.number("expected_version",1)
+        edit.set("visibility",if s.audience == 1 { "TENANT_INTERNAL" } else { "MSP_INTERNAL" })
+        let _ = commit_test(mut stored,.UpdateWorkItem,edit)?
+    }
+    stored.who.role = role
+    stored.op = .AppendTimelineEntry
+    stored.now += 1
+    if s.trial == .Unkeyed { q.remove("idempotency_key") }
+    if s.trial == .Changed { q.remove("work_item_id") }
+    if s.trial == .Private { q.set("visibility","MSP_INTERNAL") }
+    let before = std.json.encode(stored.data)
+    let pending = stored.clone()
+    pending.data = Partition {}
+    let full = stored.clone()
+    let expected = try commit_test(mut full,.AppendTimelineEntry,q)
+    if s.trial == .Rollback {
+        let discarded = pending.clone()
+        let first = try projected_note(mut discarded,stored,q)
+        match expected {
+            .Ok(body) => {
+                let .Ok(staged) = first else { return false }
+                if staged.ordered() != body.ordered() || discarded.data.journal.len() != 1 ||
+                    discarded.data.receipts.len() != 1 { return false }
+            }
+            .Err(e) => if !(first is .Err(f) && f.status == e.status) { return false }
+        }
+        if std.json.encode(stored.data) != before { return false }
+    }
+    let actual = try projected_note(mut pending,stored,q)
+    let hidden = (s.author == .Reporter && s.audience != 0) || (s.author == .Client && s.audience == 2)
+    let status = if s.trial == .Changed { 409u64 } else if hidden { 404u64 }
+        else if s.trial == .Private && s.author != .Operator { 403u64 } else { 200u64 }
+    if status != 200 {
+        return actual is .Err(a) && expected is .Err(b) && a.status == status && std.json.encode(a) == std.json.encode(b) &&
+            pending.data.journal.is_empty() && pending.all("subject").is_empty() && std.json.encode(full.data) == before
+    }
+    let .Ok(a) = actual else { return false }
+    let .Ok(b) = expected else { return false }
+    if a.ordered() != b.ordered() || pending.head() != full.head() || pending.seq() != full.seq() ||
+        std.json.encode(pending.data.receipts) != std.json.encode(full.data.receipts) { return false }
+    if replay {
+        return pending.data.journal.is_empty() && pending.all("subject").is_empty() && std.json.encode(full.data) == before
+    }
+    pending.data.journal.len() == 1 && pending.all("subject").len() == 1 &&
+        pending.all("timeline").len() == 1 && full.seq() == stored.seq()+1 && verify_journal(full).flag("chain_intact")
+}
+
+impl verify.Named<RecordNoteStep> for RecordNoteModel {
+    fn action_name(_m: Self,a: RecordNoteStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordNoteCase,RecordNoteStep> for RecordNoteModel {
+    fn init(_m: Self,mut out: Vec<RecordNoteCase>) { out.push(RecordNoteCase {}) }
+    fn actions(_m: Self,_s: RecordNoteCase,mut out: Vec<RecordNoteStep>) {
+        for author in NoteAuthor.values() { out.push(.Author(author)) }
+        for trial in NoteTrial.values() { out.push(.Trial(trial)) }
+        out.push(.Audience)
+    }
+    fn step(_m: Self,s: RecordNoteCase,a: RecordNoteStep) -> Option<RecordNoteCase> {
+        let next = s
+        match a {
+            .Author(author) => next.author = author
+            .Audience => next.audience = (s.audience+1)%3
+            .Trial(trial) => next.trial = trial
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordNoteCase,mut failures: Vec<verify.FailureId>) {
+        if !(record_note_agrees(m.source,s) ?? false) {
+            failures.push(verify.FailureId.invariant("one authorized note or its original reply",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a timeline append preserves the current ticket audience on each post and retry" {
+    let model = RecordNoteModel { source:record_note_source()? }
+    let spec = verify.spec<RecordNoteModel,RecordNoteCase,RecordNoteStep>(model)
+    let run = spec.try_explore(.{ name:"record note",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 54 && run.space.generated_edges() == 540
+}
