@@ -8,7 +8,9 @@ Use a disposable Linux x86-64 cluster with the [private exercise settings](postg
 
 Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables.
 
-From the checkout root, run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) before the measured fixture. Set `OPENMSP_TEST_CYCLES` only for the second command. The controls reject even an empty setting for another exercise. Read cycles also reject empty settings for streaming, inventory and the frozen reader. Keep both selections on the same private cluster.
+From the checkout root, run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) before the measured fixture. Set `OPENMSP_TEST_CYCLES` only for the second command. Keep both selections on the same private cluster.
+
+Unset every unused selector. An empty value or invalid UTF-8 in any of the eight settings below stops selection before the test connects. With just the socket and user set, the alarm test selects a fresh, write-capable trial. With all eight settings absent, it skips the database work.
 
 ```sh
 (
@@ -22,6 +24,20 @@ From the checkout root, run the [temporary comparisons](postgres-runner.md#exerc
 ```
 
 Require exit 0 and one passing test per command with no skips, refusals or cached verdicts. The first must print `PostgreSQL timing controls verified.` The second must print one `OPENMSP_READ_CYCLES=` line. The ordinary runner's `OPENMSP_MEASURE` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
+
+## Check fixture selection offline
+
+Run the [profile checks](../../tests/state/record_profile.blood) with the native engine. They use an in-memory environment.
+
+```sh
+blood test tests/state/record_profile.blood --engine native
+```
+
+Require an exhaustive `Proved` verdict for `RecordProfile` over 256 states and 4,096 transitions. Each edit changes one setting among socket, user, recovery and measurement. It can unset the variable or supply a valid value, an empty value or invalid UTF-8.
+
+The model checks four accepted combinations. With all settings absent, the database stays unselected. With both connection settings present, the default is the fresh trial. Setting only recovery to `reopen` selects the existing fixture. Setting only measurement to `1` selects the measured run. The model checks the mode and connection fields for each selection and requires status 400 for the other 252 combinations.
+
+The model excludes the other selectors, host environment and database operations. Separate tests supply an empty value and invalid UTF-8 for each of the eight settings across all six fixtures. They also distinguish an absent option from an empty one when selecting a mode directly. The [timeout check](../../tests/postgres/rollback_timeout.blood) requires an explicit reopen and rejects empty recovery alongside cycles or measurement.
 
 ## Check each read starts clean
 
