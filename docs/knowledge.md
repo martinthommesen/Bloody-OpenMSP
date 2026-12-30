@@ -4,7 +4,11 @@ The workspace, local CLI and RPC gateway read the same articles. Search looks fo
 
 ## Try a search
 
-[Build the CLI and start a private local database](../README.md#try-a-private-local-database) with the example tenant `acme`. Use synthetic inputs and a new store. The CLI runs as the owner. A signed-in user can search in **Knowledge**.
+In the workspace, open **Knowledge**, choose a **Type** and select **Search**. Leave the search box empty to browse 25 articles at a time. Enter words to rank up to 50 matches. Choose **All types** to remove the filter. You can only find articles you have permission to read.
+
+If an incident has too many articles to rank, follow **Browse knowledge** and select a narrower type. If that type still exceeds the [search budget](#tune-the-ranking), reopen **Knowledge** and browse the same type with an empty search box. On an empty later page, **First page** keeps your type selection.
+
+To try a search from the CLI, [build it and start a private local database](../README.md#try-a-private-local-database) with the example tenant `acme`. Use synthetic inputs and a new store. The CLI runs as the owner.
 
 ```sh
 ./openmsp call UpsertKnowledgeEntry '{"tenant_id":"acme","entry_kind":"runbook","visibility":"PUBLIC_REQUESTER","title":"Namespace setup","body_markdown":"Check the Kubernetes namespace before granting access.","idempotency_key":"publish-1"}'
@@ -13,7 +17,7 @@ The workspace, local CLI and RPC gateway read the same articles. Search looks fo
 
 The misspelling should find **Namespace setup** with `trigram_rank` 1 and `lexical_rank` 0. Use the result's `id` as `knowledge_entry_id` in `GetKnowledgeEntry`. Check that `entry.version` still equals the cited version before highlighting text. The bytes from `snippet_start_byte` inclusive to `snippet_end_byte` exclusive in `entry.body_tokenized_markdown` equal `snippet_md`. Display it as untrusted text. An edit or deletion can invalidate a citation.
 
-In **Knowledge**, each ranked excerpt shows its article revision. A search result, a **Get help** suggestion or a link under [**Related reading**](analysis.md#follow-the-evidence) opens the current article if you still have access. If a notice says the article changed, review the new instructions before acting. A deleted or restricted article may no longer be available. Search again for a current alternative.
+In **Knowledge**, each ranked excerpt shows its article revision. A search result, a **Get help** suggestion or a link under [**Related reading**](analysis.md#follow-the-evidence) opens the current article if you still have access. If a notice says the article changed, review the new instructions before acting. Saving your appearance preferences keeps the original citation and its warning. A deleted or restricted article may no longer be available. Search again for a current alternative.
 
 ### Tune the ranking
 
@@ -120,12 +124,14 @@ After [setting up Blood](../README.md#build), run the focused native tests and [
 blood check --all-errors
 blood lint
 blood test tests/knowledge tests/state/knowledge tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
+blood test tests/workspace/knowledge_filter.blood tests/analysis/preview.blood tests/state/workspace/incident_citation.blood --engine native
 ```
 
-The models call the production commands, require exhaustive `Proved` verdicts and assert exact counts for their finite inputs.
+Require exhaustive `Proved` verdicts and the exact counts below. The [workspace requests](../tests/workspace/knowledge_filter.blood) check a requester’s results and follow a filtered citation through an edit and a preferences submission. The [incident test](../tests/analysis/preview.blood) checks that a narrower search can succeed after an oversized one fails. See [incident verification](analysis.md#verify-the-behavior) for the citation model.
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
+| [ArticleFilterModel](../tests/state/knowledge/filter.blood) | Eight type inputs × four visits. A substitute reader checks the list and search commands. Stale pages and appearance changes keep the selection. Invalid input and denied reads fail. See the [workspace proof limits](verification/workspace.md#send-files-and-browse-records). | 32 | 128 |
 | [ArticleBoundary](../tests/state/knowledge/access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
 | [ArticlePublication](../tests/state/knowledge/publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility and only current, reviewed copies publish once. | 28 | 252 |
 | [Withdrawal](../tests/state/knowledge/withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |

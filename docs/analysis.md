@@ -10,7 +10,7 @@ Open an active incident and choose **Investigate incident**. This is a local rea
 - Compare active alarms with changes to the resource or dependencies. The change search uses [the correlation rules](reference/context.md#correlaterecentchanges), four dependency hops and two hours of history. It returns at most fifteen changes and allows up to one minute of clock skew. Check the timing and another observation before assigning a cause.
 - Under **Related reading**, each excerpt belongs to the revision shown. Open the article to read the current instructions. If the article has changed, a notice appears above the text. Review the new instructions before acting. If the article is unavailable, reload the investigation to check the remaining suggestions.
 
-The [knowledge search](knowledge.md) ranks up to three permitted articles from the ticket title and the start of its stored description. The combined input ends on a UTF-8 boundary at or before 1,024 bytes. Private case messages never enter the query.
+The [knowledge search](knowledge.md) ranks up to three permitted articles from the ticket title and the start of its stored description. The combined input ends on a UTF-8 boundary at or before 1,024 bytes. Private case messages never enter the query. If there are too many articles to rank, follow **Browse knowledge**. Choose a [narrower type](knowledge.md#try-a-search) and search again or leave the search box empty to browse.
 
 The suggestions are deterministic. They use the service state, target freshness, recent changes and simple English symptom words. Unfamiliar wording can produce generic advice. A correlation cannot establish causation. A proposed check cannot settle a customer report, clear an alarm or verify restoration.
 
