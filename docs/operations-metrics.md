@@ -46,7 +46,7 @@ All names begin with `openmsp_`. Label values come from fixed categories. The re
 | `delivery_oldest_due_seconds` | Age of the oldest ready event or expired lease. Zero can mean nothing is due or an event just became due. Check the counts alongside the age. |
 | `journal_sequence`, `journal_sealed_through` | Current journal position and highest recorded seal boundary. Zero means there is no recorded seal for a nonempty journal. Use [store verification](runtime.md#choose-a-process) to check integrity. |
 
-A read never ticks a scheduler, reclaims a delivery, retries an action or creates a seal. A recorded queue state says nothing about downstream acceptance. The snapshot contains gauges only. Keep historical samples externally and monitor scrape failures separately.
+A read never ticks a scheduler, reclaims a delivery, retries an action or creates a seal. A recorded queue state says nothing about downstream acceptance. The snapshot contains gauges only. Keep historical samples externally. Monitor command errors separately from scrape failures. A fresh sample can arrive while [database writes fail](store-recovery.md#when-reads-succeed-but-writes-fail).
 
 ## Verify
 
