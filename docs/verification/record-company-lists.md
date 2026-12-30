@@ -15,13 +15,13 @@ Use this check when changing access, pagination or import order for a whole comp
 
 Authorize the caller and check the requested consistency point before reading the list. Keep disabled records in their original positions. The [domain contract](../../domains/company_lists.blood) defines each family and reply field. Only `ListAgreementParties` rejects an undeclared field before decoding the page. A `name` field on the other five calls does not filter the result.
 
-Expect the full `page.total_count` even beyond the last row. Resume with the returned `page.next_page_token` as `page.page_token`. A supplied token takes precedence over `page.offset`. Check the reply’s `consistency` and confirm that neither a refusal nor a retry changes the store. A [TMF669 detail](record-published-detail.md#compare-a-party-role) still returns one authorized role.
+Expect the full `page.total_count` even beyond the last row. Resume with the returned `page.next_page_token` as `page.page_token`. A nonempty token takes precedence over `page.offset`. An empty token uses the offset. Check the reply’s `consistency` and confirm that neither a refusal nor a retry changes the store. A [TMF669 detail](record-published-detail.md#compare-a-party-role) still returns one authorized role.
 
 ## Check the index
 
 Use a [fresh target](stage-lab.md) with `record-qualification/12`. Each owner, including the provider and a company with no local partition, gets six authenticated company counts and a separate [hub count](record-members.md). The importer records one ordinal per list row in source order. Replacing a row in place preserves its position. A missing count is a conflict even when no rows match.
 
-After the common transaction checks, the [reader](../../adapters/database/postgres/company_lists.blood) fetches one count and, for a nonempty page, one range of at most 500 memberships. A sealed body larger than 16,384 bytes requires an extra lookup. A page may need one such lookup. If two or more bodies would need one, the reader rejects the page with 400 `request a smaller page for large records` before fetching any deferred body. Retry from the same position with `page_size` set to 1. [Full reconciliation](record-members.md) still checks every body.
+After the common transaction checks, the [reader](../../adapters/database/postgres/company_lists.blood) fetches one count and, for a nonempty page, one range of at most 500 memberships. A sealed body larger than 16,384 bytes requires an extra lookup. A page may need one such lookup. If two or more bodies would need one, the reader rejects the page with 400 `request a smaller page for large records` before fetching any deferred body. Retry from the same position with `page.page_size` set to 1. [Full reconciliation](record-members.md) still checks every body.
 
 ## Run the checks
 
