@@ -21,4 +21,4 @@ An unreadable status stays in the [snapshot](../../domains/deliveries.blood). An
 
 The allocation test measures `std.perf.heap_bytes()` around `execute` on two already loaded queues. Each has three terminal deliveries and one unexpired lease. Raising each payload from 32 to 16,384 bytes must leave the idle poll's allocation no larger. This check excludes loading and saving the partition, elapsed time and throughput.
 
-See [lease and subscription checks](provisioning.md#deliver-events-and-manage-subscriptions) for retries and completion. The [private PostgreSQL comparison](record-deliveries.md) loads only due candidates for supported alarm hubs before invoking the shared claim logic.
+See [lease and subscription checks](provisioning.md#deliver-events-and-manage-subscriptions) for retries and completion. The [private PostgreSQL comparison](record-deliveries.md) loads every supported ticket and alarm hub for destination checks and only the due jobs for the shared claim logic.

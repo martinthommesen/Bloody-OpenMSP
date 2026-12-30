@@ -1,6 +1,6 @@
 # Check an assertion batch on selected records
 
-Use [IngestAssertions](../reference/context.md#ingestassertions) in the [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) with a fresh disposable database and synthetic data. Keep earlier stores intact. The [record adapter](../../adapters/database/postgres/assertions.blood) requires a verified import with only active TMF642 subscriptions. A TMF638 or TMF639 subscriber would require delivery effects outside this comparison. The [import and restore checks](../../adapters/database/postgres/deliveries.blood) reject those subscriptions.
+Use [IngestAssertions](../reference/context.md#ingestassertions) in the [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) with a fresh disposable database and synthetic data. Keep earlier stores intact. The [record adapter](../../adapters/database/postgres/assertions.blood) admits only active TMF621 ticket and TMF642 alarm hubs. A TMF638 or TMF639 subscriber would require delivery effects outside this comparison. The [import and restore checks](../../adapters/database/postgres/deliveries.blood) reject those subscriptions.
 
 The [command boundary](../../adapters/database/postgres/transactions.blood) checks the selected company, current access and consistency before looking up a saved reply. A matching key returns the original result even if the connector has since been disabled. Changed input on the same key conflicts before connector or alias lookup.
 
