@@ -13,6 +13,7 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 | `ListAlarms`, `GetAlarm` | Read an [ordered page](alarm-index.md) or a single row. |
 | [`GetSlaPolicy`](../reference/coverage.md#getslapolicy) | Check staff access and return the requested policy. |
 | [`GetConnectorBinding`](../reference/delivery.md#getconnectorbinding), [`GetHubSubscription`](../reference/delivery.md#gethubsubscription) | Check administrative access and return the binding or hub in this company. The [transfer limits](record-deliveries.md) still apply. |
+| [`ListHubSubscriptions`](../reference/delivery.md#listhubsubscriptions) | Require an administrator and read the [ordered selection](record-members.md) of up to 128 active TMF621 and TMF642 hubs, including those with no jobs. Filter by `tmf_api_code` before applying `page`. |
 | [`GetMonitorEnrollment`](../reference/performance.md#getmonitorenrollment), [`GetOperatorAssignment`](../reference/organization.md#getoperatorassignment) | Check administrative access and the exact ID. Derive the assignment state and eligibility for a review token at read time. |
 | `GetWorkItem`, `GetAsset`, `GetNode` | Check [ticket visibility](record-work-detail.md), [site grants](record-asset-detail.md) and [current topology](record-node-detail.md) on selected records. |
 | `ListAssets` | Supply `site_id` and an optional `page`. Check the [inventory order and visible count](record-asset-page.md) for staff and site viewers. Other asset filters and company-wide listings remain outside the comparison. |
@@ -47,9 +48,11 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 ## Check route coverage
 
-The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 21 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
+The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 22 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
 
-The model uses an administrator for the four administrative reads above, a worker for both delivery commands and an operator for the other commands. It excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
+The model uses an administrator for the five administrative reads above, a worker for both delivery commands and an operator for the other commands. It excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
+
+For a hub list, require a sealed count even for zero hubs. [Readback](record-members.md) checks the physical totals. A list reads the declared members in order. It does not recount the table or qualify delivery history. `ListWebhookDeliveries` remains closed because the staged queue can omit completed jobs.
 
 ## Check a single document
 

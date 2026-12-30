@@ -230,8 +230,47 @@ test "model: ticket status and upsert jobs share the record limit until completi
 @derive(Copy)
 priv struct HubLimitModel {}
 
+// The fixture interleaves ticket and alarm hubs. Check the published
+// order by ordinal, including a second filtered page at the upper bound.
+priv fn hub_pages_agree(mut t: Tx,n: u64,code: str) -> bool fails { Fault } {
+    let total = match code {
+        "TMF621" => (n+1)/2
+        "TMF642" => n/2
+        _ => n
+    }
+    let q = Doc {}
+    if !code.is_empty() { q.set("tmf_api_code",code) }
+    let page = field("page_size",50u64)
+    let start: u64 = 0
+    for _ in 0..3 {
+        q.put("page",page)
+        let input = q.ordered()
+        if record_command_scope(t.who,t.op,q)? != t.tenant { return false }
+        let reply = execute(mut t,q)?
+        let items = reply.read<Vec<Doc>>("subscriptions")?
+        let meta = reply.read<Doc>("page")?
+        if q.ordered() != input || reply.child("consistency").ordered() != current_position(t).ordered() ||
+            meta.read<u64>("total_count")? != total || items.len() != std.num.min(50u64,total-start) { return false }
+        for i in 0..items.len() {
+            let index = start+i
+            let slot = match code {
+                "TMF621" => 2*index
+                "TMF642" => 2*index+1
+                _ => index
+            }
+            if items[i].ordered() != t.get("subscription","route-$slot")?.ordered() { return false }
+        }
+        start += items.len()
+        if start == total { return !meta.has("next_page_token") }
+        let token = meta.require("next_page_token")?
+        if token != "$start" { return false }
+        page.set("page_token",token)
+    }
+    false
+}
+
 priv fn mixed_hub_limit(n: u64) -> bool fails { Fault } {
-    let t = fixture()
+    let t = trial_tx()
     for i in 0..n {
         let hub = hub_input(if i%2 == 0 { "TMF621" } else { "TMF642" })
         hub.toggle("active",true)
@@ -248,27 +287,71 @@ priv fn mixed_hub_limit(n: u64) -> bool fails { Fault } {
     let hubs = groups.get_view(RECORD_HUBS) ?? return false
     if !(admitted is .Ok(jobs) && jobs.is_empty()) || hubs.len() != n { return false }
     for i in 0..n { if hubs[i] != i { return false } }
-    true
-}
-
-impl verify.Named<u64> for HubLimitModel {
-    fn action_name(_m: Self,n: u64) -> str { "$n hubs" }
-}
-
-impl verify.Model<u64,u64> for HubLimitModel {
-    fn init(_m: Self,mut out: Vec<u64>) { out.push(0) }
-    fn actions(_m: Self,_s: u64,mut out: Vec<u64>) {
-        for n in [0u64,1,127,128,129] { out.push(n) }
+    t.op = .ListHubSubscriptions
+    let directory = std.json.encode(t.directory)
+    for code in ["","TMF621","TMF642"] {
+        if !hub_pages_agree(mut t,n,code)? { return false }
     }
-    fn step(_m: Self,_s: u64,n: u64) -> Option<u64> { .Some(n) }
-    fn check(_m: Self,n: u64,mut errors: Vec<verify.FailureId>) {
-        if !(mixed_hub_limit(n) ?? false) { errors.push(verify.FailureId.invariant("HubLimit",.Custom("$n hubs"))) }
+    before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum HubId { Leading, Trailing, Blank, Limit, TooLong }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum HubTrial { Size(u64), Identifier(HubId) }
+
+// No queued job can vouch for a route that has never received an event.
+// The two distinct IDs must not collapse into one route when loaded.
+priv fn hub_identifier_agrees(case: HubId) -> bool fails { Fault } {
+    let id = match case {
+        .Leading => " route"
+        .Trailing => "route "
+        .Blank => " "
+        .Limit => std.text.repeat("ø",32)
+        .TooLong => std.text.repeat("x",65)
+    }
+    let t = trial_tx()
+    t.op = .RegisterHubSubscription
+    let hub = alarm_subscription()
+    hub.toggle("active",true)
+    let _ = t.save("subscription","route",hub)
+    let _ = t.save("subscription",id,hub)
+    let before = std.json.encode(t.data)
+    check_record_partition(t)?
+    let jobs = try delivery_index(t.data)
+    let groups = try expected_record_members(t.tenant,t.data)
+    if before != std.json.encode(t.data) { return false }
+    if case == .Limit {
+        return jobs is .Ok(rows) && rows.is_empty() && groups is .Ok(index) &&
+            index.get(RECORD_HUBS)? == [0u64,1u64]
+    }
+    jobs is .Err(a) && a.status == 409 && groups is .Err(b) && b.status == 409
+}
+
+impl verify.Named<HubTrial> for HubLimitModel {
+    fn action_name(_m: Self,a: HubTrial) -> str { std.text.show(a) }
+}
+
+impl verify.Model<HubTrial,HubTrial> for HubLimitModel {
+    fn init(_m: Self,mut out: Vec<HubTrial>) { out.push(.Size(0)) }
+    fn actions(_m: Self,_s: HubTrial,mut out: Vec<HubTrial>) {
+        for n in [0u64,1,127,128,129] { out.push(.Size(n)) }
+        for id in HubId.values() { out.push(.Identifier(id)) }
+    }
+    fn step(_m: Self,_s: HubTrial,a: HubTrial) -> Option<HubTrial> { .Some(a) }
+    fn check(_m: Self,s: HubTrial,mut errors: Vec<verify.FailureId>) {
+        let agrees = match s {
+            .Size(n) => mixed_hub_limit(n) ?? false
+            .Identifier(id) => hub_identifier_agrees(id) ?? false
+        }
+        if !agrees { errors.push(verify.FailureId.invariant("HubLimit",.Custom(std.text.show(s)))) }
     }
 }
 
-test "model: count both hub types in the same bounded selection even with no jobs" {
-    let spec = verify.spec<HubLimitModel,u64,u64>(HubLimitModel {})
+test "model: validate hub identifiers and count both types in one selection even with no jobs" {
+    let spec = verify.spec<HubLimitModel,HubTrial,HubTrial>(HubLimitModel {})
     let run = spec.try_explore(.{ name:"HubLimit",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 5 && run.space.generated_edges() == 25
+    assert run.space.states_len() == 10 && run.space.generated_edges() == 100
 }
