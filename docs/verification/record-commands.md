@@ -60,7 +60,7 @@ The checks use real alarm handlers and the [command result check](../../adapters
 
 The [alarm runner](postgres-runner.md#exercise-the-private-database) checks rollback once after reading the reopened source and before creating the archive. A failure at `Phase.Reopen Stage.Rollback` stops the comparison and withholds any timing report. The runner keeps the test output private. The stream trial uses its own checks.
 
-To inspect the server log, run a separate manual trial. Follow the [private cluster procedure](stage-lab.md#start-an-empty-cluster) through the preflight and `require_layout` after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) on the empty target, then install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) needs that populated target. Run the three selections in order and stop on any failure.
+To inspect the server log, run a separate manual trial. In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and `require_layout` after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) on the empty target, then install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) needs that populated target. Run the three selections in order and stop on any failure.
 
 ```sh
 (
