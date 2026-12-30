@@ -17,10 +17,14 @@ Require nonempty exhaustive `Proved` results in each declared scope.
 | Model | Checks | Limits |
 | --- | --- | --- |
 | [Topology](../../tests/state/inventory_fixture.blood) | 32 states and 1,024 edges. All 30 batches must preserve the ordered node and edge triples. Batch 30 and the largest unsigned index fail. | One fixed topology and connector. |
-| [Write evidence](../../tests/state/inventory_install.blood) | 42 states and 714 edges. Cross commit, replay and changed input with 14 versions of the evidence. Only a fresh commit advances the checkpoint. | One representative batch, in-memory replies and selected substitutions. |
+| [Write evidence](../../tests/state/inventory_install.blood) | Require 60 states and 1,380 edges **per fixture**. Cross commit, replay and changed input with 20 versions of the evidence. Only a fresh commit advances the checkpoint. | One 300-fact batch after a seed and one 380-fact regional batch without prior assertions. In-memory commands and selected substitutions. |
 | [Read answers](../../tests/state/inventory_answers.blood) | 37 states and 1,369 edges. Check the projection, three ordered facts and common position for five resource indices, including both wraps and sequence arithmetic at the upper bound. | Constructed responses. The live check compares opaque IDs across runs. |
 | [Timings](../../tests/state/inventory_report.blood) | 7 states and 49 edges. Check uniform and split samples, the largest representable sum and overflow. Reject short, extra or zero observations. | Synthetic durations. A clock failure on a real host still invalidates the run. |
 | [Checkpoint](../../tests/state/inventory_report.blood) | 8 states and 64 edges. Require the seed, a generation and receipt count of 31 and room for all 9,000 facts. | Selected counters. Only live reads check every returned fact. |
+
+The two write models use the same [checkpoint and receipt checks](../../tests/postgres/inventory/install.blood). The regional model registers a connector for customer 299, then posts the 80 nodes and 300 relationships generated for site 295 of the Reference workload. It needs no earlier assertion reply. The recovery trial below still uses 300 facts per site.
+
+For each model, compare the command result with the independently retrieved receipt. A commit must add exactly the expected number of rows and journal entries, one generation and one receipt. Check the new head against the audit seal, preserve the first hash, jobs and zones, and require the original epoch. Reject extra or missing evidence even when the returned and stored replies agree on an incorrect count. The models check unchanged company and directory data on both retries. They exclude concurrent writes, SQL and physical recovery.
 
 The [profile check](record-read-cycles.md) selects one exercise. Without a profile the live test checks fingerprint binding only. Passing it offline supplies no database or timing evidence.
 
@@ -52,7 +56,7 @@ inventory_trial install
 inventory_counts
 ```
 
-The [installer](../../tests/postgres/inventory/install.blood) imports a verified synthetic source. Each site uses one keyed `IngestAssertions` command for 300 facts. A repeat must return the saved result. Changing the request under that key must return 409. Fresh connections check the receipt and position after import and after each attempt. These commits survive a later failure. Never run `install` again on a populated or interrupted target.
+The [installer](../../tests/postgres/inventory/install.blood) imports a verified synthetic source. Each site uses one keyed `IngestAssertions` command for 300 facts. A repeat must return the saved result. A different observation under the same key must fail with 409 for key reuse. After import and each attempt, a fresh connection checks the company checkpoint, the last receipt key, the original request fingerprint and the stored reply. Neither retry may change that checkpoint or reply. Committed batches survive a later failure. Never run `install` again on a populated or interrupted target.
 
 Require exit 0, exactly one executed and passed test without cached results, skips or refusals, and one `OPENMSP_INVENTORY=` line. Keep its `fingerprint` outside the cluster. Expect `1|3|2|9001|6001|31|9001` for the header, progress rows, owner checkpoints, observations, selection counts, saved replies and observation memberships. The seed contributes one observation, selection count, reply and membership. Equal counts alone cannot establish identity.
 
