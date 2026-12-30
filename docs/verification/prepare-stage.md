@@ -1,10 +1,10 @@
 # Check the private PostgreSQL preparer
 
-[Prepare a target](stage-lab.md) when a staging, recovery or comparison exercise needs an empty `qualification` database. Use a trusted checkout on Linux x86-64. The [preparer](../../.agents/skills/guide-setup/prepare_stage.blood) uses installed PostgreSQL tools. It runs once and retains the directory. It never selects the application store or reads a store key.
+[Prepare a target](stage-lab.md) when a staging, recovery or comparison exercise needs an empty `qualification` database. Use a trusted checkout on Linux x86-64. The [preparer](../../.agents/skills/guide-setup/prepare_stage.blood) uses installed PostgreSQL tools. It runs once and retains the directory. It never selects the application store or uses a store key. It refuses `PG*`, `OPENMSP_*`, `LD_LIBRARY_PATH` and `LD_PRELOAD` variables even when empty.
 
 ## What the operator gets
 
-Run `prepare-stage --synthetic BIN CLIENT_LIB ACCOUNT` only as shown in the [lab procedure](stage-lab.md#start-an-empty-cluster). Never pass an existing cluster path. Supply one absolute directory per argument. The [prerequisite check](../../.agents/skills/guide-setup/prepare_tools.blood) verifies the OS account and the versions of `postgres`, `pg_ctl`, `initdb`, `psql`, `pg_dump` and `pg_restore`. Keep the checkout, binaries, libraries and OS account under your exclusive control. The tool does not verify package provenance.
+Run `prepare-stage --synthetic BIN CLIENT_LIB ACCOUNT` only as shown in the [lab procedure](stage-lab.md#start-an-empty-cluster). Never pass an existing cluster path. Use a single normalized absolute path for each directory. Avoid control characters, colons, semicolons and dollar signs. The tool rejects them before it sets the library path. The [prerequisite check](../../.agents/skills/guide-setup/prepare_tools.blood) verifies the OS account and the versions of `postgres`, `pg_ctl`, `initdb`, `psql`, `pg_dump` and `pg_restore`. Keep the checkout, binaries, libraries and OS account under your exclusive control. The tool does not verify package provenance.
 
 1. The program reserves a private directory under sticky `/tmp` and reports `RESERVED` before initializing the cluster. Keep both lines of output in a private file.
 2. It starts its own PostgreSQL process with checksums, synchronous writes, no TCP listener and a private Unix socket on port 57543. The [startup checks](../../.agents/skills/guide-setup/prepare_checks.blood) confirm the owner connection and create the restricted login and database.

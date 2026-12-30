@@ -79,8 +79,8 @@ load_target
 for marker in "$DATA/postmaster.pid" "$SOCKET/.s.PGSQL.57543" "$SOCKET/.s.PGSQL.57543.lock"; do
     [[ ! -e $marker && ! -L $marker ]]
 done
-clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
 trap stop_trial EXIT
+clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
 clean_pg timeout 60s ./bin/postgres-preflight "$SOCKET" "$ACCOUNT" "$ACCOUNT"
 ```
 
@@ -88,7 +88,7 @@ Require `PostgreSQL peer and read-only transaction verified.` and exit 0. Keep t
 
 ## Recover an interrupted shell
 
-A failed stage call leaves the interactive shell available. If the **shell itself** ended, keep the original directory. Never rerun preparation to resume a transfer. In a fresh credential-free Bash shell, restore the original shell settings, working directory, trusted `BIN`, `CLIENT_LIB`, `ACCOUNT` and private `notices` path. Confirm the OS account with `id -un`. Restore the five function definitions and run only `load_target`. It must verify both directory identities and permissions before you access this cluster.
+A failed startup wait can leave the server running even if the exit trap tried to stop it. Keep the original directory and check the server status and identity before attempting a restart. Follow the same steps if the **shell itself** ended during a transfer. Never rerun preparation to resume a transfer. In a fresh credential-free Bash shell, restore the original shell settings, working directory, trusted `BIN`, `CLIENT_LIB`, `ACCOUNT` and private `notices` path. Confirm the OS account with `id -un`. Restore the five function definitions and run only `load_target`. It must verify both directory identities and permissions before you access this cluster.
 
 Capture the [server status](https://www.postgresql.org/docs/18/app-pg-ctl.html) without exiting the shell when the server is stopped.
 
