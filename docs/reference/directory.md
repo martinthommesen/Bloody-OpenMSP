@@ -32,7 +32,13 @@ Supply `token_id` to remove its stored digest and mark the token revoked. Subseq
 
 Write · Access `scim` · Scope `tenant` · Retry `no_receipt`
 
-Create with a unique `userName` and, optionally, `externalId`, `displayName`, `name`, `emails` and `active`. Include `id` for edits and `replace` for a full replacement. For a patch, supply `id` and an ordered `operations` array. Returns the saved SCIM user. Repeating a name component preserves the current display label. A real component change recomposes the name. The external identity cannot change.
+Omit `id` to create a user with a unique `userName` and optional `externalId`, `displayName`, `name`, `emails` and `active`. To edit, pass the exact saved `id`. An empty or non-string ID returns 400. An unknown ID returns 404.
+
+Omit `replace` or set it to `false` to edit selected fields. Set it to `true` and supply `userName` for a full replacement. This clears omitted contacts and defaults `active` to `true`. An ordered `operations` array selects a patch and requires `id`. Any supplied `replace` must be a JSON boolean, including on a patch. A malformed control returns 400 without saving changes.
+
+Returns the saved SCIM user. Repeating a name component in a patch preserves the current display label. A real component change recomposes the name. The external identity cannot change.
+
+On the [SCIM HTTP routes](../protocols.md#provision-people-and-groups), POST to the collection to create a resource and PUT to its URL to replace it. These operations ignore a body `id`.
 
 ## GetUser
 
@@ -56,7 +62,9 @@ Supply `id` to withdraw the login and update synchronized groups. This leaves th
 
 Write · Access `scim` · Scope `tenant` · Retry `no_receipt`
 
-Create with `displayName` and optional `members` containing user IDs in `value`. For an edit include `id`, with `replace` for full replacement or `operations` for an ordered patch. A patch can remove `externalId` while keeping the members and label. Saves the group and synchronizes the associated team and role mapping together. Returns the saved SCIM group.
+Omit `id` to create a group with `displayName` and optional `members` containing user IDs in `value`. To edit, pass the exact saved `id`. The [same control rules](#provisionuser) apply. An empty or non-string ID or a non-boolean `replace` returns 400 without changing the group, team or grants. An unknown ID returns 404.
+
+Omit `replace` or set it to `false` to keep omitted fields. Set it to `true` with `displayName` for full replacement. Omitting `members` on replacement clears membership and removes the group's mapped grants. An ordered `operations` array selects a patch and requires `id`. A patch can remove `externalId` while keeping the members and label. Returns the saved SCIM group and synchronizes the associated team and mapped roles in the same transaction.
 
 ## GetGroup
 
@@ -74,7 +82,11 @@ Use `filter`, one-based `startIndex` and `count` to page through groups. Returns
 
 Write · Access `scim` · Scope `tenant` · Retry `no_receipt`
 
-Supply `id` to withdraw the synchronized team and roles, remove the mapping and delete the group. User profiles remain.
+Supply `id` without an idempotency key. Deleting the group removes its mapping and the roles it granted. User profiles, [local roles](organization.md#revokepartyrole) and grants from other groups remain.
+
+If a work item, on-call schedule or escalation policy still references the team, the team keeps its ID and becomes locally managed with an empty roster. An administrator can read its new version with [ListTeams](organization.md#listteams) before [assigning responders](organization.md#setteammember). Without one of those three references, the team is deleted.
+
+After a lost reply, check [GetGroup](#getgroup) before retrying. A deleted group returns 404.
 
 ## UpsertScimGroupRoleMapping
 

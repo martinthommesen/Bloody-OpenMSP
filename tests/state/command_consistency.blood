@@ -1,0 +1,102 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CommandConsistency {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketPosition { Empty, Saved, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PositionAttempt {
+    Submit, Omit, EmptyObject, Current, SameEpoch, Ahead, Maximum, OtherEpoch, BadRead,
+    NullObject, Array, NullMinimum, Boolean, Negative, Fraction, Exponent, Quoted, Overflow,
+    NullEpoch, BlankEpoch, PaddedEpoch, NumberEpoch, AheadAndMalformed, Suspended
+}
+
+impl verify.Named<PositionAttempt> for CommandConsistency {
+    fn action_name(_m: Self,a: PositionAttempt) -> str { std.text.show(a) }
+}
+
+priv fn position_step(s: TicketPosition,a: PositionAttempt) -> TicketPosition fails { Fault } {
+    let t = trial_tx()
+    t.who.role = .Requester
+    t.op = .CreateWorkItem
+    let minimum = "min_jetstream_seq"
+    let epoch = "expected_store_epoch_id"
+    let required = field(epoch,t.epoch())
+    required.number(minimum,0)
+    let q = repeated_ticket("guarded")
+    q.put("consistency",required)
+    let first = if s == .Saved { execute(mut t,q)? } else { Doc {} }
+    let before = std.json.encode(t.data)
+    if a is .Omit | .EmptyObject | .Current | .SameEpoch | .Ahead | .Maximum | .OtherEpoch | .BadRead {
+        t.op = .ListWorkItems
+        q = Doc {}
+    }
+    let null_value: std.json.Value = .Null
+    match a {
+        .Submit | .Omit => {}
+        .EmptyObject => q.put("consistency",Doc {})
+        .Current => q.put("consistency",field(minimum,t.seq()))
+        .SameEpoch => q.put("consistency",field(epoch,t.epoch()))
+        .Ahead => q.put("consistency",field(minimum,t.seq()+1))
+        .Maximum => q.put("consistency",field(minimum,std.u64.MAX))
+        .OtherEpoch => q.put("consistency",field(epoch,"other"))
+        .NullObject | .Suspended | .BadRead => q.put("consistency",null_value)
+        .Array => q.put<Vec<u64>>("consistency",[])
+        .NullMinimum => q.put("consistency",field(minimum,null_value))
+        .Boolean => q.put("consistency",field(minimum,false))
+        .Negative => q.put("consistency",field(minimum,-1i64))
+        .Fraction => q.put("consistency",field(minimum,0.5f64))
+        .Exponent => q.merge(parse(r#"{"consistency":{"min_jetstream_seq":1e0}}"#)?,"consistency")
+        .Quoted => q.put("consistency",field(minimum,"0"))
+        .Overflow => q.merge(parse(r#"{"consistency":{"min_jetstream_seq":18446744073709551616}}"#)?,"consistency")
+        .NullEpoch => q.put("consistency",field(epoch,null_value))
+        .BlankEpoch => q.put("consistency",field(epoch,""))
+        .PaddedEpoch => q.put("consistency",field(epoch," ${t.epoch()}"))
+        .NumberEpoch => q.put("consistency",field(epoch,1u64))
+        .AheadAndMalformed => {
+            required.number(minimum,t.seq()+1)
+            required.toggle(epoch,false)
+            q.put("consistency",required)
+        }
+    }
+    if a == .Suspended { t.directory.rows.insert("tenant/acme",field("status","SUSPENDED")) }
+    let status: u64 = match a {
+        .Submit | .Omit | .EmptyObject | .Current | .SameEpoch => 200
+        .Ahead | .Maximum | .OtherEpoch | .BlankEpoch | .PaddedEpoch => 409
+        .Suspended => 403
+        _ => 400
+    }
+    let result = execute(mut t,q) catch {
+        e => return if e.status == status && std.json.encode(t.data) == before { s } else { .Broken }
+    }
+    if status != 200 { return .Broken }
+    if t.op == .ListWorkItems {
+        if result.child("consistency").ordered() != current_position(t).ordered() || std.json.encode(t.data) != before { return .Broken }
+        return s
+    }
+    if t.seq() != 1 || t.data.receipts.len() != 1 { return .Broken }
+    if s == .Saved && (first.ordered() != result.ordered() || std.json.encode(t.data) != before) { return .Broken }
+    .Saved
+}
+
+impl verify.Model<TicketPosition,PositionAttempt> for CommandConsistency {
+    fn init(_m: Self,mut out: Vec<TicketPosition>) { out.push(.Empty) }
+    fn actions(_m: Self,_s: TicketPosition,mut out: Vec<PositionAttempt>) {
+        for a in PositionAttempt.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: TicketPosition,a: PositionAttempt) -> Option<TicketPosition> {
+        .Some(position_step(s,a) ?? TicketPosition.Broken)
+    }
+    fn check(_m: Self,s: TicketPosition,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("consistency",.Custom("unexpected command result or mutation"))) }
+    }
+}
+
+test "model: consistency gates reads, writes and replay after access checks" {
+    let model = verify.spec<CommandConsistency,TicketPosition,PositionAttempt>(CommandConsistency {})
+    let run = model.try_explore(.{ name:"command consistency",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 48
+}
