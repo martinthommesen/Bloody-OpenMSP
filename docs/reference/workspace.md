@@ -10,6 +10,12 @@ Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
 Rehearse [one synthetic incident queue](../incident-queue.md) with an explicit `tenant_id`, source `manifest`, company and team `mapping`, independent `control_totals` and `csv`. The `preview` lists accepted mappings, holds and remedies, the excluded row count, missing source IDs and reconciliation totals. Activation stays blocked. The command creates no tickets, starts no timers and sends no notifications.
 
+## PreviewProblemLink
+
+Read · Access `staff` · Scope `tenant` · Retry `read_only`
+
+Supply visible `source_work_item_id` (a problem) and `target_work_item_id` (an incident or change), each as an ID or display key. In one tenant snapshot the command returns only `source` (`id`, `display_key`, `version`), `target` (`id`, `display_key`, `title`, `lifecycle_state`, `version`), `link_kind` (`suspected_cause_of` or `mitigated_by`), and `primary_resource_uri` (the current canonical change resource for `mitigated_by`, or the stored incident resource for `suspected_cause_of`, empty when absent), plus the standard command `consistency` field. It resolves current resource aliases for scoped changes, preserves the optional problem scope and blank-resource rules, and rejects a mismatched change resource. Missing, blank, whitespace-only or non-text endpoint fields, a non-problem source, an unsupported target kind, a self-link, a blank change resource or a mismatched resource return 400. A foreign tenant or Requester caller returns 403; hidden or unknown endpoints return 404. Preview takes endpoints only; `LinkWorkItems` revision checks and explicit `link_kind` requirements do not apply. The workspace binds the returned revisions to its review form and displays the returned target resource escaped. Preview creates no link, journal entry or receipt; use [LinkWorkItems](#linkworkitems) to revalidate the current versions and aliases and commit the link.
+
 ## CreateWorkItem
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
@@ -58,12 +64,12 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Supply distinct, visible `source_work_item_id` and `target_work_item_id` in one tenant. Each accepts an ID or display key. The directed `link` stores stable IDs and display keys. Repeating a valid relationship returns the existing link.
 
-For [problem follow-up](../work.md#trace-a-suspected-cause), supply both `expected_problem_version` and `expected_target_version` as positive integers. A stale revision returns 409. A missing or invalid revision, incorrect work type or mismatched change resource returns 400.
+For [problem follow-up](../work.md#trace-a-suspected-cause), if you supply either `expected_problem_version` or `expected_target_version`, supply both as positive integers. A stale revision returns 409. A missing required revision, invalid revision, incorrect work type or mismatched change resource returns 400.
 
 - `suspected_cause_of` requires both revisions. The source is a problem and the target is an incident. A hypothesis can span resources.
-- `mitigated_by` with either revision supplied requires both. The source is a problem and the target is a change with a nonblank `primary_resource_uri`. If the problem names a primary resource, the values must match at review time.
+- `mitigated_by` links a problem to a change with a nonblank `primary_resource_uri`. If the problem names a primary resource, the change must name the same one. You may omit both revisions. The command still checks the current work types and resources.
 
-General links without these revision fields accept `caused_by`, `mitigated_by`, `duplicate_of`, `known_error_for` or `blocks`. Linking leaves work versions and states unchanged. It neither confirms causation nor approves a change.
+General links without these revision fields accept `caused_by`, `duplicate_of`, `known_error_for` or `blocks`. Linking leaves work versions and states unchanged. It neither confirms causation nor approves a change.
 
 ## ListWorkItemLinks
 
