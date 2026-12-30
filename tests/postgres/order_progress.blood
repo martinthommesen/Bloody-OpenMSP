@@ -103,6 +103,51 @@ test "the original order worker can read both dispatch revisions at the deadline
     }
 }
 
+priv fn expect_stale_dispatch_update<T: std.Json>(mut db: openmsp.postgres.Session,secret: str,
+    address: RecordLocation,prior: u64,revision: u64,value: T)
+    needs { openmsp.postgres.Pg,std.sys.Random,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let stale = try {
+        store_record(mut db,secret,"acme",address,revision,value,.Some(prior))?
+        false
+    } catch {
+        Fault { status,code,message } if status == 409 && code == "aborted" && message == "stale record" => true
+        _ => ?
+    }
+    assert stale
+}
+
+priv fn check_dispatch_updates(mut db: openmsp.postgres.Session,secret: str,move originals: DispatchDocuments,before: str)
+    needs { openmsp.postgres.Pg,std.sys.Random,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,secret,"acme")?
+    let DispatchDocuments { step,order,ticket } = move originals
+    for (family,expected) in [("order_step",step),("work_item",order),("work_item",ticket)] {
+        // A missing row or an old revision would also return zero updates.
+        let address = record_location(secret,"acme",RecordKey { family:family.clone(),id:expected.require("id")? })
+        let stored = lookup_record(mut db,address)? ?? fail missing(family)
+        let row = read_document(secret,"acme",address,stored)?
+        let prior = expected.read<u64>("version")?
+        assert stored.revision == prior && row.ordered() == expected.ordered()
+        if prior == std.u64.MAX { fail conflict("dispatch fixture revision exhausted") }
+        row.number("version",prior+1)
+        expect_stale_dispatch_update(mut db,secret,address,prior,prior+1,row)?
+        assert alert_trial_contents(mut db,secret)? == before
+    }
+
+    // This role can advance the Acme checkpoint. Retry its old revision
+    // while the first update is still provisional, then roll back both owners.
+    let original = record_position(mut db,secret,"acme",true)?
+    let next = next_generation(original,0,0)?
+    let address = position_address(secret,"acme")
+    assert original.generation == 1 && next.generation == 2
+    store_record(mut db,secret,"acme",address,next.generation,next,.Some(original.generation))?
+    let saved = record_position(mut db,secret,"acme",false)?
+    assert std.json.encode(saved) == std.json.encode(next)
+    let advanced = alert_trial_contents(mut db,secret)?
+    assert advanced != before
+    expect_stale_dispatch_update(mut db,secret,address,original.generation,next.generation,next)?
+    assert alert_trial_contents(mut db,secret)? == advanced
+}
+
 priv fn compare_record_order_progress(config: openmsp.postgres.Config,path: str)
     needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
@@ -110,7 +155,7 @@ priv fn compare_record_order_progress(config: openmsp.postgres.Config,path: str)
     provide { std.sim.SimClockStore,std.sim.SimClock } {
         std.sim.ClockCtrl.set_wall_base(clock)
         let s = transport_fixture(path)?
-        let (pin,reads,published,_) = order_progress_trial(s)?
+        let (pin,reads,published,originals) = order_progress_trial(s)?
         assert reads.len() == 17 && published.len() == 12
         {
             let db = openmsp.postgres.connect(config)?
@@ -125,6 +170,8 @@ priv fn compare_record_order_progress(config: openmsp.postgres.Config,path: str)
             assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
             compare_published_reads(mut db,s.secret,published)?
             assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+            check_dispatch_updates(mut db,s.secret,move originals,before)?
+            assert trial_progress_rows(mut db)? == marks
         }
         expect_empty_acme_target(config,s.secret)?
         let _ = inspect_store(path,s.secret,pin)?
