@@ -1,0 +1,170 @@
+namespace openmsp
+
+// Compare ciphertext as well as logical replies. A rollback or a replay must
+// not even rotate a salt on an otherwise unchanged row in this fixture.
+priv fn stored_alarm_evidence(stores: AlarmSessions,expected: Doc,grant: Option<Doc> = .None) -> str
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let secret = stores.local.secret
+    selected_company(mut db,secret,"acme")?
+    verify_alarm_entries(mut db,secret,expected,grant)?
+    let result = alarm_record_digest(mut db)?
+    openmsp.postgres.commit(mut db)?
+    result
+}
+
+priv fn verify_alarm_entries(mut db: openmsp.postgres.Session,secret: str,expected: Doc,grant: Option<Doc> = .None)
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let position = record_position(mut db,secret,"acme",false)?
+    let head = expected.child("audit_seal")
+    let last = head.read<u64>("tenant_seq")?
+    let hash = head.require("entry_hash_sha256")?
+    if grant is .Some(reply) {
+        assert last < std.u64.MAX && position.sequence == last+1
+        verify_lease_entry(mut db,secret,position,hash,reply)?
+    } else {
+        assert position.sequence == last && position.head == hash
+    }
+    assert last >= 2
+    let previous = ""
+    let first = last-1
+    for number in [first,last] {
+        let address = record_location(secret,"acme",RecordKey { family:"audit",id:"$number" })
+        let row = lookup_record(mut db,address)? ?? fail missing("audit")
+        assert row.revision == number
+        let entry = decrypt<Entry>(secret,"acme",record_binding(address,number),row.box)?
+        if number == first { previous = entry.change.previous_hash.clone() }
+        assert valid_journal_link(entry,"acme",number,previous)
+        previous = entry.hash.clone()
+        let change = entry.change
+        let family = if number == first { "alarm" } else { "delivery" }
+        assert change.collection == family && change.operation == Operation.AcknowledgeAlarm.wire()
+        let physical = record_location(secret,"acme",RecordKey { family:family.clone(),id:change.entity_id.clone() })
+        let sealed = lookup_record(mut db,physical)? ?? fail missing(family)
+        let data = read_document(secret,"acme",physical,sealed)?
+        assert matches_recorded_change("acme",change,data)
+        if number == first {
+            assert data.ordered() == expected.child("alarm").ordered()
+        } else {
+            assert data.read<DeliveryStatus>("status")? == .Pending && data.num("jetstream_seq") == first
+            let body = parse(data.require("payload")?)?
+            assert body.child("event").ordered() == expected.child("alarm").ordered()
+        }
+    }
+    assert previous == hash
+}
+
+priv fn alarm_record_digest(mut db: openmsp.postgres.Session) -> str
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { openmsp.postgres.Error } {
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT tenant,family,row_id,revision::text,sealed FROM work.records ORDER BY tenant,family,row_id LIMIT 201",
+        [],5,201)?
+    assert !rows.is_empty() && rows.len() <= 200
+    digest(std.json.encode(rows))
+}
+
+priv fn reject_provisional_ack(stores: AlarmSessions,actor: Principal,q: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let provisional = process_record_alarm(mut db,stores.local.secret,"acme",actor,.AcknowledgeAlarm,q)?
+    assert provisional.child("alarm").num("version") == 3 && provisional.has("audit_seal")
+    // Force a real database error after all the secondary writes. The
+    // rejected connection must refuse COMMIT, even if the caller tries.
+    let failure = try openmsp.postgres.query(mut db,c"SELECT (1 / $1::integer)::text",["0"],1,1)
+    assert failure is .Err(.Failed)
+    assert (try openmsp.postgres.commit(mut db)) is .Err(.Failed)
+}
+
+priv fn lost_alarm_reply(stores: AlarmSessions,actor: Principal,accepted: Doc,release: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let secret = stores.local.secret
+    selected_company(mut db,secret,"acme")?
+    let earlier = record_position(mut db,secret,"acme",false)?
+    assert earlier.head == accepted.child("audit_seal").text("entry_hash_sha256")
+    // Discard a real committed reply. This models loss between the server
+    // and the caller, not a network failure inside libpq.
+    let _ = run_record_alarm(stores.config,secret,actor,.AcknowledgeAlarm,release)?
+    let rival = release.clone()
+    rival.set("idempotency_key","competing-release")
+    let lost = try {
+        let _ = process_record_alarm(mut db,secret,"acme",actor,.AcknowledgeAlarm,rival)?
+        false
+    } catch {
+        openmsp.postgres.Error.Conflict => true
+        _ => ?
+    }
+    assert lost
+}
+
+priv fn release_after_claim(claim: Doc) -> Doc {
+    let release = claim.clone()
+    release.number("expected_version",2)
+    release.toggle("acknowledged",false)
+    release.set("idempotency_key","release-after-recovery")
+    release
+}
+
+priv fn verify_alarm_recovery(stores: AlarmSessions,actor: Principal,accepted: Doc,claim: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = stored_alarm_evidence(stores,accepted)?
+    let release = release_after_claim(claim)
+    reject_provisional_ack(stores,actor,release)?
+    assert stored_alarm_evidence(stores,accepted)? == before
+    lost_alarm_reply(stores,actor,accepted,release)?
+    let replayed = paired_alarm(stores,actor,.AcknowledgeAlarm,release)?
+    assert replayed.child("alarm").num("version") == 3
+    assert replayed.child("audit_seal").num("tenant_seq") == accepted.child("audit_seal").num("tenant_seq")+2
+    let after = stored_alarm_evidence(stores,replayed)?
+    assert after != before
+    assert paired_alarm(stores,actor,.AcknowledgeAlarm,release)?.ordered() == replayed.ordered()
+    assert stored_alarm_evidence(stores,replayed)? == after
+}
+
+// Rebuild only the local comparison store. Inspect the reopened server
+// before retrying any command so a caller cannot repair missing writes.
+priv fn verify_reopened_alarms(stores: AlarmSessions,actor: Principal,imported: Doc,prior: Doc) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let shift = imported.clone()
+    shift.set("idempotency_key","rowan-no-change")
+    let idle = imported.clone()
+    idle.set("idempotency_key","stay-open")
+    let claim = idle.clone()
+    claim.set("idempotency_key","claim")
+    claim.toggle("acknowledged",true)
+    let release = release_after_claim(claim)
+    let provider = assigned_responder()
+    let assigned = run_command(s.path,s.secret,provider,.AcknowledgeAlarm,shift)?
+    let unchanged = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,idle)?
+    let accepted = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,claim)?
+    std.sim.ClockCtrl.advance(3000000000)
+    let released = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,release)?
+    let ask = first_alarm_route(s)?
+    let grant = run_command(s.path,s.secret,record_worker("day"),.ClaimDelivery,ask)?
+    let first_claim = grant.read<Doc>("delivery")?
+    let evidence: Option<Doc> = .Some(grant)
+    let before = stored_alarm_evidence(stores,released,evidence)?
+    let snapshot = inspect_store(s.path,s.secret,"")?
+    compare_alarm_readback(stores,snapshot.snapshot_id)?
+    let latest = alarm_session_views(stores,actor,imported.require("alarm_id")?)?
+    assert latest.child("alarm").num("version") == 3
+    replay_held_ack(stores,actor,imported,prior,before)?
+    replay_held_ack(stores,provider,shift,assigned,before)?
+    replay_held_ack(stores,actor,idle,unchanged,before)?
+    replay_held_ack(stores,actor,claim,accepted,before)?
+    replay_held_ack(stores,actor,release,released,before)?
+    expire_reopened_lease(stores,ask,first_claim)?
+    assert stored_alarm_evidence(stores,released,evidence)? == before
+    first_claim
+}

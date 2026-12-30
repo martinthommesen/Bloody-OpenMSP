@@ -184,6 +184,8 @@ The default runs `app` and then `skills`. Use `host` for a shorter installation 
 
 The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable and [test a real peer](verification/postgres-preflight.md#exercise-a-real-peer) in a disposable cluster. The demo, CLI, listener and workers still use the local encrypted store.
 
+To check the [record adapter](adr/0006-record-storage.md), also run the [private PostgreSQL exercise](verification/postgres-runner.md#exercise-the-private-database) on Linux. CI runs it separately. The default suite exercises the client protocol and builds the local fixture without starting the database server.
+
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
 
 ## Choose tests while editing

@@ -1,0 +1,135 @@
+namespace openmsp
+
+test "a recovered grant belongs to the first job and cannot be recovered with another claim" {
+    let t = queued_alarms(2)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let previous = t.head()
+    let initial = worker_checkpoint(t)?
+    let reply = commit_test(mut t,.ClaimDelivery,ask)?
+    let saved = worker_checkpoint(t)?
+    let row = t.get("delivery",reply.child("delivery").require("id")?)?
+    let entry = t.data.journal.get(initial.sequence) ?? fail missing("claim entry")
+    assert matches_alarm_lease(saved,previous,reply,entry,row)?
+    assert !matches_alarm_lease(initial,previous,reply,entry,row)?
+    let keyed = ask.clone()
+    keyed.set("idempotency_key","claim-again")
+    assert refused_command(mut t,.ClaimDelivery,keyed,400)
+    let other = compare_worker_projection(mut t,.ClaimDelivery,ask)?
+    assert !matches_alarm_lease(saved,previous,other,entry,row)?
+    assert other.child("delivery").require("id")? != row.require("id")?
+}
+
+// The synthetic v25 grant is reconstructed independently on every reopen.
+// A lease token is never stored in a test log or sent to a receiver.
+priv fn matches_alarm_lease(p: RecordPosition,previous: str,reply: Doc,entry: Entry,row: Doc) -> bool fails { Fault } {
+    let expected = reply.read<Doc>("delivery")?
+    let seal = reply.read<Doc>("audit_seal")?
+    let id = expected.require("id")?
+    let due = expected.read<u64>("next_attempt_at")?
+    if p.jobs.len() != 2 || p.sequence == 0 || p.sequence != seal.read<u64>("tenant_seq")? ||
+        p.head != seal.require("entry_hash_sha256")? || entry.hash != p.head ||
+        !valid_journal_link(entry,"acme",p.sequence,previous) { return false }
+    let c = entry.change
+    let slot = p.jobs[0]
+    !c.deleted && c.operation == Operation.ClaimDelivery.wire() && c.actor == "day" &&
+        c.collection == "delivery" && c.entity_id == id && matches_recorded_change("acme",c,row) &&
+        slot.id == id && slot.revision == 2 && slot.due == due && slot.subscription == row.text("subscription_id") &&
+        due >= 60 && due-60 == c.occurred_at && row.read<u64>("next_attempt_at")? == due &&
+        row.read<u64>("version")? == 2 && row.read<u64>("attempt_count")? == 1 &&
+        row.read<DeliveryStatus>("status")? == .Sending && !row.has("lease") &&
+        expected.require("lease_actor")? == "day" && row.text("lease_actor") == "day" &&
+        std.crypto.ct_eq(row.text("lease_hash"),digest(expected.require("lease")?))
+}
+
+priv fn first_alarm_route(s: Server) -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let routes = test_owner(s,.ListHubSubscriptions,field("tmf_api_code","TMF642"))?.read<Vec<Doc>>("subscriptions")?
+    if routes.len() != 1 { fail conflict("expected one active alarm hub") }
+    alarm_destinations(routes[0])?
+}
+
+// Only the fresh phase can issue this persistent command to PostgreSQL.
+priv fn commit_alarm_lease(stores: AlarmSessions) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault } {
+    let s = stores.local
+    let day = record_worker("day")
+    let ask = first_alarm_route(s)?
+    let local = run_command(s.path,s.secret,day,.ClaimDelivery,ask)?
+    let confirmed = run_record_alarm(stores.config,s.secret,day,.ClaimDelivery,ask)?
+    let same = local.ordered() == confirmed.ordered()
+    assert same
+    confirmed.read<Doc>("delivery")?
+}
+
+priv fn verify_lease_entry(mut db: openmsp.postgres.Session,secret: str,p: RecordPosition,previous: str,reply: Doc)
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let entry = ordered_value<Entry>(mut db,secret,"acme","audit",p.sequence,p.sequence)?
+    let id = reply.child("delivery").require("id")?
+    let address = record_location(secret,"acme",RecordKey { family:"delivery",id:id.clone() })
+    let sealed = lookup_record(mut db,address)? ?? fail missing("claimed delivery")
+    let row = read_document(secret,"acme",address,sealed)?
+    let matches = matches_alarm_lease(p,previous,reply,entry,row)?
+    assert matches
+}
+
+// A missing receipt must never be repaired by the recovery test itself.
+// Even a successful comparison leaves the transaction to roll back.
+priv fn replay_held_ack(stores: AlarmSessions,actor: Principal,q: Doc,expected: Doc,before: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let replay = paired_provisional_command(mut db,stores.local,actor,.AcknowledgeAlarm,q)?
+    assert replay.ordered() == expected.ordered()
+    assert alarm_record_digest(mut db)? == before
+}
+
+priv fn refuse_lease_call(mut db: openmsp.postgres.Session,secret: str,actor: Principal,op: Operation,q: Doc,status: u64)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = alarm_record_digest(mut db)?
+    let tenant = alarm_record_scope(actor,op,q)?
+    let refused = try {
+        let _ = process_record_alarm(mut db,secret,tenant,actor,op,q)?
+        false
+    } catch {
+        Fault { status:actual,.. } if actual == status => true
+        _ => ?
+    }
+    assert refused && alarm_record_digest(mut db)? == before
+}
+
+// Exercise a second outcome of the same committed grant. Keep this clock
+// and every provisional write local to the trial.
+priv fn expire_reopened_lease(stores: AlarmSessions,ask: Doc,first_claim: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    selected_company(mut db,secret,"acme")?
+    let day = record_worker("day")
+    let night = record_worker("night")
+    let id = first_claim.require("id")?
+    let expiry = first_claim.read<u64>("next_attempt_at")?
+    if expiry == 0 || expiry > 9223372036 { fail conflict("invalid fixture deadline") }
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base((expiry-1).to_i64()*1000000000)
+        let direct = field<Vec<str>>("subscription_ids",[first_claim.require("subscription_id")?])
+        refuse_lease_call(mut db,secret,night,.ClaimDelivery,direct,400)?
+        let early = process_record_alarm(mut db,secret,"acme",night,.ClaimDelivery,ask)?.child("delivery")
+        assert early.require("id")? != id && early.num("attempt_count") == 1
+        std.sim.ClockCtrl.advance(1000000000)
+        assert wall_seconds() == expiry
+        let old = delivery_report(first_claim,204)
+        refuse_lease_call(mut db,secret,day,.CompleteDelivery,old,403)?
+        let replacement = process_record_alarm(mut db,secret,"acme",night,.ClaimDelivery,ask)?.child("delivery")
+        assert replacement.require("id")? == id && replacement.num("attempt_count") == 2
+        refuse_lease_call(mut db,secret,night,.CompleteDelivery,old,403)?
+        let report = delivery_report(replacement,204)
+        let done = process_record_alarm(mut db,secret,"acme",night,.CompleteDelivery,report)?
+        assert done.read<DeliveryStatus>("status")? == .Delivered
+    }
+}

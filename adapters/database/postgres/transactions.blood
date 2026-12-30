@@ -1,0 +1,178 @@
+namespace openmsp
+
+priv fn record_problem(e: openmsp.postgres.Error) -> Fault {
+    match e {
+        .Conflict => Fault { status:503,code:"store_busy",message:"Database conflict. Retry the same command." }
+        .Uncertain => Fault { status:503,code:"commit_unknown",message:"Commit outcome unknown. Reconcile the result or replay with the original key. Never send on an unconfirmed claim." }
+        .Failed => Fault { status:503,code:"store_unavailable",message:"The record store could not complete the transaction." }
+    }
+}
+
+priv fn alarm_record_scope(who: Principal,op: Operation,q: Doc) -> str fails { Fault } {
+    match op {
+        .ListAlarms | .GetAlarm | .AcknowledgeAlarm | .ClaimDelivery | .CompleteDelivery => resolve_scope(who,q,op.route())?
+        _ => fail invalid("command outside alarm qualification")
+    }
+}
+
+priv fn record_position(mut db: openmsp.postgres.Session,secret: str,tenant: str,lock: bool)
+    -> RecordPosition needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let address = position_address(secret,tenant)
+    let record = lookup_record(mut db,address,lock)? ?? fail conflict("missing record checkpoint")
+    let position = decrypt<RecordPosition>(secret,tenant,record_binding(address,record.revision),record.box)?
+    if position.generation == 0 || position.generation != record.revision || (position.sequence == 0 &&
+        (!position.head.is_empty() || !position.first.is_empty())) ||
+        (position.sequence != 0 && (!digest_text(position.first) || !digest_text(position.head))) {
+        fail conflict("invalid record checkpoint")
+    }
+    check_record_zone_names(position.zone_names)?
+    position
+}
+
+// This is an in-memory prefix for the command. The v25 segment writer never
+// receives it. It describes exactly the history before the pending changes.
+priv fn record_prefix(position: RecordPosition) -> JournalPrefix {
+    JournalPrefix { count:position.sequence,first:position.first.clone(),head:position.head.clone() }
+}
+
+priv fn read_alarm_directory(mut db: openmsp.postgres.Session,mut t: Tx)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let directory = record_position(mut db,t.secret,"_provider",false)?
+    t.directory.archived = record_prefix(directory)
+    load_document(mut db,t.secret,"_provider",mut t.directory,"tenant",t.tenant)?
+    if t.who.role == .ProviderOperator {
+        let id = operator_index_id(t.tenant,t.who.actor)
+        load_document(mut db,t.secret,"_provider",mut t.directory,"operator_schedule",id)?
+        if assigned_period(t.directory,t.tenant,t.who.actor,t.now)?.is_none() { fail denied() }
+    }
+    let _ = t.settings()?
+}
+
+priv fn read_alarm_authority(mut db: openmsp.postgres.Session,mut t: Tx)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    if t.who.role == .ProviderOperator {
+        let period = assigned_period(t.directory,t.tenant,t.who.actor,t.now)? ?? fail denied()
+        load_document(mut db,t.secret,t.tenant,mut t.data,"operator_assignment",period.assignment_id)?
+    }
+    let settings = t.settings()?
+    if settings.child("autonomy_governance").flag("require_jit_for_msp") && t.who.role.support_actor() {
+        load_document(mut db,t.secret,t.tenant,mut t.data,"jit",t.who.actor)?
+        let lease = t.get("jit",t.who.actor) ?? fail denied()
+        load_document(mut db,t.secret,t.tenant,mut t.data,"work_item",lease.text("work_item_id"))?
+    }
+}
+
+priv fn read_alarm_retry(mut db: openmsp.postgres.Session,mut t: Tx,key: str)
+    -> bool needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let address = record_location(t.secret,t.tenant,RecordKey { family:"reply",id:key.clone() })
+    let .Some(record) = lookup_record(mut db,address)? else { return false }
+    if record.revision != 0 { fail conflict("invalid receipt revision") }
+    let receipt = decrypt<Receipt>(t.secret,t.tenant,record_binding(address,0),record.box)?
+    if !digest_text(receipt.fingerprint) { fail conflict("invalid receipt fingerprint") }
+    t.data.receipts.insert(key.clone(),receipt)
+    true
+}
+
+priv fn save_alarm_effects(mut db: openmsp.postgres.Session,t: Tx,position: RecordPosition,new_key: Option<str>)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let entries = t.data.journal
+    if entries.is_empty() && new_key.is_none() { return }
+    // Only deliveries are new rows. An alarm stays at its original ordinal.
+    let added = if entries.is_empty() { 0u64 } else { entries.len()-1 }
+    let updated = position.clone()
+    refresh_delivery_index(mut updated,t)?
+    let replies = stage_record_reply(mut db,t,position,new_key)?
+    save_prefix(mut db,t.secret,t.tenant,updated,entries,added,replies)?
+    if !entries.is_empty() {
+        for i in 0..entries.len() {
+            let change = entries[i].change
+            let family = if i == 0 { "alarm" } else { "delivery" }
+            if change.deleted || change.collection != family { fail conflict("unexpected alarm effect") }
+            let row = t.get(family,change.entity_id)?
+            if !matches_recorded_change(t.tenant,change,row) { fail conflict("record differs from its journal entry") }
+            let address = record_location(t.secret,t.tenant,RecordKey { family:family.clone(),id:change.entity_id.clone() })
+            let version = row.read<u64>("version")?
+            if version == 0 || (i > 0 && version != 1) { fail conflict("invalid effect version") }
+            let prior: Option<u64> = if i == 0 { .Some(version-1) } else { .None }
+            if i > 0 {
+                append_row_key(mut db,t.secret,t.tenant,position.rows+(i-1),"$family/${change.entity_id}")?
+            }
+            store_record(mut db,t.secret,t.tenant,address,version,row,prior)?
+        }
+    }
+}
+
+priv fn process_record_alarm(mut db: openmsp.postgres.Session,secret: str,tenant: str,who: Principal,op: Operation,q: Doc)
+    -> Doc needs { openmsp.postgres.Pg,std.sys.Random,std.sys.Clock,std.sys.Fs } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,secret,tenant)?
+    let t = Tx { secret:secret.clone(),tenant:tenant.clone(),who:who.clone(),op,now:wall_seconds() }
+    // A provider operator needs a current directory assignment even to
+    // open the company. Check the approval again after any wait for a lock.
+    read_alarm_directory(mut db,mut t)?
+    let position = record_position(mut db,secret,tenant,op.route().writes())?
+    t.now = wall_seconds()
+    t.data.archived = record_prefix(position)
+    read_alarm_authority(mut db,mut t)?
+    let plan = authorize_command(t,q)?
+    load_zones(mut t,q,position.zone_names)?
+    if op == .ListAlarms {
+        if q.has("affected_resource_uri") {
+            let id = q.text("affected_resource_uri").trim().clone()
+            load_document(mut db,secret,tenant,mut t.data,"alias",id)?
+        }
+        return indexed_alarms(mut db,t,q)?
+    }
+    let next: Option<str> = .None
+    if plan.retry is .Some(identity) {
+        if read_alarm_retry(mut db,mut t,identity.key)? { return execute_authorized(mut t,q,move plan)? }
+        next = .Some(identity.key.clone())
+    }
+    if op is .ClaimDelivery | .CompleteDelivery {
+        return process_record_delivery(mut db,mut t,q,move plan,position,next)?
+    }
+    let id = q.require("alarm_id")?
+    load_document(mut db,secret,tenant,mut t.data,"alarm",id)?
+    if op == .AcknowledgeAlarm {
+        let row = t.get("alarm",id)?
+        if row.read<u64>("version")? == std.u64.MAX || position.sequence > std.u64.MAX-1-MAX_ALARM_HUBS {
+            fail conflict("alarm revision or journal exhausted")
+        }
+        read_alarm_hubs(mut db,mut t)?
+    }
+    let reply = execute_authorized(mut t,q,move plan)?
+    if op == .AcknowledgeAlarm { save_alarm_effects(mut db,t,position,next)? }
+    reply
+}
+
+priv fn record_transaction_result<T>(move command: Result<T,Fault>,completion: Result<(),openmsp.postgres.Error>)
+    -> T fails { Fault } {
+    if completion is .Err(e) { fail record_problem(e) }
+    command?
+}
+
+// Keep rejections as data until rollback succeeds. Propagating one too
+// early would hide a failed rollback during deferred session cleanup.
+priv fn finish_record_transaction<T>(move db: openmsp.postgres.Session,move command: Result<T,Fault>)
+    -> T needs { openmsp.postgres.Pg } fails { Fault } {
+    let completion = try {
+        defer openmsp.postgres.close(move db)?
+        if command.is_ok() { openmsp.postgres.commit(mut db)? }
+    }
+    record_transaction_result(move command,completion)?
+}
+
+priv fn run_record_alarm(config: openmsp.postgres.Config,secret: str,who: Principal,op: Operation,q: Doc)
+    -> Doc needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } fails { Fault } {
+    let tenant = alarm_record_scope(who,op,q)?
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    let command = try {
+        openmsp.postgres.start(mut db) catch { e => fail record_problem(e) }
+        process_record_alarm(mut db,secret,tenant,who,op,q) catch {
+            Fault { status,code,message } => fail Fault { status,code,message }
+            openmsp.postgres.Error.Conflict => fail record_problem(.Conflict)
+            openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+            openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+        }
+    }
+    finish_record_transaction(move db,move command)?
+}

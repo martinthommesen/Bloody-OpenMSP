@@ -1,0 +1,175 @@
+namespace openmsp
+
+priv struct AlarmTrial {
+    priv config: openmsp.postgres.Config
+    priv reopen: bool
+    priv measure: bool
+}
+
+// Only an absent selector may default to the fresh, write-capable exercise.
+priv fn record_setting(name: str) -> Option<str> needs { std.sys.Env } fails { Fault } {
+    let value = std.sys.Env.var_bytes(name) ?? return .None
+    if value.is_empty() { fail invalid("Unset $name instead of leaving it empty.") }
+    .Some(value.to_str() ?? fail invalid("Use UTF-8 for $name."))
+}
+
+priv fn alarm_test_profile() -> Option<AlarmTrial> needs { std.sys.Env } fails { Fault } {
+    let directory = record_setting("OPENMSP_TEST_SOCKET")? ?? ""
+    let user = record_setting("OPENMSP_TEST_USER")? ?? ""
+    let recovery = record_setting("OPENMSP_TEST_RECOVERY")? ?? ""
+    let measure = record_setting("OPENMSP_TEST_MEASURE")? ?? ""
+    if directory.is_empty() && user.is_empty() && recovery.is_empty() && measure.is_empty() { return .None }
+    if directory.is_empty() || user.is_empty() { fail invalid("Set both alarm test socket and test user.") }
+    if !recovery.is_empty() && recovery != "reopen" { fail invalid("Unknown database exercise.") }
+    if !measure.is_empty() && (measure != "1" || !recovery.is_empty()) {
+        fail invalid("Set OPENMSP_TEST_MEASURE=1 only for a fresh comparison.")
+    }
+    let config = openmsp.postgres.Config { directory,port:57543,server:user.clone(),client:user }
+    .Some(AlarmTrial { config,reopen:recovery == "reopen",measure:measure == "1" })
+}
+
+priv fn check_alarm_source(s: Server) -> str
+    needs { std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let report = inspect_store(s.path,s.secret,"")?
+    assert report.partitions == 3 && report.receipts == 4
+    let source = open_verified_source(s.path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    let .Some(directory) = next_source_partition(mut source)? else { fail missing("directory") }
+    assert directory.owner == "_provider" && directory.data.has("tenant","acme") && directory.data.has("tenant","west")
+    assert directory.data.has("tenant","north") && !source.owners.contains("north")
+    let .Some(company) = next_source_partition(mut source)? else { fail missing("acme") }
+    assert company.owner == "acme" && company.data.all("alarm").len() == 3 && company.data.all("work_item").len() == 2
+    assert company.data.receipt_pages.is_empty() && company.data.receipts.len() == 3
+    let .Some(west) = next_source_partition(mut source)? else { fail missing("west") }
+    assert west.owner == "west" && west.data.receipts.len() == 1 && next_source_partition(mut source)?.is_none()
+    report.snapshot_id
+}
+
+priv fn refuse_incomplete_fixture(stores: AlarmSessions,expected: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let source = open_verified_source(stores.local.path,secret,expected)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    assert begin_transfer(mut db,secret,source.report,source.owners)? == .Install
+    let .Some(first) = next_source_partition(mut source)? else { fail missing("directory") }
+    let SourcePartition { owner,data,.. } = move first
+    import_alarm_partition(mut db,secret,owner,move data)?
+    let .Some(company) = next_source_partition(mut source)? else { fail missing("acme") }
+    let SourcePartition { data:damaged,.. } = move company
+    let hooks = damaged.all("subscription")
+    assert hooks.len() == 1
+    drop_row(mut damaged,"subscription",hooks[0].require("id")?)
+    let refused = try {
+        import_alarm_partition(mut db,secret,"acme",move damaged)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == "current row count does not match history" => true
+        _ => ?
+    }
+    assert refused
+}
+
+test "alarm qualification compares the private record store with a fresh v25 fixture" {
+    provide { std.sys.Env.Test } {
+        assert alarm_test_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/test")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        assert alarm_test_profile()? is .Some(p) && p.reopen && !p.measure
+        std.sys.Env.Test.set_bytes("OPENMSP_TEST_RECOVERY",b"\xff")?
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","unknown")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","1")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.unset("OPENMSP_TEST_RECOVERY")
+        assert alarm_test_profile()? is .Some(p) && !p.reopen && p.measure
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","true")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set_bytes("OPENMSP_TEST_MEASURE",b"\xff")?
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","")
+        assert (try alarm_test_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.unset("OPENMSP_TEST_MEASURE")
+        assert alarm_test_profile()? is .Some(p) && !p.reopen && !p.measure
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("alarm-comparison")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("baseline.db")?)?
+            let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+            let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"north","display_name":"North"}"#)?)?
+            let input = disk_issue("sid:array","disk-a")
+            input.set("probable_cause",std.text.repeat("A",13000))
+            let first = test_owner(s,.IngestAlarm,input)?.child("alarm")
+            let other = test_owner(s,.IngestAlarm,disk_issue("sid:remote","remote"))?.child("alarm")
+            let last = test_owner(s,.IngestAlarm,disk_issue("sid:array","disk-b"))?.child("alarm")
+            let work = first.require("work_item_id")?
+            assert last.require("work_item_id")? == work && other.require("work_item_id")? != work
+            let _ = test_owner(s,.RegisterHubSubscription,alarm_subscription())?
+            let responder = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
+            let imported = alarm_ack(first.require("id")?,1,false)
+            imported.set("tenant_id","acme")
+            imported.set("idempotency_key","before-cutover")
+            let prior = run_command(s.path,s.secret,responder,.AcknowledgeAlarm,imported)?
+            assert prior.child("alarm").ordered() == first.ordered() && !prior.has("audit_seal")
+            setup_record_shift(s)?
+            let checkpoint = check_alarm_source(s)?
+            if alarm_test_profile()? is .Some(profile) {
+                if std.os.target() is .Linux {
+                    provide { openmsp.postgres.Pg } {
+                        let stores = AlarmSessions { local:s,config:profile.config.clone() }
+                        let first_claim = if !profile.reopen {
+                            compare_financial_source(profile.config,dir.join("finance-control.db")?)?
+                            compare_service_source(profile.config,dir.join("services.db")?)?
+                            compare_reply_capacity(profile.config,dir.join("reply-bounds.db")?)?
+                            compare_record_zone_failure(profile.config,dir.join("zone-control.db")?)?
+                            refuse_incomplete_fixture(stores,checkpoint)?
+                            assert seed_alarm_records(stores.config,stores.local.path,stores.local.secret,checkpoint)? == .Install
+                            verify_record_scope(stores,checkpoint)?
+                            compare_alarm_readback(stores,checkpoint,true)?
+                            if profile.measure {
+                                let report = measure_record_commands(stores,responder,imported,prior)?
+                                assert output("OPENMSP_MEASURE=${std.json.encode(report)}") == 0
+                                assert report.valid
+                            }
+                            refuse_surplus_member(stores)?
+                            retry_transfer(stores,checkpoint,false)?
+                            verify_tenant_progress(stores,responder,imported)?
+                            std.sim.ClockCtrl.advance(2000000000)
+                            // Commit a key without a journal entry. The source
+                            // is still the exact frozen copy at this point.
+                            let idle = imported.clone()
+                            idle.set("idempotency_key","stay-open")
+                            let stored = run_record_alarm(stores.config,stores.local.secret,responder,.AcknowledgeAlarm,idle)?
+                            assert !stored.has("audit_seal")
+                            retry_transfer(stores,checkpoint,true)?
+                            verify_record_shift(stores,imported)?
+                            compare_alarm_sessions(stores,responder,imported,prior)?
+                            commit_alarm_lease(stores)?
+                        } else {
+                            std.sim.ClockCtrl.advance(2000000000)
+                            verify_reopened_alarms(stores,responder,imported,prior)?
+                        }
+                        check_empty_company(stores)?
+                        let updated = inspect_store(stores.local.path,stores.local.secret,"")?
+                        compare_alarm_readback(stores,updated.snapshot_id)?
+                        retry_transfer(stores,updated.snapshot_id,true)?
+                        verify_record_deliveries(stores,first_claim)?
+                    }
+                } else { fail invalid("The live alarm fixture requires Linux.") }
+            }
+        }
+    }
+}

@@ -1,0 +1,615 @@
+namespace pgcheck
+
+// Only the selected installations are external. Both clusters and the
+// archive belong to this run. Never restore caller-provided data.
+priv const SCHEMA: str = "adapters/database/postgres/schema.sql"
+priv const LIVE: str = "tests/postgres/live.blood"
+priv const ROLLBACK: str = "tests/postgres/rollback_timeout.blood"
+priv const PORT: str = "57543"
+
+priv struct Cluster {
+    priv root: str
+    priv bin: str
+    priv lib: str
+}
+
+priv struct Trial {
+    priv source: Cluster
+    priv target: Cluster
+    priv user: str
+    priv compiler: str
+    priv schema: str
+    priv measure: bool = false
+}
+
+priv fn requested_measurement() -> Option<bool> needs { std.sys.Env } {
+    let raw = std.sys.Env.var_bytes("OPENMSP_TEST_MEASURE") ?? return .Some(false)
+    if !std.bytes.eq(raw.view_of(),['1']) { return .None }
+    .Some(true)
+}
+
+priv fn valid_user(user: str) -> bool {
+    if user.is_empty() || user.len() > 63 || user == "root" || user == "openmsp" || user.starts_with("pg_") { return false }
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        if !std.text.is_ascii_alpha(c) && c != '_' && !(i > 0 && (std.text.is_ascii_digit(c) || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn valid_host(os: std.os.Os,arch: Option<std.os.CpuArch>,uid: Option<u32>) -> bool {
+    os == .Linux && arch is .Some(.X86_64) && uid is .Some(id) && id > 0
+}
+
+priv fn library_path(t: Cluster, name: str) -> Option<str> needs { std.sys.Env } {
+    let current = std.os.env(name) ?? ""
+    if t.lib.is_empty() {
+        if current.is_empty() { return .None }
+        return .Some(current)
+    }
+    if current.is_empty() { return .Some(t.lib.clone()) }
+    .Some("${t.lib}:$current")
+}
+
+priv fn pg_command(t: Cluster,tool: str,args: Vec<str>) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("${t.bin}/$tool")
+    cmd.cwd = t.root.clone()
+    cmd.timeout_ns = 120_000_000_000
+    cmd.args = args.clone()
+    let env: Vec<str> = ["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC","HOME=${t.root}"]
+    if library_path(t,"LD_LIBRARY_PATH") is .Some(path) { env.push("LD_LIBRARY_PATH=$path") }
+    cmd.env = .Some(env)
+    cmd
+}
+
+priv fn output(cmd: std.sys.Command,trimmed: bool = true) -> Option<str> needs { std.sys.Process } {
+    let result = std.sys.Process.run_status(cmd) ?? return .None
+    if result.timed_out || !(result.status is .Code {code:0}) { return .None }
+    if !trimmed { return .Some(result.stdout) }
+    .Some(result.stdout.trim().clone())
+}
+
+priv fn tool_version(tool: str,raw: str) -> Option<str> {
+    let tail = raw.strip_prefix("$tool (PostgreSQL) ") ?? return .None
+    let version = tail.split_whitespace().get(0) ?? return .None
+    let pair = version.split(".")
+    if pair.len() != 2 || (pair[0] != "17" && pair[0] != "18") { return .None }
+    let minor = std.num.parse_u64(pair[1]) ?? return .None
+    if "$minor" != pair[1] { return .None }
+    .Some(version.clone())
+}
+
+priv fn version(t: Cluster,tools: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let version = ""
+    for tool in tools {
+        let raw = output(pg_command(t,tool,["--version"])) ?? return .None
+        let current = tool_version(tool,raw) ?? return .None
+        if !version.is_empty() && version != current { return .None }
+        version = current
+    }
+    .Some(version)
+}
+
+priv fn supported_pair(source: str,target: str) -> bool {
+    (source.starts_with("17.") && (target.starts_with("17.") || target.starts_with("18."))) ||
+        (source.starts_with("18.") && target.starts_with("18."))
+}
+
+priv fn library_directory(path: str) -> bool {
+    if !std.path.is_abs_in(.Posix,path) || path.contains(":") || path.contains("\n") || path.contains("\r") { return false }
+    for part in path.split("/") { if part == "." || part == ".." { return false } }
+    true
+}
+
+priv fn preflight(mut t: Trial) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let who = pg_command(t.source,"id",["-un"])
+    who.program = "/usr/bin/id"
+    if (output(who) ?? return false) != t.user { return false }
+    if t.source.bin != t.target.bin {
+        let lib = output(pg_command(t.target,"pg_config",["--libdir"])) ?? return false
+        if !library_directory(lib) || !(std.sys.Fs.exists("$lib/libpq.so.5") ?? false) ||
+            !(std.sys.Fs.exists("$lib/libpq.so") ?? false) { return false }
+        t.target.lib = lib
+    }
+    let source = version(t.source,["postgres","initdb","psql"]) ?? return false
+    let target = version(t.target,["postgres","initdb","psql","pg_dump","pg_restore"]) ?? return false
+    supported_pair(source,target)
+}
+
+priv fn initialize(t: Cluster,user: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let data = "${t.root}/data"
+    let init = pg_command(t,"initdb",["-D",data.clone(),"--username",user.clone(),"--encoding=UTF8",
+        "--no-locale","--data-checksums","--auth-local=peer","--auth-host=reject"])
+    if output(init).is_none() { return false }
+    let config = "listen_addresses = ''\nunix_socket_directories = '${t.root}'\nunix_socket_permissions = 0700\nport = $PORT\n"
+    config.push("jit = off\nshared_buffers = '32MB'\nmax_connections = 20\n")
+    config.push("fsync = on\nfull_page_writes = on\nsynchronous_commit = on\n")
+    config.push("log_statement = 'none'\nlog_min_error_statement = 'panic'\n")
+    config.push("log_parameter_max_length = 0\nlog_parameter_max_length_on_error = 0\n")
+    let rules = "local qualification openmsp peer map=application\nlocal all \"$user\" peer\nlocal all all reject\nhost all all all reject\n"
+    std.sys.write_text("$data/postgresql.conf",config) ?? return false
+    std.sys.write_text("$data/pg_ident.conf","application $user openmsp\n") ?? return false
+    std.sys.write_text("$data/pg_hba.conf",rules) ?? return false
+    true
+}
+
+priv fn ready(t: Cluster,pid: u32,record: str) -> bool {
+    let lines = record.split("\n")
+    lines.len() >= 8 && pid > 0 && lines[0] == "$pid" && lines[1] == "${t.root}/data" &&
+        lines[3] == PORT && lines[4] == t.root && lines[5].is_empty() && lines[7].trim() == "ready"
+}
+
+priv fn await_ready(t: Cluster, mut server: std.sys.IoChild) -> bool needs { std.sys.Fs } {
+    for _ in 0..600 {
+        if (server.wait_within(50_000_000) ?? return false).is_some() { return false }
+        let record = std.sys.Fs.read_text("${t.root}/data/postmaster.pid") ?? continue
+        if ready(t,server.pid(),record) { return true }
+    }
+    false
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Phase { Fresh, Reopen, Restored }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Stage { Inspect, Create, Schema, Restore, Grants, Client, Live, Rollback, Records, Dump }
+
+priv fn cluster(t: Trial,phase: Phase) -> Cluster {
+    if phase == .Restored { return t.target.clone() }
+    t.source.clone()
+}
+
+priv fn needed(phase: Phase,stage: Stage) -> bool {
+    match stage {
+        .Create => phase != .Reopen
+        .Schema => phase == .Fresh
+        .Restore => phase == .Restored
+        .Rollback | .Dump => phase == .Reopen
+        .Inspect | .Grants | .Client | .Live | .Records => true
+    }
+}
+
+priv fn archive(t: Trial) -> str { "${t.target.root}/records.dump" }
+
+// Include column grants and PUBLIC. The application must receive exactly
+// the expected rights from the owner with no authority to delegate them.
+priv fn grant_query() -> str {
+    r#"WITH objects(label,owner,rights) AS (
+        SELECT 'database',datdba,datacl FROM pg_database WHERE datname=current_database()
+        UNION ALL SELECT 'schema',nspowner,nspacl FROM pg_namespace WHERE nspname='work'
+        UNION ALL SELECT relname::text,relowner,relacl FROM pg_class
+            WHERE relnamespace='work'::regnamespace AND relkind='r'
+        UNION ALL SELECT relname||'.'||attname,relowner,attacl FROM pg_class JOIN pg_attribute ON attrelid=pg_class.oid
+            WHERE relnamespace='work'::regnamespace AND relkind='r' AND attnum>0 AND NOT attisdropped
+    )
+    SELECT string_agg(label||'.'||privilege_type,',' ORDER BY label,privilege_type)
+    FROM objects CROSS JOIN LATERAL aclexplode(rights) WHERE grantee<>owner
+    HAVING bool_and(owner=(SELECT oid FROM pg_roles WHERE rolname=current_user)
+        AND grantor=owner AND grantee='openmsp'::regrole AND NOT is_grantable)
+        AND (SELECT count(*) FROM pg_class WHERE relnamespace='work'::regnamespace AND relkind='r'
+             AND relname IN ('records','members') AND relrowsecurity)=2
+        AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member='openmsp'::regrole)"#
+}
+
+priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
+    let c = cluster(t,phase)
+    let user = if stage == .Client { "openmsp" } else { t.user.clone() }
+    let db = if stage is .Inspect | .Create { "postgres" } else { "qualification" }
+    let target = "dbname=$db require_auth=none requirepeer=${t.user} passfile=${c.root}/unused connect_timeout=5"
+    let args: Vec<str> = ["-w","-h",c.root.clone(),"-p",PORT,"-U",user,"-d",target]
+    if !(stage is .Dump | .Restore) {
+        for flag in ["-X","-qAt","-v","ON_ERROR_STOP=1"] { args.push(flag.clone()) }
+    }
+    match stage {
+        .Inspect => {
+            args.push("-c")
+            let sql = "SELECT current_setting('data_directory'),system_user,current_user WHERE inet_server_addr() IS NULL AND inet_client_addr() IS NULL"
+            sql.push(" AND current_setting('server_version_num')::int / 10000 IN (17,18) AND current_setting('server_encoding') = 'UTF8'")
+            sql.push(" AND current_setting('listen_addresses') = '' AND current_setting('data_checksums') = 'on'")
+            sql.push(" AND current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on'")
+            sql.push(" AND current_setting('log_parameter_max_length') = '0' AND current_setting('log_parameter_max_length_on_error') = '0'")
+            args.push(sql)
+        }
+        .Create => {
+            for statement in ["CREATE ROLE openmsp LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS",
+                "CREATE DATABASE qualification TEMPLATE template0","REVOKE ALL ON DATABASE qualification FROM PUBLIC",
+                "GRANT CONNECT ON DATABASE qualification TO openmsp","SELECT 'created'"] {
+                args.push("-c")
+                args.push(statement.clone())
+            }
+        }
+        .Schema => {
+            args.push("-f")
+            args.push(t.schema.clone())
+            args.push("-c")
+            args.push("SELECT 'installed'")
+        }
+        .Grants => {
+            args.push("-c")
+            args.push(grant_query())
+        }
+        .Client => {
+            args.push("-c")
+            let sql = "SELECT system_user FROM pg_catalog.pg_roles WHERE rolname = current_user AND current_user = 'openmsp' AND session_user = current_user"
+            sql.push(" AND current_database() = 'qualification' AND inet_server_addr() IS NULL AND inet_client_addr() IS NULL")
+            sql.push(" AND rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls)")
+            args.push(sql)
+        }
+        .Live | .Rollback => return native_check(t,phase,stage)
+        .Dump | .Restore => {
+            args.push("--format=custom")
+            if stage == .Dump {
+                args.push("--quote-all-identifiers")
+                args.push("--file")
+            } else {
+                args.push("--single-transaction")
+                args.push("--exit-on-error")
+            }
+            args.push(archive(t))
+            let tool = if stage == .Dump { "pg_dump" } else { "pg_restore" }
+            let cmd = pg_command(t.target,tool,args)
+            cmd.stderr = .MergeStdout
+            return cmd
+        }
+        .Records => {
+            // A native test can pass with the live adapter disabled. Count as
+            // the owner so the app's transaction-local tenant is unnecessary.
+            args.push("-c")
+            let sql = "SELECT current_setting('data_directory'),system_user,current_user,current_database(),count(*),"
+            sql.push(" count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members) FROM work.records")
+            sql.push(" HAVING count(*) FILTER (WHERE family='alarm') = 3 AND count(*) FILTER (WHERE family='delivery') = 2")
+            sql.push(" AND count(*) FILTER (WHERE family='reply') >= 4 AND (SELECT count(*) FROM work.source_snapshot)=1")
+            sql.push(" AND (SELECT count(DISTINCT (tenant,row_id)) FROM work.members WHERE family='alarm') = 3")
+            sql.push(" AND EXISTS (SELECT FROM work.members WHERE family='subscription')")
+            args.push(sql)
+        }
+    }
+    pg_command(c,"psql",args)
+}
+
+priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
+    let c = cluster(t,phase)
+    let cmd = std.sys.command(t.compiler)
+    let selection = if stage == .Rollback { ROLLBACK } else { LIVE }
+    cmd.args = ["test",selection,"--engine","native"]
+    cmd.timeout_ns = 7_200_000_000_000
+    cmd.stderr = .MergeStdout
+    let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
+        "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
+    if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
+    let measuring = stage == .Live && phase == .Fresh && t.measure
+    if measuring { env.push("OPENMSP_TEST_MEASURE=1") }
+    if measuring || stage == .Rollback { cmd.args.push("--show-output") }
+    for name in ["LD_LIBRARY_PATH","LIBRARY_PATH"] {
+        if library_path(c,name) is .Some(path) { env.push("$name=$path") }
+    }
+    for name in ["PATH","HOME","BLOOD_JOBS","BLOOD_JOBSERVER_SLOTS","XDG_CACHE_HOME","BLOOD_OFFLINE","BLOOD_CACHE_DIR","BLOOD_PKG_CACHE"] {
+        let value = std.os.env(name) ?? continue
+        env.push("$name=$value")
+    }
+    cmd.env = .Some(env)
+    cmd
+}
+
+// Pin the whole Blood v0.0.23 summary. A cached run appends a cached count.
+priv fn passed_tests(receipt: str) -> Option<u64> {
+    let raw = receipt.trim()
+    let tail = raw.strip_prefix("ok listed=0 picked=") ?? return .None
+    let count = tail.split_whitespace().get(0) ?? return .None
+    let n = std.num.parse_u64(count) ?? return .None
+    if n == 0 || raw != "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" { return .None }
+    .Some(n)
+}
+
+// The profile checks can pass without a server. Only the live timeout
+// exercise prints this marker after confirming the unchanged fixture.
+priv fn rollback_passed(raw: str) -> bool {
+    let name = "a real idle timeout blocks a normal command refusal on the reopened alarm fixture"
+    let header = "query-v2 test scope=reaching\nopenmsp.$name (depth 0, Direct) native\n  pass cases=1\n"
+    let summary = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+    let expected = "${header}PostgreSQL command rollback timeout verified.\n\n$summary"
+    raw == expected || raw == "$expected\n"
+}
+
+// The opt-in test prints timings. Re-encode a closed result so command
+// diagnostics, database values and extra fields cannot reach the caller.
+@derive(Copy,Eq,std.Json,std.Enum)
+priv enum Workload {
+    ListAlarmsPage, ListAlarmsFiltered, GetAlarm, AcknowledgeAlarmReplay, ClaimDeliveryIdle, CompleteDeliveryRefused
+}
+
+@derive(Copy,std.Json)
+priv struct Reading {
+    priv elapsed_us: u64
+    priv clock_valid: bool
+    priv fault_status: u64
+    priv expected: bool
+}
+
+@derive(Copy,std.Json)
+priv struct Pair {
+    priv workload: Workload
+    priv trial: u64
+    priv record_first: bool
+    priv v25: Reading
+    priv record: Reading
+    priv matched: bool
+}
+
+@derive(std.Json)
+priv struct Measurements {
+    priv trials: Vec<Pair>
+    priv unchanged: bool
+    priv valid: bool
+    priv warmup_pairs: u64
+    priv measured_pairs: u64
+    priv refused_calls: u64
+    priv unexpected_calls: u64
+    priv invalid_clocks: u64
+    priv mismatched_pairs: u64
+}
+
+priv fn measurement(raw: str) -> Option<str> {
+    let lines = raw.trim().split("\n")
+    if lines.len() != 6 || lines[0] != "query-v2 test scope=reaching" || !lines[1].ends_with(" (depth 0, Direct) native") ||
+        lines[2] != "  pass cases=1" || !lines[4].is_empty() || passed_tests(lines[5]) != .Some(1u64) { return .None }
+    let json = lines[3].strip_prefix("OPENMSP_MEASURE=") ?? return .None
+    let m = std.json.decode<Measurements>(json) ?? return .None
+    if !m.valid || !m.unchanged || m.warmup_pairs != 6 || m.measured_pairs != 36 || m.refused_calls != 14 ||
+        m.unexpected_calls != 0 || m.invalid_clocks != 0 || m.mismatched_pairs != 0 || m.trials.len() != 42 { return .None }
+    let jobs = Workload.values()
+    for i in 0..m.trials.len() {
+        let pair = m.trials[i]
+        if !pair.matched || pair.workload != jobs[i/7] || pair.trial != i%7 ||
+            pair.record_first != (pair.trial > 0 && pair.trial%2 == 0) { return .None }
+        let status = if pair.workload == .CompleteDeliveryRefused { 404u64 } else { 0u64 }
+        for r in [pair.v25,pair.record] {
+            if !r.expected || !r.clock_valid || r.fault_status != status { return .None }
+        }
+    }
+    let canonical = std.json.encode(m)
+    if canonical != json { return .None }
+    .Some("OPENMSP_MEASURE=$canonical")
+}
+
+@derive(Copy,Eq)
+priv struct Counts { priv tests: u64, priv records: u64, priv replies: u64, priv members: u64 }
+
+priv struct Progress {
+    priv baseline: Option<Counts> = .None
+    priv report: str = ""
+}
+
+priv fn counts(raw: str,identity: str,tests: u64) -> Option<Counts> {
+    let values = raw.strip_prefix("$identity|") ?? return .None
+    let parts = values.split("|")
+    if parts.len() != 3 { return .None }
+    let records = std.num.parse_u64(parts[0]) ?? return .None
+    let replies = std.num.parse_u64(parts[1]) ?? return .None
+    let members = std.num.parse_u64(parts[2]) ?? return .None
+    if records == 0 || replies == 0 || members == 0 || values != "$records|$replies|$members" { return .None }
+    .Some(Counts {tests,records,replies,members})
+}
+
+priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
+    needs { std.sys.Process, std.sys.Env } fails { Stage } {
+    let c = cluster(t,phase)
+    let count = 0u64
+    let report = ""
+    for stage in Stage.values() {
+        if !needed(phase,stage) { continue }
+        let raw = output(stage_command(t,phase,stage),stage != .Rollback) ?? fail stage
+        let expected = match stage {
+            .Inspect => "${c.root}/data|peer:${t.user}|${t.user}"
+            .Create => "created"
+            .Schema => "installed"
+            .Dump | .Restore => ""
+            .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT"
+            .Client => "peer:${t.user}"
+            .Live => {
+                if phase == .Fresh && t.measure {
+                    report = measurement(raw) ?? fail stage
+                    count = 1
+                } else {
+                    count = passed_tests(raw) ?? fail stage
+                }
+                continue
+            }
+            .Rollback => {
+                if !rollback_passed(raw) { fail stage }
+                continue
+            }
+            .Records => {
+                let identity = "${c.root}/data|peer:${t.user}|${t.user}|qualification"
+                let current = counts(raw,identity,count) ?? fail stage
+                if phase == .Fresh {
+                    progress.baseline = .Some(current)
+                    progress.report = report.clone()
+                } else if progress.baseline != .Some(current) { fail stage }
+                continue
+            }
+        }
+        if raw != expected { fail stage }
+    }
+    count
+}
+
+// Only signal our own unreaped foreground child. Do not use a pid read from disk.
+priv fn stop(move server: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let exited = server.try_wait() ?? {
+        server.abort()
+        return false
+    }
+    if exited.is_some() {
+        let _ = server.close_exit() ?? return false
+        return false
+    }
+    std.sys.Process.kill(server.pid().to_u64(),std.os.SIGINT) ?? {
+        server.abort()
+        return false
+    }
+    let status = server.wait_within(60_000_000_000) ?? .None
+    if status.is_none() {
+        server.abort()
+        return false
+    }
+    (server.close_exit() ?? return false) is .Code {code:0}
+}
+
+// None means the cluster may still be in use. Never restart or remove it.
+priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress) -> Option<u64>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let c = cluster(t,phase)
+    let cmd = pg_command(c,"postgres",["-D","${c.root}/data"])
+    cmd.timeout_ns = 0
+    let server = std.sys.spawn_io(cmd,.{stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? {
+        std.sys.Stdio.eprintln("Cannot start the private PostgreSQL server.")
+        return .Some(0)
+    }
+    let count = if await_ready(c,mut server) {
+        qualification(t,phase,mut progress) catch {
+            stage => {
+                std.sys.Stdio.eprintln("PostgreSQL alarm comparison failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
+                0u64
+            }
+        }
+    } else {
+        std.sys.Stdio.eprintln("The private PostgreSQL server did not become ready.")
+        0u64
+    }
+    if !stop(move server) { return .None }
+    .Some(count)
+}
+
+// Check both markers before restarting or removing files, even on setup errors.
+priv fn after_shutdown(t: Cluster,result: Option<u64>) -> Option<u64> needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("${t.root}/data/postmaster.pid") ?? true) ||
+        (std.sys.Fs.exists("${t.root}/.s.PGSQL.$PORT") ?? true) { return .None }
+    result
+}
+
+priv fn reserve(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    .Some(std.sys.Fs.stat_fd(fd) ?? return .None)
+}
+
+priv fn same_file(original: std.sys.Stat,current: std.sys.Stat) -> bool {
+    original.file_id().is_some() && original.file_id() == current.file_id()
+}
+
+priv fn valid_archive(original: std.sys.Stat,current: std.sys.Stat) -> bool {
+    current.kind == .File && current.mode & 0o777 == 0o600 && current.nlink == 1 && current.len > 0 &&
+        same_file(original,current)
+}
+
+priv fn exercise(t: Trial,mut progress: Progress) -> Option<u64> needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let original = reserve(archive(t)) ?? {
+        std.sys.Stdio.eprintln("Cannot reserve a private archive.")
+        return .Some(0)
+    }
+    for phase in Phase.values() {
+        let c = cluster(t,phase)
+        if phase == .Restored && !((try std.sys.Fs.stat(archive(t))) is .Ok(current) && valid_archive(original,current)) {
+            std.sys.Stdio.eprintln("Cannot verify the private archive.")
+            return .Some(0)
+        }
+        if phase != .Reopen && !initialize(c,t.user) {
+            std.sys.Stdio.eprintln("Cannot initialize the private PostgreSQL cluster.")
+            return after_shutdown(c,.Some(0))
+        }
+        let passed = after_shutdown(c,run_phase(t,phase,mut progress)) ?? return .None
+        if passed == 0 { return .Some(0) }
+    }
+    let observed = progress.baseline ?? return .Some(0)
+    .Some(observed.tests)
+}
+
+priv fn workspace(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if info.kind != .Dir || info.mode & 0o777 != 0o700 || info.file_id().is_none() { return .None }
+    .Some(info)
+}
+
+priv fn announce(label: str,path: str) -> Option<std.sys.Stat> needs { std.sys.Fs,std.sys.Stdio } {
+    let info = workspace(path) ?? return .None
+    std.sys.Stdio.eprintln("PostgreSQL comparison $label $path (device ${info.dev}, inode ${info.inode})")
+    .Some(info)
+}
+
+priv fn removable(path: str,original: Option<std.sys.Stat>,result: Option<u64>) -> bool needs { std.sys.Fs } {
+    result.is_some() && original is .Some(before) && workspace(path) is .Some(now) && same_file(before,now)
+}
+
+priv fn finish(move dir: std.r#test.TempDir,original: Option<std.sys.Stat>,result: Option<u64>) -> bool
+    needs { std.sys.Fs,std.sys.Stdio } {
+    let path = dir.path()
+    if removable(path,original,result) {
+        dir.close() catch {
+            _ => {
+                std.sys.Stdio.eprintln("Cannot remove the private PostgreSQL directory at $path.")
+                return false
+            }
+        }
+        return true
+    }
+    let retained = dir.keep()
+    std.sys.Stdio.eprintln("Cannot confirm shutdown or directory identity. Kept the private files at $retained.")
+    false
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if !valid_host(std.os.target(),std.os.host_arch_raw(),std.os.current_euid()) {
+        std.sys.Stdio.eprintln("Run this qualification as an unprivileged Linux x86-64 user.")
+        return 2
+    }
+    if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
+        (args.len() == 3 && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        !(std.sys.Fs.exists(ROLLBACK) ?? false) {
+        std.sys.Stdio.eprintln("From the checkout root run blood run .agents/skills/guide-setup/try_postgres.blood -- ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN]")
+        return 2
+    }
+    let bin = std.sys.Fs.resolve(args[0]) ?? return 2
+    let measure = requested_measurement() ?? {
+        std.sys.Stdio.eprintln("Set OPENMSP_TEST_MEASURE to 1 or leave it unset.")
+        return 2
+    }
+    let target = if args.len() == 3 { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
+    let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
+    let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
+    let source_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
+        std.sys.Stdio.eprintln("Cannot create a private PostgreSQL directory.")
+        return 1
+    }
+    let source_id = announce("source",source_dir.path())
+    let target_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
+        std.sys.Stdio.eprintln("Cannot create a private restore directory.")
+        let _ = finish(move source_dir,source_id,.Some(0))
+        return 1
+    }
+    let target_id = announce("target",target_dir.path())
+    let t = Trial {
+        source:Cluster {root:source_dir.path(),bin,lib:""}
+        target:Cluster {root:target_dir.path(),bin:target,lib:""}
+        user:args[1].clone(),compiler,schema,measure
+    }
+    let progress = Progress {}
+    let result = if source_id.is_some() && target_id.is_some() && preflight(mut t) {
+        exercise(t,mut progress)
+    } else {
+        std.sys.Stdio.eprintln("Check private directories, OS username and matching PostgreSQL 17 or 18 tools. Transfers from 18 to 17 are unsupported.")
+        Option<u64>.Some(0)
+    }
+    let source_closed = finish(move source_dir,source_id,result)
+    let target_closed = finish(move target_dir,target_id,result)
+    if !source_closed || !target_closed { return 1 }
+    let count = result ?? return 1
+    if count == 0 { return 1 }
+    if t.measure {
+        if progress.report.is_empty() { return 1 }
+        std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
+    }
+    std.sys.Stdio.eprintln("PostgreSQL alarm comparison passed. Fresh, reopened and restored native runs each executed=$count passed=$count failed=0 skipped=0 refused=0 cached=0")
+    0
+}

@@ -1,0 +1,112 @@
+namespace openmsp
+
+// The second wall reading follows the checkpoint query. An Acme admin
+// needs no further authority rows before the local consistency check.
+priv layer IdleAfterCheckpoint(calls: std.sync.Atomic<u64>,move delay: bool): std.sys.Clock needs { std.sys.Clock } {
+    fn wall() -> std.time.Timestamp {
+        if calls.fetch_add(1,.Relaxed) == 1 && delay { std.sys.Clock.sleep(std.time.nanos(12000000000)) }
+        std.sys.Clock.wall()
+    }
+    ..
+}
+
+priv fn rollback_timeout_profile() -> Option<openmsp.postgres.Config> needs { std.sys.Env } fails { Fault } {
+    let profile = alarm_test_profile()? ?? return .None
+    if !profile.reopen { return .None }
+    .Some(profile.config.clone())
+}
+
+priv fn rollback_timeout_evidence(config: openmsp.postgres.Config) -> str
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let limits = openmsp.postgres.query(mut db,
+        c"SELECT pg_catalog.current_setting('idle_in_transaction_session_timeout'),pg_catalog.current_setting('transaction_timeout')",[],2,1)?
+    assert limits.len() == 1 && limits[0] == ["10s","30s"]
+    let header = read_transfer(mut db,STORE_TEST_KEY)? ?? fail missing("alarm transfer")
+    assert header.schema == ALARM_SCHEMA && header.owners == ["_provider","acme","west"]
+    assert header.source.format == FORMAT && header.source.partitions == 3 && header.source.receipts == 4
+    assert digest_text(header.source.snapshot_id)
+    let data = restore_record_partition(mut db,STORE_TEST_KEY,"acme")?
+    let jobs = data.all("delivery")
+    assert data.all("alarm").len() == 3 && jobs.len() == 2
+    assert jobs[0].read<DeliveryStatus>("status")? == .Sending && jobs[1].read<DeliveryStatus>("status")? == .Pending
+    let records = alarm_record_digest(mut db)?
+    let members = openmsp.postgres.query(mut db,
+        c"SELECT selection,m.position::text,family,row_id,binding FROM work.members m WHERE tenant=$1 ORDER BY selection COLLATE \"C\",m.position LIMIT 201",
+        [record_scope(STORE_TEST_KEY,"acme")],5,201)?
+    assert !members.is_empty() && members.len() <= 200
+    let evidence = digest(encode_parts([std.json.encode(header),records,std.json.encode(members)]))
+    openmsp.postgres.commit(mut db)?
+    evidence
+}
+
+// The caller owns the atomic. Blood requires a view parameter when a
+// layer borrows a counter with interior mutability.
+priv fn read_with_checkpoint_clock(config: openmsp.postgres.Config,admin: Principal,behind: Doc,
+    calls: std.sync.Atomic<u64>,delay: bool) -> Result<Doc,Fault>
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random } {
+    provide { IdleAfterCheckpoint(calls,delay) } {
+        try run_record_alarm(config,STORE_TEST_KEY,admin,.ListAlarms,behind)
+    }
+}
+
+priv fn exercise_rollback_timeout(config: openmsp.postgres.Config)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let before = rollback_timeout_evidence(config)?
+    let admin = Principal { tenant:"acme",role:.Admin,actor:"company" }
+    let input = field("tenant_id","acme")
+    let current = run_record_alarm(config,STORE_TEST_KEY,admin,.ListAlarms,input)?
+    assert current.items("alarms").len() == 3
+    let behind = input.clone()
+    behind.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    for delay in [false,true] {
+        let calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move calls) }
+        let started = std.perf.now_ns()
+        let result = read_with_checkpoint_clock(config,admin,behind,calls,delay)
+        let ended = std.perf.now_ns()
+        assert calls.load(.Relaxed) == 2
+        if delay {
+            assert ended >= started && ended-started > 10000000000 && ended-started < 30000000000
+            assert result is .Err(e) && e.status == 503 && e.code == "store_unavailable"
+        } else {
+            assert result is .Err(e) && e.status == 409 && e.code == "aborted" &&
+                e.message == "replica behind requested sequence"
+        }
+    }
+    assert run_record_alarm(config,STORE_TEST_KEY,admin,.ListAlarms,input)?.ordered() == current.ordered()
+    assert rollback_timeout_evidence(config)? == before
+}
+
+test "a real idle timeout blocks a normal command refusal on the reopened alarm fixture" {
+    provide { std.sys.Env.Test } {
+        assert rollback_timeout_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/fixture")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        assert rollback_timeout_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        assert rollback_timeout_profile()?.is_some()
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","1")
+        assert (try rollback_timeout_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","")
+        assert (try rollback_timeout_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.unset("OPENMSP_TEST_RECOVERY")
+        assert rollback_timeout_profile()?.is_none()
+    }
+    provide { std.sys.Host } {
+        if rollback_timeout_profile()? is .Some(config) {
+            if std.os.target() is .Linux {
+                if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+                    fail invalid("Use an unprivileged Linux x86-64 account for rollback qualification.")
+                }
+                provide { openmsp.postgres.Pg } { exercise_rollback_timeout(config)? }
+                assert output("PostgreSQL command rollback timeout verified.") == 0
+            } else { fail invalid("Rollback qualification requires Linux.") }
+        }
+    }
+}

@@ -20,7 +20,13 @@ timeout 60s ./bin/postgres-preflight /run/qualification postgres "$(id -un)"
 
 Accept only exit 0 and `PostgreSQL peer and read-only transaction verified.` Exit 2 indicates unsupported host, account or arguments. Exit 1 indicates a failed check or output error. Treat a timeout as unverified. The check prints no supplied values or server diagnostics.
 
-After the [client identity checks](postgres.md), the [session](../../adapters/database/postgres/client/session.blood) starts a serializable, read-only transaction. Two fixed queries each require exactly one row. They check the transaction mode, row security, listener, absence of tenant and directory scopes, and database role restrictions. The check reports success only after commit and close. A failed check discards the connection. A pass leaves schema readiness, emptiness and storage behavior unverified. Keep a successful connection separate from any decision to load data or switch stores.
+## Check the current transaction
+
+After the [client identity checks](postgres.md), the standalone check starts a serializable, read-only [transaction](../../adapters/database/postgres/client/session.blood). It reports success only after commit and close. A failed check discards the connection. A pass leaves schema readiness, emptiness and storage behavior unverified.
+
+[`check_qualification(mut s,read_only)`](../../adapters/database/postgres/client/preflight.blood) borrows the open session before any company or directory selection. Two fixed queries each require exactly one row. They check serializable isolation, the expected read-only setting, row security, an empty listener address list, absent tenant and directory settings, and the restricted login. The caller retains responsibility for completing the transaction and closing the session.
+
+The standalone check and the [rollback evidence reads](../../tests/postgres/rollback_timeout.blood) require `transaction_read_only=on`. The [alarm importer](../../adapters/database/postgres/bootstrap.blood) checks its own transaction with `transaction_read_only=off`, even when reconciling an unchanged import. A previous standalone pass cannot authorize a later transaction.
 
 ## Verify the controls
 
@@ -31,7 +37,7 @@ blood test adapters/database/postgres/client/preflight_tests.blood --engine nati
 blood test adapters/database/postgres/client --engine native
 ```
 
-Require a nonempty exhaustive `Proved` verdict for `PostgresPreflight`. Twelve session replies, ten login replies and two transaction modes give 240 states and 5,520 transitions. The model checks that both modes retain serializable isolation, only the requested mode adds read-only access and only exact session and login rows pass. Linux tests also check missing sockets, an ambient PostgreSQL variable and fixed failure output. The model excludes OS account discovery, native execution, server behavior, durability and concurrency.
+Require a nonempty exhaustive `Proved` verdict for `PostgresPreflight`. Twelve session replies, ten login replies and two transaction modes give 240 states and 5,520 transitions. Each transition replaces one session or login reply or switches mode. Both modes must request serializable isolation. Only the inspection mode adds `READ ONLY`. The returned mode must match the request. Missing, duplicate, malformed or mismatched evidence must fail. Restoring both exact rows must allow a retry. Linux tests also check missing sockets, an ambient PostgreSQL variable and fixed failure output. The model excludes OS account discovery, native execution, server behavior, durability and concurrency.
 
 ## Exercise a real peer
 

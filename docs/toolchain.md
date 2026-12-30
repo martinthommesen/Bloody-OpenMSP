@@ -23,7 +23,7 @@ Stop if a check fails or `pg_config` reports a different major version from the 
 
 After building, check startup from the checkout root with `env -i ./openmsp methods --json >/dev/null`. The [store exercise](../.agents/skills/guide-setup/try_store.blood) and [native staging](deployment/native.md) run children with an explicit environment. Setting `LD_LIBRARY_PATH` in the parent alone leaves those children without the override. If the loader reports a missing `libpq.so.5`, install the matching runtime in its search path and repeat the check.
 
-The demo and ordinary test suite need no PostgreSQL server. Use a matching server for the [optional Linux preflight](verification/postgres-preflight.md).
+The demo and ordinary test suite need no PostgreSQL server. Install matching server and client programs for the [Linux preflight](verification/postgres-preflight.md) and [live alarm comparison](verification/postgres-runner.md#exercise-the-private-database).
 
 Choose an absolute path on private storage with at least 1 GiB free for staging, plus room for the build cache. Each run creates an independent root. No step changes the default compiler or a previous installation.
 
