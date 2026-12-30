@@ -126,9 +126,12 @@ Exit 2 indicates invalid arguments, private input or host. Exit 1 indicates an u
 ## Check the local contract offline
 
 ```sh
-blood test tests/checked_alarm_cli.blood tests/state/checked_alarm_cli.blood --engine native
+blood test tests/checked_alarm_cli.blood
+blood test tests/state/checked_alarm_cli.blood --engine native
 ```
 
-The [native controls](../../tests/checked_alarm_cli.blood) check exact arguments and lines with `std.Tape`, malformed input, a stale source and a blocked connection. Both modes exercise all 16 first digits of the fourth UUID group. A wrong variant returns exit 2 before storage access. Standard input is capped at 1,024 bytes with one additional byte probed for overflow. The longest valid selection uses 167 bytes. A receipt for 65,535 scopes adds 364 bytes, giving 531 in total.
+Let Blood choose the engine for the [CLI tests](../../tests/checked_alarm_cli.blood). The generated argument and input check takes `std.Tape` and requires the VM. Run the state model separately with the native engine.
+
+The CLI tests cover malformed input, a stale source and a blocked connection. Both modes exercise all 16 first digits of the fourth UUID group. A wrong variant returns exit 2 before storage access. Standard input is capped at 1,024 bytes with one additional byte probed for overflow. The longest valid selection uses 167 bytes. A receipt for 65,535 scopes adds 364 bytes, giving 531 in total.
 
 Require nonempty exhaustive `Proved` from the [model](../../tests/state/checked_alarm_cli.blood) over 29 states and 841 edges. Each fresh invocation can follow any other, including retry after refusal. Only a confirmed receipt for the supplied source or the matching tenant and alarm reply can succeed. Check both output failures, lost commit, malformed selections including wrong UUID version and variant, wrong results and private fault text. The model starts with an actual local GetAlarm response and substitutes database outcomes. It excludes SQL execution, identity at the socket, arbitrary byte streams, concurrent changes, writer exclusion and durable storage of stdout.
