@@ -123,9 +123,9 @@ To inspect the server log, run a separate manual trial. In a fresh Bash shell, f
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
     export OPENMSP_TEST_RECOVERY=controls
-    timeout 7200s blood test tests/postgres/read_controls.blood --engine native --show-output || exit "$?"
-    timeout 7200s blood test tests/postgres/assertion_controls.blood --engine native --show-output || exit "$?"
-    timeout 7200s blood test tests/postgres/command_controls.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/read_controls.blood --engine native --show-output --format=compact --color=never || exit "$?"
+    timeout 7200s blood test tests/postgres/assertion_controls.blood --engine native --show-output --format=compact --color=never || exit "$?"
+    timeout 7200s blood test tests/postgres/command_controls.blood --engine native --show-output --format=compact --color=never || exit "$?"
 )
 ```
 
@@ -140,8 +140,8 @@ On the same cluster, install the synthetic alarm fixture once. The [timeout test
     unset OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
-    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit "$?"
-    OPENMSP_TEST_RECOVERY=reopen timeout 7200s blood test tests/postgres/rollback_timeout.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output --format=compact --color=never || exit "$?"
+    OPENMSP_TEST_RECOVERY=reopen timeout 7200s blood test tests/postgres/rollback_timeout.blood --engine native --show-output --format=compact --color=never || exit "$?"
 )
 ```
 

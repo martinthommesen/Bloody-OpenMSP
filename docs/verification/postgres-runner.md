@@ -60,7 +60,7 @@ Both profiles then run the [assertion ingest comparison](record-assertion-ingest
 
 Select each file separately. Never run the entire test directory with a live profile. The [interrupted import check](record-stage.md) also uses `controls` and can compete for the empty database. `live.blood` rejects both temporary modes before installation.
 
-The runner checks each child’s output privately. For [manual rollback checks](record-commands.md#observe-a-failed-rollback) or [manual read cycles](record-read-cycles.md#run-on-a-fresh-fixture), require exit 0 and the exact Blood output for each group. The first ordinary selection produces the following output.
+The runner checks each child’s output privately. The manual commands use `--format=compact --color=never` to print the same plain text in an interactive terminal. For [manual rollback checks](record-commands.md#observe-a-failed-rollback) or [manual read cycles](record-read-cycles.md#run-on-a-fresh-fixture), require exit 0 and the exact Blood output for each group. The first ordinary selection produces the following output.
 
 ```text
 query-v2 test scope=reaching

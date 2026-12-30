@@ -20,9 +20,9 @@ An empty value or invalid UTF-8 in any of the eight settings stops selection bef
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
     export OPENMSP_TEST_RECOVERY=timing-controls
-    timeout 7200s blood test tests/postgres/read_controls.blood --engine native --show-output || exit "$?"
-    timeout 7200s blood test tests/postgres/assertion_controls.blood --engine native --show-output || exit "$?"
-    timeout 7200s blood test tests/postgres/command_controls.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/read_controls.blood --engine native --show-output --format=compact --color=never || exit "$?"
+    timeout 7200s blood test tests/postgres/assertion_controls.blood --engine native --show-output --format=compact --color=never || exit "$?"
+    timeout 7200s blood test tests/postgres/command_controls.blood --engine native --show-output --format=compact --color=never || exit "$?"
 )
 ```
 
@@ -37,7 +37,7 @@ On the same private cluster, select the measured fixture once.
     unset OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
-    OPENMSP_TEST_CYCLES=1 timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit "$?"
+    OPENMSP_TEST_CYCLES=1 timeout 7200s blood test tests/postgres/live.blood --engine native --show-output --format=compact --color=never || exit "$?"
 )
 ```
 
