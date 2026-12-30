@@ -19,6 +19,7 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 | `GetWorkItem`, `GetAsset`, `GetNode` | Check [ticket visibility](record-work-detail.md), [site grants](record-asset-detail.md) and [current topology](record-node-detail.md) on selected records. |
 | `ListAssets` | Supply `site_id` and an optional `page`. Check the [inventory order and visible count](record-asset-page.md) for staff and site viewers. Other asset filters and company-wide listings remain outside the comparison. |
 | [`GetInventorySnapshot`](../reference/inventory.md#getinventorysnapshot), [`ListInventoryHistory`](../reference/inventory.md#listinventoryhistory) | Check [retained observations](#read-retained-observations) by source and sequence. |
+| [`GetApprovalRequest`](../reference/automation.md#getapprovalrequest), [`GetAgentExecution`](../reference/automation.md#getagentexecution) | Read [a review or execution](#check-linked-reviews) only when its ticket is visible. |
 | `ListNodeAssertions` | Return [observations for one subject](record-assertion-history.md), including withdrawals of outgoing relationships. |
 | `IngestAssertions` | Check the [source, aliases and batch](record-assertion-writes.md). Save [both assertion selections](record-fact-counts.md) with the journal, row order and any receipt. |
 | `ListTimelineEntries` | Recheck access to the ticket and [page its visible history](record-timeline.md) in reverse posting order. |
@@ -50,7 +51,7 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 ## Check route coverage
 
-The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 24 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
+The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 26 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
 
 The model uses an administrator for the five administrative reads above, a worker for both delivery commands and an operator for the other commands. The TMF669 detail adds an administrator check and requires the operator to be denied. It excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
 
@@ -82,6 +83,17 @@ A technician can check which equipment a collector found on an earlier visit. Th
 Require a nonempty exhaustive `Proved` verdict for [RetainedInventory](../../tests/state/record_retained_inventory.blood) with 30 states and 450 transitions. For each command, switch among 15 inputs and compare the selected records with the complete handler. Check replies, faults, row counts, unchanged data and directory, including empty, short, wrapped and incomplete histories, the largest sequence, a suspended company and another tenant. Clients must be denied with or without a source ID and the projection must remain empty. The model uses synthetic rows and a fixed clock. It excludes encryption, database I/O and concurrent writes.
 
 Run [ordinary controls](postgres-runner.md#exercise-the-private-database) to compare the [17 captures](../../tests/postgres/retained_inventory.blood) with the encrypted store. Capture 16 repeats the equipment from capture 15 and keeps its evidence revision. Require five matching successes and 18 matching faults. Check both retained endpoints, the seven and nine headers on successive pages, an empty source, a client with site access, and a stale consistency position. Both owner images and the three progress rows must remain unchanged. After rollback, check the empty target and the original source checkpoint.
+
+## Check linked reviews
+
+After checking current authority and consistency, load the approval or execution by ID. Follow its stored ticket ID exactly. If the ticket is missing or hidden, return the same 404 as for an absent subject. Stop before loading an action or parsing an optional filter.
+
+- For an approval, calculate the status at the transaction time. Only a pending action proposal needs its action. A broken link or stale proposal leaves the review visible with `preview_blocked`. An unreadable database record fails the transaction.
+- For an execution, resolve an optional `work_item_id` by ID first, then by a unique display key. Reject a different visible ticket with 403, an absent or hidden ticket with 404 and an invalid filter with 400.
+
+Require a nonempty exhaustive `Proved` result for [LinkedReview](../../tests/state/record_reviews.blood) with 96 states and 1,920 transitions. Switch between operator and client, select a visible, internal or detached ticket and try each of 16 proposal or filter cases. Compare the requested records, complete replies and faults against the full handler. Check the input, directory and stored state for changes. The model includes synthetic broken links. It excludes database I/O, concurrent edits and provider calls.
+
+Run [ordinary controls](postgres-runner.md#exercise-the-private-database) for the [paired reads](../../tests/postgres/review_details.blood). Require 12 matching replies and 18 matching faults. Check both sides of the five-minute support lease and one-hour proposal deadlines, both owners and all three progress rows. Verify rollback, an empty target on a fresh connection and an unchanged source checkpoint. These checks cover individual reads. Lists, votes and dispatch remain outside this comparison.
 
 ## Check command completion
 
