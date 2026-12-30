@@ -4,7 +4,7 @@ Check collection schedules, evidence quality and condition lifecycles.
 
 [Run the checks](../verification.md) · [Browse all areas](../verification.md#what-the-proofs-cover) · [Add a state check](../verification.md#adding-a-state-check)
 
-Check which technical details stay private when companies share work and the store reopens. Run this command from the checkout root.
+Check which alarm details stay private on shared tickets before and after reloading the tenant partition in memory. Run this command from the checkout root.
 
 ```sh
 blood test tests/state/alert_audience.blood --engine native
@@ -14,7 +14,7 @@ blood test tests/state/alert_audience.blood --engine native
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
-| [Alarm audience](../../tests/alarms/audience.blood) | [64 states and 704 edges](../../tests/state/alert_audience.blood) compare customer and operator access across command, page, snapshot and delta reads, including linked shared work and restart. | Administrators must restrict event destinations to trusted provider integrations. |
+| [Alarm audience](../../tests/alarms/audience.blood) | [72 states and 864 edges](../../tests/state/alert_audience.blood) compare customer and operator access to alarms, pages, snapshots, deltas and linked tickets, with and without a partition reload. Customers can read shared tickets without seeing alarm IDs or sensor details. Provider-only tickets return 404 for customers. | Database restarts and event delivery. Administrators must restrict event destinations to trusted provider integrations. |
 | [Alarm acknowledgement](../../tests/state/alarm_acknowledgement.blood) | 24 states and 144 edges cover two responders, two requests, three starting conditions and current or stale versions. | Incident page delivery |
 | [Classification filters](../../tests/state/classification_filters.blood) | 36 states and 396 edges combine nine input shapes, two viewers and a second filter across three fields. | Free-text search ranking |
 | [Alarm resolution](../../tests/state/alarm_resolution.blood) | 48 states and 432 edges across suppression, alias spelling, expiry, conflicting resources, independent fingerprints and three clear paths. | Live third-party monitors |
