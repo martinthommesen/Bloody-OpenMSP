@@ -33,7 +33,7 @@ Require `Proved` for the [transfer model](../../tests/state/record_transfer.bloo
 
 ## Reproduce a failed rollback during import
 
-Use a fresh, disposable [private target](stage-lab.md#start-an-empty-cluster). Continue in that Bash shell after the preflight and layout check. Keep other clients off the target. The adapter sets a ten-second idle-in-transaction timeout.
+In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and layout check. Continue in that shell with the empty, disposable target. Keep other clients off the target. The adapter sets a ten-second idle-in-transaction timeout.
 
 ```sh
 (
