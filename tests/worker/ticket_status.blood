@@ -1,0 +1,125 @@
+namespace openmsp
+
+// A receiver can see the later event first. Bind each request to its
+// own delivery ID and original serialized payload, including on replay.
+priv layer TicketReceiver(expected: Doc,move now: u64): WorkerChannel {
+    fn submit(peer: WorkerPeer,method: http.Method,headers: str,body: str) -> http.Reply fails { Fault } {
+        let id = expected.require("id")?
+        let route = expected.require("subscription_id")?
+        let key = root_key(STORE_TEST_KEY)?
+        defer std.crypto.Secret.wipe(move key)
+        let mac = std.enc.hex_32(std.crypto.hmac_sha256(key.expose_bytes(),"$now.$body"))
+        if peer.id != route || method != .Post || body != expected.text("payload") ||
+            !headers.contains("Content-Type: application/json\r\n") ||
+            !headers.contains("X-OpenMSP-Tenant-Id: acme\r\n") ||
+            !headers.contains("X-OpenMSP-Subscription-Id: $route\r\n") ||
+            !headers.contains("X-OpenMSP-Idempotency-Key: $id\r\n") ||
+            !headers.contains("X-OpenMSP-Delivery-Timestamp: $now\r\n") ||
+            !headers.contains("X-OpenMSP-Signature-256: sha256=$mac\r\n") { fail denied() }
+        http.Reply { status:204,headers:"",body:[] }
+    }
+}
+
+priv fn receive_status(profile: WorkerProfile,grant: Doc,expected: Doc,now: u64) -> bool fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,TestWorkerKeys,TicketReceiver(expected,now) } {
+        std.sim.ClockCtrl.set_wall_base(now.to_i64()*1000000000)
+        dispatch_event(profile,grant)? == 204
+    }
+}
+
+test "two ticket changes in one second keep their event identities across lease replacement and replay" {
+    let t = trial_tx()
+    let peer = WorkerPeer {
+        kind:.Event,id:"events",path:"/events",secret_ref_uri:"openbao://tenants/acme/events",
+        credential_env:"OPENMSP_WORKER_KEY_EVENTS",client:worker_endpoint()
+    }
+    let reg = hub_input("TMF621")
+    reg.set("callback_url",peer.url()?)
+    reg.set("hmac_secret_ref_uri",peer.secret_ref_uri)
+    reg.set("query_filter","eventType=TroubleTicketStatusChangeEvent")
+    reg.put("delivery_policy",DeliveryPolicy { max_attempts:2 })
+    peer.id = commit_test(mut t,.RegisterHubSubscription,reg)?.child("subscription").require("id")?
+    let id = commit_test(mut t,.CreateWorkItem,audit_incident(1))?.child("work_item").require("id")?
+    let q = field("work_item_id",id)
+    q.set("target_lifecycle_state","IN_PROGRESS")
+    q.number("expected_version",1)
+    q.set("idempotency_key","start")
+    t.who.role = .Client
+    let answer = commit_test(mut t,.TransitionWorkItem,q)?
+    let before = std.json.encode(t.data)
+    assert commit_test(mut t,.TransitionWorkItem,q)?.ordered() == answer.ordered()
+    assert before == std.json.encode(t.data)
+    let conflict = q.clone()
+    conflict.number("expected_version",2)
+    conflict.set("target_lifecycle_state","HELD")
+    let control = t.clone()
+    let valid = conflict.clone()
+    valid.set("idempotency_key","hold")
+    assert commit_test(mut control,.TransitionWorkItem,valid)?.child("work_item").text("lifecycle_state") == "HELD"
+    let directory = std.json.encode(t.directory)
+    let rejected = try commit_test(mut t,.TransitionWorkItem,conflict)
+    assert rejected is .Err(e) && e.status == 409 && e.code == "aborted" &&
+        e.message == "idempotency key reused with different input"
+    assert before == std.json.encode(t.data) && directory == std.json.encode(t.directory)
+    t.who.role = .Admin
+    let close = field("work_item_id",id)
+    close.number("expected_version",2)
+    close.set("visibility","MSP_INTERNAL")
+    close.set("target_lifecycle_state","RESOLVED")
+    close.set("comment_visibility","MSP_INTERNAL")
+    close.set("comment_md","Internal investigation")
+    close.set("status_change_reason","Restricted explanation")
+    let _ = commit_test(mut t,.TransitionWorkItem,close)?
+    t.who.role = .Client
+    assert refused_command(mut t,.TransitionWorkItem,q,404)
+    let rows = t.all("delivery")
+    assert rows.len() == 2 && rows[0].text("id") != rows[1].text("id")
+    assert ticket_event_matches(t.data,rows[0],id,"inProgress")? && ticket_event_matches(t.data,rows[1],id,"resolved")?
+    let first = parse(rows[0].require("payload")?)?
+    let second = parse(rows[1].require("payload")?)?
+    assert first.text("eventId") != second.text("eventId") && first.text("eventTime") == second.text("eventTime")
+
+    t.who = Principal { tenant:"acme",role:.Worker,actor:"receiver" }
+    let stale = peer.approval()?
+    stale.version += 1
+    let wrong = field<Vec<ApprovedPeer>>("destinations",[stale])
+    let snapshot = std.json.encode(t.data)
+    let idle = commit_test(mut t,.ClaimDelivery,wrong)?
+    assert idle.flag("idle") && idle.num("unavailable") == 1 && std.json.encode(t.data) == snapshot
+    let approved = field<Vec<ApprovedPeer>>("destinations",[peer.approval()?])
+    let profile = WorkerProfile { tenant_id:"acme",actor:"receiver",peers:[peer.clone()] }
+    let earlier = commit_test(mut t,.ClaimDelivery,approved)?.read<Doc>("delivery")?
+    let later = commit_test(mut t,.ClaimDelivery,approved)?.read<Doc>("delivery")?
+    assert receive_status(profile,later,rows[1],t.now)?
+    let report = delivery_report(later,204)
+    t.who.actor = "other"
+    assert refused_command(mut t,.CompleteDelivery,report,403)
+    t.who.actor = "receiver"
+    assert commit_test(mut t,.CompleteDelivery,report)?.text("status") == "delivered"
+    assert receive_status(profile,earlier,rows[0],t.now)?
+    t.now = earlier.num("next_attempt_at")
+    let replacement = commit_test(mut t,.ClaimDelivery,approved)?.read<Doc>("delivery")?
+    assert replacement.num("attempt_count") == 2 && replacement.text("lease") != earlier.text("lease")
+    assert refused_command(mut t,.CompleteDelivery,delivery_report(earlier,204),403)
+    assert receive_status(profile,replacement,rows[0],t.now)?
+    assert commit_test(mut t,.CompleteDelivery,delivery_report(replacement,503))?.text("status") == "dead_letter"
+
+    let replay = field("subscription_id",peer.id)
+    replay.set("idempotency_key","restore")
+    replay.number("expected_version",2)
+    assert refused_command(mut t,.ReplayDeadLetterDeliveries,replay,403)
+    t.who.role = .Admin
+    assert refused_command(mut t,.ReplayDeadLetterDeliveries,replay,409)
+    replay.number("expected_version",1)
+    assert commit_test(mut t,.ReplayDeadLetterDeliveries,replay)?.num("requeued_count") == 1
+    t.who.role = .Worker
+    let again = commit_test(mut t,.ClaimDelivery,approved)?.read<Doc>("delivery")?
+    assert again.num("attempt_count") == 1 && receive_status(profile,again,rows[0],t.now)?
+    t.who.role = .Admin
+    let retire = field("subscription_id",peer.id)
+    let _ = commit_test(mut t,.UnregisterHubSubscription,retire)?
+    assert refused_command(mut t,.ReplayDeadLetterDeliveries,retire,409)
+    t.who.role = .Worker
+    assert commit_test(mut t,.CompleteDelivery,delivery_report(again,500))?.text("status") == "cancelled"
+    assert commit_test(mut t,.ClaimDelivery,approved)?.flag("idle") && t.all("delivery").len() == 2
+}

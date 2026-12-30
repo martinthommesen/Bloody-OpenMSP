@@ -1,0 +1,154 @@
+namespace openmsp
+
+// Compare with the exact source entry, including when two changes have
+// the same timestamp and the work item has moved on before the claim.
+priv fn ticket_event_matches(data: Partition,delivery: Doc,id: str,status: str) -> bool fails { Fault } {
+    let sequence = delivery.read<u64>("jetstream_seq")?
+    for i in 0..data.journal.len() {
+        let entry = data.journal[i]
+        if entry.change.tenant_seq != sequence { continue }
+        if entry.change.collection != "timeline" || entry.change.tenant_id != delivery.text("tenant_id") { return false }
+        let source = data.get("timeline",entry.change.entity_id)?
+        if source.text("entry_type") != "status_change" || source.text("work_item_id") != id { return false }
+        let time = stamp(entry.change.occurred_at)
+        let ticket = field("id",id)
+        ticket.set("@type","TroubleTicket")
+        ticket.set("href","$TICKET_API/$id")
+        ticket.set("status",status)
+        ticket.set("statusChangeDate",time)
+        let expected = field("@type","TroubleTicketStatusChangeEvent")
+        expected.set("eventType","TroubleTicketStatusChangeEvent")
+        expected.set("eventId",entry.hash)
+        expected.set("correlationId",id)
+        expected.set("eventTime",time)
+        expected.put("event",field("troubleTicket",ticket))
+        return parse(delivery.require("payload")?)?.ordered() == expected.ordered()
+    }
+    false
+}
+
+priv fn register_ticket_receiver(callback: str) -> str needs { http.App,std.test.Asserts } fails { Fault } {
+    let registration = field("callback",callback)
+    registration.set("query","eventType=TroubleTicketStatusChangeEvent")
+    let post = http.TestReq.post("$TICKET_HUB?tenantId=acme").json(registration)
+    let saved = exchange(move post,201).json<Doc>() ?? fail invalid("ticket subscription response")
+    saved.require("id")?
+}
+
+test "TMF621 active receivers share a status event and retain separate deliveries on retirement" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let server = hub_server()?
+        provide { Web(server.clone()) } {
+            let sub = register_ticket_receiver(HUB_RECEIVER)?
+            let retired = register_ticket_receiver("https://former.invalid/events")?
+            let other = register_ticket_receiver("https://second.invalid/events")?
+            assert sub != retired && sub != other && retired != other
+            let _ = exchange(http.TestReq.delete("$TICKET_HUB/$retired?tenantId=acme"),204)
+            let create = http.TestReq.post("$TICKET_API?tenantId=acme").json(field("name","Pump failure"))
+            let ticket = exchange(move create,201).json<Doc>()?
+            let id = ticket.require("id")?
+            let path = "$TICKET_API/$id?tenantId=acme"
+            assert worker_events(server)?.is_empty()
+            std.sim.ClockCtrl.advance(5000000000)
+            let body = field("status","inProgress")
+            body.set("statusChangeReason","Do not expose this reason")
+            let edit = http.TestReq.patch(path).header("If-Match","\"1\"").json(body)
+            let changed = exchange(move edit,200).json<Doc>()?
+            assert changed.text("status") == "inProgress" && changed.text("statusChangeDate") == stamp(1800000005)
+            let saved = order_storage(server)?
+            let rows = saved.all("delivery")
+            assert rows.len() == 2
+            let routes = Set.new<str>()
+            for row in rows {
+                assert routes.insert(row.require("subscription_id")?)
+                assert row.text("status") == "pending" && ticket_event_matches(saved,row,id,"inProgress")?
+            }
+            assert routes.contains(sub) && routes.contains(other) && !routes.contains(retired)
+            assert rows[0].require("id")? != rows[1].require("id")?
+            assert rows[0].num("jetstream_seq") == rows[1].num("jetstream_seq")
+            assert rows[0].read<str>("payload")? == rows[1].read<str>("payload")?
+            let event = parse(rows[0].require("payload")?)?
+            let nested = event.child("event").child("troubleTicket")
+            let get = http.TestReq.get("$path&fields=status,statusChangeDate")
+            assert exchange(move get,200,"hub-admin").json<Doc>()?.ordered() == nested.ordered()
+            let stale = http.TestReq.patch(path).header("If-Match","\"1\"").json(body)
+            let _ = exchange(move stale,412)
+            assert std.json.encode(order_storage(server)?) == std.json.encode(saved)
+
+            let _ = exchange(http.TestReq.delete("$TICKET_HUB/$other?tenantId=acme"),204)
+            let close = http.TestReq.patch(path).header("If-Match","\"2\"").json(field("status","resolved"))
+            let _ = exchange(move close,200)
+            let after = order_storage(server)?
+            assert after.count("delivery") == 3
+            for row in rows {
+                let kept = after.get("delivery",row.require("id")?)?
+                if row.text("subscription_id") == sub { assert kept.ordered() == row.ordered() }
+                else {
+                    assert kept.text("subscription_id") == other && kept.text("status") == "cancelled"
+                    assert kept.read<str>("payload")? == row.read<str>("payload")?
+                }
+            }
+            let fresh = after.select("delivery") { row => !saved.has("delivery",row.text("id")) }
+            assert fresh.len() == 1 && fresh[0].text("subscription_id") == sub && fresh[0].text("status") == "pending"
+            assert fresh[0].num("jetstream_seq") > rows[0].num("jetstream_seq")
+            assert ticket_event_matches(after,fresh[0],id,"resolved")?
+            assert parse(fresh[0].require("payload")?)?.require("eventId")? != event.require("eventId")?
+        }
+    }
+}
+
+test "a waiting ticket has the same pending status on the public item and collection" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = hub_server()?
+        let item = test_owner(server,.CreateWorkItem,audit_incident(1))?.child("work_item")
+        let id = item.require("id")?
+        let input = field("work_item_id",id)
+        let version = 1u64
+        provide { Web(server.clone()) } {
+            for target in ["WAITING_CUSTOMER","WAITING_VENDOR","WAITING_CHANGE"] {
+                input.number("expected_version",version)
+                input.set("target_lifecycle_state",target)
+                let saved = test_owner(server,.TransitionWorkItem,input)?.child("work_item")
+                assert saved.text("lifecycle_state") == target
+                let get = http.TestReq.get("$TICKET_API/$id?fields=status")
+                let value = exchange(move get,200,"hub-admin").json<Doc>()?
+                assert value.text("status") == "pending"
+                let list = http.TestReq.get("$TICKET_API?fields=status")
+                let tickets = exchange(move list,200,"hub-admin").json<Vec<Doc>>()?
+                assert tickets.len() == 1 && tickets[0].ordered() == value.ordered()
+                version += 1
+            }
+        }
+    }
+}
+
+test "one outbox pass preserves each transition and rejects a changed history entry" {
+    let original = trial_tx()
+    let reg = hub_input("TMF621")
+    reg.set("query_filter","eventType=TroubleTicketStatusChangeEvent")
+    let _ = commit_test(mut original,.RegisterHubSubscription,reg)?
+    let work = commit_test(mut original,.CreateWorkItem,audit_incident(1))?.child("work_item")
+    let id = work.require("id")?
+    let offset = original.data.journal.len()
+    original.op = .TransitionWorkItem
+    for state in [WorkStatus.InProgress,.Resolved] {
+        move_work(mut original,mut work,state,.Staff,Doc {})?
+        work = original.save("work_item",id,work)
+    }
+    let history = original.all("timeline")
+    assert history.len() == 2
+    let bad = original.clone()
+    let changed = history[0].clone()
+    changed.set("to_lifecycle_state","HELD")
+    put_row(mut bad.data,"timeline",changed.require("id")?,changed)
+    let result = try outbox(mut bad,offset)
+    assert result is .Err(e) && e.status == 409
+    assert bad.all("delivery").is_empty() && original.all("delivery").is_empty()
+    outbox(mut original,offset)?
+    let events = original.all("delivery")
+    assert events.len() == 2
+    assert ticket_event_matches(original.data,events[0],id,"inProgress")?
+    assert ticket_event_matches(original.data,events[1],id,"resolved")?
+    assert verify_journal(original).flag("chain_intact")
+}
