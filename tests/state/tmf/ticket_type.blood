@@ -1,0 +1,115 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TicketTypeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketIntake { Tmf, Command }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketTypeInput { Absent, Label, Limit, Long, Empty, Padded, Multiline, Invisible, Null, Number }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TicketTypeRetry { Same, Changed, Hidden }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TicketTypeCase {
+    priv intake: TicketIntake = .Tmf
+    priv input: TicketTypeInput = .Absent
+    priv retry: TicketTypeRetry = .Same
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TicketTypeStep { Intake(TicketIntake), Input(TicketTypeInput), Retry(TicketTypeRetry) }
+
+priv fn ticket_type_case(s: TicketTypeCase) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,std.sys.IoError,std.json.Bad,std.Malformed } {
+    let server = transport_fixture("/model/ticket-type.db")?
+    let tmf = s.intake == .Tmf
+    let path = if tmf { TICKET_API } else { "/rpc/CreateWorkItem" }
+    let key = if tmf { "ticketType" } else { "ticket_type" }
+    let success: u16 = if tmf { 201 } else { 200 }
+    let q = field(if tmf { "name" } else { "title" },"Cooling fault")
+    if !tmf { q.put("kind",WorkKind.TroubleTicket) }
+    q.set(if tmf { "idempotencyKey" } else { "idempotency_key" },"cooling")
+    match s.input {
+        .Absent => {}
+        .Label => q.set(key,"Temperature alarm")
+        .Limit => q.set(key,std.text.repeat("温",128))
+        .Long => q.set(key,std.text.repeat("温",129))
+        .Empty => q.set(key,"")
+        .Padded => q.set(key," Incident ")
+        .Multiline => q.set(key,"Room\nAlarm")
+        .Invisible => q.set(key,"\u{200b}\u{2800}")
+        .Null => q.fields.insert(key.clone(),.Null)
+        .Number => q.number(key,7)
+    }
+    provide { Web(server.clone()) } {
+        if !(s.input is .Absent | .Label | .Limit) {
+            let before = std.sys.Fs.read(server.path)?
+            let rejected = http.call_req(http.TestReq.post(path).json(q).bearer(TEST_CLIENT))
+            if rejected.status != 400 || rejected.error.is_some() || std.sys.Fs.read(server.path)? != before { return false }
+            q.set(key,"Corrected")
+        }
+        let first = http.call_req(http.TestReq.post(path).json(q).bearer(TEST_CLIENT))
+        if first.status != success || first.error.is_some() { return false }
+        let result = first.json<Doc>()?
+        let ticket = if tmf { result.clone() } else { result.read<Doc>("work_item")? }
+        let id = ticket.require("id")?
+        if ticket.has(key) != q.has(key) || ticket.text(key) != q.text(key) { return false }
+        match s.retry {
+            .Same => {}
+            .Changed => q.set(key,"Different")
+            .Hidden => {
+                let hide = field("work_item_id",id)
+                hide.number("expected_version",1)
+                hide.set("visibility","MSP_INTERNAL")
+                let _ = test_owner(server,.UpdateWorkItem,hide)?
+            }
+        }
+        let saved = std.sys.Fs.read(server.path)?
+        let retry = http.call_req(http.TestReq.post(path).json(q).bearer(TEST_CLIENT))
+        let read = http.call_req(http.TestReq.get("$TICKET_API/$id").bearer(TEST_CLIENT))
+        if retry.error.is_some() || read.error.is_some() || std.sys.Fs.read(server.path)? != saved { return false }
+        if s.retry == .Hidden { return retry.status == 404 && read.status == 404 }
+        let current = read.json<Doc>()?
+        if read.status != 200 || current.has("ticketType") != ticket.has(key) ||
+            current.text("ticketType") != ticket.text(key) { return false }
+        if s.retry == .Changed { return retry.status == 409 }
+        retry.status == success && retry.body_text()? == first.body_text()?
+    }
+}
+
+impl verify.Named<TicketTypeStep> for TicketTypeModel {
+    fn action_name(_m: Self,a: TicketTypeStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TicketTypeCase,TicketTypeStep> for TicketTypeModel {
+    fn init(_m: Self,mut out: Vec<TicketTypeCase>) { out.push(TicketTypeCase {}) }
+    fn actions(_m: Self,_s: TicketTypeCase,mut out: Vec<TicketTypeStep>) {
+        for intake in TicketIntake.values() { out.push(.Intake(intake)) }
+        for input in TicketTypeInput.values() { out.push(.Input(input)) }
+        for retry in TicketTypeRetry.values() { out.push(.Retry(retry)) }
+    }
+    fn step(_m: Self,s: TicketTypeCase,a: TicketTypeStep) -> Option<TicketTypeCase> {
+        .Some(match a {
+            .Intake(intake) => TicketTypeCase { intake,..s }
+            .Input(input) => TicketTypeCase { input,..s }
+            .Retry(retry) => TicketTypeCase { retry,..s }
+        })
+    }
+    fn check(_m: Self,s: TicketTypeCase,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            if !(ticket_type_case(s) ?? false) {
+                errors.push(verify.FailureId.invariant("TicketType",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: ticket classification survives correction, replay and current visibility checks" {
+    let spec = verify.spec<TicketTypeModel,TicketTypeCase,TicketTypeStep>(TicketTypeModel {})
+    let run = spec.try_explore(.{ name:"TicketType",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 900
+}
