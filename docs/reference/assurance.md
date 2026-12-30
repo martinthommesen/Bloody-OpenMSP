@@ -60,7 +60,7 @@ Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site
 
 Use the exact duty from the [coverage check](agreements.md#getsupportcoverage). A new report checks current access and support eligibility again. A missing delivery, one outside the selected site or a duty without support coverage returns 403. An outdated delivery version or withdrawn sign-off returns 409. Once a purchase assignment has been accepted, the delivery also needs an active assignment with current sign-off.
 
-If you lose the response, retry with the same key and unchanged input. You can recover the saved case reference after sign-off changes while you still have site and case access.
+If you lose the response, retry with the same key and unchanged input. You can recover the saved case reference after sign-off or coverage changes while you still have site and case access.
 
 ## PostServiceCaseMessage
 

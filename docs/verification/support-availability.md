@@ -26,6 +26,8 @@ For a related report, the scenario selects `Repair HVAC` and submits the duty re
 
 A supplier schedule can depend on a saved [calendar](../../domains/agreements/coverage.blood) after its live copy is deleted. Withhold only that schedule’s time zone. The ordinary coverage view must remain identical. The checked view adds only `report_available: false` for the affected duty. Another duty stays available. Restore the zone and submit again with the same key.
 
+Withdraw the customer agreement for `Repair HVAC` while the independent supplier promise remains active. The [submission](../../domains/support/intake.blood) must give the same 403, code and message whether the supplier zone is missing or restored. Check that neither the tenant nor the provider directory changes.
+
 ## Finite scope
 
 `ReportAvailability` expects **9 states and 24 transitions per run**. The first run uses `repair`. The second publishes an additional duty and selects `Repair HVAC`. Each action starts from a serialized tenant partition and runs the production command through its authorization and receipt checks. One requester, one directly supported delivery, one selected duty and one request key are fixed at a single instant.
@@ -34,6 +36,6 @@ A supplier schedule can depend on a saved [calendar](../../domains/agreements/co
 - A read leaves the partition unchanged. A new submission without sign-off fails without adding work, a binding, a page, a conversation or a receipt. A successful submission, including one after recovery, creates one private report, one message, one linked internal incident, one binding and one receipt.
 - With the site grant intact, an exact retry can still return a saved case after sign-off is withdrawn. Losing the grant blocks both the availability check and replay.
 
-`ReportSchedule` requires **11 states and 32 transitions** for `repair` with a supplier calendar pinned to `Etc/UTC`. While sign-off and access are still current, lose or restore that zone before or after saving a case. During loss, check availability, attempt submission or restore the zone. A fresh submission returns 400 without any write. A saved report remains retrievable on an authorized retry. The model supplies the zone directly and does not test host time zone installation.
+`ReportSchedule` requires **15 states and 48 transitions per run**. It exercises each of the same two labels with an independent supplier calendar pinned to `Etc/UTC`. Before or after saving a case, lose or restore the zone and withdraw customer coverage in either order. An eligible fresh submission with a missing zone returns 400. Once coverage ends, a fresh submission returns 403 regardless of the zone. Both refusals leave the store unchanged. A saved report remains retrievable on an authorized retry.
 
-All three runs exclude concurrent writers, advancing time, commercial changes, other tenants and real notification delivery. The [case and agreement checks](agreements.md#support-customers-and-deliver-notices) cover additional audiences and conversations.
+The model supplies the zone directly. It varies zone availability while the original sign-off and site grant are intact. All four runs exclude host time zone installation, concurrent writers, advancing time, purchase changes, other tenants and real notification delivery. The [case and agreement checks](agreements.md#support-customers-and-deliver-notices) cover additional audiences and conversations.
