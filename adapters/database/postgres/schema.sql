@@ -44,7 +44,9 @@ CREATE TABLE work.members (
     tenant text NOT NULL,
     selection text NOT NULL CHECK (selection ~ '^[0-9a-f]{64}$'),
     position bigint NOT NULL CHECK (position >= 0),
-    family text NOT NULL CHECK (family IN ('alarm', 'subscription', 'work_item', 'node', 'assertion', 'site_grant', 'subject', 'asset', 'timeline')),
+    family text NOT NULL CONSTRAINT members_family_v12 CHECK (
+        family = ANY ('{alarm,subscription,work_item,node,assertion,site_grant,subject,asset,timeline,binding,role,sla_policy,calendar,agreement_party,override}'::text[])
+    ),
     row_id text NOT NULL,
     binding text NOT NULL CHECK (binding ~ '^[0-9a-f]{64}$'),
     PRIMARY KEY (tenant, selection, position),
@@ -135,7 +137,19 @@ SELECT (SELECT count(*) FROM roots) = 4 AND (SELECT count(*) FROM relations) = 3
            AND NOT EXISTS (SELECT FROM aclexplode(l.relacl) WHERE grantee <> l.relowner)
            AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute, LATERAL aclexplode(attacl)
                            WHERE attrelid = l.oid AND grantee <> l.relowner)
-       ) = 32 AS isolated
+       ) = 32 AS isolated,
+       -- Pin the deparsed CHECK as well as its name. A weaker replacement
+       -- on the same column must not identify a fresh target as this format.
+       CASE WHEN EXISTS (
+           SELECT FROM roots r
+           JOIN pg_catalog.pg_constraint k ON k.conrelid = r.oid
+           JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attname = 'family'
+           WHERE r.relname = 'members' AND k.conname = 'members_family_v12'
+             AND k.contype = 'c' AND k.convalidated AND k.conislocal AND NOT k.connoinherit
+             AND k.conkey = ARRAY[a.attnum] AND a.attnotnull AND a.atttypid = 'pg_catalog.text'::regtype
+             AND encode(sha256(convert_to(pg_get_expr(k.conbin, k.conrelid), 'UTF8')), 'hex')
+                 = 'aec4b5f2ce088b8aefeffd533cdb57fa18b52cf9fb14ff59e1a449f76d90319a'
+       ) THEN 'record-qualification/12' ELSE '' END AS record_format
 FROM leaves l;
 
 GRANT SELECT ON work.record_layout TO openmsp;
