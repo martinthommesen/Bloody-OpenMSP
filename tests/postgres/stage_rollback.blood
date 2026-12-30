@@ -1,0 +1,76 @@
+namespace openmsp
+
+// The first 44-byte draw seals the header. Interrupt the first partition
+// only after the insert, so a clean refusal requires a successful rollback.
+priv layer InterruptRecordImport(draws: std.sync.Atomic<u64>,move pause: bool): std.sys.Random
+    needs { std.sys.Random,std.sys.Clock } {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } {
+        if n == 44 && draws.fetch_add(1,.Relaxed) == 1 {
+            if pause { std.sys.Clock.sleep(std.time.nanos(12000000000)) }
+            fail std.os.Errno { code:std.os.EIO }
+        }
+        std.sys.Random.bytes(n)?
+    }
+}
+
+priv fn interrupted_import(config: openmsp.postgres.Config,s: Server,pin: str,draws: std.sync.Atomic<u64>,pause: bool)
+    -> Result<RecordStage,Fault>
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.sys.Clock } {
+    provide { InterruptRecordImport(draws,pause) } {
+        try stage_records(config,s.path,s.secret,pin)
+    }
+}
+
+priv fn stage_rollback_profile() -> Option<openmsp.postgres.Config> needs { std.sys.Env } fails { Fault } {
+    let profile = record_test_profile(.Alarms)? ?? return .None
+    if profile.mode != .Controls { return .None }
+    .Some(profile.config.clone())
+}
+
+test "an idle timeout takes precedence over an interrupted record import" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/fixture")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        assert stage_rollback_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        assert stage_rollback_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","controls")
+        assert stage_rollback_profile()?.is_some()
+        std.sys.Env.Test.set("OPENMSP_TEST_STREAM","1")
+        assert (try stage_rollback_profile()) is .Err(e) && e.status == 400
+    }
+    provide { std.sys.Host } {
+        if stage_rollback_profile()? is .Some(config) {
+            if std.os.target() is .Linux {
+                if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+                    fail invalid("Use an unprivileged Linux x86-64 account for staging qualification.")
+                }
+                let dir = std.r#test.TempDir.new_in("/tmp","stage-rollback")?
+                defer dir.close_quiet()
+                let s = transport_fixture(dir.join("source.db")?)?
+                let pin = inspect_store(s.path,s.secret,"")?.snapshot_id
+                let bytes = std.sys.Fs.read(s.path)?
+                provide { openmsp.postgres.Pg } {
+                    expect_empty_acme_target(config,s.secret)?
+                    for pause in [false,true] {
+                        let draws = std.sync.Atomic.new(0u64)
+                        defer { let _ = std.sync.Atomic.into_inner(move draws) }
+                        let started = std.perf.now_ns()
+                        let result = interrupted_import(config,s,pin,draws,pause)
+                        let ended = std.perf.now_ns()
+                        assert draws.load(.Relaxed) == 2
+                        assert std.sys.Fs.read(s.path)? == bytes
+                        expect_empty_acme_target(config,s.secret)?
+                        if pause {
+                            assert ended >= started && ended-started > 10000000000 && ended-started < 30000000000
+                            assert result is .Err(e) && e.status == 503 && e.code == "store_unavailable"
+                        } else {
+                            assert result is .Err(e) && e.status == 409 && e.code == "aborted" && e.message == "entropy unavailable"
+                        }
+                    }
+                }
+                assert output("PostgreSQL stage rollback timeout verified.") == 0
+            } else { fail invalid("Staging qualification requires Linux.") }
+        }
+    }
+}
