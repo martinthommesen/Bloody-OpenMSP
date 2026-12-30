@@ -93,4 +93,10 @@ Each scan runs `GetNode` and `ListNodeAssertions` for every resource. The [answe
 
 These measurements cover one caller at a time and small synthetic payloads. They cannot establish tenant fairness, sustained capacity, mixed traffic, a complete migration, failover or recovery of unqueried records.
 
-To assess [alias and count lookup](record-node-detail.md#check-alias-and-count-lookup), alternate read-only runs of both revisions on the same retained fixture and server version. Count statement submissions separately from elapsed time. For each of the 6,000 timed calls, expect three separate alias and count lookups on the scalar path and one combined query on the new path. The fixture has direct subjects and small counts. Exclude connection setup, checkpoint comparisons and monitoring queries. Preserve the original fingerprint and counts, record cache conditions and failures, and compare each command's timing distribution separately.
+## Compare alias and count lookups
+
+Use two builds that differ only in [how they look up aliases and counts](record-node-detail.md#check-alias-and-count-lookup). Keep the record schema, checkpoint encoding and fixture identical. For example, compare separate and combined lookups on two builds of `record-qualification/10`. A `/10` reader will refuse a retained `/9` fixture before the first timed read. Preserve older targets and use a fresh database for a different schema.
+
+Alternate read-only runs on the same retained fixture and server version. Check the original fingerprint and counts after each run. Record cache conditions and failures. Compare each command's timing distribution separately.
+
+Count statement submissions separately from elapsed time. The fixture has direct subjects and small counts. For each of the 6,000 timed calls, expect three separate alias and count lookups on the scalar path and one combined query on the new path. Exclude connection setup, checkpoint comparisons and monitoring queries.
