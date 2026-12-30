@@ -1,0 +1,187 @@
+namespace openmsp
+
+// Substitute only the working directory and running executable. Native
+// scenarios still open real files without changing the test process.
+priv layer ReleaseDirectory(move root: str,move running: str): std.sys.Fs needs { std.sys.Fs } {
+    fn resolve(path: str) -> str fails { std.sys.IoError } {
+        if path == "." { return root.clone() }
+        std.sys.Fs.resolve(path)?
+    }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == std.path.OsPath.from_str("/proc/self/exe") { return std.sys.Fs.stat(running)? }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+priv fn stage_release_sample(root: str,guide: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sums = ""
+    for name in ["openmsp","LICENSE","package.blood","package.lock","INSTALL.md","RELEASE.json"] {
+        let body = if name == "INSTALL.md" { guide.clone() } else { "test payload for $name" }
+        std.sys.write_text("$root/$name",body)?
+        sums.push("${digest(body)}  $name\n")
+    }
+    std.sys.write_text("$root/SHA256SUMS",sums)?
+    sums
+}
+
+test "verify-release requires an explicit staging pin before consulting any store settings" {
+    let pin = digest("trusted build record")
+    let invalid_args: Vec<Vec<str>> = [
+        ["verify-release"],["verify-release",pin.clone()],["verify-release","--expect"],
+        ["verify-release","--other",pin.clone()],["verify-release","--expect",pin.clone(),"extra"]
+    ]
+    for bad in ["",std.text.repeat("0",64),std.text.repeat("F",64),std.text.repeat("g",64),
+        pin[0..63].clone(),"${pin}0","sha256:$pin","$pin\n","ø${pin[2..]}"] {
+        invalid_args.push(["verify-release","--expect",bad.clone()])
+    }
+    provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sys.Fs.Empty } {
+            for args in invalid_args {
+                assert (try cli(args)) is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+                    e.message == "Use verify-release --expect with the approved SHA-256 of SHA256SUMS."
+            }
+            assert (try cli(["verify-release","--expect",pin])) is .Err(e) &&
+                e.status == 409 && e.code == "aborted" && !e.message.contains("OPENMSP_SECRET")
+            assert std.sys.Stdio.Capture.stdout_bytes().is_empty() && std.sys.Stdio.Capture.stderr_bytes().is_empty()
+        }
+    }
+}
+
+priv fn run_release_sample(root: str,pin: str) -> u8
+    needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
+    provide { ReleaseDirectory(root.clone(),"$root/openmsp") } {
+        cli(["verify-release","--expect",pin.clone()])?
+    }
+}
+
+priv fn interrupt_release(root: str,pin: str,scratch: str,stop: RuntimeInterruption,started: std.sync.Atomic<u64>)
+    -> u8 needs { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks } fails { Fault } {
+    provide { RuntimeFiles(scratch.clone(),stop,started),RuntimeRandom(stop,started) } {
+        run_release_sample(root,pin)?
+    }
+}
+
+test "a different healthy release cannot earn the selected receipt and a corrected check reopens only scratch" {
+    if std.os.target() == .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        provide { std.sys.Host,openmsp.transport.NativeTls,std.tasks.Tasks = std.tasks.PoolTasks } {
+            let dir = std.r#test.TempDir.new_in("/tmp","release-check")?
+            defer dir.close_quiet()
+            let root = dir.path()
+            let neighbor = dir.join("existing.db")?
+            initialize_store(neighbor,STORE_TEST_KEY)?
+            let before = std.sys.Fs.read(neighbor)?
+            let old = digest(stage_release_sample(root,"first guide")?)
+            let sums = stage_release_sample(root,std.text.repeat("g",1048576))?
+            let pin = digest(sums)
+            assert old != pin
+            let scratch = std.r#test.TempDir.new_in("/tmp","release-cleanup")?
+            defer scratch.close_quiet()
+            let started = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move started) }
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+                std.sys.Env.Test.set("OPENMSP_DB",neighbor)
+                std.sys.Env.Test.set("OPENMSP_SECRET","unrelated-secret")
+                std.sys.Env.Test.set("OPENMSP_KEYS","unrelated-keys")
+                assert (try interrupt_release(root,old,scratch.path(),.Key,started)) is .Err(e) &&
+                    e.status == 409 && e.message == "Check the release directory and approved SHA256SUMS digest. Stage a fresh copy if they differ."
+                assert started.load(.Relaxed) == 0 && std.sys.Fs.list(scratch.path())?.is_empty()
+                assert (try interrupt_release(root,pin,scratch.path(),.Key,started)) is .Err(e) &&
+                    e.status == 409 && e.message.starts_with("Temporary key generation failed.")
+                assert started.load(.Relaxed) == 1 && std.sys.Fs.list(scratch.path())?.is_empty()
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+                assert run_release_sample(root,pin)? == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "{\"ready\":true,\"release_sha256\":\"$pin\"}\n"
+                assert std.sys.Stdio.Capture.stderr_bytes().is_empty()
+            }
+            provide { std.sys.Env.Test,std.sys.Stdio.BrokenPipe } {
+                assert run_release_sample(root,pin)? == 1
+            }
+            started.store(0,.Relaxed)
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+                assert (try interrupt_release(root,pin,scratch.path(),.Cleanup,started)) is .Err(e) &&
+                    e.status == 409 && e.message.starts_with("Cleanup unconfirmed.")
+                assert std.sys.Stdio.Capture.stdout_bytes().is_empty()
+            }
+            let left = std.sys.Fs.list(scratch.path())?
+            assert left.len() == 1
+            let retained = scratch.join(left[0].name)?
+            assert std.sys.Fs.read_text("$retained/unrelated")? == "keep"
+            assert std.sys.Fs.read(neighbor)? == before
+            assert std.sys.Fs.read_text("$root/SHA256SUMS")? == sums
+            assert std.sys.Fs.read_text("$root/INSTALL.md")? == std.text.repeat("g",1048576)
+        }
+    }
+}
+
+@derive(Copy,Eq,std.Enum)
+priv enum ReleaseRead { Short, EarlyEnd, Failed, Close }
+
+priv layer ReleaseStream(stop: ReleaseRead): std.sys.Fs needs { std.sys.Fs } {
+    fn read_some_max(fd: std.os.Fd,mut into: std.bytes.Bytes,max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        if stop == .EarlyEnd { return 0 }
+        if stop == .Failed { fail std.sys.io(.Denied,"private file") }
+        let n = if max_bytes > 3 { 3u64 } else { max_bytes }
+        std.sys.Fs.read_some_max(fd,mut into,n)?
+    }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        if stop == .Close { fail std.sys.io(.Invalid,"private file") }
+    }
+    ..
+}
+
+test "a release check tolerates short reads but refuses an early end or an unconfirmed read or close" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/candidate")?
+        let pin = digest(stage_release_sample("/candidate","guide")?)
+        let args: Vec<str> = ["verify-release","--expect",pin.clone()]
+        provide { ReleaseDirectory("/candidate","/candidate/openmsp") } {
+            assert (try installed_release(args,.Linux,.None)) is .Err(e) && e.status == 409
+            assert (try installed_release(args,.Linux,.Some(.Aarch64))) is .Err(e) && e.status == 409
+            for stop in ReleaseRead.values() {
+                let result = provide { ReleaseStream(stop) } { try installed_release(args,.Linux,.Some(.X86_64)) }
+                if stop == .Short { assert result is .Ok(actual) && actual == pin }
+                else { assert result is .Err(e) && e.status == 409 && !e.message.contains("private file") }
+            }
+            assert installed_release(args,.Linux,.Some(.X86_64))? == pin
+        }
+    }
+}
+
+test "the executable and documents have distinct limits and the manifest size is fixed" {
+    assert !release_size("openmsp",0) && release_size("openmsp",268435456) && !release_size("openmsp",268435457)
+    assert !release_size("SHA256SUMS",462) && release_size("SHA256SUMS",463) && !release_size("SHA256SUMS",464)
+    for name in ["LICENSE","package.blood","package.lock","INSTALL.md","RELEASE.json"] {
+        assert !release_size(name,0) && release_size(name,1048576) && !release_size(name,1048577)
+    }
+}
+
+test "an otherwise matching pin cannot admit linked files or an empty or oversized guide" {
+    if std.os.target() == .Linux {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.new_in("/tmp","release-links")?
+            defer dir.close_quiet()
+            let root = dir.path()
+            let guide = dir.join("INSTALL.md")?
+            let other = dir.join("original")?
+            provide { ReleaseDirectory(root.clone(),"$root/openmsp") } {
+                for body in ["",std.text.repeat("x",1048577)] {
+                    let pin = digest(stage_release_sample(root,body)?)
+                    assert !(release_matches(pin) ?? false)
+                }
+                let pin = digest(stage_release_sample(root,"guide")?)
+                assert release_matches(pin)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(guide),std.path.OsPath.from_str(other))?
+                assert !(release_matches(pin) ?? false)
+                std.sys.Fs.remove(guide)?
+                std.sys.Fs.symlink(other,guide)?
+                assert !(release_matches(pin) ?? false)
+                assert std.sys.Fs.read_text(other)? == "guide"
+                std.sys.Fs.remove(guide)?
+                std.sys.Fs.rename(other,guide)?
+                assert release_matches(pin)?
+            }
+        }
+    }
+}
