@@ -1,0 +1,170 @@
+namespace openmsp
+
+priv fn log_declaration() -> Doc {
+    let q = field("work_item_id","INC-1")
+    q.set("filename","evidence.log")
+    q.set("content_type","text/x-log")
+    q.set("visibility","PUBLIC_REQUESTER")
+    q.set("sha256_digest",digest("abc"))
+    q.number("byte_size",3)
+    q
+}
+
+test "a verified download and a restored store both require the exact declared bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("file-evidence")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("store")?)?
+        let _ = test_owner(s,.CreateWorkItem,audit_incident(1))?
+        let q = log_declaration()
+        q.set("idempotency_key","upload")
+        q.set("data","YWJj")
+        let saved = test_owner(s,.UploadAttachment,q)?
+        let file = saved.only("attachment_id")
+        let grant = test_owner(s,.CreateAttachmentDownloadUrl,file)?
+        let get = file_request(grant.require("presigned_get_url")?)?
+        let checkpoint = inspect_store(s.path,s.secret,"")?
+        assert source_probe(s.path,s.secret,checkpoint.snapshot_id)? == checkpoint
+        assert test_owner(s,.ReadAttachment,get)?.require("data")? == "YWJj"
+        assert test_owner(s,.UploadAttachment,q)?.ordered() == saved.ordered()
+        assert inspect_store(s.path,s.secret,checkpoint.snapshot_id)? == checkpoint
+
+        // Model an inconsistent import. The replacement is valid text of
+        // the same length, and its own journal entry agrees with the row.
+        let t = trial_tx()
+        t.data = reopen_segment_fixture(s.path,.Complete)?
+        let _ = t.save("blob",file.require("attachment_id")?,field("data","eHl6"))
+        assert verify_journal(t).flag("chain_intact")
+        flush_segment_fixture(s.path,t.data)?
+        let before = stored_text(s.path,"acme")?
+        let directory = stored_text(s.path,"_provider")?
+        assert (try inspect_store(s.path,s.secret,"")) is .Err(e) && e.status == 409
+        let wrong = get.clone()
+        wrong.set("signature","different")
+        assert (try test_owner(s,.ReadAttachment,wrong)) is .Err(e) && e.status == 403
+        assert (try test_owner(s,.ReadAttachment,get)) is .Err(e) && e.status == 409
+        let page = test_owner(s,.ListAttachments,q.only("work_item_id"))?
+        assert page.read<Vec<Doc>>("attachments")?.len() == 1
+        assert stored_text(s.path,"acme")? == before && stored_text(s.path,"_provider")? == directory
+        let deleted = test_owner(s,.DeleteAttachment,file)?
+        assert !deleted.read<bool>("cleanup_pending")?
+        assert (try test_owner(s,.ReadAttachment,get)) is .Err(e) && e.status == 404
+        let _ = inspect_store(s.path,s.secret,"")?
+    }
+}
+
+test "confirmation rechecks staged bytes before issuing a receipt and accepts a corrected upload" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,log_declaration())?
+    let file = intent.only("attachment_id")
+    let id = file.require("attachment_id")?
+    file.set("idempotency_key","confirm")
+    assert refused_command(mut t,.ConfirmAttachmentUpload,file,404)
+    let put = file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    let _ = commit_test(mut t,.PutAttachment,put)?
+    let _ = t.save("blob",id,field("data","eHl6"))
+    assert verify_journal(t).flag("chain_intact")
+    t.who = file_reader(.Provider)
+    assert refused_command(mut t,.ConfirmAttachmentUpload,file,404)
+    t.who = file_reader(.Uploader)
+    assert refused_command(mut t,.ConfirmAttachmentUpload,file,409)
+    let _ = commit_test(mut t,.PutAttachment,put)?
+    let _ = inspect_partition(t)?
+    let saved = commit_test(mut t,.ConfirmAttachmentUpload,file)?
+    assert saved.child("attachment").read<AttachmentStatus>("upload_status")? == .Verified
+    let before = std.json.encode(t.data)
+    assert commit_test(mut t,.ConfirmAttachmentUpload,file)?.ordered() == saved.ordered()
+    assert std.json.encode(t.data) == before
+    assert t.get("blob",id)?.num("version") == 3 && t.get("attachment",id)?.num("version") == 2
+    let _ = inspect_partition(t)?
+}
+
+test "a reader checks only the selected file and cannot use another actor's grant" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let q = log_declaration()
+    q.set("data","YWJj")
+    let first = commit_test(mut t,.UploadAttachment,q)?.only("attachment_id")
+    let second = commit_test(mut t,.UploadAttachment,q)?.only("attachment_id")
+    let grant = commit_test(mut t,.CreateAttachmentDownloadUrl,first)?
+    let get = file_request(grant.require("presigned_get_url")?)?
+    let id = first.require("attachment_id")?
+    for body in ["eHl6","YQ==","!"] {
+        let _ = t.save("blob",id,field("data",body))
+        t.who = file_reader(.Provider)
+        assert refused_command(mut t,.ReadAttachment,get,403)
+        t.who = file_reader(.Uploader)
+        assert refused_command(mut t,.ReadAttachment,get,409)
+    }
+    let unaffected = commit_test(mut t,.CreateAttachmentDownloadUrl,second)?
+    let link = file_request(unaffected.require("presigned_get_url")?)?
+    assert commit_test(mut t,.ReadAttachment,link)?.require("data")? == "YWJj"
+    t.delete("blob",id)?
+    assert refused_command(mut t,.ReadAttachment,get,404)
+    assert (try inspect_partition(t)) is .Err(e) && e.status == 409
+}
+
+test "expired upload intents with and without bytes are recoverable and removable" {
+    for staged in [false,true] {
+        let t = trial_tx()
+        let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+        let intent = commit_test(mut t,.CreateAttachmentUploadUrl,log_declaration())?
+        let file = intent.only("attachment_id")
+        if staged {
+            let put = file_request(intent.require("presigned_put_url")?)?
+            put.set("data","YWJj")
+            let _ = commit_test(mut t,.PutAttachment,put)?
+        }
+        t.now += 300
+        let _ = inspect_partition(t)?
+        assert refused_command(mut t,.ConfirmAttachmentUpload,file,409)
+        assert refused_command(mut t,.CreateAttachmentDownloadUrl,file,409)
+        let _ = commit_test(mut t,.DeleteAttachment,file)?
+        assert t.data.all("attachment").is_empty() && t.data.all("blob").is_empty()
+        let _ = inspect_partition(t)?
+    }
+}
+
+test "an upload intent must retain its typed metadata before receiving any bytes" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,log_declaration())?
+    let id = intent.require("attachment_id")?
+    let _ = inspect_partition(t)?
+    for key in ["filename","content_type","visibility","upload_status","sha256_digest","byte_size","work_item_id","uploaded_by_pseudonym_id"] {
+        let copy = t.clone()
+        let row = copy.get("attachment",id)?
+        row.remove(key)
+        let _ = copy.save("attachment",id,row)
+        assert (try inspect_partition(copy)) is .Err(e) && e.status == 409
+    }
+    let row = t.get("attachment",id)?
+    row.set("byte_size","3")
+    let _ = t.save("attachment",id,row)
+    assert (try inspect_partition(t)) is .Err(e) && e.status == 409
+}
+
+test "stored declarations reject zero and oversized files before reading bytes" {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,log_declaration())?
+    let id = intent.require("attachment_id")?
+    for size in [0u64,1048577] {
+        let copy = t.clone()
+        let row = copy.get("attachment",id)?
+        row.number("byte_size",size)
+        let _ = copy.save("attachment",id,row)
+        assert (try inspect_partition(copy)) is .Err(e) && e.status == 409
+    }
+    let boundary = t.clone()
+    let row = boundary.get("attachment",id)?
+    row.number("byte_size",1048576)
+    let _ = boundary.save("attachment",id,row)
+    let _ = inspect_partition(boundary)?
+    let oversized = boundary.clone()
+    let encoded = std.enc.base64_encoded_len(1048576,.Standard)+4
+    let _ = oversized.save("blob",id,field("data",std.text.repeat("A",encoded)))
+    assert (try inspect_partition(oversized)) is .Err(e) && e.status == 409
+}
