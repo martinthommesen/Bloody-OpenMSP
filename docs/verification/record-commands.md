@@ -6,6 +6,7 @@ The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry po
 blood test tests/postgres/records.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
 blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
 blood test tests/inventory/retention.blood tests/postgres/retained_inventory.blood tests/state/record_retained_inventory.blood --engine native
+blood test tests/postgres/work_detail.blood tests/postgres/review_details.blood tests/state/record_reviews.blood --engine native
 blood test tests/postgres/command_rollback.blood tests/state/record_command_rollback.blood --engine native
 ```
 
