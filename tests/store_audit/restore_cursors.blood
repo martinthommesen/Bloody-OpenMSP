@@ -1,0 +1,211 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RestoreCopy { Reply, Receipt, NorthEdit, SouthEdit }
+
+@derive(Copy,Eq)
+priv enum RestoreResume { Idle, Update, Ahead, Scope }
+
+priv struct CursorImage {
+    priv backup: ClosedBackup
+    priv snapshot: Doc
+    priv head: str
+}
+
+// West's receipt changes the whole-store checkpoint without advancing Acme.
+// The two edits both advance Acme once, in different copies of that checkpoint.
+priv fn expected_resume(destination: RestoreCopy,source: RestoreCopy) -> RestoreResume {
+    match destination {
+        .Reply | .Receipt => match source {
+            .Reply | .Receipt => .Idle
+            .NorthEdit | .SouthEdit => .Ahead
+        }
+        .NorthEdit => match source {
+            .Reply | .Receipt => .Update
+            .NorthEdit => .Idle
+            .SouthEdit => .Scope
+        }
+        .SouthEdit => match source {
+            .Reply | .Receipt => .Update
+            .NorthEdit => .Scope
+            .SouthEdit => .Idle
+        }
+    }
+}
+
+priv fn restore_subscription() -> Doc {
+    let q = field("tenant_id","acme")
+    q.put<Vec<str>>("subscribed_collections",["WORK_ITEMS"])
+    q
+}
+
+priv fn same_restore(path: str,backup: ClosedBackup) -> bool
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let parent = std.path.parent_in(std.path.host_flavor(),path) ?? return false
+    std.sys.Fs.list(parent)?.len() == 1 && std.sys.Fs.read(path)? == backup.bytes
+}
+
+priv fn restored_batch(batch: Doc,snapshot: Doc,expected: RestoreResume) -> bool fails { Fault } {
+    let cursors = batch.read<Vec<Doc>>("updated_cursors")?
+    let local = snapshot.read<Vec<Doc>>("cursors")?
+    if batch.read<str>("store_epoch_id")? != snapshot.read<str>("store_epoch_id")? || cursors.len() != 1 ||
+        local.len() != 1 || cursors[0].ordered() != local[0].ordered() { return false }
+    let rows = batch.read<Vec<Doc>>("deltas")?
+    if expected == .Idle { return rows.is_empty() }
+    if expected != .Update || rows.len() != 1 { return false }
+    let work = snapshot.read<Vec<Doc>>("work_items")?
+    let delta = rows[0]
+    work.len() == 1 && delta.read<str>("kind")? == "UPSERT" && delta.read<str>("collection")? == "WORK_ITEMS" &&
+        delta.read<str>("tenant_id")? == "acme" && delta.read<u64>("jetstream_seq")? == 3 &&
+        delta.read<str>("entity_id")? == work[0].require("id")? && delta.read<u64>("entity_version")? == 2 &&
+        delta.read<Doc>("work_item")?.ordered() == work[0].ordered()
+}
+
+priv fn resume_restore(path: str,image: CursorImage,source: Doc,expected: RestoreResume) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.sys.IoError } {
+    let base = restore_subscription()
+    let result = try local_call(path,STORE_TEST_KEY,.StreamDeltas,resume_request(base,source))
+    if !same_restore(path,image.backup)? { return false }
+    if expected is .Idle | .Update {
+        return result is .Ok(batch) && restored_batch(batch,image.snapshot,expected)?
+    }
+    let .Err(e) = result else { return false }
+    let message = if expected == .Ahead { "reset required: cursor ahead of store" } else { "reset required: cursor scope" }
+    if e.status != 409 || e.code != "aborted" || e.message != message { return false }
+    let pin = image.backup.report
+    if inspect_store(path,STORE_TEST_KEY,pin.snapshot_id)? != pin { return false }
+    let fresh = local_call(path,STORE_TEST_KEY,.BootstrapSyncSnapshot,base)?
+    if fresh.ordered() != image.snapshot.ordered() { return false }
+    let retry = local_call(path,STORE_TEST_KEY,.StreamDeltas,resume_request(base,fresh))?
+    restored_batch(retry,fresh,.Idle)? && same_restore(path,image.backup)?
+}
+
+priv fn cursor_copy_path(root: str,copy: RestoreCopy) -> str {
+    let flavor = std.path.host_flavor()
+    let slot = copy.index()
+    std.path.join_in(flavor,std.path.join_in(flavor,root,"copy-$slot"),"restore.db")
+}
+
+priv fn restored_head(path: str,history: ReplyHistory,seal: Doc,edited: bool) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let q = field("tenant_id","acme")
+    q.toggle("verify",true)
+    let page = local_call(path,STORE_TEST_KEY,.ListAuditEntries,q)?
+    let entries = page.read<Vec<Doc>>("entries")?
+    let height = if edited { 3u64 } else { 2u64 }
+    assert page.child("verification").read<bool>("chain_intact")?
+    assert page.read<u64>("head_seq")? == height && entries.len() == height
+    assert entries[0].require("hash")? == history.created.child("audit_seal").require("entry_hash_sha256")?
+    assert entries[1].require("hash")? == history.posted.child("audit_seal").require("entry_hash_sha256")?
+    let last = entries[height-1]
+    if edited {
+        assert last.child("seal").require("operation")? == "UpdateWorkItem"
+        assert last.child("seal").require("entity_id")? == history.created.child("work_item").require("id")?
+    }
+    let hash = last.require("hash")?
+    assert seal.read<u64>("tenant_seq")? == height && seal.require("entry_hash_sha256")? == hash
+    hash
+}
+
+priv fn cursor_copy(path: str,copy: RestoreCopy,history: ReplyHistory) -> CursorImage
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let parent = std.path.parent_in(std.path.host_flavor(),path) ?? fail conflict("missing restore directory")
+    std.sys.Fs.create_dir_mode(parent,0o700)?
+    require_unused_store(path)?
+    let slot = if copy == .Reply { 1u64 } else { 2u64 }
+    let original = history.backups[slot]
+    std.sys.Fs.write(path,original.bytes)?
+    assert inspect_store(path,STORE_TEST_KEY,original.report.snapshot_id)? == original.report
+    assert same_restore(path,original)?
+
+    let id = history.created.child("work_item").require("id")?
+    let edited = copy is .NorthEdit | .SouthEdit
+    let title = match copy {
+        .Reply | .Receipt => history.created.child("work_item").require("title")?
+        .NorthEdit => "North entrance offline"
+        .SouthEdit => "South entrance offline"
+    }
+    let seal = history.posted.child("audit_seal")
+    if edited {
+        let change = field("tenant_id","acme")
+        change.set("work_item_id","INC-1")
+        change.set("idempotency_key","restore-edit")
+        change.number("expected_version",1)
+        change.set("title",title)
+        let reply = local_call(path,STORE_TEST_KEY,.UpdateWorkItem,change)?
+        let updated = reply.read<Doc>("work_item")?
+        assert updated.require("id")? == id && updated.read<u64>("version")? == 2 && updated.read<str>("title")? == title
+        seal = reply.read<Doc>("audit_seal")?
+    }
+    let backup = closed_backup(Server { path:path.clone(),secret:STORE_TEST_KEY,keys:Map.new() })?
+    if edited { assert backup.report.journal_entries == original.report.journal_entries+1 }
+    else { assert backup.report == original.report && same_restore(path,original)? }
+    let receipts = if edited { 5u64 } else { slot+2 }
+    assert backup.report.partitions == 3 && backup.report.receipts == receipts
+    assert store_status(path,STORE_TEST_KEY)?.ready
+    let head = restored_head(path,history,seal,edited)?
+    let query = field("tenant_id","acme")
+    query.set("work_item_id",id)
+    let notes = local_call(path,STORE_TEST_KEY,.ListTimelineEntries,query)?.read<Vec<Doc>>("entries")?
+    assert notes.len() == 1 && notes[0].ordered() == history.posted.child("entry").ordered()
+    let item = field("tenant_id","acme")
+    item.set("id_or_display_key","INC-1")
+    let ticket = local_call(path,STORE_TEST_KEY,.GetWorkItem,item)?.read<Doc>("work_item")?
+    assert ticket.require("tenant_id")? == "acme" && ticket.require("id")? == id && ticket.read<str>("title")? == title
+    assert ticket.read<u64>("version")? == (if edited { 2u64 } else { 1u64 })
+    let snapshot = local_call(path,STORE_TEST_KEY,.BootstrapSyncSnapshot,restore_subscription())?
+    let work = snapshot.read<Vec<Doc>>("work_items")?
+    let cursors = snapshot.read<Vec<Doc>>("cursors")?
+    assert work.len() == 1 && work[0].ordered() == ticket.ordered()
+    assert cursors.len() == 1 && cursors[0].require("collection")? == "WORK_ITEMS"
+    assert cursors[0].require("tenant_id")? == "acme" && cursors[0].read<u64>("last_jetstream_seq")? == seal.read<u64>("tenant_seq")?
+    assert same_restore(path,backup)?
+    CursorImage { backup,snapshot,head }
+}
+
+priv fn cursor_images(root: str) -> Vec<CursorImage>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault,std.sys.IoError } {
+    let flavor = std.path.host_flavor()
+    let source = std.path.join_in(flavor,root,"source")
+    std.sys.Fs.create_dir_mode(source,0o700)?
+    let live = std.path.join_in(flavor,source,"live.db")
+    let history = reply_history(live)?
+    assert history.backups.len() == 3
+    let images: Vec<CursorImage> = []
+    for copy in RestoreCopy.values() {
+        let image = cursor_copy(cursor_copy_path(root,copy),copy,history)?
+        assert !image.backup.report.snapshot_id.is_empty()
+        for prior in images {
+            assert prior.backup.report.snapshot_id != image.backup.report.snapshot_id
+            assert prior.snapshot.require("store_epoch_id")? == image.snapshot.require("store_epoch_id")?
+        }
+        images.push(move image)
+    }
+    assert images.len() == 4 && images[0].head == images[1].head && images[2].head != images[3].head
+    assert same_restore(live,history.backups[2])?
+    images
+}
+
+test "two healthy restores at the same ticket version resume only their own edit or a common prefix" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("restore-cursors")?
+        defer dir.close_quiet()
+        let images = cursor_images(dir.path())?
+        assert images[2].backup.report.journal_entries == images[3].backup.report.journal_entries
+        for destination in RestoreCopy.values() {
+            let path = cursor_copy_path(dir.path(),destination)
+            let image = images[destination.index()]
+            for source in RestoreCopy.values() {
+                let prior = images[source.index()]
+                if source != destination {
+                    let wrong = try inspect_store(path,STORE_TEST_KEY,prior.backup.report.snapshot_id)
+                    assert wrong is .Err(e) && checkpoint_mismatch(e)
+                    assert same_restore(path,image.backup)?
+                }
+                let own = image.backup.report
+                assert inspect_store(path,STORE_TEST_KEY,own.snapshot_id)? == own
+                assert resume_restore(path,image,prior.snapshot,expected_resume(destination,source))?
+            }
+        }
+    }
+}
