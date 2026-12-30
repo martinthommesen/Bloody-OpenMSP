@@ -4,6 +4,18 @@ namespace openmsp
 // transaction if the complete set of jobs would exceed it.
 priv const MAX_RECORD_JOBS: u64 = 16
 
+@derive(Copy,Eq)
+priv enum RecordHub { Ticket, Alarm }
+
+priv fn record_hub(row: Doc) -> RecordHub fails { Fault } {
+    let code = row.text("tmf_api_code")
+    if !code.is_empty() && active_hub(row,"") {
+        if code == event_topic(.Alarms) { return .Alarm }
+        if code == event_topic(.Work(.TroubleTicket)) { return .Ticket }
+    }
+    fail conflict("only active TMF621 and TMF642 hubs are supported")
+}
+
 @derive(Eq,std.Json)
 @std.Json(deny_unknown_fields:true)
 priv struct DeliverySlot {
@@ -17,12 +29,13 @@ priv struct DeliverySlot {
 priv fn active_delivery_slot(data: Partition,row: Doc,ordinal: u64) -> Option<DeliverySlot> fails { Fault } {
     let id = row.require("id")?
     let sub = row.require("subscription_id")?
-    let route = data.lookup("subscription",sub) ?? fail conflict("missing alarm hub")
-    if !alarm_hub(route) || route.require("tenant_id")? != row.require("tenant_id")? ||
+    let route = data.lookup("subscription",sub) ?? fail conflict("missing delivery hub")
+    let _ = record_hub(route)?
+    if route.require("tenant_id")? != row.require("tenant_id")? ||
         id != row.text("id") || sub != row.text("subscription_id") || id.len() > 64 || sub.len() > 64 ||
         row.has("page_id") || row.has("notice_id") ||
         row.has("notice_kind") || row.has("impact_id") || row.has("lease") {
-        fail conflict("unsupported alarm delivery")
+        fail conflict("unsupported hub delivery")
     }
     let status = row.read<DeliveryStatus>("status")?
     let attempts = row.read<u64>("attempt_count")?
@@ -50,26 +63,28 @@ priv fn check_delivery_order(jobs: Vec<DeliverySlot>,rows: u64) fails { Fault } 
     }
 }
 
-// A hub can follow the alarm in source order. Reserve capacity for every
-// active hub so admission need not predict future payload matches.
-priv fn has_record_hubs(data: Partition) -> bool fails { Fault } {
-    let subscribed = false
+// A hub may follow the alarm in source order. Validate the whole set,
+// but only an alarm hub can require another copy of the alarm payload.
+priv fn check_record_hubs(data: Partition) -> CapacityFamily fails { Fault } {
+    let capacity = CapacityFamily.UnroutedAlarm
+    let count = 0u64
     data.visit("subscription") { row =>
-        if !alarm_hub(row) { fail conflict("only active TMF642 hubs are supported") }
-        subscribed = true
+        if count >= MAX_RECORD_HUBS { fail conflict("too many delivery hubs for qualification") }
+        count += 1
+        if record_hub(row)? == .Alarm { capacity = .Alarm }
     }?
-    subscribed
+    capacity
 }
 
 /// At bootstrap and offline reconciliation, account for all subscriptions
 /// and every delivery in the original row order, including the last one.
 priv fn delivery_index(data: Partition) -> Vec<DeliverySlot> fails { Fault } {
-    let subscribed = has_record_hubs(data)?
+    let alarm_capacity = check_record_hubs(data)?
     let jobs: Vec<DeliverySlot> = []
     let ordinal = 0u64
     data.scan { kind,_,row =>
         if kind == "alarm" && row.text("alarm_state") != "CLEARED" {
-            require_record_capacity(if subscribed { .Alarm } else { .UnroutedAlarm },row)?
+            require_record_capacity(alarm_capacity,row)?
         }
         if kind == "delivery" {
             if active_delivery_slot(data,row,ordinal)? is .Some(slot) {
@@ -100,7 +115,7 @@ priv fn refresh_delivery_index(mut checkpoint: RecordPosition,t: Tx) fails { Fau
         let change = entries[i].change
         if t.op == .AcknowledgeAlarm && i == 0 && change.collection == "alarm" {
             let alarm = t.data.lookup("alarm",change.entity_id) ?? fail conflict("missing alarm effect")
-            require_record_capacity(if has_record_hubs(t.data)? { .Alarm } else { .UnroutedAlarm },alarm)?
+            require_record_capacity(check_record_hubs(t.data)?,alarm)?
             continue
         }
         if change.deleted || change.collection != "delivery" { fail conflict("unexpected delivery effect") }
@@ -137,7 +152,7 @@ priv fn delivery_candidates(t: Tx,p: RecordPosition,q: Doc) -> Vec<str> fails { 
     }
     if t.op == .CompleteDelivery { return [q.require("delivery_id")?] }
     if t.op != .ClaimDelivery || (q.has("subscription_ids") && !q.has("destinations")) {
-        fail invalid("use approved alarm destinations for this qualification")
+        fail invalid("use approved hub destinations for this qualification")
     }
     let ids: Vec<str> = []
     for slot in p.jobs {
@@ -149,7 +164,7 @@ priv fn delivery_candidates(t: Tx,p: RecordPosition,q: Doc) -> Vec<str> fails { 
 priv fn validate_delivery_rows(t: Tx,p: RecordPosition,ids: Vec<str>) fails { Fault } {
     if t.op == .ClaimDelivery {
         for slot in p.jobs {
-            if !t.data.has("subscription",slot.subscription) { fail conflict("missing indexed alarm hub") }
+            if !t.data.has("subscription",slot.subscription) { fail conflict("missing indexed delivery hub") }
         }
     }
     for id in ids {
@@ -171,7 +186,7 @@ priv fn process_record_delivery(mut db: openmsp.postgres.Session,mut t: Tx,q: Do
     position: RecordPosition,next: Option<str>) -> Doc needs { openmsp.postgres.Pg,std.sys.Random }
     fails { Fault,openmsp.postgres.Error } {
     let ids = delivery_candidates(t,position,q)?
-    if t.op == .ClaimDelivery { read_alarm_hubs(mut db,mut t)? }
+    if t.op == .ClaimDelivery { read_record_hubs(mut db,mut t)? }
     for id in ids {
         load_document(mut db,t.secret,t.tenant,mut t.data,"delivery",id)?
         if t.op == .CompleteDelivery && t.data.lookup("delivery",id) is .Some(row) {
