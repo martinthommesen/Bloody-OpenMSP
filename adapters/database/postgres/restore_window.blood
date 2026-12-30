@@ -1,0 +1,72 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum RestoreSeries { Rows, Receipts, Audit }
+
+priv struct OrderedSlot {
+    priv address: RecordLocation
+    priv revision: u64
+}
+
+priv const RESTORE_WINDOW: u64 = 64
+
+// Only audit sequence numbers start at one. Bound the offset before
+// adding the page size so even the last u64 sequence stays representable.
+priv fn restore_window(secret: str,tenant: str,series: RestoreSeries,offset: u64,total: u64)
+    -> Vec<OrderedSlot> fails { Fault } {
+    if offset > total { fail conflict("invalid restore offset") }
+    let family = match series {
+        .Rows => "row_order"
+        .Receipts => "receipt_order"
+        .Audit => "audit"
+    }
+    let slots: Vec<OrderedSlot> = []
+    let end = offset+std.num.min(RESTORE_WINDOW,total-offset)
+    for i in offset..end {
+        let number = if series == .Audit { i+1 } else { i }
+        let address = record_location(secret,tenant,RecordKey { family:family.clone(),id:"$number" })
+        let revision = if series == .Audit { number } else { 0u64 }
+        slots.push(OrderedSlot { address,revision })
+    }
+    move slots
+}
+
+priv fn check_restore_window(slots: Vec<OrderedSlot>,rows: Vec<Vec<str>>) fails { Fault } {
+    if slots.is_empty() || slots.len() > RESTORE_WINDOW || rows.len() != slots.len() {
+        fail conflict("incomplete restore window")
+    }
+    for i in 0..slots.len() {
+        let row = rows[i]
+        if row.len() != 3 || row[0] != slots[i].address.id || row[1] != "${slots[i].revision}" || row[2].len() > 16384 {
+            fail conflict("invalid ordered record")
+        }
+    }
+}
+
+priv struct RestorePage {
+    priv slots: Vec<OrderedSlot>
+    priv rows: Vec<Vec<str>>
+}
+
+priv fn read_restore_page(mut db: openmsp.postgres.Session,secret: str,tenant: str,series: RestoreSeries,offset: u64,total: u64)
+    -> RestorePage needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let slots = restore_window(secret,tenant,series,offset,total)?
+    if slots.is_empty() { fail conflict("empty restore window") }
+    let ids: Vec<str> = []
+    for slot in slots { ids.push(slot.address.id.clone()) }
+    // The IDs are locally derived 64-digit hex strings. Preserve their
+    // order explicitly and cap inline bodies at 1 MiB across the page.
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT r.row_id,r.revision::text,CASE WHEN octet_length(r.sealed) <= 16384 THEN r.sealed ELSE '' END FROM unnest(string_to_array($3,',')) WITH ORDINALITY k(id,n) CROSS JOIN LATERAL (SELECT row_id,revision,sealed FROM work.records WHERE tenant=$1 AND family=$2 AND row_id=k.id LIMIT 1) r ORDER BY k.n",
+        [slots[0].address.scope.clone(),slots[0].address.family.clone(),std.text.join(ids,",")],3,slots.len())?
+    check_restore_window(slots,rows)?
+    RestorePage { slots,rows }
+}
+
+priv fn restore_value<T: std.Json>(mut db: openmsp.postgres.Session,secret: str,tenant: str,page: RestorePage,i: u64)
+    -> T needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let slot = page.slots[i]
+    let row = page.rows[i]
+    let record = referenced_record(mut db,slot.address,row[1],row[2])?
+    decrypt<T>(secret,tenant,record_binding(slot.address,slot.revision),record.box)?
+}

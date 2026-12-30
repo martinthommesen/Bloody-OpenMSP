@@ -39,6 +39,12 @@ Require exit 0 and a result of 1 for every guard. Check `private_peer`, `empty_s
 
 The unscoped source header anchors records and progress through foreign keys. Memberships require a matching record. The fixture uses a placeholder header and never admits application commands. Row security alone can hide an occupied store. After interruption, confirm the session has ended before checking the counts. Discard the trial on any discrepancy.
 
+## Inspect ordered restore reads
+
+Use a separate empty database and the same [connection command](#run-the-fixture) with `-f tests/postgres/order_window.sql` in place of `-f tests/postgres/plan.sql`. The [restore fixture](../../tests/postgres/order_window.sql) rolls back its synthetic records. Check all four counts again as the owner.
+
+Require exit 0, five plans and all 14 guard results equal to 1, including eight `exact_window` results. The plans cover a shuffled page of 64 keys, seven keys from each of two visible scopes, a missing middle key and an audit entry. Inspect the index conditions for `tenant`, `family` and `row_id`. A key present only in another family or company must leave a gap. The [restore reader](record-order.md) rejects the incomplete page. `fallback_body` checks the separately fetched value above the inline limit.
+
 ## Compare the eight page plans
 
 Each tenant has 30,000 alarm records and 30,000 members. Both use the same row IDs, positions and selection ID. Every payload is 2,156 bytes of compressible text. The fixture leaves planner statistics untouched between insertion and measurement. The first seven plans leave the directory unset to isolate the effect of setting it in plan 8.
