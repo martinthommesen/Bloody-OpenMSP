@@ -1,6 +1,7 @@
 namespace openmsp
 
 priv struct InventoryInstallModel {
+    priv facts: u64
     priv seed: InventoryWitness
     priv saved: InventoryWitness
     priv written: Doc
@@ -8,7 +9,6 @@ priv struct InventoryInstallModel {
     priv rejected: Fault
 }
 
-// Capture the command and receipt independently before perturbing either.
 priv fn inventory_example() -> InventoryInstallModel needs { std.test.Asserts } fails { Fault } {
     let t = trial_tx()
     let binding = field("connector_binding_id",assertion_connector(mut t,false)?)
@@ -16,9 +16,42 @@ priv fn inventory_example() -> InventoryInstallModel needs { std.test.Asserts } 
     t.who = record_worker("collector")
     let original = observation_request(binding,"initial",[evidence_node("sid:seed","RESOURCE")])
     let first = commit_test(mut t,.IngestAssertions,original)?
-    let seed = InventoryWitness { position:inventory_source_position(t,1),reply:first }
     let request = inventory_request(binding,0)?
+    inventory_evidence(mut t,first,request,inventory_conflict(original,request)?,300)?
+}
+
+priv fn regional_inventory_example() -> InventoryInstallModel needs { std.test.Asserts } fails { Fault } {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let site = inventory_site(p,299,295) ?? fail missing("regional site")
+    let t = inventory_trial(site)
+    t.who = workload_principal(p,299,.Admin)?
+    let setup = field("tenant_id",site.tenant)
+    setup.set("name","Inventory feed site-295")
+    setup.set("connector_type","inventory")
+    setup.set("execution_plane","CONTROL_PLANE")
+    setup.set("idempotency_key","feed-295")
+    let registered = commit_test(mut t,.RegisterConnectorBinding,setup)?
+    let id = registered.child("binding").require("id")?
+    assert t.all("assertion").is_empty() && t.data.receipts.len() == 1
+    t.who = workload_principal(p,299,.Worker)?
+    let request = inventory_assertions(site)?
+    workload_assertions(mut request,id,1,"assertions-295")?
+    let changed = field("tenant_id",site.tenant)
+    changed.put<Vec<Doc>>("assertions",[inventory_node_assertion(inventory_node(site,0) ?? fail missing("regional node"))])
+    workload_assertions(mut changed,id,1,"assertions-295")?
+    inventory_evidence(mut t,registered,request,changed,380)?
+}
+
+// Run the real commands once per fixture, then perturb the observations.
+priv fn inventory_evidence(mut t: Tx,initial: Doc,request: Doc,changed: Doc,facts: u64)
+    -> InventoryInstallModel needs { std.test.Asserts } fails { Fault } {
+    let seed = InventoryWitness { position:inventory_source_position(t,1),reply:initial.clone() }
+    assert record_command_scope(t.who,.IngestAssertions,request)? == t.tenant
+    assert record_command_scope(t.who,.IngestAssertions,changed)? == t.tenant
+    let alternative = t.clone()
+    assert commit_test(mut alternative,.IngestAssertions,changed)?.read<u64>("accepted_count")? == 1
     let written = commit_test(mut t,.IngestAssertions,request)?
+    assert written.read<u64>("accepted_count")? == facts
     let identity = request_identity(t,request,"")? ?? fail missing("batch key")
     let receipt = checked_receipt(t,identity)? ?? fail missing("batch receipt")
     let saved = InventoryWitness { position:inventory_source_position(t,2),reply:receipt.result.clone() }
@@ -26,16 +59,16 @@ priv fn inventory_example() -> InventoryInstallModel needs { std.test.Asserts } 
     let directory = std.json.encode(t.directory)
     let repeated = commit_test(mut t,.IngestAssertions,request)?
     assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
-    let changed = inventory_conflict(original,request)?
     let .Err(rejected) = try commit_test(mut t,.IngestAssertions,changed) else { fail conflict("expected key conflict") }
     assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
     assert verify_journal(t).flag("chain_intact")
-    InventoryInstallModel { seed,saved,written,repeated,rejected }
+    InventoryInstallModel { facts,seed,saved,written,repeated,rejected }
 }
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
 priv enum InventoryEvidenceEdit {
-    Exact, Sequence, Rows, Generation, Receipts, Head, First, Accepted, Latest, Epoch, Consistency, Seal, OldReply, OtherConflict
+    Exact, Sequence, ExtraSequence, Rows, ExtraRows, Generation, Receipts, Head, First, Job, Zone,
+    Accepted, ExtraAccepted, Latest, Epoch, Consistency, Seal, ExtraField, OldReply, OtherConflict
 }
 
 @derive(Copy,Eq,Hash,Show)
@@ -58,12 +91,17 @@ priv fn inventory_model_accepts(m: InventoryInstallModel,s: InventoryInstallCase
     match s.edit {
         .Exact => {}
         .Sequence => after.position.sequence -= 1
+        .ExtraSequence => after.position.sequence += 1
         .Rows => after.position.rows -= 1
+        .ExtraRows => after.position.rows += 1
         .Generation => after.position.generation += 1
         .Receipts => after.position.receipts += 1
         .Head => after.position.head = m.seed.position.head.clone()
         .First => after.position.first = digest("unrelated first entry")
-        .Accepted => after.reply.number("accepted_count",299)
+        .Job => after.position.jobs.push(DeliverySlot { ordinal:0,id:"job",subscription:"hub",revision:1,due:0 })
+        .Zone => after.position.zone_names.push("Europe/Oslo")
+        .Accepted => after.reply.number("accepted_count",m.facts-1)
+        .ExtraAccepted => after.reply.number("accepted_count",m.facts+1)
         .Latest => after.reply.number("latest_jetstream_seq",m.seed.position.sequence)
         .Epoch | .Consistency => {
             let place = after.reply.read<Doc>("consistency")?
@@ -72,10 +110,11 @@ priv fn inventory_model_accepts(m: InventoryInstallModel,s: InventoryInstallCase
             after.reply.put("consistency",place)
         }
         .Seal => after.reply.remove("audit_seal")
+        .ExtraField => after.reply.toggle("unexpected",true)
         .OldReply => result = .Ok(m.seed.reply.clone())
         .OtherConflict => result = .Err(conflict("unrelated conflict"))
     }
-    if s.attempt == .Commit && (s.edit is .Accepted | .Latest | .Epoch | .Consistency | .Seal) {
+    if s.attempt == .Commit && (s.edit is .Accepted | .ExtraAccepted | .Latest | .Epoch | .Consistency | .Seal | .ExtraField) {
         result = .Ok(after.reply.clone())
     }
     inventory_step_matches(prior,after,s.attempt,result)
@@ -105,10 +144,17 @@ impl verify.Model<InventoryInstallCase,InventoryInstallAction> for InventoryInst
     }
 }
 
-test "model: inventory batches advance once and both kinds of retry keep the exact checkpoint" {
-    let model = inventory_example()?
+priv fn check_inventory_install(move model: InventoryInstallModel) needs { std.test.Asserts } {
     let spec = verify.spec<InventoryInstallModel,InventoryInstallCase,InventoryInstallAction>(move model)
     let run = spec.try_explore(.{ name:"InventoryInstall",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 42 && run.space.generated_edges() == 714
+    assert run.space.states_len() == 60 && run.space.generated_edges() == 1380
+}
+
+test "model: inventory batches advance once and both kinds of retry keep the exact checkpoint" {
+    check_inventory_install(inventory_example()?)
+}
+
+test "model: a regional collector commits 380 observations without a previous assertion receipt" {
+    check_inventory_install(regional_inventory_example()?)
 }
