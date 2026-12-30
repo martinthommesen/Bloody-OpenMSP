@@ -18,3 +18,106 @@ test "the record adapter admits both reads needed to download a verified ticket 
     assert grant_scope is .Ok(company) && company == t.tenant
     assert read_scope is .Ok(company) && company == t.tenant
 }
+
+// Substitute source rows at the load sites and track each requested body,
+// including a lookup that finds no bytes. Keep receipts and history out of
+// the private transaction and compare with a command on the full source.
+priv fn projected_file_read(source: Tx,op: Operation,q: Doc,mut bodies: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(source.who,op,q)? != source.tenant { fail denied() }
+    let t = work_detail_snapshot(source,source.who)
+    t.op = op
+    let plan = authorize_command(t,q)?
+    let id = q.require("attachment_id")?
+    copy_asset_trial_row(mut t,source,"attachment",id)
+    let parent = t.get("attachment",id)?.text("work_item_id")
+    copy_asset_trial_row(mut t,source,"work_item",parent)
+    if file_blob_required(t,id,q)? {
+        bodies.push(id.clone())
+        copy_asset_trial_row(mut t,source,"blob",id)
+    }
+    let before = t.data.clone()
+    let reply = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(before,t.data,true) || !same_alarm_partition(source.directory,t.directory,true) {
+        fail conflict("attachment read changed stored records")
+    }
+    reply?
+}
+
+priv fn file_read_agrees(source: Tx,op: Operation,q: Doc,status: u64,body: bool) -> bool fails { Fault } {
+    let bodies: Vec<str> = []
+    let answer = try projected_file_read(source,op,q,mut bodies)
+    if body {
+        if bodies.len() != 1 || bodies[0] != q.require("attachment_id")? { return false }
+    } else if !bodies.is_empty() { return false }
+    let read = ServiceRead { who:source.who.clone(),op,input:q.clone(),answer }
+    if !same_service_answer(read,service_readback(source,read)?) { return false }
+    if status != 200 { return read.answer is .Err(e) && e.status == status }
+    let .Ok(reply) = read.answer else { return false }
+    if reply.child("consistency").ordered() != current_position(source).ordered() { return false }
+    if body { return reply.text("data") == "YWJj" && reply.text("filename") == "evidence.log" }
+    reply.has("presigned_get_url") && !reply.has("data") && !reply.child("attachment").has("data")
+}
+
+test "a confirmed file with repeated puts rechecks the declaration before selecting any stored body" {
+    let t = trial_tx()
+    let work = commit_test(mut t,.CreateWorkItem,audit_incident(1))?.child("work_item")
+    let intent = commit_test(mut t,.CreateAttachmentUploadUrl,log_declaration())?
+    let file = intent.only("attachment_id")
+    let id = file.require("attachment_id")?
+    let put = file_request(intent.require("presigned_put_url")?)?
+    put.set("data","YWJj")
+    for _ in 0..3 { let _ = commit_test(mut t,.PutAttachment,put)? }
+    let _ = commit_test(mut t,.ConfirmAttachmentUpload,file)?
+    let row = t.get("attachment",id)?
+    assert row.num("version") == 2 && t.get("blob",id)?.num("version") == 3
+    let grant = commit_test(mut t,.CreateAttachmentDownloadUrl,file)?
+    let get = file_request(grant.require("presigned_get_url")?)?
+    get.set("attachment_id"," $id ")
+    get.set("extra","ignored")
+    assert file_read_agrees(t,.ReadAttachment,get,200,true)?
+    let wrong = get.clone()
+    wrong.set("signature","invalid")
+    let stale = get.clone()
+    stale.put("consistency",field("min_jetstream_seq",t.seq()+1))
+    assert file_read_agrees(t,.ReadAttachment,stale,409,false)?
+    assert file_read_agrees(t,.ReadAttachment,Doc {},400,false)?
+    let suspended = t.clone()
+    suspended.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+    assert file_read_agrees(suspended,.ReadAttachment,Doc {},403,false)?
+    assert file_read_agrees(suspended,.CreateAttachmentDownloadUrl,file,403,false)?
+    let broken = t.clone()
+    let declaration = row.clone()
+    declaration.set("byte_size","3")
+    let _ = broken.save("attachment",id,declaration)
+    assert file_read_agrees(broken,.ReadAttachment,wrong,403,false)?
+    assert file_read_agrees(broken,.ReadAttachment,get,409,false)?
+    let orphan = t.clone()
+    orphan.delete("work_item",work.require("id")?)?
+    assert file_read_agrees(orphan,.CreateAttachmentDownloadUrl,file,404,false)?
+    assert file_read_agrees(orphan,.ReadAttachment,wrong,404,false)?
+    let altered = t.clone()
+    let _ = altered.save("blob",id,field("data","eHl6"))
+    assert file_read_agrees(altered,.CreateAttachmentDownloadUrl,file,200,false)?
+    assert file_read_agrees(altered,.ReadAttachment,wrong,403,false)?
+    assert file_read_agrees(altered,.ReadAttachment,get,409,true)?
+    altered.delete("blob",id)?
+    assert file_read_agrees(altered,.ReadAttachment,get,404,true)?
+    assert file_read_agrees(t,.ReadAttachment,get,200,true)?
+}
+
+test "file body selection requires the live GET direction and exclusive deadline" (seed: u64,mut tape: std.Tape) {
+    let t = trial_tx()
+    let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+    let upload = log_declaration()
+    upload.set("data","YWJj")
+    let id = commit_test(mut t,.UploadAttachment,upload)?.require("attachment_id")?
+    let row = t.get("attachment",id)?
+    let verb = if tape.pick(2) == 0 { "GET" } else { "PUT" }
+    let q = file_request(link_until(t,row,verb,t.now+300))?
+    t.op = .ReadAttachment
+    let elapsed = tape.pick(601)
+    t.now += elapsed
+    let result = try file_blob_required(t,id,q)
+    if elapsed < 300 && verb == "GET" { assert result is .Ok(needed) && needed }
+    else { assert result is .Err(e) && e.status == 403 }
+}
