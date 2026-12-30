@@ -8,7 +8,7 @@ The application stays on v25 throughout. Staging writes the copy to PostgreSQL. 
 
 Use a fresh, unprivileged Linux x86-64 account, Bash, GNU Coreutils, cmp, jq and lsof. Use trusted local storage with SQLite locking. Keep listeners, schedulers, workers and other clients off. Never point these commands at an existing service. They change file permissions and the login and grants of a disposable database role.
 
-1. From the checkout root, follow [Prepare a private target](stage-lab.md) through the preflight after restart. Use PostgreSQL 17 or 18 with matching tools and libpq. Stay in that shell with its exit trap, `owner_psql` and `stop_trial` functions.
+1. From the checkout root, follow [Prepare a private target](stage-lab.md) through the preflight and `require_layout` after restart. Use PostgreSQL 17 or 18 with matching tools and libpq. Stay in that shell with its exit trap and lab functions.
 2. In the same shell, run just [Set up the trial](../deployment/native.md#set-up-the-trial) and [Save three checkpoints](../deployment/native.md#save-three-checkpoints). Leave the key unexported and tracing off. The final backup contains Acme's ticket and public reply, two West retry receipts and a directory entry for North.
 3. Keep the original key and latest checkpoint private and separate from the backup. This rehearsal keeps them in shell variables. Exiting loses them. If any unexpected result occurs, stop, preserve both stores and [confirm shutdown](stage-lab.md#stop-the-cluster). Never use an exit trap to restore write access.
 
@@ -92,6 +92,8 @@ Run the **first** [owner check block](stage-owner.md) now. Enter 4 and the finge
 
 First try a statement that requires update privileges and matches no rows. Roll it back. Revoke the application role's insert and column-update privileges. Restart this private server to close prior sessions. A second attempt must fail with SQLSTATE `42501`. The independent owner retains administrative access.
 
+After restart, check the [partition layout](postgres-runner.md#check-the-record-layout) separately from the role's effective privileges. Count exactly four logical tables. The two partitioned parents and two standalone tables must all remain readable without any mutation rights, including column grants. The 32 leaves have no direct application grants.
+
 ```sh
 write_probe() {
     clean_pg "$BIN/psql" -X -w -v ON_ERROR_STOP=1 -v VERBOSITY=verbose \
@@ -117,9 +119,18 @@ SQL
 stop_checked
 clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
 require_output "$DATA" owner_psql qualification -Atqc 'SHOW data_directory'
+require_layout
 require_output 4 owner_psql qualification -Atqc "
-  SELECT count(*) FROM pg_class WHERE relnamespace='work'::regnamespace AND relkind='r'
-    AND NOT has_any_column_privilege('openmsp',oid,'INSERT,UPDATE')"
+  SELECT count(*) FROM pg_catalog.pg_class c
+  WHERE c.relnamespace = 'work'::regnamespace
+    AND c.relname IN ('records','members','source_snapshot','transfer_progress')
+    AND c.relkind IN ('r','p') AND NOT c.relispartition
+    AND has_schema_privilege('openmsp',c.relnamespace,'USAGE')
+    AND NOT has_schema_privilege('openmsp',c.relnamespace,'CREATE')
+    AND has_table_privilege('openmsp','work.record_layout','SELECT')
+    AND has_table_privilege('openmsp',c.oid,'SELECT')
+    AND NOT has_any_column_privilege('openmsp',c.oid,'INSERT,UPDATE,REFERENCES')
+    AND NOT has_table_privilege('openmsp',c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')"
 if write_probe >"$lab/probe" 2>&1; then exit 1; fi
 grep -F '42501:' "$lab/probe"
 stage_call verify-stage > "$lab/checked"
