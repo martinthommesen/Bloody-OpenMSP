@@ -10,9 +10,12 @@ Use a fresh, disposable Linux cluster for each run. Follow the [private peer req
 
 Never run this against a working store. The fixture inserts synthetic placeholders, uses disk and generates WAL even though the transaction rolls back. Keep personal data and credentials out of the cluster and environment.
 
-As the owner, verify all four counts are zero before and after the trial. Disconnect before starting the fixture. It refuses other sessions.
+As the owner, check the layout before and after each plan run. Require one row with both `attached` and `isolated` true. The two hash-partitioned tables, `records` and `members`, each need 16 direct leaves in `work`. The application role must have no direct access to those leaves.
+
+Require four zero counts. Count through the parents so each row is counted once. Disconnect before starting the fixture. It refuses other sessions.
 
 ```sql
+SELECT attached, isolated FROM work.record_layout;
 SELECT (SELECT count(*) FROM work.source_snapshot) AS headers,
        (SELECT count(*) FROM work.transfer_progress) AS progress,
        (SELECT count(*) FROM work.records) AS records,
@@ -33,15 +36,27 @@ env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PREFIX/lib" \
   -f tests/postgres/plan.sql
 ```
 
-Use a new process each time. A failed guard raises a division error. Any SQL error stops the file and disconnects, abandoning the transaction. To check refusal, substitute `application_name=wrong` on a fresh setup. Require a nonzero exit before the first insert and unchanged counts.
+Use a new process each time. A failed guard raises a division error. Any SQL error stops the file and disconnects, abandoning the transaction.
 
-Require exit 0 and a result of 1 for every guard. Check `private_peer`, `empty_store`, `one_visible` and `separated` before the plans. After all eleven plans check `company_hit`, `directory_hit` and `directory_miss`, then `ROLLBACK` and `rolled_back`.
+Both SQL files check the layout again as `openmsp`. The `empty_store` guard also rules out extra tables, foreign tables and materialized views in every user schema.
+
+For a valid `plan.sql` run, require exit 0 and a result of 1 for all eight guards. Check `private_peer`, `empty_store`, `one_visible` and `separated` before the plans. After all eleven plans check `company_hit`, `directory_hit` and `directory_miss`, then `ROLLBACK` and `rolled_back`.
+
+Test each refusal on a separate disposable setup. Have the owner disconnect after any setup change. Require a nonzero exit before the first insert and unchanged counts in each case.
+
+| Change | Expected refusal |
+| --- | --- |
+| Substitute `application_name=wrong` | `private_peer` fails. |
+| Grant `openmsp` direct read access to one leaf | `attached` stays true, `isolated` becomes false and `empty_store` fails. |
+| Create an extra table in another user schema | Both layout flags stay true and `empty_store` still fails. |
 
 The unscoped source header anchors records and progress through foreign keys. Memberships require a matching record. The fixture uses a placeholder header and never admits application commands. Row security alone can hide an occupied store. After interruption, confirm the session has ended before checking the counts. Discard the trial on any discrepancy.
 
+For both fixtures, record planning and execution times separately. Inspect the actual leaf scans, their index conditions, loop counts and buffers. A plan can list several leaves and execute only one. Distinguish pruned or never-executed branches from scans that ran but returned no rows. Two tenant keys can share a leaf.
+
 ## Inspect ordered restore reads
 
-Use a separate empty database and the same [connection command](#run-the-fixture) with `-f tests/postgres/order_window.sql` in place of `-f tests/postgres/plan.sql`. The [restore fixture](../../tests/postgres/order_window.sql) rolls back its synthetic records. Check all four counts again as the owner.
+Use a separate empty database and the same [connection command](#run-the-fixture) with `-f tests/postgres/order_window.sql` in place of `-f tests/postgres/plan.sql`. The [restore fixture](../../tests/postgres/order_window.sql) rolls back its synthetic records. Repeat the [owner checks](#start-with-an-empty-database).
 
 Require exit 0, five plans and all 14 guard results equal to 1, including eight `exact_window` results. The plans cover a shuffled page of 64 keys, seven keys from each of two visible scopes, a missing middle key and an audit entry. Inspect the index conditions for `tenant`, `family` and `row_id`. A key present only in another family or company must leave a gap. The [restore reader](record-order.md) rejects the incomplete page. `fallback_body` checks the separately fetched value above the inline limit.
 
@@ -74,6 +89,8 @@ The fixture converts each input to hexadecimal and pads it to 64 digits. Inspect
 The two scopes reuse synthetic alarm rows. These plans cannot establish behavior under concurrent policy changes or across hundreds of companies. The [live exercise](postgres-runner.md) covers [assigned access](../../tests/postgres/access.blood) and [missing records](../../tests/postgres/owners.blood). The [record identity](record-order.md) and [envelope](records.md) models check exact ownership and binding.
 
 ## Observed plans
+
+These observations predate the hash partitions. Compare the work done by the current leaf indexes with the earlier measurements. The index names and buffer counts can differ.
 
 On Linux x86-64 with `record-qualification/10`, PostgreSQL 17.12 and 18.7 each returned 25 rows for every page. Each point read used `records_pkey` with all three key columns and one loop. Both hits touched four shared buffers each. The miss touched three. These were buffer hits in a newly populated fixture. Cold storage can behave differently.
 
