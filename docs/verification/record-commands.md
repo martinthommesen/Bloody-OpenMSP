@@ -3,7 +3,7 @@
 The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry point. Run the offline controls from the checkout root with the [pinned toolchain](../toolchain.md).
 
 ```sh
-blood test tests/postgres/records.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
+blood test tests/postgres/records.blood tests/postgres/zones.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
 blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
 blood test tests/inventory/retention.blood tests/postgres/retained_inventory.blood tests/state/record_retained_inventory.blood --engine native
 blood test tests/postgres/work_detail.blood tests/postgres/review_details.blood tests/state/record_reviews.blood --engine native
@@ -58,9 +58,17 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify West, name East or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 32 commands in the table can pass without a detail selector. They comprise 26 reads and six writes. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The eight supported detail collections must pair with their read-only command.
 
+The adapter calls `record_read` both when checking scope and when loading records. The model independently maps each of the 26 read names to one of 13 paths, including the exact company collection or document kind where applicable. The read selector must reject the other 454 operations with 400, including the six commands admitted separately as writes. Matching a path cannot establish that the database loaded the right rows. Use the staged comparisons below to check the replies.
+
 The model uses an administrator for seven administrative reads, a worker for both delivery commands, an owner for `ListAgreementParties` and an operator otherwise. The owner must select one company and can name West or East. Other principals can use only West. All calls must preserve the input. The TMF669 detail adds an administrator check and requires the operator to be denied. The model excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
 
 For a hub list, require a sealed count even for zero hubs. [Readback](record-members.md) checks the physical totals. A list reads the declared members in order. It does not recount the table or qualify delivery history. `ListWebhookDeliveries` remains closed because the staged queue can omit completed jobs.
+
+## Check which failure takes precedence
+
+- On Linux the offline entry point test uses an invalid port. Unsupported commands and mismatched selectors must still return 400. A forbidden role or company must return 403. An admitted alarm read reaches the connection error before parsing a malformed ID or checking the requested sequence.
+- In the [fresh alarm trial](postgres-runner.md#exercise-the-private-database), the [partial transfer](../../tests/postgres/scope_progress.blood) has no valid completion binding. A staged call with the wrong company must return 403. Correct the company and require 409 on the same session. The previously selected scope must remain unchanged.
+- The [zone check](../../tests/postgres/zones.blood) removes a calendar’s time zone from a simulated filesystem. The ordinary alarm list must fail, while a published detail using the same list command must still return the bare alarm. The offline test checks v25. The [command controls](postgres-runner.md#check-the-temporary-comparisons) repeat the check inside a staged PostgreSQL transaction.
 
 ## Check a single document
 
@@ -69,6 +77,8 @@ The [transaction](../../adapters/database/postgres/transactions.blood) checks au
 Require an exhaustive `Proved` verdict for [RecordPoint](../../tests/state/record_points.blood) with 54 states and 486 transitions. Each of six commands starts with a selected row and an unrelated row. Try an existing, missing, omitted, numeric or padded ID, an extra field, another company, a suspended company and a requester. From each state, try each input again. Compare the reply or complete fault with the full handler. A valid request must select exactly one unchanged row. Rejections must select none. The directory, journal and receipts must remain unchanged.
 
 The model uses synthetic records and a fixed clock. It excludes encryption, database I/O, concurrent changes and provider login. A separate test checks retired hubs and hidden paging and service routes after selection. The transfer still rejects these subscription shapes.
+
+One additional example combines a suspended company, a requested sequence ahead of the store and a numeric alarm ID. Restore access, then remove the sequence requirement. The full and projected reads must return the same faults in order, first 403, then 409 and finally 400. The alarm projection must stay empty and the stored evidence must remain unchanged on each refusal. Correct the ID and require the same alarm from both reads.
 
 ## Compare company settings on both stores
 
