@@ -20,7 +20,7 @@ blood build openmsp.postgres.main --dev -o bin/postgres-preflight
 
 ## Start an empty cluster
 
-The [preparer](prepare-stage.md) owns a fresh server until it shuts down. It creates the database and application role, runs [preflight](postgres-preflight.md), installs the [schema](../../adapters/database/postgres/schema.sql) and verifies grants, row security and empty tables. The operator then starts that same cluster and checks the peer again.
+The [preparer](prepare-stage.md) owns a fresh server until it shuts down. It creates the database and application role, runs [preflight](postgres-preflight.md), installs the [schema](../../adapters/database/postgres/schema.sql) and verifies the [record layout and grants](postgres-runner.md#check-the-record-layout) before accepting empty tables. Start that same cluster and check the peer and layout again.
 
 Choose the absolute directories containing the server tools and client libraries. The example uses Debian paths. Run as the [unprivileged lab account](postgres-runner.md#exercise-the-private-database). This one OS account acts as both database owner and restricted application user through peer authentication on a private Unix socket. Keep it isolated from other users and services.
 
@@ -69,6 +69,16 @@ owner_psql() {
         -h "$SOCKET" -p 57543 -U "$ACCOUNT" \
         -d "dbname=$database requirepeer=$ACCOUNT require_auth=none passfile=$SOCKET/unused connect_timeout=5" "$@"
 }
+require_layout() {
+    local result
+    if result=$(owner_psql qualification -Atqc \
+        'SELECT attached::text, isolated::text FROM work.record_layout') &&
+        test "$result" = 'true|true'; then
+        return 0
+    fi
+    printf '%s\n' 'Could not confirm attached and isolated record partitions.' >&2
+    return 1
+}
 stop_trial() {
     same_target || return 1
     if test -f "$DATA/postmaster.pid"; then
@@ -82,13 +92,16 @@ done
 trap stop_trial EXIT
 clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
 clean_pg timeout 60s ./bin/postgres-preflight "$SOCKET" "$ACCOUNT" "$ACCOUNT"
+require_layout
 ```
 
-Require `PostgreSQL peer and read-only transaction verified.` and exit 0. Keep this shell and its variables for the [staging command](stage-cli.md#install-and-repeat) and [owner check](stage-owner.md). Each new connection still checks its peer, login and transaction settings.
+The preflight must print `PostgreSQL peer and read-only transaction verified.` and exit 0. The owner check `require_layout` must exit 0 silently. It accepts only one row with both flags true. Stop on any error or mismatch, even if the parent tables appear empty. Leave the schema and permissions fixed unless the exercise explicitly changes them.
+
+Keep this shell and its functions for the [staging command](stage-cli.md#install-and-repeat) and [owner check](stage-owner.md). Each new application connection still checks its peer, login and transaction settings.
 
 ## Recover an interrupted shell
 
-A failed startup wait can leave the server running even if the exit trap tried to stop it. Keep the original directory and check the server status and identity before attempting a restart. Follow the same steps if the **shell itself** ended during a transfer. Never rerun preparation to resume a transfer. In a fresh credential-free Bash shell, restore the original shell settings, working directory, trusted `BIN`, `CLIENT_LIB`, `ACCOUNT` and private `notices` path. Confirm the OS account with `id -un`. Restore the five function definitions and run only `load_target`. It must verify both directory identities and permissions before you access this cluster.
+A failed startup wait can leave the server running even if the exit trap tried to stop it. Keep the original directory and check the server status and identity before attempting a restart. Follow the same steps if the **shell itself** ended during a transfer. Never rerun preparation to resume a transfer. In a fresh credential-free Bash shell, restore the original shell settings, working directory, trusted `BIN`, `CLIENT_LIB`, `ACCOUNT` and private `notices` path. Confirm the OS account with `id -un`. Restore all six function definitions from `load_target` through `stop_trial` and run only `load_target`. It must verify both directory identities and permissions before you access this cluster.
 
 Capture the [server status](https://www.postgresql.org/docs/18/app-pg-ctl.html) without exiting the shell when the server is stopped.
 
@@ -102,7 +115,7 @@ printf 'Cluster status %s\n' "$trial_status"
 - **3** means the server is stopped. Verify clean shutdown and that no process owns the data directory. Restore the exit trap and run only the original `pg_ctl` start command.
 - **Any other status** or uncertainty about the server's identity or shutdown requires investigation. Do not start a second server.
 
-Repeat the preflight against the same target. Skip role, database and schema creation. After all checks pass, follow the interruption procedure for the original [atomic import](record-stage.md#handle-an-interruption) or [stream](stage-stream.md#recover-an-interrupted-stream).
+Repeat the preflight and `require_layout` against the same target. Skip role, database and schema creation. After both checks pass, follow the interruption procedure for the original [atomic import](record-stage.md#handle-an-interruption) or [stream](stage-stream.md#recover-an-interrupted-stream).
 
 ## Stop the cluster
 

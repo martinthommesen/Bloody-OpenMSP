@@ -15,7 +15,7 @@ Follow the [account and installation checks](postgres-runner.md#exercise-the-pri
 
 For a separate target installation, append its absolute binary directory after the username. The runner accepts 17 to 17, 18 to 18 and a logical upgrade from 17 to 18. Keep `--stream` first after the argument separator. Either timing mode prevents a stream run.
 
-Record the two private paths the runner prints before startup. It checks the owner and restricted client on the private socket in each phase.
+Record the two private paths the runner prints before startup. In each phase the owner checks the [record layout and grants](postgres-runner.md#check-the-record-layout) before the restricted client connects. The runner requires both `attached` and `isolated` from `work.record_layout`. The full dump uses `--quote-all-identifiers --load-via-partition-root` so the target routes each row through its own partition rules.
 
 | Phase | What the runner checks |
 | --- | --- |
@@ -31,7 +31,7 @@ Require exit zero and this final line on standard error after both clusters stop
 PostgreSQL stream comparison passed. Fresh, reopened and restored native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0
 ```
 
-A failed phase leaves the comparison unconfirmed. Use the reported phase and stage to distinguish a native test or fingerprint failure (`Live`) from an owner check failure (`Records`). If the run stops unexpectedly or retains either directory, follow the [interruption procedure](postgres-runner.md#if-the-runner-is-interrupted). Start another trial with fresh directories. A pass covers this fixture and these installations only. It does not establish crash recovery, a production cutover or protection against concurrent writers.
+A failed phase leaves the comparison unconfirmed. Use the reported phase and stage to distinguish a layout or privilege failure (`Grants`), a native test or fingerprint failure (`Live`) and an owner inventory failure (`Records`). If the run stops unexpectedly or retains either directory, follow the [interruption procedure](postgres-runner.md#if-the-runner-is-interrupted). Start another trial with fresh directories. A pass covers this fixture and these installations only. It does not establish crash recovery, a production cutover or protection against concurrent writers.
 
 ## Check the runner offline
 
@@ -48,6 +48,6 @@ Require four passing tests with no skips or refusals. Both models must return a 
 | Model | Bounds and invariant |
 | --- | --- |
 | [PostgresProfileArguments](../../.agents/skills/guide-setup/stream.blood) | 3 states and 9 edges. In each timing mode, check four argument forms with or without the stream option and a separate target, plus twelve malformed forms. Only the unmeasured mode admits a stream run. |
-| [PostgresStream](../../.agents/skills/guide-setup/stream_model.blood) | 9 states and 121 edges. Fresh can establish three fingerprint pairs, each carried through Reopen and Restored. Each of the seven active states tries seventeen responses, including blank rows and padded values. A failed or completed trial can only restart from Fresh. The runner must select the expected test and connection, stop at the first refusal, preserve earlier evidence and accept only matching readbacks and owner results. |
+| [PostgresStream](../../.agents/skills/guide-setup/stream_model.blood) | 9 states and 128 edges. Fresh can establish three fingerprint pairs, each carried through Reopen and Restored. Each of the seven active states tries eighteen responses, including blank rows and padded values. An empty grants result must stop the trial before the restricted client runs. The runner must select the expected test and connection, stop at the first refusal, preserve earlier evidence and accept only matching readbacks and exact owner results. A failed or completed trial can only restart from Fresh. |
 
 The [native controls](../../.agents/skills/guide-setup/stream_model.blood) also reject missing, repeated, malformed or extra evidence and unsuccessful test summaries. They check the final status with missing results, uncertain shutdown and failed cleanup. The models exercise the argument parser and qualification steps. They exclude arbitrary paths and account names, host environment discovery, operating system process control, database execution and filesystem cleanup. See the [shared lifecycle checks](postgres-runner.md#what-the-model-proves) for the archive and directory conditions.
