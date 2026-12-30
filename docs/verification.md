@@ -97,6 +97,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Outcome units](verification/decision-outcome.md) | Follow proof and finality across attempts, reopening and a proposed charge. |
 | [Charges, invoices and usage](verification/finance.md) | Check meter rates, reversals, exact totals, delivery and usage statements. |
 | [Collection, performance and alarms](verification/collection.md) | Check collection schedules, evidence quality and condition lifecycles. |
+| [Service impact](verification/service-impact.md) | Check ordered services, graph evidence, policy decisions and failures at the JSON depth limit. |
 | [Blast radius targets](verification/blast-targets.md) | Bound the number and size of targets before following dependencies. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |

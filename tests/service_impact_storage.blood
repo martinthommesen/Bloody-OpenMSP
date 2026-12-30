@@ -1,0 +1,81 @@
+namespace openmsp
+
+priv fn stored_service_depth(s: Server,n: u64,notes: bool) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let (row,raw) = nested_service_record(n,notes)
+    let _ = test_owner(s,.IngestAssertions,field<Vec<Doc>>("assertions",[row]))?
+    let q = field<Vec<str>>("target_sid_uris",["sid:cfs:app"])
+    let blast = test_owner(s,.GetBlastRadius,q)?
+    let nodes = blast.read<Vec<Doc>>("subgraph_nodes")?
+    let key = if notes { "notes" } else { "business_criticality" }
+    if nodes.len() != 1 || nodes[0].child("properties").value(key).encode() != raw {
+        fail conflict("expected the complete service in the public graph")
+    }
+    raw
+}
+
+test "targeted local discovery keeps the ready action until its complete graph can reopen in the partition" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/impact/graph.db")?
+        let q = field("agent_execution_id",worker_execution(s)?)
+        let _ = stored_service_depth(s,122,true)?
+        q.set("idempotency_key","discover")
+        q.put("mcp_tool_name",AgentTool.Discover)
+        q.put("tool_input",ActionInput { target_uris:["sid:cfs:app"] })
+        let proposal = order_actor(s,.Worker,"runner",.EvaluateAgentAction,q)?
+        let get = field("agent_action_id",proposal.require("agent_action_id")?)
+        let before = inspect_store(s.path,s.secret,"")?
+        let bytes = std.sys.Fs.read(s.path)?
+        let rejected = try order_actor(s,.Worker,"runner",.ClaimAgentAction,get)
+        assert rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument"
+        assert bytes == std.sys.Fs.read(s.path)? && before == inspect_store(s.path,s.secret,before.snapshot_id)?
+        let waiting = test_owner(s,.GetAgentAction,get)?.read<Doc>("action")?
+        assert waiting.text("status") == "READY" && !waiting.has("impact") && !waiting.has("worker")
+
+        let raw = stored_service_depth(s,121,true)?
+        let claim = order_actor(s,.Worker,"runner",.ClaimAgentAction,get)?
+        assert claim.flag("has_action") && !claim.has("lease") && !claim.child("action").has("impact")
+        let saved = test_owner(s,.GetAgentAction,get)?.read<Doc>("action")?
+        let graph = saved.read<Doc>("impact")?
+        let nodes = graph.read<Vec<Doc>>("subgraph_nodes")?
+        let services = graph.read<Vec<Doc>>("authorized_impacted_services")?
+        assert saved.text("status") == "SUCCEEDED" && nodes.len() == 1 && services.len() == 1
+        assert nodes[0].child("properties").value("notes").encode() == raw && services[0].text("cfs_uri") == "sid:cfs:app"
+        let done = inspect_store(s.path,s.secret,"")?
+        assert !order_actor(s,.Worker,"runner",.ClaimAgentAction,get)?.flag("has_action")
+        assert done == inspect_store(s.path,s.secret,done.snapshot_id)?
+    }
+}
+
+test "action and approval reopen with the entire policy after a rejected sealed write and same key retry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let s = transport_fixture("/impact/policy.db")?
+        let q = field("agent_execution_id",worker_execution(s)?)
+        let binding = parse(r#"{"name":"Scale","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","action_scope":{"tools":["k8s.scaleDeployment"],"target_uris":["sid:cfs:app"]}}"#)?
+        q.set("connector_binding_id",test_owner(s,.RegisterConnectorBinding,binding)?.child("binding").require("id")?)
+        q.set("idempotency_key","scale")
+        q.put("mcp_tool_name",AgentTool.ScaleDeployment)
+        q.put("tool_input",ActionInput { target_uris:["sid:cfs:app"],expected_revision:"r5",parameters:field("replicas",5u64) })
+        let _ = stored_service_depth(s,123,false)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let bytes = std.sys.Fs.read(s.path)?
+        let rejected = try order_actor(s,.Worker,"runner",.EvaluateAgentAction,q)
+        assert rejected is .Err(e) && e.status == 400 && e.message == "stored data exceeds the JSON depth limit"
+        assert bytes == std.sys.Fs.read(s.path)? && before == inspect_store(s.path,s.secret,before.snapshot_id)?
+
+        let raw = stored_service_depth(s,122,false)?
+        let pending = order_actor(s,.Worker,"runner",.EvaluateAgentAction,q)?
+        assert pending.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && !pending.has("authorized_blast_radius")
+        let action = test_owner(s,.GetAgentAction,pending.only("agent_action_id"))?.read<Doc>("action")?
+        let review = test_owner(s,.GetApprovalRequest,pending.only("approval_request_id"))?.read<Doc>("approval")?
+        let policy = action.read<PolicyDecision>("policy")?
+        assert review.text("status") == "PENDING" && !review.flag("preview_blocked")
+        assert review.value("policy").encode() == action.value("policy").encode()
+        assert policy.required_quorum.require_client_prod_cosign && policy.authorized_blast_radius.len() == 1
+        assert policy.authorized_blast_radius[0].value("business_criticality").encode() == raw
+        let after = inspect_store(s.path,s.secret,"")?
+        assert after.receipts == before.receipts+1
+        assert order_actor(s,.Worker,"runner",.EvaluateAgentAction,q)?.ordered() == pending.ordered()
+        assert after == inspect_store(s.path,s.secret,after.snapshot_id)?
+    }
+}

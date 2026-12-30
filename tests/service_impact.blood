@@ -1,0 +1,204 @@
+namespace openmsp
+
+test "work keeps discovery order while approval sorts service evidence and local dispatch retains the graph" {
+    let t = agent_fixture()?
+    let root = evidence_node("sid:db","RESOURCE")
+    let access = evidence_node("sid:cfs:access","CUSTOMER_FACING_SERVICE")
+    access.set("attributes_json",r#"{"display_name":"Access","environment":"production","business_criticality":9007199254740993,"sla_tier":"silver","vip_subscriber":true,"require_client_prod_cosign":true,"extra":"internal"}"#)
+    record_incident_context(mut t,[access.clone(),evidence_edge(access,"REALIZED_BY",root),
+        evidence_edge(root,"DEPENDS_ON",access),evidence_edge(root,"OWNED_BY",access)])?
+    let _ = apply_mapping(mut t,"sid:db")?
+    let roots = field<Vec<str>>("target_sid_uris",["db-alias","sid:db"])
+    let full = commit_test(mut t,.GetBlastRadius,roots)?
+    let services = full.read<Vec<Doc>>("authorized_impacted_services")?
+    assert services.len() == 2 && services[0].text("cfs_uri") == "sid:cfs:app"
+    let details = parse(r#"{"environment":"production","business_criticality":9007199254740993,"sla_tier":"silver","vip_subscriber":true,"require_client_prod_cosign":true,"tenant_id":"acme","cfs_uri":"sid:cfs:access","cfs_name":"Access","min_hop_distance":1,"has_stale_topology_hop":false}"#)?
+    assert std.json.encode(services[1]) == std.json.encode(details)
+    let nodes = full.read<Vec<Doc>>("subgraph_nodes")?
+    let edges = full.read<Vec<Doc>>("subgraph_edges")?
+    assert nodes.len() == 3 && nodes[0].text("sid_uri") == "sid:db" && nodes[2].text("sid_uri") == "sid:cfs:access"
+    assert edges.len() == 4 && edges[0].text("predicate") == "DEPENDS_ON" && edges[3].text("predicate") == "OWNED_BY"
+    let context = commit_test(mut t,.GetServiceSubgraph,field("root_sid_uri","db-alias"))?
+    assert std.json.encode(context.read<Vec<Doc>>("nodes")?) == std.json.encode(nodes)
+    assert std.json.encode(context.read<Vec<Doc>>("edges")?) == std.json.encode(edges)
+    assert !context.has("authorized_impacted_services") && !context.has("target_is_stale")
+
+    let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Route lost","primary_resource_uri":"db-alias","assignee_pseudonym_id":"desk"}"#)?
+    let work = commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+    assert work.text("primary_resource_uri") == "sid:db" && work.text("assignee_pseudonym_id") == "desk"
+    assert work.read<Vec<str>>("impacted_cfs_uris")? == ["sid:cfs:app","sid:cfs:access"]
+
+    t.who.role = .Worker
+    let lookup = field("agent_execution_id",t.all("execution")[0].text("id"))
+    lookup.set("idempotency_key","inspect")
+    lookup.put("mcp_tool_name",AgentTool.Discover)
+    lookup.put("tool_input",ActionInput { target_uris:["sid:db"] })
+    let action = commit_test(mut t,.EvaluateAgentAction,lookup)?.only("agent_action_id")
+    let claim = commit_test(mut t,.ClaimAgentAction,action)?.child("action")
+    assert claim.text("status") == "SUCCEEDED" && !claim.has("impact")
+    let retained = t.get("action",claim.require("id")?)?.child("impact")
+    let expected = full.only("subgraph_nodes subgraph_edges authorized_impacted_services redacted_summary matched_target_sid_uris target_is_stale")
+    assert retained.ordered() == expected.ordered()
+
+    let request = proposal(t,"sid:db")
+    request.set("idempotency_key","review")
+    let choice = commit_test(mut t,.EvaluateAgentAction,request)?
+    assert choice.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && !choice.has("authorized_blast_radius")
+    let review = t.get("approval",choice.require("approval_request_id")?)?.child("policy")
+    let sorted = review.read<Vec<Doc>>("authorized_blast_radius")?
+    assert sorted.len() == 2 && sorted[0].ordered() == details.ordered() && sorted[1].ordered() == services[0].ordered()
+    let quorum = review.read<Quorum>("required_quorum")?
+    assert quorum.all_production_cfs_uris == ["sid:cfs:access","sid:cfs:app"] && quorum.require_client_prod_cosign
+    assert review.read<Vec<ReviewReason>>("review_reasons")?.contains(.SensitiveService)
+    t.who.role = .Requester
+    assert refused_command(mut t,.GetBlastRadius,roots,403)
+    input.remove("assignee_pseudonym_id")
+    input.put<Vec<str>>("impacted_cfs_uris",["sid:cfs:app"])
+    assert refused_command(mut t,.CreateWorkItem,input,403)
+}
+
+priv fn wide_impact_node(uri: str,layer: str) -> Doc {
+    let node = evidence_node(uri,layer)
+    node.set("attributes_json",std.json.encode(field("notes",std.text.repeat("x",8192))))
+    node
+}
+
+test "on a loaded graph work and policy each allocate less than a full blast response" {
+    let t = trial_tx()
+    let root = wide_impact_node("db","RESOURCE")
+    let service = wide_impact_node("app","CUSTOMER_FACING_SERVICE")
+    record_incident_context(mut t,[root.clone(),service.clone(),evidence_edge(service,"DEPENDS_ON",root)])?
+    let ids: Vec<str> = ["db"]
+    let input = field("primary_resource_uri","db")
+    let policy = PolicyDecision { effective_tier:.Autonomous,risk:.Mutation }
+    let gov = Governance {}
+    let start = std.perf.heap_bytes()
+    let graph = blast_radius(t,ids)?
+    let full = std.perf.heap_bytes() - start
+    let first = std.perf.heap_bytes()
+    impact(t,mut input)?
+    let work = std.perf.heap_bytes() - first
+    let second = std.perf.heap_bytes()
+    inspect_impact(t,mut policy,gov,ids)?
+    let review = std.perf.heap_bytes() - second
+    assert graph.items("subgraph_nodes").len() == 2 && graph.items("subgraph_edges").len() == 1
+    assert input.strings("impacted_cfs_uris") == ["app"] && policy.authorized_blast_radius.len() == 1
+    assert work < full
+    assert review < full
+}
+
+priv fn context_allocations(layer: str) -> u64 fails { Fault } {
+    let t = trial_tx()
+    record_incident_context(mut t,[wide_impact_node("root",layer)])?
+    t.op = .GetServiceSubgraph
+    let q = field("root_sid_uri","root")
+    let start = std.perf.heap_allocs()
+    let context = topology(mut t,q)?
+    let count = std.perf.heap_allocs() - start
+    let nodes = context.read<Vec<Doc>>("nodes")?
+    if nodes.len() != 1 || nodes[0].text("sid_layer") != layer { fail conflict("unexpected context node") }
+    count
+}
+
+test "plain context has no extra allocation for an equal length customer service layer" {
+    let other = context_allocations("RESOURCE_FACING_SERVICE")?
+    assert context_allocations("CUSTOMER_FACING_SERVICE")? <= other
+}
+
+// The attributes travel as a string. Its object can fit on its own even
+// when enclosing the selected property in a service list would go too deep.
+priv fn nested_service_record(depth: u64,notes: bool) -> (Doc,str) {
+    let raw = "0"
+    for _ in 0..depth { raw = "[$raw]" }
+    let app = evidence_node("sid:cfs:app","CUSTOMER_FACING_SERVICE")
+    let attrs = if notes { "{\"environment\":\"production\",\"notes\":$raw}" }
+        else { "{\"environment\":\"production\",\"sla_tier\":\"silver\",\"require_client_prod_cosign\":true,\"business_criticality\":$raw}" }
+    app.set("attributes_json",attrs)
+    (app,raw)
+}
+
+priv fn nested_service(mut t: Tx,depth: u64,notes: bool = false) fails { Fault } {
+    let (app,raw) = nested_service_record(depth,notes)
+    record_incident_context(mut t,[app])?
+    let g = project(t)?
+    let node = g.nodes.get_view("sid:cfs:app") ?? fail missing("test service")
+    if node.child("properties").value(if notes { "notes" } else { "business_criticality" }).encode() != raw {
+        fail conflict("service attribute lost before projection")
+    }
+}
+
+test "a deep service property cannot erase the service from automatic ticket assignment" {
+    let t = topology_fixture()?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    let input = parse(r#"{"kind":"TROUBLE_TICKET","title":"Missing route","primary_resource_uri":"sid:db"}"#)?
+    let row = commit_test(mut t,.CreateWorkItem,input)?.child("work_item")
+    assert row.read<Vec<str>>("impacted_cfs_uris")? == ["sid:cfs:app"]
+}
+
+test "a graph that cannot fit in a reply rejects both reads without null fields" {
+    let t = topology_fixture()?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    let roots = field<Vec<str>>("target_sid_uris",["sid:db"])
+    let query = field("root_sid_uri","sid:db")
+    let blast = refused_command(mut t,.GetBlastRadius,roots,400)
+    let context = refused_command(mut t,.GetServiceSubgraph,query,400)
+    assert blast && context
+    nested_service(mut t,0)?
+    assert commit_test(mut t,.GetBlastRadius,roots)?.read<Vec<Doc>>("authorized_impacted_services")?.len() == 1
+    assert commit_test(mut t,.GetServiceSubgraph,query)?.read<Vec<Doc>>("nodes")?.len() == 2
+}
+
+test "unrepresentable service evidence cannot grant a worker an automatic action or consume its key" {
+    let t = agent_fixture()?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    t.who.role = .Worker
+    let request = proposal(t,"sid:db")
+    request.set("idempotency_key","hold-for-review")
+    assert refused_command(mut t,.EvaluateAgentAction,request,400)
+    assert t.all("charge").is_empty() && t.all("action").is_empty() && t.all("approval").is_empty()
+    t.who.role = .Admin
+    nested_service(mut t,0)?
+    t.who.role = .Worker
+    let choice = commit_test(mut t,.EvaluateAgentAction,request)?
+    assert choice.text("outcome") == "REQUIRE_HUMAN_APPROVAL" && t.all("charge").is_empty()
+    let review = t.get("approval",choice.require("approval_request_id")?)?
+    assert review.child("policy").read<Quorum>("required_quorum")?.require_client_prod_cosign
+}
+
+test "an amendment cannot erase service evidence or replace the reviewed payload on failure" {
+    let t = agent_fixture()?
+    let pending = submitted_action(mut t)?
+    nested_service(mut t,std.json.MAX_DEPTH-1)?
+    let edit = field("approval_request_id",pending.require("id")?)
+    edit.set("expected_payload_digest",pending.require("payload_digest")?)
+    edit.number("expected_version",pending.read<u64>("version")?)
+    edit.put("modified_input",ActionInput { target_uris:["sid:db"],expected_revision:"v1",parameters:field("replicas",5u64) })
+    assert refused_command(mut t,.DecideApprovalRequest,edit,400)
+    assert t.all("action").len() == 1 && t.all("action")[0].text("status") == "PENDING" && t.all("charge").is_empty()
+    nested_service(mut t,0)?
+    let updated = commit_test(mut t,.DecideApprovalRequest,edit)?.child("approval")
+    assert updated.require("payload_digest")? != pending.text("payload_digest")
+    assert updated.child("policy").read<Quorum>("required_quorum")?.require_client_prod_cosign
+}
+
+test "local discovery cannot succeed with a truncated graph when the selected policy fields are unchanged" {
+    let t = agent_fixture()?
+    t.who.role = .Worker
+    let lookup = field("agent_execution_id",t.all("execution")[0].text("id"))
+    lookup.set("idempotency_key","graph")
+    lookup.put("mcp_tool_name",AgentTool.Discover)
+    lookup.put("tool_input",ActionInput { target_uris:["sid:db"] })
+    let query = commit_test(mut t,.EvaluateAgentAction,lookup)?.only("agent_action_id")
+    t.who.role = .Admin
+    nested_service(mut t,std.json.MAX_DEPTH-1,true)?
+    t.who.role = .Worker
+    assert refused_command(mut t,.ClaimAgentAction,query,400)
+    let initial = t.get("action",query.require("agent_action_id")?)?
+    assert initial.text("status") == "READY" && !initial.has("impact") && !initial.has("lease_hash")
+    t.who.role = .Admin
+    nested_service(mut t,0,true)?
+    t.who.role = .Worker
+    let done = commit_test(mut t,.ClaimAgentAction,query)?.child("action")
+    assert done.text("status") == "SUCCEEDED" && !done.has("impact")
+    assert t.get("action",done.require("id")?)?.child("impact").read<Vec<Doc>>("subgraph_nodes")?.len() == 2
+}
