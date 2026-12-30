@@ -27,7 +27,7 @@ Register a binding with an explicit action scope. Use a service that implements 
 }
 ```
 
-Run `openmsp worker profile.json --once` with a private [worker profile](worker.md). Provide `OPENMSP_WORKER_KEY_STAGING` through the worker environment. Keep tokens and private keys out of the profile and action payload. The secret reference identifies an injected value.
+Run `./openmsp worker profile.json --once` with a private [worker profile](worker.md). Provide `OPENMSP_WORKER_KEY_STAGING` through the worker environment. Keep tokens and private keys out of the profile and action payload. The secret reference identifies an injected value.
 
 ```json
 {
