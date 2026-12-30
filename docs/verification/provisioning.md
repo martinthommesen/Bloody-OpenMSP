@@ -12,6 +12,13 @@ blood test tests/state/scim/credentials.blood --engine native
 
 ## Provision users and groups
 
+Check the [directory list commands](../reference/directory.md#listusers) through RPC and the SCIM collection routes. Run both finite models and require a nonempty exhaustive `Proved` result for each. Check the test counts for skips or refusals.
+
+```sh
+blood test tests/scim/selectors.blood tests/scim/paging.blood --engine native
+blood test tests/state/scim/selectors.blood tests/state/scim/paging.blood --engine native
+```
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Provisioning credentials](../../tests/state/scim/credentials.blood) | 24 states and 192 edges vary user and group writes, credential rotation, revocation, expiry, company, a direct administrator and reopening. [Journal tests](../../tests/scim/attribution.blood) verify archived ranges, derived grants, one-time issuance and the original inclusion proof for older evidence. | External directory and rotation records |
@@ -19,6 +26,8 @@ blood test tests/state/scim/credentials.blood --engine native
 | [Provisioning controls](../../tests/state/scim/controls.blood) | Four states and 120 transitions vary account activity, group membership and 15 inputs for each resource. Rejections preserve both partitions. Assignments, replacements and repeated patches check the target, label, team, mapped and independent grants. [RPC and SCIM scenarios](../../tests/scim/controls.blood) reopen the store after rejection and correction. | Multiple users or groups, concurrent clients and external directories |
 | [SCIM collections](../../tests/state/scim/routing.blood) | 20 states and 140 transitions combine users and groups, two URL spellings and five operations after creation. The header and resource agree on the canonical path. Schema-qualified filters, projections and edits select the same collection. | External identity providers and simultaneous writes |
 | [Group edit cost](../../tests/state/scim/member_limits.blood) | 20 states and 140 edges compare repeated and distinct references in two ordered edits across five final operations. [Directory checks](../../tests/scim/limits.blood) exercise the full limit on disk, mapped and independent roles, rejection of the last reference and safe retry. | Concurrent provisioning clients and external roles |
+| [Directory paging](../../tests/state/scim/paging.blood) | 208 states and 5,408 transitions vary 26 inputs for each paging field across empty and two-entry user and group lists. Check rejection, correction, repeated reads, projected rows, counts and unchanged partitions. [Scenarios](../../tests/scim/paging.blood) compare signed text on RPC and SCIM routes and check the default and cap on 501 groups. | The model varies one field at a time and excludes larger directories and concurrent edits. |
+| [Direct directory selectors](../../tests/state/scim/selectors.blood) | 128 states and 1,792 transitions vary eight inputs for each of four fields on empty and single-entry user and group lists. Check exact matches, correction after rejection, projected IDs, counts, repeat reads and unchanged partitions. [RPC and SCIM tests](../../tests/scim/selectors.blood) combine selectors, request zero results and exercise membership projection and filter restrictions. | Larger directories, arbitrary expressions and concurrent edits |
 | [SCIM reads](../../tests/state/scim/requests.blood) | 74 states and 738 edges. Twenty filter presence cases, ten length, depth and precedence cases and eleven field selections across both collections and both GET routes. | Arbitrary filter grammar, large directories and non-core extensions |
 | [SCIM edits](../../tests/state/scim/requests.blood) | 32 states and 168 edges. Sixteen name edits, eight HTTP results and eight group external ID changes. Checks profile versions, team membership and the journal after repeats and rejections. | Concurrent clients and remote identity providers |
 | [Provisioning clients](../../tests/state/scim/protocol.blood) | 40 states and 480 edges over HTTP and simulated storage. Checks request spelling, optional contact, filtering, pagination, malformed requests and atomic PATCH. | Full protocol compliance |

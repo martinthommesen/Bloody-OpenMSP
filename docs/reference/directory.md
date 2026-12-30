@@ -50,7 +50,13 @@ Pass `id` to read one SCIM user, including the available profile fields and reso
 
 Read · Access `scim` · Scope `tenant` · Retry `read_only`
 
-Supply an optional `filter`, one-based `startIndex` and `count` (default 100, maximum 500). Returns `Resources`, `totalResults`, `startIndex` and `itemsPerPage`. A zero count returns only the count and an empty result page.
+Use an optional [SCIM filter expression](../protocols.md#filter-and-page-a-collection) to search. For a direct command such as `POST /rpc/ListUsers`, you can also supply `userName`, `displayName`, `externalId` and `id`. Each selector must match the exact string, including case and spaces. Omit a selector or send `""` to leave it unrestricted. A non-string returns 400 even for an empty directory. The SCIM HTTP collection routes use `filter` for searches.
+
+All selectors and the expression must match the full resource before paging and field selection. For example, `{"userName":"ana","attributes":"id"}` selects the exact login and returns only the required `id` and `schemas` fields in each resource.
+
+`startIndex` is one-based. Omit it or supply a value below one to start at the first match. `count` defaults to 100 and is capped at 500. A zero or negative count returns an empty `Resources` array. `totalResults` counts every match and `itemsPerPage` counts the returned rows. If the requested start is past the end, the response gives `totalResults` plus one as its `startIndex`.
+
+Both paging fields accept JSON integers or strings of ASCII digits with an optional leading sign, such as `"+1"`, `"-1"` or `"02"`. SCIM HTTP query parameters allow a leading minus sign and reject a plus sign. Null, other types, empty or padded strings, fractions, exponents and positive values above 18,446,744,073,709,551,615 return 400.
 
 ## DeleteUser
 
@@ -76,7 +82,9 @@ Pass `id` for the group resource and its current membership.
 
 Read · Access `scim` · Scope `tenant` · Retry `read_only`
 
-Use `filter`, one-based `startIndex` and `count` to page through groups. Returns `Resources` and `totalResults` with the same paging rules as `ListUsers`.
+Use `filter`, `startIndex` and `count` with the [same paging and matching rules as ListUsers](#listusers). Direct commands can select by `displayName`, `externalId` and `id`. Groups have no login, so a nonempty direct `userName` matches no groups.
+
+A group `filter` expression can compare `id`, `externalId` or `displayName`. A comparison on `userName` or `members.value` returns 400. You can request `members.value` in `attributes` to see membership for the groups that match.
 
 ## DeleteGroup
 
