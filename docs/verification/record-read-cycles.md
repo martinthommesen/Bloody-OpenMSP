@@ -30,9 +30,9 @@ blood test tests/postgres/renewal.blood
 blood test tests/state/record_read_admission.blood --engine native
 ```
 
-The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 89 states and 7,921 transitions. For each of 81 combinations of the four alarm and stream settings, the model tries five [inventory settings](inventory-recovery.md) and four [frozen alarm](checked-alarm.md) settings. Inventory can be absent, `install`, `read`, empty or unknown. The trusted snapshot ID can be absent, valid, empty or malformed.
+The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 116 states and 13,456 transitions. The recovery setting can be absent, `reopen`, `overlap` or invalid. Measurement, cycles and streaming each have three choices. For each of those 108 combinations the model tries five [inventory settings](inventory-recovery.md) and four [frozen alarm](checked-alarm.md) settings. Inventory can be absent, `install`, `read`, empty or unknown. The trusted snapshot ID can be absent, valid, empty or malformed.
 
-Eight of the 1,620 decisions succeed. A fresh run with no options, reopen, paired measurement and read cycles select the ordinary alarm fixture. Only the stream option selects [stream recovery](record-stream.md). Either inventory mode selects the inventory fixture. A valid snapshot ID alone selects the frozen reader. Never combine modes.
+Nine of the 2,160 decisions succeed. A fresh run with no options, reopen, paired measurement and read cycles select the ordinary alarm exercise. [Overlapping writes](record-competition.md#commit-both-writes) use the same starting fixture on a separate fresh target. Only the stream option selects [stream recovery](record-stream.md). Either inventory mode selects the inventory fixture. A valid snapshot ID alone selects the frozen reader. Never combine modes.
 
 The other eight states cross read-only mode with cleared company and directory settings. Only a read-only transaction with both scopes clear may [select the next company](../../adapters/database/postgres/read_cycle.blood). Each check can follow any other, including after rejection.
 

@@ -1,4 +1,4 @@
-# Check independent company reads
+# Check independent company reads and writes
 
 Run the [private PostgreSQL exercise](postgres-runner.md#exercise-the-private-database) on Linux with `OPENMSP_TEST_MEASURE=1`. After the [serial comparison](record-measure.md), the fresh import runs one [four-task batch](../../tests/postgres/competition.blood) against the same frozen fixture. The report lists tasks in submission order.
 
@@ -62,3 +62,54 @@ The [private runner](postgres-runner.md#exercise-the-private-database) also chec
 3. Another session must still see Acme’s original alarm and [skip the locked checkpoint](../../tests/postgres/progress.blood). The writer must see revision two, both provisional journal entries and the pending delivery. Closing it rolls back the acknowledgement. West’s record digest must change. Acme’s and North’s must match their earlier values. The runner checks the committed note again after restart and restore.
 
 The [alarm model](../../tests/state/record_alarm.blood) covers rollback and replay in seven states and 30 transitions. The [note model](../../tests/state/record_note_recovery.blood) checks restored content and retries in two states and 12 transitions. Only the live test exercises these locks. One commit under a held lock establishes no latency target or fairness under sustained load.
+
+## Commit both writes
+
+Run this [two-writer exercise](../../tests/postgres/write_overlap.blood) **directly** on a separate empty cluster. The private recovery runner selects its own modes. Its success does not cover this trial.
+
+From the checkout root, follow [the private lab setup](stage-lab.md) through preflight and schema installation. Keep the same Bash shell. Use a new unprivileged Linux x86-64 lab for each matching server and libpq pair, 17 and 18. Never use a working store. Leave every other exercise setting unset, even if its value would be empty.
+
+```sh
+writer_counts() {
+    owner_psql qualification -At -c "
+        SELECT (SELECT count(*) FROM work.source_snapshot),
+               (SELECT count(*) FROM work.transfer_progress),
+               (SELECT count(*) FROM work.members),
+               count(DISTINCT tenant),
+               coalesce(string_agg(revision::text, ',' ORDER BY revision)
+                        FILTER (WHERE family='position'), '-'),
+               count(*) FILTER (WHERE family='reply'),
+               count(*) FILTER (WHERE family='alarm'),
+               count(*) FILTER (WHERE family='delivery')
+        FROM work.records"
+}
+initial=$(writer_counts)
+test "$initial" = '0|0|0|0|-|0|0|0'
+(
+    unset OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_STREAM
+    unset OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
+    export OPENMSP_TEST_RECOVERY=overlap LD_LIBRARY_PATH="$CLIENT_LIB"
+    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
+    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+)
+final=$(writer_counts)
+test "$final" = '1|5|52|4|1,1,2,2|6|3|1'
+```
+
+Require exit 0, one `PostgreSQL overlapping writes verified.` line and one executed, passing native test with no failures, skips, refusals or cached verdicts. Both owner checks must succeed. The owner counts cover the header, progress rows, memberships, companies including the provider, ordered checkpoint generations, saved replies, alarms and deliveries. The restricted role checks the actual records and bindings. A run without a database profile can pass without exercising PostgreSQL.
+
+1. The test imports four scopes and advances business time by two seconds. One [same-company control](progress.md) must hit a deliberate conflict at a 200 ms lock limit, refuse commit and leave all four scopes unchanged.
+2. Acme’s assigned provider stages an acknowledgement. West’s current ticket-backed operator stages an internal note against West’s `INC-1`. While both serializable transactions remain open, a third session must see the original records and the provider’s original alarm, read North’s empty alarm page and skip both visible, locked checkpoints.
+3. West commits first. A fresh observer must recover the saved note, receipt and journal entry while Acme’s original alarm remains visible and its checkpoint stays locked. Acme must then commit **that same transaction**. A retry cannot satisfy either commit.
+4. Before replay, fresh sessions check both replies, the complete partitions against v25 and the pending alarm delivery. West gains one journal entry and Acme gains two. Each gains one receipt and advances to generation two. The provider, North and [transfer evidence](record-completion.md) stay unchanged. The test then checks exact replay, changed requests and current access without further durable changes.
+
+The test uses at most three concurrent sessions. The [client limits](postgres.md) still apply, including 10 seconds idle in a transaction and 30 seconds per transaction. The outer timeout also covers compilation. A serialization conflict, timeout, uncertain commit or cleanup error fails the trial. A failed second commit can leave West’s note durable. Preserve the private cluster and logs for diagnosis. Do not retry against that database or send a delivery. Follow [the lab shutdown procedure](stage-lab.md#stop-the-cluster) on success or failure.
+
+Check the counter boundaries and the [finite model](../../tests/state/record_write_overlap.blood) offline.
+
+```sh
+blood test tests/postgres/write_overlap.blood tests/state/record_write_overlap.blood tests/state/record_read_admission.blood --engine native
+```
+
+Require exhaustive `Proved` for `WriteOverlap` with 13 states and 169 transitions and for [profile admission](record-read-cycles.md#check-each-read-starts-clean). Each `WriteOverlap` state tries all nine ordered pairs of the initial, West-only and final snapshots against all three expected changes. The 13 cases include exact evidence, a changed provider or North, and separate substitutions of each writer’s generation, sequence, row count, receipt count and record digest. Any case can follow any other. The model checks the live comparison with synthetic counters and contents. Only the live trial exercises PostgreSQL, locks, physical visibility and commit outcomes. This one interleaving leaves simultaneous CPU execution, sustained fairness and performance unmeasured.
