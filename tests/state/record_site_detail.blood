@@ -1,0 +1,155 @@
+namespace openmsp
+
+priv struct RecordSiteModel { priv sale: Doc }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordSiteView { Site, Contract }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordSiteGrant { Absent, View, Billing, Subscriber, Company, Delegated, RevokedParent, Expired, OtherRole, InvalidFirst }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordSiteInput { Exact, Padded, Extra, Missing, Suspended }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordSiteCase {
+    priv role: Role = .Owner
+    priv view: RecordSiteView = .Site
+    priv grant: RecordSiteGrant = .Absent
+    priv input: RecordSiteInput = .Exact
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordSiteStep { Reader(Role), View(RecordSiteView), Grant(RecordSiteGrant), Request(RecordSiteInput) }
+
+priv fn frozen_site_reader(mut t: Tx,site: str,access: RecordSiteGrant) {
+    let grant: RecordBillGrant = match access {
+        .Absent => { return }
+        .View => .ViewOnly
+        .Billing | .Subscriber => .Direct
+        .Company => .Company
+        .Delegated => .Delegated
+        .RevokedParent => .RevokedParent
+        .Expired => .Expired
+        .OtherRole => .OtherRole
+        .InvalidFirst => .InvalidFirst
+    }
+    frozen_site_grants(mut t,site,grant,if access == .Billing { .Billing } else { .Subscriptions })
+}
+
+priv fn expected_site_reads(s: RecordSiteCase,site: str,id: str,mut reads: Vec<str>) -> u64 {
+    if s.input == .Extra { return 400 }
+    if s.input == .Missing {
+        reads.push("site/absent")
+        return 403
+    }
+    reads.push("site/$site")
+    if s.input == .Suspended && (s.view == .Contract || (s.role is .Client | .Requester)) { return 403 }
+    if s.role is .Client | .Requester {
+        let key = encode_parts(["buyer",s.role.label()])
+        reads.push("grants/$key")
+        if s.grant is .Delegated | .RevokedParent { reads.push("site_grant/issuer") }
+        if s.grant == .InvalidFirst { return 400 }
+        if s.grant is .Absent | .RevokedParent | .Expired | .OtherRole { return 403 }
+        if s.view == .Contract && (s.grant is .View | .Billing) { return 403 }
+    }
+    if s.view == .Contract { reads.push("commercial_subscription/$id") }
+    200
+}
+
+priv fn expected_site_rights(s: RecordSiteCase) -> Vec<SiteRight> {
+    if s.role is .Owner | .Admin {
+        return [.View,.Support,.Order,.Approve,.SignOff,.Subscriptions,.Billing,.Administer]
+    }
+    if s.grant == .View { return [.View] }
+    if s.grant == .Billing { return [.View,.Billing] }
+    [.View,.Subscriptions]
+}
+
+priv fn expected_site_view(s: RecordSiteCase,reply: Doc,site: str,id: str) -> bool fails { Fault } {
+    if s.view == .Site {
+        let row = reply.read<Doc>("site")?
+        if row.require("id")? != site || row.read<Vec<SiteRight>>("rights")? != expected_site_rights(s) { return false }
+        if (row.read<SiteStatus>("status")? == .Suspended) != (s.input == .Suspended) { return false }
+        if s.role is .Owner | .Admin { return row.strings("department_ids") == ["dispatch"] }
+        return !row.has("department_ids")
+    }
+    let row = reply.read<Doc>("subscription")?
+    row.require("id")? == id && row.require("site_id")? == site && row.text("status") == "ACTIVE" &&
+        row.read<u64>("version")? == 1 && row.read<u64>("quantity")? == 1 && row.read<u64>("plan_version")? == 1 &&
+        row.read<u64>("monthly_unit_minor")? == 2800 && row.text("external_order_ref") == "private-order"
+}
+
+priv fn record_site_agrees(m: RecordSiteModel,s: RecordSiteCase) -> bool fails { Fault } {
+    let source = trial_tx()
+    source.who = Principal { actor:"buyer",tenant:if s.role == .Owner { "*" } else { "acme" },role:s.role }
+    let site = m.sale.require("site_id")?
+    let id = m.sale.require("id")?
+    let location = field("id",site)
+    location.set("tenant_id","acme")
+    location.set("status",if s.input == .Suspended { "SUSPENDED" } else { "ACTIVE" })
+    location.put<Vec<str>>("department_ids",["dispatch"])
+    put_row(mut source.data,"site",site,location)
+    frozen_site_reader(mut source,site,s.grant)
+    put_row(mut source.data,"commercial_subscription",id,m.sale)
+    let q = if s.view == .Site { field("site_id",site) } else { contract_query(m.sale) }
+    q.set("tenant_id","acme")
+    if s.input == .Padded {
+        q.set("site_id"," $site ")
+        if s.view == .Contract { q.set("subscription_id"," $id ") }
+    }
+    if s.input == .Extra { q.set("extra","reject") }
+    if s.input == .Missing { q.set("site_id","absent") }
+    let t = work_detail_snapshot(source,source.who)
+    t.op = if s.view == .Site { .GetSite } else { .GetSubscription }
+    let kind: RecordSiteDetail = if s.view == .Site { .Site } else { .Contract }
+    let original = q.clone()
+    let reads: Vec<str> = []
+    let answer = try projected_site_detail(mut t,source,kind,q,mut reads)
+    if answer is .Ok(reply) && !expected_site_view(s,reply,site,id)? { return false }
+    let status = match answer { .Ok(_) => 200u64, .Err(e) => e.status }
+    let read = ServiceRead { who:t.who.clone(),op:t.op,input:original,answer }
+    let full = service_readback(source,read)?
+    let expected: Vec<str> = []
+    status == expected_site_reads(s,site,id,mut expected) && reads == expected && same_service_answer(read,full) &&
+        q.ordered() == read.input.ordered() && t.seq() == source.seq() && t.head() == source.head() &&
+        t.data.journal.is_empty() && t.data.receipts.is_empty() && same_alarm_partition(t.directory,source.directory,true)
+}
+
+impl verify.Named<RecordSiteStep> for RecordSiteModel {
+    fn action_name(_m: Self,a: RecordSiteStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordSiteCase,RecordSiteStep> for RecordSiteModel {
+    fn init(_m: Self,mut out: Vec<RecordSiteCase>) { out.push(RecordSiteCase {}) }
+    fn actions(_m: Self,_s: RecordSiteCase,mut out: Vec<RecordSiteStep>) {
+        for role in [Role.Owner,.Admin,.Client,.Requester] { out.push(.Reader(role)) }
+        for view in RecordSiteView.values() { out.push(.View(view)) }
+        for grant in RecordSiteGrant.values() { out.push(.Grant(grant)) }
+        for input in RecordSiteInput.values() { out.push(.Request(input)) }
+    }
+    fn step(_m: Self,s: RecordSiteCase,a: RecordSiteStep) -> Option<RecordSiteCase> {
+        let next = s
+        match a {
+            .Reader(role) => next.role = role
+            .View(view) => next.view = view
+            .Grant(grant) => next.grant = grant
+            .Request(input) => next.input = input
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordSiteCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_site_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordSite",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a visible site can withhold subscription terms until current rights permit the lookup" {
+    let source = offline_financial_source()?
+    let model = RecordSiteModel { sale:financial_row(source.tx,"commercial_subscription",1)? }
+    let spec = verify.spec<RecordSiteModel,RecordSiteCase,RecordSiteStep>(model)
+    let run = spec.try_explore(.{ name:"RecordSite",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 400 && run.space.generated_edges() == 8400
+}
