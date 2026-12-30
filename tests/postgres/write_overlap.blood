@@ -1,0 +1,245 @@
+namespace openmsp
+
+@derive(Eq)
+priv struct WriterImage {
+    priv generation: u64
+    priv sequence: u64
+    priv rows: u64
+    priv receipts: u64
+    priv contents: str
+}
+
+@derive(Eq)
+priv struct WriteSnapshot {
+    priv acme: WriterImage
+    priv west: WriterImage
+    priv provider: str
+    priv north: str
+}
+
+@derive(Copy,Eq,std.Enum)
+priv enum WriterChange { Unchanged, Note, Acknowledgement }
+
+priv fn first_writer_commit(before: WriterImage,after: WriterImage,entries: u64) -> bool {
+    before.generation == 1 && after.generation == 2 && after.contents != before.contents &&
+        after.rows > 0 && after.rows-1 == before.rows &&
+        after.receipts > 0 && after.receipts-1 == before.receipts &&
+        after.sequence >= entries && after.sequence-entries == before.sequence
+}
+
+priv fn writer_change_matches(before: WriteSnapshot,after: WriteSnapshot,change: WriterChange) -> bool {
+    if before.provider != after.provider || before.north != after.north { return false }
+    match change {
+        .Unchanged => before.acme == after.acme && before.west == after.west
+        .Note => before.acme == after.acme && first_writer_commit(before.west,after.west,1)
+        .Acknowledgement => before.west == after.west && first_writer_commit(before.acme,after.acme,2)
+    }
+}
+
+test "the write comparison accepts the last counter value and rejects wraparound" {
+    let top = std.u64.MAX
+    let prior = WriterImage { generation:1,sequence:top-2,rows:top-1,receipts:top-1,contents:"before" }
+    let next = WriterImage { generation:2,sequence:top,rows:top,receipts:top,contents:"after" }
+    assert first_writer_commit(prior,next,2)
+    let full = prior.clone()
+    full.sequence = top
+    let wrapped = next.clone()
+    wrapped.sequence = 1
+    assert !first_writer_commit(full,wrapped,2)
+    full = prior.clone()
+    full.receipts = top
+    wrapped = next.clone()
+    wrapped.receipts = 0
+    assert !first_writer_commit(full,wrapped,2)
+    full = prior.clone()
+    full.rows = top
+    wrapped = next.clone()
+    wrapped.rows = 0
+    assert !first_writer_commit(full,wrapped,2)
+}
+
+priv fn owner_contents(mut db: openmsp.postgres.Session,secret: str,owner: str)
+    -> str needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,secret,owner)?
+    resume_contents(mut db,record_scope(secret,owner),owner,true)?
+}
+
+priv fn writer_checkpoint(p: RecordPosition,contents: str) -> WriterImage {
+    WriterImage { generation:p.generation,sequence:p.sequence,rows:p.rows,receipts:p.receipts,contents:contents.clone() }
+}
+
+priv fn writer_image(mut db: openmsp.postgres.Session,secret: str,owner: str)
+    -> WriterImage needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let contents = owner_contents(mut db,secret,owner)?
+    writer_checkpoint(record_position(mut db,secret,owner,false)?,contents)
+}
+
+priv fn write_snapshot(mut db: openmsp.postgres.Session,secret: str)
+    -> WriteSnapshot needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let acme = writer_image(mut db,secret,"acme")?
+    let west = writer_image(mut db,secret,"west")?
+    let provider = owner_contents(mut db,secret,"_provider")?
+    let north = owner_contents(mut db,secret,"north")?
+    WriteSnapshot { acme,west,provider,north }
+}
+
+priv fn committed_write_snapshot(stores: AlarmSessions)
+    -> WriteSnapshot needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    let snapshot = write_snapshot(mut db,stores.local.secret)?
+    openmsp.postgres.commit(mut db)?
+    snapshot
+}
+
+priv struct OverlapRequests {
+    priv before: Doc
+    priv claim: Doc
+    priv accepted: Doc
+    priv prior: Tx
+    priv note: Doc
+    priv posted: Doc
+    priv quiet: Doc
+}
+
+priv fn north_watch() -> Principal { Principal { actor:"north-watch",tenant:"north",role:.Operator } }
+
+// Compute both reference writes outside the lock window. The temporary
+// v25 oracle can now advance independently of the stored import header.
+priv fn overlap_requests(s: Server,imported: Doc)
+    -> OverlapRequests needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let actor = assigned_responder()
+    let read = imported.only("tenant_id alarm_id")
+    let before = run_command(s.path,s.secret,actor,.GetAlarm,read)?
+    assert before.child("alarm").num("version") == 1 && before.child("alarm").text("ack_state") == "UNACKNOWLEDGED"
+    let claim = imported.clone()
+    claim.toggle("acknowledged",true)
+    claim.set("idempotency_key","overlap-claim")
+    let prior = west_note_context(s)?
+    let note = recovery_note_input("west","INC-1")
+    let quiet = run_command(s.path,s.secret,north_watch(),.ListAlarms,field("tenant_id","north"))?
+    assert quiet.read<Vec<Doc>>("alarms")?.is_empty() && quiet.child("page").read<u64>("total_count")? == 0
+    let posted = run_command(s.path,s.secret,prior.who,.AppendTimelineEntry,note)?
+    let accepted = run_command(s.path,s.secret,actor,.AcknowledgeAlarm,claim)?
+    let row = accepted.read<Doc>("alarm")?
+    assert row.num("version") == 2 && row.text("ack_state") == "ACKNOWLEDGED" &&
+        row.text("ack_actor_pseudonym_id") == actor.actor
+    OverlapRequests { before,claim,accepted,prior,note,posted,quiet }
+}
+
+priv fn start_overlap_session(mut db: openmsp.postgres.Session)
+    -> u64 needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    let rows = openmsp.postgres.query(mut db,c"SELECT pg_catalog.pg_backend_pid()::text",[],1,1)?
+    if rows.len() != 1 { fail conflict("missing writer session") }
+    let id = std.num.parse_u64(rows[0][0]) ?? fail conflict("invalid writer session")
+    if id == 0 || id > 2147483647 { fail conflict("invalid writer session") }
+    id
+}
+
+@derive(Copy)
+priv struct WriterSessions {
+    priv acme: u64
+    priv west: u64
+}
+
+@derive(Copy)
+priv enum WriterBarrier { BothHeld, WestCommitted }
+
+// A locking read requires a read-write transaction. A new observer at
+// each barrier distinguishes a fresh committed note from a stale snapshot.
+priv fn observe_writers(stores: AlarmSessions,q: OverlapRequests,writers: WriterSessions,barrier: WriterBarrier)
+    -> WriteSnapshot needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    let observer = start_overlap_session(mut db)?
+    assert observer != writers.acme && observer != writers.west
+    let snapshot = write_snapshot(mut db,secret)?
+    let quiet = process_record_command(mut db,secret,"north",north_watch(),.ListAlarms,field("tenant_id","north"))?
+    assert quiet.ordered() == q.quiet.ordered()
+    let read = q.claim.only("tenant_id alarm_id")
+    let visible = process_record_command(mut db,secret,"acme",assigned_responder(),.GetAlarm,read)?
+    assert visible.ordered() == q.before.ordered()
+    expect_locked_head(mut db,secret,"acme")?
+    match barrier {
+        .BothHeld => {
+            selected_company(mut db,secret,"west")?
+            expect_locked_head(mut db,secret,"west")?
+        }
+        .WestCommitted => {
+            let saved = restore_record_partition(mut db,secret,"west")?
+            assert matches_recovered_note(q.prior,q.note,q.posted,saved)?
+        }
+    }
+    openmsp.postgres.commit(mut db)?
+    snapshot
+}
+
+// Keep both original writer sessions. A conflict or uncertain commit
+// terminates this attempt even if the other company already committed.
+priv fn commit_overlapping_writes(stores: AlarmSessions,q: OverlapRequests,baseline: WriteSnapshot)
+    -> WriteSnapshot needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let first = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move first)?
+    let second = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move second)?
+    let acme = start_overlap_session(mut first)?
+    let result = process_record_command(mut first,secret,"acme",assigned_responder(),.AcknowledgeAlarm,q.claim)?
+    assert result.ordered() == q.accepted.ordered()
+    let west = start_overlap_session(mut second)?
+    assert acme != west
+    let writers = WriterSessions { acme,west }
+    let posted = process_record_command(mut second,secret,"west",q.prior.who,.AppendTimelineEntry,q.note)?
+    assert posted.ordered() == q.posted.ordered()
+    let pending = observe_writers(stores,q,writers,.BothHeld)?
+    assert writer_change_matches(baseline,pending,.Unchanged)
+    openmsp.postgres.commit(mut second)?
+    let visible = observe_writers(stores,q,writers,.WestCommitted)?
+    assert writer_change_matches(pending,visible,.Note)
+    openmsp.postgres.commit(mut first)?
+    visible
+}
+
+priv fn exercise_write_overlap(stores: AlarmSessions,checkpoint: str,imported: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sim.ClockCtrl,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    let initial = stage_records(stores.config,s.path,s.secret,checkpoint)?
+    if initial.reconciled || initial.snapshot_id != checkpoint || initial.verified_scopes != 4 {
+        fail conflict("Expected one fresh four-scope import.")
+    }
+    compare_alarm_readback(stores,checkpoint,true)?
+    let transfer = trial_progress_digest(stores)?
+    let baseline = committed_write_snapshot(stores)?
+    assert baseline.acme.receipts == 3 && baseline.west.receipts == 1
+    std.sim.ClockCtrl.advance(2000000000)
+    let q = overlap_requests(s,imported)?
+    let reference = inspect_store(s.path,s.secret,"")?
+    try_held_head(stores,"acme",assigned_responder(),q.claim,q.before)?
+    assert committed_write_snapshot(stores)? == baseline
+
+    let visible = commit_overlapping_writes(stores,q,baseline)?
+    let both = committed_write_snapshot(stores)?
+    assert writer_change_matches(visible,both,.Acknowledgement)
+    // Read every owner and every saved reply before permitting a replay.
+    compare_alarm_readback(stores,reference.snapshot_id)?
+    let _ = stored_alarm_evidence(stores,q.accepted)?
+    assert trial_progress_digest(stores)? == transfer
+    verify_record_note(stores,q.prior,q.note,q.posted)?
+    assert paired_alarm(stores,q.prior.who,.AppendTimelineEntry,q.note)?.ordered() == q.posted.ordered()
+    let actor = assigned_responder()
+    assert paired_alarm(stores,actor,.AcknowledgeAlarm,q.claim)?.ordered() == q.accepted.ordered()
+    let changed = q.claim.clone()
+    changed.toggle("acknowledged",false)
+    rejected_alarm(stores,actor,.AcknowledgeAlarm,changed,409)?
+    rejected_alarm(stores,assigned_responder("unassigned"),.AcknowledgeAlarm,q.claim,403)?
+    assert committed_write_snapshot(stores)? == both && trial_progress_digest(stores)? == transfer
+    assert inspect_store(s.path,s.secret,reference.snapshot_id)? == reference
+}
