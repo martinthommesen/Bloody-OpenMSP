@@ -85,7 +85,7 @@ To measure the fresh fixture, set `OPENMSP_TEST_MEASURE=1` on the runner. Leave 
 OPENMSP_TEST_MEASURE=1 blood run .agents/skills/guide-setup/try_postgres.blood -- /usr/lib/postgresql/17/bin "$(id -un)"
 ```
 
-The runner passes the measurement option only to the fresh alarm test. The runner requires one passing test, six warmup pairs and 36 measured pairs. It checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line containing the validated JSON timings and counters. It discards child diagnostics. These measurements describe six operations on this fixture.
+The runner passes the measurement option only to the fresh alarm test. The runner requires one passing test, six warmup pairs and 36 measured pairs. It checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores. Each duration is a whole number of microseconds from a 64-bit unsigned nanosecond interval. A positive interval shorter than one microsecond reports zero. A value above 18,446,744,073,709,551 is impossible. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line containing the validated JSON timings and counters. It discards child diagnostics. These measurements describe six operations on this fixture.
 
 ## If the runner is interrupted
 
@@ -98,6 +98,8 @@ An interruption can leave a postmaster running after the launcher exits. An unce
 ## What the model proves
 
 `PostgresQualification` requires a nonempty exhaustive `Proved` result across 230 states and 1,150 generated edges. The fresh phase has nine stages, including `Controls` and `Empty` between `Client` and `Live`. Reopen and restore each have seven stages. The model exercises each phase with measurement on and off. The reopened sequence places `Rollback` between `Live` and `Records`, followed by `Dump`. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands. Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem. The wrong-reply cases for `Controls` and `Live` also reject a bare summary, an incompatible phase or measurement, the wrong test, a cached result and extra output. The [runner tests](../../.agents/skills/guide-setup/postgres_model.blood) separately reject a changed test name, missing marker, extra output or a cached result from the rollback check.
+
+With measurement enabled, the model rejects a final reading one microsecond above the representable limit on either store. The runner tests also check zero, the last representable value and the largest unsigned 64-bit input. These checks cover report consistency. They cannot establish that the host clock was accurate.
 
 In each recovery phase the model supplies a wrong inventory twice. One case changes only the record count. The other changes only the header digest while keeping all counts fixed. Both must stop at `Records` and preserve the fresh inventory. The parser tests also require exactly 64 lowercase hexadecimal characters for the digest.
 
