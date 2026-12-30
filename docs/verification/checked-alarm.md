@@ -13,7 +13,7 @@ set -euo pipefail
 unset alarm_key OPENMSP_SECRET
 alarm_dir=$(mktemp -d /tmp/openmsp-alarm.XXXXXXXX)
 alarm_db="$alarm_dir/source.db"
-alarm_key=$(./openmsp generate-key)
+alarm_key=$(clean_pg ./openmsp generate-key)
 alarm_cli() {
     LD_LIBRARY_PATH="$CLIENT_LIB" OPENMSP_DB="$alarm_db" OPENMSP_SECRET="$alarm_key" \
         timeout 300s ./openmsp "$@"
@@ -34,7 +34,9 @@ Require the same snapshot ID and two verified scopes, the provider and Acme. Sav
 
 ## Reject a writable role
 
-The socket alone cannot select this exercise. Set `OPENMSP_TEST_CHECKED_ALARM` to the trusted source ID. Each invocation opens a fresh connection. The two negative controls must fail the selected test and print the specific refusal marker. A generic connection or compilation failure gives no evidence about grants.
+Set `OPENMSP_TEST_CHECKED_ALARM` to the trusted source ID. The socket alone cannot select this exercise. The [shared test profile](../../tests/postgres/live.blood) rejects an invalid ID or any other exercise setting, even an empty one, before connecting. A valid ID selects only the frozen reader. Leave it unset for all other trials.
+
+Each invocation opens a fresh connection. The two negative controls must fail the selected test and print the specific refusal marker. A generic connection or compilation failure gives no evidence about grants.
 
 ```sh
 checked_alarm_trial() (
@@ -92,6 +94,8 @@ A subsequent read uses a new session and checks completion against the exact sea
 blood test tests/state/record_checked_alarm.blood --engine native
 ```
 
-Require a nonempty exhaustive `Proved` result from the [model](../../tests/state/record_checked_alarm.blood) over 21 observations and 441 transitions. Each observation can follow any other, including retry after refusal. An assigned operator has five seconds of ticket-backed access and ten seconds left on duty. Only the initial read and the last second before lease expiry return the full reference reply. Check expiry, handoff, missing approval, closed ticket, three grant or inventory failures, another transfer, changed generations and checkpoints, changed settings or ticket, a missing alarm, an authenticated replacement at the same address and revision, and three failed commit outcomes. Every attempt preserves both selected partitions.
+Require a nonempty exhaustive `Proved` result from the [model](../../tests/state/record_checked_alarm.blood) over 21 observations and 441 transitions. Each observation starts from the same projection and can follow any other, including retry after refusal. An assigned operator has five seconds of ticket-backed access and ten seconds left on duty. Only the initial read and the last second before lease expiry return the full reference reply. At handoff the model loads and validates the second approved assignment before requiring the prior lease to fail.
+
+The remaining checks cover expiry, missing approval, closed ticket, three grant or inventory failures, another transfer, changed generations and checkpoints, changed settings or ticket, a missing alarm, an authenticated replacement at the same address and revision, and three failed commit outcomes. Every attempt preserves both selected partitions. The [admission model](record-read-cycles.md#check-each-read-starts-clean) checks exercise selection separately.
 
 The model substitutes query and commit reports. It excludes SQL execution, operating system ownership, concurrency, recovery and unrelated companies. The live read tests one local owner. Neither check qualifies a production handoff or a read from a changing installation.

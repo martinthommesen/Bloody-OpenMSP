@@ -30,7 +30,7 @@ Follow the [private target setup](stage-lab.md) on Linux x86-64 through prefligh
 ```sh
 inventory_trial() (
     case "$1" in install|read) ;; *) return 2 ;; esac
-    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_STREAM
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_STREAM OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_INVENTORY="$1" OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
     timeout 2700s blood test tests/postgres/inventory.blood --engine native --timeout 1200 --show-output

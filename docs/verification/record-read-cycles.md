@@ -8,11 +8,11 @@ Use a disposable Linux x86-64 cluster with the [private exercise settings](postg
 
 Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables.
 
-From the checkout root, clear the other exercise modes and run the native test in a subshell. Even an empty `OPENMSP_TEST_STREAM` or `OPENMSP_TEST_INVENTORY` makes the direct test reject read cycles before it connects to PostgreSQL.
+From the checkout root, clear the other exercise modes and run the native test in a subshell. Even an empty `OPENMSP_TEST_STREAM`, `OPENMSP_TEST_INVENTORY` or `OPENMSP_TEST_CHECKED_ALARM` makes the direct test reject read cycles before it connects to PostgreSQL.
 
 ```sh
 (
-    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)" OPENMSP_TEST_CYCLES=1
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
     timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
@@ -30,7 +30,11 @@ blood test tests/postgres/renewal.blood
 blood test tests/state/record_read_admission.blood --engine native
 ```
 
-The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 89 states and 7,921 transitions. For each of 81 combinations of the four alarm and stream settings, the model tries the [inventory setting](inventory-recovery.md) absent, `install`, `read`, empty or unknown. Seven of the 405 decisions succeed. A fresh run with no options, reopen, paired measurement and read cycles select the alarm fixture. Only the stream option selects [stream recovery](record-stream.md). Either inventory mode selects the inventory fixture. Never combine modes. The other eight cases cross read-only mode with cleared company and directory settings. Only a read-only transaction with both scopes clear may [select the next company](../../adapters/database/postgres/read_cycle.blood). Each check can follow any other, including after rejection.
+The [admission model](../../tests/state/record_read_admission.blood) requires exhaustive `Proved` across 89 states and 7,921 transitions. For each of 81 combinations of the four alarm and stream settings, the model tries five [inventory settings](inventory-recovery.md) and four [frozen alarm](checked-alarm.md) settings. Inventory can be absent, `install`, `read`, empty or unknown. The trusted snapshot ID can be absent, valid, empty or malformed.
+
+Eight of the 1,620 decisions succeed. A fresh run with no options, reopen, paired measurement and read cycles select the ordinary alarm fixture. Only the stream option selects [stream recovery](record-stream.md). Either inventory mode selects the inventory fixture. A valid snapshot ID alone selects the frozen reader. Never combine modes.
+
+The other eight states cross read-only mode with cleared company and directory settings. Only a read-only transaction with both scopes clear may [select the next company](../../adapters/database/postgres/read_cycle.blood). Each check can follow any other, including after rejection.
 
 The model excludes native calls, the environment and physical connection reuse. The live cycle run sets synthetic session markers that survive a commit and requires both to disappear on the same backend. It also refuses renewal for a writing transaction and after a failed statement. An ordinary commit always ends the session's useful life. Close on any error and check the [client protocol](postgres.md) before retrying.
 
