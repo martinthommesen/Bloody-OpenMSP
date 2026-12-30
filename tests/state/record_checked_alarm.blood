@@ -1,0 +1,161 @@
+namespace openmsp
+
+priv struct CheckedAlarmModel {
+    priv projected: Tx
+    priv directory: RecordPosition
+    priv position: RecordPosition
+    priv request: CheckedAlarmRequest
+    priv pin: CheckedAlarm
+    priv reference: Doc
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmObservation {
+    Current, LastSecond, Expired, NextShift, MissingApproval, ClosedTicket,
+    MissingTable, Writable, NoRowSecurity, OtherTransfer, DirectoryWrite, ReceiptOnly,
+    ChangedDirectory, ChangedPosition, ChangedPolicyRow, ChangedTicket, MissingAlarm, ReplacedAlarm,
+    LostCommit, FailedCommit, Conflict
+}
+
+// Give the operator five seconds of ticket-backed access and ten seconds
+// left on duty. Keep only the records that the point lookup would open.
+priv fn checked_alarm_model() -> CheckedAlarmModel fails { Fault } {
+    let stored = adjacent_shifts(.SelfServiceTicketVerified)?
+    let support = support_request(mut stored)?
+    support.number("duration_seconds",5)
+    let _ = commit_test(mut stored,.RequestJitElevation,support)?
+    stored.who = fixture().who
+    let row = commit_test(mut stored,.IngestAlarm,disk_issue("sid:array","disk"))?.child("alarm")
+    let id = row.require("id")?
+    stored.who = assigned_responder()
+    let request = CheckedAlarmRequest { tenant_id:"acme",alarm_id:id.clone() }
+    let full = field("tenant_id","acme")
+    full.set("alarm_id",id)
+    let reference = commit_test(mut stored,.GetAlarm,full)?
+    let provider = Tx { tenant:"_provider",who:fixture().who,now:stored.now,op:.GetTenant,
+        secret:STORE_TEST_KEY,data:stored.directory.clone() }
+    let directory = worker_checkpoint(provider)?
+    let position = worker_checkpoint(stored)?
+    let t = Tx { tenant:"acme",who:stored.who.clone(),now:stored.now,op:.GetAlarm,secret:STORE_TEST_KEY }
+    t.directory.archived = record_prefix(directory)
+    t.data.archived = record_prefix(position)
+    let schedule = operator_index_id("acme","rowan")
+    put_row(mut t.directory,"tenant","acme",stored.settings()?)
+    put_row(mut t.directory,"operator_schedule",schedule,stored.directory.get("operator_schedule",schedule)?)
+    let assignment = checked_assignment(stored,"rowan")?
+    let lease = stored.get("jit","rowan")?
+    let ticket = lease.require("work_item_id")?
+    put_row(mut t.data,"operator_assignment",assignment,stored.get("operator_assignment",assignment)?)
+    put_row(mut t.data,"jit","rowan",lease)
+    put_row(mut t.data,"work_item",ticket,stored.get("work_item",ticket)?)
+    put_row(mut t.data,"alarm",id,row)
+    let comparison = StageComparison {
+        snapshot_id:digest("source"),verified_scopes:2,transfer_fingerprint:digest("progress")
+    }
+    let token = digest("header")
+    let binding = checked_alarm_binding(t,directory,position,id,comparison,token)?
+    let pin = CheckedAlarm { comparison,token,binding }
+    CheckedAlarmModel { projected:t,directory,position,request,pin,reference }
+}
+
+priv fn observe_frozen_alarm(m: CheckedAlarmModel,a: AlarmObservation) -> bool fails { Fault } {
+    let t = m.projected.clone()
+    let directory = m.directory.clone()
+    let position = m.position.clone()
+    let grants = ["4","4","4","4"]
+    let token = m.pin.token.clone()
+    let id = m.request.alarm_id
+    let commit: Result<(),openmsp.postgres.Error> = .Ok(())
+    match a {
+        .Current => {}
+        .LastSecond => t.now += 4
+        .Expired => t.now += 5
+        .NextShift => t.now += 10
+        .MissingApproval => {
+            let assignment = checked_assignment(t,"rowan")?
+            drop_row(mut t.data,"operator_assignment",assignment)
+        }
+        .ClosedTicket | .ChangedTicket => {
+            let ticket = t.get("jit","rowan")?.require("work_item_id")?
+            let work = t.get("work_item",ticket)?
+            if a == .ClosedTicket { work.set("lifecycle_state","CLOSED") }
+            else { work.set("title","Different support work") }
+            put_row(mut t.data,"work_item",ticket,work)
+        }
+        .MissingTable => grants[0] = "3"
+        .Writable => grants[2] = "3"
+        .NoRowSecurity => grants[3] = "2"
+        .OtherTransfer => token = digest("other")
+        .DirectoryWrite => directory.generation = 2
+        .ReceiptOnly => position = next_generation(m.position,0,1)?
+        .ChangedDirectory => directory.rows += 1
+        .ChangedPosition => position.receipts += 1
+        .ChangedPolicyRow => {
+            let settings = t.settings()?
+            settings.set("display_name","Other installation")
+            put_row(mut t.directory,"tenant","acme",settings)
+        }
+        .MissingAlarm => drop_row(mut t.data,"alarm",id)
+        .ReplacedAlarm => {
+            let row = t.get("alarm",id)?
+            row.set("specific_problem","Another condition")
+            let address = record_location(t.secret,t.tenant,RecordKey { family:"alarm",id:id.clone() })
+            let revision = row.read<u64>("version")?
+            let box = encrypt(t.secret,t.tenant,record_binding(address,revision),row,[4u8;44])?
+            let replacement = read_document(t.secret,t.tenant,address,SealedRecord { revision,box })?
+            put_row(mut t.data,"alarm",id,replacement)
+        }
+        .LostCommit => commit = .Err(.Uncertain)
+        .FailedCommit => commit = .Err(.Failed)
+        .Conflict => commit = .Err(.Conflict)
+    }
+    let before = std.json.encode(t.data)
+    let registry = std.json.encode(t.directory)
+    let progress = progress_example(token,0,"")?
+    let agrees = try {
+        let input = checked_alarm_input(t.who,m.request)?
+        check_alarm_pin(m.pin)?
+        check_frozen_reader([grants])?
+        check_transfer_progress(t.secret,.Some(m.pin.token.clone()),0,"",[progress])?
+        let plan = authorize_command(t,input)?
+        let binding = checked_alarm_binding(t,directory,position,id,m.pin.comparison,m.pin.token)?
+        let reply = execute_authorized(mut t,input,move plan)?
+        match_checked_alarm(m.pin,binding)?
+        confirm_checked_alarm(commit)?
+        (a is .Current | .LastSecond) && reply.ordered() == m.reference.ordered()
+    } catch {
+        e => match a {
+            .Current | .LastSecond => false
+            .Expired | .NextShift | .MissingApproval | .ClosedTicket => e.status == 403
+            .LostCommit => e.status == 503 && e.code == "commit_unknown"
+            .FailedCommit => e.status == 503 && e.code == "store_unavailable"
+            .Conflict => e.status == 503 && e.code == "store_busy"
+            _ => e.status == 409
+        }
+    }
+    agrees && std.json.encode(t.data) == before && std.json.encode(t.directory) == registry
+}
+
+impl verify.Named<AlarmObservation> for CheckedAlarmModel {
+    fn action_name(_m: Self,a: AlarmObservation) -> str { std.text.show(a) }
+}
+
+impl verify.Model<AlarmObservation,AlarmObservation> for CheckedAlarmModel {
+    fn init(_m: Self,mut out: Vec<AlarmObservation>) { out.push(.Current) }
+    fn actions(_m: Self,_s: AlarmObservation,mut out: Vec<AlarmObservation>) {
+        for a in AlarmObservation.values() { out.push(a) }
+    }
+    fn step(_m: Self,_s: AlarmObservation,a: AlarmObservation) -> Option<AlarmObservation> { .Some(a) }
+    fn check(m: Self,s: AlarmObservation,mut errors: Vec<verify.FailureId>) {
+        if !(observe_frozen_alarm(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("frozen alarm admission",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: frozen alarm reads recheck the transfer, current permission and exact projection on retry" {
+    let spec = verify.spec<CheckedAlarmModel,AlarmObservation,AlarmObservation>(checked_alarm_model()?)
+    let run = spec.try_explore(.{ name:"frozen alarm admission",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 21 && run.space.generated_edges() == 441
+}

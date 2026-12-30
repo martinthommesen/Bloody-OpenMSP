@@ -8,9 +8,26 @@ priv fn checked_alarm_profile() -> Option<StageRequest> needs { std.sys.Env } fa
     .Some(StageRequest { config:profile.config,expected })
 }
 
+// Only the small synthetic test reads every visible ciphertext. Compare
+// both owners, including order, receipts, journal entries and membership.
+priv fn frozen_alarm_contents(config: openmsp.postgres.Config,secret: str) -> Vec<str>
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    start_checked_alarm(mut db)?
+    let contents: Vec<str> = []
+    for owner in ["_provider","acme"] {
+        selected_company(mut db,secret,owner)?
+        contents.push(resume_contents(mut db,record_scope(secret,owner),owner,true)?)
+    }
+    openmsp.postgres.commit(mut db)?
+    contents
+}
+
 priv fn exercise_checked_alarm(profile: StageRequest)
     needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,std.sys.Stdio,std.test.Asserts }
-    fails { Fault } {
+    fails { Fault,openmsp.postgres.Error } {
     let (path,secret) = staging_source()?
     defer std.text.zeroize(mut secret)
     let source = inspect_store(path,secret,profile.expected)?
@@ -23,13 +40,51 @@ priv fn exercise_checked_alarm(profile: StageRequest)
     let reference = run_command(path,secret,who,.GetAlarm,q)?
     assert reference.child("alarm").text("alarm_state") == "RAISED"
     assert !reference.child("alarm").require("work_item_id")?.is_empty()
-    let attempt = try run_record_command(profile.config,secret,who,.GetAlarm,q)
-    if attempt is .Ok(reply) {
-        assert reply.ordered() == reference.ordered()
-        assert output("PostgreSQL unfenced control reached GetAlarm.") == 0
+    let position = reference.read<Doc>("consistency")?
+    let request = CheckedAlarmRequest {
+        tenant_id:"acme",alarm_id:id,min_jetstream_seq:position.read<u64>("jetstream_seq")?,
+        expected_store_epoch_id:.Some(position.require("store_epoch_id")?)
     }
+    let config = profile.config
+    let prepared = prepare_checked_alarm(config,path,secret,profile.expected,who,request) catch {
+        e => {
+            if e.status == 409 && e.message == "expected a frozen record reader" {
+                assert output("PostgreSQL frozen reader refused.") == 0
+            }
+            fail e
+        }
+    }
+    let pin = std.json.decode<CheckedAlarm>(std.json.encode(prepared)) ?? fail conflict("invalid retained evidence")
+    assert pin == prepared && pin.comparison.snapshot_id == profile.expected
+    let before = frozen_alarm_contents(config,secret)?
+    assert read_checked_alarm(config,secret,who,request,pin)?.ordered() == reference.ordered()
+
+    let other = pin.clone()
+    other.token = digest("another completed target")
+    assert (try read_checked_alarm(config,secret,who,request,other)) is .Err(e) &&
+        e.status == 409 && e.message == "missing or invalid transfer completion"
+    other = pin.clone()
+    other.comparison.snapshot_id = digest("another copy")
+    assert (try read_checked_alarm(config,secret,who,request,other)) is .Err(e) &&
+        e.status == 409 && e.message == "frozen alarm evidence changed"
+    let actor = Principal { actor:"another",tenant:"*",role:.Owner }
+    assert (try read_checked_alarm(config,secret,actor,request,pin)) is .Err(e) &&
+        e.status == 409 && e.message == "frozen alarm evidence changed"
+    assert (try read_checked_alarm(config,secret,assigned_responder(),request,pin)) is .Err(e) && e.status == 403
+    let behind = request.clone()
+    behind.min_jetstream_seq = std.u64.MAX
+    assert (try read_checked_alarm(config,secret,who,behind,pin)) is .Err(e) &&
+        e.status == 409 && e.message == "replica behind requested sequence"
+    let stale = request.clone()
+    stale.expected_store_epoch_id = .Some("")
+    assert (try read_checked_alarm(config,secret,who,stale,pin)) is .Err(e) &&
+        e.status == 409 && e.message == "store epoch changed"
+
+    assert read_checked_alarm(config,secret,who,request,pin)?.ordered() == reference.ordered()
+    assert frozen_alarm_contents(config,secret)? == before
+    assert verify_stage(config,path,secret,profile.expected)? == pin.comparison
     assert inspect_store(path,secret,profile.expected)? == source
-    assert attempt is .Err(e) && e.status == 409 && e.message == "expected a frozen record reader"
+    assert output("PostgreSQL frozen alarm verified.") == 0
 }
 
 test "a separately selected frozen alarm matches the checked source" {
@@ -54,4 +109,52 @@ test "a separately selected frozen alarm matches the checked source" {
             } else { fail invalid("The checked alarm exercise requires Linux.") }
         }
     }
+}
+
+test "a frozen alarm requires one company, operations access and a full external pin" {
+    let request = CheckedAlarmRequest { tenant_id:"acme",alarm_id:"alarm" }
+    let operator = Principal { tenant:"acme",actor:"alex",role:.Operator }
+    let wrong = request.clone()
+    wrong.tenant_id = "west"
+    assert (try checked_alarm_input(operator,wrong)) is .Err(e) && e.status == 403
+    wrong.tenant_id = ""
+    assert (try checked_alarm_input(operator,wrong)) is .Err(e) && e.status == 400
+    let blank = request.clone()
+    blank.alarm_id = " "
+    assert (try checked_alarm_input(operator,blank)) is .Err(e) && e.status == 400
+    let client = Principal { tenant:"acme",actor:"alex",role:.Client }
+    assert (try checked_alarm_input(client,blank)) is .Err(e) && e.status == 403
+
+    let pin = CheckedAlarm {
+        token:digest("header"),binding:digest("selected"),
+        comparison:StageComparison { snapshot_id:digest("store"),verified_scopes:2,transfer_fingerprint:digest("all") }
+    }
+    check_alarm_pin(pin)?
+    for count in [0u64,1,65536,std.u64.MAX] {
+        let other = pin.clone()
+        other.comparison.verified_scopes = count
+        assert (try check_alarm_pin(other)) is .Err(e) && e.status == 400
+    }
+    let broken = pin.clone()
+    broken.binding = ""
+    assert (try check_alarm_pin(broken)) is .Err(e) && e.status == 400
+    broken = pin.clone()
+    broken.token = std.text.repeat("A",64)
+    assert (try check_alarm_pin(broken)) is .Err(e) && e.status == 400
+}
+
+test "every frozen reader grant check must cover all four tables" {
+    let row = ["4","4","4","4"]
+    check_frozen_reader([row.clone()])?
+    assert (try check_frozen_reader([])).is_err()
+    assert (try check_frozen_reader([[]])).is_err()
+    assert (try check_frozen_reader([row.clone(),row.clone()])).is_err()
+    for index in 0..4 {
+        for wrong in ["","3","5","04","4 ","π"] {
+            row[index] = wrong.clone()
+            assert (try check_frozen_reader([row.clone()])) is .Err(e) && e.status == 409
+        }
+        row[index] = "4"
+    }
+    check_frozen_reader([row])?
 }
