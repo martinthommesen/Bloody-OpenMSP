@@ -55,3 +55,51 @@ test "a new alarm acknowledgement preserves the first responder until release" {
         }
     }
 }
+
+test "a keyed repeat keeps its reply after a later claim queues one alarm update" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("alarm-claim")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let server = transport_fixture(path)?
+        let alarm = test_owner(server,.IngestAlarm,disk_issue("sid:disk","disk"))?.child("alarm")
+        let id = alarm.require("id")?
+        let route = test_owner(server,.RegisterHubSubscription,alarm_subscription())?.child("subscription")
+        let idle = alarm_ack(id,1,false)
+        idle.set("idempotency_key","release")
+        let same = test_owner(server,.AcknowledgeAlarm,idle)?
+        assert same.child("alarm").ordered() == alarm.ordered() && !same.has("audit_seal")
+        assert test_owner(server,.ListWebhookDeliveries,Doc {})?.items("deliveries").is_empty()
+
+        let claim = alarm_ack(id,1,true)
+        claim.set("idempotency_key","claim")
+        claim.set("ack_actor_pseudonym_id","from-input")
+        claim.set("ack_at","2000-01-01T00:00:00Z")
+        let before = stored_text(path,"acme")?
+        let directory = stored_text(path,"_provider")?
+        let blank = Principal { tenant:"acme",role:.Operator,actor:" " }
+        assert (try run_command(path,server.secret,blank,.AcknowledgeAlarm,claim)) is .Err(actor) && actor.status == 403
+        claim.set("acknowledged","true")
+        assert (try test_owner(server,.AcknowledgeAlarm,claim)) is .Err(shape) && shape.status == 400
+        assert stored_text(path,"acme")? == before && stored_text(path,"_provider")? == directory
+
+        claim.toggle("acknowledged",true)
+        let saved = test_owner(server,.AcknowledgeAlarm,claim)?
+        let row = saved.child("alarm")
+        assert row.require("ack_actor_pseudonym_id")? == "operator" && row.require("ack_at")? == row.require("updated_at")?
+        assert row.require("work_item_id")? == alarm.require("work_item_id")? && row.num("version") == 2
+        let start = same.child("consistency").read<u64>("jetstream_seq")?
+        assert saved.child("audit_seal").num("tenant_seq") == start+2
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        let after = stored_text(reopened.path,"acme")?
+        assert test_owner(reopened,.AcknowledgeAlarm,idle)?.ordered() == same.ordered()
+        assert test_owner(reopened,.AcknowledgeAlarm,claim)?.ordered() == saved.ordered()
+        assert stored_text(reopened.path,"acme")? == after && stored_text(reopened.path,"_provider")? == directory
+        let jobs = test_owner(reopened,.ListWebhookDeliveries,Doc {})?.read<Vec<Doc>>("deliveries")?
+        assert jobs.len() == 1 && jobs[0].num("jetstream_seq") == start+1
+        let destinations = field<Vec<str>>("subscription_ids",[route.require("id")?])
+        let job = test_owner(reopened,.ClaimDelivery,destinations)?.child("delivery")
+        let payload = parse(job.require("payload")?)?
+        assert payload.text("eventType") == "io.openmsp.v1.alarm.updated" && payload.child("event").ordered() == row.ordered()
+    }
+}
