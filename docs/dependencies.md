@@ -24,15 +24,15 @@ Before moving a workspace, [stop writers and record a trusted checkpoint](store-
 
 OpenMSP maintains [secondary indexes](architecture.md#read-a-collection) in the store as records change. [Store verification](../application/store_audit.blood) compares them with a fresh reconstruction. If they disagree, stop and investigate the copy. Do not delete index data to force a rebuild.
 
-[Knowledge search](knowledge.md#tune-the-ranking) scores visible articles on each request. Test it with the caller's current access. There is no separate search cluster or shared cache to restore.
+[Knowledge search](knowledge.md#tune-the-ranking) ranks visible articles for a nonempty query. An empty query returns recent articles. Check both with the caller's current access. There is no separate search cluster or shared cache to restore.
 
-For clients that [resume a tenant cache](sync.md), keep rows and cursors together for one principal and company. Discard the cached view on loss of access. If a cursor requires a reset, obtain a fresh authorized snapshot. Preserve [retry receipts](architecture.md#retry-receipts) with the database even if you discard all client caches.
+For clients that [resume a tenant cache](sync.md), keep rows and cursors together in memory for one principal and company. Discard the cached view on loss of access. If a cursor requires a reset, obtain a fresh authorized snapshot. Preserve [retry receipts](architecture.md#retry-receipts) with the database even if you discard all client caches.
 
 ## Decide when to reopen
 
 1. Check the target host clock and [verify the runtime](deployment/verify-runtime.md). That rehearsal uses a disposable store and `Europe/Oslo`. Supply the system time zone files on Linux and macOS, or `resources/zoneinfo.zip` on Windows.
 2. With writers still stopped, select the restored path and matching key in the verification shell. [Check readiness](runtime.md#check-readiness) and [verify the snapshot](store-recovery.md#interpret-the-result) against its trusted ID. If two copies accepted writes, account for both histories before selecting one.
-3. Test an authorized read in each affected company before reopening writes. A valid snapshot can still need [time zones](../adapters/clock/inputs.blood) for its calendars and schedules that the Oslo check never loaded.
+3. As authorized staff, run [ListBusinessCalendars](reference/coverage.md#listbusinesscalendars) for each affected active company before reopening writes. This tenant command loads the [time zones](../adapters/clock/inputs.blood) used by its current calendars and schedules, including zones the Oslo check never loaded. A detail lookup can skip this step.
 4. Keep the old copy offline. [Set the selected path](store-recovery.md#before-resuming-work) for every local database process and confirm the snapshot ID before the first write. Reconnect remote clients through the gateway. Resume reconciled work and check the first cycle and the receiver's record.
 
 The [runtime settings](runtime.md#settings) select a local store. There is no setting for a managed database, object bucket, remote signing service or queue broker. If a secret manager supplies `OPENMSP_SECRET`, the local process still receives the key.
