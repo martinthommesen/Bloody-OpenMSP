@@ -11,6 +11,8 @@ Two companies can coordinate a failure without exchanging access to their servic
 3. Select a different active company. Choose a public label that identifies the agreement to the recipient without naming a private host, a customer, equipment or a location.
 4. Set the end of access in UTC. Explain the offer in the private reason field. Check your selection and send it.
 
+Use a label such as **Standby power**. Both companies see `[redacted]` in place of email addresses and subject links, including on earlier invitations. Check the remaining words yourself. A name or serial number can still identify someone or their equipment. The private reason can link a contact in your own directory.
+
 One pending or active offer can exist per resource and recipient. Sending an invitation shares no readings. The supplier can withdraw a pending invitation. A later change to the source definition or monitor supersedes affected invitations and connections.
 
 ## Decide in the receiving company
