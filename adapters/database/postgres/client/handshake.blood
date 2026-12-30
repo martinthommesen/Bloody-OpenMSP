@@ -1,0 +1,80 @@
+namespace openmsp.postgres
+
+@derive(Copy)
+priv struct HandshakeLimit {
+    priv started: u64
+    priv span: u64 = 2000000000
+}
+
+priv fn remaining(clock: HandshakeLimit,now: u64) -> u64 {
+    if now < clock.started { return 0 }
+    let elapsed = now-clock.started
+    if elapsed >= clock.span { return 0 }
+    clock.span-elapsed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Handshake { Opening, Writing, Reading, Ready, Refused }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Signal { Started { status: i32,protected: bool }, Poll(i32) }
+
+// libpq-fe.h uses different enums for PQstatus and PQconnectPoll. The
+// first wait is writable even if the Unix socket connected immediately.
+priv fn advance(stage: Handshake,signal: Signal,clock: HandshakeLimit,now: u64) -> Handshake {
+    if remaining(clock,now) == 0 { return .Refused }
+    match signal {
+        .Started { status,protected } => {
+            if stage != .Opening || !protected || (status != 2 && status != 3) { return .Refused }
+            .Writing
+        }
+        .Poll(code) => {
+            if !(stage is .Reading | .Writing) { return .Refused }
+            match code {
+                1 => .Reading
+                2 => .Writing
+                3 => .Ready
+                _ => .Refused
+            }
+        }
+    }
+}
+
+priv fn await_socket(mut poll: std.sys.Poller,fd: i32,stage: Handshake,clock: HandshakeLimit)
+    needs { std.sys.Poll } fails { std.sys.IoError,Error } {
+    if fd < 0 { fail Error.Failed }
+    let interest = match stage {
+        .Reading => std.sys.Interest.of(.Readable)
+        .Writing => std.sys.Interest.of(.Writable)
+        _ => fail Error.Failed
+    }
+    std.sys.Poll.register(mut poll,fd,std.sys.Token {raw:1},interest)?
+    let wait = remaining(clock,std.perf.now_ns())
+    if wait == 0 { fail Error.Failed }
+    let events: Vec<std.sys.PollEvent> = []
+    let count = std.sys.Poll.wait(mut poll,mut events,.Some(wait))?
+    // PQconnectPoll may replace the descriptor. Stop observing the old one
+    // before giving control back to libpq, which owns and closes the socket.
+    std.sys.Poll.deregister(mut poll,fd)?
+    if count != 1 || events.len() != 1 || remaining(clock,std.perf.now_ns()) == 0 { fail Error.Failed }
+    let event = events[0]
+    if event.error || event.hangup || (stage == .Reading && !event.readable) ||
+        (stage == .Writing && !event.writable) { fail Error.Failed }
+}
+
+priv fn handshake(c: Connection,clock: HandshakeLimit)
+    needs { Pg,std.sys.Poll } fails { std.sys.IoError,Error } {
+    let processor = Pg.notice_processor()
+    let protected = !processor.is_null() && Pg.set_processor(c,processor,.None) is .Some(_)
+    let first = Signal.Started { status:Pg.status(c),protected }
+    let stage = advance(.Opening,first,clock,std.perf.now_ns())
+    if stage == .Refused { fail Error.Failed }
+    let poll = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poll)?
+    while stage is .Reading | .Writing {
+        await_socket(mut poll,Pg.socket(c),stage,clock)?
+        let code = Pg.poll(c)
+        stage = advance(stage,.Poll(code),clock,std.perf.now_ns())
+    }
+    if stage != .Ready { fail Error.Failed }
+}

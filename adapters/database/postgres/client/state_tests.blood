@@ -1,0 +1,190 @@
+namespace openmsp.postgres
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Observation {
+    Begin, Commit, Rollback, Tuples, Serialization, Deadlock, LockUnavailable, Unique,
+    CompletionUnknown, StatementUnknown, Malformed, Missing, EmptyTag, BadStatus, Timeout
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct Attempt {
+    priv phase: Phase = .Fresh
+    priv op: Operation = .Begin
+    priv wire: Wire = .Idle
+    priv reply: Observation = .Begin
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Change { Phase(Phase), Operation(Operation), Wire(Wire), Observe(Observation) }
+
+@derive(Copy)
+priv struct Protocol {}
+
+priv fn observed_reply(s: Attempt) -> Option<Error> {
+    let (status,tag,code): (i32,str,str) = match s.reply {
+        .Begin => (1,"BEGIN","")
+        .Commit => (1,"COMMIT","")
+        .Rollback => (1,"ROLLBACK","")
+        .Tuples => (2,"","")
+        .Serialization => (7,"","40001")
+        .Deadlock => (7,"","40P01")
+        .LockUnavailable => (7,"","55P03")
+        .Unique => (7,"","23505")
+        .CompletionUnknown => (7,"","08007")
+        .StatementUnknown => (7,"","40003")
+        .Malformed => (7,"","23??!")
+        .Missing => (7,"","")
+        .EmptyTag => (1,"","")
+        .BadStatus => (5,"COMMIT","40001")
+        .Timeout => (7,"","57014")
+    }
+    check_reply(s.op,s.wire,status,tag,code) catch { error => return .Some(error) }
+    .None
+}
+
+priv fn expected_reply(s: Attempt) -> Option<Error> {
+    if s.op == .Commit {
+        if s.wire != .Idle { return .Some(.Uncertain) }
+        return match s.reply {
+            .Commit => .None
+            .Rollback | .Unique => .Some(.Failed)
+            .Serialization | .Deadlock => .Some(.Conflict)
+            _ => .Some(.Uncertain)
+        }
+    }
+    if s.wire == .Idle {
+        if s.op == .Identity && s.reply == .Tuples { return .None }
+        if s.op == .Rollback && s.reply == .Rollback { return .None }
+    }
+    if s.wire == .InTransaction {
+        if s.op == .Begin && s.reply == .Begin { return .None }
+        if s.op == .Query && s.reply == .Tuples { return .None }
+    }
+    if s.wire == .InError && s.op == .Query && s.reply is .Serialization | .Deadlock | .LockUnavailable {
+        return .Some(.Conflict)
+    }
+    .Some(.Failed)
+}
+
+priv fn admission(s: Attempt) -> bool {
+    let send = match s.wire {
+        .Idle => s.op is .Begin | .Identity
+        .InTransaction => s.op is .Query | .Commit | .Rollback
+        .InError => s.op == .Rollback
+        .Active | .Lost => false
+    }
+    if may_send(s.op,s.wire) != send { return false }
+    let phase = s.phase
+    let accepted = (try reserve(mut phase,s.op)) is .Ok(_)
+    let allowed = (s.phase == .Fresh && s.op == .Begin) ||
+        (s.phase == .Open && s.op is .Query | .Commit)
+    let terminal = s.phase == .CommitSent || (allowed && s.op == .Commit)
+    accepted == allowed && phase == (if terminal { Phase.CommitSent } else { Phase.Rejected })
+}
+
+impl verify.Named<Change> for Protocol {
+    fn action_name(_m: Self,a: Change) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Attempt,Change> for Protocol {
+    fn init(_m: Self,mut out: Vec<Attempt>) { out.push(Attempt {}) }
+    fn actions(_m: Self,_s: Attempt,mut out: Vec<Change>) {
+        for phase in Phase.values() { out.push(.Phase(phase)) }
+        for op in Operation.values() { out.push(.Operation(op)) }
+        for wire in Wire.values() { out.push(.Wire(wire)) }
+        for reply in Observation.values() { out.push(.Observe(reply)) }
+    }
+    fn step(_m: Self,s: Attempt,a: Change) -> Option<Attempt> {
+        let next = s
+        match a {
+            .Phase(p) => next.phase = p
+            .Operation(o) => next.op = o
+            .Wire(w) => next.wire = w
+            .Observe(r) => next.reply = r
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: Attempt,mut errors: Vec<verify.FailureId>) {
+        if !admission(s) || observed_reply(s) != expected_reply(s) {
+            errors.push(verify.FailureId.invariant("PostgresProtocol",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: PostgreSQL admits only legal requests and distinguishes confirmed abort from lost commit" {
+    let spec = verify.spec<Protocol,Attempt,Change>(Protocol {})
+    let run = spec.try_explore(.{ name:"PostgresProtocol",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 1500 && run.space.generated_edges() == 43500
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum IdentityCase { Match, WrongPeer, Trust, Login, Role, Database, ClientIp, ServerIp, Missing, Extra }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct Startup {
+    priv client: i32 = 170012
+    priv server: i32 = 170012
+    priv identity: IdentityCase = .Match
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum StartupEdit { Client(i32), Server(i32), Report(IdentityCase) }
+
+priv fn identity_rows(k: IdentityCase) -> Vec<Vec<str>> {
+    let row: Vec<str> = ["peer:agent","openmsp","openmsp","qualification","true","true"]
+    match k {
+        .Match => {}
+        .WrongPeer => row[0] = "peer:other"
+        .Trust => row[0] = "trust:agent"
+        .Login => row[1] = "other"
+        .Role => row[2] = "other"
+        .Database => row[3] = "other"
+        .ClientIp => row[4] = "false"
+        .ServerIp => row[5] = "false"
+        .Missing => return []
+        .Extra => return [row.clone(),move row]
+    }
+    [move row]
+}
+
+@derive(Copy)
+priv struct StartupModel {}
+
+impl verify.Named<StartupEdit> for StartupModel {
+    fn action_name(_m: Self,a: StartupEdit) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Startup,StartupEdit> for StartupModel {
+    fn init(_m: Self,mut out: Vec<Startup>) { out.push(Startup {}) }
+    fn actions(_m: Self,_s: Startup,mut out: Vec<StartupEdit>) {
+        for version in [0i32,169999,170012,180007,190000] {
+            out.push(.Client(version))
+            out.push(.Server(version))
+        }
+        for k in IdentityCase.values() { out.push(.Report(k)) }
+    }
+    fn step(_m: Self,s: Startup,a: StartupEdit) -> Option<Startup> {
+        let next = s
+        match a {
+            .Client(v) => next.client = v
+            .Server(v) => next.server = v
+            .Report(k) => next.identity = k
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: Startup,mut errors: Vec<verify.FailureId>) {
+        let legal = s.client == s.server && (s.server == 170012 || s.server == 180007)
+        let row = same_peer(identity_rows(s.identity),"agent")
+        if matching_versions(s.client,s.server) != legal || row != (s.identity == .Match) {
+            errors.push(verify.FailureId.invariant("PostgresIdentity",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only the expected local peer and a qualifying version pair can pass startup" {
+    let spec = verify.spec<StartupModel,Startup,StartupEdit>(StartupModel {})
+    let run = spec.try_explore(.{name:"PostgresIdentity",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 250 && run.space.generated_edges() == 5000
+}

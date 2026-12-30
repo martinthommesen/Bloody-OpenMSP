@@ -6,7 +6,7 @@ Put Git on `PATH` so the contributor tests can create temporary checkouts. Check
 
 | Host | Prerequisites | Install Blood 0.0.23 |
 | --- | --- | --- |
-| Linux x86-64 | x86-64-v3 CPU, glibc 2.27+, Clang 16+ and OpenSSL development headers | [Private Linux setup](toolchain.md) |
+| Linux x86-64 | x86-64-v3 CPU, glibc 2.27+, Clang 16+, OpenSSL development headers and libpq 17 or 18 development files | [Private Linux setup](toolchain.md) |
 | [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md) on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
 | Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
@@ -137,7 +137,7 @@ Keep the paths from a successful setup if you plan to open another terminal. Use
 
 | Host | Record after setup | In the new shell |
 | --- | --- | --- |
-| Linux | `$tools` | Set `tools` to that directory and run `export PATH="$tools:$PATH"`. |
+| Linux | `$tools` and the directory containing `pg_config` | Set `tools` to the Blood directory and run `export PATH="$tools:$PATH"`. If you use private libpq development files, put the trusted `pg_config` directory back on `PATH`. Repeat the [libpq checks](toolchain.md#install-in-a-private-directory) to set `LIBRARY_PATH` for the linker. |
 | macOS | `$root` | Set `root` to that directory. Run `ssl=$(brew --prefix openssl@3)`, then `export PATH="$root/tools:$ssl/bin:$PATH"` and `export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"`. |
 | Windows | `$tools`, `$ssl` and `$lib` | Open x64 Developer PowerShell 7.4+ and set the three variables to those paths. Run `$env:PATH = "$tools\bin;$ssl\bin;$env:PATH"` and `$env:LIB = "$lib;$env:LIB"`. |
 
@@ -181,6 +181,8 @@ A successful run prints the native state results, the full suite results and the
 See [editor setup and debugging](editors.md) for optional VS Code tasks, language support and caller lookup.
 
 The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
+
+The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable. The demo, CLI, listener and workers still use the local encrypted store.
 
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
 

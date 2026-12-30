@@ -1,5 +1,5 @@
-# Use only the seven files from stage_native and the pinned Ubuntu time-zone
-# package in the build context. BuildKit mounts them for this step alone.
+# BuildKit mounts the staged release and the pinned Ubuntu packages only
+# during installation. Pass dpkg exactly the files whose hashes we checked.
 FROM docker.io/library/ubuntu@sha256:59ece4bf6b7ecc5850550e13c2703fd252715fa4b0108bddb402651f68274c4c
 
 ARG MANIFEST_SHA256
@@ -8,8 +8,11 @@ RUN --network=none --mount=type=bind,target=/inputs \
     test "${#MANIFEST_SHA256}" -eq 64 && \
     printf '%s  SHA256SUMS\n' "$MANIFEST_SHA256" | sha256sum --check --strict - && \
     sha256sum --check --strict SHA256SUMS && \
-    echo '4310a039863c3dbc4924c4c9521abe7810f8b73b41c166ff421fa09b4c123afa  tzdata_2026f-0ubuntu0.26.04.1_all.deb' | sha256sum --check --strict - && \
-    DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC dpkg --install tzdata_2026f-0ubuntu0.26.04.1_all.deb && \
+    echo '5c8fb35ef5ce95292deba4698080f8cc848ec29f4fd691b5852b0afabdd0f022  ubuntu-amd64.sha256' | sha256sum --check --strict - && \
+    sha256sum --check --strict ubuntu-amd64.sha256 && \
+    set -- && \
+    while read -r digest package; do set -- "$@" "$package"; done < ubuntu-amd64.sha256 && \
+    DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC dpkg --install "$@" && \
     install -d -m 0755 /opt/openmsp && \
     install -m 0555 openmsp /opt/openmsp/ && \
     install -m 0444 LICENSE package.blood package.lock INSTALL.md RELEASE.json SHA256SUMS /opt/openmsp/
