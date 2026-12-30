@@ -39,13 +39,14 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 
 Use a separate private shell as an unprivileged user on Linux x86-64. Keep the active installation and its credentials out of the trial. Use a private, inactive PostgreSQL target and exclude other writers from both stores. A successful trial does not authorize cutover.
 
-For these commands, `OPENMSP_DB` selects a frozen copy of a synthetic v25 SQLite store. The linked procedures prompt privately for the synthetic store's original key and set `OPENMSP_SECRET` for each invocation. Pass the [independently retained snapshot ID](store-recovery.md#record-a-checkpoint) with `--expect`. With `--synthetic` you confirm that the copy contains only test data. The CLI cannot verify that claim.
+Set `OPENMSP_DB` to a frozen copy of a synthetic v25 SQLite store for staging, comparison and alarm preparation. The separate `checked-alarm --read` step reads only PostgreSQL and needs no SQLite file. The linked procedures prompt privately for the synthetic store's original key and set `OPENMSP_SECRET` for each invocation. Pass the [independently retained snapshot ID](store-recovery.md#record-a-checkpoint) with `--expect` for `stage-records`, `stage-stream` and `verify-stage`. Both `checked-alarm` modes take the snapshot ID on private standard input. With `--synthetic` you confirm that the copy contains only test data. The CLI cannot verify that claim.
 
 | Command | Procedure |
 | --- | --- |
 | `stage-records` | [Import all scopes in one transaction](verification/stage-cli.md). A retry can populate an empty target. |
 | `stage-stream` | [Commit one scope at a time](verification/stage-stream.md). Keep the latest intact receipt so you can resume. |
 | `verify-stage` | [Compare an existing completed transfer](verification/verify-stage.md) with the frozen copy in a read-only transaction. |
+| `checked-alarm` | [Prepare a receipt and read one alarm](verification/checked-alarm-cli.md) on a frozen target after withdrawing write access. Keep the original receipt private. |
 
 ## Select a database
 
@@ -62,7 +63,7 @@ For an [offline blueprint preview](blueprint-releases.md), local `call ValidateB
 | Setting | Used by | Contract |
 | --- | --- | --- |
 | Port argument | `demo`, `serve` | 1–65,535. Defaults to 3000 on `127.0.0.1`. Open the printed origin for browser forms. Both commands print `http://127.0.0.1` on port 80. Every other port stays explicit, including `:3000`. A different hostname, scheme or port fails the origin check. |
-| `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway`, `stage-records`, `stage-stream`, `verify-stage` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. For [transfer commands](#qualify-a-postgresql-transfer), select only the frozen synthetic copy. |
+| `OPENMSP_DB` | `init-store`, `status`, `call`, `verify-store`, `serve`, `gateway`, `worker`, `metrics`, `metrics-gateway`, `stage-records`, `stage-stream`, `verify-stage`, `checked-alarm` with `--prepare` | [Absolute SQLite filename](#select-a-database) required for persistent use. No default. For [transfer commands](#qualify-a-postgresql-transfer), select only the frozen synthetic copy. |
 | `OPENMSP_SECRET` | All local database processes | Required. Use `generate-key` for a new store. An existing store or its copy requires the original key. Losing that key makes the encrypted store unreadable. |
 | `OPENMSP_RUNTIME_PROFILE`, `OPENMSP_RUNTIME_TOKEN` | `serve`, `gateway` | Optional [HTTP process metrics](runtime-metrics.md). Configure both to turn on a separate, authenticated metrics listener. |
 | `OPENMSP_KEYS` | `serve`, `gateway` | Required nonempty JSON object mapping each access key to one principal. Restart to change bindings. |

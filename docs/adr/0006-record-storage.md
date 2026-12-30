@@ -62,6 +62,8 @@ The [comparison budget](../verification/verify-stage-protocol.md) allows 65,535 
 
 Keep the application role subject to row security. It can verify every expected owner but cannot establish the absence of an unrelated tenant. An atomic retry can install an empty target. For a restore, [compare the existing target read-only](../verification/verify-stage.md) and require the same transfer fingerprint and scope count as before the backup. The [database owner checks both values](../verification/stage-owner.md) while both stores remain offline to writers. This catches an unrelated transfer of the same size without granting the application a way to enumerate all tenants.
 
+After verifying the owner inventory and withdrawing mutation grants, [prepare a receipt for one alarm](../verification/checked-alarm-cli.md). A fresh read checks the frozen transfer, current authority and selected records without opening v25. Keep the target inactive. The receipt covers one request and its original checkpoints. Another writer or an uncertain outcome requires a new reconciliation.
+
 ## Conditions for cutover
 
 A whole-partition transaction is straightforward to restore and audit, but opening one alarm can require decoding unrelated records. The record path trades that work for more index entries, separate lookups and another database process. Measure the cost of both paths with the same data, authorization, durability and retry mix.

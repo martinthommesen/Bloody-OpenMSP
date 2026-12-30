@@ -78,7 +78,7 @@ test "$alarm_recheck" = "$alarm_comparison"
 check_stage_owner
 ```
 
-Require three executed and passing tests with no skip, refusal or cached verdict and **one** `PostgreSQL frozen alarm verified.` line. Enter the original count and fingerprint at the owner prompts. Require the same owner results and commit. A timeout, changed receipt, missing marker or unknown outcome leaves the trial unconfirmed. Preserve both stores for investigation. Unset `alarm_key` and [stop the private cluster](stage-lab.md#stop-the-cluster). Never resume an old installation on the strength of this exercise.
+Require three executed and passing tests with no skip, refusal or cached verdict and **one** `PostgreSQL frozen alarm verified.` line. Enter the original count and fingerprint at the owner prompts. Require the same owner results and commit. A timeout, changed receipt, missing marker or unknown outcome leaves the trial unconfirmed. Preserve both stores for investigation. After a successful trial, continue in this shell to [repeat the alarm read from the CLI](checked-alarm-cli.md). If you finish here, unset `alarm_key` and [stop the private cluster](stage-lab.md#stop-the-cluster). Never resume an old installation on the strength of this exercise.
 
 ## What the read checks
 
