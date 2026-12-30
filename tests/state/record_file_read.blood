@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordFileReadModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FileReadState { Public, Company, Private, Pending, Hidden, Removed }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FileReadRequest { Grant, Original, LastSecond, Expired }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct FileReadCase {
+    priv file: FileReadState = .Public
+    priv viewer: FileViewer = .Uploader
+    priv request: FileReadRequest = .Grant
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FileReadStep { Select(FileReadState), ReadAs(FileViewer), Request(FileReadRequest) }
+
+priv fn expected_file_status(s: FileReadCase) -> u64 {
+    if s.viewer == .OtherTenant { return 403 }
+    let staff = s.viewer is .Provider | .Uploader | .NewRole
+    if s.file == .Removed || s.viewer == .Stranger || (s.file == .Hidden && !staff) { return 404 }
+    if (s.file == .Private && !staff) || (s.file == .Company && s.viewer == .Requester) { return 403 }
+    if s.file == .Pending && !(s.viewer is .Uploader | .NewRole) { return 404 }
+    if s.request == .Expired || (s.request == .Original && s.viewer != .Uploader) { return 403 }
+    if s.file == .Pending { return 409 }
+    200
+}
+
+priv fn record_file_read_matches(s: FileReadCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let work = audit_incident(1)
+    work.set("requester_pseudonym_id",file_reader(.Requester).actor)
+    let _ = commit_test(mut t,.CreateWorkItem,work)?
+    let upload = log_declaration()
+    if s.file == .Company { upload.set("visibility","TENANT_INTERNAL") }
+    if s.file == .Private { upload.set("visibility","MSP_INTERNAL") }
+    let file = if s.file == .Pending {
+        let intent = commit_test(mut t,.CreateAttachmentUploadUrl,upload)?
+        let put = file_request(intent.require("presigned_put_url")?)?
+        put.set("data","YWJj")
+        let _ = commit_test(mut t,.PutAttachment,put)?
+        intent.only("attachment_id")
+    } else {
+        upload.set("data","YWJj")
+        commit_test(mut t,.UploadAttachment,upload)?.only("attachment_id")
+    }
+    let declaration = t.get("attachment",file.require("attachment_id")?)?
+    if s.file == .Hidden {
+        let change = field("work_item_id","INC-1")
+        change.number("expected_version",1)
+        change.set("visibility","MSP_INTERNAL")
+        let _ = commit_test(mut t,.UpdateWorkItem,change)?
+    }
+    if s.file == .Removed { let _ = commit_test(mut t,.DeleteAttachment,file)? }
+
+    // Supply a correctly bound signature even for a hidden or pending file
+    // to test the independent live guards. A caller cannot mint these links.
+    if s.request != .Original { t.who = file_reader(s.viewer) }
+    let q = if s.request == .Grant { file } else {
+        file_request(link_until(t,declaration,"GET",t.now+300))?
+    }
+    q.set("tenant_id",t.tenant)
+    t.who = file_reader(s.viewer)
+    if s.request == .LastSecond { t.now += 299 }
+    if s.request == .Expired { t.now += 300 }
+    let op = if s.request == .Grant { Operation.CreateAttachmentDownloadUrl } else { Operation.ReadAttachment }
+    let status = expected_file_status(s)
+    file_read_agrees(t,op,q,status,status == 200 && op == .ReadAttachment)?
+}
+
+impl verify.Named<FileReadStep> for RecordFileReadModel {
+    fn action_name(_m: Self,a: FileReadStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<FileReadCase,FileReadStep> for RecordFileReadModel {
+    fn init(_m: Self,mut out: Vec<FileReadCase>) { out.push(FileReadCase {}) }
+    fn actions(_m: Self,_s: FileReadCase,mut out: Vec<FileReadStep>) {
+        for file in FileReadState.values() { out.push(.Select(file)) }
+        for viewer in FileViewer.values() { out.push(.ReadAs(viewer)) }
+        for request in FileReadRequest.values() { out.push(.Request(request)) }
+    }
+    fn step(_m: Self,s: FileReadCase,a: FileReadStep) -> Option<FileReadCase> {
+        let next = s
+        match a {
+            .Select(file) => next.file = file
+            .ReadAs(viewer) => next.viewer = viewer
+            .Request(request) => next.request = request
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: FileReadCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_file_read_matches(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordFileRead",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: ticket file access and the selected body agree with the complete command on every read" {
+    let spec = verify.spec<RecordFileReadModel,FileReadCase,FileReadStep>(RecordFileReadModel {})
+    let run = spec.try_explore(.{ name:"RecordFileRead",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 168 && run.space.generated_edges() == 2856
+}
