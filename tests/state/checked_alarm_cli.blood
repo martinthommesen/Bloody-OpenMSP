@@ -1,0 +1,129 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmCliCase {
+    Empty, Ordinary, Live, Tcp, Method, ExtraArg,
+    MissingReceipt, UnexpectedReceipt, MissingLf, ExtraLine, WrongPin, BadPin,
+    Wildcard, LongSlug, PaddedAlarm, UppercaseAlarm,
+    Prepared, Read, OtherSource, WrongResult, OtherCompany, OtherAlarm, NoPosition,
+    PrivateFailure, CommitUnknown, ReceiptOutputFull, ReplyOutputFull
+}
+
+priv struct AlarmCliModel {
+    priv reply: Doc
+    priv id: str
+}
+
+// Start with a real local GetAlarm reply. Only the PostgreSQL outcome
+// is substituted when checking what this caller is allowed to print.
+priv fn alarm_cli_model() -> AlarmCliModel fails { Fault } {
+    let t = trial_tx()
+    t.who = alarm_trial_owner()
+    if t.who.role != .Owner || t.who.actor != "local" || t.who.tenant != "*" { fail denied() }
+    let input = disk_issue("sid:array","disk-a")
+    input.set("tenant_id","acme")
+    let alarm = commit_test(mut t,.IngestAlarm,input)?.child("alarm")
+    let id = alarm.require("id")?
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let q = field("tenant_id","acme")
+    q.set("alarm_id",id)
+    let reply = commit_test(mut t,.GetAlarm,q)?
+    if std.json.encode(t.data) != before || std.json.encode(t.directory) != directory { fail conflict("read changed state") }
+    AlarmCliModel { reply,id }
+}
+
+priv fn alarm_cli_case(m: AlarmCliModel,c: AlarmCliCase) -> bool {
+    let prepare = c is .Prepared | .OtherSource | .UnexpectedReceipt | .ReceiptOutputFull
+    let args = alarm_trial_args(if prepare { "--prepare" } else { "--read" })
+    match c {
+        .Empty => args.truncate(0)
+        .Ordinary => args[0] = "call"
+        .Live => args[1] = "--live"
+        .Tcp => args[2] = "localhost"
+        .Method => args[5] = "AcknowledgeAlarm"
+        .ExtraArg => args.push("--owner")
+        _ => {}
+    }
+    let requested = !(c is .Empty | .Ordinary)
+    if checked_alarm_requested(args) != requested { return false }
+    let target = checked_alarm_target(args)
+    if c is .Empty | .Ordinary | .Live | .Tcp | .Method | .ExtraArg { return target.is_none() }
+    let (_,mode) = target ?? return false
+    let pin = alarm_cli_pin()
+    let lines: Vec<str> = [pin.comparison.snapshot_id.clone(),"acme",m.id.clone()]
+    if (!prepare && c != .MissingReceipt) || c == .UnexpectedReceipt { lines.push(std.json.encode(pin)) }
+    match c {
+        .WrongPin => lines[0] = digest("other")
+        .BadPin => lines[0] = std.text.repeat("A",64)
+        .Wildcard => lines[1] = "*"
+        .LongSlug => lines[1] = std.text.repeat("a",65)
+        .PaddedAlarm => lines[2] = " ${m.id}"
+        .UppercaseAlarm => lines[2] = std.text.upper(m.id)
+        .ExtraLine => lines.push("SELECT 1")
+        _ => {}
+    }
+    if c != .MissingLf { lines.push("") }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(std.text.join(lines,"\n"))
+        let parsed = checked_alarm_frame(mode)
+        if c is .MissingReceipt | .UnexpectedReceipt | .MissingLf | .ExtraLine | .WrongPin | .BadPin |
+            .Wildcard | .LongSlug | .PaddedAlarm | .UppercaseAlarm {
+            return parsed.is_none() && std.sys.Stdio.Capture.stdout_bytes().is_empty()
+        }
+        let trial = parsed ?? return false
+        if trial.request.tenant_id != "acme" || trial.request.alarm_id != m.id { return false }
+        match trial.intent {
+            .Prepare(source) => { if !prepare || source != pin.comparison.snapshot_id { return false } }
+            .Read(evidence) => { if prepare || evidence != pin { return false } }
+        }
+        let reply = m.reply.clone()
+        if c is .OtherCompany | .OtherAlarm {
+            let row = reply.child("alarm")
+            if c == .OtherCompany { row.set("tenant_id","west") }
+            else { row.set("id",fixture().id("other")) }
+            reply.put("alarm",row)
+        }
+        if c == .NoPosition { reply.remove("consistency") }
+        if c == .OtherSource { pin.comparison.snapshot_id = digest("other") }
+        let outcome: Result<AlarmTrialResult,Fault> = match c {
+            .Prepared | .OtherSource | .WrongResult | .ReceiptOutputFull => .Ok(.Prepared(pin.clone()))
+            .PrivateFailure => .Err(conflict("private alarm details"))
+            .CommitUnknown => .Err(record_problem(.Uncertain))
+            _ => .Ok(.Read(move reply))
+        }
+        if c is .ReceiptOutputFull | .ReplyOutputFull {
+            provide { std.sys.Stdio.Full } { return report_alarm_trial(trial,outcome) == 1 }
+        }
+        let status = report_alarm_trial(trial,outcome)
+        let out = std.sys.Stdio.Capture.stdout_text() ?? return false
+        let err = std.sys.Stdio.Capture.stderr_text() ?? return false
+        if c is .Prepared | .Read {
+            let expected = if prepare { std.json.encode(pin) } else { std.json.encode(m.reply) }
+            return status == 0 && err.is_empty() && out == "$expected\n"
+        }
+        status == 1 && out.is_empty() && err == "Frozen alarm check could not be confirmed. Keep both stores isolated.\n"
+    }
+}
+
+impl verify.Named<AlarmCliCase> for AlarmCliModel {
+    fn action_name(_m: Self,a: AlarmCliCase) -> str { std.text.show(a) }
+}
+
+impl verify.Model<AlarmCliCase,AlarmCliCase> for AlarmCliModel {
+    fn init(_m: Self,mut out: Vec<AlarmCliCase>) { out.push(.Empty) }
+    fn actions(_m: Self,_s: AlarmCliCase,mut out: Vec<AlarmCliCase>) {
+        for next in AlarmCliCase.values() { out.push(next) }
+    }
+    fn step(_m: Self,_s: AlarmCliCase,a: AlarmCliCase) -> Option<AlarmCliCase> { .Some(a) }
+    fn check(m: Self,s: AlarmCliCase,mut errors: Vec<verify.FailureId>) {
+        if !alarm_cli_case(m,s) { errors.push(verify.FailureId.invariant("CheckedAlarmCli",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only the selected confirmed alarm or receipt reaches private stdout" {
+    let spec = verify.spec<AlarmCliModel,AlarmCliCase,AlarmCliCase>(alarm_cli_model()?)
+    let run = spec.try_explore(.{ name:"CheckedAlarmCli",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 27 && run.space.generated_edges() == 729
+}
