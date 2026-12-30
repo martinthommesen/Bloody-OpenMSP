@@ -23,11 +23,32 @@ priv fn exercise_return(stores: AlarmSessions,source: StoreInspection,advanced: 
     compare_return(stores,source,frozen,stale,first)?
 
     // A late decision can leave both the transfer and the audit head intact.
-    // Reopen the untouched copy and require refusal before any command uses it.
+    // Keep the first copy untouched. Check its pin after each outcome.
     let late = claim.clone()
     late.number("expected_version",2)
     late.set("idempotency_key","after-late")
-    let unchanged = run_record_command(stores.config,secret,actor,.AcknowledgeAlarm,late)?
+    let witness = prepare_late_return(stores,source,frozen,actor,late,stale,first)?
+    rollback_late_return(stores,witness,actor,late)?
+    assert observe_late_return(stores,witness,actor,late)? is .PriorImage
+    assert resume_target(stores,source,5,3)? == frozen
+    assert inspect_store(stale,secret,first.snapshot_id)? == first
+
+    // Only the harness sees the confirmed reply. The fresh reader must
+    // recover it from the committed receipt without issuing another write.
+    let committed = run_record_command(stores.config,secret,actor,.AcknowledgeAlarm,late)?
+    let retained = resume_target(stores,source,5,4)?
+    let .Saved(unchanged) = observe_late_return(stores,witness,actor,late)? else { fail conflict("late reply missing") }
+    assert unchanged.ordered() == committed.ordered()
+    let changed = late.clone()
+    changed.toggle("acknowledged",false)
+    let blocked = try {
+        let _ = observe_late_return(stores,witness,actor,changed)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == "different late request" => true
+        _ => ?
+    }
+    assert blocked
     let expected = accepted.clone()
     expected.remove("audit_seal")
     assert !unchanged.has("audit_seal") && unchanged.ordered() == expected.ordered()
@@ -35,6 +56,7 @@ priv fn exercise_return(stores: AlarmSessions,source: StoreInspection,advanced: 
     replies.push(move unchanged)
     assert inspect_store(stale,secret,first.snapshot_id)? == first
     let latest = return_inventory(stores,source,frozen,actor,requests,replies)?
+    assert latest == retained
     assert latest.acme_sequence == frozen.acme_sequence && latest.acme_replies == frozen.acme_replies+1
     let refused = try accept_return_generation(source,frozen,latest)
     assert refused is .Err(e) && e.status == 409 && e.code == "aborted" &&
@@ -51,4 +73,74 @@ priv fn exercise_return(stores: AlarmSessions,source: StoreInspection,advanced: 
     let final_target = resume_target(stores,source,5,4)?
     accept_return_generation(source,latest,final_target)?
     final_target
+}
+
+// return_snapshot starts one serializable read-only transaction and
+// verifies the original transfer. Do not guess the write generation.
+priv fn late_sample(mut db: openmsp.postgres.Session,s: Server,source: StoreInspection,frozen: ResumeTarget,
+    actor: Principal,q: Doc) -> LateSample
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    if record_command_scope(actor,.AcknowledgeAlarm,q)? != "acme" { fail denied() }
+    let _ = return_snapshot(mut db,s,source,frozen)?
+    selected_company(mut db,s.secret,"acme")?
+    let position = record_position(mut db,s.secret,"acme",false)?
+    if position.generation != 3 && position.generation != 4 { fail conflict("unexpected return generation") }
+    let inventory = resume_inventory(mut db,s.secret,source.snapshot_id,5,position.generation)?
+    let directory = restore_record_partition(mut db,s.secret,"_provider")?
+    let data = restore_record_partition(mut db,s.secret,"acme")?
+    let current = Tx { tenant:"acme",who:actor.clone(),op:.AcknowledgeAlarm,secret:s.secret.clone(),now:wall_seconds(),directory,data }
+    LateSample { inventory,position,current }
+}
+
+priv fn prepare_late_return(stores: AlarmSessions,source: StoreInspection,frozen: ResumeTarget,actor: Principal,
+    q: Doc,path: str,copy: StoreInspection) -> LateWitness
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = stores.local
+    return_location(s.path,path,3)?
+    let candidate = open_verified_source(path,s.secret,copy.snapshot_id)?
+    defer close_verified_source(move candidate)
+    if candidate.report != copy { fail conflict("changed return candidate") }
+    let fork = Tx { tenant:"acme",who:actor.clone(),op:.AcknowledgeAlarm,secret:s.secret.clone(),now:wall_seconds() }
+    loop {
+        let .Some(item) = next_source_partition(mut candidate)? else { break }
+        let SourcePartition { owner,data,.. } = move item
+        if owner == "acme" { fork.data = move data }
+        else if owner == "_provider" { fork.directory = move data }
+    }
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    let before = late_sample(mut db,s,source,frozen,actor,q)?
+    accept_return_generation(source,frozen,before.inventory)?
+    let witness = predict_late(source,before,move fork,q)?
+    openmsp.postgres.commit(mut db)?
+    witness
+}
+
+// Prove that both the reply and the new checkpoint reached the database.
+// Closing this open transaction rolls both back before the next observation.
+priv fn rollback_late_return(stores: AlarmSessions,w: LateWitness,actor: Principal,q: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    let secret = stores.local.secret
+    let _ = process_record_command(mut db,secret,"acme",actor,.AcknowledgeAlarm,q)?
+    let position = record_position(mut db,secret,"acme",false)?
+    assert std.json.encode(position) == std.json.encode(next_generation(w.position,0,1)?)
+    assert transfer_content(restore_record_partition(mut db,secret,"acme")?) == w.saved
+}
+
+priv fn observe_late_return(stores: AlarmSessions,w: LateWitness,actor: Principal,q: Doc) -> LateObservation
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    let sample = late_sample(mut db,stores.local,w.source,w.frozen,actor,q)?
+    let observed = decide_late(w,sample,q)?
+    let outcome = try openmsp.postgres.commit(mut db)
+    confirm_late(move observed,outcome)?
 }

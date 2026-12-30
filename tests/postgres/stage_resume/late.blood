@@ -1,0 +1,201 @@
+namespace openmsp
+
+priv struct LateSample {
+    priv inventory: ResumeTarget
+    priv position: RecordPosition
+    priv current: Tx
+}
+
+priv struct LateWitness {
+    priv source: StoreInspection
+    priv frozen: ResumeTarget
+    priv position: RecordPosition
+    priv identity: RequestIdentity
+    priv prior: str
+    priv saved: str
+}
+
+priv enum LateObservation { PriorImage, Saved(Doc) }
+
+// Execute only on the isolated copy. Repacked v25 receipt pages can have
+// a different order, so append the predicted receipt to the SQL order.
+priv fn predict_late(source: StoreInspection,before: LateSample,move fork: Tx,q: Doc) -> LateWitness fails { Fault } {
+    let frozen = before.inventory
+    accept_return_generation(source,frozen,frozen)?
+    let p = before.position
+    let expected = alarm_ack(q.require("alarm_id")?,2,true)
+    expected.set("tenant_id","acme")
+    expected.set("idempotency_key","after-late")
+    if fork.op != .AcknowledgeAlarm || fork.who.tenant != "acme" || fork.who.actor != "night-watch" ||
+        fork.who.role != .Operator || q.ordered() != expected.ordered() ||
+        p.generation != 3 || p.receipts != 3 || p.receipts != fork.data.receipts.len() || frozen.acme_generation != p.generation ||
+        frozen.acme_sequence != p.sequence || frozen.acme_replies != p.receipts ||
+        !same_alarm_partition(fork.data,before.current.data,false) ||
+        !same_alarm_partition(fork.directory,before.current.directory,false) {
+        fail conflict("expected the verified third generation")
+    }
+    let plan = authorize_command(fork,q)?
+    let identity = plan.retry.clone() ?? fail conflict("expected a late retry key")
+    if checked_receipt(fork,identity)?.is_some() { fail conflict("late reply already present") }
+    let answer = execute_authorized(mut fork,q,move plan)?
+    let receipt = fork.data.receipts.get(identity.key) ?? fail conflict("missing predicted reply")
+    let predicted = before.current.data.clone()
+    predicted.receipts.insert(identity.key.clone(),receipt)
+    if answer.has("audit_seal") || !same_alarm_partition(predicted,fork.data,false) {
+        fail conflict("expected only a late reply")
+    }
+    LateWitness { source:source.clone(),frozen:frozen.clone(),position:p.clone(),identity,
+        prior:transfer_content(before.current.data),saved:transfer_content(predicted) }
+}
+
+// A normal retry can fill in a missing receipt. Read the authenticated
+// result under current authority without entering the mutation handler.
+priv fn decide_late(w: LateWitness,sample: LateSample,q: Doc) -> LateObservation fails { Fault } {
+    let t = sample.current
+    let plan = authorize_command(t,q)?
+    let .Some(identity) = plan.retry else { fail conflict("missing late retry key") }
+    if !std.crypto.ct_eq(identity.key,w.identity.key) || !std.crypto.ct_eq(identity.fingerprint,w.identity.fingerprint) {
+        fail conflict("different late request")
+    }
+    accept_return_generation(w.source,w.frozen,w.frozen)?
+    let saved = checked_receipt(t,identity)?
+    let target = w.frozen.clone()
+    let position = w.position.clone()
+    let content = w.prior.clone()
+    if saved.is_some() {
+        position = next_generation(w.position,0,1)?
+        target.acme_generation = position.generation
+        target.acme_replies = position.receipts
+        if sample.inventory.contents.len() != 5 || sample.inventory.contents[3] == target.contents[3] {
+            fail conflict("missing late receipt evidence")
+        }
+        target.contents[3] = sample.inventory.contents[3].clone()
+        content = w.saved.clone()
+    }
+    accept_return_generation(w.source,target,sample.inventory)?
+    if std.json.encode(position) != std.json.encode(sample.position) || transfer_content(t.data) != content {
+        fail conflict("unexpected late effects")
+    }
+    let .Some(receipt) = saved else { return .PriorImage }
+    .Saved(replay_result(t,q,receipt.result)?)
+}
+
+priv fn confirm_late(move observation: LateObservation,read: Result<(),openmsp.postgres.Error>)
+    -> LateObservation fails { Fault } {
+    if read is .Err(e) { fail record_problem(e) }
+    move observation
+}
+
+priv fn late_return_trial() -> (Tx,Doc) fails { Fault } {
+    let t = trial_tx()
+    let alarm = commit_test(mut t,.IngestAlarm,disk_issue("sid:array","drive"))?.child("alarm")
+    let hub = alarm_subscription()
+    hub.set("idempotency_key","before-install")
+    let _ = commit_test(mut t,.RegisterHubSubscription,hub)?
+    t.who = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
+    let idle = alarm_ack(alarm.require("id")?,1,false)
+    idle.set("tenant_id","acme")
+    idle.set("idempotency_key","after-install")
+    let _ = commit_test(mut t,.AcknowledgeAlarm,idle)?
+    let claim = idle.clone()
+    claim.toggle("acknowledged",true)
+    claim.set("idempotency_key","after-claim")
+    let _ = commit_test(mut t,.AcknowledgeAlarm,claim)?
+    claim.number("expected_version",2)
+    claim.set("idempotency_key","after-late")
+    (t,claim)
+}
+
+priv struct LateFixture {
+    priv q: Doc
+    priv before: LateSample
+    priv saved: LateSample
+    priv witness: LateWitness
+    priv answer: Doc
+}
+
+priv fn rotate_late_receipts(mut data: Partition) fails { Fault } {
+    let keys = data.receipts.keys()
+    if keys.len() < 2 { fail conflict("missing prior keys") }
+    let first = data.receipts.shift_remove(keys[0]) ?? fail conflict("missing prior key")
+    data.receipts.insert(keys[0].clone(),first)
+}
+
+// Use real alarm commands for both outcomes and the existing five-scope
+// fixture for the authenticated inventory that a database would supply.
+priv fn late_fixture() -> LateFixture fails { Fault } {
+    let (t,q) = late_return_trial()?
+    let position = worker_checkpoint(t)?
+    position.generation = 3
+    let m = return_generation_fixture()?
+    let inventory = m.targets.get(2) ?? fail conflict("missing third generation")
+    inventory.acme_sequence = position.sequence
+    let fork = t.clone()
+    rotate_late_receipts(mut fork.data)?
+    let before = LateSample { inventory,position,current:t }
+    let witness = predict_late(m.source,before,move fork,q)?
+    let saved = before.clone()
+    let answer = execute(mut saved.current,q)?
+    saved.position = next_generation(before.position,0,1)?
+    saved.inventory.acme_generation = 4
+    saved.inventory.acme_replies = 4
+    saved.inventory.contents[3] = digest("late receipt")
+    LateFixture { q,before,saved,witness,answer }
+}
+
+test "observing the late alarm must not create the evidence of a missing commit" {
+    let m = late_fixture()?
+    let key = m.witness.identity.key
+    let copy = m.before.current.clone()
+    let expected = commit_test(mut copy,.GetAlarm,m.q.only("tenant_id alarm_id"))?
+    assert m.answer.ordered() == expected.ordered() && m.saved.current.head() == m.before.current.head()
+    // An ordinary retry returned the same answer but also saved the key.
+    assert m.saved.current.data.receipts.len() == 4 && m.saved.current.data.receipts.contains(key)
+    let before = std.json.encode(m.before.current.data)
+    let after = std.json.encode(m.saved.current.data)
+    for _ in 0..2 {
+        assert decide_late(m.witness,m.before,m.q)? is .PriorImage
+        let .Saved(reply) = decide_late(m.witness,m.saved,m.q)? else { fail conflict("expected a saved reply") }
+        assert reply.ordered() == expected.ordered() && !reply.has("audit_seal")
+    }
+    assert m.before.current.data.receipts.len() == 3 && !m.before.current.data.receipts.contains(key)
+    assert std.json.encode(m.before.current.data) == before && std.json.encode(m.saved.current.data) == after
+}
+
+test "late observations reject another principal, a missing receipt and altered input" {
+    let m = late_fixture()?
+    for sample in [m.before.clone(),m.saved.clone()] {
+        let actor = sample.clone()
+        for (role,tenant,name,status,reason) in [
+            (Role.Operator,"acme","day-watch",409u64,"different late request"),
+            (Role.Admin,"acme","night-watch",409,"different late request"),
+            (Role.Requester,"acme","night-watch",403,"access denied"),
+            (Role.Operator,"west","night-watch",403,"access denied")
+        ] {
+            actor.current.who = Principal { tenant:tenant.clone(),actor:name.clone(),role }
+            let result = try decide_late(m.witness,actor,m.q)
+            assert result is .Err(e) && e.status == status && e.message == reason
+        }
+        let q = m.q.clone()
+        q.remove("idempotency_key")
+        let unkeyed = try decide_late(m.witness,sample,q)
+        assert unkeyed is .Err(e) && e.status == 409 && e.message == "missing late retry key"
+    }
+    let missing = m.saved.clone()
+    let _ = missing.current.data.receipts.shift_remove(m.witness.identity.key) ?? fail conflict("expected a saved receipt")
+    let gap = try decide_late(m.witness,missing,m.q)
+    assert gap is .Err(e) && e.status == 409
+    let receipt = m.saved.current.data.receipts.get(m.witness.identity.key) ?? fail conflict("expected a saved receipt")
+    verify.property(.{ name:"LateReceipt",seed:38801,trials:32 }) { mut tape =>
+        let altered = m.saved.clone()
+        let key = m.witness.identity.key
+        let r = receipt.clone()
+        let substitute = digest("changed ${tape.pick(100000)}")
+        if tape.pick(2) == 0 { r.fingerprint = substitute }
+        else { r.result.set("unexpected",substitute) }
+        altered.current.data.receipts.insert(key.clone(),r)
+        let prior = transfer_content(altered.current.data)
+        let result = try decide_late(m.witness,altered,m.q)
+        result is .Err(e) && e.status == 409 && transfer_content(altered.current.data) == prior
+    }
+}
