@@ -66,7 +66,7 @@ The runner uses three fresh containers. Each has a private cgroup namespace, no 
 
 The readback checks the first container’s configuration. Verify actual enforcement and application behavior under load separately on each host.
 
-For a refusal, check the named step and inspect the daemon locally. Check the runtime libraries and time-zone package first if the default command fails. A warning on a child process's error stream can invalidate the observed result. A 240-second client timeout can leave a container running. Identify it by its exact image ID and start time before stopping it. Remove only the disposable context and image from this exercise once no longer needed. Keep the verified release and evidence.
+For a refusal, check the named step and inspect the daemon locally. The container checker withholds child output. If the image build ran the check and logged a fault, follow the [runtime recovery instructions](verify-runtime.md#diagnose-a-failed-check). If the command failed to start, check the executable and runtime libraries. A warning on a child process's error stream can invalidate the observed result. A 240-second client timeout can leave a container running. Identify it by its exact image ID and start time before stopping it. Remove only the disposable context and image from this exercise once no longer needed. Keep the verified release and evidence.
 
 For the [optional Kubernetes exercise](kubernetes.md), independently verify, record and preload the **platform manifest digest** for the approved Linux amd64 image. The local image ID alone does not establish that digest. A multi-platform index can refer to several manifests.
 
