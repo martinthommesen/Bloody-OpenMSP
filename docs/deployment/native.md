@@ -73,7 +73,7 @@ env -i ./openmsp methods --json | jq -e 'any(.[]; .name == "CreateTenant" and .w
 env -i ./openmsp verify-runtime
 ```
 
-Expect `true` from the registry check and `{"ready":true}` from the runtime check. A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. Staging establishes behavior only on the build host.
+Expect `true` from the registry check and `{"ready":true}` from the runtime check. A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. Staging establishes behavior only on the build host. The staging tool keeps child output private. If a direct check on the receiving host returns a fault, follow the [runtime recovery instructions](verify-runtime.md#diagnose-a-failed-check).
 
 ## Rehearse a closed-store restore
 

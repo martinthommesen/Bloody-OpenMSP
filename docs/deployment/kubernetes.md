@@ -68,13 +68,17 @@ kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get job openmsp-check 
 kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get pods -l batch.kubernetes.io/job-name=openmsp-check -o json
 ```
 
+If `kubectl wait` fails, the shell can exit before either inspection. Keep the existing Job. In a fresh shell, confirm the same lab context and run only the two `get` commands above. A timeout leaves the result uncertain.
+
 Verify the Job UID owns exactly one observed Pod. Check the admission record, node, image reference and runtime identity, resource limits and actual mounts. Require one completed container named `check`, zero restarts and exit code zero. Using the verified Pod name, require one output line containing exactly `{"ready":true}`.
 
 ```sh
 kubectl --context "$LAB_CONTEXT" -n openmsp-qualification logs "${CHECK_POD:?select the verified Pod}" -c check
 ```
 
-The [Job controller](https://kubernetes.io/docs/concepts/workloads/controllers/job/) can start a program twice even with one completion, parallelism one and restart policy `Never`. Scratch belongs to the individual Pod. Reject multiple starts or incomplete observations. The Job disables failure retries and sets a 180-second deadline. A timeout leaves the result uncertain. Inspect the existing Job, Pod conditions, exit status and events before considering another attempt. Check scheduling and image preload for pending Pods, memory and scratch pressure for termination, and release dependencies for nonzero exits. Never switch to an online pull or add a persistent store.
+If the verified container logged a fault, use the [runtime recovery instructions](verify-runtime.md#diagnose-a-failed-check). A missing success line or a nonzero exit fails the exercise.
+
+The [Job controller](https://kubernetes.io/docs/concepts/workloads/controllers/job/) can start a program twice even with one completion, parallelism one and restart policy `Never`. Scratch belongs to the individual Pod. Reject multiple starts or incomplete observations. The Job disables failure retries and sets a 180-second deadline. Inspect the existing Job, Pod conditions, exit status and events before considering another attempt. Check scheduling and image preload for pending Pods, memory and scratch pressure for termination, and release dependencies for nonzero exits. Never switch to an online pull or add a persistent store.
 
 Retain a redacted record of revision, digest, node and runtime versions, policy evidence, timing, resource peaks, outcomes and interventions. Mark each check passed, failed, blocked or untested. After capturing evidence, confirm the same Job UID and remove that trial with `kubectl --context "$LAB_CONTEXT" delete --cascade=foreground --wait=true -f job.json`. Verify no Pods remain. Have the administrator retire the dedicated namespace only after confirming its identity and contents. Start a fresh trial after any image or sandbox change.
 
