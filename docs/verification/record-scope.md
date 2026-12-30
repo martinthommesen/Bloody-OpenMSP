@@ -24,11 +24,13 @@ The [scope model](../../tests/state/record_scope.blood) checks the comparison us
 
 The fresh alarm run also renders the [Alerts list](../../workspace/components/operations.blood) with the same principal, clock, company, tab and page on each store. The [test reader](../../tests/postgres/alerts_page.blood) accepts only `ListAlarms`. It reuses the workspace's [read check and company selection](../../workspace/commands.blood). The surrounding screen needs `GetTenant` for its organization header, so this comparison ends at the component. It never submits a form or changes the active store.
 
-The [live comparison](../../tests/postgres/access.blood) requires identical markup on success and the same access denial on rejection. Check all eight attempts.
+Require identical markup on success and the same access denial on rejection. The [committed comparison](../../tests/postgres/access.blood) checks eight attempts.
 
 - Acme’s assigned operator sees three active alarms, an empty cleared tab and a way back from an offset beyond the end. Selecting West fails.
 - West’s own operator sees an empty active list at the last second of the ticket lease. At expiry the same request fails.
 - Acme’s provider operator loses access at shift end. Restoring the initial test clock restores the original list.
+
+In the initial run without timing or session comparisons, the [staged comparison](../../tests/postgres/alert_states.blood) checks four more attempts before the main import. It uses one transaction with a raised, an updated and a cleared alarm. One second before the shift ends, the active tab shows the first two alarms and the cleared tab shows the third. Both requests fail at expiry. A second connection must see an empty target during this comparison and after rollback.
 
 Require unchanged v25 evidence and the same database records and memberships for every owner. Keep the rendered markup private. It includes form values.
 
