@@ -6,7 +6,7 @@ Use a fresh, inactive [record target](../adr/0006-record-storage.md) and synthet
 
 The reader resolves the ticket ID or display key in the selected company. The current ticket and assignment checks apply to every request, including continuation requests. A hidden ticket returns 404 before the reader interprets the page token. A caller whose access to the company has expired receives 403.
 
-The [audience rule](../../domains/work.blood) selects one ordered list after the caller has access to the ticket.
+After the ticket check, the [audience rule](../../domains/work.blood) selects the reader’s ordered list.
 
 | List | Entries included |
 | --- | --- |
@@ -30,7 +30,7 @@ Under the company lock a [new note](record-note.md) appends one membership per e
 
 Run the [note recovery exercise](record-note-recovery.md#follow-the-durable-write). Require both comparisons in the [live test](../../tests/postgres/timeline_comparison.blood).
 
-- In the separate Acme transaction the parties share one public status change. The operator adds one note for each audience. Totals must be two for the requester, three for the client and four for the assigned operator. Check the client's two pages against v25. Replacing the requester count with the genuine older seal while keeping the new last member must produce 409.
+- In the separate Acme transaction the parties share one public status change. The assigned operator posts a tenant-internal note and a provider-internal note. The requester adds a public note. Totals must be two for the requester, three for the client and four for the assigned operator. Check the client's two pages against v25. Replacing the requester count with the genuine older seal while keeping the new last member must produce 409.
 - For West, a deliberately inconsistent provider count causes a refusal after the company membership, checkpoint, receipt and journal have advanced inside the transaction. A fresh session must see the original records and memberships. The real post then succeeds. Read back the same entry after restart and logical restore. At grant expiry require 403 and unchanged evidence.
 
 The [full comparison](../../adapters/database/postgres/verify_members.blood) reconstructs expected members and checks totals. A live read authenticates the tail and requested window. It can miss damage to older ranks outside that window. A rollback of an entire valid database image needs an independent trusted checkpoint.
@@ -52,7 +52,7 @@ Require nonempty exhaustive `Proved` results and no skipped or refused tests.
 | --- | ---: | ---: | --- |
 | [Selections](../../tests/state/record_timeline_selection.blood) | 75 | 975 | For two entries with five shapes and three parent placements, preserve visible ordinals or reject the malformed history. |
 | [Counts](../../tests/state/record_timeline_count.blood) | 7 | 63 | Check eight candidate lengths and a fresh copy. Reject jumps, a missing seal, a mismatched tail and lengths above the signed 64-bit maximum. |
-| [Transfer](../../tests/state/record_timeline_transfer.blood) | 7 | 49 | Start with a checked partition. Require every empty and populated list, count and member under seven inventory variants. |
+| [Transfer](../../tests/state/record_timeline_transfer.blood) | 7 | 49 | Start with a checked partition. Check each list length and the total numbers of seals and memberships across seven inventory variants. |
 | [Pages](../../tests/state/record_timeline_page.blood) | 65 | 1,170 | For five readers and thirteen requests, match the v25 response or refusal, including a repeated read. |
 | [Continuation](../../tests/state/record_timeline_compare.blood) | 7 | 49 | Recheck a grant just before expiry, after assignment revocation with time left, at expiry, on the next shift, after renewal and on resolved or reopened tickets. |
 
