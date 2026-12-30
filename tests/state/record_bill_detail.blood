@@ -1,0 +1,189 @@
+namespace openmsp
+
+priv struct RecordBillModel { priv bill: Doc }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordBillView { Statement, Json, Csv }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordBillGrant { Direct, Company, Delegated, RevokedParent, Expired, OtherRole, ViewOnly, InvalidFirst }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordBillInput { Exact, Trimmed, PaddedSite, Extra, Missing, WrongSite, Suspended, InvalidLines }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordBillCase {
+    priv role: Role = .Owner
+    priv view: RecordBillView = .Statement
+    priv grant: RecordBillGrant = .Direct
+    priv input: RecordBillInput = .Exact
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordBillStep { Reader(Role), View(RecordBillView), Grant(RecordBillGrant), Request(RecordBillInput) }
+
+priv fn record_bill_grants(mut t: Tx,site: str,access: RecordBillGrant) {
+    let row = site_permission(t,"buyer","site_id",site,["VIEW","BILLING"])
+    row.set("id","reader")
+    row.set("tenant_id",t.tenant)
+    let client = t.who.role == .Client
+    if client != (access == .OtherRole) { row.set("subject_role","client") }
+    match access {
+        .Direct | .OtherRole => {}
+        .Company => {
+            row.remove("site_id")
+            row.toggle("company_wide",true)
+        }
+        .ViewOnly => row.put<Vec<str>>("rights",["VIEW"])
+        .Delegated | .RevokedParent | .Expired | .InvalidFirst => {
+            let parent = site_permission(t,"issuer","site_id",site,["VIEW","ADMINISTER","BILLING"])
+            parent.set("id","issuer")
+            parent.set("tenant_id",t.tenant)
+            if access == .RevokedParent { parent.set("revoked_at",stamp(t.now)) }
+            if access == .Expired {
+                parent.set("starts_at",stamp(t.now-1))
+                row.set("starts_at",stamp(t.now-1))
+                row.set("ends_at",stamp(t.now))
+            }
+            put_row(mut t.data,"site_grant","issuer",parent)
+            if access == .InvalidFirst {
+                let first = row.clone()
+                first.set("id","earlier")
+                first.set("rights","malformed")
+                put_row(mut t.data,"site_grant","earlier",first)
+            }
+            row.set("parent_grant_id","issuer")
+        }
+    }
+    put_row(mut t.data,"site_grant","reader",row)
+}
+
+// Substitute the two frozen data sources only. Record every attempted
+// point and subject lookup, including misses and interrupted selections.
+priv fn projected_bill(mut t: Tx,source: Tx,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    if record_read(t.op)? != .IssuedBill { fail conflict("expected an issued bill") }
+    let id = service_id_field(q,"site_id")?
+    project_source_record(mut t,source,RecordKey { family:"site",id:id.clone() },mut reads)
+    if bill_grant_site(t,id)? is .Some(site) {
+        let subject = subject_grant_key(t.who)
+        reads.push("grants/$subject")
+        let rows = source.select("site_grant") { row =>
+            record_detail_key("site_grant",row)? is .Some(key) && key == subject
+        }?
+        let _ = stage_subject_grants(mut t,rows)?
+        for row in rows {
+            if bill_grant_parent(t,site,row)? is .Some(parent) {
+                project_source_record(mut t,source,RecordKey { family:"site_grant",id:parent.clone() },mut reads)
+                let _ = live_grant_rights(t,row)?
+            }
+        }
+    }
+    let key = selected_bill_key(t,q)?
+    project_source_record(mut t,source,key,mut reads)
+    let data = t.data.clone()
+    let answer = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(t.data,data,true) || !same_alarm_partition(t.directory,source.directory,true) {
+        fail conflict("bill read changed selected data")
+    }
+    answer?
+}
+
+priv fn expected_bill_reads(s: RecordBillCase,site: str,id: str,mut reads: Vec<str>) -> u64 {
+    if s.input == .PaddedSite { return 400 }
+    reads.push("site/$site")
+    if s.input == .Suspended { return 403 }
+    if s.role is .Requester | .Client {
+        let subject = encode_parts(["buyer",s.role.label()])
+        reads.push("grants/$subject")
+        if s.grant is .Delegated | .RevokedParent { reads.push("site_grant/issuer") }
+        if s.grant == .InvalidFirst { return 400 }
+        if !(s.grant is .Direct | .Company | .Delegated) { return 403 }
+    }
+    if s.input == .Extra { return 400 }
+    if s.input == .Missing {
+        reads.push("site_bill/absent")
+        return 403
+    }
+    reads.push("site_bill/$id")
+    if s.input == .WrongSite { return 403 }
+    if s.input == .InvalidLines { return 400 }
+    200
+}
+
+priv fn record_bill_agrees(m: RecordBillModel,s: RecordBillCase) -> bool fails { Fault } {
+    let source = trial_tx()
+    source.who = Principal { actor:"buyer",tenant:if s.role == .Owner { "*" } else { "acme" },role:s.role }
+    let site = m.bill.require("site_id")?
+    let id = m.bill.require("id")?
+    let location = field("id",site)
+    location.set("status",if s.input == .Suspended { "SUSPENDED" } else { "ACTIVE" })
+    put_row(mut source.data,"site",site,location)
+    record_bill_grants(mut source,site,s.grant)
+    let bill = m.bill.clone()
+    if s.input == .WrongSite { bill.set("site_id","other") }
+    if s.input == .InvalidLines { bill.set("lines","malformed") }
+    put_row(mut source.data,"site_bill",id,bill)
+    let q = bill_query(m.bill)
+    q.set("tenant_id","acme")
+    if s.view != .Statement { q.set("format",if s.view == .Json { "JSON" } else { "CSV" }) }
+    if s.input == .Trimmed { q.set("bill_id"," $id ") }
+    if s.input == .PaddedSite { q.set("site_id"," $site ") }
+    if s.input == .Extra { q.set("extra","reject") }
+    if s.input == .Missing {
+        q.set("bill_id","absent")
+        if s.view != .Statement { q.set("format","PDF") }
+    }
+
+    let t = work_detail_snapshot(source,source.who)
+    t.op = if s.view == .Statement { .GetSiteBill } else { .ExportSiteBill }
+    let original = q.clone()
+    let reads: Vec<str> = []
+    let answer = try projected_bill(mut t,source,q,mut reads)
+    let status = match answer { .Ok(_) => 200u64, .Err(e) => e.status }
+    let read = ServiceRead { who:t.who.clone(),op:t.op,input:original,answer }
+    let full = service_readback(source,read)?
+    let expected: Vec<str> = []
+    status == expected_bill_reads(s,site,id,mut expected) && reads == expected && same_service_answer(read,full) &&
+        q.ordered() == read.input.ordered() && t.seq() == source.seq() && t.head() == source.head() &&
+        t.data.journal.is_empty() && t.data.receipts.is_empty()
+}
+
+impl verify.Named<RecordBillStep> for RecordBillModel {
+    fn action_name(_m: Self,a: RecordBillStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordBillCase,RecordBillStep> for RecordBillModel {
+    fn init(_m: Self,mut out: Vec<RecordBillCase>) { out.push(RecordBillCase {}) }
+    fn actions(_m: Self,_s: RecordBillCase,mut out: Vec<RecordBillStep>) {
+        for role in [Role.Owner,.Admin,.Client,.Requester] { out.push(.Reader(role)) }
+        for view in RecordBillView.values() { out.push(.View(view)) }
+        for grant in RecordBillGrant.values() { out.push(.Grant(grant)) }
+        for input in RecordBillInput.values() { out.push(.Request(input)) }
+    }
+    fn step(_m: Self,s: RecordBillCase,a: RecordBillStep) -> Option<RecordBillCase> {
+        let next = s
+        match a {
+            .Reader(role) => next.role = role
+            .View(view) => next.view = view
+            .Grant(grant) => next.grant = grant
+            .Request(input) => next.input = input
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordBillCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_bill_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordBill",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: issued bill views require current billing rights before selecting the saved statement" {
+    let source = offline_financial_source()?
+    let model = RecordBillModel { bill:financial_row(source.tx,"site_bill",1)? }
+    let spec = verify.spec<RecordBillModel,RecordBillCase,RecordBillStep>(model)
+    let run = spec.try_explore(.{ name:"RecordBill",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 768 && run.space.generated_edges() == 17664
+}
