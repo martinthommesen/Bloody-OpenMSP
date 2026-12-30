@@ -26,7 +26,9 @@ Before writing `SHA256SUMS`, the stager runs three commands from the new directo
 
 Require the stager to exit zero and print just the SHA-256 of `SHA256SUMS` on one line. Retain it independently with the approved binary digest, source revision and build records. The directory contains only `openmsp`, `INSTALL.md` (this guide), `LICENSE`, `package.blood`, `package.lock`, `RELEASE.json` and `SHA256SUMS`. Keep keys, stores, backups and local settings outside this directory. The release record names the source checkout and direct ELF dependencies. It cannot prove which sources produced an executable. Checksums do not sign a release.
 
-Staging requires a new absolute directory under a canonical mode 0700 parent. It refuses any existing output, even an empty directory. Use regular files with one link, a dynamically linked executable up to 256 MiB and system library names without embedded search paths. If a check fails or the process stops, leave the incomplete directory alone. Correct the cause and retry with a new name. Only use a release with an independently retained checksum from a completed run.
+Staging requires a new absolute directory under a canonical mode 0700 parent. It refuses any existing output, even an empty directory. Use regular files with one link, a dynamically linked executable up to 256 MiB and system library names without embedded search paths. Each accompanying file, including the generated `RELEASE.json`, must fit in 1 MiB.
+
+If a check fails or the process stops, leave the incomplete directory alone. Correct the cause and retry with a new name. Only use a release with an independently retained checksum from a completed run.
 
 After an interruption or a failed runtime check, a temporary directory can remain under `/tmp`. Confirm its ownership and contents before removing anything. Never clear a shared temporary directory.
 
@@ -118,7 +120,7 @@ blood test guide-setup/native_stage_model.blood --engine native
 Require a nonempty exhaustive `Proved` result for each of the three staging models on Linux.
 
 * The image model covers nine sample images and three digest choices, with 27 states and 324 edges. Only matching, approved ELF64 little-endian x86-64 executable and PIE headers pass the admission check.
-* The path model covers unused, partial and issued directories, with three states and 12 edges. It checks installation, failed startup, timeout and retry at another location against temporary files. A child marked as timed out must fail staging even if it reports exit code zero and prints the expected registry. Attempts at an occupied destination must leave the old executable and manifest status intact.
+* The path model covers unused, partial and issued directories, with three states and 18 edges. It checks installation, failed startup, timeout and retry at another location against temporary files. A child marked as timed out must fail staging even if it reports exit code zero and prints the expected registry. A 1 MiB release record fits. One extra byte must stop staging before it creates a directory. Attempts at an occupied destination must leave the old executable and manifest status intact.
 * `RuntimeModel` covers two runtime commands and eleven outcomes per command, with 22 states and 242 edges. Each action selects a new outcome or repeats one. Only the exact pair can pass. Missing or incorrect output, mixed streams, trailing text, a missing newline, a reversed exit code or exit 2, a signal, a timeout or a failed launch must stop the sequence. A fresh attempt can succeed.
 
 The Linux staging tests use real filesystem calls and synthetic process results. They check that a timeout on the first runtime command or an incorrect usage error leaves no manifest and blocks reuse of the directory. The models exclude the loader, concurrent filesystem changes, power loss and release origin. [Stage the real build](#stage-on-the-build-host) separately.
