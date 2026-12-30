@@ -1,0 +1,96 @@
+namespace openmsp
+
+priv fn refuse_region_stock(config: openmsp.postgres.Config,p: WorkloadPlan,site: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault } {
+    let q = field("tenant_id",site.require("tenant_id")?)
+    q.set("site_id",site.require("id")?)
+    let visitor = workload_principal(p,REGION_CUSTOMER,.Requester)?
+    let other = workload_principal(p,0,.Operator)?
+    for reader in [visitor,other] {
+        let rejected = try run_record_command(config,STORE_TEST_KEY,reader,.ListAssets,q)
+        assert rejected is .Err(e) && e.status == 403
+    }
+}
+
+priv fn scan_region(config: openmsp.postgres.Config,p: WorkloadPlan,staff: Principal,expected: Option<Vec<str>>,
+    checkpoint: RegionCheckpoint) -> str
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let end = checkpoint.company.sequence
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    let backend = 0u64
+    let ids = Set.new<str>()
+    let fingerprint = digest(std.json.encode(checkpoint))
+    for index in 0..REGION_SITES {
+        let number = REGION_FIRST_SITE+index
+        let site = inventory_site(p,REGION_CUSTOMER,number) ?? fail missing("Reference site")
+        let (stock,page) = region_stock(config,p,site,checkpoint.epoch,end)?
+        if expected is .Some(bindings) {
+            if bindings.get(index) != .Some(stock.fingerprint.clone()) {
+                fail conflict("Regional stock differs from the original purchase.")
+            }
+        }
+        refuse_region_stock(config,p,stock.site_row)?
+        fingerprint = digest(encode_parts([fingerprint.clone(),stock.fingerprint.clone(),page.ordered()]))
+        let origin = RegionOrigin {
+            site,binding:stock.connector_id,base:end-380*(REGION_SITES-index),end,epoch:checkpoint.epoch.clone()
+        }
+        for local in 0..80 {
+            let uri = inventory_uri(staff.tenant,number*80+local)
+            let lookup = field("sid_uri",uri)
+            let (first,node) = record_read_cycle(mut db,STORE_TEST_KEY,staff,.GetNode,lookup,true)?
+            let (second,history) = record_read_cycle(mut db,STORE_TEST_KEY,staff,.ListNodeAssertions,observation_page(uri,18),true)?
+            if index == 0 && local == 0 { backend = first }
+            assert backend > 0 && first == backend && second == backend
+            if !region_answers(origin,local,node,history) { fail conflict("Unexpected regional answer for site $number, item $local.") }
+            for fact in history.read<Vec<Doc>>("assertions")? {
+                if !ids.insert(fact.require("id")?) { fail conflict("Repeated regional observation ID.") }
+            }
+            fingerprint = bind_inventory_read(fingerprint,node,history)
+        }
+    }
+    assert ids.len() == 1900
+    fingerprint
+}
+
+priv fn regional_inventory(profile: RecordTrial) -> str
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error,std.sys.IoError } {
+    let p = workload_plan(.Reference,.Distributed,1,42)?
+    let staff = workload_principal(p,REGION_CUSTOMER,.Operator)?
+    let bindings: Option<Vec<str>> = match profile.mode {
+        .RegionInstall => .Some(install_region(profile.config,p,staff)?)
+        .RegionRead => .None
+        _ => fail invalid("Expected a regional inventory exercise.")
+    }
+    if bindings is .Some(expected) { assert expected.len() == REGION_SITES }
+    advance_trial_clock(REGION_START)?
+    let before = region_checkpoint(profile.config,staff,REGION_SITES)?
+    let fingerprint = scan_region(profile.config,p,staff,bindings,before)?
+    let after = region_checkpoint(profile.config,staff,REGION_SITES)?
+    assert std.json.encode(before) == std.json.encode(after)
+    fingerprint
+}
+
+test "an entire Reference region retains stock, nodes and cross-site relationships" {
+    let origin = inventory_location(REGION_CUSTOMER,REGION_FIRST_SITE,20261229,3)
+    let remote = inventory_edge(origin,9) ?? fail missing("regional link")
+    assert remote.source/80 == REGION_FIRST_SITE && remote.target/80 != REGION_FIRST_SITE
+    assert remote.target/80 >= REGION_FIRST_SITE && remote.target/80 < REGION_FIRST_SITE+REGION_SITES
+    provide { std.sys.Host } {
+        if record_test_profile(.Region)? is .Some(profile) {
+            if std.os.target() is .Linux {
+                if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+                    fail invalid("Use an unprivileged Linux x86-64 account for inventory qualification.")
+                }
+            } else { fail invalid("Inventory qualification requires Linux.") }
+            let fingerprint = provide { std.sim.SimClockStore,std.sim.SimClock,openmsp.postgres.Pg } {
+                std.sim.ClockCtrl.set_wall_base(((REGION_START-90*86400)*1000000000).to_i64())
+                regional_inventory(profile)?
+            }
+            assert output("OPENMSP_REGION=$fingerprint") == 0
+        }
+    }
+}
