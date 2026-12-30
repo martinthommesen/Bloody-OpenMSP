@@ -27,15 +27,24 @@ priv fn ticket_event_matches(data: Partition,delivery: Doc,id: str,status: str) 
     false
 }
 
-test "TMF621 a filtered receiver can follow a status change to the same public ticket" {
+priv fn register_ticket_receiver(callback: str) -> str needs { http.App,std.test.Asserts } fails { Fault } {
+    let registration = field("callback",callback)
+    registration.set("query","eventType=TroubleTicketStatusChangeEvent")
+    let post = http.TestReq.post("$TICKET_HUB?tenantId=acme").json(registration)
+    let saved = exchange(move post,201).json<Doc>() ?? fail invalid("ticket subscription response")
+    saved.require("id")?
+}
+
+test "TMF621 active receivers share a status event and retain separate deliveries on retirement" {
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let server = hub_server()?
         provide { Web(server.clone()) } {
-            let registration = field("callback",HUB_RECEIVER)
-            registration.set("query","eventType=TroubleTicketStatusChangeEvent")
-            let post = http.TestReq.post("$TICKET_HUB?tenantId=acme").json(registration)
-            let sub = exchange(move post,201).json<Doc>()?.require("id")?
+            let sub = register_ticket_receiver(HUB_RECEIVER)?
+            let retired = register_ticket_receiver("https://former.invalid/events")?
+            let other = register_ticket_receiver("https://second.invalid/events")?
+            assert sub != retired && sub != other && retired != other
+            let _ = exchange(http.TestReq.delete("$TICKET_HUB/$retired?tenantId=acme"),204)
             let create = http.TestReq.post("$TICKET_API?tenantId=acme").json(field("name","Pump failure"))
             let ticket = exchange(move create,201).json<Doc>()?
             let id = ticket.require("id")?
@@ -49,14 +58,42 @@ test "TMF621 a filtered receiver can follow a status change to the same public t
             assert changed.text("status") == "inProgress" && changed.text("statusChangeDate") == stamp(1800000005)
             let saved = order_storage(server)?
             let rows = saved.all("delivery")
-            assert rows.len() == 1
-            assert rows[0].text("subscription_id") == sub && ticket_event_matches(saved,rows[0],id,"inProgress")?
-            let nested = parse(rows[0].require("payload")?)?.child("event").child("troubleTicket")
+            assert rows.len() == 2
+            let routes = Set.new<str>()
+            for row in rows {
+                assert routes.insert(row.require("subscription_id")?)
+                assert row.text("status") == "pending" && ticket_event_matches(saved,row,id,"inProgress")?
+            }
+            assert routes.contains(sub) && routes.contains(other) && !routes.contains(retired)
+            assert rows[0].require("id")? != rows[1].require("id")?
+            assert rows[0].num("jetstream_seq") == rows[1].num("jetstream_seq")
+            assert rows[0].require("payload")? == rows[1].require("payload")?
+            let event = parse(rows[0].require("payload")?)?
+            let nested = event.child("event").child("troubleTicket")
             let get = http.TestReq.get("$path&fields=status,statusChangeDate")
             assert exchange(move get,200,"hub-admin").json<Doc>()?.ordered() == nested.ordered()
             let stale = http.TestReq.patch(path).header("If-Match","\"1\"").json(body)
             let _ = exchange(move stale,412)
             assert std.json.encode(order_storage(server)?) == std.json.encode(saved)
+
+            let _ = exchange(http.TestReq.delete("$TICKET_HUB/$other?tenantId=acme"),204)
+            let close = http.TestReq.patch(path).header("If-Match","\"2\"").json(field("status","resolved"))
+            let _ = exchange(move close,200)
+            let after = order_storage(server)?
+            assert after.count("delivery") == 3
+            for row in rows {
+                let kept = after.get("delivery",row.require("id")?)?
+                if row.text("subscription_id") == sub { assert kept.ordered() == row.ordered() }
+                else {
+                    assert kept.text("subscription_id") == other && kept.text("status") == "cancelled"
+                    assert kept.require("payload")? == row.require("payload")?
+                }
+            }
+            let fresh = after.select("delivery") { row => !saved.has("delivery",row.text("id")) }
+            assert fresh.len() == 1 && fresh[0].text("subscription_id") == sub && fresh[0].text("status") == "pending"
+            assert fresh[0].num("jetstream_seq") > rows[0].num("jetstream_seq")
+            assert ticket_event_matches(after,fresh[0],id,"resolved")?
+            assert parse(fresh[0].require("payload")?)?.require("eventId")? != event.require("eventId")?
         }
     }
 }
