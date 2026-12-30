@@ -26,7 +26,11 @@ Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `work_items`. Narrow the result with `search_query`, `kinds`, `lifecycle_states`, assignment, requester, impacted service or `only_sla_breached`. Use arrays for both classification filters. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
+Returns a page of visible `work_items`. Use `assigned_team_id`, `assignee_pseudonym_id` or `requester_pseudonym_id` for an exact match. `impacted_cfs_uri` must match a stored service URI. `search_query` searches the display key, title and description without regard to case. Omit any of these string filters or send an empty string to leave it open.
+
+Set `only_sla_breached` to Boolean `true` to show only items with a breach as of this read. It defaults to `false`. Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. Supplying the wrong type for these filters, including `null`, returns 400 even on an empty list.
+
+For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
 
 ## UpdateWorkItem
 

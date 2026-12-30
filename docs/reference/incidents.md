@@ -24,7 +24,9 @@ Pass `alarm_id` to read the current `alarm`, including its state and any linked 
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `alarms`. Filter by `work_item_id`, `affected_resource_uri` or a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted.
+Returns a page of `alarms`. For `work_item_id`, copy the linked ticket’s `id` exactly. A display key such as `INC-1` does not match. Omit the field or send an empty string to leave this filter open. A non-string value, including `null`, returns 400.
+
+For `affected_resource_uri`, supply a nonblank string. The command trims surrounding whitespace and resolves resource aliases. Use a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted.
 
 ## AcknowledgeAlarm
 
