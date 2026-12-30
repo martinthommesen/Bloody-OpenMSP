@@ -23,6 +23,10 @@ A finance owner different from the proposer chooses `AUTHORIZE` or `DECLINE`. Re
 }
 ```
 
+For a fee or credit reduction, the owner must also be a different person from the buyer who approved that reduction. Changing roles does not make either person independent. Both choices return 403 for the proposer or buyer. If the buyer's grant ends after approval, an independent owner can still decline the reduction. Authorization requires the original approval to remain valid.
+
+On a current finance view, each `PROPOSED` item has `can_decline` and `can_authorize`. The workspace omits the review form when neither choice is available. From revision 512 onward, both flags are false and the workspace explains that the decision has reached its review limit. You can still record receipts and settlements for existing exports up to [revision 704](decision-core.md#submit-a-decision).
+
 For a service credit, add `line` with `bill_id`, one-based `line_number`, the original `digest` and current `remaining_minor` from [GetSiteBillLine](subscriptions.md#getsitebillline). Use a reconciled monthly line on the same subscription and term covering the entire period. The basis cannot exceed that line. The bill must already have been issued. Pending corrections and changed balances stop authorization. The owner who authorizes or downloads a credit must be independent of the proposer, provider report, witness, customer signatories and resolver, even when someone changes roles. An authorized, uncertain, acknowledged or settled credit reserves room on that line. An accounting refusal releases it. A reduction releases only its acknowledged amount.
 
 `DECLINED` closes the proposal. `AUTHORIZED` creates one stable `export_reference`. An eligible owner can retrieve `authorized_export` on a current read until a receipt arrives. A changed work item, expired filing permission or lost consent can put a download on hold. Retain the original reference for reconciliation. A retry cannot generate another export.
