@@ -98,9 +98,13 @@ Provider staff pass `master_work_item_id` for a page of `children` with membersh
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Provider staff supply `master_work_item_id` and a reviewed, nonblank `sanitized_public_message_md`, even when no children have opted in. Remove private details yourself. The handler rejects `@` but cannot guarantee redaction.
+Provider staff supply `master_work_item_id` and a reviewed `sanitized_public_message_md`, even when no children have opted in. Only the owner can update children in another company. Remove private details yourself. The handler rejects `@` but cannot guarantee redaction.
 
-Omit `resolve_all_children` or set it to `false` to post a requester-visible note to opted-in children. Set it to `true` to also resolve eligible children. An invalid message or a non-boolean flag returns 400 before the service records a broadcast or changes any ticket. Inspect `outcomes`, `operation_id` and `updated_child_ticket_count`. A valid broadcast with no recipients reports zero updates.
+Include visible text. Whitespace, zero-width marks, soft hyphens and blank Hangul or Braille cells alone do not count. Tabs, carriage returns and line feeds are allowed. Other controls in U+0000–U+001F and all characters in U+007F–U+009F are rejected. The service trims ASCII spaces, tabs, carriage returns and line feeds from both ends and preserves the rest of the accepted message.
+
+Omit `resolve_all_children` or set it to `false` to post a requester-visible note to opted-in children. Set it to `true` to also resolve eligible children. For a new broadcast, an invalid message or a non-boolean flag returns 400 before the service records a broadcast or changes any ticket.
+
+Inspect `outcomes`, `operation_id` and `updated_child_ticket_count`. A valid broadcast with no recipients reports zero updates. An authorized retry with the same idempotency key and unchanged input returns the saved result, even if a child has since joined. Use a new key for a new message.
 
 ## DetachFromMajorIncidentSwarm
 
