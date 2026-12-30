@@ -62,7 +62,7 @@ Pass `subscription_id` and the reviewed `expected_version` to deactivate this de
 
 Read · Access `admin` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `deliveries` with attempts, status, last HTTP code and scheduling information. Filter by the exact `subscription_id`, `status` or both. Use `pending`, `sending`, `delivered`, `dead_letter` or `cancelled` for status. Omit unused filters. Empty, padded or non-string values and unknown statuses return 400. An unknown subscription ID returns an empty page.
+Returns a page of `deliveries` with attempts, status, last HTTP code and scheduling information. Filter by the exact `subscription_id`, `status` or both. Use `pending`, `sending`, `delivered`, `dead_letter` or `cancelled` for status. Omit unused filters. Use nonempty strings without surrounding whitespace, control characters or line breaks. Invalid values and unknown statuses return 400. An unknown subscription ID returns an empty page.
 
 The list excludes event bodies and leases. To inspect service notice deliveries, use [GetServiceNoticeRoute](assurance.md#getservicenoticeroute).
 

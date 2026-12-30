@@ -40,7 +40,7 @@ blood test tests/state/edge_zone.blood --engine native
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
-| [Execution, action, approval, delivery, space and coverage filters](../../tests/state/list_filters.blood) | 242 states and 5,566 edges vary eleven filters, eleven inputs and empty or single-row lists. Inputs include a JSON object keyed by a valid value. Check counts and matches, repeated rejection, correction and unchanged tenant and directory data. | Arbitrary strings, concurrent edits, multiple rows and live delivery |
+| [Execution, action, approval, delivery, space and coverage filters](../../tests/state/list_filters.blood) | 364 states and 10,192 edges vary 13 filters, 14 inputs and empty or single-row lists. Check both action IDs, Unicode padding, an embedded line separator and a JSON object keyed by a valid value. Verify counts and matches, repeated rejection, correction and unchanged tenant and directory data. | Arbitrary strings, concurrent edits, multiple rows and live delivery |
 
 [Command scenarios](../../tests/list_filters.blood) combine filters with paging, expiry and subscription retirement. [Site spaces](../../tests/spaces/structure.blood) and [shadow coverage](../../tests/shadow/coverage.blood) each start with two rows and a one-row page. After a rejected object, an exact string selects the second row with no continuation. Company coverage totals stay the same.
 

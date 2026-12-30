@@ -66,7 +66,7 @@ For `service.changeProfile` see [permitted inputs and approval](../managed-chang
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of visible `items`. Combine any of `agent_execution_id`, `subject_kind` and `status` as exact text filters. Empty, padded or non-string values return 400. Unmatched text returns an empty page. You can also supply `work_item_id` (ID or display key). After validating the text filters, the command returns 404 for a missing or hidden ticket.
+Read a page of visible `items`. Combine any of `agent_execution_id`, `subject_kind` and `status` as exact text filters. Use nonempty strings without surrounding whitespace, control characters or line breaks. Invalid values return 400. Unmatched text returns an empty page. You can also supply `work_item_id` (ID or display key). After validating the text filters, the command returns 404 for a missing or hidden ticket.
 
 Use `subject_kind` to distinguish an `ACTION` from a `JIT` access request. Filter by the current status, including `EXPIRED` once a pending request reaches its deadline. Eligibility and expiry can change while a form is open. A pending action with missing or inconsistent records has `preview_blocked` set to true. Withhold decisions and request a new proposal.
 
@@ -90,7 +90,7 @@ Read a page of `actions`. Send each filter as a string and omit unused filters. 
 
 | Filter | Accepted values |
 | --- | --- |
-| `agent_action_id`, `agent_execution_id` | Exact ID without surrounding spaces |
+| `agent_action_id`, `agent_execution_id` | Nonempty ID without surrounding whitespace, control characters or line breaks |
 | `work_item_id` | Work ID or display key |
 | `mcp_tool_name` | Registered [tool name](../../domains/actions/tools.blood) |
 | `execution_plane` | `LOCAL`, `CONTROL_PLANE`, `EDGE_MTLS` |
