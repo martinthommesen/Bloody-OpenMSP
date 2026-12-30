@@ -38,7 +38,7 @@ Edits and destructive actions carry a revision and a retry key. After a stale-ve
 
 ### Resolve a missing callback path
 
-**Missing callback path** means the subscription can queue events, but the built-in worker cannot match the saved URL. The [TMF hub](protocols.md#subscribe-to-events) and `RegisterHubSubscription` preserve the trimmed address. For example, `https://notify.example.test:3443` and `https://notify.example.test:3443/` are distinct. A worker configured for `/` skips the first address and counts it under [`unavailable_subscriptions`](worker.md#read-cycle-counters).
+**Missing callback path** means the subscription can queue events, but the built-in worker cannot match the saved URL. The [TMF hub](protocols.md#subscribe-to-events) and `RegisterHubSubscription` preserve the trimmed address. For example, `https://notify.example.test:3443` and `https://notify.example.test:3443/` are distinct. A worker configured for `/` and the first subscription's ID skips it. The [cycle counters](worker.md#read-cycle-counters) include it in `unavailable_subscriptions` only if its credentials pass the worker's checks. An unconfigured subscription can have pending work even when that count is zero.
 
 1. Open **View deliveries** on the original subscription. Check pending work, dead letters and in-flight attempts with the receiver operator. Replaying a dead letter keeps it on the same subscription.
 2. Confirm the intended path with the receiver. Choose **register a replacement** and enter the full URL, including `/` for a root receiver. Check the event filter, signing reference and delivery policy. If using the API, use a fresh key. Changing the callback under the original key returns 409.
