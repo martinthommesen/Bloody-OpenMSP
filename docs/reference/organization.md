@@ -294,4 +294,6 @@ Send `site_id` and `space_id`. Returns `space`, the current root-to-leaf `path`,
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Send `site_id` to page through `spaces` by code. Optionally filter by `status` (`ACTIVE` or `RETIRED`) or `q` for a case-insensitive substring in the name, code or kind. Use `parent_space_id` for direct children or `top_level` set to true for roots.
+Send `site_id` to page through `spaces` by code. Omit `status` for both active and retired spaces or send the exact string `ACTIVE` or `RETIRED`. After the site access check, any other value, including a JSON object, returns 400.
+
+Use `q` for a case-insensitive substring in the name, code or kind. Use `parent_space_id` for direct children or `top_level` set to true for roots. All [filters apply before paging](../verification/actions.md#check-list-filters).
