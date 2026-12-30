@@ -33,7 +33,8 @@ CREATE TABLE work.records (
     source boolean NOT NULL DEFAULT true REFERENCES work.source_snapshot (singleton),
     PRIMARY KEY (tenant, family, row_id),
     CHECK (family <> 'selection' OR revision = 0),
-    CHECK (family <> 'fact_count' OR revision BETWEEN 1 AND 500)
+    CHECK (family <> 'fact_count' OR revision BETWEEN 1 AND 500),
+    CHECK (family <> 'timeline_count' OR revision <= 9223372036854775807)
 );
 
 -- Acknowledgements preserve alarm order. Detail selections keep ticket
@@ -43,7 +44,7 @@ CREATE TABLE work.members (
     tenant text NOT NULL,
     selection text NOT NULL CHECK (selection ~ '^[0-9a-f]{64}$'),
     position bigint NOT NULL CHECK (position >= 0),
-    family text NOT NULL CHECK (family IN ('alarm', 'subscription', 'work_item', 'node', 'assertion', 'site_grant', 'subject', 'asset')),
+    family text NOT NULL CHECK (family IN ('alarm', 'subscription', 'work_item', 'node', 'assertion', 'site_grant', 'subject', 'asset', 'timeline')),
     row_id text NOT NULL,
     binding text NOT NULL CHECK (binding ~ '^[0-9a-f]{64}$'),
     PRIMARY KEY (tenant, selection, position),
@@ -64,9 +65,9 @@ CREATE POLICY insert_records ON work.records FOR INSERT TO openmsp
     WITH CHECK (tenant = current_setting('openmsp.tenant', true));
 CREATE POLICY revise_records ON work.records FOR UPDATE TO openmsp
     USING (tenant = current_setting('openmsp.tenant', true)
-        AND family IN ('alarm', 'position', 'delivery', 'fact_count'))
+        AND family IN ('alarm', 'position', 'delivery', 'fact_count', 'timeline_count'))
     WITH CHECK (tenant = current_setting('openmsp.tenant', true)
-        AND family IN ('alarm', 'position', 'delivery', 'fact_count'));
+        AND family IN ('alarm', 'position', 'delivery', 'fact_count', 'timeline_count'));
 CREATE POLICY read_members ON work.members FOR SELECT TO openmsp
     USING (tenant = current_setting('openmsp.tenant', true));
 CREATE POLICY insert_members ON work.members FOR INSERT TO openmsp
