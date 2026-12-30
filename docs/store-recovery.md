@@ -50,6 +50,15 @@ A successful check returns the [format](store-formats.md), aggregate counts and 
 
 The verifier reads one complete company history and up to one receipt page at a time. Budget memory for the largest company. Isolate large checks from live traffic. A busy database can require a retry. A missing file, incompatible format, wrong key, inconsistent record or failed comparison exits with a fault on standard error. Keep the original copy, stop there and investigate. Do not generate a fresh database at that path.
 
+## When reads succeed but writes fail
+
+A process can retain write access to the database file but lose permission to create a SQLite rollback journal beside it. A local `call` can then exit 1 and report status 500, code `internal` and message `database transaction failed` on standard error. That error alone cannot establish the cause or whether the command committed.
+
+1. Pause requests and scheduled jobs. Let outstanding commands finish, then stop services and workers. Keep the database and any SQLite journal files together. Check the mounted volume, free space and the process account's access to both the file and its directory. Restore only the intended access.
+2. With the matching executable and original key, compare the original store with the last trusted [checkpoint](#record-a-checkpoint) using `verify-store --expect ID`. If the checkpoint is missing or verification fails, keep writes paused and [reconcile outstanding work](#preserve-work-since-the-backup).
+3. Check the affected company's [audit entries](reference/evidence.md#listauditentries) and current records. For a ticket, also check [webhook deliveries](reference/delivery.md#listwebhookdeliveries) against the subscription filters. Never use a write as a probe.
+4. If the write is still needed, follow the command's [retry policy](commands.md#retry-a-command). For a keyed retry, keep the original principal, tenant, command, body and key. Confirm the resulting records and queued events. After a new commit, record a fresh checkpoint before [resuming work](#before-resuming-work).
+
 ## Preserve work since the backup
 
 If work continued after the backup, pause new requests and scheduled jobs. Let outstanding commands finish before stopping the service and workers. Leave the original and the backup intact. If the current store is available, [back it up and record its own checkpoint](#record-a-checkpoint). Restore each backup into a separate, unused private directory.

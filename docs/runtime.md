@@ -101,7 +101,7 @@ Run `./openmsp status` with the same settings as the service. A successful check
 
 For the application workspace and gateway, `GET /livez` returns 200 while the process can respond. Each `GET /readyz` and `status` check opens the selected database and authenticates its current encrypted provider directory. Readiness returns 503 if the directory is missing, the key is wrong, the format is unsupported or the file cannot be read. Only a regular database file is supported. A parent can be a link to a directory.
 
-The probe creates no files or directories. After initialization or recovery the next successful probe returns 200 without a restart. Changing process settings requires a restart. Readiness does not reserve disk space, test future write access or verify every tenant.
+The probe creates no files or directories. After initialization or recovery the next successful probe returns 200 without a restart. Changing process settings requires a restart. Readiness does not reserve disk space, test write access or verify every tenant. If a write returns `database transaction failed` while the store reports `ready`, [check storage and reconcile the command](store-recovery.md#when-reads-succeed-but-writes-fail) before retrying.
 
 ## Read the result
 
