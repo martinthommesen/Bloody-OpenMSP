@@ -7,6 +7,7 @@ blood test tests/support/availability.blood
 blood test tests/state/support/availability.blood --engine native
 blood test tests/state/support/workspace.blood --engine native
 blood test tests/state/support/authority.blood --engine native
+blood test tests/agreements/clocks.blood tests/state/duties/zones.blood --engine native
 blood test tests/support/customer.blood
 blood test tests/workspace/cases/inbox.blood
 ```
@@ -23,6 +24,8 @@ The [workspace form](../../workspace/components/cases/report.blood) asks for a c
 
 For a related report, the scenario selects `Repair HVAC` and submits the duty returned by the checked form. The saved case must keep the exact label and the link to the monitored incident. Another support reader at the same site must get 404 for that private case. Repeating the submission must return the same location and leave the stored tenant unchanged.
 
+A supplier schedule can depend on a saved [calendar](../../domains/agreements/coverage.blood) after its live copy is deleted. Withhold only that schedule’s time zone. The ordinary coverage view must remain identical. The checked view adds only `report_available: false` for the affected duty. Another duty stays available. Restore the zone and submit again with the same key.
+
 ## Finite scope
 
 `ReportAvailability` expects **9 states and 24 transitions per run**. The first run uses `repair`. The second publishes an additional duty and selects `Repair HVAC`. Each action starts from a serialized tenant partition and runs the production command through its authorization and receipt checks. One requester, one directly supported delivery, one selected duty and one request key are fixed at a single instant.
@@ -31,4 +34,6 @@ For a related report, the scenario selects `Repair HVAC` and submits the duty re
 - A read leaves the partition unchanged. A new submission without sign-off fails without adding work, a binding, a page, a conversation or a receipt. A successful submission, including one after recovery, creates one private report, one message, one linked internal incident, one binding and one receipt.
 - With the site grant intact, an exact retry can still return a saved case after sign-off is withdrawn. Losing the grant blocks both the availability check and replay.
 
-The model excludes concurrent writers, advancing time, commercial changes, other tenants and real notification delivery. The [case and agreement checks](agreements.md#support-customers-and-deliver-notices) cover additional audiences and conversations.
+`ReportSchedule` requires **11 states and 32 transitions** for `repair` with a supplier calendar pinned to `Etc/UTC`. While sign-off and access are still current, lose or restore that zone before or after saving a case. During loss, check availability, attempt submission or restore the zone. A fresh submission returns 400 without any write. A saved report remains retrievable on an authorized retry. The model supplies the zone directly and does not test host time zone installation.
+
+All three runs exclude concurrent writers, advancing time, commercial changes, other tenants and real notification delivery. The [case and agreement checks](agreements.md#support-customers-and-deliver-notices) cover additional audiences and conversations.
