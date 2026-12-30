@@ -67,7 +67,7 @@ The [alarm model](../../tests/state/record_alarm.blood) covers rollback and repl
 
 Run this [two-writer exercise](../../tests/postgres/write_overlap.blood) **directly** on a separate empty cluster. The private recovery runner selects its own modes. Its success does not cover this trial.
 
-From the checkout root, follow [the private lab setup](stage-lab.md) through the preflight after restart. Keep the same Bash shell. Use a new unprivileged Linux x86-64 lab for each matching server and libpq pair, 17 and 18. Never use a working store. Leave every other exercise setting unset, even if its value would be empty.
+From the checkout root, follow [the private lab setup](stage-lab.md) through the preflight and `require_layout` after restart. Keep the same Bash shell. Use a new unprivileged Linux x86-64 lab for each matching server and libpq pair, 17 and 18. Never use a working store. Leave every other exercise setting unset, even if its value would be empty.
 
 ```sh
 writer_counts() {
@@ -105,6 +105,12 @@ Require exit 0, one `PostgreSQL overlapping writes verified.` line and one execu
 4. Before replay, fresh sessions check both replies, the complete partitions against v25 and the pending alarm delivery. West gains one journal entry and Acme gains two. Each gains one receipt and advances to generation two. The provider, North and [transfer evidence](record-completion.md) stay unchanged. The test then checks exact replay, changed requests and current access without further durable changes.
 
 The test uses at most three concurrent sessions. The [client limits](postgres.md) still apply, including 10 seconds idle in a transaction and 30 seconds per transaction. The outer timeout also covers compilation. During the two-company sequence, any unexpected conflict, timeout, uncertain commit or cleanup error fails the trial. A failed second commit can leave West’s note durable. Preserve the private cluster and logs for diagnosis. Do not retry against that database or send a delivery. Follow [the lab shutdown procedure](stage-lab.md#stop-the-cluster) on success or failure.
+
+### Why both tables are partitioned
+
+On fresh Linux x86-64 clusters with the unpartitioned `record-qualification/11` schema, PostgreSQL 17.12 and 18.7 both canceled the second commit with a serialization failure. The two writers touched different companies. PostgreSQL can still track reads on the same index page or relation. Partitioning only records left a conflict on PostgreSQL 17.12, where both transactions held predicate locks on the same membership index pages.
+
+With 16 hash partitions by tenant on **both** tables, the same two-company trial reached the expected counts and confirmed both commits on each server. The [layout check](postgres-runner.md#check-the-record-layout) guards the physical structure. Different companies can hash to the same partition. This exercise establishes one interleaving with these fixtures. It gives no bound on contention or throughput for other companies.
 
 Check the counter boundaries and the [finite model](../../tests/state/record_write_overlap.blood) offline.
 

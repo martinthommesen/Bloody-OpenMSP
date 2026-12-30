@@ -90,7 +90,11 @@ The two scopes reuse synthetic alarm rows. These plans cannot establish behavior
 
 ## Observed plans
 
-These observations predate the hash partitions. Compare the work done by the current leaf indexes with the earlier measurements. The index names and buffer counts can differ.
+On fresh Linux x86-64 clusters with the partitioned `record-qualification/11` layout, PostgreSQL 17.12 and 18.7 each returned 25 rows for all eight pages. In plans 2, 3, 4 and 8 the current lookup used all three record key columns on a leaf index, with one row per loop for 25 loops. The plain joins discarded 749,675 candidates on each final page and 300 on the first page. Keep the correlated lookup when changing page queries.
+
+Both servers used all three key columns and one loop for each point read. The company and directory hits each touched five shared buffers and the miss touched four. The five restore plans used the full key for 64, 7, 7, 3 and 1 probes respectively. The three-probe window returned two records. All eight page and point guards and all 14 restore guards passed. The owner found all four tables empty after each rollback. These are observations from newly populated fixtures without concurrent writers. Repeat them after changing the layout, statistics or server settings.
+
+### Earlier point reads
 
 On Linux x86-64 with `record-qualification/10`, PostgreSQL 17.12 and 18.7 each returned 25 rows for every page. Each point read used `records_pkey` with all three key columns and one loop. Both hits touched four shared buffers each. The miss touched three. These were buffer hits in a newly populated fixture. Cold storage can behave differently.
 
