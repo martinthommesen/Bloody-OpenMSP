@@ -28,19 +28,27 @@ Pass `id_or_display_key` to read one visible `work_item`. Running timers reflect
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `work_items`. Narrow the result with `search_query`, `kinds`, `lifecycle_states`, assignment, requester, impacted service or `only_sla_breached`. Use arrays for both classification filters. Omission and empty arrays leave that filter open. For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
+Returns a page of visible `work_items`. Use `assigned_team_id`, `assignee_pseudonym_id` or `requester_pseudonym_id` for an exact match. `impacted_cfs_uri` must match a stored service URI. `search_query` searches the display key, title and description without regard to case. Omit any of these string filters or send an empty string to leave it open.
+
+Set `only_sla_breached` to Boolean `true` to show only items with a breach as of this read. It defaults to `false`. Use arrays for `kinds` and `lifecycle_states`. Omission and empty arrays leave that filter open. Supplying the wrong type for these filters, including `null`, returns 400 even on an empty list.
+
+For queue counts and priority filtering, choose `queue` from `open`, `mine`, `unassigned` and `closed`. Then `sort` accepts `priority` (default), `newest`, `updated` or `deadline`.
 
 ## UpdateWorkItem
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Set `update_impacted_cfs_uris` to true and provide `replace_impacted_cfs_uris` to replace the service list. Returns the revised `work_item`. Accepted order inputs are immutable.
+Pass `work_item_id`, `expected_version` and the fields to edit, such as `title`, `description_md`, `priority` or `assigned_team_id`. Returns the revised `work_item`. Accepted order inputs are immutable.
+
+To replace the affected services, set `update_impacted_cfs_uris` to `true` and pass `replace_impacted_cfs_uris` as an array of strings. Use `[]` to clear the list. Omit the flag or set it to `false` to keep the list. On tickets linked to a service case, always omit the flag.
+
+For a current, editable ticket, a non-boolean flag returns 400. A missing or invalid replacement list also returns 400 when the flag is `true`. Both errors leave the revision unchanged.
 
 ## TransitionWorkItem
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
+Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include `status_change_reason` where required. The [affected service rules](#updateworkitem) also apply here. Edits and the state change commit as one revision. Returns the updated `work_item`. A disallowed transition leaves the original record and history intact.
 
 ## AppendTimelineEntry
 

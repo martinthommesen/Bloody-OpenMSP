@@ -44,7 +44,9 @@ Supply `tenant_id`, `expected_version` and the settings to change. Use `white_la
 
 Write · Access `owner` · Scope `directory` · Retry `replay`
 
-Send `tenant_id` and `expected_version` to enter `OFFBOARDING`. This closes normal tenant access and prevents later settings changes. The command does not destroy the store. Requests for external key shredding fail.
+Send `tenant_id` and the current `expected_version` to enter `OFFBOARDING`. This closes normal tenant access and prevents later settings changes. The store remains intact.
+
+Omit `shred_openbao_transit_kek` or set it to the JSON boolean `false`. On a fresh request, `true` returns 409 because external key shredding is unavailable. Non-boolean values, including `"true"` and `null`, return 400. Neither rejection starts offboarding or saves a retry receipt.
 
 ## UpsertTeam
 
@@ -122,7 +124,7 @@ Read a page of `party_roles`. A `scim_group_id` marks an assignment managed thro
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Remove a local assignment by `party_role_id`. A synchronized assignment requires a change through its group mapping.
+Remove a local assignment by `party_role_id`. Other grants of the same role remain. An assignment with `scim_group_id` returns 409. To withdraw that group's grants for all members, [remove its mapping](directory.md#deletescimgrouprolemapping).
 
 ## GetSupportAccess
 
@@ -294,4 +296,6 @@ Send `site_id` and `space_id`. Returns `space`, the current root-to-leaf `path`,
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Send `site_id` to page through `spaces` by code. Optionally filter by `status` (`ACTIVE` or `RETIRED`) or `q` for a case-insensitive substring in the name, code or kind. Use `parent_space_id` for direct children or `top_level` set to true for roots.
+Send `site_id` to page through `spaces` by code. Omit `status` for both active and retired spaces or send the exact string `ACTIVE` or `RETIRED`. After the site access check, any other value, including a JSON object, returns 400.
+
+Use `q` for a case-insensitive substring in the name, code or kind. Use `parent_space_id` for direct children or `top_level` set to true for roots. All [filters apply before paging](../verification/actions.md#check-list-filters).

@@ -1,0 +1,121 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct ProvisionControlModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ProvisionControl {
+    NullId, NumberId, EmptyId, PaddedId, UnknownId,
+    NullReplace, TextReplace, BadCreate, MissingPatchId, BadPatch, Keyed,
+    Assign, Merge, Replace, Patch
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ProvisionAttempt {
+    priv group: bool
+    priv control: ProvisionControl
+}
+
+impl verify.Named<ProvisionAttempt> for ProvisionControlModel {
+    fn action_name(_m: Self,a: ProvisionAttempt) -> str { std.text.show(a) }
+}
+
+priv fn control_request(a: ProvisionAttempt,s: Membership,id: str,actor: str) -> (Doc,u64) {
+    let q = field(if a.group { "displayName" } else { "userName" },"revised")
+    q.set("id",id)
+    if a.control is .MissingPatchId | .BadPatch | .Patch {
+        if a.group { q = scim_add_request(id,actor,true) }
+        else {
+            let edit = selected_edit("replace","active")
+            edit.toggle("value",!s.active)
+            q = user_patch(id,[edit])
+        }
+    }
+    let status: u64 = match a.control {
+        .NullId => { q.fields.insert("id",.Null); 400 }
+        .NumberId => { q.number("id",2); 400 }
+        .EmptyId => { q.set("id",""); 400 }
+        .PaddedId => { q.set("id"," $id "); 404 }
+        .UnknownId => { q.set("id","unknown"); 404 }
+        .NullReplace => { q.fields.insert("replace",.Null); 400 }
+        .TextReplace | .BadPatch => { q.set("replace","true"); 400 }
+        .BadCreate => { q.remove("id"); q.number("replace",1); 400 }
+        .MissingPatchId => { q.remove("id"); 400 }
+        .Keyed => { q.set("idempotency_key","edit"); 400 }
+        .Assign => 200
+        .Merge => { q.toggle("replace",false); 200 }
+        .Replace | .Patch => { q.toggle("replace",true); 200 }
+    }
+    (q,status)
+}
+
+// Rebuild one mapped group and one independent grant at each edge. Only
+// account activity and group membership carry over to the next decision.
+priv fn provision_transition(s: Membership,a: ProvisionAttempt) -> Membership fails { Fault } {
+    let t = trial_tx()
+    let profile = field("userName","original")
+    profile.set("displayName","Responder")
+    profile.toggle("active",s.active)
+    let actor = commit_test(mut t,.ProvisionUser,profile)?.require("id")?
+    let grant = field("engaged_subject_id",actor)
+    grant.set("spicedb_relation","viewer")
+    let manual = commit_test(mut t,.UpsertPartyRole,grant)?.require("party_role_id")?
+    let roster = field("displayName","Duty")
+    if s.member { roster.put<Vec<Doc>>("members",[field("value",actor)]) }
+    let group = commit_test(mut t,.ProvisionGroup,roster)?.require("id")?
+    let mapping = field("group_id",group)
+    mapping.set("spicedb_relation","viewer")
+    let _ = commit_test(mut t,.UpsertScimGroupRoleMapping,mapping)?
+
+    let op = if a.group { Operation.ProvisionGroup } else { Operation.ProvisionUser }
+    let id = if a.group { group.clone() } else { actor.clone() }
+    let (q,status) = control_request(a,s,id,actor)
+    if status != 200 {
+        if !refused_command(mut t,op,q,status) { fail conflict("invalid control changed the directory") }
+        return s
+    }
+    let saved = commit_test(mut t,op,q)?
+    let next = s
+    if a.control == .Replace {
+        if a.group { next.member = false } else { next.active = true }
+    }
+    if a.control == .Patch {
+        if a.group { next.member = true } else { next.active = !s.active }
+        let before = std.json.encode(t.data)
+        let _ = commit_test(mut t,op,q)?
+        if before != std.json.encode(t.data) { fail conflict("repeat patch changed the directory") }
+    }
+    let label = if a.group { if a.control == .Patch { "Duty" } else { "revised" } }
+        else if a.control == .Replace { "revised" } else { "Responder" }
+    if !a.group {
+        let login = if a.control == .Patch { "original" } else { "revised" }
+        let current = commit_test(mut t,.GetUser,field("id",id))?
+        if saved.require("userName")? != login || current.require("userName")? != login ||
+            current.require("displayName")? != label { fail conflict("unexpected provisioned identity") }
+    }
+    next.broken = saved.text("id") != id || saved.text("displayName") != label ||
+        !check_directory(t,next,group,actor,manual)?
+    next
+}
+
+impl verify.Model<Membership,ProvisionAttempt> for ProvisionControlModel {
+    fn init(_m: Self,mut out: Vec<Membership>) { out.push(Membership { mapped:true,member:true }) }
+    fn actions(_m: Self,_s: Membership,mut out: Vec<ProvisionAttempt>) {
+        for group in [true,false] {
+            for control in ProvisionControl.values() { out.push(ProvisionAttempt { group,control }) }
+        }
+    }
+    fn step(_m: Self,s: Membership,a: ProvisionAttempt) -> Option<Membership> {
+        .Some(provision_transition(s,a) ?? Membership { broken:true })
+    }
+    fn check(_m: Self,s: Membership,mut errors: Vec<verify.FailureId>) {
+        if s.broken { errors.push(verify.FailureId.invariant("ProvisionControls",.Custom("unexpected write or assignment"))) }
+    }
+}
+
+test "model: directory controls preserve the target, active team and independent grant across retries" {
+    let spec = verify.spec<ProvisionControlModel,Membership,ProvisionAttempt>(ProvisionControlModel {})
+    let run = spec.try_explore(.{ name:"ProvisionControls",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 120
+}

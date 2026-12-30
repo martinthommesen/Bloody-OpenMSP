@@ -35,7 +35,15 @@ blood test tests/state/edge_zone.blood --engine native
 | [Action reviews](../../tests/state/action_review.blood) | 56 states and 896 edges across amendments, two voter roles, stale inputs, hidden work, replay and restart. Checks decision controls and the committed action. | Arbitrary input schemas and real browsers |
 | [Approval previews](../../tests/state/approval_preview.blood) | 336 states and 10,080 edges vary all 21 tools, eight input conditions and recovery intent. Incomplete proposals have no decision controls. [Signed form checks](../../tests/workspace/approval_retries.blood) exercise both submission orders, retries, stale forms and a vote after amendment. | Accuracy of the provider revision and actual remote effect |
 | [Action dispatch](../../tests/state/action_claims.blood) | 48 states and 672 edges cover both planes before and after dispatch, lease ownership, ticket closure, stale impact, cancellation, renewal status, evidence and lost responses. | Provider-side guarantees and network faults |
-| [Execution links](../../tests/state/execution_links.blood) | 56 states and 560 edges check ticket identity, visibility, list membership, detail reads and current or stale cancellation. | Simultaneous changes after a page was read |
+| [Execution links](../../tests/state/execution_links.blood) | 56 states and 560 edges check ticket identity, visibility, list membership, detail reads and current or stale cancellation. The execution, approval and action lists return 400 for a Boolean work reference and 404 for a hidden or missing ticket. A Boolean status takes precedence over that 404 and returns 400. | Simultaneous changes after a page was read |
+
+## Check list filters
+
+| Model | Finite scope and invariant | Outside this proof |
+| --- | --- | --- |
+| [Execution, action, approval, delivery, space and coverage filters](../../tests/state/list_filters.blood) | 364 states and 10,192 edges vary 13 filters, 14 inputs and empty or single-row lists. Check both action IDs, Unicode padding, an embedded line separator and a JSON object keyed by a valid value. Verify counts and matches, repeated rejection, correction and unchanged tenant and directory data. | Arbitrary strings, concurrent edits, multiple rows and live delivery |
+
+[Command scenarios](../../tests/list_filters.blood) combine filters with paging, expiry and subscription retirement. [Site spaces](../../tests/spaces/structure.blood) and [shadow coverage](../../tests/shadow/coverage.blood) each start with two rows and a one-row page. After a rejected object, an exact string selects the second row with no continuation. Company coverage totals stay the same.
 
 ## Trace activity and control usage
 

@@ -1,0 +1,119 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RequestServiceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ServiceSubmission { NoServices, Omitted, Blank, Selected, Withdrawn, Foreign, Unsubscribed, Padded, Duplicate, WrongTenant }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ServiceForm {
+    priv web: bool = false
+    priv entry: ServiceSubmission = .Omitted
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ServiceFormAction { SwitchRenderer, Submit(ServiceSubmission) }
+
+priv fn withdraw_request_service(s: Server,id: str) needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let edge = request_service_link("northstar",id)
+    edge.set("assertion_kind","EDGE_RETIRE")
+    let _ = sample_command(s,.IngestAssertions,field<Vec<Doc>>("assertions",[edge]))?
+}
+
+priv fn check_service_submission(state: ServiceForm) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed,std.sys.IoError } {
+    let s = request_service_server(if state.entry == .NoServices { 0u64 } else { 1u64 })?
+    let id = "sid:cfs:northstar:0"
+    provide { Web(s.clone()) } {
+        let cookie = form_cookie(http.call_req(form_request("/login","persona=requester")))?
+        let path = if state.web { WEB_NEW } else { REQUEST_START }
+        let editor = create_editor(visit(path,cookie).body_text()?)?
+        if editor.contains(WEB_MARK) != state.web { return false }
+        if !request_focus_matches(editor,state.entry != .NoServices) { return false }
+        let offered = offered_services(editor)?
+        if state.entry == .NoServices {
+            if editor.contains("impacted_cfs_uri") { return false }
+        } else if offered != [id.clone()] { return false }
+        let blank = request_service_body(editor,"Cooling",4)?
+        append_query(mut blank,"description_md","Office <A> & clinic")
+        let chosen = "$blank&impacted_cfs_uri=$id"
+        let body = match state.entry {
+            .NoServices | .Omitted => blank.clone()
+            .Blank => "$blank&impacted_cfs_uri="
+            .Selected => chosen.clone()
+            .Withdrawn => {
+                withdraw_request_service(s,id)?
+                chosen.clone()
+            }
+            .Foreign => "$blank&impacted_cfs_uri=sid:cfs:frostline:0"
+            .Unsubscribed => "$blank&impacted_cfs_uri=sid:unsubscribed"
+            .Padded => "$blank&impacted_cfs_uri=+$id+"
+            .Duplicate => "$chosen&impacted_cfs_uri="
+            .WrongTenant => chosen.replace("tenant=northstar","tenant=frostline")
+        }
+        let before = std.sys.Fs.read(s.path)?
+        let submitted = http.call_req(form_request(REQUEST_START,body,cookie))
+        let accepted = state.entry is .NoServices | .Omitted | .Blank | .Selected
+        if !accepted {
+            let status: u16 = if state.entry == .Duplicate { 400 } else { 403 }
+            if submitted.status != status || std.sys.Fs.read(s.path)? != before { return false }
+            body = blank.clone()
+            if state.entry is .Withdrawn | .Foreign {
+                let retry = create_editor(submitted.body_text()?)?
+                if !request_focus_matches(retry,state.entry != .Withdrawn) { return false }
+                if !retry.contains("Your request was not submitted") || !retry.contains("value=\"Cooling\"") ||
+                    !retry.contains("value=\"4\" selected") || !retry.contains("Office &lt;A&gt; &amp; clinic") ||
+                    retry.contains("sid:cfs:frostline:0") || retry.contains(id) != (state.entry == .Foreign) { return false }
+                body = request_service_body(retry,"Cooling",4)?
+                append_query(mut body,"description_md","Office <A> & clinic")
+            }
+            submitted = http.call_req(form_request(REQUEST_START,body,cookie))
+        }
+        if submitted.status != 303 { return false }
+        if state.entry == .Selected { withdraw_request_service(s,id)? }
+        let saved = std.sys.Fs.read(s.path)?
+        let replay = http.call_req(form_request(REQUEST_START,body,cookie))
+        if replay.status != 303 || replay.header("Location") != submitted.header("Location") || std.sys.Fs.read(s.path)? != saved { return false }
+        let rows = sample_command(s,.ListWorkItems,Doc {})?.items("work_items")
+        if rows.len() != 1 || rows[0].text("kind") != "TROUBLE_TICKET" || rows[0].text("title") != "Cooling" ||
+            rows[0].num("priority") != 4 { return false }
+        if state.entry == .Selected { rows[0].strings("impacted_cfs_uris") == [id.clone()] }
+        else { !rows[0].has("impacted_cfs_uris") }
+    }
+}
+
+impl verify.Named<ServiceFormAction> for RequestServiceModel {
+    fn action_name(_m: Self,a: ServiceFormAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ServiceForm,ServiceFormAction> for RequestServiceModel {
+    fn init(_m: Self,mut out: Vec<ServiceForm>) { out.push(ServiceForm {}) }
+    fn actions(_m: Self,_s: ServiceForm,mut out: Vec<ServiceFormAction>) {
+        out.push(.SwitchRenderer)
+        for entry in ServiceSubmission.values() { out.push(.Submit(entry)) }
+    }
+    fn step(_m: Self,s: ServiceForm,a: ServiceFormAction) -> Option<ServiceForm> {
+        let next = s
+        match a {
+            .SwitchRenderer => next.web = !s.web
+            .Submit(entry) => next.entry = entry
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: ServiceForm,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.TapeCtrl.seed(512)
+            if !(check_service_submission(s) ?? false) {
+                errors.push(verify.FailureId.invariant("requester service attribution and retry",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: requester incident choices bind to current portal eligibility and a single receipt" {
+    let spec = verify.spec<RequestServiceModel,ServiceForm,ServiceFormAction>(RequestServiceModel {})
+    let run = spec.try_explore(.{ name:"affected service",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 220
+}

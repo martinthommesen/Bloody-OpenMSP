@@ -24,7 +24,9 @@ Pass `alarm_id` to read the current `alarm`, including its state and any linked 
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Returns a page of `alarms`. Filter by `work_item_id`, `affected_resource_uri` or a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted.
+Returns a page of `alarms`. For `work_item_id`, copy the linked ticket’s `id` exactly. A display key such as `INC-1` does not match. Omit the field or send an empty string to leave this filter open. A non-string value, including `null`, returns 400.
+
+For `affected_resource_uri`, supply a nonblank string. The command trims surrounding whitespace and resolves resource aliases. Use a `states` array containing `RAISED`, `UPDATED` or `CLEARED`. An empty array leaves the state unrestricted.
 
 ## AcknowledgeAlarm
 
@@ -48,7 +50,9 @@ A page naming an alarm requires `operations` access and remains private. Pass `e
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read visible `pages` with their delivery status, newest first. Narrow the result with `team_id`, `work_item_id`, `alarm_id`, `escalation_policy_id`, `statuses` or `only_mine`. Acknowledgement and external delivery have separate states.
+Read visible `pages` with their delivery status, newest first. Set `only_mine` to the JSON boolean `true` to match the page’s recorded responder, even after another person resolves it. Omit it or send `false` to include other responders. Acknowledgement and external delivery have separate states.
+
+Filter by exact `team_id`, `work_item_id`, `alarm_id` or `escalation_policy_id`. Use the [same ID rules as the roster](coverage.md#listoncallschedules) and omit unused IDs. Supply `statuses` as an array of `TRIGGERED`, `ACKNOWLEDGED`, `EXHAUSTED` or `RESOLVED`. An empty array includes every status. The service applies all filters before counting and paging. Malformed IDs, wrong types and unknown statuses return 400 even when no pages are visible.
 
 ## AcknowledgeIncidentPage
 
@@ -98,7 +102,13 @@ Provider staff pass `master_work_item_id` for a page of `children` with membersh
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Provider staff supply `master_work_item_id` and a reviewed `sanitized_public_message_md`. The message goes to opted-in children as requester-visible text. Remove private details yourself. The handler rejects `@` but cannot guarantee redaction. Set `resolve_all_children` only to resolve eligible children too. Inspect `outcomes`, `operation_id` and `updated_child_ticket_count`.
+Provider staff supply `master_work_item_id` and a reviewed `sanitized_public_message_md`, even when no children have opted in. Only the owner can update children in another company. Remove private details yourself. The handler rejects `@` but cannot guarantee redaction.
+
+Include visible text. Whitespace, zero-width marks, soft hyphens and blank Hangul or Braille cells alone do not count. Tabs, carriage returns and line feeds are allowed. Other controls in U+0000–U+001F and all characters in U+007F–U+009F are rejected. The service trims ASCII spaces, tabs, carriage returns and line feeds from both ends and preserves the rest of the accepted message.
+
+Omit `resolve_all_children` or set it to `false` to post a requester-visible note to opted-in children. Set it to `true` to also resolve eligible children. For a new broadcast, an invalid message or a non-boolean flag returns 400 before the service records a broadcast or changes any ticket.
+
+Inspect `outcomes`, `operation_id` and `updated_child_ticket_count`. A valid broadcast with no recipients reports zero updates. An authorized retry with the same idempotency key and unchanged input returns the saved result, even if a child has since joined. Use a new key for a new message.
 
 ## DetachFromMajorIncidentSwarm
 
