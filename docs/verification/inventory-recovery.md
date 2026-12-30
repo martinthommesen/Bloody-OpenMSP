@@ -30,7 +30,7 @@ The [profile check](record-read-cycles.md) selects one exercise. Without a profi
 
 ## Install once
 
-Follow the [private target setup](stage-lab.md) on Linux x86-64 through the preflight after restart. Stay in that Bash shell. Use an empty database dedicated to this trial and matching PostgreSQL 17 or 18 tools, including `pg_dump` and `pg_restore`. Allow space for the original, dump, restored database and transaction log. Keep any failed trial intact for diagnosis.
+Follow the [private target setup](stage-lab.md) on Linux x86-64 through the preflight and `require_layout` after restart. Stay in that Bash shell. Use an empty database dedicated to this trial and matching PostgreSQL 17 or 18 tools, including `pg_dump` and `pg_restore`. Allow space for the original, dump, restored database and transaction log. Keep any failed trial intact for diagnosis.
 
 ```sh
 inventory_trial() (
@@ -62,28 +62,30 @@ Require exit 0, exactly one executed and passed test without cached results, ski
 
 ## Reopen and restore
 
-Keep the `inventory_trial` and `inventory_counts` functions from the installation you just ran. Use only the functions for that fixture throughout recovery. Stop all other clients. Restart this trial's server and repeat the checks without posting new facts.
+Keep the `inventory_trial` and `inventory_counts` functions from the installation you just ran, including when you follow this procedure for the [regional fixture](inventory-region.md#restart-and-restore). Stop all other clients. After restart and again after restore, run the lab's `require_layout` before reading or counting inventory. A detached partition can hide observations from a parent table scan.
 
 ```sh
 clean_pg "$BIN/pg_ctl" -D "$DATA" -m fast -w stop
 clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
+require_layout
 inventory_trial read
 inventory_counts
 ```
 
-Require the original fingerprint and counts. Stop on any discrepancy. In this disposable cluster only, save a logical backup, retain the installed database under another name and restore to an empty database. Do not substitute a shared service or any other dump.
+Require the original fingerprint and counts. Stop on any discrepancy. In this disposable cluster only, save a full logical backup, retain the installed database under another name and restore to an empty database. [Load through the partition roots](postgres-runner.md#check-the-record-layout) so the target routes each record and membership. Do not substitute a shared service or any other dump.
 
 ```sh
 archive=$(mktemp "$SOCKET/inventory.XXXXXXXX")
 connection="dbname=qualification requirepeer=$ACCOUNT require_auth=none passfile=$SOCKET/unused connect_timeout=5"
 flags=(-w -h "$SOCKET" -p 57543 -U "$ACCOUNT" -d "$connection")
-clean_pg "$BIN/pg_dump" "${flags[@]}" -Fc --quote-all-identifiers --file "$archive"
+clean_pg "$BIN/pg_dump" "${flags[@]}" -Fc --quote-all-identifiers --load-via-partition-root --file "$archive"
 owner_psql postgres \
     -c 'ALTER DATABASE qualification RENAME TO installed_inventory' \
     -c 'CREATE DATABASE qualification TEMPLATE template0' \
     -c 'REVOKE ALL ON DATABASE qualification FROM PUBLIC' \
     -c 'GRANT CONNECT ON DATABASE qualification TO openmsp'
 clean_pg "$BIN/pg_restore" "${flags[@]}" --single-transaction --exit-on-error "$archive"
+require_layout
 inventory_trial read
 inventory_counts
 ```
@@ -102,7 +104,7 @@ These measurements cover one caller at a time and small synthetic payloads. They
 
 ## Compare alias and count lookups
 
-Use two builds that differ only in [how they look up aliases and counts](record-node-detail.md#check-alias-and-count-lookup). Keep the record schema, checkpoint encoding and fixture identical. For example, compare separate and combined lookups on two builds of `record-qualification/10`. A `/10` reader will refuse a retained `/9` fixture before the first timed read. Preserve older targets and use a fresh database for a different schema.
+Use two builds that differ only in [how they look up aliases and counts](record-node-detail.md#check-alias-and-count-lookup). Keep the record schema, partition layout, checkpoint encoding and fixture identical. Results for `record-qualification/10` apply only to the layout tested then. Preserve older targets and install a fresh fixture for the partitioned tables, even if a retained header has the same schema identifier.
 
 Alternate read-only runs on the same retained fixture and server version. Check the original fingerprint and counts after each run. Record cache conditions and failures. Compare each command's timing distribution separately.
 
