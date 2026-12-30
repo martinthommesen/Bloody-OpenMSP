@@ -1,6 +1,6 @@
 # Compare fresh and reused PostgreSQL reads
 
-The [serial comparison](../../tests/postgres/read_cycles.blood) asks how much connection setup and cleanup cost for four authorized reads on one fixed fixture. Both modes execute the same read-only commands against the private PostgreSQL store. A separate v25 read supplies the expected reply for each job.
+The [serial comparison](../../tests/postgres/read_cycles.blood) asks how much connection setup and cleanup cost for four authorized reads on one fixed fixture. Both modes execute the same read-only commands against the private PostgreSQL store. A separate v25 read supplies the expected reply for each job. Before opening the shared connection, the [same check as the concurrent batch](record-competition.md) compares both complete alarm documents in that reference page with the original ingest results in order.
 
 ## Run on a fresh fixture
 
@@ -104,6 +104,8 @@ For a fresh call, add its three intervals. Compare that cost with the correspond
 ## Reject invalid evidence
 
 Require `valid` and `unchanged`, `failure` equal to `None`, and status 200 with `matched` on every call. Every measured interval must advance. The first detected failure stops further reads. The collector retains the accepted prefix and any failing call in its expected slot, then closes the session. A database error during a command yields status 503. A close failure can invalidate a matched reply. The report omits bodies, diagnostics, credentials, record keys and backend IDs. Its line is limited to 16,384 bytes before the line feed.
+
+If the reference page differs from the original alarms, the direct run reports `Store`, zero calls and `unchanged` set to false. It has no usable timings.
 
 The comparison checks the v25 snapshot and [visible sealed records](../../tests/postgres/progress.blood) in all three company scopes before and after the run. The [scope exercise](record-scope.md) checks membership separately. This small serial comparison cannot establish throughput, tail latency, pooling safety or performance under contention.
 
