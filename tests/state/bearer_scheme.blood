@@ -1,0 +1,106 @@
+namespace openmsp
+
+// Use Blood's HTTP parser and the gateway's own identity selection.
+// Keep credentials out of the response, state keys and failure reports.
+priv layer BearerIdentity(move server: Server,move expected: Option<Principal>): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get,"/scim/v2/Users",1)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let result = try authenticate(server,req)
+        let agrees = match expected {
+            .Some(who) => result is .Ok(actual) && actual == who
+            .None => result is .Err(e) && e.status == 401 && e.code == "unauthenticated"
+        }
+        if agrees { http.Response.status(204) } else { http.Response.status(409) }
+    }
+}
+
+priv struct BearerModel {
+    priv server: Server
+    priv configured: Principal
+    priv issued: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SchemeInput { Configured, Issued, ChangedKey, ChangedPrefix, Missing }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SchemeCase { priv letters: u64 = 0, priv input: SchemeInput = .Configured }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SchemeStep { Toggle(u64), Supply(SchemeInput) }
+
+priv fn scheme_spelling(letters: u64) -> str {
+    let lower = "bearer"
+    let upper = "BEARER"
+    let scheme = ""
+    for i in 0..6 {
+        if (letters & (1u64 << i)) == 0 { scheme.push(lower[i..i+1]) }
+        else { scheme.push(upper[i..i+1]) }
+    }
+    scheme
+}
+
+priv fn scheme_agrees(m: BearerModel,s: SchemeCase) -> bool {
+    let token = match s.input {
+        .Configured => SCHEME_TEST_KEY.clone()
+        .Issued => m.issued.clone()
+        .ChangedKey => std.text.upper(SCHEME_TEST_KEY)
+        .ChangedPrefix => m.issued.replace("scim.","SCIM.")
+        .Missing => ""
+    }
+    let expected: Option<Principal> = match s.input {
+        .Configured => .Some(m.configured.clone())
+        .Issued => .Some(Principal { tenant:"acme",role:.Scim,actor:digest(m.issued) })
+        .ChangedKey | .ChangedPrefix | .Missing => .None
+    }
+    let scheme = scheme_spelling(s.letters)
+    provide { BearerIdentity(m.server.clone(),move expected) } {
+        for gap in [" ","   "] {
+            let req = http.TestReq.get("/scim/v2/Users").header("Authorization","$scheme$gap$token")
+            let result = http.call_req(req)
+            if result.error.is_some() || result.status != 204 { return false }
+        }
+    }
+    true
+}
+
+impl verify.Named<SchemeStep> for BearerModel {
+    fn action_name(_m: Self,a: SchemeStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SchemeCase,SchemeStep> for BearerModel {
+    fn init(_m: Self,mut out: Vec<SchemeCase>) { out.push(SchemeCase {}) }
+    fn actions(_m: Self,_s: SchemeCase,mut out: Vec<SchemeStep>) {
+        for i in 0..6 { out.push(.Toggle(i)) }
+        for value in SchemeInput.values() { out.push(.Supply(value)) }
+    }
+    fn step(_m: Self,s: SchemeCase,a: SchemeStep) -> Option<SchemeCase> {
+        let next = s
+        match a {
+            .Toggle(i) => next.letters = s.letters ^ (1u64 << i)
+            .Supply(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: SchemeCase,mut errors: Vec<verify.FailureId>) {
+        if !scheme_agrees(m,s) { errors.push(verify.FailureId.invariant("BearerScheme",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: every Bearer spelling preserves the selected identity and exact token bytes" {
+    let spellings = Set.new<str>()
+    for n in 0..64 { assert spellings.insert(scheme_spelling(n)) }
+    let t = trial_tx()
+    let body = commit_test(mut t,.CreateScimToken,field("ttl_seconds",60u64))?
+    let issued = body.require("plaintext_bearer_token")?
+    let configured = t.who.clone()
+    let keys = Map.new<str,Principal>()
+    keys.insert(SCHEME_TEST_KEY.clone(),configured.clone())
+    let server = Server { path:"",secret:STORE_TEST_KEY,keys:bind_keys(std.json.encode(keys))? }
+    let spec = verify.spec<BearerModel,SchemeCase,SchemeStep>(BearerModel { server,configured,issued })
+    let run = spec.try_explore(.{ name:"BearerScheme",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 320 && run.space.generated_edges() == 3520
+}
