@@ -12,7 +12,7 @@ Both modes take `--synthetic SOCKET_DIR SERVER_OS_ACCOUNT CLIENT_OS_ACCOUNT` bef
 | --- | --- |
 | 1 | The trusted v25 snapshot ID kept separately from the target, 64 lowercase hexadecimal characters. |
 | 2 | The exact company slug, 1–64 lowercase ASCII letters, digits or internal hyphens. |
-| 3 | The internal `alarm.id` in canonical lowercase version 8 UUID form. |
+| 3 | The internal `alarm.id` in canonical lowercase version 8 UUID form. The third group starts with `8` and the fourth with `8`, `9`, `a` or `b`. |
 | 4 | Only for `--read`, the original single-line JSON receipt from `--prepare`, byte for byte. |
 
 [Preparation](../../adapters/checked_alarm_cli.blood) uses `OPENMSP_DB` and `OPENMSP_SECRET` to reconcile the source with the target. It returns the comparison, transfer token and selected binding. The comparison contains `snapshot_id`, `verified_scopes` and `transfer_fingerprint`. Each digest is 64 lowercase hex characters. The transfer fingerprint and token serve different purposes. Keep the exact receipt, including field order and newline.
@@ -129,6 +129,6 @@ Exit 2 indicates invalid arguments, private input or host. Exit 1 indicates an u
 blood test tests/checked_alarm_cli.blood tests/state/checked_alarm_cli.blood --engine native
 ```
 
-The [native controls](../../tests/checked_alarm_cli.blood) check exact arguments and lines with `std.Tape`, malformed input, a stale source and a blocked connection. Standard input is capped at 1,024 bytes with one additional byte probed for overflow. The longest valid selection uses 167 bytes. A receipt for 65,535 scopes adds 364 bytes, giving 531 in total.
+The [native controls](../../tests/checked_alarm_cli.blood) check exact arguments and lines with `std.Tape`, malformed input, a stale source and a blocked connection. Both modes exercise all 16 first digits of the fourth UUID group. A wrong variant returns exit 2 before storage access. Standard input is capped at 1,024 bytes with one additional byte probed for overflow. The longest valid selection uses 167 bytes. A receipt for 65,535 scopes adds 364 bytes, giving 531 in total.
 
-Require nonempty exhaustive `Proved` from the [model](../../tests/state/checked_alarm_cli.blood) over 27 states and 729 edges. Each fresh invocation can follow any other, including retry after refusal. Only a confirmed receipt for the supplied source or the matching tenant and alarm reply can succeed. Check both output failures, lost commit, malformed selections, wrong results and private fault text. The model starts with an actual local GetAlarm response and substitutes database outcomes. It excludes SQL execution, identity at the socket, arbitrary byte streams, concurrent changes, writer exclusion and durable storage of stdout.
+Require nonempty exhaustive `Proved` from the [model](../../tests/state/checked_alarm_cli.blood) over 29 states and 841 edges. Each fresh invocation can follow any other, including retry after refusal. Only a confirmed receipt for the supplied source or the matching tenant and alarm reply can succeed. Check both output failures, lost commit, malformed selections including wrong UUID version and variant, wrong results and private fault text. The model starts with an actual local GetAlarm response and substitutes database outcomes. It excludes SQL execution, identity at the socket, arbitrary byte streams, concurrent changes, writer exclusion and durable storage of stdout.
