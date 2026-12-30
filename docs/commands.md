@@ -45,7 +45,7 @@ Authorization and consistency checks still run. Work records must remain visible
 
 ## Drain a tenant's audit backlog
 
-Call `SealMerkleAnchor` as a tenant administrator or owner. Use fresh requests without an `idempotency_key` to observe progress. The [audit handler](../domains/audit.blood) verifies the journal and prior anchors before every poll. An omitted or zero `max_batch_entries` seals all pending entries. A positive limit caps each batch at that many entries, up to 100,000.
+Call `SealMerkleAnchor` as a tenant administrator or owner. Use fresh requests without an `idempotency_key` to observe progress. The [audit handler](../domains/audit.blood) verifies the journal and prior anchors before every poll. Send `max_batch_entries` as an unsigned integer. An omitted or zero limit seals all pending entries. A value of the wrong type returns 400 without saving an anchor or consuming a fresh retry key. A positive limit caps each batch at that many entries, up to 100,000.
 
 Each anchor covers the inclusive range `from_seq` through `to_seq` starting immediately after its predecessor. The target is the latest tenant change outside the `anchor` collection, including secondary writes. Writing an anchor adds a journal record. A tail of only those records returns `no_unanchored_entries: true` without another write. The next tenant change brings those records into range. The journal head can therefore exceed the last covered sequence while the job is idle.
 
