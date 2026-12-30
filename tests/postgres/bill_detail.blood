@@ -91,3 +91,169 @@ test "only selected readers can compare issued bills, never the ledger or a deli
         assert excluded is .Err(e) && e.status == 400 && e.message == "command outside record qualification"
     }
 }
+
+priv struct IssuedBillTrial {
+    priv pin: str
+    priv reads: Vec<ServiceRead>
+    priv bill: Doc
+}
+
+// Delegate one site from a company-wide grant. Revoking the issuer later
+// must hide the statement without editing or deleting the delegated grant.
+priv fn delegate_bill(source: FinancialSource,site: str,issuer: Principal,reader: str) -> str
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = source.local
+    let grant = site_permission(source.tx,issuer.actor,"site_id",site,["VIEW","BILLING","ADMINISTER"])
+    grant.remove("site_id")
+    grant.toggle("company_wide",true)
+    grant.put("subject_role",issuer.role)
+    grant.set("idempotency_key","sponsor-$reader")
+    let id = test_owner(s,.GrantSiteAccess,grant)?.child("grant").require("id")?
+    let child = site_permission(source.tx,reader,"site_id",site,["VIEW","BILLING"])
+    child.set("parent_grant_id",id)
+    let input = finance_request(child,"delegate-$reader")
+    let saved = run_command(s.path,s.secret,issuer,.GrantSiteAccess,input)?.read<Doc>("grant")?
+    if saved.require("parent_grant_id")? != id { fail conflict("missing billing delegation") }
+    id
+}
+
+priv fn issued_bill_trial(source: FinancialSource) -> IssuedBillTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = source.local
+    let _ = inspect_store(s.path,s.secret,source.snapshot)?
+    let bill = financial_row(source.tx,"site_bill",1)?
+    let id = bill.require("id")?
+    let site = bill.require("site_id")?
+    let owner = commerce_reviewer()
+    let admin = Principal { tenant:"acme",actor:"office",role:.Admin }
+    let manager = Principal { tenant:"acme",actor:"manager",role:.Client }
+    let reader = site_principal("buyer")
+    let foreign = Principal { tenant:"west",actor:"manager",role:.Client }
+    let added = test_owner(s,.RegisterSite,finance_request(site_input("","annex"),"annex"))?
+    let annex = added.child("site").require("id")?
+    let _ = delegate_bill(source,site,manager,reader.actor)?
+    let ended = delegate_bill(source,site,site_principal("sponsor"),"retired")?
+    let revoke = field("grant_id",ended)
+    revoke.number("expected_version",1)
+    revoke.set("reason","Access ended")
+    let stopped = test_owner(s,.RevokeSiteAccess,finance_request(revoke,"end-sponsorship"))?
+    let position = stopped.read<Doc>("consistency")?
+    let before = inspect_store(s.path,s.secret,"")?
+    assert before.snapshot_id != source.snapshot && before.receipts == 15
+
+    let reads: Vec<ServiceRead> = []
+    for who in [owner.clone(),admin.clone(),manager.clone(),reader.clone()] {
+        for read in issued_bill_reads(s,who,bill,position)? { reads.push(read.clone()) }
+    }
+    let q = bill_query(bill)
+    let repeated = q.clone()
+    repeated.set("bill_id"," $id ")
+    repeated.set("idempotency_key","read-again")
+    for _ in 0..2 {
+        reads.push(checked_setting(s,reader,.GetSiteBill,repeated,.Ok(setting_reply("bill",bill,position))))
+    }
+
+    let wrong = bill_export(bill,"PDF")
+    wrong.set("site_id",annex)
+    let absent = bill_export(bill,"PDF")
+    absent.set("bill_id","absent")
+    let extra = bill_export(bill,"JSON")
+    let malformed = q.clone()
+    malformed.number("bill_id",4)
+    let padded = q.clone()
+    padded.set("site_id"," $site ")
+    let stale = field("consistency",field("min_jetstream_seq",std.u64.MAX))
+    reads.push(checked_setting(s,foreign,.GetSiteBill,q,.Err(denied())))
+    reads.push(checked_setting(s,site_principal("manager"),.GetSiteBill,q,.Err(denied())))
+    reads.push(checked_setting(s,site_principal("retired"),.ExportSiteBill,extra,.Err(denied())))
+    reads.push(checked_setting(s,reader,.GetSiteBill,wrong,.Err(denied())))
+    reads.push(checked_setting(s,manager,.ExportSiteBill,wrong,.Err(denied())))
+    reads.push(checked_setting(s,admin,.GetSiteBill,field("site_id","absent"),.Err(denied())))
+    reads.push(checked_setting(s,owner,.ExportSiteBill,absent,.Err(denied())))
+    reads.push(checked_setting(s,reader,.ExportSiteBill,bill_export(bill,"PDF"),.Err(invalid("invalid format"))))
+    reads.push(checked_setting(s,reader,.GetSiteBill,extra,.Err(invalid("unexpected field format"))))
+    reads.push(checked_setting(s,reader,.GetSiteBill,malformed,.Err(invalid("missing or invalid bill_id"))))
+    reads.push(checked_setting(s,reader,.GetSiteBill,padded,.Err(invalid("use an exact site_id"))))
+    reads.push(checked_setting(s,owner,.ExportSiteBill,stale,.Err(conflict("replica behind requested sequence"))))
+    assert reads.len() == 26 && inspect_store(s.path,s.secret,"")? == before
+    IssuedBillTrial { pin:before.snapshot_id.clone(),reads,bill }
+}
+
+test "billing grants and their issuers control both files after a closed accounting transfer" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sys.SimRandom } {
+        std.sim.TapeCtrl.seed(5801)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = issued_bill_trial(financial_source("/bills/delegated.db")?)?
+        let successes = 0u64
+        for read in trial.reads {
+            if read.answer.is_ok() {
+                assert record_command_scope(read.who,read.op,read.input)? == "acme"
+                successes += 1
+            }
+        }
+        assert successes == 14
+    }
+}
+
+priv fn bill_failure(mut db: openmsp.postgres.Session,who: Principal,op: Operation,q: Doc,error: Fault)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { openmsp.postgres.Error } {
+    let input = q.clone()
+    input.set("tenant_id","acme")
+    compare_observation_call(mut db,ServiceRead { who:who.clone(),op,input,answer:.Err(error.clone()) })?
+}
+
+// Insert fresh controls after the paired reads. No existing grant, issued
+// statement or ledger entry can be rewritten to manufacture these faults.
+priv fn check_bill_failures(mut db: openmsp.postgres.Session,bill: Doc,before: str)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let foreign = bill.clone()
+    foreign.set("id","wrong-owner")
+    foreign.set("tenant_id","west")
+    let malformed = bill.clone()
+    malformed.set("id","bad-evidence")
+    let lines = malformed.read<Vec<Doc>>("lines")?
+    assert lines.len() == 4
+    lines[0].set("unpriced","unrecognized")
+    malformed.put("lines",lines)
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    for row in [foreign.clone(),malformed.clone()] {
+        let key = RecordKey { family:"site_bill",id:row.require("id")? }
+        let address = record_location(STORE_TEST_KEY,"acme",key)
+        assert lookup_record(mut db,address)?.is_none() && row.read<u64>("version")? == 1
+        store_record(mut db,STORE_TEST_KEY,"acme",address,1,row)?
+    }
+    let added = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    assert added != before
+    let reader = site_principal("buyer")
+    let mismatch = conflict("record does not match its address")
+    let bad = conflict("The saved billing evidence does not match its declared fields.")
+    bill_failure(mut db,site_principal("retired"),.GetSiteBill,bill_query(foreign),denied())?
+    bill_failure(mut db,reader,.GetSiteBill,bill_export(foreign,"JSON"),invalid("unexpected field format"))?
+    bill_failure(mut db,reader,.GetSiteBill,bill_query(foreign),mismatch)?
+    bill_failure(mut db,reader,.ExportSiteBill,bill_export(foreign,"PDF"),mismatch)?
+    bill_failure(mut db,reader,.GetSiteBill,bill_query(malformed),bad)?
+    bill_failure(mut db,reader,.ExportSiteBill,bill_export(malformed,"CSV"),bad)?
+    assert alert_trial_contents(mut db,STORE_TEST_KEY)? == added
+}
+
+priv fn compare_record_bills(config: openmsp.postgres.Config,source: FinancialSource)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = source.local
+    let trial = issued_bill_trial(source)?
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        let before = stage_alert_states(mut db,s,trial.pin)?
+        let marks = trial_progress_rows(mut db)?
+        assert marks.len() == 3
+        for read in trial.reads { compare_observation_call(mut db,read)? }
+        assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+        check_bill_failures(mut db,trial.bill,before)?
+        assert trial_progress_rows(mut db)? == marks
+    }
+    expect_empty_acme_target(config,s.secret)?
+    let _ = inspect_store(s.path,s.secret,trial.pin)?
+}
