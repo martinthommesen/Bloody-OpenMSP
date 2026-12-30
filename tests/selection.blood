@@ -28,3 +28,125 @@ test "counting and rejecting rows borrow even long keys and nested payloads" {
     assert inbox_count(t) == 128
     assert empty_inbox(t)
 }
+
+priv fn assigned_work(mut t: Tx) {
+    for i in 0..128 {
+        let row = field("assigned_team_id","support-team-for-the-northwest-$i")
+        row.put("details",field("body","Synthetic work item number $i"))
+        t.data.rows.insert("work_item/group/$i",row)
+    }
+}
+
+// One prefix per collection. A late match must also leave its payload in place.
+@budget(max_heap_allocs:3,max_buffer_copies:0)
+priv fn references_team(t: Tx,id: str) -> bool { team_in_use(t,id) }
+
+test "team removal checks borrow long field values and matching work" {
+    let t = fixture()
+    assigned_work(mut t)
+    assert references_team(t,"support-team-for-the-northwest-127")
+    assert !references_team(t,"unassigned")
+    t.data.rows.insert("schedule/weekend",field("team_id","standby"))
+    t.data.rows.insert("policy/urgent",field("team_id","primary"))
+    assert references_team(t,"standby") && references_team(t,"primary")
+}
+
+@budget(max_heap_allocs:2,max_buffer_copies:0)
+priv fn no_service_nodes(t: Tx) -> bool { service_map_empty(t) }
+
+test "checking for service nodes borrows resources and deliveries" {
+    for kind in ["service_resource","service_delivery"] {
+        let t = fixture()
+        t.data.rows.insert("service_resource_update/other",Doc {})
+        assert no_service_nodes(t)
+        for i in 0..128 {
+            t.data.rows.insert("$kind/$i",field("details",field("name","Synthetic node number $i")))
+        }
+        assert !no_service_nodes(t)
+    }
+}
+
+// Measure only preparation. The command owns its new record and display key.
+priv fn work_allocations(t: Tx,q: Doc) -> (str,u64,u64) fails { Fault } {
+    let start = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let row = work_record(t,q)?
+    let used = std.perf.heap_allocs() - start
+    let copied = std.perf.buffer_copies() - copies
+    (row.text("display_key"),used,copied)
+}
+
+test "numbering work and checking the assigned team do not copy other records" {
+    let t = fixture()
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"Slow","assigned_team_id":"desk"}"#)?
+    t.data.rows.insert("team/desk",Doc {})
+    let (initial,allocs,copies) = work_allocations(t,q)?
+    assigned_work(mut t)
+    t.data.rows.insert("team/desk",field("details",field("name","Synthetic service desk")))
+    let (next,more_allocs,more_copies) = work_allocations(t,q)?
+    assert initial == "INC-1" && next == "INC-129"
+    assert more_allocs == allocs
+    assert more_copies == copies
+}
+
+test "display keys count hidden work across kinds once despite refusals and retries" {
+    let t = trial_tx()
+    let team = commit_test(mut t,.UpsertTeam,parse(r#"{"slug":"support","display_name":"Desk"}"#)?)?.child("team")
+    let q = parse(r#"{"kind":"PROBLEM","title":"Private","visibility":"MSP_INTERNAL","assigned_team_id":"missing","idempotency_key":"first"}"#)?
+    assert refused_command(mut t,.CreateWorkItem,q,404)
+    q.set("assigned_team_id",team.text("id"))
+    let first = commit_test(mut t,.CreateWorkItem,q)?
+    assert first.child("work_item").text("display_key") == "PRB-1"
+    let saved = std.json.encode(t.data)
+    assert commit_test(mut t,.CreateWorkItem,q)?.ordered() == first.ordered()
+    assert std.json.encode(t.data) == saved
+    let remove = field("team_id",team.text("id"))
+    remove.number("expected_version",team.num("version"))
+    assert refused_command(mut t,.DeleteTeam,remove,409)
+    t.who.role = .Requester
+    t.who.actor = "kim"
+    assert refused_command(mut t,.GetWorkItem,field("id_or_display_key","PRB-1"),404)
+    let public = parse(r#"{"kind":"TROUBLE_TICKET","title":"Visible"}"#)?
+    let second = commit_test(mut t,.CreateWorkItem,public)?.child("work_item")
+    assert second.text("display_key") == "INC-2"
+    let reply = commit_test(mut t,.GetWorkItem,field("id_or_display_key","INC-2"))?
+    assert reply.child("work_item").text("id") == second.text("id")
+}
+
+test "first text match agrees with display defaults and exact string equality" {
+    verify.property(.{ name:"FirstTextMatch",seed:9501,trials:64 }) { mut tape =>
+        let t = fixture()
+        let values: Vec<str> = ["","true","7","  水  ","a long string with a trailing space "]
+        let needle = values[tape.pick(values.len())]
+        let expected = ""
+        for i in 0..tape.pick(16) {
+            let id = "row/$i"
+            let row = field("id",id)
+            match tape.pick(8) {
+                0 => {}
+                1 => row.fields.insert("tag",.Null)
+                2 => row.number("tag",7)
+                3 => row.toggle("tag",true)
+                4 => row.put("tag",field("value",needle))
+                _ => row.set("tag",values[tape.pick(values.len())])
+            }
+            if expected.is_empty() && row.text("tag") == needle { expected = id.clone() }
+            t.data.rows.insert("item/$id",row)
+        }
+        let found = try t.find("item","tag",needle)
+        match found {
+            .Ok(row) => !expected.is_empty() && row.text("id") == expected
+            .Err(e) => expected.is_empty() && e.status == 404
+        }
+    }
+}
+
+test "site filters distinguish an empty site from an unknown site without disclosing a 404" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","empty")?
+    for op in [Operation.ListMaintenanceWindows,Operation.ListOrderReviews] {
+        assert refused_command(mut t,op,field("site_id","absent"),403)
+        let result = commit_test(mut t,op,field("site_id",site))?
+        assert result.child("page").read<u64>("total_count")? == 0
+    }
+}
