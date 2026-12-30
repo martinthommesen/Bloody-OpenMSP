@@ -23,6 +23,92 @@ priv fn rejected_read(config: Config) needs { Pg,std.sys.Env,std.sys.Fs,std.sys.
     assert (try commit(mut s)) is .Err(.Failed)
 }
 
+priv fn rejected_before_start(config: Config) needs { Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.test.Asserts } fails { Error } {
+    let s = connect(config)?
+    // Querying before start rejects locally while the wire is still idle.
+    assert (try query(mut s,c"SELECT 1::text",[],1,1)) is .Err(.Failed)
+    assert (try start(mut s,true)) is .Err(.Failed)
+    assert (try commit(mut s)) is .Err(.Failed)
+    close(move s)?
+
+    let c = connect(config)?
+    // Committing before start is terminal for the session and sends nothing.
+    assert (try commit(mut c)) is .Err(.Failed)
+    assert (try start(mut c,true)) is .Err(.Failed)
+    assert (try query(mut c,c"SELECT 1::text",[],1,1)) is .Err(.Failed)
+    close(move c)?
+}
+
+priv fn idle_timeout_query() -> std.ffi.CStr {
+    c"SELECT pg_catalog.set_config('idle_in_transaction_session_timeout','100ms',false)"
+}
+
+/// Wait up to 5s for the private idle timeout to make the server socket
+/// readable or hung up. A timeout or unrelated readiness fails; close must
+/// still prove that the transaction could not be confirmed.
+priv fn await_idle_timeout(s: Session) needs { Pg,std.sys.Poll } fails { Error } {
+    let fd = Pg.socket(s.native)
+    if fd < 0 { fail Error.Failed }
+    let poll = std.sys.Poll.open() ?? fail Error.Failed
+    defer { let _ = try std.sys.Poll.close(mut poll) }
+    std.sys.Poll.register(mut poll,fd,std.sys.Token { raw:1 },std.sys.Interest.of(.Readable)) ?? fail Error.Failed
+    let events: Vec<std.sys.PollEvent> = Vec.with_capacity(1)
+    let count = std.sys.Poll.wait(mut poll,mut events,.Some(5000000000)) ?? fail Error.Failed
+    if count != 1 || events.len() != 1 { fail Error.Failed }
+    let event = events[0]
+    if !(event.readable || event.hangup) { fail Error.Failed }
+}
+
+priv fn close_failing_session(move s: Session,marker: std.sync.Atomic<u64>)
+    needs { Pg,std.test.Asserts } fails { Error } {
+    let result = try close(move s)
+    assert result is .Err(.Failed)
+    let _ = marker.fetch_add(1,.Relaxed)
+    fail Error.Failed
+}
+
+priv fn lost_cleanup(config: Config)
+    needs { Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.test.Asserts } fails { Error } {
+    let s = connect(config)?
+    let started = try start(mut s)
+    if started is .Err(e) {
+        let _ = try close(move s)
+        fail e
+    }
+    let queried = try query(mut s,idle_timeout_query(),[],1,1)
+    if queried is .Err(e) {
+        let _ = try close(move s)
+        fail e
+    }
+    let ready = try await_idle_timeout(s)
+    if ready is .Err(e) {
+        let _ = try close(move s)
+        fail e
+    }
+    // The server closes an idle transaction, so cleanup must report failure.
+    let closed = try close(move s)
+    assert closed is .Err(.Failed)
+}
+
+priv fn prior_failure_cleanup(config: Config,marker: std.sync.Atomic<u64>)
+    needs { Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.test.Asserts } fails { Error } {
+    let s = connect(config)?
+    defer close_failing_session(move s,marker)?
+    start(mut s)?
+    let _ = query(mut s,idle_timeout_query(),[],1,1)?
+    await_idle_timeout(s)?
+    fail Error.Conflict
+}
+
+priv fn cleanup_error_propagation(config: Config)
+    needs { Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.test.Asserts } fails { Error } {
+    lost_cleanup(config)?
+    let marker = std.sync.Atomic.new(0u64)
+    let attempt = try prior_failure_cleanup(config,marker)
+    assert marker.load(.Relaxed) == 1
+    assert attempt is .Err(.Conflict)
+}
+
 @target(os: "linux")
 test "a private peer commits, rejects other identities and recovers after a rejected read" {
     provide { std.sys.Host,Pg } {
@@ -37,60 +123,10 @@ test "a private peer commits, rejects other identities and recovers after a reje
             assert (try check_installation(wrong_client)) is .Err(.Failed)
             assert (try check_installation(wrong_server)) is .Err(.Failed)
             rejected_read(config)?
+            rejected_before_start(config)?
+            cleanup_error_propagation(config)?
             check_installation(config)?
             std.sys.Stdio.write_out("PostgreSQL peer fixture passed with libpq ${Pg.version()}.\n")?
         }
     }
-}
-
-@derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum PeerField { Unset, Blank, Invalid, Valid }
-
-@derive(Copy,Eq,Hash,Show)
-priv struct PeerSelection {
-    priv socket: PeerField = .Unset
-    priv user: PeerField = .Unset
-}
-
-@derive(Copy)
-priv struct PeerSelectionModel {}
-
-priv fn peer_value(field: PeerField,valid: str) -> Option<str> {
-    match field {
-        .Unset => .None
-        .Blank => .Some("")
-        .Invalid => .Some("invalid value")
-        .Valid => .Some(valid.clone())
-    }
-}
-
-impl verify.Named<PeerSelection> for PeerSelectionModel {
-    fn action_name(_m: Self,a: PeerSelection) -> str { std.text.show(a) }
-}
-
-impl verify.Model<PeerSelection,PeerSelection> for PeerSelectionModel {
-    fn init(_m: Self,mut out: Vec<PeerSelection>) { out.push(PeerSelection {}) }
-    fn actions(_m: Self,_s: PeerSelection,mut out: Vec<PeerSelection>) {
-        for socket in PeerField.values() {
-            for user in PeerField.values() { out.push(PeerSelection { socket,user }) }
-        }
-    }
-    fn step(_m: Self,_s: PeerSelection,a: PeerSelection) -> Option<PeerSelection> { .Some(a) }
-    fn check(_m: Self,s: PeerSelection,mut errors: Vec<verify.FailureId>) {
-        let target = try peer_target(peer_value(s.socket,"/tmp/peer"),peer_value(s.user,"runner"))
-        let correct = match target {
-            .Ok(.None) => s.socket == .Unset && s.user == .Unset
-            .Ok(.Some(c)) => s.socket == .Valid && s.user == .Valid &&
-                c.directory == "/tmp/peer" && c.port == 57543 && c.client == "runner" && c.server == "runner"
-            .Err(_) => s.socket != s.user || s.socket is .Blank | .Invalid
-        }
-        if !correct { errors.push(verify.FailureId.invariant("PeerSelection",.Custom(std.text.show(s)))) }
-    }
-}
-
-test "model: the peer fixture requires an explicit directory and OS account together" {
-    let spec = verify.spec<PeerSelectionModel,PeerSelection,PeerSelection>(PeerSelectionModel {})
-    let run = spec.try_explore(.{ name:"PeerSelection",deadlock:true })
-    run.verdict.assert_proved()
-    assert run.space.states_len() == 16 && run.space.generated_edges() == 256
 }
