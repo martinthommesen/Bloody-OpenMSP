@@ -39,7 +39,7 @@ Look under `work_items` for the authorized page. For a single ticket use `GetWor
 
 Use a separate private shell as an unprivileged user on Linux x86-64. Keep the active installation and its credentials out of the trial. Use a private, inactive PostgreSQL target and exclude other writers from both stores. A successful trial does not authorize cutover.
 
-Set `OPENMSP_DB` to a frozen copy of a synthetic v25 SQLite store for staging, comparison and alarm preparation. The separate `checked-alarm --read` step reads only PostgreSQL and needs no SQLite file. The linked procedures prompt privately for the synthetic store's original key and set `OPENMSP_SECRET` for each invocation. Pass the [independently retained snapshot ID](store-recovery.md#record-a-checkpoint) with `--expect` for `stage-records`, `stage-stream` and `verify-stage`. Both `checked-alarm` modes take the snapshot ID on private standard input. With `--synthetic` you confirm that the copy contains only test data. The CLI cannot verify that claim.
+Set `OPENMSP_DB` to a frozen copy of a synthetic v25 SQLite store for staging, comparison and alarm preparation. The `--read` mode of `checked-alarm` uses PostgreSQL alone and needs no SQLite file. The linked procedures prompt privately for the synthetic store's original key and set `OPENMSP_SECRET` for each invocation. Pass the [independently retained snapshot ID](store-recovery.md#record-a-checkpoint) with `--expect` for `stage-records`, `stage-stream` and `verify-stage`. Both `checked-alarm` modes take the snapshot ID on private standard input. With `--synthetic` you confirm that the copy contains only test data. The CLI cannot verify that claim.
 
 | Command | Procedure |
 | --- | --- |
