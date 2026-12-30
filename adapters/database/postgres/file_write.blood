@@ -1,0 +1,97 @@
+namespace openmsp
+
+priv enum RecordUploadIntent { Replay(str), Create(str) }
+
+// Resolve the receipt before inspecting the new target. Even a malformed
+// changed request must conflict with the original fingerprint first.
+priv fn record_upload_intent(t: Tx,q: Doc,plan: AuthorizedCommand) -> RecordUploadIntent fails { Fault } {
+    if t.op != .UploadAttachment { fail invalid("expected an atomic attachment upload") }
+    if plan.retry is .Some(identity) {
+        if checked_receipt(t,identity)? is .Some(saved) {
+            return .Replay(saved.result.require("attachment_id")?)
+        }
+    }
+    .Create(q.require("work_item_id")?)
+}
+
+// Only a fresh atomic upload has this shape. A staged upload in a source
+// partition can have several blob revisions before confirmation.
+priv fn check_upload_effects(t: Tx,ticket: str,identity: Option<RequestIdentity>,reply: Doc) -> Option<str> fails { Fault } {
+    let prior = t.data.archived
+    if t.op != .UploadAttachment || t.data.journal.len() != 2 || prior.count > std.u64.MAX-2 ||
+        !valid_journal_link(t.data.journal[0],t.tenant,prior.count+1,prior.head) ||
+        !valid_journal_link(t.data.journal[1],t.tenant,prior.count+2,t.data.journal[0].hash) {
+        fail conflict("unexpected attachment journal")
+    }
+    let id = service_id_field(reply,"attachment_id") ?? fail conflict("missing attachment result")
+    let status = reply.read<AttachmentStatus>("upload_status") ?? fail conflict("missing upload status")
+    let seal = reply.child("audit_seal")
+    if reply.fields.len() != 4 || status != .Verified || seal.fields.len() != 2 ||
+        (seal.read<u64>("tenant_seq") ?? 0) != t.seq() || seal.text("entry_hash_sha256") != t.head() ||
+        reply.child("consistency").ordered() != current_position(t).ordered() {
+        fail conflict("inconsistent attachment reply")
+    }
+    for i in 0..2 {
+        let family = if i == 0 { "attachment" } else { "blob" }
+        let change = t.data.journal[i].change
+        let row = t.data.lookup(family,id) ?? fail conflict("missing attachment effect")
+        if change.collection != family || change.deleted || change.entity_id != id || change.operation != t.op.wire() ||
+            change.actor != t.who.actor || change.occurred_at != t.now || (row.read<u64>("version") ?? 0) != 1 ||
+            !matches_recorded_change(t.tenant,change,row) { fail conflict("unexpected attachment effect") }
+    }
+    let declaration = t.data.lookup("attachment",id) ?? fail conflict("missing attachment declaration")
+    let stored = declaration.read<AttachmentStatus>("upload_status") ?? fail conflict("invalid attachment status")
+    if stored != status || declaration.text("work_item_id") != ticket || declaration.text("uploaded_by_pseudonym_id") != t.who.actor {
+        fail conflict("inconsistent attachment declaration")
+    }
+    verify_attachment_row(t,id,declaration)?
+    if identity is .Some(request) {
+        let saved = checked_receipt(t,request)? ?? fail conflict("missing attachment receipt")
+        if t.data.receipts.len() != 1 || saved.result.ordered() != reply.ordered() {
+            fail conflict("inconsistent attachment receipt")
+        }
+        return .Some(request.key.clone())
+    }
+    if !t.data.receipts.is_empty() { fail conflict("unexpected attachment receipt") }
+    .None
+}
+
+priv fn apply_record_upload(mut t: Tx,q: Doc,move plan: AuthorizedCommand,position: RecordPosition,ticket: str)
+    -> (Doc,Option<str>) fails { Fault } {
+    let parent = work_by_ref(t,ticket)?.require("id")?
+    if !t.data.journal.is_empty() || t.data.archived.count != position.sequence || t.data.archived.head != position.head ||
+        position.sequence > std.u64.MAX-2 { fail conflict("invalid attachment checkpoint") }
+    let identity = plan.retry.clone()
+    let _ = next_generation(position,2,if identity.is_some() { 1 } else { 0 })?
+    let reply = execute_authorized(mut t,q,move plan)?
+    let key = check_upload_effects(t,parent,identity,reply)?
+    (reply,key)
+}
+
+// The caller holds the company checkpoint lock and abandons the entire
+// transaction on any failure, including the final immutable blob insert.
+priv fn process_record_upload(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,move plan: AuthorizedCommand,
+    position: RecordPosition) -> Doc needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    if plan.retry is .Some(identity) { let _ = read_record_retry(mut db,mut t,identity.key)? }
+    match record_upload_intent(t,q,plan)? {
+        .Replay(id) => {
+            load_file_parent(mut db,mut t,id)?
+            execute_authorized(mut t,q,move plan)?
+        }
+        .Create(ticket) => {
+            load_record_ticket(mut db,mut t,ticket)?
+            let (reply,key) = apply_record_upload(mut t,q,move plan,position,ticket)?
+            let receipts = stage_record_reply(mut db,t,position,key)?
+            save_prefix(mut db,t.secret,t.tenant,position,t.data.journal,2,receipts)?
+            for i in 0..t.data.journal.len() {
+                let change = t.data.journal[i].change
+                let row = t.data.lookup(change.collection,change.entity_id) ?? fail conflict("missing attachment effect")
+                let record = RecordKey { family:change.collection.clone(),id:change.entity_id.clone() }
+                let address = record_location(t.secret,t.tenant,record)
+                append_row_key(mut db,t.secret,t.tenant,position.rows+i,"${change.collection}/${change.entity_id}")?
+                store_record(mut db,t.secret,t.tenant,address,1,row)?
+            }
+            reply
+        }
+    }
+}
