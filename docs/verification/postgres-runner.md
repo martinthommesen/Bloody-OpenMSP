@@ -75,7 +75,7 @@ Run the [profile model](../../tests/state/record_read_admission.blood) from the 
 blood test tests/state/record_read_admission.blood --engine native
 ```
 
-Require exhaustive `Proved` with 256 states and 4,096 generated edges. For each setting, try absence, the fixture value, an empty value or one invalid UTF-8 byte. Replace one setting per step, including retries and corrections. The profile reader must skip the database for one combination, select the exact socket, account, port and mode for three, and reject the other 252 with status 400. The model uses a simulated environment and excludes arbitrary input bytes, host permissions and connections.
+Require exhaustive `Proved` with 256 states and 4,096 generated edges. For each setting, try absence, the fixture value, an empty value or one invalid UTF-8 byte. Replace one setting per step, including retries and corrections. The profile reader must skip the database for one combination, select the exact socket, account, port and mode for three, and reject the other 252 with status 400. The two auxiliary selectors must also reject all 252 invalid combinations and stay offline without a profile. The temporary selector accepts only the two fresh profiles. The rollback selector accepts only the recovery profile. Both must return exactly the same connection settings as the alarm test. The model uses a simulated environment and excludes arbitrary input bytes, host permissions and connections.
 
 ## Collect paired timings
 
