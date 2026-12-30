@@ -8,7 +8,7 @@ The [record command](../../adapters/database/postgres/transactions.blood) checks
 
 1. Read the company’s `knowledge` document under that ID. A [visible local article](../../domains/knowledge/articles.blood) wins, even if a provider copy has the same ID.
 2. For a visible local article with a source link, resolve the [ticket](../../adapters/database/postgres/work_detail.blood) by exact ID first. On a miss, check the display key’s authenticated count and at most one member. A missing or hidden ticket removes only the link. Keep the original spelling of a visible link. The owner also gets an editable, redacted draft for a local runbook or postmortem.
-3. If the article is absent or hidden, only a reader eligible for the staff audience can need a provider lookup. Use the same ID under `_provider`. The domain permits a provider runbook only while it is approved, staff-only and free of a withdrawal marker. Return only its published fields. Otherwise expect 404.
+3. If the article is absent or hidden, only operators, administrators and the owner can read a provider runbook. For these readers, look up the same ID under `_provider`. The runbook must be approved, have `MSP_INTERNAL` visibility and have no withdrawal marker. Return only its published fields. Otherwise expect 404.
 
 This needs at most four logical article and ticket lookups, or two article lookups on the provider path. The bound excludes common authority checks and physical reads for large sealed values. Storage failures propagate. A bad revision cannot trigger a provider fallback or silently erase a ticket link. The same [transfer](../../adapters/database/postgres/bootstrap.blood) stores both owners’ documents and the ticket display index.
 
