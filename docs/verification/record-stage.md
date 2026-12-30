@@ -29,11 +29,11 @@ blood test tests/postgres/transfer.blood --engine native
 
 Require an exhaustive `Proved` result for [RecordStage](../../tests/state/record_stage.blood) over 8 states and 64 transitions. Start with the provider and vary a stored numeric slug, a directory-only company and whether the target already contains this snapshot. Check exact counts and unchanged retries. A missing directory or a partition count that differs from the source must fail. A conflict, refusal or lost reply must never produce a success report. Model both possible outcomes of a lost commit reply and allow retry from either.
 
-Require `Proved` for the [transfer model](../../tests/state/record_transfer.blood) over 3 states and 18 transitions. It checks a different pin, later writes and lost replies. A changed target can report its original conflict only after a confirmed rollback. A failed rollback must surface as a database error. Neither model exercises SQL, disk durability, concurrency, unlisted target scopes or whole-database rollback. Run the [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) with the [live controls](../../tests/postgres/live.blood) for real transaction and retry evidence.
+Require `Proved` for the [transfer model](../../tests/state/record_transfer.blood) over 3 states and 18 transitions. It checks a different pin, later writes and lost replies. A changed target can report its original conflict only after a confirmed rollback. A failed rollback must surface as a database error. Neither model exercises SQL, disk durability, concurrency, unlisted target scopes or whole-database rollback. Run the [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) for real transaction and retry evidence. After the [three temporary checks](postgres-runner.md#check-the-temporary-comparisons), the [durable trial](../../tests/postgres/live.blood) interrupts imports and compares retries against the committed target.
 
 ## Reproduce a failed rollback during import
 
-In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and layout check. Continue in that shell with the empty, disposable target. Keep other clients off the target. The adapter sets a ten-second idle-in-transaction timeout.
+In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and layout check. Continue in that shell with the empty, disposable target. Keep other clients off the target. The adapter sets a ten-second idle-in-transaction timeout. This standalone [import rollback test](../../tests/postgres/stage_rollback.blood) uses the same `controls` setting as the ordinary comparison. It runs separately and cannot replace any of the three temporary checks.
 
 ```sh
 (
@@ -52,7 +52,7 @@ In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from
         test "$counts" = '0|0|0|0'
     }
     check_empty_target || exit 1
-    OPENMSP_TEST_RECOVERY=controls timeout 7200s blood test tests/postgres/stage_rollback.blood --engine native --show-output || exit $?
+    OPENMSP_TEST_RECOVERY=controls timeout 7200s blood test tests/postgres/stage_rollback.blood --engine native --show-output || exit "$?"
     check_empty_target
 )
 ```

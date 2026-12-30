@@ -30,7 +30,7 @@ Require identical markup on success and the same access denial on rejection. The
 - West’s own operator sees an empty active list at the last second of the ticket lease. At expiry the same request fails.
 - Acme’s provider operator loses access at shift end. Restoring the initial test clock restores the original list.
 
-In the [ordinary controls run](postgres-runner.md#exercise-the-private-database) with `OPENMSP_TEST_RECOVERY=controls`, the [staged comparison](../../tests/postgres/alert_states.blood) checks four more attempts before the main import. It uses one transaction with a raised, an updated and a cleared alarm. One second before the shift ends, the active tab shows the first two alarms and the cleared tab shows the third. Both requests fail at expiry. A second connection must see an empty target during this comparison and after rollback. The `timing-controls` run omits these four attempts.
+The [read controls](../../tests/postgres/read_controls.blood) run the [staged comparison](../../tests/postgres/alert_states.blood) during the first of [three temporary checks](postgres-runner.md#check-the-temporary-comparisons). With `OPENMSP_TEST_RECOVERY=controls`, this comparison checks four more attempts before the main import. It uses one transaction with a raised, an updated and a cleared alarm. One second before the shift ends, the active tab shows the first two alarms and the cleared tab shows the third. Both requests fail at expiry. A second connection must see an empty target during this comparison and after rollback. The `timing-controls` run omits these four attempts.
 
 Require unchanged v25 evidence and the same database records and memberships for every owner. Keep the rendered markup private. It includes form values.
 

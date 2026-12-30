@@ -8,29 +8,47 @@ Use a disposable Linux x86-64 cluster with the [private exercise settings](postg
 
 Use the same unprivileged OS account for the server and test. Follow the [client checks](postgres.md#qualify-each-linux-pair-independently) for the private Unix socket on port 57543 and matching PostgreSQL and libpq versions. Set `SOCKET` to that absolute socket directory. Start from a clean shell without `PG` variables.
 
-From the checkout root, run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) before the measured fixture. Set `OPENMSP_TEST_CYCLES` only for the second command. Keep both selections on the same private cluster.
+From the checkout root, run the [three temporary checks](postgres-runner.md#check-the-temporary-comparisons) in sequence on the empty target. Keep `OPENMSP_TEST_CYCLES` unset until the measured run.
 
-Unset every unused selector. An empty value or invalid UTF-8 in any of the eight settings below stops selection before the test connects. With just the socket and user set, the alarm test selects a fresh, write-capable trial. With all eight settings absent, it skips the database work.
+An empty value or invalid UTF-8 in any of the eight settings stops selection before the test connects. With just the socket and user set, `live.blood` selects a fresh, write-capable trial. With all eight settings absent, it skips database work.
 
 ```sh
 (
-    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES
-    unset OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    set -eu
+    unset OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_STREAM
+    unset OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
-    OPENMSP_TEST_RECOVERY=timing-controls timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit $?
-    OPENMSP_TEST_CYCLES=1 timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+    export OPENMSP_TEST_RECOVERY=timing-controls
+    timeout 7200s blood test tests/postgres/read_controls.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/assertion_controls.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/command_controls.blood --engine native --show-output || exit "$?"
 )
 ```
 
-Require exit 0 and one passing test per command with no skips, refusals or cached verdicts. The first must print `PostgreSQL timing controls verified.` The second must print one `OPENMSP_READ_CYCLES=` line. The ordinary runner's `OPENMSP_MEASURE` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
+**Stop before the measured run** unless all three commands exited 0 and each printed its own [test title, timing marker and uncached pass](postgres-runner.md#check-the-temporary-comparisons). A missing or unexpected line invalidates this trial.
+
+On the same private cluster, select the measured fixture once.
+
+```sh
+(
+    set -eu
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_STREAM
+    unset OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$(id -un)"
+    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0
+    OPENMSP_TEST_CYCLES=1 timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit "$?"
+)
+```
+
+Require exit 0, one uncached pass without skips or refusals and one `OPENMSP_READ_CYCLES=` line. The paired runner’s `OPENMSP_MEASURE=` output stays separate. The cycle check runs only on the fresh fixture. Record the revision, hardware, system load and exact client and server versions alongside the report.
 
 ## Check fixture selection offline
 
 Run the [profile checks](../../tests/state/record_profile.blood) with the native engine. They use an in-memory environment.
 
 ```sh
-blood test tests/state/record_profile.blood --engine native
+blood test tests/state/record_profile.blood tests/state/record_control_groups.blood --engine native
 ```
 
 Require an exhaustive `Proved` verdict for `RecordProfile` over 256 states and 4,096 transitions. Each edit changes one setting among socket, user, recovery and measurement. It can unset the variable or supply a valid value, an empty value or invalid UTF-8.
@@ -38,6 +56,8 @@ Require an exhaustive `Proved` verdict for `RecordProfile` over 256 states and 4
 The model checks four accepted combinations. With all settings absent, the database stays unselected. With both connection settings present, the default is the fresh trial. Setting only recovery to `reopen` selects the existing fixture. Setting only measurement to `1` selects the measured run. The model checks the mode and connection fields for each selection and requires status 400 for the other 252 combinations.
 
 The model excludes the other selectors, host environment and database operations. Separate tests supply an empty value and invalid UTF-8 for each of the eight settings across all six fixtures. They also distinguish an absent option from an empty one when selecting a mode directly. The [timeout check](../../tests/postgres/rollback_timeout.blood) requires an explicit reopen and rejects empty recovery alongside cycles or measurement.
+
+The [`AlarmControls` model](../../tests/state/record_control_groups.blood) requires exhaustive `Proved` across 28 states and 784 transitions. It crosses the three temporary files and `live.blood` with seven alarm modes. It checks [all six markers](postgres-runner.md#check-the-temporary-comparisons) and selects the five extra reads only for ordinary read controls. The durable test must reject both temporary modes with 400 before installation. The other five modes select no temporary comparisons. The model checks selection only. It excludes execution order, emitted output, timing, PostgreSQL and rollback.
 
 ## Check each read starts clean
 

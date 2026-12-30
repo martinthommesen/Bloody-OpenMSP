@@ -16,7 +16,7 @@ The ten stored assertions include three edges. Check the canonical endpoints, or
 
 ## Compare the private database
 
-Run the [private database exercise](postgres-runner.md#exercise-the-private-database) on Linux. Before the durable fixture, the [live test](../../tests/postgres/live.blood) imports the one-observation snapshot into its own transaction. First compare [nine source refusals](record-assertion-writes.md#check-source-identity) against v25. Check the exact faults and unchanged database image after each attempt.
+Run the [private database exercise](postgres-runner.md#exercise-the-private-database) on Linux. Before the durable fixture, the [assertion controls](../../tests/postgres/assertion_controls.blood) import the one-observation snapshot into its own transaction. First compare [nine source refusals](record-assertion-writes.md#check-source-identity) against v25. Check the exact faults and unchanged database image after each attempt.
 
 Then compare the 16 ingest, replay and projection calls against v25, including exact faults and replays of both an imported receipt and a new one. Wrong company, missing worker binding and lost ingest access must return 403. A stale binding version and changed input on a saved key must return 409.
 
