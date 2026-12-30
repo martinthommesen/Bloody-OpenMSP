@@ -2,7 +2,7 @@
 
 Use this trial to check that a collector can post a site's observations, retry a lost reply and recover the same inventory after a restart or a logical restore. The [exercise](../../tests/postgres/inventory.blood) runs against an isolated Linux PostgreSQL database. It never opens your working store.
 
-The [fixture](../../tests/postgres/inventory/fixture.blood) gives one company 30 sites of 100 resources. Each resource depends on its next neighbor, wrapping within the site, and one of two shared resources at the next site. Site 29 points back to site 0. The 3,000 distinct configuration items and 6,000 directed relationships exclude the seed observation. The groups describe topology. They do not create site or commercial asset records.
+The [fixture](../../tests/postgres/inventory/fixture.blood) gives one company 30 sites of 100 resources. Each resource depends on its next neighbor, wrapping within the site, and one of two shared resources at the next site. Site 29 points back to site 0. The 3,000 distinct configuration items and 6,000 directed relationships exclude the seed observation. The groups describe topology. For registered sites and purchased equipment, use the [regional recovery trial](inventory-region.md) on a separate database.
 
 ## Check the fixture offline
 
@@ -62,7 +62,7 @@ Require exit 0, exactly one executed and passed test without cached results, ski
 
 ## Reopen and restore
 
-Stop all other clients. Restart this trial's server and repeat the checks without posting new facts.
+Keep the `inventory_trial` and `inventory_counts` functions from the installation you just ran. Use only the functions for that fixture throughout recovery. Stop all other clients. Restart this trial's server and repeat the checks without posting new facts.
 
 ```sh
 clean_pg "$BIN/pg_ctl" -D "$DATA" -m fast -w stop
