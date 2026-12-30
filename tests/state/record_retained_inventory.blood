@@ -1,0 +1,151 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RetainedInventoryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetainedInput {
+    Current, Oldest, Overwritten, Gap, Empty, Earlier, Padded, Extra,
+    Absent, WrongType, WrongTenant, Suspended, Client, Max
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RetainedCase {
+    priv op: Operation
+    priv input: RetainedInput = .Current
+}
+
+priv fn projected_inventory(mut t: Tx,source: Partition,q: Doc) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    if record_evidence_source(t,q)? is .Some(id) {
+        let step = InventoryNeed.Source
+        for _ in 0..18 {
+            let key = inventory_record_key(id,step)?
+            if source.has(key.family,key.id) {
+                put_row(mut t.data,key.family,key.id,source.get(key.family,key.id)?)
+            }
+            step = next_inventory_read(t,q,id,step)?
+            if step == .Complete { break }
+        }
+        if step != .Complete { fail conflict("inventory read exceeded its bound") }
+    }
+    execute_authorized(mut t,q,move plan)?
+}
+
+// Derive fixture slots without the production key function.
+// A second source has different equipment in the same numbered slots.
+priv fn retained_rows(mut data: Partition,shape: RetainedInput) {
+    for id in ["switch","spare"] {
+        put_row(mut data,"inventory_source",id,field("id",id))
+        if shape == .Empty { continue }
+        let newest = if shape == .Max { std.u64.MAX } else if shape == .Earlier { 2u64 } else { 18u64 }
+        put_row(mut data,"inventory_latest",id,field("sequence",newest))
+        for offset in 0..std.num.min(newest,16u64) {
+            if offset == 1 && shape == .Gap { continue }
+            let seq = newest-offset
+            let row = field("sequence",seq)
+            row.set("source_id",id)
+            row.put("equipment",[field("serial","$id-$seq")])
+            put_row(mut data,"inventory_snapshot","$id/${seq%16}",row)
+        }
+    }
+}
+
+priv fn retained_reply(s: RetainedCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    t.op = s.op
+    t.who.role = .Operator
+    let single = s.op == .GetInventorySnapshot
+    let q = field("source_id","switch")
+    if single { q.number("sequence",18) }
+    match s.input {
+        .Current | .Empty => {}
+        .Oldest => if single { q.number("sequence",3) } else { q.put("page",field("offset",15u64)) }
+        .Overwritten => if single { q.number("sequence",2) } else { q.put("page",field("offset",16u64)) }
+        .Gap => if single { q.number("sequence",17) } else { q.put("page",field("page_size",1u64)) }
+        .Earlier => if single { q.number("sequence",1) }
+        .Padded => q.set("source_id"," switch ")
+        .Extra => q.toggle("ignored",true)
+        .Absent => {
+            q.set("source_id","gone")
+            q.toggle("ignored",true)
+        }
+        .WrongType => if single { q.set("sequence","18") } else { q.put("page",field("offset","1")) }
+        .WrongTenant => q.set("tenant_id","west")
+        .Suspended => t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        .Client => {
+            t.who.role = .Client
+            q.remove("source_id")
+        }
+        .Max => if single { q.number("sequence",std.u64.MAX) }
+    }
+    let input = q.ordered()
+    let full = t.clone()
+    retained_rows(mut full.data,s.input)
+    let before = full.data.clone()
+    let directory = t.directory.clone()
+    let expected = try execute(mut full,q)
+    let actual = try projected_inventory(mut t,before,q)
+    if !same_alarm_partition(full.data,before,true) || !same_alarm_partition(t.directory,directory,true) ||
+        !same_alarm_partition(full.directory,directory,true) || input != q.ordered() || t.seq() != full.seq() ||
+        !t.data.receipts.is_empty() || !t.data.journal.is_empty() { return false }
+    let status = match s.input {
+        .WrongTenant | .Suspended | .Client => 403u64
+        .Absent | .Gap => 404u64
+        .Extra | .WrongType => 400u64
+        .Overwritten | .Empty => if single { 404u64 } else { 200u64 }
+        .Current | .Earlier | .Oldest | .Max | .Padded => 200u64
+    }
+    if status == 403 && !t.data.rows.is_empty() { return false }
+    if status != 200 {
+        return expected is .Err(a) && actual is .Err(b) && a.status == status && std.json.encode(a) == std.json.encode(b)
+    }
+    let .Ok(a) = expected else { return false }
+    let .Ok(b) = actual else { return false }
+    if a.ordered() != b.ordered() { return false }
+    if single {
+        let snapshot = b.child("snapshot")
+        return t.data.rows.len() == 2 && snapshot.num("sequence") == q.num("sequence") &&
+            snapshot.items("equipment").len() == 1
+    }
+    let count = if s.input == .Empty { 0u64 } else if s.input == .Earlier { 2u64 } else { 16u64 }
+    if b.child("page").num("total_count") != count || t.data.rows.len() != (if count == 0 { 1u64 } else { 2+count }) { return false }
+    let rows = b.items("snapshots")
+    if s.input == .Overwritten { return rows.is_empty() }
+    if s.input == .Oldest { return rows.len() == 1 && rows[0].num("sequence") == 3 && !rows[0].has("equipment") }
+    if rows.len() != count { return false }
+    let newest = if s.input == .Max { std.u64.MAX } else if s.input == .Earlier { 2u64 } else { 18u64 }
+    for i in 0..count {
+        if rows[i].num("sequence") != newest-i || rows[i].has("equipment") { return false }
+    }
+    true
+}
+
+impl verify.Named<RetainedInput> for RetainedInventoryModel {
+    fn action_name(_m: Self,a: RetainedInput) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RetainedCase,RetainedInput> for RetainedInventoryModel {
+    fn init(_m: Self,mut out: Vec<RetainedCase>) {
+        for op in [Operation.GetInventorySnapshot,.ListInventoryHistory] { out.push(RetainedCase { op }) }
+    }
+    fn actions(_m: Self,_s: RetainedCase,mut out: Vec<RetainedInput>) {
+        for shape in RetainedInput.values() { out.push(shape) }
+    }
+    fn step(_m: Self,s: RetainedCase,a: RetainedInput) -> Option<RetainedCase> {
+        .Some(RetainedCase { op:s.op,input:a })
+    }
+    fn check(_m: Self,s: RetainedCase,mut errors: Vec<verify.FailureId>) {
+        if !(retained_reply(s) ?? false) {
+            errors.push(verify.FailureId.invariant(s.op.wire(),.Custom(std.text.show(s.input))))
+        }
+    }
+}
+
+test "model: a retained inventory read preserves visibility, slot identity and page order" {
+    let spec = verify.spec<RetainedInventoryModel,RetainedCase,RetainedInput>(RetainedInventoryModel {})
+    let run = spec.try_explore(.{name:"RetainedInventory",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 28 && run.space.generated_edges() == 392
+}
