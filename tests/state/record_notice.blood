@@ -1,0 +1,164 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordNoticeModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NoticeHistory { Fresh, SameKey, AnotherKey }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum NoticeCondition {
+    ViewOnly, Delegated, RevokedParent, Expired, OtherRole, Suspended, Missing, OtherSite, ExtraField, Unkeyed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordNoticeCase {
+    priv role: Role = .Requester
+    priv history: NoticeHistory = .Fresh
+    priv condition: NoticeCondition = .ViewOnly
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordNoticeStep { Reader(Role), History(NoticeHistory), Condition(NoticeCondition) }
+
+// Substitute the authenticated point and grant reads. The command and
+// the checks that decide which effects to persist are the production ones.
+priv fn projected_notice(mut t: Tx,source: Tx,q: Doc,position: RecordPosition,mut reads: Vec<str>)
+    -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    let .Some(identity) = plan.retry else { fail conflict("missing trial identity") }
+    if source.data.receipts.get_view(identity.key) is .Some(saved) {
+        t.data.receipts.insert(identity.key.clone(),saved.to_owned())
+    }
+    let (site,replay) = record_notice_site(t,q,identity)?
+    project_site_access(mut t,source,site,mut reads)?
+    let notice = requested_notice_id(t,site,q)?
+    project_source_record(mut t,source,RecordKey { family:"service_notice",id:notice },mut reads)
+    if replay { return execute_authorized(mut t,q,move plan)? }
+    let id = permitted_notice(t,q)?.require("id")?
+    let reference = receipt_reference(t,id)
+    let key = RecordKey { family:"service_notice_receipt",id:reference.clone() }
+    project_source_record(mut t,source,key,mut reads)
+    let (reply,created) = apply_record_notice(mut t,q,move plan,position,reference)?
+    if created.is_some() != !source.data.has("service_notice_receipt",reference) {
+        fail conflict("unexpected notice write")
+    }
+    reply
+}
+
+priv fn expected_notice_status(s: RecordNoticeCase) -> u64 {
+    if s.condition == .Unkeyed { return 400 }
+    if s.condition == .ExtraField { return if s.history == .SameKey { 409 } else { 400 } }
+    if s.condition == .Suspended { return 403 }
+    if (s.role is .Requester | .Client) && (s.condition is .RevokedParent | .Expired | .OtherRole) { return 403 }
+    if s.condition is .Missing | .OtherSite { return 404 }
+    200
+}
+
+priv fn notice_records_agree(s: RecordNoticeCase) -> bool fails { Fault } {
+    let source = trial_tx()
+    source.who = Principal { actor:"buyer",tenant:if s.role == .Owner { "*" } else { "acme" },role:s.role }
+    source.op = .AcknowledgeServiceNotice
+    let location = source.save("site","pier",field("status","ACTIVE"))
+    let notice = source.save("service_notice","outage",field("site_id","pier"))
+    frozen_site_reader(mut source,"pier",.View)
+    let q = field("tenant_id","acme")
+    q.set("site_id","pier")
+    q.set("notice_id","outage")
+    q.set("idempotency_key","seen")
+    let opened = source.now
+    if s.history != .Fresh {
+        let _ = execute(mut source,q)?
+        source.data = std.json.decode<Partition>(std.json.encode(source.data)) ?? return false
+        source.now += 1
+        if s.history == .AnotherKey { q.set("idempotency_key","again") }
+    }
+    match s.condition {
+        .ViewOnly => {}
+        .Delegated => frozen_site_reader(mut source,"pier",.Delegated)
+        .RevokedParent => frozen_site_reader(mut source,"pier",.RevokedParent)
+        .Expired => frozen_site_reader(mut source,"pier",.Expired)
+        .OtherRole => frozen_site_reader(mut source,"pier",.OtherRole)
+        .Suspended => {
+            location.set("status","SUSPENDED")
+            put_row(mut source.data,"site","pier",location)
+        }
+        .Missing => drop_row(mut source.data,"service_notice","outage")
+        .OtherSite => {
+            notice.set("site_id","annex")
+            put_row(mut source.data,"service_notice","outage",notice)
+        }
+        .ExtraField => q.set("extra","reject")
+        .Unkeyed => q.remove("idempotency_key")
+    }
+    let position = RecordPosition { sequence:source.seq(),first:source.data.first_hash(),head:source.head(),
+        generation:1,rows:source.data.rows.len(),receipts:source.data.receipts.len() }
+    let t = work_detail_snapshot(source,source.who)
+    t.op = source.op
+    let reads: Vec<str> = []
+    let before = q.ordered()
+    let projected = try projected_notice(mut t,source,q,position,mut reads)
+    let full = source.clone()
+    let answer = try execute(mut full,q)
+    let probe = ServiceRead { who:t.who.clone(),op:t.op,input:q.clone(),answer:projected }
+    if !same_service_answer(probe,answer) || before != q.ordered() ||
+        !same_alarm_partition(source.directory,t.directory,true) { return false }
+    for key in t.data.receipts.keys_view() {
+        let saved = t.data.receipts.get_view(key) ?? return false
+        let expected = full.data.receipts.get_view(key) ?? return false
+        if std.json.encode(saved) != std.json.encode(expected) { return false }
+    }
+    let status = expected_notice_status(s)
+    if status != 200 {
+        if (status == 400 || status == 409) && !reads.is_empty() { return false }
+        if status == 403 && reads.contains("service_notice/outage") { return false }
+        let retained = s.history == .SameKey && s.condition != .Unkeyed
+        return answer is .Err(e) && e.status == status && t.data.journal.is_empty() &&
+            same_alarm_partition(source.data,full.data,true) && t.data.receipts.len() == (if retained { 1 } else { 0 }) &&
+            !t.data.has("service_notice_receipt",receipt_reference(t,"outage"))
+    }
+    let .Ok(result) = answer else { return false }
+    let reference = receipt_reference(t,"outage")
+    let replay = s.history == .SameKey
+    let created = s.history == .Fresh
+    if result.text("acknowledged_at") != stamp(opened) || t.seq() != full.seq() || t.head() != full.head() ||
+        t.data.receipts.len() != 1 || t.data.journal.len() != (if created { 1 } else { 0 }) ||
+        reads.contains("service_notice_receipt/$reference") == replay { return false }
+    if replay { return same_alarm_partition(source.data,full.data,true) }
+    t.get("service_notice_receipt",reference)?.ordered() == full.get("service_notice_receipt",reference)?.ordered()
+}
+
+impl verify.Named<RecordNoticeStep> for RecordNoticeModel {
+    fn action_name(_m: Self,a: RecordNoticeStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordNoticeCase,RecordNoticeStep> for RecordNoticeModel {
+    fn init(_m: Self,mut out: Vec<RecordNoticeCase>) { out.push(RecordNoticeCase {}) }
+    fn actions(_m: Self,_s: RecordNoticeCase,mut out: Vec<RecordNoticeStep>) {
+        for role in [Role.Owner,.Admin,.Client,.Requester] { out.push(.Reader(role)) }
+        for history in NoticeHistory.values() { out.push(.History(history)) }
+        for condition in NoticeCondition.values() { out.push(.Condition(condition)) }
+    }
+    fn step(_m: Self,s: RecordNoticeCase,a: RecordNoticeStep) -> Option<RecordNoticeCase> {
+        let next = s
+        match a {
+            .Reader(role) => next.role = role
+            .History(history) => next.history = history
+            .Condition(condition) => next.condition = condition
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RecordNoticeCase,mut errors: Vec<verify.FailureId>) {
+        if !(notice_records_agree(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordNotice",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a notice acknowledgement uses current access and never records the same decision twice" {
+    let spec = verify.spec<RecordNoticeModel,RecordNoticeCase,RecordNoticeStep>(RecordNoticeModel {})
+    let run = spec.try_explore(.{ name:"RecordNotice",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 120 && run.space.generated_edges() == 2040
+}

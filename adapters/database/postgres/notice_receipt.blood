@@ -1,0 +1,75 @@
+namespace openmsp
+
+// Check a reused key before inspecting a possibly different target. A
+// matching reply still requires the caller's current access to that notice.
+priv fn record_notice_site(t: Tx,q: Doc,identity: RequestIdentity) -> (str,bool) fails { Fault } {
+    let replay = checked_receipt(t,identity)?.is_some()
+    (notice_site_id(q)?,replay)
+}
+
+// A person can acknowledge the same notice under several command keys.
+// Only the first request for that actor and role adds a row and an audit
+// entry. Every new key saves its own reply under the same checkpoint lock.
+priv fn apply_record_notice(mut t: Tx,q: Doc,move plan: AuthorizedCommand,position: RecordPosition,reference: str)
+    -> (Doc,Option<Doc>) fails { Fault } {
+    if t.op != .AcknowledgeServiceNotice || !t.data.journal.is_empty() || !t.data.receipts.is_empty() ||
+        t.data.archived.count != position.sequence || t.data.archived.head != position.head {
+        fail conflict("invalid notice checkpoint")
+    }
+    let identity = plan.retry.clone() ?? fail conflict("missing notice request identity")
+    let first = !t.data.has("service_notice_receipt",reference)
+    if first && position.sequence == std.u64.MAX { fail conflict("notice journal exhausted") }
+    let _ = next_generation(position,if first { 1 } else { 0 },1)?
+    let reply = execute_authorized(mut t,q,move plan)?
+    let saved = checked_receipt(t,identity)? ?? fail conflict("missing notice reply")
+    let row = t.data.lookup("service_notice_receipt",reference) ?? fail conflict("missing acknowledgement")
+    if t.data.receipts.len() != 1 || saved.result.ordered() != reply.ordered() ||
+        reply.child("consistency").ordered() != current_position(t).ordered() ||
+        row.text("notice_id") != q.text("notice_id") || row.text("notice_id") != reply.text("notice_id") ||
+        row.text("acknowledged_at").is_empty() || row.text("acknowledged_at") != reply.text("acknowledged_at") {
+        fail conflict("inconsistent notice reply")
+    }
+    if !first {
+        if !t.data.journal.is_empty() || reply.has("audit_seal") { fail conflict("repeated notice changed") }
+        return (reply,.None)
+    }
+    if t.data.journal.len() != 1 { fail conflict("unexpected notice journal") }
+    let entry = t.data.journal[0]
+    let change = entry.change
+    let seal = reply.child("audit_seal")
+    if !valid_journal_link(entry,t.tenant,position.sequence+1,position.head) ||
+        change.deleted || change.collection != "service_notice_receipt" || change.entity_id != reference ||
+        change.actor != t.who.actor || change.occurred_at != t.now || change.operation != t.op.wire() ||
+        !matches_recorded_change(t.tenant,change,row) || (row.read<u64>("version") ?? 0) != 1 ||
+        row.text("acknowledged_at") != stamp(t.now) || (seal.read<u64>("tenant_seq") ?? 0) != t.seq() ||
+        seal.text("entry_hash_sha256") != entry.hash { fail conflict("unexpected notice acknowledgement") }
+    (reply,.Some(row.to_owned()))
+}
+
+priv fn process_record_notice(mut db: openmsp.postgres.Session,mut t: Tx,q: Doc,move plan: AuthorizedCommand,
+    position: RecordPosition) -> Doc needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let .Some(identity) = plan.retry else { fail conflict("missing notice request identity") }
+    let _ = read_record_retry(mut db,mut t,identity.key)?
+    let (site,replay) = record_notice_site(t,q,identity)?
+    load_document(mut db,t.secret,t.tenant,mut t.data,"site",site)?
+    load_site_grants(mut db,mut t,site)?
+    let notice = requested_notice_id(t,site,q)?
+    load_document(mut db,t.secret,t.tenant,mut t.data,"service_notice",notice)?
+    if replay { return execute_authorized(mut t,q,move plan)? }
+
+    let id = permitted_notice(t,q)?.require("id")?
+    let reference = receipt_reference(t,id)
+    load_document(mut db,t.secret,t.tenant,mut t.data,"service_notice_receipt",reference)?
+    let reply_key = identity.key.clone()
+    let (reply,created) = apply_record_notice(mut t,q,move plan,position,reference)?
+    let receipts = stage_record_reply(mut db,t,position,.Some(reply_key))?
+    let rows = if created.is_some() { 1u64 } else { 0 }
+    save_prefix(mut db,t.secret,t.tenant,position,t.data.journal,rows,receipts)?
+    if created is .Some(row) {
+        let key = RecordKey { family:"service_notice_receipt",id:reference.clone() }
+        let address = record_location(t.secret,t.tenant,key)
+        append_row_key(mut db,t.secret,t.tenant,position.rows,"service_notice_receipt/$reference")?
+        store_record(mut db,t.secret,t.tenant,address,1,row)?
+    }
+    reply
+}
