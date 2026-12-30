@@ -26,6 +26,6 @@ The model requires `Proved` over 60 states and 900 generated edges. Each of 15 a
 
 An invalid first submission must return 400, preserve the store bytes and allow correction with the same key. After a successful creation, an identical retry must return the original body. Changing the label with that key must return 409. Losing visibility must make both replay and detail GET return 404. Otherwise the detail GET must preserve the original label or its absence. Neither retry nor read may change the store.
 
-The scenarios also check selected fields on lists and detail, rejected patches, a successful rename, replay of the original revision, absence after reopening, sync visibility and the two queued hub events for creation and rename. The first scenario uses tape seed 353. Events carry the local field `ticket_type`. No network delivery occurs.
+The scenarios also check selected fields on lists and detail, rejected patches, a successful rename, replay of the original revision, absence after reopening, sync visibility and the two queued hub events for creation and rename. Replay the rename scenario with tape seed 353. Use seed 366 to check that subscriptions matching `ticket_type` or its value each receive the classified ticket once and skip the unclassified ticket. Local work events carry `ticket_type` only when the requester supplied a label. No network delivery occurs.
 
 The finite model excludes arbitrary Unicode strings, multiple simultaneous errors, concurrent writers, external receivers and recovery of labels discarded before storage.
