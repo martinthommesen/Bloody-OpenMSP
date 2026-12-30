@@ -169,13 +169,44 @@ Creation, hub registration, merge patch and ordered JSON Patch share the [docume
 
 On creation, the adapter ignores unrecognized fields. An edit to an unknown field returns 400. Each add or replace must supply the field’s expected type even if a later edit overwrites it. Use a priority from 1 through 5. A JSON Patch array takes 1–100 operations. A failed test returns 409. Service characteristics retain array order and exact JSON numbers until the catalog validates the selected schema.
 
-When [creating a ticket](../tests/tmf/creation.blood), use the same company in the `tenantId` query, body and any `relatedParty` with role `customer`. A disagreement returns 403. Retry with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
+When [creating a ticket](#select-the-customer-for-a-trouble-ticket), retry the same request with the same `Idempotency-Key` header. If you also send `idempotencyKey` in the body, it must match or creation returns 400.
 
 For an editable ticket, problem or change, read the full item without `fields` and send its current strong `ETag` in `If-Match`. A tag from a partial GET alone returns 412. A list such as `"prior", "1"` accepts revision 1 in either position. A weak tag such as `W/"1"` can validate a GET but cannot authorize an edit. This API requires a named revision for writes, so `*` is read-only. A missing `If-Match` returns 428. A malformed list or a list without the current strong tag returns 412. A concurrent commit can still fail the command's version check. Refetch before resubmitting.
 
 Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
+
+### Select the customer for a trouble ticket
+
+An owner can select a company on `POST /tmf-api/troubleTicket/v5/troubleTicket` with the following body. Use the company slug as the organization ID. A successful request returns 201 and the ticket’s `href`.
+
+```json
+{
+  "@type": "TroubleTicket",
+  "name": "Restore cooling",
+  "description": "Cold room alarm",
+  "severity": "major",
+  "ticketType": "incident",
+  "relatedParty": [
+    {
+      "@type": "RelatedPartyRefOrPartyRoleRef",
+      "role": "customer",
+      "partyOrPartyRole": {
+        "@type": "PartyRef",
+        "@referredType": "Organization",
+        "id": "acme"
+      }
+    }
+  ]
+}
+```
+
+The [TMF621 v5.0.1 related party](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2880-L2919) allows [party or role references](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L2698-L2728). OpenMSP supports an organization as the ticket customer. Each entry needs a role. For `customer` (case-insensitive), supply both `@type` values exactly as shown and include `@referredType` set to `Organization` to identify the kind of party. A `PartyRoleRef`, a person, a flat customer `id` or a malformed reference returns 400. Other roles do not select a company. The local ticket requires `name` and does not store `ticketType`.
+
+You can omit `relatedParty` when the company is already selected. A company credential defaults to its own tenant. An owner must select one through the query, body or customer. An assigned provider operator must use the `tenantId` query and have current access. The [creation checks](../tests/tmf/creation.blood) require the query and body `tenantId` and **every** supplied customer to agree. Conflicting companies return 403. A customer reference grants no access.
+
+When upgrading a client, move the customer ID to `partyOrPartyRole.id` and refresh cached tickets once without `If-None-Match`. Full revision tags on existing tickets stay the same. The [ticket responses](../tests/tmf/customer.blood) derive one customer from the saved company and omit caller-supplied party metadata. PATCH cannot change the customer. Service orders, problems and changes keep their flat customer ID.
 
 ### Subscribe to events
 
