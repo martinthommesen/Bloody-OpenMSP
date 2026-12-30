@@ -1,0 +1,94 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SubjectProfileModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SubjectOrigin { Linked, Withdrawn, Erased }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SubjectEdit { Update, Retry, Duplicate, Denied }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SubjectProfileCase {
+    priv origin: SubjectOrigin = .Linked
+    priv edit: SubjectEdit = .Update
+    priv reload: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SubjectProfileStep { Origin(SubjectOrigin), Edit(SubjectEdit), Reload }
+
+priv fn subject_edit_case(s: SubjectProfileCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,directory_profile_user()?)?.require("id")?
+    let expected = reveal(t,t.get("subject",id)?)?.only(RETAINED_SCIM_FIELDS)
+    if s.origin != .Linked { let _ = commit_test(mut t,.DeleteUser,field("id",id))? }
+    if s.origin == .Erased { let _ = commit_test(mut t,.EraseSubjectPii,directory_erasure(id,1))? }
+    if s.edit == .Duplicate {
+        let other = field("external_idp_subject","other")
+        other.set("email","TAKEN@example.invalid")
+        let _ = commit_test(mut t,.UpsertSubject,other)?
+    }
+    if s.reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let q = directory_profile_update(t,"taken@example.invalid")
+    q.set("scim_login","caller-supplied")
+    if s.edit == .Duplicate { return refused_command(mut t,.UpsertSubject,q,409) }
+    if s.edit == .Denied {
+        t.who.role = .Operator
+        return refused_command(mut t,.UpsertSubject,q,403)
+    }
+    if s.edit == .Retry { q.set("idempotency_key","edit-profile") }
+    let previous = t.get("subject",id)?
+    let reply = commit_test(mut t,.UpsertSubject,q)?
+    if s.edit == .Retry {
+        let before = std.json.encode(t.data)
+        let replay = commit_test(mut t,.UpsertSubject,q)?
+        if replay.ordered() != reply.ordered() || std.json.encode(t.data) != before { return false }
+        let suspended = t.clone()
+        suspended.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        if !refused_command(mut suspended,.UpsertSubject,q,403) { return false }
+    }
+    let current = reply.require("subject_pseudonym_id")?
+    let profile = reveal(t,t.get("subject",current)?)?
+    if profile.require("email")? != "taken@example.invalid" || profile.require("display_name")? != "Service desk" ||
+        t.data.has("user",id) != (s.origin == .Linked) || available(t,id) != (s.origin == .Linked) { return false }
+    if s.origin == .Erased {
+        return current != id && reply.read<u64>("profile_version")? == 1 && previous.flag("is_shredded") &&
+            t.get("subject",id)?.ordered() == previous.ordered() && profile.only(RETAINED_SCIM_FIELDS).fields.is_empty()
+    }
+    current == id && reply.read<u64>("profile_version")? == 2 &&
+        profile.only(RETAINED_SCIM_FIELDS).ordered() == expected.ordered()
+}
+
+impl verify.Named<SubjectProfileStep> for SubjectProfileModel {
+    fn action_name(_m: Self,a: SubjectProfileStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SubjectProfileCase,SubjectProfileStep> for SubjectProfileModel {
+    fn init(_m: Self,mut out: Vec<SubjectProfileCase>) { out.push(SubjectProfileCase {}) }
+    fn actions(_m: Self,_s: SubjectProfileCase,mut out: Vec<SubjectProfileStep>) {
+        for origin in SubjectOrigin.values() { out.push(.Origin(origin)) }
+        for edit in SubjectEdit.values() { out.push(.Edit(edit)) }
+        out.push(.Reload)
+    }
+    fn step(_m: Self,s: SubjectProfileCase,a: SubjectProfileStep) -> Option<SubjectProfileCase> {
+        .Some(match a {
+            .Origin(origin) => SubjectProfileCase { origin,..s }
+            .Edit(edit) => SubjectProfileCase { edit,..s }
+            .Reload => SubjectProfileCase { reload:!s.reload,..s }
+        })
+    }
+    fn check(_m: Self,s: SubjectProfileCase,mut errors: Vec<verify.FailureId>) {
+        if !(subject_edit_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("SubjectProfile",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: subject edits preserve directory data across withdrawal and leave erased profiles alone" {
+    let spec = verify.spec<SubjectProfileModel,SubjectProfileCase,SubjectProfileStep>(SubjectProfileModel {})
+    let run = spec.try_explore(.{ name:"SubjectProfile",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}

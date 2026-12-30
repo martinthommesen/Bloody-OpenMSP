@@ -94,6 +94,8 @@ Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
 Returns `responders` for matching schedules at `at_time` or now. Supply `team_id`, `schedule_id` or both as [exact IDs](#listoncallschedules). When both are present, the schedule must belong to that team. Inspect primary, secondary, active override and next handoff fields. Previewing another time never dispatches a page.
 
+For a whole-day rotation, the first listed participant takes the shift beginning at the local handoff on the layer's start date. If `effective_from` precedes that handoff, the last participant covers the opening interval. The layer contributes no responder before `effective_from`. Check `shift_ends_at` for the next boundary across layers and overrides. [Coverage rules](../on-call.md#define-coverage) explain skipped and repeated hours, availability and temporary cover.
+
 ## DeleteOnCallSchedule
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`

@@ -37,6 +37,8 @@ Create temporary cover with `CreateOnCallOverride`, supplying `schedule_id`, `ex
 
 An escalation step has `target_kind` equal to `subject`, `schedule` or `team_lead`. Supply the subject or schedule ID as `target_id`. Leads come from the policy team. The first delay is zero and later `delay_seconds` values are 1–86400. After the last step, `final_step_timeout_seconds` defaults to 300. `repeat_cycles` adds up to 100 repetitions. Each active page pins its policy revision. Every step resolves current coverage again. Editing a policy cannot orphan a schedule used by a live page. Use a [timers worker](worker.md) to advance timeouts.
 
+To check a first handoff, use a daily or weekly UTC layer with responders `a` and `b` in that order. Set `effective_from` to `2026-10-24T05:00:00Z` and `handoff_hour_local` to 7. With both responders available and no overrides, a 06:00 preview shows `b` on duty until 07:00. At 07:00, `a` takes over for the full day or week. A schedule step that pages `b` and repeats at 07:00 will page `a` on that repeat. The handoff alone sends no page.
+
 ## Send a page outside the workspace
 
 1. On an ordinary team, set `paging_webhook` to an exact HTTPS endpoint. The complete URL must fit in 2,048 UTF-8 bytes, including `https://`, hostname, optional port and path. Optionally set `paging_webhook_secret_ref_uri` and `paging_delivery_policy` with the [event delivery limits](worker.md#event-contract). Use a tenant-scoped reference. Supply it again when changing the URL. Omitting the reference on a new URL uses mutual TLS alone.

@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct SharedLabelModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SupplyLabel { Plain, Address, Pasted, Historical }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SharedLabelCase {
+    priv label: SupplyLabel = .Address
+    priv registered: bool = true
+    priv revoke: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SharedLabelStep { Register, Revoke, Label(SupplyLabel) }
+
+impl verify.Named<SharedLabelStep> for SharedLabelModel {
+    fn action_name(_m: Self,a: SharedLabelStep) -> str { std.text.show(a) }
+}
+
+priv fn protected_supply_label(s: SharedLabelCase) -> bool fails { Fault } {
+    let host = signal_host()
+    let reason = "Call [redacted]"
+    if s.registered {
+        let profile = field("external_idp_subject","dispatch")
+        profile.set("email","desk@example.test")
+        let id = scoped_call(mut host,"UpsertSubject",profile)?.require("subject_pseudonym_id")?
+        reason = "Call [subject:$id]"
+    }
+    let q = supply_label_request(mut host)?
+    q.set("tenant_id","acme")
+    q.set("idempotency_key","label")
+    q.set("reason","Call desk@example.test")
+    q.set("public_label",std.text.repeat("Å",151))
+    if !refused_command(mut host,.OfferSharedResource,q,400) { return false }
+    let linked = "[subject:contact]  Å [subject:second]"
+    let input = match s.label {
+        .Plain => std.text.repeat("Å",150)
+        .Address | .Historical => "desk@example.test  Å signal@unknown.test"
+        .Pasted => linked.clone()
+    }
+    let expected = if s.label == .Plain { input.clone() } else { "[redacted]  Å [redacted]" }
+    q.set("public_label",input)
+    let sent = commit_test(mut host,.OfferSharedResource,q)?.read<Doc>("offer")?
+    let id = sent.require("id")?
+    let row = host.directory.get("shared_offer",id)?
+    if sent.text("public_label") != expected || row.text("public_label") != expected ||
+        host.get("shared_export",id)?.text("reason") != reason { return false }
+    if s.label == .Historical {
+        row.set("public_label",linked)
+        put_row(mut host.directory,"shared_offer",id,row)
+    }
+    let exports = scoped_call(mut host,"ListSharedExports",Doc {})?.read<Vec<Doc>>("offers")?
+    if exports.len() != 1 || exports[0].text("public_label") != expected { return false }
+    let t = signal_receiver(host,"west")
+    let offers = open_offers(mut t)?
+    if offers.len() != 1 || offers[0].text("public_label") != expected { return false }
+    let op = if s.revoke { Operation.RevokeSharedOffer } else { Operation.DecideSharedOffer }
+    let action = if s.revoke { connection_revoke(offers[0]) } else { offer_review(offers[0],Doc {},false)? }
+    action.set("idempotency_key","close")
+    let closed = commit_test(mut t,op,action)?
+    let offer = closed.read<Doc>("offer")?
+    let status = if s.revoke { "REVOKED" } else { "REJECTED" }
+    if offer.text("status") != status || offer.text("public_label") != expected ||
+        t.directory.get("shared_offer",id)?.text("public_label") != row.text("public_label") { return false }
+    if s.label == .Historical { prior_offer_receipt(mut t,action,linked)? }
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    t.data = std.json.decode<Partition>(data) ?? return false
+    t.directory = std.json.decode<Partition>(directory) ?? return false
+    let retry = commit_test(mut t,op,action)?
+    if retry.ordered() != closed.ordered() || std.json.encode(t.data) != data || std.json.encode(t.directory) != directory { return false }
+    drop_row(mut t.directory,"shared_offer",id)
+    refused_command(mut t,op,action,403)
+}
+
+impl verify.Model<SharedLabelCase,SharedLabelStep> for SharedLabelModel {
+    fn init(_m: Self,mut out: Vec<SharedLabelCase>) { out.push(SharedLabelCase {}) }
+    fn actions(_m: Self,_s: SharedLabelCase,mut out: Vec<SharedLabelStep>) {
+        out.push(.Register)
+        out.push(.Revoke)
+        for label in SupplyLabel.values() { out.push(.Label(label)) }
+    }
+    fn step(_m: Self,s: SharedLabelCase,a: SharedLabelStep) -> Option<SharedLabelCase> {
+        let next = s
+        match a {
+            .Register => next.registered = !s.registered
+            .Revoke => next.revoke = !s.revoke
+            .Label(label) => next.label = label
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SharedLabelCase,mut errors: Vec<verify.FailureId>) {
+        if !(protected_supply_label(s) ?? false) {
+            errors.push(verify.FailureId.invariant("SharedLabel",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a public label conceals contacts in both companies and after retry" {
+    let spec = verify.spec<SharedLabelModel,SharedLabelCase,SharedLabelStep>(SharedLabelModel {})
+    let run = spec.try_explore(.{ name:"SharedLabel",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 96
+}

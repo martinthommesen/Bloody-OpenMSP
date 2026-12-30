@@ -71,7 +71,9 @@ If a node's attributes make the graph exceed the JSON nesting limit, the whole r
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Pass `target_sid_uris` to trace up to six reverse dependency and realization hops. Check `authorized_impacted_services`, `matched_target_sid_uris`, `target_is_stale` and `redacted_summary.unresolved_target_count` alongside the subgraph. An unresolved target can leave affected services unknown.
+Pass `target_sid_uris` as an array of up to 128 strings, each at most 512 UTF-8 bytes. Duplicates count toward the limit. An empty array returns an empty graph. If the field is missing, contains anything other than an array of strings or exceeds either [request limit](../verification/blast-targets.md), OpenMSP returns 400 `invalid_argument` before building the graph.
+
+Matching preserves spaces and case. OpenMSP resolves aliases, counts each distinct unresolved URI once and sorts the matched URIs. It traces up to six reverse dependency and realization hops. Check `authorized_impacted_services`, `matched_target_sid_uris`, `target_is_stale` and `redacted_summary.unresolved_target_count` alongside the subgraph. An unresolved target can leave affected services unknown.
 
 The graph includes all edges between reached URIs, even when the predicate did not extend the search. If the complete graph exceeds the JSON nesting limit, expect 400. OpenMSP can still derive a ticket's `impacted_cfs_uris` from the service IDs reached by the same search.
 

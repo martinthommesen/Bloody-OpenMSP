@@ -97,6 +97,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Attachment recovery](verification/attachment-evidence.md) | Check staged and verified files against their work items and declarations. |
 | [Affected service](verification/request-service.md) | Select a service across pages, keep a rejected draft and retry a saved request. |
 | [Support availability](verification/support-availability.md) | Check the selected duty before composing a report and recheck it on submission. |
+| [Subject resolution](verification/subject-resolution.md) | Check ID and email selection, page boundaries and the visibility of personal data. |
 | [Identity, integrations and external APIs](verification/provisioning.md) | Exercise SCIM, TM Forum resources, connectors and subscription delivery. |
 | [TM Forum field selection](verification/tmf-fields.md) | Check cached item reads, selected fields and full revision tags before a patch. |
 | [Reported ticket type](verification/ticket-type.md) | Verify the public label through ticket creation, replay and visibility changes. |
@@ -117,6 +118,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Charges, invoices and usage](verification/finance.md) | Check meter rates, reversals, exact totals, delivery and usage statements. |
 | [Collection, performance and alarms](verification/collection.md) | Check collection schedules, evidence quality and condition lifecycles. |
 | [Service impact](verification/service-impact.md) | Check ordered services, graph evidence, policy decisions and failures at the JSON depth limit. |
+| [Blast radius targets](verification/blast-targets.md) | Bound the number and size of targets before following dependencies. |
 | [Service maps and shared infrastructure](verification/topology.md) | Check service membership, dependency forecasts, shared evidence and reliability. |
 | [Parallel monitoring and connections](verification/parallel.md) | Compare independent observations and test topology under different evidence policies. |
 | [Inventory fixtures](verification/inventory-workloads.md) | Generate and check every item and dependency from Small through Stress. |
