@@ -1,6 +1,6 @@
 # Run a disconnected Kubernetes qualification Job
 
-Use this optional exercise to check a staged Linux x86-64-v3 image that includes `verify-runtime`. The Pod runs `/opt/openmsp/openmsp verify-runtime` once per start. It initializes a disposable store with synthetic data, runs a command, checks status, reopens the store and checks a named time zone. It needs no compiler, cloud identity, application credentials, external listener or persistent volume.
+Use this optional exercise to confirm that a preloaded Linux x86-64-v3 image runs your [approved native release](verify-release.md). Each Pod starts `/opt/openmsp/openmsp` in `/opt/openmsp` with `verify-release`, `--expect` and the native digest as three separate arguments. After checking the running executable and staged files, the [runtime probe](verify-runtime.md) verifies time-zone data, updates and reopens a disposable store with synthetic data and checks cleanup. It needs no compiler, cloud identity, application credentials, external listener or persistent volume.
 
 **Scope.** This checks a local runtime in a sandbox. It does not provision a cluster or qualify any cloud, production readiness, throughput, backups or failover. Keep the [v25 store](../store-formats.md) off network filesystems. Never point this Job at an installation or use it to start replicas.
 
@@ -20,23 +20,27 @@ The following gates apply everywhere.
 1. Verify the guest CPU and operating system support x86-64-v3 on every eligible node. The architecture label `amd64` alone cannot establish this. Require the Node authorizer and [NodeRestriction](https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/) with administrator-controlled labels. Only after verifying the node and image may an administrator set `openmsp.node-restriction.kubernetes.io/qualification=linux-amd64-v3`. Repeat after replacement, reboot or cache eviction.
 2. Require [restricted Pod admission](https://kubernetes.io/docs/concepts/security/pod-security-standards/) with no exemption. Reject extra containers, mounts, credentials, image substitutions and changes to the sandbox before any Pod can start. Disable automatic mesh and identity injection. The dedicated [service account](../../deploy/kubernetes/service-account.json) must have no bindings, cloud associations or image pull secrets. Both it and the Pod [disable token mounting](https://kubernetes.io/docs/concepts/security/service-accounts/).
 3. Independently enforce isolation from first startup, including node services and metadata. [Network policies](https://kubernetes.io/docs/concepts/services-networking/network-policies/) need a compatible plugin, combine additively and allow traffic to and from the local node. Require separate node or sandbox isolation. The lab must allow no other workloads or policies that grant traffic.
-4. Confirm the sandbox can run as UID and GID 10001 with all capabilities dropped, the runtime's default seccomp policy and a read-only root. Give each Pod its own empty memory-backed `/tmp` with group 10001 and a 64 MiB limit. Disable swap and core dumps. [Memory-backed volumes](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) count against memory use. Measure peak use against the trial budget of one CPU, 512 MiB memory including scratch and 32 MiB local ephemeral storage.
+4. Confirm the sandbox can run as UID and GID 10001 with all capabilities dropped, the runtime's default seccomp policy, a read-only root and a genuine, readable `/proc/self/exe`. Give each Pod its own empty memory-backed `/tmp` with group 10001 and a 64 MiB limit. Disable swap and core dumps. [Memory-backed volumes](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) count against memory use. Measure peak use against the trial budget of one CPU, 512 MiB memory including scratch and 32 MiB local ephemeral storage.
 
 ## Stage the exact image
 
 On a trusted build station, verify the release provenance and its [OCI image manifest](https://github.com/opencontainers/image-spec/blob/v1.1.1/manifest.md). Set `OPENMSP_MANIFEST_DIGEST` to the approved `sha256:` plus 64 lowercase hexadecimal digits. For an [image index](https://github.com/opencontainers/image-spec/blob/v1.1.1/image-index.md), select the Linux amd64 child manifest. Verify that blob against the approved digest, its configuration and layer digests, the numeric user `10001:10001` and the executable entrypoint. A digest of the index, archive, binary or image configuration cannot identify the selected manifest.
 
-Use Bash and the [pinned tooling](../development.md) from the checkout root. The [renderer](../../.agents/skills/guide-setup/kubernetes.blood) accepts only the digest and writes JSON to standard output. It makes no cluster calls and cannot establish image provenance.
+Set `MANIFEST_SHA256` to the independently retained SHA-256 of `SHA256SUMS` from [native staging](native.md#stage-on-the-build-host). This identifies the files inside the image. Both digests require 64 lowercase hexadecimal digits with at least one nonzero digit. Only the platform manifest digest takes the `sha256:` prefix.
+
+Use Bash and the [pinned tooling](../development.md) from the checkout root. The [renderer](../../.agents/skills/guide-setup/kubernetes.blood) checks the two argument formats and writes JSON to standard output. It makes no cluster calls and cannot establish image provenance or whether the release and image match.
 
 ```sh
 set -eu
 umask 077
 bundle=$(mktemp -d)
-blood run .agents/skills/guide-setup/kubernetes.blood -- "${OPENMSP_MANIFEST_DIGEST:?select the approved platform manifest}" > "$bundle/job.json"
+blood run .agents/skills/guide-setup/kubernetes.blood -- \
+    "${OPENMSP_MANIFEST_DIGEST:?select the approved platform manifest}" \
+    "${MANIFEST_SHA256:?select the approved native release}" > "$bundle/job.json"
 cp deploy/kubernetes/namespace.json deploy/kubernetes/network-policy.json deploy/kubernetes/service-account.json "$bundle/"
 ```
 
-Require exit zero. Discard incomplete output on any failure. Compare the result with the [review copy](../../deploy/kubernetes/job.json.in). Only `MANIFEST_DIGEST` may change apart from whitespace. Transfer just the four approved JSON files to the operator. Keep the image and its release evidence separate.
+Require exit zero. Discard incomplete output on any failure. Compare the result with the [review copy](../../deploy/kubernetes/job.json.in). Apart from whitespace, only `MANIFEST_DIGEST` in the image reference and `RELEASE_SHA256` after `--expect` may change. Check both against the approval records. Transfer just the four approved JSON files to the operator. Keep the image and its release evidence separate.
 
 Have the node administrator import the verified image offline using the node runtime's supported procedure. Preserve the exact repository and digest below in the image store used by the kubelet. A workstation's image cache is insufficient. With [crictl](https://kubernetes.io/docs/tasks/debug/debug-cluster/crictl/) configured for that same local CRI endpoint, check each eligible node.
 
@@ -49,7 +53,7 @@ Require a successful lookup by that reference and an exact `$image` match in the
 
 ## Admit and observe the Job
 
-Use the verified bundle directory on the operator station. Set `LAB_CONTEXT` to the independently confirmed lab context. Use fresh creates so an occupied name stops the exercise. The [namespace](../../deploy/kubernetes/namespace.json) requests the latest [restricted admission policy](https://kubernetes.io/docs/concepts/security/pod-security-admission/). Record the actual version.
+Use Bash, `cmp` and the verified bundle directory on the operator station. Set `LAB_CONTEXT` to the independently confirmed lab context and `MANIFEST_SHA256` from the separate native release approval. Use fresh creates so an occupied name stops the exercise. The [namespace](../../deploy/kubernetes/namespace.json) requests the latest [restricted admission policy](https://kubernetes.io/docs/concepts/security/pod-security-admission/). Record the actual version.
 
 ```sh
 set -eu
@@ -68,15 +72,22 @@ kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get job openmsp-check 
 kubectl --context "$LAB_CONTEXT" -n openmsp-qualification get pods -l batch.kubernetes.io/job-name=openmsp-check -o json
 ```
 
-Verify the Job UID owns exactly one observed Pod. Check the admission record, node, image reference and runtime identity, resource limits and actual mounts. Require one completed container named `check`, zero restarts and exit code zero. Using the verified Pod name, require one output line containing exactly `{"ready":true}`.
+Verify the Job UID owns exactly one observed Pod. Check the admission record, node, image reference, runtime identity, working directory, arguments, resource limits and actual mounts. Require one completed container named `check`, zero restarts and exit code zero. Using the verified Pod name, compare the log with the expected single line `{"ready":true,"release_sha256":"<pin>"}` followed by one LF. Use the approved native digest for `<pin>`. A generic readiness line or another release fails the trial.
 
-```sh
-kubectl --context "$LAB_CONTEXT" -n openmsp-qualification logs "${CHECK_POD:?select the verified Pod}" -c check
+```bash
+set -euo pipefail
+umask 077
+expected=$(mktemp)
+printf '{"ready":true,"release_sha256":"%s"}\n' "${MANIFEST_SHA256:?select the approved native release}" > "$expected"
+kubectl --context "$LAB_CONTEXT" -n openmsp-qualification logs "${CHECK_POD:?select the verified Pod}" -c check |
+    cmp "$expected" -
 ```
+
+Require the pipeline to exit zero. After the comparison remove the temporary file named by `$expected`. If the bytes differ, verify the native staging record and the specific image on that node. Keep the approved pin fixed during diagnosis.
 
 The [Job controller](https://kubernetes.io/docs/concepts/workloads/controllers/job/) can start a program twice even with one completion, parallelism one and restart policy `Never`. Scratch belongs to the individual Pod. Reject multiple starts or incomplete observations. The Job disables failure retries and sets a 180-second deadline. A timeout leaves the result uncertain. Inspect the existing Job, Pod conditions, exit status and events before considering another attempt. Check scheduling and image preload for pending Pods, memory and scratch pressure for termination, and release dependencies for nonzero exits. Never switch to an online pull or add a persistent store.
 
-Retain a redacted record of revision, digest, node and runtime versions, policy evidence, timing, resource peaks, outcomes and interventions. Mark each check passed, failed, blocked or untested. After capturing evidence, confirm the same Job UID and remove that trial with `kubectl --context "$LAB_CONTEXT" delete --cascade=foreground --wait=true -f job.json`. Verify no Pods remain. Have the administrator retire the dedicated namespace only after confirming its identity and contents. Start a fresh trial after any image or sandbox change.
+Retain a redacted record of revision, platform manifest digest, native release digest, node and runtime versions, policy evidence, timing, resource peaks, outcomes and interventions. Mark each check passed, failed, blocked or untested. After capturing evidence, confirm the same Job UID and remove that trial with `kubectl --context "$LAB_CONTEXT" delete --cascade=foreground --wait=true -f job.json`. Verify no Pods remain. Have the administrator retire the dedicated namespace only after confirming its identity and contents. Start a fresh trial after any image or sandbox change.
 
 ## Verify the layout offline
 
@@ -87,4 +98,4 @@ cd .agents/skills
 blood test guide-setup/kubernetes_test.blood --engine native
 ```
 
-Require no skips or refusals and an exhaustive `Proved` verdict for `RuntimeJob` with **14 states and 40 transitions**. The model checks two valid and twelve invalid argument lists against the full Job layout. From the first digest it can select every input. Each other input can repeat or recover to the first digest. The generated check uses 64 trials and seed 6591. Keep any replay token. Tests also exercise rejected extra arguments, output failure, retry and the three setup manifests. These checks do not execute the image or test a cluster, CPU, admission, network or storage behavior.
+Require no skips or refusals and an exhaustive `Proved` verdict for `RuntimeJob` with **24 states and 70 transitions**. The model checks three valid pairs against the full Job layout and rejects 21 invalid argument lists. From the first pair it can select every input. Each other input can repeat or recover to the first pair. The generated check varies each digest separately and damages one digit in each of 64 trials with seed 6591. Keep any replay token. Tests also exercise rejected extra arguments, output failure, retry and the three setup manifests. These checks do not execute the image or test a cluster, CPU, admission, network or storage behavior.
