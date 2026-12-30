@@ -1,7 +1,12 @@
 namespace openmsp
 
-@derive(Copy)
-priv struct ConnectionReviewModel {}
+priv struct ConnectionReviewModel {
+    priv api: Server
+    priv site: str
+    priv cooler: Doc
+    priv generator: Doc
+    priv store: OfficeStoreSeed
+}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
 priv enum ConnectionUpdate { Confirm, MissingReason, NoProof, OtherActor, Refused, ChangedSource, NewSample, Unchecked, Unrelated, Suspended }
@@ -45,13 +50,30 @@ priv fn observe_room(s: Server,source: Doc,peer: str) needs { std.sys.Fs,std.sys
     let _ = run_command(s.path,s.secret,who,.RecordLinkSnapshot,snapshot)?
 }
 
-priv fn check_connection_form(s: ConnectionReviewCase) -> bool
-    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed } {
-    let api = monitor_office()?
-    let site = enrolled_office(api)?.require("id")?
-    let a = observed_room(api,site,"cooler")?
-    let b = observed_room(api,site,"generator")?
-    observe_room(api,a,"generator")?
+// Every reviewer starts with the same one-sided report. The second report
+// must still arrive between the two page views in each case.
+priv fn connection_review_model() -> ConnectionReviewModel
+    needs { std.test.Asserts } fails { Fault,std.sys.IoError,std.os.Errno } {
+    let (model,wall,next) = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(651)
+        std.sim.ClockCtrl.set_wall_base(OFFICE_BASE_NS)
+        let api = monitor_office()?
+        let site = enrolled_office(api)?.require("id")?
+        let cooler = observed_room(api,site,"cooler")?
+        let generator = observed_room(api,site,"generator")?
+        observe_room(api,cooler,"generator")?
+        let store = capture_office_store(api.path)?
+        (ConnectionReviewModel { api,site,cooler,generator,store },std.sys.Clock.wall().ns,std.sys.Random.bytes(64)?)
+    }
+    check_office_restores(model.store,wall,next)?
+    move model
+}
+
+priv fn check_connection_form(m: ConnectionReviewModel,s: ConnectionReviewCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.sim.TapeCtrl } fails { Fault,std.sys.IoError,std.Malformed } {
+    restore_office_store(m.store)?
+    let api = m.api
+    let site = m.site
     let path = "/app/services"
     let address = "$path?tenant=acme&site=$site&goal=connections"
     provide { Web(api.clone()) } {
@@ -60,7 +82,7 @@ priv fn check_connection_form(s: ConnectionReviewCase) -> bool
         if visit(address,client).status != 403 { return false }
         let first = visit(address,cookie).body_text()?
         if !first.contains("One-sided") || first.contains("accept-0") { return false }
-        observe_room(api,b,"cooler")?
+        observe_room(api,m.generator,"cooler")?
         let page = visit(address,cookie).body_text()?
         if !page.contains("Corroborated") || !page.contains("generator") { return false }
         let fields = finance_fields(page,"accept-0")?
@@ -81,10 +103,10 @@ priv fn check_connection_form(s: ConnectionReviewCase) -> bool
             .Refused => submitter = client.clone()
             .NewSample => {
                 std.sim.ClockCtrl.set_wall_base(1800000001000000000)
-                observe_room(api,b,"cooler")?
+                observe_room(api,m.generator,"cooler")?
             }
             .ChangedSource => {
-                let changed = field("source_id",a.require("id")?)
+                let changed = field("source_id",m.cooler.require("id")?)
                 changed.set("idempotency_key","changed-source")
                 changed.number("expected_version",1)
                 changed.number("resource_version",1)
@@ -115,14 +137,6 @@ priv fn check_connection_form(s: ConnectionReviewCase) -> bool
     }
 }
 
-priv fn holds_connection_review(s: ConnectionReviewCase) -> bool {
-    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
-        std.sim.TapeCtrl.seed(651)
-        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
-        check_connection_form(s) ?? false
-    }
-}
-
 impl verify.Model<ConnectionReviewCase,ConnectionReviewStep> for ConnectionReviewModel {
     fn init(_m: Self,mut out: Vec<ConnectionReviewCase>) { out.push(ConnectionReviewCase {}) }
     fn actions(_m: Self,_s: ConnectionReviewCase,mut out: Vec<ConnectionReviewStep>) {
@@ -139,13 +153,17 @@ impl verify.Model<ConnectionReviewCase,ConnectionReviewStep> for ConnectionRevie
         }
         .Some(next)
     }
-    fn check(_m: Self,s: ConnectionReviewCase,mut errors: Vec<verify.FailureId>) {
-        if !holds_connection_review(s) { errors.push(verify.FailureId.invariant("ConnectionReview",.Custom(std.text.show(s)))) }
+    fn check(m: Self,s: ConnectionReviewCase,mut errors: Vec<verify.FailureId>) {
+        let ok = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            check_connection_form(m,s) ?? false
+        }
+        if !ok { errors.push(verify.FailureId.invariant("ConnectionReview",.Custom(std.text.show(s)))) }
     }
 }
 
 test "model: site operators can review both reported endpoints and stale evidence cannot establish a new plan" {
-    let spec = verify.spec<ConnectionReviewModel,ConnectionReviewCase,ConnectionReviewStep>(ConnectionReviewModel {})
+    let model = connection_review_model()?
+    let spec = verify.spec<ConnectionReviewModel,ConnectionReviewCase,ConnectionReviewStep>(move model)
     let run = spec.try_explore(.{ name:"ConnectionReview",deadlock:true })
     run.verdict.assert_proved()
     assert run.space.states_len() == 40 && run.space.generated_edges() == 480
