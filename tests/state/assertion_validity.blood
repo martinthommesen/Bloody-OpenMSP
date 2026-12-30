@@ -4,7 +4,11 @@ namespace openmsp
 priv struct AssertionValidityModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum AssertionInput { MissingTtl, Zero, BelowMinimum, ExactMinimum, Maximum, Excess, Future, Limited, Inverted, WrongTarget, Confidence, UnknownLayer, BadRelation }
+priv enum AssertionInput {
+    MissingTtl, Zero, BelowMinimum, ExactMinimum, Maximum, Excess,
+    Future, Limited, Inverted, EpochStart, EpochEnd, SameEpochSecond,
+    WrongTarget, Confidence, UnknownLayer, BadRelation
+}
 
 @derive(Copy,Eq,Hash,Show)
 priv struct AssertionValidityCase {
@@ -48,6 +52,12 @@ priv fn assertion_agrees(s: AssertionValidityCase) -> bool fails { Fault } {
         .Future => fact.set("valid_from",stamp(start+3))
         .Limited => fact.set("valid_to",stamp(start+1))
         .Inverted => fact.set("valid_to",stamp(start))
+        .EpochStart => fact.set("valid_from","1970-01-01T00:00:00Z")
+        .EpochEnd => fact.set("valid_to","1970-01-01T00:00:00Z")
+        .SameEpochSecond => {
+            fact.set("valid_from","1970-01-01T00:00:00Z")
+            fact.set("valid_to","1970-01-01T01:00:00.999+01:00")
+        }
         .WrongTarget => {
             if s.edge { fact.set("object_tenant_id","other") }
             else { fact.set("object_uri","other") }
@@ -57,13 +67,14 @@ priv fn assertion_agrees(s: AssertionValidityCase) -> bool fails { Fault } {
         .BadRelation => fact.set("predicate","MISSING")
     }
     input.put<Vec<Doc>>("assertions",[evidence_node("sibling","IDENTITY"),fact])
-    if s.change is .Excess | .Inverted | .WrongTarget | .Confidence | .UnknownLayer | .BadRelation {
+    if s.change is .Excess | .Inverted | .EpochEnd | .SameEpochSecond | .WrongTarget | .Confidence | .UnknownLayer | .BadRelation {
         return refused_command(mut t,.IngestAssertions,input,if s.change == .WrongTarget && s.edge { 403 } else { 400 })
     }
     let reply = commit_test(mut t,.IngestAssertions,input)?
     let query = field("subject_uri","storefront")
     let history = commit_test(mut t,.ListNodeAssertions,query)?
     let row = history.items("assertions").get(0) ?? return false
+    if s.change == .EpochStart && (row.text("valid_from") != "1970-01-01T00:00:00Z" || row.has("valid_to")) { return false }
     let lifetime = match s.change {
         .MissingTtl | .Zero => if s.human { 7776000u64 } else { 3600u64 }
         .BelowMinimum => if s.human { 7776000u64 } else { 2591999u64 }
@@ -121,5 +132,40 @@ test "model: assertion history survives stale and inactive projections while inv
     let spec = verify.spec<AssertionValidityModel,AssertionValidityCase,AssertionValidityStep>(AssertionValidityModel {})
     let run = spec.try_explore(.{ name:"AssertionValidity",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 104 && run.space.generated_edges() == 1664
+    assert run.space.states_len() == 128 && run.space.generated_edges() == 2432
+}
+
+test "an epoch end rejects the whole edge chunk and the corrected interval can reuse its key" {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let setup = parse(r#"{"name":"West","connector_type":"topology","execution_plane":"EDGE_MTLS","edge_zone":"west"}"#)?
+    let binding = commit_test(mut t,.RegisterConnectorBinding,setup)?.child("binding")
+    t.who = Principal { actor:"west",tenant:"acme",role:.Edge }
+    let q = field("connector_binding_id",binding.require("id")?)
+    q.number("connector_binding_version",binding.read<u64>("version")?)
+    q.number("chunk_index",7)
+    q.set("idempotency_key","west-7")
+    let open = evidence_node("open","RESOURCE")
+    let limited = evidence_node("limited","RESOURCE")
+    limited.set("valid_from","1970-01-01T00:00:00Z")
+    limited.set("valid_to","1970-01-01T00:00:00Z")
+    q.put<Vec<Doc>>("assertions",[open.clone(),limited.clone()])
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let rejected = try commit_test(mut t,.StreamEdgeAssertions,q)
+    assert rejected is .Err(e) && e.status == 400 && e.code == "invalid_argument" && e.message == "inverted validity interval"
+    assert std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+
+    limited.set("valid_to","+1")
+    q.put<Vec<Doc>>("assertions",[open,limited])
+    let reply = commit_test(mut t,.StreamEdgeAssertions,q)?
+    assert reply.read<u64>("total_accepted")? == 2 && reply.read<u64>("last_acked_chunk_index")? == 7
+    let saved = std.json.encode(t.data)
+    assert commit_test(mut t,.StreamEdgeAssertions,q)?.ordered() == reply.ordered()
+    assert std.json.encode(t.data) == saved && std.json.encode(t.directory) == directory
+    t.who = admin
+    let history = commit_test(mut t,.ListNodeAssertions,field("subject_uri","limited"))?.items("assertions")
+    assert history.len() == 1 && history[0].text("valid_from") == "1970-01-01T00:00:00Z" && history[0].text("valid_to") == "+1"
+    assert refused_command(mut t,.GetNode,field("sid_uri","limited"),404)
+    assert commit_test(mut t,.GetNode,field("sid_uri","open"))?.child("node").text("sid_uri") == "open"
 }
