@@ -114,12 +114,103 @@ priv fn file_recovery_probes(trial: FileRecoveryTrial) -> Vec<FileProbe>
     let fresh = file_request(late.require("presigned_get_url")?)?
     let _ = observe_file(mut probes,s,actor,.ReadAttachment,fresh)?
     std.sim.ClockCtrl.advance(1000000000)
-    assert late.time("expires_at")? > wall_seconds()
+    assert fresh.num("expires") == late.time("expires_at")? && fresh.num("expires") > wall_seconds()
     let _ = observe_file(mut probes,s,actor,.ReadAttachment,fresh,403)?
     let _ = observe_file(mut probes,s,actor,.UploadAttachment,trial.request,403)?
     let _ = inspect_store(s.path,s.secret,trial.saved.snapshot_id)?
     let _ = inspect_store(trial.frozen.path,trial.frozen.secret,trial.source.snapshot_id)?
     probes
+}
+
+// Require the exact logical image and the physical append order before
+// sending any replay. A retry must never be able to repair its own evidence.
+priv fn recovered_file_matches(trial: FileRecoveryTrial,p: RecordPosition,data: Partition) -> bool fails { Fault } {
+    let t = trial.expected
+    if p.generation != 2 || !same_alarm_partition(t.data,data,true) { return false }
+    let id = trial.reply.require("attachment_id")?
+    let paths = data.rows.keys_view()
+    let keys = data.receipts.keys_view()
+    let identity = request_identity(t,trial.request,checked_assignment(t,t.who.actor)?)? ?? return false
+    let receipt = data.receipts.get_view(identity.key) ?? return false
+    let attachment = data.get("attachment",id)?
+    let blob = data.get("blob",id)?
+    paths.len() >= 2 && paths[paths.len()-2] == "attachment/$id" && paths[paths.len()-1] == "blob/$id" &&
+        !keys.is_empty() && keys[keys.len()-1] == identity.key && receipt.fingerprint == identity.fingerprint &&
+        receipt.result.ordered() == trial.reply.ordered() && attachment.read<u64>("version")? == 1 &&
+        blob.read<u64>("version")? == 1 && blob.require("data")? == trial.request.require("data")?
+}
+
+priv fn file_recovery_image(config: openmsp.postgres.Config,trial: FileRecoveryTrial,header: TransferHeader) -> str
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = trial.local.secret
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let snapshot = stage_snapshot(mut db,secret,header)?
+    assert snapshot.complete && snapshot.prefix.count == 2
+    for i in 0..header.owners.len() {
+        verify_transfer_progress(mut db,secret,snapshot.prefix.token,i+1,header.owners[i])?
+    }
+    let directory = restore_record_partition(mut db,secret,"_provider")?
+    assert record_position(mut db,secret,"_provider",false)?.generation == 1
+    assert same_alarm_partition(trial.expected.directory,directory,true)
+    let data = restore_record_partition(mut db,secret,"acme")?
+    let position = record_position(mut db,secret,"acme",false)?
+    assert recovered_file_matches(trial,position,data)?
+    let image = assertion_trial_image(mut db)?
+    openmsp.postgres.commit(mut db)?
+    image
+}
+
+// Replays take the company lock. Roll this entire comparison back on close,
+// even if a faulty refusal were to stage another write.
+priv fn compare_file_probes(config: openmsp.postgres.Config,probes: Vec<FileProbe>,image: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    assert assertion_trial_image(mut db)? == image
+    for probe in probes {
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(probe.instant)
+            compare_observation_call(mut db,probe.call)?
+        }
+        assert assertion_trial_image(mut db)? == image
+    }
+}
+
+priv fn exercise_file_recovery(profile: RecordTrial,trial: FileRecoveryTrial)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let s = trial.frozen
+    let config = profile.config
+    let header = TransferHeader { schema:RECORD_SCHEMA,source:trial.source.clone(),owners:["_provider","acme"] }
+    if profile.mode == .FileInstall {
+        let prefix = stage_prefix(config,s.secret,header,.Begin,header.owners)?
+        if prefix.count != 0 { fail conflict("ticket file comparison requires an empty database") }
+        let staged = stage_records(config,s.path,s.secret,trial.source.snapshot_id)?
+        assert !staged.reconciled && staged.snapshot_id == trial.source.snapshot_id && staged.verified_scopes == 2
+        let saved = run_record_command(config,s.secret,trial.expected.who,.UploadAttachment,trial.request)?
+        let same = saved.ordered() == trial.reply.ordered()
+        assert same
+    } else if profile.mode != .FileReopen { fail invalid("expected a ticket file exercise") }
+    let image = file_recovery_image(config,trial,header)?
+    if profile.mode == .FileInstall {
+        let stores = AlarmSessions { local:trial.local.clone(),config:config.clone() }
+        check_file_rollback(stores,trial.expected.who,trial.request)?
+    }
+    let probes = provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        file_recovery_probes(trial)?
+    }
+    assert probes.len() == 16
+    compare_file_probes(config,probes,image)?
+    assert file_recovery_image(config,trial,header)? == image
 }
 
 test "the ticket file comparison rebuilds its source and checks both link and operator expiry on v25" {
@@ -130,6 +221,23 @@ test "the ticket file comparison rebuilds its source and checks both link and op
         assert probes.len() == 16
         for probe in probes {
             assert record_command_scope(probe.call.who,probe.call.op,probe.call.input)? == "acme"
+        }
+    }
+    provide { std.sys.Host } {
+        if record_test_profile(.Files)? is .Some(profile) {
+            if std.os.target() is .Linux {
+                if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+                    fail invalid("Use an unprivileged Linux x86-64 account for the ticket file comparison.")
+                }
+                let dir = std.r#test.TempDir.with_prefix("file-comparison")?
+                defer dir.close_quiet()
+                provide { openmsp.postgres.Pg,std.sim.SimClockStore,std.sim.SimClock } {
+                    std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                    let trial = file_recovery_trial(dir.join("source.db")?,dir.join("comparison.db")?)?
+                    exercise_file_recovery(profile,trial)?
+                }
+                assert output("PostgreSQL ticket attachment verified.") == 0
+            } else { fail invalid("The ticket file comparison requires Linux.") }
         }
     }
 }
