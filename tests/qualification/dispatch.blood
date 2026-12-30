@@ -1,15 +1,40 @@
 namespace openmsp
 
-// Release the short test sequence before the first real measurement.
-// Its wall clock and latency are not evidence of sustained capacity.
-priv fn released_origin(last: WorkloadSlot) -> u64 fails { Fault } {
-    let now = std.perf.now_ns()
-    if last.due_us > now/1000 { fail conflict("Insufficient elapsed time for the fixture.") }
+// Shift real ticks by one hour so even a newly booted host can release
+// any first-hour offer. Durations and the fixture's UTC clock stay intact.
+priv layer ReleasedClock: std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { std.perf.now_ns().saturating_add(3600000000000) }
+    ..
+}
+
+priv fn released_origin(last: WorkloadSlot) -> u64 needs { std.sys.Clock } fails { Fault } {
+    let now = std.sys.Clock.now()
+    if last.due_us > now/1000 { fail conflict("The fixture clock cannot release this offer.") }
     now-last.due_us*1000
 }
 
+// The second simulated wait always reaches the target so a broken
+// release loop gives a wrong answer instead of hanging the test.
+priv layer TrialWake(move due: u64,move resumed: u64): std.sys.Clock needs { std.sys.Clock,std.sim.ClockCtrl } {
+    fn now() -> u64 {
+        match std.sim.ClockCtrl.sleeps() {
+            0 => due-2
+            1 => resumed
+            _ => due
+        }
+    }
+    ..
+}
+
+test "a stalled release clock fails on the first simulated wait" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,TrialWake(4000,3998) } {
+        let release = try pilot_release(0,4)
+        assert release is .Err(e) && e.status == 409 && std.sim.ClockCtrl.sleeps() == 1
+    }
+}
+
 test "only the dispatched roster offer can claim its saved reply even at the same reviewed revision" {
-    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,ReleasedClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let path = "/trial/roster.db"
         let p = workload_plan(.Medium,.Concentrated,1,214)?
@@ -40,9 +65,11 @@ test "only the dispatched roster offer can claim its saved reply even at the sam
         assert (try dispatch_offer(path,STORE_TEST_KEY,p,mistimed,first.call,origin)) is .Err(e) && e.status == 400
         assert inspect_store(path,STORE_TEST_KEY,"")? == before
 
-        let started = std.perf.now_ns()
+        let hour_ns = 3600u64*1000000000
+        let started = std.perf.now_ns().saturating_add(hour_ns)
         let original = dispatch_offer(path,STORE_TEST_KEY,p,a,first.call,origin)?
-        let finished = std.perf.now_ns()
+        let finished = std.perf.now_ns().saturating_add(hour_ns)
+        assert origin <= started && started <= finished
         assert original.attempt.start_us >= (started-origin)/1000 && original.attempt.end_us <= (finished-origin)/1000
         assert original.attempt.start_us >= a.due_us && original.attempt.start_us <= original.attempt.end_us
         assert original.attempt.admission == .Admitted && original.attempt.result == .Reply
@@ -73,7 +100,7 @@ test "only the dispatched roster offer can claim its saved reply even at the sam
 }
 
 test "two ticket offers for the same priority change cannot share one committed edit" {
-    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,ReleasedClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
         std.sim.TapeCtrl.seed(56)
         std.sim.ClockCtrl.set_wall_base(((HISTORY_START-90*86400)*1000000000).to_i64())
         let path = "/trial/tickets.db"
@@ -112,7 +139,7 @@ test "two ticket offers for the same priority change cannot share one committed 
 }
 
 test "a second delivery lease cannot confirm a refused report for the first lease" {
-    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,ReleasedClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
         std.sim.TapeCtrl.seed(61)
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let path = "/trial/worker.db"
@@ -169,7 +196,7 @@ test "a second delivery lease cannot confirm a refused report for the first leas
 }
 
 test "dispatch checks the named customer on directory reads without bypassing live shift and approval rules" {
-    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,ReleasedClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let path = "/trial/authority.db"
         let p = workload_plan(.Medium,.Distributed,1,953)?
@@ -204,6 +231,41 @@ test "dispatch checks the named customer on directory reads without bypassing li
         let decision = workload_approval_call(p,vote,request)?
         let accepted = dispatch_offer(path,STORE_TEST_KEY,p,vote,decision,origin)?
         assert workload_approval_result(p,vote,request,checked_offer_reply(accepted,vote,decision)?)?
+    }
+}
+
+test "early release leaves the alarm unsent and a stopped dispatch clock requires reconciliation" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(61)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/trial/release.db"
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        install_workload_company(path,STORE_TEST_KEY,p,0,wall_seconds())?
+        let route = install_workload_delivery(path,STORE_TEST_KEY,p,0)?
+        let slot = workload_slot(p,.Integration,0) ?? fail missing("alarm")
+        let call = workload_delivery_call(p,slot,route)?
+        let before = inspect_store(path,STORE_TEST_KEY,"")?
+        assert slot.due_us == 58255764
+        std.sim.ClockCtrl.set_mono(slot.due_us*1000-1)
+        let early = try dispatch_offer(path,STORE_TEST_KEY,p,slot,call,0)
+        assert early is .Err(e) && e.status == 409 && e.message == "The scheduled command is not due yet."
+        assert inspect_store(path,STORE_TEST_KEY,"")? == before
+
+        std.sim.ClockCtrl.advance(1)
+        let stopped = try dispatch_offer(path,STORE_TEST_KEY,p,slot,call,0)
+        assert stopped is .Err(e) && e.status == 409 && e.message.starts_with("The clock did not advance.")
+        let committed = inspect_store(path,STORE_TEST_KEY,"")?
+        assert committed.receipts == before.receipts+1
+        assert workload_delivery_backlog(path,STORE_TEST_KEY,p,route)? == WorkloadBacklog { pending:1 }
+
+        std.sim.ClockCtrl.advance(1)
+        std.sim.ClockCtrl.set_step(1000)
+        let replay = dispatch_offer(path,STORE_TEST_KEY,p,slot,call,0)?
+        assert replay.attempt.start_us == slot.due_us && replay.attempt.end_us > replay.attempt.start_us
+        assert workload_delivery_outcome(call,checked_offer_reply(replay,slot,call)?)? is .Enqueued(_)
+        assert inspect_store(path,STORE_TEST_KEY,"")? == committed
+        assert std.sim.ClockCtrl.sleeps() == 0
     }
 }
 

@@ -1,10 +1,10 @@
 namespace openmsp
 
-// Keep synthetic business dates reproducible. All dispatch timestamps,
-// waits, lock deadlines and elapsed observations still use the host clock.
+// Anchor synthetic business dates to the same monotonic clock that
+// drives release waits, lock deadlines and dispatch measurements.
 priv layer TrialWall(move origin: u64): std.sys.Clock needs { std.sys.Clock } {
     fn wall() -> std.time.Timestamp {
-        let now = std.perf.now_ns()
+        let now = std.sys.Clock.now()
         let elapsed = if now > origin { std.num.min(now-origin,172800000000000) } else { 0u64 }
         std.time.Timestamp { ns:(PILOT_START*1000000000+elapsed).to_i64() }
     }
@@ -16,17 +16,21 @@ priv fn pilot_interval_us(origin: u64,now: u64) -> u64 fails { Fault } {
     (now-origin)/1000
 }
 
-priv fn pilot_elapsed_us(origin: u64) -> u64 fails { Fault } {
-    pilot_interval_us(origin,std.perf.now_ns())?
+priv fn pilot_elapsed_us(origin: u64) -> u64 needs { std.sys.Clock } fails { Fault } {
+    pilot_interval_us(origin,std.sys.Clock.now())?
 }
 
 priv fn pilot_release(origin: u64,due_us: u64) -> u64 needs { std.sys.Clock } fails { Fault } {
-    let at = pilot_elapsed_us(origin)?
-    while at < due_us {
+    let tick = std.sys.Clock.now()
+    loop {
+        let at = pilot_interval_us(origin,tick)?
+        if at >= due_us { return at }
         std.sys.Clock.sleep(std.time.nanos((due_us-at)*1000))
-        at = pilot_elapsed_us(origin)?
+        // A short wait can advance the clock within one microsecond.
+        let next = std.sys.Clock.now()
+        if next <= tick { fail conflict("The trial clock stalled or moved backwards while waiting for release.") }
+        tick = next
     }
-    at
 }
 
 @derive(Copy,std.Json)
@@ -233,7 +237,7 @@ priv fn pilot_trial(path: str,secret: str,request: PilotRequest)
     let initial_bytes = pilot_store_size(path)?
     marks.sessions = .Some(std.perf.now_ns())
     let setup = pilot_setup_timings(started,marks)?
-    let origin = std.perf.now_ns()
+    let origin = std.sys.Clock.now()
     let stop = provide { TrialWall(origin) } {
         pilot_dispatch(path,secret,mut report,mut sessions,origin,mut stats)?
     }
@@ -286,38 +290,46 @@ priv fn disposable_pilot(dir: std.r#test.TempDir,request: PilotRequest)
     pilot_trial(path,secret,request)?
 }
 
+priv fn pilot_diagnostic(e: Fault,cleanup_unconfirmed: bool) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("Mixed trial failed (${e.status}, ${e.code}). Check the plan, store size and temporary directory.")
+    if cleanup_unconfirmed {
+        std.sys.Stdio.eprintln("Mixed trial cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.")
+    }
+    1
+}
+
+priv fn finish_pilot(move result: Result<Doc,Fault>,cleaned: bool) -> u8 needs { std.sys.Stdio } {
+    let .Ok(summary) = move result else {
+        return pilot_diagnostic(conflict("Could not prepare the trial or trust the clock."),!cleaned)
+    }
+    summary.toggle("cleaned",cleaned)
+    if !cleaned {
+        if summary.flag("complete") { summary.set("stop",std.text.show(PilotStop.Cleanup)) }
+        summary.toggle("complete",false)
+    }
+    let status = output(std.json.encode(summary))
+    if summary.flag("complete") { status } else { 1 }
+}
+
 priv fn run_mixed_pilot(args: Vec<str>)
-    -> Doc needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.tasks.Tasks } fails { Fault } {
+    -> u8 needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks } fails { Fault } {
     let request = pilot_request(args)?
     let base = runtime_base() ?? fail conflict("A private local temporary directory is required.")
     let dir = std.r#test.TempDir.new_in(base,"openmsp-trial") ?? fail conflict("Could not create trial directory.")
     let original = runtime_directory(dir.path())
     if original.is_none() || !((try std.sys.Fs.list(dir.path())) is .Ok(entries) && entries.is_empty()) {
         let _ = dir.keep()
-        fail conflict("Trial directory is not private and empty.")
+        return pilot_diagnostic(conflict("Trial directory is not private and empty."),true)
     }
     let result = try disposable_pilot(dir,request)
     let cleaned = finish_runtime(move dir,original)
-    let .Ok(report) = result else { fail conflict("Could not prepare the trial or trust the clock.") }
-    let summary = report.clone()
-    summary.toggle("cleaned",cleaned)
-    if !cleaned {
-        if summary.flag("complete") { summary.set("stop",std.text.show(PilotStop.Cleanup)) }
-        summary.toggle("complete",false)
-    }
-    summary
+    finish_pilot(move result,cleaned)
 }
 
 pub fn mixed_pilot(args: Vec<str>)
     -> u8 needs { std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.sys.Stdio,std.tasks.Tasks } {
     match try run_mixed_pilot(args) {
-        .Ok(report) => {
-            let status = output(std.json.encode(report))
-            if report.flag("complete") { status } else { 1 }
-        }
-        .Err(e) => {
-            std.sys.Stdio.eprintln("Mixed trial failed (${e.status}, ${e.code}). Check the plan, store size and temporary directory.")
-            1
-        }
+        .Ok(status) => status
+        .Err(e) => pilot_diagnostic(e,false)
     }
 }

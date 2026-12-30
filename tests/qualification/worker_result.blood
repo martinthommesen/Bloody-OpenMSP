@@ -56,6 +56,7 @@ test "delivery confirmation rejects a refused first report paired with the secon
         let another = workload_slot(p,.Integration,1) ?? fail missing("next alarm")
         let next = scheduled_delivery(p,route,.Integration,another.index)?
         let pending = run_delivery_offer(path,next)?
+        assert pending.require("correlated_work_item_id")? == queued.require("correlated_work_item_id")?
         assert confirm_workload_worker(path,key,p,another,route,next,pending)? == .Verified(1)
         assert confirm_workload_worker(path,key,p,inbound,route,ingest,pending)? == .Incorrect
         let totals = workload_delivery_backlog(path,key,p,route)?
@@ -68,5 +69,68 @@ test "delivery confirmation rejects a refused first report paired with the secon
         std.sim.ClockCtrl.advance(60000000000)
         assert confirm_workload_worker(path,key,p,following,route,follow,lease)? == .Unresolved
         assert std.sys.Fs.read(path)? == held
+    }
+}
+
+// Keep the event, receipt and journal position intact while changing only
+// the incident projection that a new confirmation snapshot will see.
+priv fn save_worker_observation(path: str,tenant: str,data: Partition)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("missing test entropy")
+    let db = acquire_store(path,key,true,StoreBudget {})?
+    defer bsqlite.Database.close(move db)
+    write_partition(mut db,STORE_TEST_KEY,tenant,data)?
+    let _ = db.exec("COMMIT")?
+}
+
+test "a missing or retargeted earlier incident withholds credit from the next scheduled alarm" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(339)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/confirmation/incidents.db"
+        let key = STORE_TEST_KEY
+        let p = workload_plan(.Small,.Distributed,1,42)?
+        initialize_disposable_store(path,key)?
+        install_workload_company(path,key,p,0,wall_seconds())?
+        let route = install_workload_delivery(path,key,p,0)?
+        let admin = workload_principal(p,0,.Admin)?
+        let customer = workload_principal(p,0,.Requester)?
+        let first = scheduled_delivery(p,route,.Integration,0)?
+        let resource = first.input.require("affected_resource_uri")?
+        let q = field("title","Customer reports a sensor outage")
+        q.put("kind",WorkKind.TroubleTicket)
+        q.number("priority",4)
+        q.set("primary_resource_uri","room-sensor")
+        let original = run_command(path,key,customer,.CreateWorkItem,q)?.child("work_item")
+        let id = original.require("id")?
+        let alias = field("alias_uri","room-sensor")
+        alias.set("canonical_sid_uri",resource)
+        let _ = run_command(path,key,admin,.UpsertEntityAliases,field<Vec<Doc>>("aliases",[alias]))?
+        assert run_delivery_offer(path,first)?.require("correlated_work_item_id")? == id
+
+        q.number("priority",1)
+        q.set("primary_resource_uri",resource)
+        let urgent = run_command(path,key,admin,.CreateWorkItem,q)?.child("work_item")
+        let slot = workload_slot(p,.Integration,1) ?? fail missing("next integration")
+        let next = scheduled_delivery(p,route,.Integration,slot.index)?
+        let reply = run_delivery_offer(path,next)?
+        assert urgent.require("id")? != id && reply.require("correlated_work_item_id")? == urgent.text("id")
+        assert confirm_workload_worker(path,key,p,slot,route,next,reply)? == .Verified(1)
+
+        let t = read_telemetry_snapshot(path,key,admin)?
+        defer std.text.zeroize(mut t.secret)
+        let altered = t.data.clone()
+        let wrong = t.get("work_item",id)?
+        wrong.set("primary_resource_uri","urn:other")
+        put_row(mut altered,"work_item",id,wrong)
+        for removed in [false,true] {
+            if removed { drop_row(mut altered,"work_item",id) }
+            save_worker_observation(path,admin.tenant,altered)?
+            let before = std.sys.Fs.read(path)?
+            assert confirm_workload_worker(path,key,p,slot,route,next,reply)? == .Incorrect
+            assert std.sys.Fs.read(path)? == before
+        }
+        save_worker_observation(path,admin.tenant,t.data)?
+        assert confirm_workload_worker(path,key,p,slot,route,next,reply)? == .Verified(1)
     }
 }

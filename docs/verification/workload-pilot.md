@@ -71,11 +71,21 @@ After an early stop, the [runner](../../adapters/qualification/mixed.blood) acco
 
 Even with `complete` and `cleaned` both true, check the denominator. Divide `on_time` by `offered` in each nonempty command summary. A refusal or an idle poll counts in `failed`. A positive `offered_us.n` with a null p95 means too few offers succeeded for a finite 95th percentile. Do not substitute the p95 of successful offers.
 
-Each invocation creates a new private directory and random key. The pilot attempts cleanup on success and failure, including a stopped run. If interrupted or cleanup fails, inspect only the trial's own directory after checking its identity, contents and ownership. Never clear a shared temporary directory. Keep the report, exit status and diagnostics with the revision, build flags, host limits and exact arguments. Use a fresh invocation for a repeat.
+The pilot requires a fresh private directory and a random key for each store. Once it accepts the directory, it attempts cleanup even after a failure. If it acquired a directory but has no report and cannot confirm cleanup, stderr includes a second line.
+
+```text
+Mixed trial cleanup unconfirmed. Verify the trial directory's identity, ownership and contents before removing anything.
+```
+
+This can happen before the store opens if the new directory fails the privacy or emptiness check. It can also follow a dataset or clock failure. The pilot keeps an untrusted directory and refuses to remove unexpected files. After an interruption, missing output leaves cleanup uncertain even without a warning.
+
+If cleanup is uncertain, wait until the process has stopped. Inspect only the trial's own directory under the temporary root used at startup. A name beginning with `.openmsp-trial.blood-tmp-` helps locate a candidate. Leave it in place if you cannot verify its identity, ownership and contents. Never clear a shared temporary directory. Keep the report, exit status and diagnostics with the revision, build flags, host limits and exact arguments. Use a fresh invocation for a repeat.
 
 ## Read the measurements
 
-- Setup advances synthetic business time through 90 days of history to Unix second `1800000000`. Execution advances from that epoch with host elapsed time. `setup_us` covers initial preparation. Check the [six phases](workload-setup.md) against that total. `elapsed_us` covers release waits and processing through the interval or early stop, including batch joins. It can exceed the requested duration. It excludes final aggregation, queue reconciliation, cleanup and output.
+- Setup advances synthetic business time through 90 days of history to Unix second `1800000000`. `setup_us` covers initial preparation. Check the [six phases](workload-setup.md) against that total.
+- After setup the pilot takes one monotonic reading from the host. Business dates advance from the synthetic epoch by the elapsed time on that clock. All workers use the same origin for release and dispatch. After a short wait the pilot waits again if the offer is still early. A stopped or reversed clock during a release wait aborts the trial.
+- `elapsed_us` covers release waits and processing through the interval or early stop, including batch joins. It can exceed the requested duration. It excludes final aggregation, queue reconciliation, cleanup and output.
 - `timings.preparation` and `timings.confirmation` give `calls` and total `elapsed_us` across companies. A stage can issue several commands. Preparation can delay launch. [Confirmation reads](workload-snapshot.md) can delay later offers. Overlapping jobs can make stage totals exceed elapsed time. Use [dispatch timing](workload-dispatch.md#interpret-a-measurement) and [offered and successful latency](outcomes.md#interpret-a-summary) to separate these costs.
 - A worker offer covers a claim and any immediate completion, including the gap between them. `timings.claim_us` and `timings.completion_us` describe the individual commands. A simulated 204 response exercises [offline delivery](workload-worker.md). A claim alone earns no delivery credit. Within `delivery`, compare `delivered` with `pending`, `sending` and `dead_letter`.
 - `initial_bytes` and `final_bytes` measure the main file after setup and after dispatch. They exclude side files and peak temporary usage. Neither pilot mode establishes production throughput, tenant isolation under contention, remote acceptance or operating cost.
@@ -83,13 +93,16 @@ Each invocation creates a new private directory and random key. The pilot attemp
 ## Check the pilot logic
 
 ```sh
-blood test tests/qualification/pilot.blood tests/qualification/stopped.blood --engine native
-blood test tests/state/qualification/pilot.blood tests/state/qualification/stopped.blood --engine native
+blood test tests/qualification/pilot.blood tests/qualification/stopped.blood tests/qualification/pilot_cleanup.blood --engine native
+blood test tests/state/qualification/pilot.blood tests/state/qualification/stopped.blood tests/state/qualification/pilot_cleanup.blood --engine native
 ```
 
 Require an exhaustive `Proved` verdict for each model.
 
 - [WorkerInterval](../../tests/state/qualification/pilot.blood) requires 10 states and 100 edges. Small, distributed, seed 41 uses the first worker slot and a synthetic 40 µs budget. Check completion before, at and after the deadline, malformed or missing intervals, refusals, failures, pending replies and per-company backlog consistency. Any case can repeat or return to the intact evidence.
 - [StoppedOffers](../../tests/state/qualification/stopped.blood) requires 15 states and 120 edges. Small, distributed, seed 9271 uses two seconds with 12 commands and two inspections. Vary the stop point across a write, a read and a worker poll, and the cause across preparation failure, loss, unconfirmed reply, error and refusal. Check earlier credit, the full denominator, an unbounded offered p95 and continuation after refusal, including inspection at and just past the hourly cutoff.
+- [PilotCleanup](../../tests/state/qualification/pilot_cleanup.blood) requires 12 states and 144 edges. Pair confirmed or unconfirmed cleanup with a missing report, a complete report or a stop at preparation, dispatch, evidence or reconciliation. Each fresh invocation can reach any pair. Check the exit status, warning, redaction, offer count and preservation of the first stop. Only a complete report with confirmed cleanup can succeed.
 
-The [pilot scenarios](../../tests/qualification/pilot.blood) check argument bounds, operation routing and timing. The [stop scenarios](../../tests/qualification/stopped.blood) reject contradictory evidence without advancing the cursor, accept a correction and check that dropping the remaining work twice leaves the summary unchanged. These models use constructed observations and exclude database I/O, actual commits, delivery, clock accuracy, cleanup and concurrent execution.
+The [cleanup scenarios](../../tests/qualification/pilot_cleanup.blood) deny entropy before opening the store. They check successful removal and preservation of an unexpected file found before or after admission. They also check directory creation failure and a broken output pipe.
+
+The [pilot scenarios](../../tests/qualification/pilot.blood) check argument bounds, operation routing and timing. The [stop scenarios](../../tests/qualification/stopped.blood) reject contradictory evidence without advancing the cursor, accept a correction and check that dropping the remaining work twice leaves the summary unchanged. These models use constructed observations and exclude database I/O, actual commits, delivery, clock accuracy, filesystem behavior and concurrent execution.
