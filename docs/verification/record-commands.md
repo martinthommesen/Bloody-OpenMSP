@@ -198,7 +198,7 @@ On the same cluster, install the synthetic alarm fixture once. The [timeout test
 )
 ```
 
-Require exit 0 and one uncached passing test without skips or refusals for each command. The timeout test must print `PostgreSQL command rollback timeout verified.` Without the reopen profile it checks only profile selection.
+Require exit 0 and one uncached passing test without skips or refusals for each command. Check for `PostgreSQL fresh alarms verified.` from installation and `PostgreSQL command rollback timeout verified.` from the timeout test. Without its database profile, either command can pass offline.
 
 The test requests a sequence ahead of Acme’s alarm list and first confirms 409 `replica behind requested sequence`. It repeats that request with a 12-second pause after reading the checkpoint. The local consistency check still rejects the request. The server’s 10-second idle limit now prevents confirmation of the rollback. The test requires two clock readings, more than 10 and less than 30 seconds for the delayed call, 503 `store_unavailable`, an identical read in a fresh session and an unchanged [digest of Acme records and memberships](../../tests/postgres/stage_resume/inventory.blood).
 
