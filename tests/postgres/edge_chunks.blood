@@ -1,0 +1,196 @@
+namespace openmsp
+
+priv struct EdgeChunkTrial {
+    priv source: AssertionTrial
+    priv who: Principal
+    priv input: Doc
+    priv disabled: Doc
+}
+
+priv fn edge_chunk_trial(path: str) -> EdgeChunkTrial
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let source = assertion_trial(path)?
+    zone_gateway(mut source.local)
+    let s = source.local
+    let who = s.keys.get(EDGE_TEST_BEARER) ?? fail missing("edge principal")
+    let setup = edge_assertion_source()?
+    setup.toggle("enabled",false)
+    let disabled = test_owner(s,.RegisterConnectorBinding,setup)?.read<Doc>("binding")?
+    setup.set("name","Cold store")
+    let current = test_owner(s,.RegisterConnectorBinding,setup)?.read<Doc>("binding")?
+    let change = field("connector_binding_id",current.require("id")?)
+    change.number("expected_version",1)
+    change.toggle("enabled",true)
+    let active = test_owner(s,.UpdateConnectorBinding,change)?.read<Doc>("binding")?
+    assert active.read<bool>("enabled")? && active.read<u64>("version")? == 2 && !disabled.read<bool>("enabled")?
+    assert active.text("execution_plane") == "EDGE_MTLS" && active.require("edge_zone")? == who.actor
+    let input = edge_assertion_chunk(active)?
+    input.set("tenant_id","acme")
+    input.set("zone",who.actor)
+    input.number("chunk_index",std.u64.MAX)
+    let service = named_observation(SERVICE_LABEL,"CUSTOMER_FACING_SERVICE","Chiller")
+    let unit = named_observation(SENSOR_LABEL,"RESOURCE","Thermometer")
+    let edge = evidence_edge(service,"REALIZED_BY",unit)
+    input.put<Vec<Doc>>("assertions",[service,edge,unit])
+    source.checkpoint = inspect_store(s.path,s.secret,"")?.snapshot_id
+    EdgeChunkTrial { source,who,input,disabled }
+}
+
+// Every refusal uses the key that the corrected chunk will need.
+priv fn rejected_edge_chunks(sample: EdgeChunkTrial) -> Vec<ServiceRead>
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = sample.source.local
+    let who = sample.who
+    let op = Operation.StreamEdgeAssertions
+    let foreign = Principal { tenant:"west",actor:"west",role:.Edge }
+    let east = Principal { tenant:"acme",actor:"east",role:.Edge }
+    let absent = sample.input.clone()
+    absent.remove("chunk_index")
+    let zone = absent.clone()
+    zone.set("zone","east")
+    let unbound = sample.input.clone()
+    unbound.remove("connector_binding_id")
+    let quoted = unbound.clone()
+    quoted.set("chunk_index","7")
+    let no_zone = sample.input.clone()
+    no_zone.remove("zone")
+    let control_plane = sample.input.clone()
+    control_plane.merge(sample.source.binding,"connector_binding_id connector_binding_version")
+    let stale = sample.input.clone()
+    stale.number("connector_binding_version",1)
+    stale.set("assertions","invalid")
+    let disabled = stale.clone()
+    disabled.set("connector_binding_id",sample.disabled.require("id")?)
+    disabled.number("connector_binding_version",sample.disabled.read<u64>("version")?)
+    let broken = sample.input.clone()
+    let rows = broken.read<Vec<Doc>>("assertions")?
+    assert rows.len() == 3
+    rows[1].set("object_tenant_id","west")
+    broken.put("assertions",rows)
+    let calls: Vec<ServiceRead> = [
+        refused_observation(s,sample.source.seed.who,op,absent,403),
+        refused_observation(s,foreign,op,absent,403),
+        refused_observation(s,who,op,zone,403),
+        refused_observation(s,who,op,absent,400),
+        refused_observation(s,who,op,quoted,400),
+        refused_observation(s,who,op,unbound,403),
+        refused_observation(s,east,op,no_zone,403),
+        refused_observation(s,who,op,control_plane,403),
+        refused_observation(s,who,op,stale,409),
+        refused_observation(s,who,op,disabled,409),
+        refused_observation(s,who,op,broken,403)
+    ]
+    let _ = inspect_store(s.path,s.secret,sample.source.checkpoint)?
+    calls
+}
+
+priv fn accepted_edge_chunk(sample: EdgeChunkTrial) -> ServiceRead
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = sample.source.local
+    let before = recorded_observations(sample.source)?
+    let call = observed_service(s,sample.who,.StreamEdgeAssertions,sample.input)
+    let seq = observation_sequence(call,3)?
+    let .Ok(reply) = call.answer else { fail missing("chunk acknowledgement") }
+    assert seq == before.sequence()+3 && reply.read<u64>("total_accepted")? == 3
+    assert reply.read<u64>("last_acked_chunk_index")? == std.u64.MAX
+    let data = recorded_observations(sample.source)?
+    assert data.sequence() == seq && data.rows.len() == before.rows.len()+3
+    assert before.receipts.len() == 1 && data.receipts.len() == 2 && data.all("assertion").len() == 4
+    let t = Tx { tenant:"acme",secret:s.secret.clone(),who:call.who.clone(),op:call.op,now:wall_seconds(),data }
+    assert reply.child("audit_seal").require("entry_hash_sha256")? == t.head()
+    let identity = request_identity(t,call.input,"")? ?? fail missing("chunk identity")
+    let saved = checked_receipt(t,identity)? ?? fail missing("chunk receipt")
+    assert saved.result.ordered() == reply.ordered()
+    for i in 0..3 {
+        let ordinal = before.sequence()+i
+        let entry = t.data.journal.get(ordinal) ?? fail missing("chunk entry")
+        let change = entry.change
+        let row = t.get("assertion",change.entity_id)?
+        assert change.operation == Operation.StreamEdgeAssertions.wire() && change.actor == "west"
+        assert change.tenant_seq == ordinal+1 && change.collection == "assertion" && !change.deleted
+        assert matches_recorded_change("acme",change,row) && row.read<u64>("assertion_id")? == ordinal+1
+        assert row.text("source_binding_id") == sample.input.require("connector_binding_id")?
+        assert row.text("source_connector") == "topology" && row.read<u64>("source_priority")? == 50
+        assert row.text("subject_uri") == (if i == 2 { RECORD_RESOURCE } else { RECORD_SERVICE })
+        if i == 1 { assert row.text("predicate") == "REALIZED_BY" && row.text("object_uri") == RECORD_RESOURCE }
+        else { assert !row.has("predicate") && !row.has("object_uri") }
+    }
+    call
+}
+
+priv fn replay_edge_chunk(sample: EdgeChunkTrial,posted: ServiceRead) -> Vec<ServiceRead>
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = sample.source.local
+    let saved = inspect_store(s.path,s.secret,"")?
+    let seq = observation_sequence(posted,3)?
+    let seed = observation_sequence(sample.source.seed,1)?
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let changed = posted.input.clone()
+    changed.set("zone","east")
+    changed.remove("chunk_index")
+    let calls: Vec<ServiceRead> = [
+        refused_observation(s,posted.who,posted.op,changed,409),
+        checked_setting(s,posted.who,posted.op,posted.input,posted.answer),
+        observed_history(s,staff,observation_page(SERVICE_LABEL,3),RECORD_SERVICE,3,[seq-1,seq-2,seed])?,
+        observed_history(s,staff,observation_page(SENSOR_LABEL,1),RECORD_RESOURCE,1,[seq])?
+    ]
+    assert inspect_store(s.path,s.secret,saved.snapshot_id)? == saved
+    calls
+}
+
+test "an edge chunk acknowledges three aliased observations once after refusals on the same key" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = edge_chunk_trial("/edge/chunks.db")?
+        assert rejected_edge_chunks(sample)?.len() == 11
+        let posted = accepted_edge_chunk(sample)?
+        assert replay_edge_chunk(sample,posted)?.len() == 4
+        assert record_command_scope(posted.who,posted.op,posted.input)? == "acme"
+    }
+}
+
+// The local store advances through the same requests. Only the staged
+// copy rolls back when the session closes.
+priv fn compare_edge_chunks(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let sample = edge_chunk_trial(path)?
+    let secret = sample.source.local.secret
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        openmsp.postgres.check_qualification(mut db,false)?
+        install_assertion_trial(mut db,sample.source)?
+        let progress = trial_progress_rows(mut db)?
+        assert progress.len() == 3
+        let directory = owner_contents(mut db,secret,"_provider")?
+        selected_company(mut db,secret,"acme")?
+        let before = record_position(mut db,secret,"acme",false)?
+        let original = assertion_trial_image(mut db)?
+        for call in rejected_edge_chunks(sample)? {
+            compare_observation_call(mut db,call)?
+            assert assertion_trial_image(mut db)? == original
+        }
+        let posted = accepted_edge_chunk(sample)?
+        compare_observation_call(mut db,posted)?
+        let after = record_position(mut db,secret,"acme",false)?
+        assert before.generation == 1 && after.generation == 2 && after.sequence == before.sequence+3
+        assert after.rows == before.rows+3 && before.receipts == 1 && after.receipts == 2
+        let .Ok(reply) = posted.answer else { fail missing("chunk reply") }
+        assert after.head == reply.child("audit_seal").require("entry_hash_sha256")?
+        let t = Tx { tenant:"acme",secret:secret.clone(),who:posted.who.clone(),op:posted.op,now:wall_seconds() }
+        let identity = request_identity(t,posted.input,"")? ?? fail missing("chunk identity")
+        assert ordered_value<str>(mut db,secret,"acme","receipt_order",before.receipts,0)? == identity.key
+        let saved = assertion_trial_image(mut db)?
+        for call in replay_edge_chunk(sample,posted)? {
+            compare_observation_call(mut db,call)?
+            assert assertion_trial_image(mut db)? == saved
+        }
+        let restored = restore_record_partition(mut db,secret,"acme")?
+        assert same_alarm_partition(recorded_observations(sample.source)?,restored,false)
+        assert owner_contents(mut db,secret,"_provider")? == directory
+        assert trial_progress_rows(mut db)? == progress
+    }
+    expect_empty_acme_target(config,secret)?
+}
