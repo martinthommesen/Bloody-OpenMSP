@@ -32,12 +32,20 @@ SELECT 1 / (EXISTS (
 -- that same singleton also conflicts with a concurrent import.
 SELECT 1 / (
     NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())
+    AND (SELECT attached AND isolated FROM work.record_layout) IS TRUE
+    -- The view checks the work schema. Keep the database-wide exclusion too.
     AND NOT EXISTS (
-        SELECT FROM pg_class
+        SELECT FROM pg_class c
         WHERE relkind IN ('r', 'p', 'm', 'f')
           AND relnamespace NOT IN ('pg_catalog'::regnamespace, 'information_schema'::regnamespace)
           AND oid NOT IN ('work.records'::regclass, 'work.members'::regclass,
                           'work.source_snapshot'::regclass, 'work.transfer_progress'::regclass)
+          AND NOT (relnamespace = 'work'::regnamespace AND relkind = 'r' AND relispartition
+                   AND EXISTS (
+                       SELECT FROM pg_inherits i
+                       WHERE i.inhrelid = c.oid AND NOT i.inhdetachpending
+                         AND i.inhparent IN ('work.records'::regclass, 'work.members'::regclass)
+                   ))
     )
     AND row_security_active('work.records'::regclass)
     AND row_security_active('work.members'::regclass)
