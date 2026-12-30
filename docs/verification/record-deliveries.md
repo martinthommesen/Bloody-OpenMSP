@@ -12,7 +12,7 @@ blood test tests/postgres/mixed_hubs.blood tests/state/record_mixed_hubs.blood -
 
 ## Qualification limits
 
-Use an empty, inactive target for [record-qualification/10](../adr/0006-record-storage.md). The sealed membership now covers all supported hubs in one list, so its address and binding have changed. Keep previous targets intact and start from a verified synthetic copy of the v25 source.
+Use an empty, inactive target for the [current record schema](../adr/0006-record-storage.md). The sealed membership covers all supported hubs in one list. Keep previous targets intact and start from a verified synthetic copy of the v25 source.
 
 The [record adapter](../../adapters/database/postgres/deliveries.blood) accepts active TMF621 ticket and TMF642 alarm hubs. Together they may have **at most 128 hubs and 16 pending or sending jobs per company**. Import or alarm acknowledgement fails if the complete set would exceed the applicable limit. Retired routes, other topics including TMF638 and TMF639, team pages and service notices remain outside the comparison.
 

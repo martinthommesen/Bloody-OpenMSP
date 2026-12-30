@@ -94,10 +94,10 @@ test "$initial" = '0|0|0|0|-|0|0|0'
     timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
 )
 final=$(writer_counts)
-test "$final" = '1|5|52|4|1,1,2,2|6|3|1'
+test "$final" = '1|5|54|4|1,1,2,2|6|3|1'
 ```
 
-Require exit 0, one `PostgreSQL overlapping writes verified.` line and one executed, passing native test with no failures, skips, refusals or cached verdicts. Both owner checks must succeed. The owner counts cover the header, progress rows, memberships, companies including the provider, ordered checkpoint generations, saved replies, alarms and deliveries. The restricted role checks the actual records and bindings. A run without a database profile can pass without exercising PostgreSQL.
+Require exit 0, one `PostgreSQL overlapping writes verified.` line and one executed, passing native test with no failures, skips, refusals or cached verdicts. Both owner checks must succeed. The owner counts cover the header, progress rows, memberships, companies including the provider, ordered checkpoint generations, saved replies, alarms and deliveries. West’s tenant-internal note adds two [timeline memberships](record-timeline.md) to the [initial 52](record-scope.md). The restricted role checks the actual records and bindings. A run without a database profile can pass without exercising PostgreSQL.
 
 1. The test imports four scopes and advances business time by two seconds. The [same-company control](progress.md) sets a 200 ms lock limit and requires a conflict, a refused commit and four unchanged scopes. The [client](../../adapters/database/postgres/client/protocol.blood) groups lock timeouts, serialization failures and deadlocks into one conflict result. This check does not identify an exact SQLSTATE or measure elapsed time.
 2. Acme’s assigned provider stages an acknowledgement. West’s current ticket-backed operator stages an internal note against West’s `INC-1`. While both serializable transactions remain open, a third session must see the original records and the provider’s original alarm, read North’s empty alarm page and skip both visible, locked checkpoints.
