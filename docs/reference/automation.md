@@ -86,7 +86,7 @@ Send `approval_request_id`, `expected_version` and `expected_payload_digest`. Fo
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read a page of `actions`. Omit unused filters. A malformed filter returns 400 even on an empty collection. A missing or hidden work item returns 404. An unknown action or execution ID returns an empty page. Visibility and all filters apply before counting and pagination.
+Read a page of `actions`. Send each filter as a string and omit unused filters. A malformed filter returns 400 even on an empty collection. A missing or hidden work item returns 404. An unknown action or execution ID returns an empty page. Visibility and all filters apply before counting and pagination.
 
 | Filter | Accepted values |
 | --- | --- |
