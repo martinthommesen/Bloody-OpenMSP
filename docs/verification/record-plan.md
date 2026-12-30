@@ -67,7 +67,13 @@ The fixture converts each input to hexadecimal and pads it to 64 digits. Inspect
 
 The two scopes reuse synthetic alarm rows. These plans cannot establish behavior under concurrent policy changes or across hundreds of companies. The [live exercise](postgres-runner.md) covers [assigned access](../../tests/postgres/access.blood) and [missing records](../../tests/postgres/owners.blood). The [record identity](record-order.md) and [envelope](records.md) models check exact ownership and binding.
 
-## Earlier results
+## Observed plans
+
+On Linux x86-64 with `record-qualification/10`, PostgreSQL 17.12 and 18.7 each returned 25 rows for every page. Each point read used `records_pkey` with all three key columns and one loop. Both hits touched four shared buffers each. The miss touched three. These were buffer hits in a newly populated fixture. Cold storage can behave differently.
+
+The owner counted zero rows in all four tables before and after the trial on each server. A separate run on each version substituted key 29,999 for the intended directory miss in both statements. The last count guard stopped the script. The owner again found all four tables empty after disconnect.
+
+### Earlier page comparisons
 
 These results date from `record-qualification/4`, before the addition of `work.transfer_progress`. Independent counts before and after rollback found all three tables in that schema empty. Use the [four counts](#start-with-an-empty-database) for the current schema.
 
