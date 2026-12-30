@@ -8,6 +8,13 @@ priv enum RecordWorkload {
     ListAlarmsPage, ListAlarmsFiltered, GetAlarm, AcknowledgeAlarmReplay, ClaimDeliveryIdle, CompleteDeliveryRefused
 }
 
+// The saved acknowledgement contains the unchanged first alarm.
+priv struct MeasuredAlarms {
+    priv replay: Doc
+    priv other: Doc
+    priv last: Doc
+}
+
 // Keep the full answer in memory only until the pair has been compared.
 priv struct TimedRecordCall {
     priv started: u64
@@ -46,33 +53,35 @@ priv struct RecordMeasurements {
     priv mismatched_pairs: u64 = 0
 }
 
-priv fn record_success(work: RecordWorkload,body: Doc,prior: Doc) -> bool fails { Fault } {
+priv fn record_success(work: RecordWorkload,body: Doc,alarms: MeasuredAlarms) -> bool fails { Fault } {
     match work {
         .ListAlarmsPage | .ListAlarmsFiltered => {
             let rows = body.read<Vec<Doc>>("alarms")?
             let page = body.read<Doc>("page")?
-            let first = prior.read<Doc>("alarm")?
+            let first = alarms.replay.read<Doc>("alarm")?
             if rows.len() != 2 || rows[0].ordered() != first.ordered() || rows[1].require("id")? == first.require("id")? {
                 return false
             }
             let related = rows[1].require("work_item_id")? == first.require("work_item_id")?
             let total = page.read<u64>("total_count")?
-            if work == .ListAlarmsPage { return total == 3 && page.text("next_page_token") == "2" && !related }
-            total == 2 && !page.has("next_page_token") && related
+            if work == .ListAlarmsPage {
+                return total == 3 && page.text("next_page_token") == "2" && !related && rows[1].ordered() == alarms.other.ordered()
+            }
+            total == 2 && !page.has("next_page_token") && related && rows[1].ordered() == alarms.last.ordered()
         }
-        .GetAlarm => body.read<Doc>("alarm")?.ordered() == prior.read<Doc>("alarm")?.ordered()
-        .AcknowledgeAlarmReplay => body.ordered() == prior.ordered()
+        .GetAlarm => body.read<Doc>("alarm")?.ordered() == alarms.replay.read<Doc>("alarm")?.ordered()
+        .AcknowledgeAlarmReplay => body.ordered() == alarms.replay.ordered()
         .ClaimDeliveryIdle => body.flag("idle") && !body.has("delivery") &&
             body.read<u64>("unavailable")? == 0 && body.read<u64>("expired_deliveries")? == 0
         .CompleteDeliveryRefused => false
     }
 }
 
-priv fn record_reading(work: RecordWorkload,call: TimedRecordCall,prior: Doc) -> RecordReading {
+priv fn record_reading(work: RecordWorkload,call: TimedRecordCall,alarms: MeasuredAlarms) -> RecordReading {
     let clock_valid = call.finished > call.started
     let elapsed_us = if clock_valid { (call.finished-call.started)/1000 } else { 0 }
     let (fault_status,expected) = match call.answer {
-        .Ok(body) => (0u64,record_success(work,body,prior) ?? false)
+        .Ok(body) => (0u64,record_success(work,body,alarms) ?? false)
         .Err(e) => (e.status,work == .CompleteDeliveryRefused && std.json.encode(e) == std.json.encode(missing("delivery")))
     }
     RecordReading { elapsed_us,clock_valid,fault_status,expected }
@@ -80,14 +89,14 @@ priv fn record_reading(work: RecordWorkload,call: TimedRecordCall,prior: Doc) ->
 
 priv fn records_first(trial: u64) -> bool { trial > 0 && trial%2 == 0 }
 
-priv fn record_pair(work: RecordWorkload,trial: u64,first: TimedRecordCall,second: TimedRecordCall,prior: Doc) -> RecordPair {
+priv fn record_pair(work: RecordWorkload,trial: u64,first: TimedRecordCall,second: TimedRecordCall,alarms: MeasuredAlarms) -> RecordPair {
     let matched = match first.answer {
         .Ok(a) => second.answer is .Ok(b) && a.ordered() == b.ordered()
         .Err(a) => second.answer is .Err(b) && std.json.encode(a) == std.json.encode(b)
     }
     let record_first = records_first(trial)
-    let a = record_reading(work,first,prior)
-    let b = record_reading(work,second,prior)
+    let a = record_reading(work,first,alarms)
+    let b = record_reading(work,second,alarms)
     RecordPair { workload:work,trial,matched,record_first,v25:if record_first { b } else { a },record:if record_first { a } else { b } }
 }
 
@@ -151,11 +160,11 @@ priv fn measured_principal(op: Operation,worker: Principal,responder: Principal)
     responder
 }
 
-priv fn measure_record_commands(stores: AlarmSessions,responder: Principal,imported: Doc,prior: Doc)
+priv fn measure_record_commands(stores: AlarmSessions,responder: Principal,imported: Doc,alarms: MeasuredAlarms)
     -> RecordMeasurements needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Clock,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
     let s = stores.local
-    let work_item = prior.child("alarm").require("work_item_id")?
+    let work_item = alarms.replay.child("alarm").require("work_item_id")?
     let hubs = test_owner(s,.ListHubSubscriptions,field("tmf_api_code","TMF642"))?.items("subscriptions")
     if hubs.len() != 1 { fail conflict("expected one alarm destination") }
     let claim = alarm_destinations(hubs[0])?
@@ -170,7 +179,7 @@ priv fn measure_record_commands(stores: AlarmSessions,responder: Principal,impor
             let record = records_first(trial)
             let a = timed_record_call(stores,who,op,q,record)
             let b = timed_record_call(stores,who,op,q,!record)
-            trials.push(record_pair(work,trial,a,b,prior))
+            trials.push(record_pair(work,trial,a,b,alarms))
         }
         // Retain the measured pairs even if the next starting point cannot be verified.
         let unchanged = try {
@@ -185,6 +194,26 @@ priv fn measure_record_commands(stores: AlarmSessions,responder: Principal,impor
     summarize_record_trials(move trials,true)
 }
 
+priv fn sample_measured_alarms() -> (MeasuredAlarms,Doc,Doc) fails { Fault } {
+    let alarms = MeasuredAlarms {
+        replay:parse(r#"{"version":1,"alarm":{"id":"private-body","work_item_id":"ticket"}}"#)?,
+        other:parse(r#"{"id":"b","work_item_id":"other","probable_cause":"power"}"#)?,
+        last:parse(r#"{"id":"c","work_item_id":"ticket","probable_cause":"disk"}"#)?
+    }
+    let page = parse(r#"{"page":{"total_count":3,"next_page_token":"2"},"alarms":[{"id":"private-body","work_item_id":"ticket"},{"id":"b","work_item_id":"other","probable_cause":"power"}]}"#)?
+    let filtered = parse(r#"{"page":{"total_count":2},"alarms":[{"id":"private-body","work_item_id":"ticket"},{"id":"c","work_item_id":"ticket","probable_cause":"disk"}]}"#)?
+    (alarms,page,filtered)
+}
+
+priv fn substitute_second_alarm(body: Doc,key: str) -> Doc fails { Fault } {
+    let rows = body.read<Vec<Doc>>("alarms")?
+    if rows.len() != 2 { fail invalid("expected two sample alarms") }
+    rows[1].set(key,"private-substitution")
+    let changed = body.clone()
+    changed.put("alarms",rows)
+    changed
+}
+
 test "the record comparison keeps refusals and invalidates incomplete or unequal evidence" {
     let worker = record_worker("day")
     let responder = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
@@ -194,20 +223,18 @@ test "the record comparison keeps refusals and invalidates incomplete or unequal
     for op in [Operation.ClaimDelivery,.CompleteDelivery] {
         assert measured_principal(op,worker,responder) == worker
     }
-    let prior = parse(r#"{"alarm":{"id":"private-body","work_item_id":"ticket"}}"#)?
-    let page = parse(r#"{"page":{"total_count":3,"next_page_token":"2"},"alarms":[{"id":"private-body","work_item_id":"ticket"},{"id":"b","work_item_id":"other","probable_cause":"power"}]}"#)?
-    let filtered = parse(r#"{"page":{"total_count":2},"alarms":[{"id":"private-body","work_item_id":"ticket"},{"id":"c","work_item_id":"ticket","probable_cause":"disk"}]}"#)?
+    let (alarms,page,filtered) = sample_measured_alarms()?
     let pairs: Vec<RecordPair> = []
     for work in RecordWorkload.values() {
         let answer: Result<Doc,Fault> = match work {
             .ListAlarmsPage => .Ok(page.clone())
             .ListAlarmsFiltered => .Ok(filtered.clone())
-            .GetAlarm | .AcknowledgeAlarmReplay => .Ok(prior.clone())
+            .GetAlarm | .AcknowledgeAlarmReplay => .Ok(alarms.replay.clone())
             .ClaimDeliveryIdle => .Ok(parse(r#"{"idle":true,"unavailable":0,"expired_deliveries":0}"#)?)
             .CompleteDeliveryRefused => .Err(missing("delivery"))
         }
         let call = TimedRecordCall { started:1000,finished:4567,answer }
-        for trial in 0..7 { pairs.push(record_pair(work,trial,call,call,prior)) }
+        for trial in 0..7 { pairs.push(record_pair(work,trial,call,call,alarms)) }
     }
     let run = summarize_record_trials(pairs.clone(),true)
     assert run.valid && run.unchanged && run.warmup_pairs == 6 && run.measured_pairs == 36
@@ -219,15 +246,13 @@ test "the record comparison keeps refusals and invalidates incomplete or unequal
     assert !raw.contains("private-body") && !raw.contains("delivery not found")
     for work in [RecordWorkload.ListAlarmsPage,.ListAlarmsFiltered] {
         for key in ["id","probable_cause"] {
-            let body = if work == .ListAlarmsPage { page.clone() } else { filtered.clone() }
-            let rows = body.read<Vec<Doc>>("alarms")?
-            rows[1].set(key,"private-substitution")
-            body.put("alarms",rows)
+            let body = if work == .ListAlarmsPage { substitute_second_alarm(page,key)? }
+                else { substitute_second_alarm(filtered,key)? }
             let call = TimedRecordCall { started:1000,finished:4567,answer:.Ok(body) }
             let changed = pairs.clone()
             for i in 0..changed.len() {
                 if changed[i].workload == work && changed[i].trial == 1 {
-                    changed[i] = record_pair(work,1,call,call,prior)
+                    changed[i] = record_pair(work,1,call,call,alarms)
                 }
             }
             let rejected = summarize_record_trials(move changed,true)
@@ -244,10 +269,10 @@ test "the record comparison keeps refusals and invalidates incomplete or unequal
     pairs[1].trial = 1
     let refused = TimedRecordCall { started:2000,finished:9000,answer:.Err(denied()) }
     let wrong = TimedRecordCall { started:2000,finished:2000,answer:.Ok(Doc {}) }
-    pairs[0] = record_pair(.ListAlarmsPage,0,refused,refused,prior)
+    pairs[0] = record_pair(.ListAlarmsPage,0,refused,refused,alarms)
     let same = summarize_record_trials(pairs.clone(),true)
     assert !same.valid && same.mismatched_pairs == 0 && same.unexpected_calls == 2 && same.invalid_clocks == 0
-    pairs[0] = record_pair(.ListAlarmsPage,0,refused,wrong,prior)
+    pairs[0] = record_pair(.ListAlarmsPage,0,refused,wrong,alarms)
     let bad = summarize_record_trials(move pairs,true)
     assert !bad.valid && bad.refused_calls == 15 && bad.unexpected_calls == 2 && bad.invalid_clocks == 1
     assert bad.mismatched_pairs == 1 && bad.trials.len() == 42 && bad.trials[0].v25.elapsed_us == 7
