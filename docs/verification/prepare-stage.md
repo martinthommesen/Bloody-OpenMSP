@@ -38,7 +38,7 @@ Require nonempty exhaustive `Proved` results, no refusals and no skips.
 | Model | States | Transitions | What must hold |
 | --- | ---: | ---: | --- |
 | [Prerequisites](../../.agents/skills/guide-setup/prepare_tools_model.blood) | 30 | 900 | Only the valid account, tool set, environment, files and host pass. |
-| [Shared setup](../../.agents/skills/guide-setup/postgres_setup_model.blood) | 11 | 121 | Only the five setup stages have shared success replies. The preparer never runs the alarm comparisons. |
+| [Shared setup](../../.agents/skills/guide-setup/postgres_setup_model.blood) | 13 | 169 | Only the five setup stages have shared success replies. The preparer never runs the [three temporary checks](postgres-runner.md#check-the-temporary-comparisons) or the durable alarm trial. |
 | [Database checks](../../.agents/skills/guide-setup/prepare_checks_model.blood) | 63 | 567 | Seven steps and nine response conditions enforce order and stop on the first missing or incorrect reply. |
 | [Stopped target](../../.agents/skills/guide-setup/prepare_stage_model.blood) | 48 | 768 | Across four server outcomes and twelve filesystem observations, only a verified, stopped server with both directories intact can issue the second notice. |
 

@@ -72,7 +72,7 @@ The model uses synthetic records and a fixed clock. It excludes encryption, data
 
 ## Compare company settings on both stores
 
-Run [the private database trial](postgres-runner.md#exercise-the-private-database) with timing and streaming off. The [settings comparison](../../tests/postgres/settings_detail.blood) uses the same principals, requests and clock on the local store and on a staged copy. Check the [hub list](record-deliveries.md) once before the first registration and 12 more times after it has both a ticket and an alarm subscription. The first transfer must include a sealed zero for the company that exists only in the directory. On the second transfer, check the order, continuation token, empty results, malformed requests and access failures. With a page size of one, filtering for TMF642 must return the second subscription on the first page.
+Run [the private database trial](postgres-runner.md#exercise-the-private-database) with timing and streaming off. Check the first group of [temporary comparisons](postgres-runner.md#check-the-temporary-comparisons). The [settings comparison](../../tests/postgres/settings_detail.blood) uses the same principals, requests and clock on the local store and on a staged copy. Check the [hub list](record-deliveries.md) once before the first registration and 12 more times after it has both a ticket and an alarm subscription. The first transfer must include a sealed zero for the company that exists only in the directory. On the second transfer, check the order, continuation token, empty results, malformed requests and access failures. With a page size of one, filtering for TMF642 must return the second subscription on the first page.
 
 For the five individual lookups, require 38 matching replies or faults before the shift ends and two at its exact end. The proposal must then show as expired without a review token. The assigned operator must lose access to the SLA policy.
 
@@ -87,7 +87,7 @@ A technician can check which equipment a collector found on an earlier visit. Th
 
 Require a nonempty exhaustive `Proved` verdict for [RetainedInventory](../../tests/state/record_retained_inventory.blood) with 30 states and 450 transitions. For each command, switch among 15 inputs and compare the selected records with the complete handler. Check replies, faults, row counts, unchanged data and directory, including empty, short, wrapped and incomplete histories, the largest sequence, a suspended company and another tenant. Clients must be denied with or without a source ID and the projection must remain empty. The model uses synthetic rows and a fixed clock. It excludes encryption, database I/O and concurrent writes.
 
-Run [ordinary controls](postgres-runner.md#exercise-the-private-database) to compare the [17 captures](../../tests/postgres/retained_inventory.blood) with the encrypted store. Capture 16 repeats the equipment from capture 15 and keeps its evidence revision. Require five matching successes and 18 matching faults. Check both retained endpoints, the seven and nine headers on successive pages, an empty source, a client with site access, and a stale consistency position. Both owner images and the three progress rows must remain unchanged. After rollback, check the empty target and the original source checkpoint.
+Run the [ordinary read controls](postgres-runner.md#check-the-temporary-comparisons) to compare the [17 captures](../../tests/postgres/retained_inventory.blood) with the encrypted store. Capture 16 repeats the equipment from capture 15 and keeps its evidence revision. Require five matching successes and 18 matching faults. Check both retained endpoints, the seven and nine headers on successive pages, an empty source, a client with site access, and a stale consistency position. Both owner images and the three progress rows must remain unchanged. After rollback, check the empty target and the original source checkpoint.
 
 ## Check linked reviews
 
@@ -98,7 +98,7 @@ After checking current authority and consistency, load the approval or execution
 
 Require a nonempty exhaustive `Proved` result for [LinkedReview](../../tests/state/record_reviews.blood) with 108 states and 2,376 transitions. Switch between operator and client, select a visible, internal or detached ticket and try each of 18 proposal or filter cases. A different ticket can itself be visible or hidden. Check the requested records against the expected selection and compare complete replies and faults with the full handler. Check the input, directory and stored state for changes. The model includes synthetic broken links. It excludes database I/O, concurrent edits and provider calls.
 
-Run [ordinary controls](postgres-runner.md#exercise-the-private-database) for the [paired reads](../../tests/postgres/review_details.blood). Require 12 matching replies and 18 matching faults. Check both sides of the five-minute support lease and one-hour proposal deadlines, both owners and all three progress rows. Verify rollback, an empty target on a fresh connection and an unchanged source checkpoint. These checks cover individual reads. Lists, votes and dispatch remain outside this comparison.
+Run the [ordinary read controls](postgres-runner.md#check-the-temporary-comparisons) for the [paired reads](../../tests/postgres/review_details.blood). Require 12 matching replies and 18 matching faults. Check both sides of the five-minute support lease and one-hour proposal deadlines, both owners and all three progress rows. Verify rollback, an empty target on a fresh connection and an unchanged source checkpoint. These checks cover individual reads. Lists, votes and dispatch remain outside this comparison.
 
 ## Check command completion
 
@@ -113,22 +113,39 @@ The checks use real alarm handlers and the [command result check](../../adapters
 
 The [alarm runner](postgres-runner.md#exercise-the-private-database) checks rollback once after reading the reopened source and before creating the archive. A failure at `Phase.Reopen Stage.Rollback` stops the comparison and withholds any timing report. The runner keeps the test output private. The stream trial uses its own checks.
 
-To inspect the server log, run a separate manual trial. In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and `require_layout` after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) on the empty target, then install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) needs that populated target. Run the three selections in order and stop on any failure.
+To inspect the server log, run a separate manual trial. In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and `require_layout` after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [three temporary checks](postgres-runner.md#check-the-temporary-comparisons) in sequence on the empty target.
 
 ```sh
 (
+    set -eu
+    unset OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_STREAM
+    unset OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
+    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
+    export OPENMSP_TEST_RECOVERY=controls
+    timeout 7200s blood test tests/postgres/read_controls.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/assertion_controls.blood --engine native --show-output || exit "$?"
+    timeout 7200s blood test tests/postgres/command_controls.blood --engine native --show-output || exit "$?"
+)
+```
+
+**Stop before installing the fixture** unless all three commands exited 0 and each printed its own [ordinary test title, alarm marker and uncached pass](postgres-runner.md#check-the-temporary-comparisons). A missing or unexpected line invalidates this trial.
+
+On the same cluster, install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) then needs that populated target. Here `reopen` selects the existing fixture without restarting the server between commands.
+
+```sh
+(
+    set -eu
     unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES
     unset OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
     export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
-    OPENMSP_TEST_RECOVERY=controls timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit $?
-    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit $?
-    export OPENMSP_TEST_RECOVERY=reopen
-    timeout 7200s blood test tests/postgres/rollback_timeout.blood --engine native --show-output
+    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output || exit "$?"
+    OPENMSP_TEST_RECOVERY=reopen timeout 7200s blood test tests/postgres/rollback_timeout.blood --engine native --show-output || exit "$?"
 )
 ```
 
-Require exit 0 and one uncached passing test without skips or refusals for each selection. The first must print `PostgreSQL alarm controls verified.` The third must print `PostgreSQL command rollback timeout verified.` Here `reopen` selects the populated fixture. The manual trial does not restart the server between selections. Without the reopen profile the timeout test checks only profile selection.
+Require exit 0 and one uncached passing test without skips or refusals for each command. The timeout test must print `PostgreSQL command rollback timeout verified.` Without the reopen profile it checks only profile selection.
 
 The test requests a sequence ahead of Acme’s alarm list and first confirms 409 `replica behind requested sequence`. It repeats that request with a 12-second pause after reading the checkpoint. The local consistency check still rejects the request. The server’s 10-second idle limit now prevents confirmation of the rollback. The test requires two clock readings, more than 10 and less than 30 seconds for the delayed call, 503 `store_unavailable`, an identical read in a fresh session and an unchanged [digest of Acme records and memberships](../../tests/postgres/stage_resume/inventory.blood).
 

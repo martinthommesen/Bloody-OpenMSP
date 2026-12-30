@@ -25,7 +25,7 @@ The fixture compares 15 successful reads and eight refusals. The token `not-a-nu
 
 ## Exercise PostgreSQL
 
-Run the [private database exercise](postgres-runner.md#exercise-the-private-database) on Linux. Before installing the durable fixture, the [live test](../../tests/postgres/live.blood) imports this source into a separate transaction. Require all 23 replies to match v25, including consistency or the exact fault. The seven staff memberships and four viewer memberships must be present. The visible sealed records and membership rows must stay unchanged across the reads.
+Run the [private database exercise](postgres-runner.md#exercise-the-private-database) on Linux. Before installing the durable fixture, the [read controls](../../tests/postgres/read_controls.blood) import this source into a separate transaction. Require all 23 replies to match v25, including consistency or the exact fault. The seven staff memberships and four viewer memberships must be present. The visible sealed records and membership rows must stay unchanged across the reads.
 
 The final control inserts a sealed zero count for the unregistered site. The same staff read must now return 409 and the [membership check](../../adapters/database/postgres/verify_members.blood) must reject the surplus count. Closing the session rolls back the import and that control together.
 

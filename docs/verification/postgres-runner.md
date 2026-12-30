@@ -33,7 +33,7 @@ Use a target with its own matching libpq. For distinct binary directories the ru
 
 The runner prints two private directories under `/tmp` before launching any server. Record both paths. Each cluster uses checksums and synchronous writes, a private Unix socket on port 57543, peer authentication and no TCP listener. The owner and the restricted `openmsp` role map to the same OS account. No child inherits ambient `PG` variables. Only the native test commands receive Blood’s build and package cache settings, including `BLOOD_CACHE_DIR` and `BLOOD_PKG_CACHE`.
 
-1. The owner installs the [schema](../../adapters/database/postgres/schema.sql) in the fresh source database `qualification`. The runner invokes the [live test](../../tests/postgres/live.blood) twice in sequence as the restricted role. First it checks temporary transactions on the empty database. Only a successful control run permits the second invocation to install the durable alarm fixture.
+1. The owner installs the [schema](../../adapters/database/postgres/schema.sql) in the fresh source database `qualification`. As the restricted role, the runner performs [three temporary checks](#check-the-temporary-comparisons) in sequence on that empty database. Only after all three succeed does the [live test](../../tests/postgres/live.blood) install the durable alarm fixture at `Phase.Fresh Stage.Live`.
 2. After a confirmed shutdown the runner starts a new server on the original data directory and runs `live.blood` with `OPENMSP_TEST_RECOVERY=reopen`. It runs the [rollback timeout test](../../tests/postgres/rollback_timeout.blood) once on that same reopened source. Both tests and the owner inventory must pass before the runner uses [the target installation’s dump tool](https://www.postgresql.org/docs/18/upgrading.html) with `--quote-all-identifiers --load-via-partition-root` to create a full private custom archive. The stored record payloads stay encrypted. The archive also contains schema and index metadata.
 3. After stopping the source the runner initializes the target independently. It creates the restricted role and an empty database from `template0`, revokes public access to that database and grants the role `CONNECT`. It restores the archive in [one transaction](https://www.postgresql.org/docs/18/app-pgrestore.html) and repeats the `live.blood` readback and owner inventory on the target. The archive preserves the partition definitions, view, policies, ownership and grants.
 
@@ -41,16 +41,43 @@ Each phase checks the server and peer identities, [record layout and grants](#ch
 
 The owner checks the database after installation and after each recovery. The checks require exactly one source snapshot, three alarms, two deliveries, at least four saved replies, membership for every alarm and a subscription membership. Each of the four scopes must have one active checkpoint. The owner also requires [progress ordinals](record-completion.md) 0 through 4, distinct bindings and an exact match between each token and the digest of the sealed header. The runner keeps a private fingerprint of the ordered token and binding pairs. Both recovery runs must reproduce it and the initial totals for records, saved replies and memberships. This catches an empty first run and count changes after recovery while allowing further receipts in the source fixture. The live test must also check the replayed data.
 
-The runner requires one passing native test for the temporary comparisons and one for the rollback timeout. Each invocation retains the 30-second Blood test deadline and the 7,200-second child timeout. Check the failure stage before investigating the database. `Phase.Fresh Stage.Controls` covers the temporary transactions. `Phase.Fresh Stage.Live` covers the installation and durable comparisons. Stop on any failure. Never rerun the temporary transactions on a populated target.
+## Check the temporary comparisons
 
-| Selection | Temporary comparisons | Required message |
-| --- | --- | --- |
-| Ordinary | `OPENMSP_TEST_RECOVERY=controls` runs all 18 [temporary comparisons](../../tests/postgres/live.blood), including [staged alert pages](record-scope.md), [company settings](record-commands.md#compare-company-settings-on-both-stores), [retained observations](record-commands.md#read-retained-observations), [linked reviews](record-commands.md#check-linked-reviews) and [company lists](record-company-lists.md). | `PostgreSQL alarm controls verified.` |
-| Paired or read cycles | `OPENMSP_TEST_RECOVERY=timing-controls` runs the other 13 comparisons. It skips staged alert pages, company settings, retained observations, linked reviews and company lists. | `PostgreSQL timing controls verified.` |
+During `Phase.Fresh`, the runner executes the three groups below **one at a time, in this order, on the same empty database**. Each group gets a separate native test with the usual 30-second case deadline and a 7,200-second command timeout. Never run them on the durable fixture, during reopen or restore, or in the stream exercise.
+
+Before and after each group, the restricted role [opens a new connection](../../tests/postgres/transfer.blood). It must find no snapshot header or transfer progress and no records or memberships for `_provider` or `acme`. These checks cannot rule out rows hidden from that role.
+
+| Stage and file | Direct test title | `controls` marker | `timing-controls` marker |
+| --- | --- | --- | --- |
+| [`Stage.ReadControls`](../../tests/postgres/read_controls.blood) | `private read controls preserve the empty target` | `PostgreSQL alarm read controls verified.` | `PostgreSQL timing read controls verified.` |
+| [`Stage.AssertionControls`](../../tests/postgres/assertion_controls.blood) | `private assertion controls preserve the empty target` | `PostgreSQL alarm assertion controls verified.` | `PostgreSQL timing assertion controls verified.` |
+| [`Stage.CommandControls`](../../tests/postgres/command_controls.blood) | `private command controls preserve the empty target` | `PostgreSQL alarm command controls verified.` | `PostgreSQL timing command controls verified.` |
+
+- Ordinary runs use `OPENMSP_TEST_RECOVERY=controls` for 18 comparisons. The ten read comparisons cover finance, services, asset detail, asset pages and node detail, then [staged alerts](record-scope.md), [company settings](record-commands.md#compare-company-settings-on-both-stores), [retained observations](record-commands.md#read-retained-observations), [linked reviews](record-commands.md#check-linked-reviews) and [company lists](record-company-lists.md).
+- Paired measurements and read cycles use `OPENMSP_TEST_RECOVERY=timing-controls` for 13 comparisons. Only the first five read comparisons run.
+
+Both profiles then run the [assertion ingest comparison](record-assertion-ingest.md) alone, followed by seven command comparisons covering mixed subscriptions, assertion batches, published inventory detail, work calendars, notes, reply size and unavailable time zones.
+
+Select each file separately. Never run the entire test directory with a live profile. The [interrupted import check](record-stage.md) also uses `controls` and can compete for the empty database. `live.blood` rejects both temporary modes before installation.
+
+The runner checks each child’s output privately. For [manual rollback checks](record-commands.md#observe-a-failed-rollback) or [manual read cycles](record-read-cycles.md#run-on-a-fresh-fixture), require exit 0 and the exact Blood output for each group. The first ordinary selection produces the following output.
+
+```text
+query-v2 test scope=reaching
+openmsp.private read controls preserve the empty target (depth 0, Direct) native
+  pass cases=1
+PostgreSQL alarm read controls verified.
+
+ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0
+```
+
+For the other selections, only the title after `openmsp.` and the marker change. The final newline is optional. Stop if a command fails, times out, lacks its own marker or prints a different title, summary or extra output. An offline pass alone gives no database evidence. Never substitute a different group or profile. Start a new trial on an empty target after investigating a failure.
+
+## Check completion and recovery
 
 At `Phase.Reopen Stage.Rollback` the runner calls `blood test tests/postgres/rollback_timeout.blood --engine native --show-output` with the same private socket, username and reopen setting as the preceding readback. Allow for a deliberate 12-second pause. The [failed rollback check](record-commands.md#observe-a-failed-rollback) requires an ordinary 409 refusal, a 503 after the pause and unchanged evidence on a new connection. The runner requires the exact direct test name, `PostgreSQL command rollback timeout verified.` and one uncached pass. A missing marker, extra output, timeout or nonzero exit stops the run before the owner inventory and dump. The runner keeps the rollback marker private.
 
-After both recovery checks and cleanup succeed, look for the controls message from the table and `PostgreSQL alarm comparison passed.` with equal positive execution and pass counts. The summary gives the count for each of the three durable `live.blood` runs. All five invocations must have zero failures, skips, refusals and cache hits.
+After both recovery checks and cleanup succeed, the runner prints `PostgreSQL alarm controls verified.` for an ordinary run or `PostgreSQL timing controls verified.` for either timing choice. Look for that line on standard error, followed by `PostgreSQL alarm comparison passed.` and equal positive execution and pass counts. The summary gives the count for each of the three durable `live.blood` runs. It excludes the three temporary tests and the rollback test. All seven invocations must have zero failures, skips, refusals and cache hits.
 
 Leave both timing options unset for an ordinary comparison. To collect timings, set exactly one of `OPENMSP_TEST_MEASURE` or `OPENMSP_TEST_CYCLES` to `1`. An empty value, any other spelling or setting both options stops the runner before it creates either directory. The controls and rollback tests use `--show-output` for their markers and receive neither timing option. Only the fresh installation receives the timing option and `--show-output` together. The runner prints the validated report after the fresh run, both recovery checks and cleanup all succeed. It discards child diagnostics.
 
@@ -75,7 +102,7 @@ At `Stage.Grants` the runner also checks the exact [delegated privileges](https:
 | `work.source_snapshot`, `work.transfer_progress`, `work.records` and `work.members` | `SELECT` and `INSERT` |
 | `work.records.revision` and `work.records.sealed` | Column-level `UPDATE` |
 
-The runner stops before the restricted client runs if the view check fails or any grant is missing or extra. It also rejects grants to other roles or `PUBLIC`, grant options and membership of `openmsp` in another role. Preserve any retained files for investigation. The [manual lab](stage-lab.md#start-an-empty-cluster) uses `require_layout` to repeat the two flag checks after a restart or logical restore. It does not repeat the full grant comparison.
+The runner stops before the restricted client runs if the view check fails or any grant is missing or extra. It also rejects grants to other roles or `PUBLIC`, grant options and membership of `openmsp` in another role. Preserve any retained files for investigation. The [manual lab](stage-lab.md#start-an-empty-cluster) uses `require_layout` to recheck both flags and `record_format` after a restart or logical restore. It does not repeat the full grant comparison.
 
 ## Compare fresh and reused reads
 
@@ -134,12 +161,14 @@ An interruption can leave a postmaster running after the launcher exits. An unce
 
 `PostgresCompetition` requires exhaustive `Proved` across 26 states and 676 generated edges. For each case the model exercises the combined report parser at four job positions with both overlap values and a fixed valid paired group. It accepts the largest representable batch total and rejects one nanosecond more. It checks a one-nanosecond transaction window, exact opening and closing boundaries, touching endpoints and the reported overlap. It rejects zero or excessive connection times, transactions outside the window, missing, extra, swapped, unmatched or unsuccessful jobs, zero durations and failed validity or unchanged-state checks. It cannot observe the live clock.
 
-`PostgresQualification` requires a nonempty exhaustive `Proved` result across 330 states and 1,650 generated edges. It exercises eight fresh stages, seven reopened stages and seven restored stages for an ordinary run and each timing choice. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands.
+`PostgresQualification` requires a nonempty exhaustive `Proved` result across 360 states and 1,800 generated edges. It exercises ten fresh stages, seven reopened stages and seven restored stages for an ordinary run and each timing choice. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands.
 
-- At `Stage.Controls`, a passing summary with the other selection’s marker must stop the run before installation, with no saved totals or timing report.
+- At `Stage.ReadControls`, `Stage.AssertionControls` and `Stage.CommandControls`, a passing summary with the wrong marker must stop the run at that group, with no saved totals or timing report.
 - At `Stage.Rollback`, a passing summary with the wrong marker must stop the run before inventory or dump. The fresh totals and any timing report must remain unchanged.
 
 Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem.
+
+Separate [runner tests](../../.agents/skills/guide-setup/postgres_model.blood) require all three temporary test files for alarm trials. They replace one group’s output with another’s title, marker or entire response and try extra whitespace. Each attempt must stop at that group without saving totals or a timing report.
 
 The [archive control](../../.agents/skills/guide-setup/postgres_model.blood) and the qualification model compare the exact dump and restore arguments. They require the target tools, a full custom archive, loading through the partition roots and a single restore transaction.
 

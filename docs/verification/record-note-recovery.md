@@ -14,9 +14,9 @@ In v25 the operator can [list the note](../reference/workspace.md#listtimelineen
 
 ## Follow the durable write
 
-Use the [private PostgreSQL runner](postgres-runner.md#exercise-the-private-database) on a fresh disposable cluster. The [live test](../../tests/postgres/live.blood) adds a public status change before copying a separate Acme fixture. It compares Acme’s append and replay against v25, then checks [pages for three readers](record-timeline.md#check-recovery-and-refusals). Closing that connection rolls back the profile, assignment, transfer and notes together.
+Use the [private PostgreSQL runner](postgres-runner.md#exercise-the-private-database) on a fresh disposable cluster. The [command controls](../../tests/postgres/command_controls.blood) add a public status change before copying a separate Acme fixture. They compare Acme’s append and replay against v25 and check [pages for three readers](record-timeline.md#check-recovery-and-refusals). Closing that connection rolls back the profile, assignment, transfer and notes together.
 
-The main fixture has two Acme tickets and one West ticket. Both companies have an `INC-1`. The West operator has a 300-second grant tied to West's ticket.
+The [durable fixture](../../tests/postgres/live.blood) has two Acme tickets and one West ticket. Both companies have an `INC-1`. The West operator has a 300-second grant tied to West's ticket.
 
 1. Two seconds after the grant, [force a partial write](record-timeline.md#check-recovery-and-refusals) and check rollback. Then post the note by display key in both stores. Both addresses are unknown at West. Expect two redactions, the exact operator name including its trailing space, West's ticket ID and one new timeline row. West advances to generation 2 with two receipts and one new journal entry.
 2. After a clean restart and again after logical restore, rebuild the append only on a fresh v25 copy. Before retrying on PostgreSQL, [read back West](../../adapters/database/postgres/readback.blood). Check the deterministic entry ID, time, row and receipt positions, request fingerprint, response, audit seal and previous link.
