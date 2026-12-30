@@ -21,7 +21,7 @@ The [stored node reader](../../adapters/database/postgres/membership.blood) runs
 After authorization, `GetNode` and [ListNodeAssertions](record-assertion-history.md) use [one query](../../adapters/database/postgres/subject_inputs.blood) to check the literal name. A leading `~` remains part of a command's subject. [Published inventory detail](record-inventory-detail.md) retains its own selector rules.
 
 - If an alias exists, authenticate that record and read the resolved subject's counts separately. A corrupt or misplaced alias must fail. Counts for the alias spelling cannot supply the result.
-- Otherwise, return two count slots in order. For `GetNode` they cover stored nodes and node observations. For history they cover node observations and outgoing observations. Open each count only when its selection is due. A failure in the first selection must take precedence over a malformed second seal.
+- Otherwise, return two count slots in order. For `GetNode` they cover stored nodes and node observations. For history they cover node observations and outgoing observations. Open each count only when its selection is due. A failure while reading the first count, membership or record must take precedence over a malformed second count. History checks journal order after both reads.
 
 The response has three text fields per row. An alias can use the full 4 MiB field limit. A direct count has an empty revision and payload only when absent. A revision with no payload requires a point lookup of a count over 16 KiB in the same snapshot. Check the revision again before opening it. An absent assertion count still requires the complete prefix check.
 
