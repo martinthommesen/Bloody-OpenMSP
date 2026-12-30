@@ -4,6 +4,7 @@ The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry po
 
 ```sh
 blood test tests/postgres/records.blood tests/state/record_commands.blood --engine native
+blood test tests/postgres/command_rollback.blood tests/state/record_command_rollback.blood --engine native
 ```
 
 | Commands | What to verify |
@@ -23,7 +24,9 @@ The private [`run_record_command` entry point](../../adapters/database/postgres/
 
 ## Handle a failed command
 
-Before connecting, `run_record_command` returns 400 for an unsupported command or a mismatched detail selector. A principal restricted to one company gets 403 when selecting another company. Inside the transaction the adapter resolves the company again. Missing or invalid [transfer completion evidence](record-completion.md) returns 409 before company selection. Commands that pass this check still require current access. Domain faults keep their status, code and message.
+Before connecting, `run_record_command` returns 400 for an unsupported command or a mismatched detail selector. A principal restricted to one company gets 403 when selecting another company. Inside the transaction the adapter resolves the company again. Missing or invalid [transfer completion evidence](record-completion.md) returns 409 before company selection. Commands that pass this check still require current access. A domain refusal keeps its status, code and message only after a confirmed rollback. If rollback fails, expect 503 `store_unavailable`. Never count that response as evidence of an ordinary access denial, version conflict or rejected retry.
+
+Only a successful command can reach commit. After a commit attempt, the client releases the session without sending a rollback. An uncertain commit stays uncertain. Each retry uses a fresh session.
 
 The adapter reports three [database client failures](../../adapters/database/postgres/client/protocol.blood) with status 503.
 
@@ -40,3 +43,34 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the twelve commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
 
 The model uses an operator for ordinary commands and a worker for the two delivery commands. It excludes login, provider assignments, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the worker path.
+
+## Check command completion
+
+The [offline test](../../tests/postgres/command_rollback.blood) takes a saved alarm acknowledgement, changes its input or suspends the company and checks the refusal with and without a confirmed rollback. The [completion model](../../tests/state/record_command_rollback.blood) requires a nonempty exhaustive `Proved` verdict with 12 states and 144 transitions. Each state allows all twelve attempts again.
+
+- A replay can commit, fail, conflict or lose the commit response. Only a confirmed commit may return the saved answer.
+- Suspended access, a changed request, an unavailable sequence and a query conflict each have two rollback outcomes. A clean rollback preserves the fault. A failed rollback must report store unavailability.
+
+The checks use real alarm handlers and the [command result check](../../adapters/database/postgres/transactions.blood) with typed database outcomes. They require unchanged requests and stored evidence. They exclude SQL, concurrent writers, wire failures and durable recovery. The [driver checks](postgres.md) cover the permitted transaction states and replies.
+
+## Observe a failed rollback
+
+Use a new [private cluster](stage-lab.md) with the schema installed. Stay in that Bash shell with the same unprivileged account, socket and matching client library. The first command below installs the synthetic alarm fixture. Run it once on an empty target. The second selects the [timeout test](../../tests/postgres/rollback_timeout.blood) on that populated target. Keep other sessions out of this trial.
+
+```sh
+(
+    unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES
+    unset OPENMSP_TEST_STREAM OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
+    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
+    timeout 7200s blood test tests/postgres/live.blood --engine native --show-output
+    export OPENMSP_TEST_RECOVERY=reopen
+    timeout 7200s blood test tests/postgres/rollback_timeout.blood --engine native --show-output
+)
+```
+
+Require exit 0 and one uncached passing test without skips or refusals for each selection. The second must print `PostgreSQL command rollback timeout verified.` Without the reopen profile it checks only profile selection.
+
+The test requests a sequence ahead of Acme’s alarm list and first confirms 409 `replica behind requested sequence`. It repeats that request with a 12-second pause after reading the checkpoint. The local consistency check still rejects the request. The server’s 10-second idle limit now prevents confirmation of the rollback. The test requires two clock readings, elapsed time between 10 and 30 seconds, 503 `store_unavailable`, a successful read in a fresh session and unchanged Acme record and membership digests.
+
+A 503 alone cannot identify a timeout. Check the private `$SOCKET/server.log` for a connection terminated by the idle-in-transaction timeout during that run. Keep the log private. If the timing or evidence differs, retain the trial for diagnosis. [Stop the cluster](stage-lab.md#stop-the-cluster) afterward.
