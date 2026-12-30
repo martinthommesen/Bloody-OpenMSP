@@ -50,7 +50,9 @@ A page naming an alarm requires `operations` access and remains private. Pass `e
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Read visible `pages` with their delivery status, newest first. Narrow the result with `team_id`, `work_item_id`, `alarm_id`, `escalation_policy_id`, `statuses` or `only_mine`. Acknowledgement and external delivery have separate states.
+Read visible `pages` with their delivery status, newest first. Set `only_mine` to the JSON boolean `true` to match the page’s recorded responder, even after another person resolves it. Omit it or send `false` to include other responders. Acknowledgement and external delivery have separate states.
+
+Filter by exact `team_id`, `work_item_id`, `alarm_id` or `escalation_policy_id`. Use the [same ID rules as the roster](coverage.md#listoncallschedules) and omit unused IDs. Supply `statuses` as an array of `TRIGGERED`, `ACKNOWLEDGED`, `EXHAUSTED` or `RESOLVED`. An empty array includes every status. The service applies all filters before counting and paging. Malformed IDs, wrong types and unknown statuses return 400 even when no pages are visible.
 
 ## AcknowledgeIncidentPage
 
