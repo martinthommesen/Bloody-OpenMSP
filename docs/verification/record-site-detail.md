@@ -1,6 +1,6 @@
 # Compare site rights and subscription terms
 
-A customer can read an issued bill and still lack access to subscription prices. The [service orders workspace](../../workspace/service_orders.blood) reads current site rights before showing [subscription details](../../workspace/components/service_orders/subscriptions.blood). Both requests still use v25. This [private comparison](record-commands.md) checks the two commands independently. A previous site reply grants no authority on the next request.
+A customer can see the charges on an issued bill and still lack access to the subscription record. The [service orders workspace](../../workspace/service_orders.blood) reads current site rights before showing [subscription details](../../workspace/components/service_orders/subscriptions.blood). Both requests still use v25. This [private comparison](record-commands.md) checks the two commands independently. A previous site reply grants no authority on the next request.
 
 ## Check the selection order
 
