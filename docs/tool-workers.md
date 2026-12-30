@@ -84,7 +84,7 @@ For an explicit failure return `FAILED` with `isError` true and evidence. A part
 
 Only `service.changeProfile` accepts a `profile` confirmation. If another tool returns one during its lease, the worker discards that evidence and reports `UNKNOWN` for the original action. An accepted report saves one receipt and places the action in `REVIEW`.
 
-The queue's clock decides whether a report reached it before `leased_until`. An edge worker still submits a definitive reply when its own clock reaches the deadline. At expiry an unresolved action appears in `REVIEW` with the last lease revision and no new receipt. If the worker has no usable supplier reply by the deadline, it can flag the review even when the queue is offline.
+The queue's clock decides whether a report reached it before `leased_until`. When its own clock reaches the deadline, the worker still submits ordinary tool reports and definitive supplier replies. It withholds supplier replies with a private reference containing `@` and flags them for review. At expiry an unresolved action appears in `REVIEW` with the last lease revision and no new receipt. If the worker has no usable supplier reply by the deadline, it can flag the review even when the queue is offline.
 
 A timely supplier reference can include an internal space, as in `supplier change 28`. After the queue confirms expiry, a [delayed supplier reference](managed-changes.md#record-a-delayed-supplier-reply) must contain no whitespace or `@`. A stop during the call or before the delayed write preserves the stop and refuses the old revision. The worker never repeats the tool call.
 
