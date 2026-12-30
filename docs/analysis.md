@@ -8,7 +8,9 @@ Open an active incident and choose **Investigate incident**. This is a local rea
 - On a resource incident, verify the target first. A missing target needs identification. An unknown target or an expired observation calls for new evidence. The projected graph follows up to six impact hops. A link to a customer-facing service shows possible exposure. Use [impact assessment](impacts.md) to determine whether an interruption occurred.
 - Customer staff see a count on shared work. Alarm identities and revisions require provider operations access.
 - Compare active alarms with changes to the resource or dependencies. The change search uses [the correlation rules](reference/context.md#correlaterecentchanges), four dependency hops and two hours of history. It returns at most fifteen changes and allows up to one minute of clock skew. Check the timing and another observation before assigning a cause.
-- Follow a reading suggestion to its article. The excerpt belongs to the version shown. The link opens the current article if it is still available. The [knowledge search](knowledge.md) ranks up to three permitted articles from the ticket title and the start of its stored description. The combined input ends on a UTF-8 boundary at or before 1,024 bytes. Private case messages never enter the query.
+- Under **Related reading**, each excerpt belongs to the revision shown. Open the article to read the current instructions. If the article has changed, a notice appears above the text. Review the new instructions before acting. If the article is unavailable, reload the investigation to check the remaining suggestions.
+
+The [knowledge search](knowledge.md) ranks up to three permitted articles from the ticket title and the start of its stored description. The combined input ends on a UTF-8 boundary at or before 1,024 bytes. Private case messages never enter the query. If there are too many articles to rank, follow **Browse knowledge**. Choose a [narrower type](knowledge.md#try-a-search) and search again or leave the search box empty to browse.
 
 The suggestions are deterministic. They use the service state, target freshness, recent changes and simple English symptom words. Unfamiliar wording can produce generic advice. A correlation cannot establish causation. A proposed check cannot settle a customer report, clear an alarm or verify restoration.
 
@@ -16,10 +18,19 @@ The suggestions are deterministic. They use the service state, target freshness,
 
 Call [PreviewIncidentAnalysis](reference/automation.md#previewincidentanalysis) with `{"work_item_id":"INC-1"}` or the stable work ID in the selected company. Staff must be able to see the incident. Service cases additionally require provider access to the current site and a valid link between the case and its internal ticket. A requester cannot use this route. Closed or resolved work returns a conflict.
 
-For a read that must include a specific commit, pass the [common consistency fields](reference.md#common-fields) along with the work ID. If the visible library exceeds 1,024 articles or 8 MiB of titles and bodies, `brief.reading_limited` is true. OpenMSP returns the rest of the assessment with no citations. Browse knowledge by article type to narrow the search. A search with no matching articles leaves this flag false.
+For a read that must include a specific commit, pass the [common consistency fields](reference.md#common-fields) along with the work ID. If the visible library exceeds 1,024 articles or 8 MiB of titles and bodies, `brief.reading_limited` is true. OpenMSP returns the rest of the assessment with no citations. Browse the library or narrow a [knowledge search](knowledge.md#try-a-search) with the `entry_kind` API filter. A search with no matching articles leaves this flag false.
 
 Compare `brief.work_version` with the ticket. The `evidence_digest` identifies the returned evidence and advice, including the revisions of the selected citations. It can change when observations age, articles change or a different reader has access to other material. It is a comparison aid. It has no signing, permission or concurrency semantics. Keep the entire response inside the same access boundary as the ticket.
 
 ## Verify the behavior
 
-Run `blood test tests/analysis tests/state/incident_brief.blood tests/state/incident_delivery.blood tests/workspace/analysis.blood --engine native`. The [ticket model](../tests/state/incident_brief.blood) covers 40 states and 320 transitions. The [delivery model](../tests/state/incident_delivery.blood) covers 24 states and 192 transitions across direct reports, related cases, interruption, recovery, closure, invalid links, staff access and serialized restart. The [workspace test](../tests/workspace/analysis.blood) checks the route, article and escaping. These checks do not measure diagnostic accuracy on real incidents.
+Run both selections from the checkout root.
+
+```sh
+blood test tests/analysis tests/state/incident_brief.blood tests/state/incident_delivery.blood tests/state/incident_reading.blood --engine native
+blood test tests/workspace/analysis.blood tests/workspace/guided.blood tests/state/workspace/incident_citation.blood --engine native
+```
+
+The [ticket model](../tests/state/incident_brief.blood) covers 40 states and 320 transitions. The [delivery model](../tests/state/incident_delivery.blood) covers 24 states and 192 transitions across direct reports, related cases, interruption, recovery, closure, invalid links, staff access and serialized restart. The [reading model](../tests/state/incident_reading.blood) checks consistency, visibility and library size.
+
+The [workspace tests](../tests/workspace/analysis.blood) follow a request from **Get help** to a technician’s investigation and open a ranked search result after the article changes. Require exhaustive `Proved` for the [citation model](../tests/state/workspace/incident_citation.blood) across 15 states and 90 transitions. It follows links from all three screens when the article is unchanged, edited, restricted to provider staff, deleted or made public again. Each case checks the initiating reader and an operator against the current audience. These checks exclude simultaneous edits, browser interaction and diagnostic accuracy on real incidents.
