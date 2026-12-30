@@ -1,0 +1,87 @@
+namespace openmsp
+
+priv struct TimelineContinuation {
+    priv source: Tx
+    priv view: Doc
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TimelineAccess { LastSecond, Expired, NextShift, Renewed, Resolved, Reopened }
+
+// Present the same continuation after access changes. A token identifies
+// a position in the current audience and confers no ticket permission.
+priv fn continuation_access(m: TimelineContinuation,s: TimelineAccess) -> bool fails { Fault } {
+    let t = m.source.clone()
+    match s {
+        .LastSecond => t.now += 4
+        .Expired => t.now += 5
+        .NextShift | .Renewed => {
+            t.now += 10
+            if s == .Renewed {
+                let request = support_request(mut t)?
+                request.set("idempotency_key","second-duty")
+                let _ = commit_test(mut t,.RequestJitElevation,request)?
+            }
+        }
+        .Resolved | .Reopened => {
+            t.who = fixture().who
+            let _ = request_move(mut t,"INC-1","RESOLVED","Restored")?
+            if s == .Reopened { let _ = request_move(mut t,"INC-1","OPEN","Recurrence")? }
+            if t.data.has("jit","rowan") { return false }
+            t.who = assigned_responder()
+        }
+    }
+    t.op = .ListTimelineEntries
+    let full = t.clone()
+    let answer = try execute(mut full,m.view)
+    let read = ServiceRead { who:t.who.clone(),op:t.op,input:m.view.clone(),answer }
+    let actual = try projected_timeline_page(t,m.view)
+    if !same_service_answer(read,actual) || !same_alarm_partition(t.data,full.data,true) ||
+        !same_alarm_partition(t.directory,full.directory,true) { return false }
+    if !(s is .LastSecond | .Renewed) { return actual is .Err(e) && e.status == 403 }
+    let .Ok(reply) = actual else { return false }
+    let rows = reply.read<Vec<Doc>>("entries")?
+    rows.len() == 1 && timeline_start_event(rows[0],m.view.require("work_item_id")?)? &&
+        reply.child("page").read<u64>("total_count")? == 2 && !reply.child("page").has("next_page_token")
+}
+
+impl verify.Named<TimelineAccess> for TimelineContinuation {
+    fn action_name(_m: Self,a: TimelineAccess) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TimelineAccess,TimelineAccess> for TimelineContinuation {
+    fn init(_m: Self,mut out: Vec<TimelineAccess>) { out.push(.LastSecond) }
+    fn actions(_m: Self,_s: TimelineAccess,mut out: Vec<TimelineAccess>) {
+        for action in TimelineAccess.values() { out.push(action) }
+    }
+    fn step(_m: Self,_s: TimelineAccess,a: TimelineAccess) -> Option<TimelineAccess> { .Some(a) }
+    fn check(m: Self,s: TimelineAccess,mut errors: Vec<verify.FailureId>) {
+        if !(continuation_access(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("TimelineContinuation",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: ticket history continuation rechecks the lease and shift after a ticket changes" {
+    let source = adjacent_shifts(.SelfServiceTicketVerified)?
+    let grant = support_request(mut source)?
+    grant.number("duration_seconds",5)
+    let lease = commit_test(mut source,.RequestJitElevation,grant)?
+    assert lease.time("expires_at")? == source.now+5
+    let work = commit_test(mut source,.TransitionWorkItem,mixed_ticket_request())?.child("work_item")
+    let note = recovery_note_input("acme",work.require("id")?)
+    let entry = commit_test(mut source,.AppendTimelineEntry,note)?.child("entry")
+    let view = note.only("tenant_id work_item_id")
+    let page = field("page_size",1u64)
+    view.put("page",page)
+    let first = commit_test(mut source,.ListTimelineEntries,view)?
+    let rows = first.read<Vec<Doc>>("entries")?
+    assert rows.len() == 1 && rows[0].ordered() == entry.ordered()
+    page.set("page_token",first.child("page").require("next_page_token")?)
+    view.put("page",page)
+    let model = TimelineContinuation { source,view }
+    let spec = verify.spec<TimelineContinuation,TimelineAccess,TimelineAccess>(model)
+    let run = spec.try_explore(.{ name:"TimelineContinuation",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 6 && run.space.generated_edges() == 36
+}

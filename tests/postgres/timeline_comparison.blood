@@ -35,3 +35,114 @@ test "a replayed company note leaves the ticket status on the next page for an a
         assert record_command_scope(actor,.ListTimelineEntries,view)? == "acme"
     }
 }
+
+priv fn refused_timeline_page(mut db: openmsp.postgres.Session,s: Server,who: Principal,view: Doc,status: u64)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let .Err(expected) = try run_command(s.path,s.secret,who,.ListTimelineEntries,view)
+        else { fail conflict("v25 returned a refused ticket page") }
+    assert expected.status == status
+    let refused = try {
+        let _ = process_record_command(mut db,s.secret,view.require("tenant_id")?,who,.ListTimelineEntries,view)?
+        false
+    } catch {
+        Fault { status:actual,code,message } if actual == status && code == expected.code && message == expected.message => true
+        _ => ?
+    }
+    assert refused
+}
+
+// The shared West ticket and its lease survive a database restart. The
+// caller checks both the v25 snapshot and the original receipt on replay.
+priv fn compare_recovered_timeline(mut db: openmsp.postgres.Session,s: Server,who: Principal,q: Doc,reply: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let view = q.only("tenant_id work_item_id")
+    let before = assertion_trial_image(mut db)?
+    let result = paired_provisional_command(mut db,s,who,.ListTimelineEntries,view)?
+    let rows = result.read<Vec<Doc>>("entries")?
+    assert result.child("page").read<u64>("total_count")? == 1 && rows.len() == 1
+    assert rows[0].ordered() == reply.child("entry").ordered()
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(1800000300000000000)
+        refused_timeline_page(mut db,s,who,view,403)?
+    }
+    assert assertion_trial_image(mut db)? == before
+}
+
+// Only the disposable Acme pair receives these posts. Its transaction
+// closes without committing, including the stale count at the end.
+priv fn compare_timeline_pages(mut db: openmsp.postgres.Session,s: Server,q: Doc,reply: Doc)
+    needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let view = q.only("tenant_id work_item_id")
+    let ticket = view.require("work_item_id")?
+    let reader = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let staff = assigned_responder()
+    let company = Principal { tenant:"acme",role:.Client,actor:"desk" }
+    let key = member_count_key("timeline",timeline_selection(ticket,.Requester))
+    let index = record_location(s.secret,"acme",key)
+    let prior = lookup_record(mut db,index)? ?? fail missing("requester status count")
+    assert prior.revision == 1 && open_member_count(s.secret,"acme",index,prior)? == 1
+
+    let post = view.clone()
+    post.set("body_md","Escalate internally")
+    post.set("visibility","MSP_INTERNAL")
+    let internal = paired_provisional_command(mut db,s,staff,.AppendTimelineEntry,post)?.read<Doc>("entry")?
+    post.set("body_md","Readings restored")
+    post.set("visibility","PUBLIC_REQUESTER")
+    let shared = paired_provisional_command(mut db,s,reader,.AppendTimelineEntry,post)?.read<Doc>("entry")?
+    let before = assertion_trial_image(mut db)?
+    let pin = inspect_store(s.path,s.secret,"")?.snapshot_id
+    let replay = paired_provisional_command(mut db,s,staff,.AppendTimelineEntry,q)?
+    assert replay.ordered() == reply.ordered()
+    let full = paired_provisional_command(mut db,s,staff,.ListTimelineEntries,view)?
+    let all = full.read<Vec<Doc>>("entries")?
+    assert all.len() == 4 && full.child("page").read<u64>("total_count")? == 4
+    assert all[0].ordered() == shared.ordered() && all[1].ordered() == internal.ordered()
+    assert all[2].ordered() == reply.child("entry").ordered() && timeline_start_event(all[3],ticket)?
+    for row in all { assert row.time("created_at")? == wall_seconds() }
+
+    let visible = paired_provisional_command(mut db,s,reader,.ListTimelineEntries,view)?
+    let public = visible.read<Vec<Doc>>("entries")?
+    assert public.len() == 2 && visible.child("page").read<u64>("total_count")? == 2
+    assert public[0].ordered() == shared.ordered() && public[1].ordered() == all[3].ordered()
+
+    let query = view.clone()
+    query.set("work_item_id","INC-1")
+    let page = field("page_size",2u64)
+    query.put("page",page)
+    let first = paired_provisional_command(mut db,s,company,.ListTimelineEntries,query)?
+    let rows = first.read<Vec<Doc>>("entries")?
+    assert rows.len() == 2 && first.child("page").read<u64>("total_count")? == 3
+    assert rows[0].ordered() == shared.ordered() && rows[1].ordered() == reply.child("entry").ordered()
+    page.set("page_token",first.child("page").require("next_page_token")?)
+    query.put("page",page)
+    let last = paired_provisional_command(mut db,s,company,.ListTimelineEntries,query)?
+    let tail = last.read<Vec<Doc>>("entries")?
+    assert tail.len() == 1 && tail[0].ordered() == all[3].ordered() && !last.child("page").has("next_page_token")
+    page.set("page_token","invalid")
+    query.put("page",page)
+    let stranger = Principal { tenant:"acme",role:.Requester,actor:"other" }
+    refused_timeline_page(mut db,s,stranger,query,404)?
+    refused_timeline_page(mut db,s,reader,query,400)?
+    assert restore_record_partition(mut db,s.secret,"acme")?.count("timeline") == 4
+    assert assertion_trial_image(mut db)? == before
+    let _ = inspect_store(s.path,s.secret,pin)?
+
+    // Restore the exact old seal without removing the later membership.
+    let changed = openmsp.postgres.query(mut db,
+        c"UPDATE work.records SET revision=1,sealed=$3 WHERE tenant=$1 AND family='timeline_count' AND row_id=$2 AND revision=2 RETURNING row_id",
+        [index.scope.clone(),index.id.clone(),sealed_parameter(prior.box)?],1,1)?
+    assert changed.len() == 1 && changed[0][0] == index.id
+    assert sealed_member_count(mut db,s.secret,"acme",index)? == .Some(1)
+    let damaged = assertion_trial_image(mut db)?
+    let refused = try {
+        let _ = process_record_command(mut db,s.secret,"acme",reader,.ListTimelineEntries,view)?
+        false
+    } catch {
+        Fault { status,message,.. } if status == 409 && message == "misplaced timeline member" => true
+        _ => ?
+    }
+    assert refused && assertion_trial_image(mut db)? == damaged
+}
