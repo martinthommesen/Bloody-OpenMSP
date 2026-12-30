@@ -8,6 +8,8 @@ Use an unprivileged account, a clean Git checkout and the [pinned build environm
 
 The staged executable runs with an empty environment. Install its libraries in the system loader's search path, including libpq when linked. The [runtime check](verify-runtime.md) needs writable space under `/tmp` for a private directory and a disposable encrypted store. It uses synthetic records and generates its own key.
 
+The [Linux CI job](../../.github/workflows/blood.yml) records the digest of its build, runs the local store and contributor checks, then stages that executable in a private runner directory. It compares the manifest receipt, files, executable, source revision, Linux target and libpq dependency. The job publishes no release.
+
 Obtain the 64 lowercase hex digits of the approved executable's SHA-256 from your trusted build record. A digest calculated from an unreviewed download cannot establish its origin. Set `APPROVED_SHA256` to that value. Run from the checkout root in Bash.
 
 ```bash
