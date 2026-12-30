@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct AssertionOrderModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AssertionOrderTrial {
+    Original, Reordered, Missing, Quoted, Zero, Duplicate, Unrelated, PastEnd, Revised, InvalidKind, WrongClass, BadPredicate
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct AssertionOrderCase {
+    priv trial: AssertionOrderTrial = .Original
+    priv outgoing: bool = false
+    priv retirement: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum AssertionOrderStep { Trial(AssertionOrderTrial), Outgoing, Retirement }
+
+// Save each candidate with its own matching journal payload. The ordinary
+// store audit must pass, so it cannot mask an omitted order check.
+priv fn assertion_order_source(s: AssertionOrderCase) -> Tx fails { Fault } {
+    let t = trial_tx()
+    t.op = .IngestAssertions
+    let node = evidence_node("rack","RESOURCE")
+    let edge = evidence_edge(node,"DEPENDS_ON",evidence_node("power","RESOURCE"))
+    let first = if s.outgoing { node.clone() } else { edge.clone() }
+    first.number("assertion_id",1)
+    let _ = t.save("assertion","a",first)
+    let _ = t.save("other","gap",Doc {})
+    let row = if s.outgoing { edge } else { node }
+    if s.retirement { row.set("assertion_kind",if s.outgoing { " EDGE_RETIRE " } else { " NODE_RETIRE " }) }
+    row.number("assertion_id",3)
+    match s.trial {
+        .Original | .Reordered | .Revised => {}
+        .Missing => row.remove("assertion_id")
+        .Quoted => row.set("assertion_id","3")
+        .Zero => row.number("assertion_id",0)
+        .Duplicate => row.number("assertion_id",1)
+        .Unrelated => row.number("assertion_id",2)
+        .PastEnd => row.number("assertion_id",std.u64.MAX)
+        .InvalidKind => row.set("assertion_kind","BAD")
+        .WrongClass => row.set("assertion_kind",if s.outgoing { "NODE_UPSERT" } else { "EDGE_UPSERT" })
+        .BadPredicate => row.toggle("predicate",true)
+    }
+    let _ = t.save("assertion","b",row)
+    if s.trial == .Revised {
+        row.number("assertion_id",4)
+        let _ = t.save("assertion","b",row)
+    }
+    if s.trial == .Reordered {
+        let saved = t.get("assertion","a")?
+        drop_row(mut t.data,"assertion","a")
+        put_row(mut t.data,"assertion","a",saved)
+    }
+    t
+}
+
+priv fn assertion_order_agrees(s: AssertionOrderCase) -> bool fails { Fault } {
+    let t = assertion_order_source(s)?
+    let before = std.json.encode(t.data)
+    let _ = inspect_partition(t)?
+    let checkpoint = worker_checkpoint(t)?
+    let result = try check_restored_partition(t,checkpoint)
+    if std.json.encode(t.data) != before { return false }
+    if s.trial == .Original { return result.is_ok() }
+    if !(result is .Err(e) && e.status == 409) { return false }
+    let corrected = assertion_order_source(AssertionOrderCase { outgoing:s.outgoing,retirement:s.retirement })?
+    check_restored_partition(corrected,worker_checkpoint(corrected)?)?
+    true
+}
+
+impl verify.Named<AssertionOrderStep> for AssertionOrderModel {
+    fn action_name(_m: Self,a: AssertionOrderStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<AssertionOrderCase,AssertionOrderStep> for AssertionOrderModel {
+    fn init(_m: Self,mut out: Vec<AssertionOrderCase>) { out.push(AssertionOrderCase {}) }
+    fn actions(_m: Self,_s: AssertionOrderCase,mut out: Vec<AssertionOrderStep>) {
+        for trial in AssertionOrderTrial.values() { out.push(.Trial(trial)) }
+        out.push(.Outgoing)
+        out.push(.Retirement)
+    }
+    fn step(_m: Self,s: AssertionOrderCase,a: AssertionOrderStep) -> Option<AssertionOrderCase> {
+        let next = s
+        match a {
+            .Trial(trial) => next.trial = trial
+            .Outgoing => next.outgoing = !s.outgoing
+            .Retirement => next.retirement = !s.retirement
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: AssertionOrderCase,mut errors: Vec<verify.FailureId>) {
+        if !(assertion_order_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordAssertionOrder",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: complete assertion copies require ordered and journal-bound node and outgoing facts" {
+    let spec = verify.spec<AssertionOrderModel,AssertionOrderCase,AssertionOrderStep>(AssertionOrderModel {})
+    let run = spec.try_explore(.{ name:"RecordAssertionOrder",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 672
+}

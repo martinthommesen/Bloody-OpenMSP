@@ -18,12 +18,14 @@ The ten stored assertions include three edges. Check the canonical endpoints, or
 
 Run the [private database exercise](postgres-runner.md#exercise-the-private-database) on Linux. Before the durable fixture, the [live test](../../tests/postgres/live.blood) imports the one-observation snapshot into its own transaction. First compare [nine source refusals](record-assertion-writes.md#check-source-identity) against v25. Check the exact faults and unchanged database image after each attempt.
 
-Then compare the 16 history calls against v25, including exact faults and replays of both an imported receipt and a new one. Wrong company, missing worker binding and lost ingest access must return 403. A stale binding version and changed input on a saved key must return 409.
+Then compare the 16 ingest, replay and projection calls against v25, including exact faults and replays of both an imported receipt and a new one. Wrong company, missing worker binding and lost ingest access must return 403. A stale binding version and changed input on a saved key must return 409.
 
-Reads, early refusals and exact replays must leave the visible sealed records and membership bindings unchanged. Restore the small partition and compare its ordered rows, journal, lookup indexes and four receipts by key. A stale count update and an attempt to change the fixed subscription count must both leave the counts intact.
+Reads, early refusals and exact replays must leave the visible sealed records and membership bindings unchanged. Restore the small partition and compare its ordered rows, journal, lookup indexes and four receipts by key. Reject stale updates to each of the two service counts and an attempt to change the fixed subscription count. Compare [seven history calls](../../tests/postgres/assertion_ingest/history.blood) against the same source, including ordered pages, access refusals and a malformed token.
 
-The [capacity trial](../../tests/postgres/assertion_ingest/capacity.blood) adds 498 sensor observations to the two already present. Both stores must show `Reading 500`, replay the batch and accept another edge.
+The [capacity trial](../../tests/postgres/assertion_ingest/capacity.blood) adds 498 sensor observations to the two already present. Both stores must show `Reading 500`, replay the batch and accept another edge. Verify all 502 sensor observations across a page of 500 and a page of two.
 
 A final batch contains a service observation followed by sensor observation 501. The v25 store accepts both. The record adapter must return 409 while appending memberships. Close that session immediately to roll back all staged changes. A fresh session must find no transfer header, records or memberships for either owner.
 
-See the finite checks for [assertion writes](record-assertion-writes.md), [fact counts](record-fact-counts.md) and [node detail](record-node-detail.md). This trial covers one synthetic company and its provider. It does not exercise PostgreSQL history listing, subscriber delivery, concurrent writers or recovery of committed assertions after restart.
+Use a [separate transaction](../../tests/postgres/assertion_ingest/capacity.blood) to reach the outgoing limit. Start with one edge, refuse 500 more and confirm rollback. Retry with the same key and 499 edges. Check the count, replay and newest-first page against the source.
+
+See the finite checks for [assertion history](record-assertion-history.md), [assertion writes](record-assertion-writes.md), [fact counts](record-fact-counts.md) and [node detail](record-node-detail.md). This trial covers one synthetic company and its provider. Subscriber delivery, concurrent writers and recovery of committed assertions after restart remain outside this trial.

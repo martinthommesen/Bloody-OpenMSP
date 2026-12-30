@@ -1,6 +1,6 @@
 # Verify site inventory after a record transfer
 
-A [ListAssets](../reference/assets.md#listassets) page needs the total visible to its caller before pagination. For the named-site [PostgreSQL comparison](../adr/0006-record-storage.md), use a fresh disposable database with [`record-qualification/7`](../../adapters/database/postgres/records.blood). Keep previous fixtures intact and import the verified synthetic v25 source again. The [schema](../../adapters/database/postgres/schema.sql) keeps asset memberships and their counts immutable. Only [node assertion counts](record-fact-counts.md) can change after import.
+A [ListAssets](../reference/assets.md#listassets) page needs the total visible to its caller before pagination. For the named-site [PostgreSQL comparison](../adr/0006-record-storage.md), use a fresh disposable database with the [current record format](../adr/0006-record-storage.md). Keep previous fixtures intact and import the verified synthetic v25 source again. The [schema](../../adapters/database/postgres/schema.sql) keeps asset memberships and their counts immutable. Only [assertion counts](record-fact-counts.md) can change after import.
 
 ## Check both audiences
 

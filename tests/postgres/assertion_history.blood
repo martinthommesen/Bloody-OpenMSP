@@ -1,0 +1,133 @@
+namespace openmsp
+
+// Stand in for the database with the ordinals verified at full readback.
+priv fn history_trial_members(data: Partition,groups: Map<str,Vec<u64>>,key: str) -> Vec<Doc> fails { Fault } {
+    let .Some(ordinals) = groups.get_view(detail_selection("assertion",key)) else { return [] }
+    let _ = node_detail_length(.Some(ordinals.len()))?
+    let all = data.rows.values_view()
+    let rows: Vec<Doc> = []
+    for i in 0..ordinals.len() {
+        let ordinal = ordinals[i]
+        if ordinal >= all.len() { fail conflict("missing assertion member") }
+        rows.push(all[ordinal].clone())
+    }
+    rows
+}
+
+priv fn selected_assertion_read(source: Tx,q: Doc) -> Doc fails { Fault } {
+    let tenant = record_command_scope(source.who,.ListNodeAssertions,q)?
+    if tenant != source.tenant { fail denied() }
+    let t = Tx { tenant,op:.ListNodeAssertions,who:source.who.clone(),now:source.now,
+        secret:source.secret.clone(),directory:source.directory.clone() }
+    t.data.archived = JournalPrefix { count:source.seq(),first:source.data.first_hash(),head:source.head() }
+    if t.who.role == .ProviderOperator && assigned_period(t.directory,t.tenant,t.who.actor,t.now)? is .Some(period) {
+        copy_asset_trial_row(mut t,source,"operator_assignment",period.assignment_id)
+    }
+    let plan = authorize_command(t,q)?
+    let id = q.require("subject_uri")?
+    copy_asset_trial_row(mut t,source,"alias",id)
+    let subject = canonical(t,id)
+    let groups = expected_record_members(t.tenant,source.data)?
+    let nodes = history_trial_members(source.data,groups,record_assertion_key(subject,false))?
+    let edges = history_trial_members(source.data,groups,record_assertion_key(subject,true))?
+    stage_assertion_history(mut t.data,subject,nodes,edges)?
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let answer = try execute_authorized(mut t,q,move plan)
+    if before != std.json.encode(t.data) || directory != std.json.encode(t.directory) {
+        fail conflict("assertion read changed selected records")
+    }
+    answer?
+}
+
+priv fn checked_assertion_read(t: Tx,q: Doc) -> Result<Doc,Fault> fails { Fault } {
+    let input = q.clone()
+    let answer = try selected_assertion_read(t,q)
+    let read = ServiceRead { who:t.who.clone(),op:.ListNodeAssertions,input,answer }
+    let full = service_readback(t,read)?
+    if q.ordered() != read.input.ordered() || !same_service_answer(read,full) {
+        fail conflict("selected history differs from the complete company")
+    }
+    full
+}
+
+test "assertion history checks current assignment, company and consistency before subject and page" {
+    let t = trial_tx()
+    let terms = assignment_terms(t.now)
+    let _ = assign_operator(mut t,terms)?
+    record_incident_context(mut t,[evidence_node("rack","RESOURCE")])?
+    t.who = assigned_responder()
+    let q = field("tenant_id","acme")
+    let invalid_subject = field("subject_uri",1u64)
+    invalid_subject.set("tenant_id","acme")
+    assert checked_assertion_read(t,invalid_subject)? is .Err(e) && e.status == 400
+    assert checked_assertion_read(t,q)? is .Err(e) && e.status == 400
+    q.set("subject_uri","   ")
+    assert checked_assertion_read(t,q)? is .Err(e) && e.status == 400
+    q.put("consistency",field("min_jetstream_seq",t.seq()+1))
+    assert checked_assertion_read(t,q)? is .Err(e) && e.status == 409
+    q.put("consistency",field("expected_store_epoch_id","another store"))
+    assert checked_assertion_read(t,q)? is .Err(e) && e.status == 409
+    q.put("consistency",field("min_jetstream_seq",t.seq()))
+    q.set("subject_uri"," rack ")
+    t.now += 3599
+    assert checked_assertion_read(t,q)? is .Ok(r) && r.items("assertions").len() == 1
+    t.now += 1
+    assert checked_assertion_read(t,q)? is .Err(e) && e.status == 403
+    t.who = Principal { tenant:"acme",role:.Operator,actor:"desk" }
+    assert checked_assertion_read(t,q)? is .Ok(r) && r.items("assertions").len() == 1
+    t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+    q.put("page",field("page_token","bad"))
+    assert checked_assertion_read(t,q)? is .Err(e) && e.status == 403
+}
+
+test "a malformed history member discards the read and permits a corrected retry" {
+    let t = trial_tx()
+    let node = evidence_node("rack","RESOURCE")
+    let edge = evidence_edge(node,"DEPENDS_ON",evidence_node("server","RESOURCE"))
+    record_incident_context(mut t,[node.clone(),edge.clone(),node,edge])?
+    let before = std.json.encode(t.data)
+    for flaw in ["other subject","wrong class","reversed nodes","reversed edges","same position","same id","past end","zero"] {
+        let nodes = t.select("assertion") { row => !row.has("predicate") }
+        let edges = t.select("assertion") { row => row.has("predicate") }
+        assert nodes.len() == 2 && edges.len() == 2
+        match flaw {
+            "other subject" => edges[1].set("subject_uri","other")
+            "wrong class" => nodes.push(edges.pop() ?? fail missing("edge"))
+            "reversed nodes" => nodes.reverse()
+            "reversed edges" => edges.reverse()
+            "same position" => edges[1].number("assertion_id",3)
+            "same id" => edges[1].set("id",nodes[0].text("id"))
+            "past end" => edges[1].number("assertion_id",t.seq()+1)
+            "zero" => nodes[0].number("assertion_id",0)
+            _ => fail invalid("unexpected history fault")
+        }
+        let scratch = Partition { archived:JournalPrefix { count:t.seq() } }
+        let result = try stage_assertion_history(mut scratch,"rack",nodes,edges)
+        assert result is .Err(e) && e.status == 409 && before == std.json.encode(t.data)
+    }
+    let .Ok(reply) = checked_assertion_read(t,field("subject_uri","rack"))? else { fail missing("history") }
+    let rows = reply.read<Vec<Doc>>("assertions")?
+    assert rows.len() == 4 && before == std.json.encode(t.data)
+    for i in 0..rows.len() { assert rows[i].read<u64>("assertion_id")? == 4-i }
+}
+
+test "interleaved observations keep newest-first order across a subject page" (seed: u64,mut tape: std.Tape) {
+    let t = trial_tx()
+    let subject = "~room/$seed"
+    let other = evidence_node("rack","RESOURCE")
+    let count = 2+tape.pick(10)
+    let batch: Vec<Doc> = []
+    for _ in 0..count {
+        let node = evidence_node(subject,"RESOURCE")
+        if tape.pick(2) == 0 { batch.push(node) } else { batch.push(evidence_edge(node,"DEPENDS_ON",other)) }
+    }
+    record_incident_context(mut t,batch)?
+    let q = field("subject_uri",subject)
+    let offset = tape.pick(count)
+    q.put("page",field("offset",offset))
+    let .Ok(reply) = checked_assertion_read(t,q)? else { fail missing("history") }
+    let rows = reply.read<Vec<Doc>>("assertions")?
+    assert rows.len() == count-offset && reply.child("page").read<u64>("total_count")? == count
+    for i in 0..rows.len() { assert rows[i].read<u64>("assertion_id")? == count-offset-i }
+}

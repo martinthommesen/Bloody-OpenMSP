@@ -64,7 +64,8 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Published inventory](verification/record-inventory-detail.md) | Resolve one service or resource and check its current layer under the list permission. |
 | [Topology detail](verification/record-node-detail.md) | Resolve one SID, its aliases and its current facts. |
 | [Observation batches](verification/record-assertion-writes.md) | Authorize the source, resolve aliases and verify journal entries and replies. |
-| [Node fact counts](verification/record-fact-counts.md) | Advance ordered subject histories without changing unrelated selections. |
+| [Assertion history](verification/record-assertion-history.md) | Check node and outgoing observations in the original journal order before reversing and paging. |
+| [Assertion counts](verification/record-fact-counts.md) | Advance ordered subject histories without changing unrelated selections. |
 | [Observation trial](verification/record-assertion-ingest.md) | Compare projections, retries and rollback after a late refusal. |
 | [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
 | [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
