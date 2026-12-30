@@ -28,16 +28,17 @@ test "only an edge stream in the binding's own zone can accept an edge principal
     assert (try record_command_scope(t.who,.IngestAssertions,q)) is .Err(e) && e.status == 403
 }
 
-priv struct AssertionWriteFixture { priv source: Tx, priv binding: str }
+priv struct AssertionWriteFixture { priv source: Tx, priv binding: str, priv zoned: str }
 
 priv fn assertion_write_fixture() -> AssertionWriteFixture fails { Fault } {
     let t = trial_tx()
     let binding = assertion_connector(mut t,false)?
+    let zoned = assertion_connector(mut t,true)?
     let aliases = parse(r#"{"aliases":[{"alias_uri":"~s/π","canonical_sid_uri":"sid:service"},{"alias_uri":"unit","canonical_sid_uri":"sid:device"}]}"#)?
     let _ = commit_test(mut t,.UpsertEntityAliases,aliases)?
     let _ = commit_test(mut t,.RegisterHubSubscription,alarm_subscription())?
     t.op = .IngestAssertions
-    AssertionWriteFixture { source:t,binding }
+    AssertionWriteFixture { source:t,binding,zoned }
 }
 
 priv fn assertion_write_input(sample: AssertionWriteFixture,aliases: bool,connector: bool) -> Doc {
@@ -76,6 +77,56 @@ priv fn projected_assertions(mut t: Tx,source: Tx,q: Doc) -> Doc fails { Fault }
     let reply = execute_authorized(mut t,q,move plan)?
     let _ = check_assertion_effects(t,batch.count,reply)?
     reply
+}
+
+test "a fresh edge chunk checks the zone and chunk number before selecting the connector" {
+    let sample = assertion_write_fixture()?
+    let source = sample.source.clone()
+    source.op = .StreamEdgeAssertions
+    source.who = Principal { tenant:"acme",actor:"west",role:.Edge }
+    let q = assertion_write_input(sample,true,true)
+    let before = std.json.encode(source.data)
+    for fault in ["zone","omitted","quoted","unbound","plane","stale","role","tenant"] {
+        let input = q.clone()
+        let t = work_detail_snapshot(source,source.who)
+        t.op = source.op
+        input.set("connector_binding_id",sample.zoned)
+        input.number("chunk_index",0)
+        input.toggle("assertions",false)
+        match fault {
+            "zone" => {
+                input.set("zone","east")
+                input.remove("chunk_index")
+            }
+            "omitted" => input.remove("chunk_index")
+            "quoted" => {
+                input.set("chunk_index","0")
+                input.remove("connector_binding_id")
+            }
+            "unbound" => input.remove("connector_binding_id")
+            "plane" => input.set("connector_binding_id",sample.binding)
+            "stale" => input.number("connector_binding_version",2)
+            "role" => t.who.role = .Admin
+            _ => input.set("tenant_id","west")
+        }
+        let full = source.clone()
+        full.who = t.who.clone()
+        let expected = try commit_test(mut full,source.op,input)
+        let projected = try projected_assertions(mut t,source,input)
+        let status = if fault is "omitted" | "quoted" { 400u64 } else if fault == "stale" { 409u64 } else { 403u64 }
+        assert expected is .Err(e) && e.status == status
+        assert projected is .Err(a) && expected is .Err(b) && std.json.encode(a) == std.json.encode(b)
+        assert t.all("binding").len() == (if fault is "plane" | "stale" { 1u64 } else { 0u64 })
+        assert t.all("alias").is_empty() && t.data.receipts.is_empty() && t.data.journal.is_empty()
+        assert std.json.encode(full.data) == before && std.json.encode(source.data) == before
+    }
+    q.set("connector_binding_id",sample.zoned)
+    q.number("chunk_index",std.u64.MAX)
+    let t = work_detail_snapshot(source,source.who)
+    t.op = source.op
+    let reply = projected_assertions(mut t,source,q)?
+    assert reply.read<u64>("last_acked_chunk_index")? == std.u64.MAX && reply.read<u64>("total_accepted")? == 3
+    assert t.all("binding").len() == 1 && t.all("alias").len() == 2 && t.data.journal.len() == 3
 }
 
 test "an invalid source wins over a malformed batch and a corrected worker can retry" {
