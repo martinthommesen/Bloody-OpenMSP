@@ -1,0 +1,130 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CompanyListModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CompanyListInput { Empty, All, First, Token, Offset, PastEnd, Extra, BadToken, ExtraBadToken }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CompanyListCase {
+    priv op: Operation
+    priv input: CompanyListInput = .All
+}
+
+// Derive the wire reply from the inserted rows, independently of page_range
+// and the mapping that chooses the collection in the handler.
+priv fn company_list_matches(s: CompanyListCase) -> bool {
+    let (family,key) = match s.op {
+        .ListConnectorBindings => ("binding","bindings")
+        .ListPartyRoles => ("role","party_roles")
+        .ListSlaPolicies => ("sla_policy","sla_policies")
+        .ListBusinessCalendars => ("calendar","calendars")
+        .ListAgreementParties => ("agreement_party","parties")
+        .ListTenantBlueprintOverrides => ("override","overrides")
+        _ => return false
+    }
+    let t = trial_tx()
+    t.op = s.op
+    if s.op == .ListAgreementParties { t.who = Principal { actor:"owner",role:.Owner,tenant:"*" } }
+    let rows: Vec<Doc> = []
+    for id in ["z","a","m"] {
+        put_row(mut t.data,"other",id,field("id",id))
+        if s.input == .Empty { continue }
+        let row = field("id",id)
+        row.set("tenant_id",t.tenant)
+        row.number("version",1)
+        if family == "override" {
+            row.set("blueprint_key",id)
+            row.number("compatible_major_version",1)
+        }
+        put_row(mut t.data,family,id,row)
+        rows.push(row)
+    }
+    let q = field("tenant_id",t.tenant)
+    if s.input is .Extra | .ExtraBadToken { q.set("extra","ignored") }
+    let window = field("page_size",1u64)
+    let meta = field("total_count",rows.len())
+    let selected: Vec<Doc> = match s.input {
+        .First => { meta.set("next_page_token","1"); rows.slice(0,1) }
+        .Token => {
+            window.set("page_token","1")
+            window.number("offset",99)
+            meta.set("next_page_token","2")
+            rows.slice(1,2)
+        }
+        .Offset => { window.number("offset",2); rows.slice(2,3) }
+        .PastEnd => { window.number("offset",std.u64.MAX); rows.slice(3,3) }
+        .BadToken | .ExtraBadToken => { window.set("page_token","oops"); [] }
+        .Empty | .All | .Extra => rows
+    }
+    if !(s.input is .Empty | .All | .Extra) { q.put("page",window) }
+    let expected = field(key,selected)
+    expected.put("page",meta)
+    expected.put("consistency",current_position(t))
+    let data = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let input = q.ordered()
+    let answer = try execute(mut t,q)
+    if data != std.json.encode(t.data) || directory != std.json.encode(t.directory) || input != q.ordered() { return false }
+    if s.op == .ListAgreementParties && q.has("extra") {
+        return answer is .Err(e) && e.status == 400 && e.code == "invalid_argument" && e.message == "unexpected field extra"
+    }
+    if s.input is .BadToken | .ExtraBadToken {
+        return answer is .Err(e) && e.status == 400 && e.code == "invalid_argument" && e.message == "invalid page token"
+    }
+    answer is .Ok(reply) && reply.ordered() == expected.ordered()
+}
+
+impl verify.Named<CompanyListInput> for CompanyListModel {
+    fn action_name(_m: Self,a: CompanyListInput) -> str { std.text.show(a) }
+}
+
+impl verify.Model<CompanyListCase,CompanyListInput> for CompanyListModel {
+    fn init(_m: Self,mut out: Vec<CompanyListCase>) {
+        for op in [Operation.ListConnectorBindings,.ListPartyRoles,.ListSlaPolicies,.ListBusinessCalendars,
+                .ListAgreementParties,.ListTenantBlueprintOverrides] {
+            out.push(CompanyListCase { op })
+        }
+    }
+    fn actions(_m: Self,_s: CompanyListCase,mut out: Vec<CompanyListInput>) {
+        for input in CompanyListInput.values() { out.push(input) }
+    }
+    fn step(_m: Self,s: CompanyListCase,a: CompanyListInput) -> Option<CompanyListCase> {
+        .Some(CompanyListCase { op:s.op,input:a })
+    }
+    fn check(_m: Self,s: CompanyListCase,mut errors: Vec<verify.FailureId>) {
+        if !company_list_matches(s) { errors.push(verify.FailureId.invariant(s.op.wire(),.Custom(std.text.show(s.input)))) }
+    }
+}
+
+test "model: company lists preserve insertion order, exact fields, controls and validation order" {
+    let spec = verify.spec<CompanyListModel,CompanyListCase,CompanyListInput>(CompanyListModel {})
+    let run = spec.try_explore(.{ name:"CompanyList",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 54 && run.space.generated_edges() == 486
+}
+
+test "a staff reader can resume a capped policy list after a rejected token" {
+    let t = trial_tx()
+    t.op = .UpsertSlaPolicy
+    for i in 1..=501 {
+        let _ = t.save("sla_policy","policy-$i",field("name","Policy $i"))
+    }
+    t.who.role = .Operator
+    let before = std.json.encode(t.data)
+    let initial = commit_test(mut t,.ListSlaPolicies,Doc {})?
+    assert initial.items("sla_policies").len() == 100 && initial.child("page").text("next_page_token") == "100"
+    let first = commit_test(mut t,.ListSlaPolicies,field("page",field("page_size",501u64)))?
+    assert first.items("sla_policies").len() == 500 && first.child("page").num("total_count") == 501
+    let token = first.child("page").require("next_page_token")?
+    assert token == "500"
+    assert refused_command(mut t,.ListSlaPolicies,field("page",field("page_token","invalid")),400)
+    let q = field("page",field("page_token",token))
+    let last = commit_test(mut t,.ListSlaPolicies,q)?
+    let policies = last.read<Vec<Doc>>("sla_policies")?
+    assert policies.len() == 1 && policies[0].text("id") == "policy-501"
+    assert last.child("page").num("total_count") == 501 && !last.child("page").has("next_page_token")
+    assert commit_test(mut t,.ListSlaPolicies,q)?.ordered() == last.ordered()
+    assert before == std.json.encode(t.data)
+}
