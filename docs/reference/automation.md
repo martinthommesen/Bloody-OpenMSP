@@ -132,6 +132,8 @@ The original control-plane worker may submit one delayed `service.changeProfile`
 
 The response contains `action.id`, `action.status` and `action.version`. The action stays in `REVIEW`. An identical submission at the same resulting revision returns the same acknowledgement. Changing the input or submitting after a newer action revision fails.
 
+For this command and [RecordDelayedEdgeReceipt](#recorddelayededgereceipt), a stop can advance an unreported dispatch by one revision before the delayed write. An otherwise matching dispatch at the immediately preceding revision still returns 409. Its code is now `action_stopped` instead of `aborted`. The stop stands and the refused write adds no evidence. Other stale revisions retain their conflict behavior. Inspect the current action before reporting against a later review revision.
+
 ## ReconcileAgentAction
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
