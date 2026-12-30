@@ -18,7 +18,12 @@ Every actor must remain available. A suspended account cannot read, write or rec
 
 ### Submit a decision
 
-Send an object containing `site_id`, a new `idempotency_key` and the documented `input`. Owners and assigned provider operators must also specify `tenant_id`. Use the acting principal's `scope_token` on a new proposal. For later edits, replace it with `decision_id`, `expected_version` and the acting principal's `review_token`. The following example shows the outer shape of a review. Substitute the current site, ID, version, key and token.
+Owners and assigned provider operators must specify `tenant_id` on reads and writes. Each write takes `site_id`, a fresh `idempotency_key` and the command's `input` object. Read the current values as the person who will submit the request.
+
+- To start a decision, use the `scope_token` from [ListServiceDecisionScopes](#listservicedecisionscopes).
+- To edit a decision, call [GetServiceDecision](#getservicedecision). Copy `decision.id` into `decision_id`, `decision.version` into `expected_version` and `decision.review_token` into `review_token`.
+
+The following example shows a customer challenging a period review. Substitute the current site, ID, version, key and token.
 
 ```json
 {
@@ -44,7 +49,9 @@ Each action accepts a typed `input` of at most 32 KiB in canonical form. Ordinar
 
 Read · Access `operations` · Scope `tenant` · Retry `read_only`
 
-Provider staff supply `site_id`. Optional filters are `service_id` and `kind`. Each paged `scopes` entry has a `scope_token` and a `scope` with the acceptance, service graph, activation, order, subscription, effective term, applicable customer clause, quantity and price. For `kind` set to `OUTCOME`, `outcome_work` gives eligible incident choices. Up to 512 combinations are supported per site. No active signed delivery, purchased line or supported customer duty means there is no eligible selection.
+Provider staff supply `site_id` and can narrow the list to one delivery with `service_id`. Each paged `scopes` entry has a `scope_token` and a `scope` with the acceptance, service graph, activation, order, subscription, effective term, applicable customer clause, quantity and price. A scope requires an active signed delivery, a purchased line and a supported customer duty. The server checks the limit of 512 purchase and duty combinations before paging. Starting a decision checks the whole site.
+
+Set the optional `kind` to `OUTCOME` to include `outcome_work` on each entry. The same scopes appear even when no incident is eligible. Choose an incident from the selected scope's list before [proposing an outcome](decision-outcome.md#proposeserviceoutcome).
 
 ## ListServiceDecisions
 

@@ -4,11 +4,11 @@
 
 Start with one accepted purchase item and its signed customer duty in `ListServiceDecisionScopes`. A provider owner, operator or currently assigned provider operator can prepare the offer. The customer needs `VIEW` and `SUBSCRIPTIONS` to read it. The customer view, including the company administrator's view, omits the supplier, evidence sources, internal reasons, costs and margin. After approval, the customer sees `CUSTOMER_APPROVED` while the provider reviews, plans and verifies the supplier result.
 
-All writes need a fresh `idempotency_key`, `site_id` and an `input` object. Use the selected `scope_token` for creation. For each subsequent write use `decision_id`, `expected_version` and your own `review_token` from `GetServiceDecision`. Retry the exact request after a lost reply. Reopen the decision after a conflict. `ListServiceDecisionHistory` retains the original offer, assessment, reviews and corrections.
+Use the [shared request fields and tenant selector](decision-core.md#submit-a-decision). Create the offer with the selected `scope_token`. For each subsequent write use your own `review_token` from `GetServiceDecision`. Retry the exact request after a lost reply. Reopen the decision after a conflict. `ListServiceDecisionHistory` retains the original offer, assessment, reviews and corrections.
 
 In the workspace, select the purchased service and open a renewal. Enter the permitted supplier snapshot or select **Propose renewal without a supplier snapshot**. A customer reviewer approves or declines the offer. If the snapshot is missing, the operator can record a hold. Replace the offer when the snapshot arrives and obtain a new customer vote before planning. **Replace offer without a supplier snapshot** also requires a new vote and keeps planning blocked.
 
-Return to the provider view to assess an option and enter the exact quantity shown. A different provider actor can verify a recorded result. The response comparison is available independently of approval.
+Return to the provider view to assess an option and enter the exact quantity shown. Complete planning and record the supplier response before the approval deadline. Another operator can verify the result at or after the effective date. The response comparison is available independently of approval.
 
 This is an offline review. No command in this workflow edits a subscription, cancels an account, sends a supplier instruction, posts a charge or releases payment.
 
@@ -70,7 +70,7 @@ A customer reviewer with `VIEW`, `SUBSCRIPTIONS` and `APPROVE` sends `decision` 
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-After customer approval send `option`, `reason` and `evidence_reference`. Use an opaque reference of at most 160 characters beginning with a letter or digit. Letters, digits, periods, slashes, underscores and hyphens are accepted. The same reference format applies to reported and observed evidence.
+After customer approval send `option`, `reason` and `evidence_reference`. Use an opaque reference of 1–160 ASCII characters. Start with a letter or digit. The remaining characters can be letters, digits, periods, slashes, underscores or hyphens. The same format applies to reported and observed evidence.
 
 | Option | Eligibility |
 | --- | --- |
@@ -91,13 +91,15 @@ Send the reviewed `option`, its exact forecast `quantity` and a `reason`. The se
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-Record one synthetic `result` of `ACKNOWLEDGED`, `REFUSED` or `UNCERTAIN` with a separate `evidence_reference` and positive `source_version`. An eligible acknowledgement becomes `RECEIPT_RECORDED`. Any other result, including a late report or changed scope, becomes `RECONCILE`. All three consume the plan. Never retry with a new receipt after a timeout.
+Record one synthetic `result` of `ACKNOWLEDGED`, `REFUSED` or `UNCERTAIN` with a separate `evidence_reference` and positive `source_version`. All three consume the plan. Never retry with a new receipt after a timeout.
+
+An eligible acknowledgement becomes `RECEIPT_RECORDED`. All other results, including a response after the scope changed, become `RECONCILE`. Eligibility ends at `approve_before`, even if `notice_by` is later. In the example, a receipt recorded at 08:10 UTC is already late. Record it for reconciliation. Later verification cannot make that receipt eligible.
 
 ## VerifySupplierRenewal
 
 Write · Access `operations` · Scope `tenant` · Retry `require_key`
 
-A different provider actor records a permitted independent reread. Supply `permitted`, `evidence_reference`, `source_version` and `observed_at`. Omit `state` when unknown and omit `first_charge` until a finalized charge exists. For the example above, use the following input after the effective date.
+Choose a provider staff member who neither recorded the receipt nor voted on the customer offer. Supply `permitted: true`, a separate `evidence_reference`, a positive `source_version` and `observed_at`. If the effective state is unknown, omit both `state` and `first_charge`. You can report `state` alone. Include `first_charge` only with the observed state and a finalized charge. For the example above, use the following input at or after the effective date.
 
 ```json
 {
@@ -110,7 +112,9 @@ A different provider actor records a permitted independent reread. Supply `permi
 }
 ```
 
-Effective state and the first finalized full-month charge are compared separately. Only current permitted evidence observed at or after the effective date and receipt can establish a match. An uncertain response can be resolved by matching both observations. A refusal or ineligible original action stays in reconciliation. Later checks require a higher observation version and cannot move the observation date backward. A correction can return a previously verified decision to review.
+The server compares effective state and the first finalized full-month charge separately. To establish a match, observe the result at or after both `effective_at` and the receipt time. Submit the observation before its age reaches `fresh_for_secs`. The scope and authority must still be current.
+
+Matching both observations can resolve an uncertain response. A refusal or ineligible original action stays in reconciliation. Later checks require a higher observation version and cannot move the observation date backward. A correction can return a previously verified decision to review.
 
 Use a distinct receipt and statement line reference for each commitment. When a supplier statement covers two commitments, qualify each line separately, for example `statement/50/line-1` and `statement/50/line-2`. A line that yields a match or mismatch belongs to that renewal. Raise its version to correct the amount, even after a gap in observations. An early or stale observation remains in history as `UNKNOWN` and leaves the actual first statement line open.
 

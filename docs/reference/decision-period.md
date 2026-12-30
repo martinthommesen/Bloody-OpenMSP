@@ -73,7 +73,9 @@ After period end, the provider records its permitted source's summary. Use the s
 
 Use half-open intervals on the agreed grid. Each list can contain up to 128 intervals. The server rejects overlap, including any claim that a missing interval was unavailable. A quiet report has no losses. An exact-minute report needs complete coverage. Partial sample reports need the agreed minimum and identified gaps accounting for every missing sample. Only a permitted, separately evidenced maintenance interval inside the reported loss can be considered for exclusion. A reference retains its purpose across corrections. Changing a maintenance window requires a higher notice revision, even if a later report omitted the notice.
 
-A report observed before completion or received beyond the agreed delay stays stale. A delayed correction cannot overwrite the original revision. A new report clears the previous selection and vote, leaves an open repair in place and voids a pending customer credit proposal. An authorization or receipt needs separate reconciliation.
+For a `CLEAR` report, set `observed_at` between `ends_at` and the current second, inclusive. An observation made during the period or a report received more than `fresh_for_secs` after period end counts as stale. Arrival exactly at that limit is on time. Later reads preserve the original assessment.
+
+A corrected report preserves the original revision, clears the previous calculation choice and customer review, leaves an open repair in place and voids a pending customer credit proposal. An authorization or receipt needs separate reconciliation.
 
 ## SubmitPeriodWitness
 
@@ -87,7 +89,9 @@ Missing sources, stale or noisy reports, denominator mismatch, inadequate covera
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
 
-An independent customer signatory responds with `AGREE`, `CHALLENGE` or `UNAVAILABLE` and the dated reference. Agreement requires matching evidence. Use a challenge for a disputed maintenance window or coverage claim. If a signed period remains unanswered at `challenge_by`, [Tick](workspace.md#tick) assigns one escalation to the named reviewer. A later reply remains possible and carries a late marker. Silence grants no permission.
+The customer signatory must be someone other than the proposer, the named resolver or the provider report's author. Send `AGREE`, `CHALLENGE` or `UNAVAILABLE` and the dated reference. Agreement requires matching evidence. Use a challenge for a disputed maintenance window or coverage claim.
+
+At or after `challenge_by`, [Tick](workspace.md#tick) assigns the named reviewer once if the signed period is still unanswered. A reply at or after that instant sets `details.late_review` to `true` even if the worker has yet to run. Silence grants no permission.
 
 ## ResolveServicePeriod
 

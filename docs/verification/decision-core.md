@@ -11,7 +11,9 @@ blood test tests/state/decisions --engine native
 blood run .agents/skills/check.blood
 ```
 
-The [fixture](../../tests/decisions/integrated/fixture.blood) uses the ordinary approval, handover, subscription and agreement commands. The [server test](../../tests/decisions/integrated/server.blood) puts all five reviews in the same encrypted store. It exercises the workspace as two customers, submits a signed challenge, retries the confirmation and rejects a stale form. It checks the RPC list, sync snapshot, deltas, versioned download, two worker cycles, reopened data and journal. The timer assigns a reviewer to the other site without approving its silent period.
+The [fixture](../../tests/decisions/integrated/fixture.blood) uses the ordinary approval, handover, subscription and agreement commands. The [server test](../../tests/decisions/integrated/server.blood) puts all five reviews in the same encrypted store. It reads the supplier receipt reference as the provider and checks that the customer cannot see it in the workspace, RPC list, renewal detail, sync snapshot, deltas or versioned download.
+
+The test exercises the workspace as two customers, submits a signed challenge, retries the confirmation and rejects a stale form. It checks two worker cycles, reopened data and the journal. The timer assigns a reviewer to the other site without approving its silent period.
 
 The [replacement handover](../../tests/decisions/integrated/onboarding.blood) starts with the approved lead decision. Withdraw the customer handover and try every proposal with its earlier scope. The original takeover remains readable. A new lead vote, independent customer acceptance and delivery activation are all necessary before fresh choices return.
 
