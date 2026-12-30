@@ -1,0 +1,136 @@
+namespace openmsp
+
+priv struct RoleDetailModel {
+    priv source: Tx
+    priv manual: str
+    priv managed: str
+    priv revoked: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleReader { Admin, Owner, Operator, Client, OtherCompany }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleReference { Manual, Managed, Revoked, Padded, Empty, Unknown }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RoleContext { Current, Suspended, Ahead, WrongEpoch, BadMinimum }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RoleDetailCase {
+    priv reader: RoleReader = .Admin
+    priv key: RoleReference = .Manual
+    priv context: RoleContext = .Current
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RoleDetailStep { Reader(RoleReader), Key(RoleReference), Context(RoleContext) }
+
+priv fn role_detail_status(s: RoleDetailCase) -> u64 {
+    if !(s.reader is .Admin | .Owner) || s.context == .Suspended { return 403 }
+    if s.context is .Ahead | .WrongEpoch { return 409 }
+    if s.context == .BadMinimum { return 400 }
+    match s.key {
+        .Manual | .Managed => 200
+        .Empty => 403
+        .Revoked | .Padded | .Unknown => 404
+    }
+}
+
+priv fn role_detail_agrees(m: RoleDetailModel,s: RoleDetailCase) -> bool fails { Fault } {
+    let full = m.source.clone()
+    full.op = .ListPartyRoles
+    match s.reader {
+        .Admin => {}
+        .Owner => full.who = Principal { role:.Owner,actor:"owner",tenant:"*" }
+        .Operator => full.who.role = .Operator
+        .Client => full.who.role = .Client
+        .OtherCompany => full.who.tenant = "west"
+    }
+    let id = match s.key {
+        .Manual => m.manual.clone()
+        .Managed => m.managed.clone()
+        .Revoked => m.revoked.clone()
+        .Padded => " ${m.manual}"
+        .Empty => ""
+        .Unknown => "unknown"
+    }
+    let lookup = DetailLookup { source:.Roles,id }
+    let q = published_detail_input(.Roles,full.tenant)
+    match s.context {
+        .Current => {}
+        .Suspended => full.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        .Ahead => q.put("consistency",field("min_jetstream_seq",full.seq()+1))
+        .WrongEpoch => q.put("consistency",field("expected_store_epoch_id","other"))
+        .BadMinimum => q.put("consistency",field("min_jetstream_seq","bad"))
+    }
+    let t = work_detail_snapshot(full,full.who)
+    t.op = full.op
+    let input = q.ordered()
+    let expected = try full_published_detail(full,q,lookup)
+    let actual = try selected_published_detail(mut t,full.data,q,lookup)
+    if q.ordered() != input || !same_alarm_partition(t.directory,full.directory,true) ||
+        t.seq() != full.seq() || t.head() != full.head() || !t.data.journal.is_empty() ||
+        !t.data.receipts.is_empty() { return false }
+    let status = role_detail_status(s)
+    if status != 200 {
+        return t.data.rows.is_empty() && expected is .Err(a) && actual is .Err(b) &&
+            a.status == status && std.json.encode(a) == std.json.encode(b)
+    }
+    let saved = full.get("role",lookup.id)?
+    t.data.rows.len() == 1 && expected is .Ok(a) && actual is .Ok(b) &&
+        a.ordered() == saved.ordered() && b.ordered() == saved.ordered()
+}
+
+impl verify.Named<RoleDetailStep> for RoleDetailModel {
+    fn action_name(_m: Self,a: RoleDetailStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RoleDetailCase,RoleDetailStep> for RoleDetailModel {
+    fn init(_m: Self,mut out: Vec<RoleDetailCase>) { out.push(RoleDetailCase {}) }
+    fn actions(_m: Self,_s: RoleDetailCase,mut out: Vec<RoleDetailStep>) {
+        for reader in RoleReader.values() { out.push(.Reader(reader)) }
+        for key in RoleReference.values() { out.push(.Key(key)) }
+        for context in RoleContext.values() { out.push(.Context(context)) }
+    }
+    fn step(_m: Self,s: RoleDetailCase,a: RoleDetailStep) -> Option<RoleDetailCase> {
+        let next = s
+        match a {
+            .Reader(reader) => next.reader = reader
+            .Key(key) => next.key = key
+            .Context(context) => next.context = context
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RoleDetailCase,mut errors: Vec<verify.FailureId>) {
+        if !(role_detail_agrees(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RoleDetail",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: a published role selects one exact grant after access and consistency checks" {
+    let t = trial_tx()
+    let actor = commit_test(mut t,.ProvisionUser,field("userName","Jo"))?.require("id")?
+    let grant = field("engaged_subject_id",actor)
+    grant.set("spicedb_relation","viewer")
+    grant.set("role_name","Staff")
+    let manual = commit_test(mut t,.UpsertPartyRole,grant)?.require("party_role_id")?
+    grant.remove("role_name")
+    assert commit_test(mut t,.UpsertPartyRole,grant)?.require("party_role_id")? == manual
+    assert t.get("role",manual)?.read<u64>("version")? == 2
+    grant.set("spicedb_relation","editor")
+    let revoked = commit_test(mut t,.UpsertPartyRole,grant)?.require("party_role_id")?
+    let _ = commit_test(mut t,.RevokePartyRole,field("party_role_id",revoked))?
+    let team = field("displayName","Reviewers")
+    team.put<Vec<Doc>>("members",[field("value",actor)])
+    let group = commit_test(mut t,.ProvisionGroup,team)?.require("id")?
+    let _ = commit_test(mut t,.UpsertScimGroupRoleMapping,viewer_mapping(group))?
+    let managed = t.find("role","scim_group_id",group)?.require("id")?
+    assert manual != managed && !t.data.has("role",revoked)
+    let model = RoleDetailModel { source:t,manual,managed,revoked }
+    let spec = verify.spec<RoleDetailModel,RoleDetailCase,RoleDetailStep>(model)
+    let run = spec.try_explore(.{ name:"RoleDetail",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 150 && run.space.generated_edges() == 2400
+}
