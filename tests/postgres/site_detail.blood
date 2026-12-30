@@ -116,3 +116,108 @@ priv fn check_contract_failures(mut db: openmsp.postgres.Session,sale: Doc,befor
     site_detail_failure(mut db,manager,.GetSubscription,query,conflict("record does not match its address"))?
     assert alert_trial_contents(mut db,STORE_TEST_KEY)? == added
 }
+
+priv fn checked_site_selection(source: Tx,op: Operation,input: Doc,expected: Vec<str>)
+    -> Result<Doc,Fault> needs { std.test.Asserts } fails { Fault } {
+    let q = scoped_input(source,op,input)
+    let original = q.clone()
+    let t = work_detail_snapshot(source,source.who)
+    t.op = op
+    let kind: RecordSiteDetail = if op == .GetSite { .Site } else { .Contract }
+    let reads: Vec<str> = []
+    let answer = try projected_site_detail(mut t,source,kind,q,mut reads)
+    let read = ServiceRead { who:t.who.clone(),op,input:original,answer }
+    let full = service_readback(source,read)?
+    assert reads == expected && same_service_answer(read,full) && q.ordered() == read.input.ordered()
+    assert t.seq() == source.seq() && t.head() == source.head() && same_alarm_partition(t.directory,source.directory,true)
+    assert t.data.journal.is_empty() && t.data.receipts.is_empty()
+    full
+}
+
+test "site reads visit each live issuer once and still check later grants after finding view access" {
+    let source = trial_tx()
+    let site = site_fixture(mut source,"","north")?
+    let grant = site_permission(source,"issuer","site_id",site,["VIEW","ADMINISTER","SUBSCRIPTIONS","SUPPORT","BILLING"])
+    let issuer = scoped_call(mut source,"GrantSiteAccess",grant)?.child("grant").require("id")?
+    source.who = site_principal("issuer")
+    for right in ["BILLING","SUBSCRIPTIONS","SUPPORT"] {
+        let child = site_permission(source,"buyer","site_id",site,["VIEW",right.clone()])
+        child.set("parent_grant_id",issuer)
+        if right == "BILLING" { child.set("ends_at",stamp(source.now+1)) }
+        else { child.set("starts_at",stamp(source.now+1)) }
+        let _ = scoped_call(mut source,"GrantSiteAccess",child)?
+    }
+    source.now += 1
+    source.who = site_principal("buyer")
+    let key = encode_parts(["buyer","requester"])
+    let expected: Vec<str> = ["site/$site","grants/$key","site_grant/$issuer"]
+    let query = field("site_id",site)
+    let view = checked_site_selection(source,.GetSite,query,expected)?
+    let .Ok(reply) = view else { fail conflict("expected a site at the grant boundary") }
+    assert reply.child("site").strings("rights") == ["VIEW","SUBSCRIPTIONS","SUPPORT"]
+    let bad = query.clone()
+    bad.set("at","invalid")
+    let malformed = checked_site_selection(source,.GetSubscription,bad,expected)?
+    assert malformed is .Err(e) && e.message == "expected an RFC 3339 timestamp"
+    let missing_id = checked_site_selection(source,.GetSubscription,query,expected)?
+    assert missing_id is .Err(e) && e.message == "missing or invalid subscription_id"
+    source.who.role = .Client
+    let other = encode_parts(["buyer","client"])
+    let hidden = checked_site_selection(source,.GetSubscription,bad,["site/$site","grants/$other"])?
+    assert hidden is .Err(e) && e.status == 403
+    source.who.role = .Requester
+
+    // Damage two additional grants. The later issuer must not hide the
+    // invalid right, even though the first live children already give VIEW.
+    let damaged = site_permission(source,"buyer","site_id",site,["VIEW","UNKNOWN"])
+    damaged.set("tenant_id","acme")
+    damaged.set("id","bad")
+    put_row(mut source.data,"site_grant","bad",damaged)
+    let later = damaged.clone()
+    later.set("id","later")
+    later.set("parent_grant_id","absent")
+    later.put<Vec<str>>("rights",["VIEW"])
+    put_row(mut source.data,"site_grant","later",later)
+    let invalid_right = checked_site_selection(source,.GetSite,query,expected)?
+    assert invalid_right is .Err(e) && e.message == "invalid rights"
+    damaged.set("revoked_at",stamp(source.now))
+    put_row(mut source.data,"site_grant","bad",damaged)
+    expected.push("site_grant/absent")
+    let absent = checked_site_selection(source,.GetSite,query,expected)?
+    assert absent is .Err(e) && e.status == 404 && e.message == "site_grant not found"
+}
+
+test "a selected contract preserves its latest equal-second term and excludes its end instant" {
+    let source = finance_tx()
+    let site = site_fixture(mut source,"","east")?
+    let plan = configured_plan(mut source,"maintenance","USD",2800)?
+    let start = source.now+30
+    let end = start+86400
+    let order = subscription_order(site,plan,1,start,"agreed")
+    order.set("ends_at",stamp(end))
+    let sale = sold_contract(mut source,order)?
+    let update = contract_edit(sale,"CHANGE",start)
+    update.number("quantity",3)
+    let revised = revised_contract(mut source,update)?
+    let id = revised.require("id")?
+    let expected: Vec<str> = ["site/$site","commercial_subscription/$id"]
+    let q = contract_query(revised)
+    for at in [start-1,start,end-1,end] {
+        q.set("at",stamp(at))
+        let result = checked_site_selection(source,.GetSubscription,q,expected)?
+        let .Ok(reply) = result else { fail conflict("expected subscription history") }
+        let row = reply.read<Doc>("subscription")?
+        let status = if at < start { "PENDING" } else if at < end { "ACTIVE" } else { "EXPIRED" }
+        assert row.text("status") == status && row.read<u64>("version")? == 2
+        assert row.read<u64>("term_index")? == (if at < start { 0u64 } else { 1u64 })
+        assert row.read<u64>("quantity")? == (if at < start { 1u64 } else { 3u64 })
+    }
+    let damaged = source.get("commercial_subscription",id)?
+    damaged.put<Vec<ContractTerm>>("terms",[])
+    put_row(mut source.data,"commercial_subscription",id,damaged)
+    let failure = checked_site_selection(source,.GetSubscription,q,expected)?
+    assert failure is .Err(e) && e.status == 409 && e.message == "Missing subscription history."
+    q.set("subscription_id","absent")
+    let absent = checked_site_selection(source,.GetSubscription,q,["site/$site","commercial_subscription/absent"])?
+    assert absent is .Err(e) && e.status == 403
+}
