@@ -119,13 +119,14 @@ After [setting up Blood](../README.md#build), run the focused native tests and [
 ```sh
 blood check --all-errors
 blood lint
-blood test tests/knowledge tests/state/knowledge tests/workspace/article.blood tests/workspace/runbooks.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
+blood test tests/knowledge tests/state/knowledge tests/workspace/article.blood tests/workspace/knowledge_filter.blood tests/workspace/runbooks.blood tests/analysis/preview.blood tests/state/workspace.blood tests/state/catalog_choices.blood --engine native
 ```
 
-The models call the production commands, require exhaustive `Proved` verdicts and assert exact counts for their finite inputs.
+Require exhaustive `Proved` verdicts and the exact counts below. The workspace filter model substitutes a query reader to inspect the commands. The [HTTP tests](../tests/workspace/knowledge_filter.blood) check real list and search results for a requester. The [incident test](../tests/analysis/preview.blood) checks that a narrower search can succeed after an oversized one fails.
 
 | Model | Finite scope and invariant | States | Edges |
 | --- | --- | ---: | ---: |
+| [ArticleFilterModel](../tests/state/knowledge/filter.blood) | Eight type inputs × four visits. List and search submit the chosen type. Stale pages and appearance changes keep the selection. Invalid input and denied reads fail. See the [workspace proof limits](verification/workspace.md#send-files-and-browse-records). | 32 | 128 |
 | [ArticleBoundary](../tests/state/knowledge/access.blood) | Four reader roles × ten origin, identity and audience cases. List, detail, search and intent agree. | 40 | 480 |
 | [ArticlePublication](../tests/state/knowledge/publication.blood) | Seven review cases × two source audiences × retry. An edit preserves omitted visibility. Only the owner can publish a current, reviewed copy. The tenant records the source revision and the provider records the shared copy. Each journal names the publisher once. | 28 | 252 |
 | [Withdrawal](../tests/state/knowledge/withdrawal.blood) | Seventeen command and record conditions × two source states. Withdrawal requires a reviewed provider copy and a visible reason. Only a fresh promotion can publish another copy. | 34 | 612 |
