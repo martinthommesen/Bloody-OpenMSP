@@ -1,0 +1,71 @@
+namespace openmsp
+
+priv fn claimed_record_action(s: Server,planner: Principal,dispatcher: Principal) -> (Doc,Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let execution = worker_execution(s)?
+    let edit = field("work_item_id","INC-1")
+    edit.number("expected_version",1)
+    edit.set("visibility","MSP_INTERNAL")
+    let work = test_owner(s,.UpdateWorkItem,edit)?.child("work_item")
+    let binding = parse(r#"{"name":"Queue","connector_type":"cloud.kubernetes","execution_plane":"CONTROL_PLANE","action_scope":{"tools":["k8s.scaleDeployment"],"target_uris":["sid:queue"]}}"#)?
+    let destination = test_owner(s,.RegisterConnectorBinding,binding)?.child("binding").require("id")?
+    let proposal = field("agent_execution_id",execution)
+    proposal.put("mcp_tool_name",AgentTool.ScaleDeployment)
+    proposal.set("connector_binding_id",destination)
+    proposal.set("idempotency_key","plan-scale")
+    proposal.put("tool_input",ActionInput { target_uris:["sid:queue"],expected_revision:"r5",parameters:field("replicas",5u64) })
+    let first = run_command(s.path,s.secret,planner,.EvaluateAgentAction,proposal)?
+    let reviewer = Principal { tenant:"acme",actor:"reviewer",role:.Admin }
+    let vote = field("approval_request_id",first.require("approval_request_id")?)
+    vote.number("expected_version",1)
+    vote.set("expected_payload_digest",first.require("payload_digest")?)
+    vote.toggle("approved",true)
+    vote.set("decision_reason","Confirmed staging scope")
+    let _ = run_command(s.path,s.secret,reviewer,.DecideApprovalRequest,vote)?
+    let claim = first.only("agent_action_id")
+    claim.put<Vec<ToolDestination>>("bindings",[ToolDestination { id:destination.clone(),version:1 }])
+    let grant = run_command(s.path,s.secret,dispatcher,.ClaimAgentAction,claim)?
+    let saved = order_storage(s)?.get("action",first.require("agent_action_id")?)?
+    assert grant.flag("has_action") && grant.child("action").text("id") == saved.require("id")?
+    assert saved.text("agent_execution_id") == execution && saved.text("work_item_id") == work.require("id")?
+    assert work.text("visibility") == "MSP_INTERNAL" && saved.text("connector_binding_id") == destination
+    assert saved.text("status") == "LEASED" && saved.num("leased_until") == wall_seconds()+60
+    assert saved.text("proposed_by") == planner.actor && saved.text("worker") == dispatcher.actor
+    assert saved.has("current_payload_json") && saved.has("lease_hash") && saved.child("policy").has("authorized_blast_radius")
+    (saved,grant.read<Doc>("consistency")?)
+}
+
+priv fn action_detail_trial(s: Server) -> (str,Vec<ReviewDetailRead>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let planner = Principal { tenant:"acme",actor:"planner",role:.Worker }
+    let dispatcher = Principal { tenant:"acme",actor:"dispatcher",role:.Worker }
+    let (saved,position) = claimed_record_action(s,planner,dispatcher)?
+    let before = inspect_store(s.path,s.secret,"")?
+    let q = field("agent_action_id",saved.require("id")?)
+    q.set("idempotency_key","lost-reply")
+    let worker = saved.only("id agent_execution_id status version mcp_tool_name execution_plane payload_digest expires_at approval_request_id connector_binding_id connector_binding_version leased_until")
+    worker.put("policy",field("outcome",PolicyOutcome.RequireHumanApproval))
+    let expected = setting_reply("action",worker,position)
+    let other = Principal { tenant:"acme",actor:"other",role:.Worker }
+    let op = Operation.GetAgentAction
+    let reads: Vec<ReviewDetailRead> = [
+        review_detail_read(s,planner,op,q,.Ok(expected.clone())),
+        review_detail_read(s,dispatcher,op,q,.Ok(expected)),
+        review_detail_read(s,other,op,q,.Err(missing("action")))
+    ]
+    assert inspect_store(s.path,s.secret,"")? == before
+    (before.snapshot_id.clone(),reads)
+}
+
+test "a worker recovers the status of a claimed private action without recovering its grant" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/action/local.db")?
+        let (_,reads) = action_detail_trial(s)?
+        assert reads.len() == 3
+        for read in reads {
+            let call = read.call
+            assert record_command_scope(call.who,call.op,call.input)? == "acme"
+        }
+    }
+}
