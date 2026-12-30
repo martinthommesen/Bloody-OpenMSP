@@ -32,7 +32,7 @@ SELECT 1 / (EXISTS (
 -- that same singleton also conflicts with a concurrent import.
 SELECT 1 / (
     NOT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())
-    AND (SELECT attached AND isolated FROM work.record_layout) IS TRUE
+    AND (SELECT attached AND isolated AND record_format = 'record-qualification/12' FROM work.record_layout) IS TRUE
     -- The view checks the work schema. Keep the database-wide exclusion too.
     AND NOT EXISTS (
         SELECT FROM pg_class c

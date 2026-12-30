@@ -18,7 +18,7 @@ SELECT 1 / (EXISTS (
       AND NOT row_security_active('work.members'::regclass)
       AND NOT row_security_active('work.source_snapshot'::regclass)
       AND NOT row_security_active('work.transfer_progress'::regclass)
-      AND (SELECT attached AND isolated FROM work.record_layout)
+      AND (SELECT attached AND isolated AND record_format = 'record-qualification/12' FROM work.record_layout)
       AND NOT EXISTS (SELECT FROM pg_stat_activity
                       WHERE datname = current_database() AND pid <> pg_backend_pid())
 ))::int AS private_owner;
