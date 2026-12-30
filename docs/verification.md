@@ -70,7 +70,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Site inventory](verification/record-asset-page.md) | Check page boundaries and which assets and fields each audience can see. |
 | [Inventory selections](verification/record-asset-selection.md) | Verify both counts for every site and reconcile asset IDs in order. |
 | [Site inventory trial](verification/record-asset-trial.md) | Compare a named site across the two stores and confirm the reads leave both unchanged. |
-| [Published work and alarms](verification/record-published-detail.md) | Check the saved work item or alarm selected by a typed detail request. |
+| [Published work, alarms and roles](verification/record-published-detail.md) | Check the saved work item, alarm or party role selected by a typed detail request. |
 | [Published inventory](verification/record-inventory-detail.md) | Resolve one service or resource and check its current layer under the list permission. |
 | [Topology detail](verification/record-node-detail.md) | Resolve one SID, its aliases and its current facts. |
 | [Observation batches](verification/record-assertion-writes.md) | Authorize the source, resolve aliases and verify journal entries and replies. |
