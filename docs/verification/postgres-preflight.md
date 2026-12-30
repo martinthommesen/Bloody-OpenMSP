@@ -32,3 +32,19 @@ blood test adapters/database/postgres/client --engine native
 ```
 
 Require a nonempty exhaustive `Proved` verdict for `PostgresPreflight`. Twelve session replies, ten login replies and two transaction modes give 240 states and 5,520 transitions. The model checks that both modes retain serializable isolation, only the requested mode adds read-only access and only exact session and login rows pass. Linux tests also check missing sockets, an ambient PostgreSQL variable and fixed failure output. The model excludes OS account discovery, native execution, server behavior, durability and concurrency.
+
+## Exercise a real peer
+
+Use only a disposable Linux cluster prepared as [above](#prepare-the-connection). For this test the same unprivileged OS account must run PostgreSQL and Blood. The administrator of the synthetic cluster maps that account to the restricted `openmsp` login. Use a new private socket directory and leave all `PG*` environment variables unset. The [Linux job](../../.github/workflows/blood.yml) shows the complete setup and teardown.
+
+From the checkout root, replace the socket directory with your fixture's path.
+
+```sh
+OPENMSP_TEST_PEER_SOCKET=/run/qualification OPENMSP_TEST_PEER_USER="$(id -un)" \
+  BLOOD_NO_VERDICT_CACHE=1 timeout 10m blood test adapters/database/postgres/client/peer_tests.blood \
+  --engine native --show-output
+```
+
+Require two passing tests, no skips or refusals and a line beginning `PostgreSQL peer fixture passed with libpq` followed by the loaded library version. The [native test](../../adapters/database/postgres/client/peer_tests.blood) checks a real read-only commit, refuses the wrong client and server identities, rejects a mismatched query result and opens a new session after rollback. CI also checks two commits and one rollback in the disposable server log, checks for remaining sessions, runs the separate executable and stops the server.
+
+With both settings absent, the offline tests still check invalid selections. They give no evidence of a live session. Supplying only one setting fails. Require an exhaustive `Proved` result for `PeerSelection` with 16 states and 256 transitions. Each setting can be absent, empty, invalid or valid. Only a valid pair can enable the fixture. This model excludes the host environment, database calls and process cleanup.

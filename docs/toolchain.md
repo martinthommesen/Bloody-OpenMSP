@@ -19,7 +19,7 @@ pg_config --version &&
   export LIBRARY_PATH="$pq_lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 ```
 
-Stop if a check fails or `pg_config` reports a different major version from the selected development files. Repeat these checks in each new build shell.
+Stop if a check fails or `pg_config` reports a different major version from the selected development files. Repeat these checks in each new build shell. A system can have several client libraries with the same name. `pg_config --version` alone cannot identify the one the loader selects. Run `blood test adapters/database/postgres/client/startup_tests.blood --engine native` to check the loaded version. For a private test installation, set both `LIBRARY_PATH` and `LD_LIBRARY_PATH` to the trusted directory containing the matching development and runtime libraries.
 
 After building, check startup from the checkout root with `env -i ./openmsp methods --json >/dev/null`. The [store exercise](../.agents/skills/guide-setup/try_store.blood) and [native staging](deployment/native.md) run children with an explicit environment. Setting `LD_LIBRARY_PATH` in the parent alone leaves those children without the override. If the loader reports a missing `libpq.so.5`, install the matching runtime in its search path and repeat the check.
 
