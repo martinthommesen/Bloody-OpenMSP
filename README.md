@@ -2,11 +2,9 @@
 
 OpenMSP is a service management workspace for providers and enterprise teams. Request help, triage incidents, route approvals and verify changes from the same local Blood application. The [greenfield decision](docs/adr/0002-greenfield.md) describes its direction as a modern alternative to ServiceNow. This project is experimental. Use synthetic data.
 
-Start with the [product guide](PRODUCT.md) and [company overview](docs/overview.md). Use the [runtime guide](docs/runtime.md) to choose a process, [company metrics](docs/operations-metrics.md) to observe service health, [glossary](GLOSSARY.md) to distinguish the main records and [architecture guide](docs/architecture.md) to follow a transaction. Read [AGENTS.md](AGENTS.md) before changing or reviewing the repository.
-
-[Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
-
-[Make your first contribution](CONTRIBUTING.md) to follow a change from a new worktree through its Blood checks and review.
+- **Explore the product.** Start with the [product guide](PRODUCT.md), [company overview](docs/overview.md) and [glossary](GLOSSARY.md). [Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
+- **Run a workspace.** [Choose a process](docs/runtime.md), [identify what to back up or reconnect](docs/dependencies.md) and [monitor a company](docs/operations-metrics.md).
+- **Make a change.** Read [AGENTS.md](AGENTS.md) before changing or reviewing the repository. [Follow a transaction](docs/architecture.md) and [make your first contribution](CONTRIBUTING.md) from a new worktree through Blood checks and review.
 
 ## Build
 
