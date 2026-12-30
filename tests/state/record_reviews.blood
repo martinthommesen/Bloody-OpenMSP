@@ -1,0 +1,224 @@
+namespace openmsp
+
+priv struct LinkedReviewModel { priv source: Tx }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReviewWork { Visible, Internal, Detached }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ReviewScenario {
+    Support, Pending, MissingLink, MissingAction, Divergent, ActionExpired, Expired, Decided,
+    NoFilter, Id, Display, Padded, OtherId, OtherDisplay, Unknown, Numeric
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ReviewCase {
+    priv scenario: ReviewScenario = .Pending
+    priv link: ReviewWork = .Visible
+    priv client: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ReviewStep { Select(ReviewScenario), Link(ReviewWork), Client }
+
+priv fn projected_review(mut t: Tx,source: Partition,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    let subject = review_subject(t.op)?
+    let family = subject.family()
+    let id = subject.id(q)?
+    reads.push("$family/$id")
+    if source.has(family,id) {
+        put_row(mut t.data,family,id,source.get(family,id)?)
+    }
+    if review_ticket(t,subject,id) is .Some(work) {
+        reads.push("work_item/$work")
+        if source.has("work_item",work) { put_row(mut t.data,"work_item",work,source.get("work_item",work)?) }
+        match review_evidence(t,subject,id,q)? {
+            .Preview(action) => {
+                reads.push("action/$action")
+                if source.has("action",action) { put_row(mut t.data,"action",action,source.get("action",action)?) }
+            }
+            .Reference(key) => {
+                reads.push("reference/$key")
+                projected_ticket(mut t,source,key)?
+            }
+            .Complete => {}
+        }
+    }
+    execute_authorized(mut t,q,move plan)?
+}
+
+priv fn linked_review_source() -> Tx fails { Fault } {
+    let t = agent_fixture()?
+    let _ = submitted_action(mut t)?
+    let _ = invoke(mut t,.CreateWorkItem,r#"{"kind":"TROUBLE_TICKET","title":"Other issue","visibility":"TENANT_INTERNAL"}"#)?
+    t
+}
+
+priv fn review_case_agrees(source: Tx,s: ReviewCase) -> bool fails { Fault } {
+    let full = source.clone()
+    full.who.role = if s.client { .Client } else { .Operator }
+    let approval = full.all("approval")[0].clone()
+    let action = approval.require("agent_action_id")?
+    let work = approval.require("work_item_id")?
+    let ticket = full.get("work_item",work)?
+    let display = ticket.require("display_key")?
+    let other = work_by_ref(source,"INC-2")?.require("id")?
+    if s.link == .Detached {
+        let _ = full.data.rows.remove("work_item/$work")
+    } else {
+        ticket.set("visibility",if s.link == .Internal { "MSP_INTERNAL" } else { "TENANT_INTERNAL" })
+        put_row(mut full.data,"work_item",work,ticket)
+    }
+    let visible = s.link != .Detached && !(s.link == .Internal && s.client)
+    let detail = s.scenario is .Support | .Pending | .MissingLink | .MissingAction | .Divergent | .ActionExpired | .Expired | .Decided
+    let family = if detail { "approval" } else { "execution" }
+    let id = if detail { approval.require("id")? } else { approval.require("agent_execution_id")? }
+    let key = if detail { "approval_request_id" } else { "agent_execution_id" }
+    let q = field(key," $id ")
+    full.op = if detail { .GetApprovalRequest } else { .GetAgentExecution }
+    if detail { q.number("work_item_id",9) }
+    match s.scenario {
+        .Support => approval.set("subject_kind","JIT")
+        .Pending | .NoFilter => {}
+        .MissingLink => approval.remove("agent_action_id")
+        .MissingAction => { let _ = full.data.rows.remove("action/$action") }
+        .Divergent | .ActionExpired => {
+            let row = full.get("action",action)?
+            if s.scenario == .Divergent { row.set("payload_digest","changed") }
+            else { row.set("expires_at",stamp(full.now)) }
+            put_row(mut full.data,"action",action,row)
+        }
+        .Expired => full.now = approval.time("expires_at")?
+        .Decided => approval.set("status","APPROVED")
+        .Id => q.set("work_item_id",work)
+        .Display => q.set("work_item_id",display)
+        .Padded => q.set("work_item_id"," $display ")
+        .OtherId => q.set("work_item_id",other)
+        .OtherDisplay => q.set("work_item_id","INC-2")
+        .Unknown => q.set("work_item_id","INC-830")
+        .Numeric => q.number("work_item_id",42)
+    }
+    if detail { put_row(mut full.data,"approval",id,approval) }
+    let expected_reads = ["$family/$id","work_item/$work"]
+    if visible {
+        match s.scenario {
+            .Pending | .MissingAction | .Divergent | .ActionExpired => expected_reads.push("action/$action")
+            .Id => expected_reads.push("reference/$work")
+            .Display | .Padded => expected_reads.push("reference/$display")
+            .OtherId => expected_reads.push("reference/$other")
+            .OtherDisplay => expected_reads.push("reference/INC-2")
+            .Unknown => expected_reads.push("reference/INC-830")
+            .Numeric | .Support | .MissingLink | .Expired | .Decided | .NoFilter => {}
+        }
+    }
+    let status = if !visible || s.scenario == .Unknown { 404u64 } else if s.scenario is .OtherId | .OtherDisplay { 403u64 }
+        else if s.scenario == .Numeric { 400u64 } else { 200u64 }
+    let input = q.ordered()
+    let before = full.data.clone()
+    let partial = work_detail_snapshot(full,full.who)
+    partial.op = full.op
+    let reads: Vec<str> = []
+    let expected = try execute(mut full,q)
+    let actual = try projected_review(mut partial,before,q,mut reads)
+    if reads != expected_reads || input != q.ordered() || partial.seq() != full.seq() ||
+        !same_alarm_partition(full.data,before,true) || !same_alarm_partition(full.directory,source.directory,true) ||
+        !same_alarm_partition(partial.directory,source.directory,true) || !partial.data.journal.is_empty() ||
+        !partial.data.receipts.is_empty() { return false }
+    if status != 200 {
+        return expected is .Err(a) && actual is .Err(b) && a.status == status && std.json.encode(a) == std.json.encode(b)
+    }
+    let .Ok(a) = expected else { return false }
+    let .Ok(b) = actual else { return false }
+    let row = b.child(family)
+    if a.ordered() != b.ordered() || row.text("id") != id { return false }
+    if detail {
+        let blocked = s.scenario is .MissingLink | .MissingAction | .Divergent | .ActionExpired
+        if row.flag("preview_blocked") != blocked { return false }
+        if s.scenario == .Expired && row.text("status") != "EXPIRED" { return false }
+    }
+    true
+}
+
+impl verify.Named<ReviewStep> for LinkedReviewModel {
+    fn action_name(_m: Self,a: ReviewStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<ReviewCase,ReviewStep> for LinkedReviewModel {
+    fn init(_m: Self,mut out: Vec<ReviewCase>) { out.push(ReviewCase {}) }
+    fn actions(_m: Self,_s: ReviewCase,mut out: Vec<ReviewStep>) {
+        for scenario in ReviewScenario.values() { out.push(.Select(scenario)) }
+        for link in ReviewWork.values() { out.push(.Link(link)) }
+        out.push(.Client)
+    }
+    fn step(_m: Self,s: ReviewCase,a: ReviewStep) -> Option<ReviewCase> {
+        let next = s
+        match a {
+            .Select(scenario) => next.scenario = scenario
+            .Link(link) => next.link = link
+            .Client => next.client = !s.client
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: ReviewCase,mut errors: Vec<verify.FailureId>) {
+        if !(review_case_agrees(m.source,s) ?? false) {
+            errors.push(verify.FailureId.invariant("LinkedReview",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: linked review reads mask hidden work before selecting a proposal or a filter" {
+    let model = LinkedReviewModel { source:linked_review_source()? }
+    let spec = verify.spec<LinkedReviewModel,ReviewCase,ReviewStep>(model)
+    let run = spec.try_explore(.{ name:"LinkedReview",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 96 && run.space.generated_edges() == 1920
+}
+
+@derive(Copy,std.Enum)
+priv enum ReviewRejection { OtherCompany, Requester, Suspended, Ahead, Missing, WrongType }
+
+test "rejected review reads never look up a subject before current authority and consistency" {
+    let source = linked_review_source()?
+    let stale = field("consistency",field("min_jetstream_seq",source.seq()+1))
+    let request = field("approval_request_id","approval")
+    request.set("agent_execution_id","execution")
+    for op in [Operation.GetApprovalRequest,.GetAgentExecution] {
+        for input in ReviewRejection.values() {
+            let full = source.clone()
+            full.op = op
+            full.who.role = .Operator
+            let q = request.clone()
+            let status = 403u64
+            match input {
+                .OtherCompany => q.set("tenant_id","west")
+                .Requester => full.who.role = .Requester
+                .Suspended => { full.directory.rows.insert("tenant/acme",field("status","SUSPENDED")) }
+                .Ahead => {
+                    q = stale.clone()
+                    status = 409
+                }
+                .Missing => {
+                    q = Doc {}
+                    status = 400
+                }
+                .WrongType => {
+                    q = field("approval_request_id",false)
+                    q.number("agent_execution_id",1)
+                    status = 400
+                }
+            }
+            let t = work_detail_snapshot(full,full.who)
+            t.op = op
+            let reads: Vec<str> = []
+            let .Err(expected) = try execute(mut full,q) else { fail conflict("unexpected linked review") }
+            let actual = try projected_review(mut t,source.data,q,mut reads)
+            assert expected.status == status
+            assert actual is .Err(e) && std.json.encode(e) == std.json.encode(expected)
+            assert reads.is_empty() && t.data.rows.is_empty() && t.data.journal.is_empty() && t.data.receipts.is_empty()
+            assert same_alarm_partition(source.data,full.data,true) && same_alarm_partition(t.directory,full.directory,true)
+        }
+    }
+    assert (try review_subject(.DecideApprovalRequest)) is .Err(e) && e.status == 400
+}
