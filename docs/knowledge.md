@@ -4,7 +4,9 @@ The workspace, local CLI and RPC gateway read the same articles. Search looks fo
 
 ## Try a search
 
-[Build the CLI and start a private local database](../README.md#try-a-private-local-database) with the example tenant `acme`. Use synthetic inputs and a new store. The CLI runs as the owner. A signed-in user can search in **Knowledge**.
+[Build the CLI and start a private local database](../README.md#try-a-private-local-database) with the example tenant `acme`. Use synthetic inputs and a new store. The CLI runs as the owner. In the signed-in workspace, open **Knowledge**. Choose a **Type** and select **Search**. Leave the search box empty to browse that type 25 articles at a time. Enter words to rank up to 50 matches. Choose **All types** to remove the filter.
+
+If an incident has too many articles to rank, follow **Browse knowledge** and select a narrower type. You can still browse if the matching articles exceed the [search budget](#tune-the-ranking). The filter only narrows what you can already read.
 
 ```sh
 ./openmsp call UpsertKnowledgeEntry '{"tenant_id":"acme","entry_kind":"runbook","visibility":"PUBLIC_REQUESTER","title":"Namespace setup","body_markdown":"Check the Kubernetes namespace before granting access.","idempotency_key":"publish-1"}'
