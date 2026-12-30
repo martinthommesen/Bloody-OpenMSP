@@ -1,0 +1,144 @@
+namespace openmsp
+
+// A frozen selection is always one existing alarm. The caller supplies
+// the authenticated principal separately on preparation and on every read.
+priv struct CheckedAlarmRequest {
+    priv tenant_id: str
+    priv alarm_id: str
+    priv min_jetstream_seq: u64 = 0
+    priv expected_store_epoch_id: Option<str> = .None
+}
+
+@derive(Eq,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CheckedAlarm {
+    priv comparison: StageComparison
+    priv token: str
+    priv binding: str
+}
+
+priv fn checked_alarm_input(who: Principal,request: CheckedAlarmRequest) -> Doc fails { Fault } {
+    let q = field("tenant_id",request.tenant_id)
+    if record_command_scope(who,.GetAlarm,q)? != request.tenant_id { fail invalid("tenant_id required") }
+    q.set("alarm_id",request.alarm_id)
+    let _ = q.require("alarm_id")?
+    let controls = field("min_jetstream_seq",request.min_jetstream_seq)
+    if request.expected_store_epoch_id is .Some(epoch) { controls.set("expected_store_epoch_id",epoch) }
+    q.put("consistency",controls)
+    q
+}
+
+priv fn check_frozen_reader(rows: Vec<Vec<str>>) fails { Fault } {
+    if rows.len() != 1 || rows[0] != ["4","4","4","4"] { fail conflict("expected a frozen record reader") }
+}
+
+priv fn start_checked_alarm(mut db: openmsp.postgres.Session)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    // Check effective table and column grants. Revoking a table UPDATE
+    // alone can leave the application able to rewrite a sealed record.
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT count(*)::text,(count(*) FILTER (WHERE c.relkind='r' AND c.relpersistence='p' AND pg_get_userbyid(c.relowner)<>current_user AND pg_get_userbyid(n.nspowner)<>current_user AND has_schema_privilege(n.oid,'USAGE') AND NOT has_schema_privilege(n.oid,'CREATE') AND has_table_privilege(c.oid,'SELECT')))::text,(count(*) FILTER (WHERE NOT has_any_column_privilege(c.oid,'INSERT,UPDATE,REFERENCES') AND NOT has_table_privilege(c.oid,'DELETE,TRUNCATE,TRIGGER,MAINTAIN')))::text,(count(*) FILTER (WHERE row_security_active(c.oid)=(c.relname IN ('records','members'))))::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='work' AND c.relname IN ('records','members','transfer_progress','source_snapshot')",
+        [],4,1)?
+    check_frozen_reader(rows)?
+}
+
+priv fn checked_alarm_binding(t: Tx,directory: RecordPosition,position: RecordPosition,
+    id: str,comparison: StageComparison,token: str) -> str fails { Fault } {
+    if directory.generation != 1 || position.generation != 1 || !t.data.has("alarm",id) {
+        fail conflict("expected the original frozen alarm")
+    }
+    // These maps contain only the selected authority facts and alarm.
+    // Include the full positions because a new receipt can leave both
+    // the journal and the selected alarm unchanged.
+    t.sign("frozen-alarm/1",encode_parts([RECORD_SCHEMA,token.clone(),std.json.encode(comparison),
+        std.json.encode(t.who),id.clone(),digest(std.json.encode(directory)),digest(std.json.encode(position)),
+        digest(std.json.encode(t.directory.rows)),digest(std.json.encode(t.data.rows))]))
+}
+
+priv fn check_alarm_pin(expected: CheckedAlarm) fails { Fault } {
+    let comparison = expected.comparison
+    if !digest_text(comparison.snapshot_id) || comparison.verified_scopes < 2 ||
+        comparison.verified_scopes > MAX_COMPARISON_SCOPES || !digest_text(comparison.transfer_fingerprint) ||
+        !digest_text(expected.token) || !digest_text(expected.binding) {
+        fail invalid("invalid frozen alarm evidence")
+    }
+}
+
+priv fn match_checked_alarm(expected: CheckedAlarm,binding: str) fails { Fault } {
+    if !std.crypto.ct_eq(expected.binding,binding) { fail conflict("frozen alarm evidence changed") }
+}
+
+priv fn project_checked_alarm(mut db: openmsp.postgres.Session,secret: str,who: Principal,q: Doc,
+    comparison: StageComparison,token: str)
+    -> (str,Doc) needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Clock } fails { Fault,openmsp.postgres.Error } {
+    let tenant = record_command_scope(who,.GetAlarm,q)?
+    // Verify the retained token against both completion and the exact
+    // sealed header. Leave the owner list on the database server.
+    let rows = openmsp.postgres.query(mut db,
+        c"SELECT h.token,p.ordinal::text,p.binding FROM work.source_snapshot h JOIN work.transfer_progress p ON p.token=h.token WHERE h.singleton AND p.ordinal=0 AND h.token=encode(sha256(convert_to(h.sealed,'UTF8')),'hex')",
+        [],3,1)?
+    check_transfer_progress(secret,.Some(token.clone()),0,"",rows)?
+    let record = authorize_record_command(mut db,secret,tenant,who,.GetAlarm,q)?
+    let RecordAuthority { t,directory,position,plan } = move record
+    load_zones(mut t,q,position.zone_names)?
+    let id = q.require("alarm_id")?
+    load_document(mut db,secret,tenant,mut t.data,"alarm",id)?
+    let binding = checked_alarm_binding(t,directory,position,id,comparison,token)?
+    (binding,execute_authorized(mut t,q,move plan)?)
+}
+
+priv fn confirm_checked_alarm(outcome: Result<(),openmsp.postgres.Error>) fails { Fault } {
+    if outcome is .Err(e) { fail record_problem(e) }
+}
+
+// Reconcile every source owner and select the requested facts in the
+// same read-only snapshot. Retain this evidence outside the database.
+priv fn prepare_checked_alarm(config: openmsp.postgres.Config,path: str,secret: str,snapshot_id: str,
+    who: Principal,request: CheckedAlarmRequest) -> CheckedAlarm
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let q = checked_alarm_input(who,request)?
+    let source = open_verified_source(path,secret,snapshot_id)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    defer close_record_session(move db)?
+    try {
+        start_checked_alarm(mut db)?
+        let (comparison,token) = compare_stage_source(mut db,mut source)?
+        let (binding,_) = project_checked_alarm(mut db,secret,who,q,comparison,token)?
+        let pin = CheckedAlarm { comparison,token,binding }
+        check_alarm_pin(pin)?
+        let outcome = try openmsp.postgres.commit(mut db)
+        confirm_checked_alarm(outcome)?
+        pin
+    } catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Conflict => fail record_problem(.Conflict)
+        openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+        openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+    }
+}
+
+// A fresh read has no source path and cannot stage or repair the target.
+priv fn read_checked_alarm(config: openmsp.postgres.Config,secret: str,who: Principal,
+    request: CheckedAlarmRequest,expected: CheckedAlarm) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock } fails { Fault } {
+    let q = checked_alarm_input(who,request)?
+    check_alarm_pin(expected)?
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    defer close_record_session(move db)?
+    try {
+        start_checked_alarm(mut db)?
+        let (binding,reply) = project_checked_alarm(mut db,secret,who,q,expected.comparison,expected.token)?
+        match_checked_alarm(expected,binding)?
+        let outcome = try openmsp.postgres.commit(mut db)
+        confirm_checked_alarm(outcome)?
+        reply
+    } catch {
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Conflict => fail record_problem(.Conflict)
+        openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+        openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+    }
+}
