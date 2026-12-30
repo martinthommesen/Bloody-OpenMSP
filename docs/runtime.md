@@ -14,6 +14,7 @@ Run `./openmsp --help` for the forms the executable recognizes. In the table, om
 | `methods [--json]` | Print exact names, one per line. Add `--json` for [access, scope, domain and retry metadata](commands.md). |
 | `generate-key` | Print 32 random bytes as 64 lowercase hex digits. Capture the output privately. Use a different value for each purpose. |
 | `verify-runtime` | [Check the installed runtime](deployment/verify-runtime.md) with a disposable encrypted store and the Oslo time zone. This leaves your selected store unopened. |
+| `verify-release --expect PIN` | [Check the staged Linux release](deployment/verify-release.md) against the approved SHA-256 of `SHA256SUMS`, then run the disposable runtime check. |
 | `demo [PORT]` | Start the [sample workspace](workspace.md) on loopback with no external accounts or database credentials. |
 | `init-store` | Create and check an encrypted provider directory at an unused filename. Run once for a [new installation](#select-a-database). |
 | `status` | [Check readiness](#check-readiness) and print the store format and a fingerprint of the resolved pathname. |
