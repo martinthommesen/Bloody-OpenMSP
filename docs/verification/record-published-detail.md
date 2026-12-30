@@ -14,7 +14,7 @@ An empty ID in a typed detail returns 403 after authorization and consistency ch
 
 ```sh
 blood test tests/postgres/published_detail.blood tests/state/record_published_detail.blood --engine native
-blood test tests/postgres/party_detail.blood tests/state/record_party_detail.blood --engine native
+blood test tests/postgres/party_detail.blood tests/state/record_party_detail.blood tests/tmf/party_detail.blood --engine native
 ```
 
 The [scenario](../../tests/postgres/published_detail.blood) opens a trouble ticket, problem, change and service order. It checks both key forms against each requested kind. Eight of the 32 combinations must succeed.
@@ -36,5 +36,7 @@ The [record handler](../../adapters/database/postgres/transactions.blood) pairs 
 Require exhaustive `Proved` for [RoleDetail](../../tests/state/record_party_detail.blood) over 150 states and 2,400 transitions. A company administrator, owner selecting that company, operator, client and another company's administrator each try six keys. Select a revised manual grant, a group grant, a revoked grant, a padded key, an empty key or an unknown key. Repeat each under current access, a suspended company, a future sequence, a wrong epoch or a malformed minimum. Each transition changes one choice or repeats it.
 
 Compare the selected row or complete fault with the local handler. An authorized hit must return just the saved row. Rejections must load no role. Check the input, directory, sequence and journal head and require no new entries or receipts. The model simulates a point lookup on one frozen snapshot. It excludes support leases, SQL, revocation in flight and HTTP rendering.
+
+Use the [HTTP test](../../tests/tmf/party_detail.blood) to check the local TMF669 response. The role name may be empty. Verify the public subject and role IDs, location and ETag. A matching conditional request must succeed with 304 only after checking access and finding the grant. A missing grant still returns 404 and a caller without access gets 403.
 
 The [database comparison](../../tests/postgres/party_detail.blood) shares the [provisional inventory transfer](record-inventory-detail.md) in both ordinary and timing controls. Require two exact grants, two misses and three denials. An operator, an administrator from another company and an empty typed ID all receive 403. Check the sealed records and transfer markers before closing the session. The timing samples exclude this comparison.
