@@ -98,7 +98,7 @@ Pass `external_idp_subject` and a unique `email`. Optional fields include `displ
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Send up to 128 `subject_pseudonym_ids`, a nonblank `lookup_by_email` or both. Each ID must occupy one line of 1–512 UTF-8 bytes without surrounding whitespace or control characters. Duplicate IDs count toward the limit. The primary email comparison ignores case and surrounding whitespace. An empty request returns no matches.
+Send up to 128 `subject_pseudonym_ids`, a primary email in `lookup_by_email` or both. Each ID must occupy one line of 1–512 UTF-8 bytes without surrounding whitespace or control characters. Duplicate IDs count toward the limit. The lookup trims surrounding ASCII whitespace and compares primary addresses in lowercase. A supplied email must be nonempty after trimming. An empty request returns no matches.
 
 [Subject resolution](../verification/subject-resolution.md) returns each matching profile once in directory order in `subjects`. Use [standard pagination](../reference.md#common-fields) with a default and maximum page size of 100. Treat profile versions and contact details as personal data.
 
