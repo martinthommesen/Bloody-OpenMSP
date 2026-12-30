@@ -1,0 +1,129 @@
+namespace pgcheck
+
+priv const STAGE_SAMPLE: str = "/tmp/.openmsp-stage.blood-tmp-4-1"
+
+priv fn stage_stat(inode: u64) -> std.sys.Stat {
+    std.sys.Stat { kind:.Dir,len:0,modified:.{ns:0},dev:3,inode,mode:0o700,nlink:2 }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TargetIssue {
+    Clean, RootMoved, DataMoved, OpenRoot, OpenData, NoIdentity, Missing, Linked,
+    Pid, Socket, Lock, Unreadable
+}
+
+priv layer TargetView(problem: TargetIssue): std.sys.Fs needs { std.sys.Fs } {
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if path == STAGE_SAMPLE {
+            let root = stage_stat(7)
+            if problem == .RootMoved { root.dev = 9 }
+            if problem == .OpenRoot { root.mode = 0o750 }
+            if problem == .NoIdentity { root.inode = 0 }
+            return root
+        }
+        if path == "$STAGE_SAMPLE/data" {
+            let data = stage_stat(8)
+            if problem == .Missing { fail std.sys.io(.NotFound,path) }
+            if problem == .Linked { data.kind = .Symlink }
+            if problem == .DataMoved { data.inode = 15 }
+            if problem == .OpenData { data.mode = 0o755 }
+            return data
+        }
+        if problem == .Unreadable { fail std.sys.io(.Denied,path) }
+        if (problem == .Pid && path == "$STAGE_SAMPLE/data/postmaster.pid") ||
+            (problem == .Socket && path == "$STAGE_SAMPLE/.s.PGSQL.57543") ||
+            (problem == .Lock && path == "$STAGE_SAMPLE/.s.PGSQL.57543.lock") {
+            let marker = stage_stat(9)
+            marker.kind = .File
+            return marker
+        }
+        fail std.sys.io(.NotFound,path)
+    }
+    ..
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StageAttempt { Success, FailedProbe, NotReady, UnconfirmedExit }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PreparedCase {
+    priv issue: TargetIssue = .Clean
+    priv attempt: StageAttempt = .Success
+}
+
+priv fn sample_result(attempt: StageAttempt) -> u8 needs { std.sys.Stdio,std.sys.Fs } {
+    let outcome = match attempt {
+        .Success | .UnconfirmedExit => PrepareOutcome.Verified
+        .NotReady => PrepareOutcome.NotReady
+        .FailedProbe => PrepareOutcome.Failed(.Grants)
+    }
+    release_target(STAGE_SAMPLE,check_fixture(),stage_stat(7),stage_stat(8),outcome,attempt != .UnconfirmedExit)
+}
+
+priv fn target_result(s: PreparedCase) -> bool {
+    provide { std.sim.SimDisk,std.sys.SimFs,std.sys.Stdio.Capture } {
+        let status = provide { TargetView(s.issue) } { sample_result(s.attempt) }
+        let out = std.sys.Stdio.Capture.stdout_text() ?? return false
+        if s.issue != .Clean || s.attempt != .Success { return status == 1 && out.is_empty() }
+        let notice = std.json.decode<StageNotice>(out) ?? return false
+        let .Some(data) = notice.data else { return false }
+        status == 0 && out == "${std.json.encode(notice)}\n" && notice.format == "openmsp-stage/1" &&
+            notice.state == .Stopped && notice.socket == STAGE_SAMPLE && notice.owner == "qa-user" &&
+            notice.postgres == "17.12" && notice.root.device == "3" && notice.root.inode == "7" &&
+            data.device == "3" && data.inode == "8"
+    }
+}
+
+@derive(Copy)
+priv struct TargetModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TargetChange { Directory(TargetIssue), Server(StageAttempt) }
+
+impl verify.Named<TargetChange> for TargetModel {
+    fn action_name(_m: Self,a: TargetChange) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PreparedCase,TargetChange> for TargetModel {
+    fn init(_m: Self,mut out: Vec<PreparedCase>) { out.push(PreparedCase {}) }
+    fn actions(_m: Self,_s: PreparedCase,mut out: Vec<TargetChange>) {
+        for issue in TargetIssue.values() { out.push(.Directory(issue)) }
+        for attempt in StageAttempt.values() { out.push(.Server(attempt)) }
+    }
+    fn step(_m: Self,s: PreparedCase,a: TargetChange) -> Option<PreparedCase> {
+        match a {
+            .Directory(issue) => .Some(PreparedCase { issue,attempt:s.attempt })
+            .Server(attempt) => .Some(PreparedCase { issue:s.issue,attempt })
+        }
+    }
+    fn check(_m: Self,s: PreparedCase,mut broken: Vec<verify.FailureId>) {
+        if !target_result(s) { broken.push(verify.FailureId.invariant("PreparedTarget",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: a stopped target requires good setup, confirmed exit and the same two private directories" {
+    let spec = verify.spec<TargetModel,PreparedCase,TargetChange>(TargetModel {})
+    let run = spec.try_explore(.{name:"PreparedTarget",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 48 && run.space.generated_edges() == 768
+}
+
+priv layer FailedNotice: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Invalid,"stdout") }
+    ..
+}
+
+test "reservation and completed target notices require a working output channel" {
+    provide { std.sim.SimDisk,std.sys.SimFs,std.sys.Stdio.Capture } {
+        let request = check_fixture()
+        assert stage_notice(STAGE_SAMPLE,request,stage_stat(7),.None)
+        let reservation = std.json.decode<StageNotice>(std.sys.Stdio.Capture.stdout_text()?)?
+        assert reservation.state == .Reserved && reservation.socket == STAGE_SAMPLE && reservation.data.is_none()
+        std.sys.Stdio.Capture.clear_stdout()
+        provide { TargetView(.Clean),FailedNotice } {
+            assert !stage_notice(STAGE_SAMPLE,request,stage_stat(7),.None)
+            assert sample_result(.Success) == 1
+        }
+        assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+    }
+}
