@@ -23,7 +23,7 @@ blood test tests/postgres/command_rollback.blood tests/state/record_command_roll
 
 A [published detail](../../application/details.blood) uses the matching list command and a separate typed selector. A selector can load one alarm with `ListAlarms`, one published kind of work with `ListWorkItems` or one [service or resource](record-inventory-detail.md) with `ListNodes`. Check current access and the requested work kind or layer. The result is the individual record. `ListWorkItems` and `ListNodes` without selectors remain outside the exercise.
 
-The private [`run_record_command` entry point](../../adapters/database/postgres/transactions.blood) uses a serializable transaction for each admitted command, including reads. The separate [read cycle](record-read-cycles.md) explicitly requests a read-only transaction. The [live comparison](postgres-runner.md#exercise-the-private-database) exercises the commands with a disposable database.
+The private [`run_record_command` entry point](../../adapters/database/postgres/transactions.blood) uses a serializable transaction for each admitted command, including reads. The separate [read cycle](record-read-cycles.md) explicitly requests a read-only transaction. Use a disposable database for the [alarm comparison](postgres-runner.md#exercise-the-private-database). Run the [ticket file comparison](record-files.md#install-once) separately on its own fresh cluster.
 
 ## Handle a failed command
 
