@@ -1,0 +1,175 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum DelayedOrderEffect { Pair, Duplicate, Rejected(u64) }
+
+// Exercise the ordinary handler with only the dispatch worker's two rows.
+// This is a test projection. The record adapter must still refuse the write.
+priv fn selected_order_report(mut t: Tx,source: Tx,q: Doc) -> Doc fails { Fault } {
+    let plan = authorize_command(t,q)?
+    let id = order_dispatch_id(t,q,"$ORDER_DISPATCH_PINS expected_version expected_order_version receipt")?
+    copy_asset_trial_row(mut t,source,"order_step",id)
+    let work = record_dispatch_work(t,id)?
+    copy_asset_trial_row(mut t,source,"work_item",work)
+    let before = t.data.clone()
+    let result = try execute_authorized(mut t,q,move plan)
+    if (result.is_err() || t.data.journal.is_empty()) && !same_alarm_partition(before,t.data,true) {
+        fail conflict("unchanged report modified selected records")
+    }
+    result?
+}
+
+priv fn delayed_pair_matches(source: Tx,t: Tx,q: Doc,reply: Doc) -> bool fails { Fault } {
+    let entries = t.data.journal
+    if entries.len() != 2 || source.seq() > std.u64.MAX-2 || t.data.rows.len() != 2 { return false }
+    let id = q.require("operation_id")?
+    let prior = load_step(source,id)?
+    let work = prior.work_item_id
+    let previous = source.head()
+    for i in 0..2 {
+        let (family,key) = if i == 0 { ("order_step",id.clone()) } else { ("work_item",work.clone()) }
+        let old = source.get(family,key)?
+        let row = t.get(family,key)?
+        let entry = entries[i]
+        let change = entry.change
+        let version = old.read<u64>("version")?
+        if change.deleted || change.collection != family || change.entity_id != key ||
+            change.actor != source.who.actor || change.operation != "RecordDelayedOrderReceipt" ||
+            change.occurred_at != source.now || !valid_journal_link(entry,source.tenant,source.seq()+i+1,previous) ||
+            !matches_recorded_change(source.tenant,change,row) || version == std.u64.MAX ||
+            row.read<u64>("version")? != version+1 || row.require("created_at")? != old.require("created_at")? ||
+            row.require("updated_at")? != stamp(source.now) { return false }
+        previous = entry.hash.clone()
+    }
+    let step = load_step(t,id)?
+    let late = step.delayed_receipt ?? return false
+    let pending = if prior.phase == .Sending { stamp(prior.deadline) } else { source.get("order_step",id)?.require("updated_at")? }
+    let initial = if prior.observed_at == 0 { "" } else { stamp(prior.observed_at) }
+    let order = t.get("work_item",work)?
+    let seal = reply.read<Doc>("audit_seal")?
+    step.phase == .Review && step.operation_id == id && step.work_item_id == work && step.lease_hash.is_empty() &&
+        digest_text(step.delayed_fingerprint) && late.receipt == q.read<ProviderReceipt>("receipt")? &&
+        late.received_at == stamp(source.now) && late.pending_since == pending &&
+        late.initial_receipt == prior.receipt && late.initial_observed_at == initial &&
+        order.read<WorkKind>("kind")? == .ServiceOrder && order.flag("order_needs_review") &&
+        order.require("display_key")? == source.get("work_item",work)?.require("display_key")? &&
+        order.require("active_operation_id")? == id && matching_line(order,step)?.item_state == .Review &&
+        seal.read<u64>("tenant_seq")? == source.seq()+2 && seal.text("entry_hash_sha256") == previous
+}
+
+// Overlay just the two revisions and ordered audit entries on the old owner.
+// An extra delivery, moved row, changed lock or saved reply breaks equality.
+priv fn order_effects_agree(source: Tx,q: Doc,after: Tx,actual: Result<Doc,Fault>,effect: DelayedOrderEffect)
+    -> bool fails { Fault } {
+    let t = work_detail_snapshot(source,source.who)
+    t.op = .RecordDelayedOrderReceipt
+    let input = q.clone()
+    let answer = try selected_order_report(mut t,source,q)
+    let call = ServiceRead { who:t.who.clone(),op:t.op,input,answer }
+    if !same_service_answer(call,actual) || call.input.ordered() != q.ordered() ||
+        !same_alarm_partition(source.directory,t.directory,true) || !same_alarm_partition(source.directory,after.directory,true) ||
+        !t.data.receipts.is_empty() || !t.data.receipt_pages.is_empty() || !t.changed_peers.is_empty() ||
+        !after.changed_peers.is_empty() { return false }
+    if effect is .Rejected(status) {
+        return actual is .Err(e) && e.status == status && t.data.journal.is_empty() &&
+            same_alarm_partition(source.data,after.data,true)
+    }
+    let .Ok(reply) = actual else { return false }
+    let id = q.require("operation_id")?
+    let fields = if effect == .Duplicate { 4u64 } else { 5u64 }
+    if reply.fields.len() != fields || reply.text("action") != "review" || reply.text("operation_id") != id ||
+        reply.text("order_work_item_id") != load_step(source,id)?.work_item_id ||
+        reply.child("consistency").ordered() != current_position(after).ordered() { return false }
+    if effect == .Duplicate {
+        return t.data.journal.is_empty() && !reply.has("audit_seal") && same_alarm_partition(source.data,after.data,true)
+    }
+    if !delayed_pair_matches(source,t,q,reply)? { return false }
+    let expected = source.data.clone()
+    for entry in t.data.journal {
+        let change = entry.change
+        let row = t.get(change.collection,change.entity_id)?
+        put_row(mut expected,change.collection,change.entity_id,row)
+        expected.journal.push(entry.clone())
+    }
+    same_alarm_partition(expected,after.data,true)
+}
+
+priv fn saved_order_effect(s: Server,mut before: Tx,q: Doc,effect: DelayedOrderEffect)
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    before.now = wall_seconds()
+    let result = try run_command(s.path,s.secret,before.who,before.op,q)
+    let pin = inspect_store(s.path,s.secret,"")?
+    let after = acme_source_tx(s,pin,before.who,before.op)?
+    assert order_effects_agree(before,q,after,result,effect)?
+    before = move after
+}
+
+test "a delayed application or reversal revises just the original step and order in v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        for reverse in [false,true] {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(if reverse { "/effects/reverse.db" } else { "/effects/apply.db" })?
+            let binding = order_offer(s,true)?
+            let id = if reverse {
+                let work = publish_first(s,binding)?
+                let stop = field("order_work_item_id",work)
+                stop.number("expected_version",worker_result(s,work)?.read<u64>("version")?)
+                stop.set("reason","Cancel the dependent line")
+                let _ = test_owner(s,.CancelServiceOrder,stop)?
+                work
+            } else { submit_lines(s,[ordered_line("a","ADD","sid:cfs:a")])? }
+            let job = claim_saved(s,id,binding)?
+            assert job.text("action") == "dispatch" && job.child("payload").has("reverses") == reverse
+            let deadline = job.time("deadline")?
+            assert deadline == wall_seconds()+120
+            let worker = Principal { tenant:"acme",actor:"runner",role:.Worker }
+            let op = Operation.RecordDelayedOrderReceipt
+            let t = acme_source_tx(s,inspect_store(s.path,s.secret,"")?,worker,op)?
+            let q = dispatch_variation(mut t,job,.Applied)?
+            assert (try record_command_scope(worker,op,q)) is .Err(e) && e.status == 400 &&
+                e.message == "command outside record qualification"
+            std.sim.ClockCtrl.set_wall_base((deadline-1).to_i64()*1000000000)
+            saved_order_effect(s,mut t,q,.Rejected(409))?
+            std.sim.ClockCtrl.set_wall_base(deadline.to_i64()*1000000000)
+            saved_order_effect(s,mut t,q,.Pair)?
+            std.sim.ClockCtrl.set_wall_base((deadline+1).to_i64()*1000000000)
+            saved_order_effect(s,mut t,q,.Duplicate)?
+            q.put("receipt",provider_report(job,"rejected").child("receipt"))
+            saved_order_effect(s,mut t,q,.Rejected(409))?
+        }
+    }
+}
+
+test "a rehashed journal cannot hide a missing or misattributed order effect" (seed: u64,mut tape: std.Tape) {
+    let source = trial_tx()
+    let task = dispatch_scene(mut source,tape.pick(2) == 1)?
+    source.now = task.time("deadline")?
+    let q = dispatch_variation(mut source,task,.Applied)?
+    let t = work_detail_snapshot(source,source.who)
+    t.op = .RecordDelayedOrderReceipt
+    let reply = selected_order_report(mut t,source,q)?
+    assert delayed_pair_matches(source,t,q,reply)?
+    let incomplete = t.clone()
+    incomplete.data.journal.truncate(1)
+    assert !delayed_pair_matches(source,incomplete,q,reply)?
+
+    let at = tape.pick(2)
+    match tape.pick(4) {
+        0 => t.data.journal[at].change.actor = "another-worker-$seed"
+        1 => t.data.journal[at].change.operation = "ClaimOrderStep"
+        2 => t.data.journal[at].change.occurred_at += 1
+        _ => t.data.journal[at].change.deleted = true
+    }
+    let previous = source.head()
+    for i in 0..2 {
+        t.data.journal[i].change.previous_hash = previous.clone()
+        let hash = digest(std.json.encode(t.data.journal[i].change))
+        t.data.journal[i].hash = hash.clone()
+        assert valid_journal_link(t.data.journal[i],t.tenant,source.seq()+i+1,previous)
+        previous = move hash
+    }
+    let seal = reply.read<Doc>("audit_seal")?
+    seal.set("entry_hash_sha256",previous)
+    reply.put("audit_seal",seal)
+    assert !delayed_pair_matches(source,t,q,reply)?
+}

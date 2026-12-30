@@ -1,0 +1,119 @@
+namespace openmsp
+
+priv struct RecordOrderEffects { priv apply: DispatchReadSource, priv reverse: DispatchReadSource }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum OrderEffectWindow { Deadline, Frozen, Unanswered, LastSlots }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct OrderEffectCase {
+    priv reverse: bool = false
+    priv window: OrderEffectWindow = .Deadline
+    priv report: LateProviderReport = .Applied
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum OrderEffectStep { Reverse, At(OrderEffectWindow), Report(LateProviderReport) }
+
+// A synthetic record prefix leaves room for exactly two journal entries.
+// Start both rows one revision below capacity so the real handler signs the
+// request that must still work when all three counters reach their limit.
+priv fn last_order_slots(mut t: Tx,task: Doc) fails { Fault } {
+    let prefix = JournalPrefix { count:std.u64.MAX-2,first:t.data.first_hash(),head:t.head() }
+    t.data.journal.clear()
+    t.data.archived = prefix
+    for family in ["order_step","work_item"] {
+        let id = task.require(if family == "order_step" { "operation_id" } else { "order_work_item_id" })?
+        let row = t.get(family,id)?
+        row.number("version",std.u64.MAX-1)
+        put_row(mut t.data,family,id,row)
+    }
+}
+
+priv fn compare_order_effect(mut t: Tx,q: Doc,effect: DelayedOrderEffect) -> bool fails { Fault } {
+    t.op = .RecordDelayedOrderReceipt
+    let before = t.clone()
+    let result = try execute(mut t,q)
+    order_effects_agree(before,q,t,result,effect)?
+}
+
+priv fn order_effect_case(source: DispatchReadSource,s: OrderEffectCase) -> bool fails { Fault } {
+    let t = source.t.clone()
+    let window = match s.window {
+        .Deadline | .LastSlots => DispatchWindow.Deadline
+        .Frozen => DispatchWindow.Frozen
+        .Unanswered => DispatchWindow.Unanswered
+    }
+    late_dispatch_at(mut t,source.task,LateDispatchCase { reverse:s.reverse,window })?
+    if s.window == .LastSlots { last_order_slots(mut t,source.task)? }
+    let q = dispatch_variation(mut t,source.task,s.report)?
+    if s.report == .Owner {
+        t.who.tenant = "*"
+        q.set("tenant_id","acme")
+    }
+    let effect: DelayedOrderEffect = match s.report {
+        .Applied | .Refused | .Partial => .Pair
+        .Unknown | .EmptyReference | .WithLease => .Rejected(400)
+        .AnotherWorker | .Owner => .Rejected(403)
+        .WrongReceipt | .WrongBinding | .BindingRevision | .WrongDigest | .StaleStep | .StaleWork => .Rejected(409)
+    }
+    if !compare_order_effect(mut t,q,effect)? { return false }
+    if effect != .Pair { return true }
+
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    t.now += 1
+    if s.window == .LastSlots {
+        if t.seq() != std.u64.MAX { return false }
+    } else {
+        // A duplicate returns the current position even if another command
+        // advanced the journal while the worker was disconnected.
+        let worker = t.who.clone()
+        t.who.role = .Admin
+        let _ = commit_test(mut t,.CreateWorkItem,audit_incident(1))?
+        t.who = worker
+    }
+    if !compare_order_effect(mut t,q,.Duplicate)? { return false }
+    let changed = q.clone()
+    let outcome = if s.report == .Refused { "applied" } else { "rejected" }
+    changed.put("receipt",provider_report(source.task,outcome).child("receipt"))
+    if !compare_order_effect(mut t,changed,.Rejected(409))? { return false }
+    let keyed = q.clone()
+    keyed.set("idempotency_key","delayed")
+    if !compare_order_effect(mut t,keyed,.Rejected(400))? { return false }
+    put_row(mut t.directory,"tenant","acme",field("status","SUSPENDED"))
+    compare_order_effect(mut t,q,.Rejected(403))?
+}
+
+impl verify.Named<OrderEffectStep> for RecordOrderEffects {
+    fn action_name(_m: Self,a: OrderEffectStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<OrderEffectCase,OrderEffectStep> for RecordOrderEffects {
+    fn init(_m: Self,mut out: Vec<OrderEffectCase>) { out.push(OrderEffectCase {}) }
+    fn actions(_m: Self,_s: OrderEffectCase,mut out: Vec<OrderEffectStep>) {
+        out.push(.Reverse)
+        for window in OrderEffectWindow.values() { out.push(.At(window)) }
+        for report in LateProviderReport.values() { out.push(.Report(report)) }
+    }
+    fn step(_m: Self,s: OrderEffectCase,a: OrderEffectStep) -> Option<OrderEffectCase> {
+        let next = s
+        match a {
+            .Reverse => next.reverse = !s.reverse
+            .At(window) => next.window = window
+            .Report(report) => next.report = report
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: OrderEffectCase,mut errors: Vec<verify.FailureId>) {
+        let ok = if s.reverse { order_effect_case(m.reverse,s) ?? false } else { order_effect_case(m.apply,s) ?? false }
+        if !ok { errors.push(verify.FailureId.invariant("RecordOrderEffects",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: delayed evidence revises exactly the selected step and order or leaves both unchanged" {
+    let model = RecordOrderEffects { apply:dispatch_read_source(false)?,reverse:dispatch_read_source(true)? }
+    let spec = verify.spec<RecordOrderEffects,OrderEffectCase,OrderEffectStep>(model)
+    let run = spec.try_explore(.{ name:"RecordOrderEffects",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 112 && run.space.generated_edges() == 2128
+}
