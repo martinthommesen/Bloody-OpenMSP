@@ -135,6 +135,8 @@ For a saved platform usage revision or every revision in one UTC month, follow t
 
 Read `/openapi/tmf/TMF621.json` for the trouble ticket contract. Substitute any code below for `TMF621`. Each [resource](../domains/integrations/resources.blood) supports GET on the collection and a single item. The [write rules](../adapters/tmf/resources.blood) apply to POST on the collection and PATCH on an item. A hub supports subscriptions to that resource’s events. These projections implement part of the TM Forum contracts. They make no certification claim.
 
+[Compare the supported resources, event types and ODA dependencies](standards/service-apis.md).
+
 | API code | Collection path after `/tmf-api/` | Writes | Hub |
 | --- | --- | --- | --- |
 | `TMF621` | `troubleTicket/v5/troubleTicket` | POST, PATCH | Yes |

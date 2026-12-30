@@ -36,6 +36,8 @@ Configuration changes a business decision only inside its permitted range. Rejec
 
 ## Acceptance journeys
 
+[Follow a service interruption from report to review](standards/service-journeys.md) to see who acts, what the customer can see and how to check the outcome.
+
 Use disposable encrypted stores and synthetic, explicitly enrolled sources. Validate from the workspace and the same commands used by workers. Include failure, retry, expiry, restart and concurrent updates.
 
 1. **Two organizations on one dependency.** Give an administrator authority at only one branch. Verify grants expire and stop working on revocation, including a retry. Check lists, direct links, exports, sync and notifications for other branches and other organizations.
