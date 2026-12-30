@@ -70,6 +70,10 @@ Read · Access `any` · Scope `tenant` · Retry `read_only`
 
 Requires a live `VIEW` right on `site_id`. Supply `duty` and optionally a delivered `service_id` at that site. Returns current `coverage` with support status, customer targets and review indication. Supplier duties, party IDs, business calendar data and automation gates stay private.
 
+Before [reporting a problem](../support.md), a client or requester with both `VIEW` and `SUPPORT` can include `check_intake` set to the JSON boolean `true`. Supply the exact `service_id`, its current numeric `service_version` and the duty as returned by [ListSupportDuties](#listsupportduties). Keep the original capitalization and spaces. Only this request returns `coverage.report_available`. A value of `false` means the reporter should contact the provider. The result applies to this delivery and duty at the time of the check. Submission checks again.
+
+Omit both `check_intake` and `service_version` for an ordinary coverage read. For the intake check, `false`, mistyped or incomplete options return HTTP 400. A missing delivery or one outside the selected site returns 403. An outdated version returns 409. Refresh the delivery and check again before reporting.
+
 ## BindWorkAgreement
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`

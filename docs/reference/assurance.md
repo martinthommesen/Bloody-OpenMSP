@@ -58,6 +58,10 @@ Write · Access `any` · Scope `tenant` · Retry `require_key`
 
 Client or requester with `VIEW` and `SUPPORT` at the delivery site. Supply `site_id`, `service_id`, `service_version`, `duty`, a single-line `subject` and a plain-text `message` (1 to 4,000 bytes after trimming). Optionally include a visible `related_case_id` on this service. Requires current sign-off, eligible support terms and an active purchase if previously linked. Returns a private `case` reference and version.
 
+Use the exact duty from the [coverage check](agreements.md#getsupportcoverage). A new report checks current access and support eligibility again. A missing delivery, one outside the selected site or a duty without support coverage returns 403. An outdated delivery version or withdrawn sign-off returns 409. Once a purchase assignment has been accepted, the delivery also needs an active assignment with current sign-off.
+
+If you lose the response, retry with the same key and unchanged input. You can recover the saved case reference after sign-off changes while you still have site and case access.
+
 ## PostServiceCaseMessage
 
 Write · Access `any` · Scope `tenant` · Retry `require_key`
