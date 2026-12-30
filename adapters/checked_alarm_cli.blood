@@ -1,0 +1,122 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum AlarmCliMode { Prepare, Read }
+
+priv enum AlarmTrialIntent { Prepare(str), Read(CheckedAlarm) }
+
+priv struct AlarmTrial {
+    priv request: CheckedAlarmRequest
+    priv intent: AlarmTrialIntent
+}
+
+priv enum AlarmTrialResult { Prepared(CheckedAlarm), Read(Doc) }
+
+priv fn checked_alarm_requested(args: Vec<str>) -> bool {
+    !args.is_empty() && args[0] == "checked-alarm"
+}
+
+priv fn checked_alarm_target(args: Vec<str>) -> Option<(openmsp.postgres.Config,AlarmCliMode)> {
+    if args.len() != 6 || !checked_alarm_requested(args) || args[1] != "--synthetic" { return .None }
+    let mode = match args[5] {
+        "--prepare" => AlarmCliMode.Prepare
+        "--read" => AlarmCliMode.Read
+        _ => return .None
+    }
+    let config = openmsp.postgres.preflight_target([args[2].clone(),args[3].clone(),args[4].clone()]) ?? return .None
+    .Some((move config,mode))
+}
+
+priv fn alarm_trial_owner() -> Principal {
+    Principal { actor:"local",tenant:"*",role:.Owner }
+}
+
+// Keep the trusted source ID separate from the receipt and both off argv.
+// A missing or truncated receipt must never turn a read into preparation.
+priv fn checked_alarm_frame(mode: AlarmCliMode) -> Option<AlarmTrial> needs { std.sys.Stdio } {
+    let bytes = std.sys.Stdio.read_all_bytes(1024) ?? return .None
+    defer bytes.zeroize()
+    let text = bytes.to_str() ?? return .None
+    defer std.text.zeroize(mut text)
+    let lines = text.split("\n")
+    let count: u64 = if mode == .Prepare { 3 } else { 4 }
+    if lines.len() != count+1 || !lines[count].is_empty() || !digest_text(lines[0]) || !valid_slug(lines[1]) { return .None }
+    let id = std.Uuid.parse(lines[2]) ?? return .None
+    if id.version() != 8 || id.text() != lines[2] { return .None }
+    let request = CheckedAlarmRequest { tenant_id:lines[1].clone(),alarm_id:lines[2].clone() }
+    let intent = match mode {
+        .Prepare => AlarmTrialIntent.Prepare(lines[0].clone())
+        .Read => {
+            let pin = std.json.decode<CheckedAlarm>(lines[3]) ?? return .None
+            if (try check_alarm_pin(pin)).is_err() || !std.crypto.ct_eq(lines[0],pin.comparison.snapshot_id) ||
+                std.json.encode(pin) != lines[3] { return .None }
+            AlarmTrialIntent.Read(move pin)
+        }
+    }
+    .Some(AlarmTrial { request,intent })
+}
+
+priv fn run_alarm_trial(config: openmsp.postgres.Config,trial: AlarmTrial) -> AlarmTrialResult
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let owner = alarm_trial_owner()
+    match trial.intent {
+        .Prepare(expected) => {
+            let (path,secret) = staging_source()?
+            defer std.text.zeroize(mut secret)
+            .Prepared(prepare_checked_alarm(config,path,secret,expected,owner,trial.request)?)
+        }
+        .Read(pin) => {
+            let secret = std.sys.Env.var("OPENMSP_SECRET") ?? ""
+            defer std.text.zeroize(mut secret)
+            std.crypto.Secret.wipe(root_key(secret)?)
+            .Read(read_checked_alarm(config,secret,owner,trial.request,pin)?)
+        }
+    }
+}
+
+priv fn selected_alarm_reply(request: CheckedAlarmRequest,answer: Doc) -> bool {
+    if answer.fields.len() != 2 { return false }
+    let alarm = answer.fields.get_view("alarm") ?? return false
+    let id = alarm.get_view("id") ?? return false
+    let tenant = alarm.get_view("tenant_id") ?? return false
+    let position = answer.fields.get_view("consistency") ?? return false
+    let epoch = position.get_view("store_epoch_id") ?? return false
+    let sequence = position.get_view("jetstream_seq") ?? return false
+    id.as_str_view() is .Some(key) && key == request.alarm_id &&
+        tenant.as_str_view() is .Some(company) && company == request.tenant_id &&
+        epoch.as_str_view() is .Some(store) && digest_text(store) && sequence.as_u64() is .Some(value) && value > 0
+}
+
+priv fn report_alarm_trial(trial: AlarmTrial,result: Result<AlarmTrialResult,Fault>) -> u8 needs { std.sys.Stdio } {
+    if result is .Ok(reply) {
+        match reply {
+            .Prepared(pin) => {
+                if trial.intent is .Prepare(expected) && (try check_alarm_pin(pin)).is_ok() &&
+                    std.crypto.ct_eq(expected,pin.comparison.snapshot_id) {
+                    return output(std.json.encode(pin))
+                }
+            }
+            .Read(answer) => {
+                if trial.intent is .Read(_) && selected_alarm_reply(trial.request,answer) {
+                    return output(std.json.encode(answer))
+                }
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("Frozen alarm check could not be confirmed. Keep both stores isolated.")
+    1
+}
+
+priv fn checked_alarm_cli(args: Vec<str>) -> u8
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Clock,std.sys.Random,std.sys.Stdio } {
+    let (config,mode) = checked_alarm_target(args) ?? {
+        std.sys.Stdio.eprintln("Usage: openmsp checked-alarm --synthetic SOCKET_DIR SERVER_OS_ACCOUNT CLIENT_OS_ACCOUNT (--prepare | --read)")
+        return 2
+    }
+    let trial = checked_alarm_frame(mode) ?? {
+        std.sys.Stdio.eprintln("Expected a private frozen alarm selection and the exact receipt for a read.")
+        return 2
+    }
+    let result = try run_alarm_trial(config,trial)
+    report_alarm_trial(trial,result)
+}
