@@ -5,14 +5,14 @@ priv struct ReportAvailabilityModel {
     priv duty: str
     priv now: u64
     priv initial: str
-    priv pinned_schedule: bool = false
+    priv scheduled_customer: Option<str> = .None
 }
 
 @derive(Copy,Eq,Hash)
-priv enum ReportAuthority { Signed, Withdrawn, Restored, Revoked }
+priv enum ReportAuthority { Signed, Withdrawn, Restored, Revoked, Uncovered }
 
 @derive(Copy,Eq,Hash,Show)
-priv enum ReportAction { Check, Submit, Withdraw, Restore, Revoke, ToggleZone }
+priv enum ReportAction { Check, Submit, Withdraw, Restore, Revoke, ToggleZone, EndCoverage }
 
 @derive(Eq,Hash)
 priv struct ReportState {
@@ -43,15 +43,21 @@ priv fn single_report(t: Tx,id: str,duty: str) -> bool fails { Fault } {
 priv fn report_step(m: ReportAvailabilityModel,s: ReportState,action: ReportAction) -> ReportState fails { Fault } {
     let t = trial_tx()
     t.now = m.now
-    if m.pinned_schedule && !s.missing_zone { t.zones.insert("Etc/UTC",time.TimeZone.utc()) }
+    if m.scheduled_customer.is_some() && !s.missing_zone { t.zones.insert("Etc/UTC",time.TimeZone.utc()) }
     t.data = std.json.decode<Partition>(s.snapshot) ?? fail conflict("invalid report snapshot")
     t.who = agreement_owner()
     let site = m.delivery.item.site
     let next = s.clone()
+    let eligible = (s.authority is .Signed | .Restored) && !s.missing_zone
     match action {
         .ToggleZone => {
             next.missing_zone = !s.missing_zone
             return next
+        }
+        .EndCoverage => {
+            let customer = m.scheduled_customer ?? fail conflict("missing customer agreement")
+            let _ = scoped_call(mut t,"WithdrawAgreement",end_repair(customer,1))?
+            next.authority = .Uncovered
         }
         .Withdraw => {
             let q = field("site_id",site)
@@ -75,7 +81,7 @@ priv fn report_step(m: ReportAvailabilityModel,s: ReportState,action: ReportActi
             q.set("duty",m.duty)
             if s.authority == .Revoked {
                 if !refused_command(mut t,.GetSupportCoverage,report_check(q),403) { fail conflict("lost grant exposed availability") }
-            } else if report_available(mut t,q)? != (s.authority != .Withdrawn && !s.missing_zone) { fail conflict("wrong availability") }
+            } else if report_available(mut t,q)? != eligible { fail conflict("wrong availability") }
             if std.json.encode(t.data) != s.snapshot { fail conflict("checking a duty changed the tenant") }
             return next
         }
@@ -83,12 +89,12 @@ priv fn report_step(m: ReportAvailabilityModel,s: ReportState,action: ReportActi
             t.who = site_principal("lee")
             let q = request_for(m.delivery)
             q.set("duty",m.duty)
-            if s.missing_zone && s.id.is_empty() {
-                if !refused_command(mut t,.RequestServiceSupport,q,400) { fail conflict("invalid schedule refusal") }
-                return next
-            }
-            if s.authority == .Revoked || (s.authority == .Withdrawn && s.id.is_empty()) {
-                let status = if s.authority == .Revoked { 403u64 } else { 409u64 }
+            if s.authority == .Revoked || (s.id.is_empty() && !eligible) {
+                let status = match s.authority {
+                    .Uncovered | .Revoked => 403u64
+                    .Withdrawn => 409u64
+                    .Signed | .Restored => 400u64
+                }
                 if !refused_command(mut t,.RequestServiceSupport,q,status) { fail conflict("invalid refusal or partial submission") }
                 return next
             }
@@ -112,14 +118,15 @@ impl verify.Model<ReportState,ReportAction> for ReportAvailabilityModel {
     fn actions(m: Self,s: ReportState,mut out: Vec<ReportAction>) {
         out.push(.Check)
         out.push(.Submit)
-        if m.pinned_schedule && s.authority == .Signed {
+        if m.scheduled_customer.is_some() && (s.authority is .Signed | .Uncovered) {
             out.push(.ToggleZone)
+            if s.authority == .Signed { out.push(.EndCoverage) }
             if s.missing_zone { return }
         }
         match s.authority {
             .Signed => { out.push(.Withdraw); out.push(.Revoke) }
             .Withdrawn => out.push(.Restore)
-            .Restored | .Revoked => {}
+            .Restored | .Revoked | .Uncovered => {}
         }
     }
     fn step(m: Self,s: ReportState,action: ReportAction) -> Option<ReportState> {
@@ -137,7 +144,7 @@ test "model: checking, withdrawing and renewing support preserve private intake 
     let t = trial_tx()
     let delivery = supported_delivery(mut t,false,false)?
     for duty in ["repair","Repair HVAC"] {
-        if duty == "Repair HVAC" { publish_repair_duty(mut t,delivery.item.site)? }
+        if duty == "Repair HVAC" { let _ = publish_repair_duty(mut t,delivery.item.site)? }
         let model = ReportAvailabilityModel { delivery:delivery.clone(),duty:duty.clone(),now:t.now,initial:std.json.encode(t.data) }
         let spec = verify.spec<ReportAvailabilityModel,ReportState,ReportAction>(model)
         let run = spec.try_explore(.{ name:"ReportAvailability",deadlock:true,max_states:.Some(9) })
@@ -147,14 +154,17 @@ test "model: checking, withdrawing and renewing support preserve private intake 
 }
 
 test "model: a missing supplier zone blocks fresh support without invalidating an authorized receipt" {
-    let t = trial_tx()
-    let delivery = supported_delivery(mut t,false,false)?
-    pin_supplier_schedule(mut t,delivery.item.site)?
-    let model = ReportAvailabilityModel {
-        delivery,duty:"repair",now:t.now,initial:std.json.encode(t.data),pinned_schedule:true
+    for duty in ["repair","Repair HVAC"] {
+        let t = trial_tx()
+        let delivery = supported_delivery(mut t,false,false)?
+        let customer = if duty == "repair" { delivery.customer.clone() } else { publish_repair_duty(mut t,delivery.item.site)? }
+        pin_supplier_schedule(mut t,delivery.item.site,duty)?
+        let model = ReportAvailabilityModel {
+            delivery,duty:duty.clone(),now:t.now,initial:std.json.encode(t.data),scheduled_customer:.Some(customer)
+        }
+        let spec = verify.spec<ReportAvailabilityModel,ReportState,ReportAction>(model)
+        let run = spec.try_explore(.{ name:"ReportSchedule",deadlock:true,max_states:.Some(15) })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 15 && run.space.generated_edges() == 48
     }
-    let spec = verify.spec<ReportAvailabilityModel,ReportState,ReportAction>(model)
-    let run = spec.try_explore(.{ name:"ReportSchedule",deadlock:true,max_states:.Some(11) })
-    run.verdict.assert_proved()
-    assert run.space.states_len() == 11 && run.space.generated_edges() == 32
 }
