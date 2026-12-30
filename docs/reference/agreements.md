@@ -72,7 +72,9 @@ Requires a live `VIEW` right on `site_id`. Supply `duty` and optionally a delive
 
 Before [reporting a problem](../support.md), a client or requester with both `VIEW` and `SUPPORT` can include `check_intake` set to the JSON boolean `true`. Supply the exact `service_id`, its current numeric `service_version` and the duty as returned by [ListSupportDuties](#listsupportduties). Keep the original capitalization and spaces. Only this request returns `coverage.report_available`.
 
-A value of `false` means the reporter should contact the provider. This can happen even with support coverage if a required schedule is unavailable. The check keeps provider details private. The result applies to this delivery and duty at the time of the check. Submission checks again.
+A value of `false` means the reporter should contact the provider. This can happen when a required supplier schedule is unavailable even though the customer targets remain readable. The check keeps provider details private. The result applies to this delivery and duty at the time of the check. Submission checks again.
+
+A customer commitment can retain a calendar after its live copy is deleted. If only that saved calendar needs a time zone the host can no longer load, the server cannot return the customer targets. Both ordinary and checked reads return HTTP 400 (`invalid_argument`, `invalid time zone`) without a coverage result. Ask the provider to restore the time zone and check again.
 
 Omit both `check_intake` and `service_version` for an ordinary coverage read. For the intake check, `false`, mistyped or incomplete options return HTTP 400. A missing delivery or one outside the selected site returns 403. An outdated version returns 409. Refresh the delivery and check again before reporting.
 

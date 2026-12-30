@@ -1,6 +1,6 @@
 # Check support before writing a case
 
-From the checkout root, run the [reporter scenarios](../../tests/support/availability.blood) with automatic engine selection for the generated version checks. Then run the [availability model](../../tests/state/support/availability.blood) and the surrounding case checks.
+From the checkout root, run the [reporter scenarios](../../tests/support/availability.blood) with automatic engine selection for the generated version checks. Then run the [availability models](../../tests/state/support/availability.blood) and the surrounding case checks.
 
 ```sh
 blood test tests/support/availability.blood
@@ -28,6 +28,12 @@ A supplier schedule can depend on a saved [calendar](../../domains/agreements/co
 
 Withdraw the customer agreement for `Repair HVAC` while the independent supplier promise remains active. The [submission](../../domains/support/intake.blood) must give the same 403, code and message whether the supplier zone is missing or restored. Check that neither the tenant nor the provider directory changes.
 
+Withhold the zone for a saved **customer** calendar instead. Both [coverage reads](../../domains/agreements/customer.blood) must fail with HTTP 400, `invalid_argument` and `invalid time zone`. A fresh submission fails without saving. Restore the zone, compare the original targets and submit with the same key.
+
+In the simulated workspace, open a related report for that duty. Check for provider guidance and **Change duty**, with no form for the report or internal calendar details. The link must preserve the site, delivery and related case. Choose the other duty and check that its form names that case. The tenant must remain unchanged and a viewer without support access must receive 403.
+
+The workspace handles only the exact calendar refusal from the selected coverage query. Check that the same fault at duty listing, a different message, status or code, stale versions, denied access, storage errors and malformed replies still propagate.
+
 ## Finite scope
 
 `ReportAvailability` expects **9 states and 24 transitions per run**. The first run uses `repair`. The second publishes an additional duty and selects `Repair HVAC`. Each action starts from a serialized tenant partition and runs the production command through its authorization and receipt checks. One requester, one directly supported delivery, one selected duty and one request key are fixed at a single instant.
@@ -38,4 +44,6 @@ Withdraw the customer agreement for `Repair HVAC` while the independent supplier
 
 `ReportSchedule` requires **15 states and 48 transitions per run**. It exercises each of the same two labels with an independent supplier calendar pinned to `Etc/UTC`. Before or after saving a case, lose or restore the zone and withdraw customer coverage in either order. An eligible fresh submission with a missing zone returns 400. Once coverage ends, a fresh submission returns 403 regardless of the zone. Both refusals leave the store unchanged. A saved report remains retrievable on an authorized retry.
 
-The model supplies the zone directly. It varies zone availability while the original sign-off and site grant are intact. All four runs exclude host time zone installation, concurrent writers, advancing time, purchase changes, other tenants and real notification delivery. The [case and agreement checks](agreements.md#support-customers-and-deliver-notices) cover additional audiences and conversations.
+`ReportCalendar` requires **8 states and 24 transitions**. Each state renders the [case workspace](../../workspace/components/cases.blood) with production commands over an isolated transaction. Toggle the customer calendar’s zone, switch between `Repair HVAC` and `repair`, or switch between a reporter and a site viewer. The reporter can compose a request for the selected duty when its zone is available. Only the affected choice shows contact guidance when the zone is missing. A viewer cannot open either form.
+
+Both calendar models supply the zone directly. They vary zone availability while the original sign-off and site grant are intact. All five runs exclude host time zone installation, concurrent writers, advancing time, purchase changes, other tenants and real notification delivery. The [case and agreement checks](agreements.md#support-customers-and-deliver-notices) cover additional audiences and conversations.
