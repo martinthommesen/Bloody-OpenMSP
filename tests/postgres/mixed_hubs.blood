@@ -102,6 +102,126 @@ test "a ticket in flight occupies the last active slot until its worker complete
     }
 }
 
+priv fn mixed_hub_server(path: str) -> Server needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let s = transport_fixture(path)?
+    let _ = test_owner(s,.RegisterHubSubscription,alarm_subscription())?
+    let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
+    let _ = test_owner(s,.IngestAlarm,disk_issue("sid:array","drive"))?
+    let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
+    s
+}
+
+priv fn mixed_ticket_request() -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("work_item_id","INC-1")
+    q.number("expected_version",1)
+    q.set("target_lifecycle_state","IN_PROGRESS")
+    q.set("idempotency_key","start-incident")
+    q
+}
+
+priv fn mixed_ticket_source(s: Server,pin: StoreInspection,actor: Principal) -> Tx
+    needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let source = open_verified_source(s.path,s.secret,pin.snapshot_id)?
+    defer close_verified_source(move source)
+    let provider = next_source_partition(mut source)? ?? fail missing("provider")
+    let company = next_source_partition(mut source)? ?? fail missing("acme")
+    if provider.owner != "_provider" || company.owner != "acme" || next_source_partition(mut source)?.is_some() {
+        fail conflict("unexpected ticket fixture inventory")
+    }
+    let SourcePartition { data:directory,.. } = move provider
+    let SourcePartition { owner,data,.. } = move company
+    Tx { tenant:owner,who:actor.clone(),op:.TransitionWorkItem,now:wall_seconds(),secret:s.secret.clone(),directory,data }
+}
+
+// Both ticket hubs match both events. The timeline precedes the work
+// revision, even when the two entries carry the same timestamp.
+priv fn mixed_ticket_pairs(data: Partition,prior: u64,offset: u64,ticket: Doc) -> bool fails { Fault } {
+    let hubs = data.all("subscription")
+    let jobs = data.all("delivery")
+    if hubs.len() != 3 || jobs.len() != prior+4 || data.journal.len() != offset+6 ||
+        ticket.read<u64>("version")? != 2 || ticket.read<WorkStatus>("lifecycle_state")? != .InProgress { return false }
+    let id = ticket.require("id")?
+    let work = data.journal[offset+1]
+    if work.change.collection != "work_item" || work.change.entity_id != id || work.change.tenant_seq != offset+2 ||
+        work.change.tenant_id != "acme" || data.get("work_item",id)?.ordered() != ticket.ordered() { return false }
+    let local = field("eventType","io.openmsp.v1.work_item.upserted")
+    local.set("eventId",work.hash)
+    local.set("eventTime",stamp(work.change.occurred_at))
+    local.put("event",ticket)
+    for i in 0..2 {
+        let route = hubs[i+1].require("id")?
+        let status = jobs[prior+i]
+        let update = jobs[prior+2+i]
+        if status.require("subscription_id")? != route || update.require("subscription_id")? != route ||
+            status.read<DeliveryStatus>("status")? != .Pending || update.read<DeliveryStatus>("status")? != .Pending ||
+            status.read<u64>("jetstream_seq")? != offset+1 || update.read<u64>("jetstream_seq")? != offset+2 ||
+            !ticket_event_matches(data,status,id,"inProgress")? ||
+            parse(update.read<str>("payload")?)?.ordered() != local.ordered() { return false }
+    }
+    jobs[prior].read<str>("payload")? == jobs[prior+1].read<str>("payload")? &&
+        jobs[prior+2].read<str>("payload")? == jobs[prior+3].read<str>("payload")?
+}
+
+priv fn mixed_ticket_admission(t: Tx,active: u64) -> bool fails { Fault } {
+    let before = std.json.encode(t.data)
+    let result = try worker_checkpoint(t)
+    if before != std.json.encode(t.data) { return false }
+    if active > 16 {
+        check_record_partition(t)?
+        return result is .Err(e) && e.status == 409 && e.code == "aborted" &&
+            e.message == "too many active deliveries for qualification"
+    }
+    let .Ok(p) = result else { return false }
+    check_restored_partition(t,p)?
+    if p.jobs.len() != active { return false }
+    let keys = t.data.rows.keys_view()
+    let index = 0u64
+    for row in t.all("delivery") {
+        if row.read<DeliveryStatus>("status")? == .Delivered { continue }
+        if index >= active { return false }
+        let slot = p.jobs[index]
+        let id = row.require("id")?
+        if slot.id != id || slot.ordinal >= keys.len() || keys[slot.ordinal] != "delivery/$id" ||
+            slot.subscription != row.require("subscription_id")? || slot.revision != row.read<u64>("version")? ||
+            slot.due != row.read<u64>("next_attempt_at")? { return false }
+        index += 1
+    }
+    index == active
+}
+
+test "one keyed ticket transition adds four jobs before record admission at sixteen or seventeen" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let actor = Principal { role:.Operator,tenant:"acme",actor:"responder" }
+        let q = mixed_ticket_request()
+        let excluded = try record_command_scope(actor,.TransitionWorkItem,q)
+        assert excluded is .Err(e) && e.status == 400 && e.code == "invalid_argument" &&
+            e.message == "command outside record qualification"
+        for n in [12u64,13] {
+            let s = mixed_hub_server("/mixed/ticket-$n")?
+            for i in 2..n {
+                let _ = test_owner(s,.IngestAlarm,disk_issue("sid:array","drive-$i"))?
+            }
+            let before = order_storage(s)?
+            let open = resolve_work(before,"INC-1")?
+            assert open.read<WorkStatus>("lifecycle_state")? == .Open && open.text("visibility") == "MSP_INTERNAL"
+            assert before.count("delivery") == n && delivery_index(before)?.len() == n
+            let reply = run_command(s.path,s.secret,actor,.TransitionWorkItem,q)?
+            let pin = inspect_store(s.path,s.secret,"")?
+            let retry = run_command(s.path,s.secret,actor,.TransitionWorkItem,q)?
+            assert reply.ordered() == retry.ordered() && inspect_store(s.path,s.secret,"")? == pin
+            let t = mixed_ticket_source(s,pin,actor)?
+            assert t.data.receipts.len() == 1 && t.data.receipt_pages.is_empty()
+            let identity = request_identity(t,q,"")? ?? fail missing("ticket retry key")
+            let saved = checked_receipt(t,identity)? ?? fail missing("ticket reply")
+            assert saved.result.ordered() == reply.ordered()
+            assert mixed_ticket_pairs(t.data,n,before.journal.len(),reply.read<Doc>("work_item")?)?
+            assert mixed_ticket_admission(t,n+4)?
+        }
+    }
+}
+
 priv fn stage_mixed_hubs(mut db: openmsp.postgres.Session,s: Server)
     needs { openmsp.postgres.Pg,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
     let pin = inspect_store(s.path,s.secret,"")?
@@ -157,11 +277,7 @@ priv fn trial_mixed_hubs(config: openmsp.postgres.Config,s: Server)
 priv fn compare_mixed_hubs(config: openmsp.postgres.Config,path: str)
     needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
     fails { Fault,openmsp.postgres.Error } {
-    let s = transport_fixture(path)?
-    let _ = test_owner(s,.RegisterHubSubscription,alarm_subscription())?
-    let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
-    let _ = test_owner(s,.IngestAlarm,disk_issue("sid:array","drive"))?
-    let _ = test_owner(s,.RegisterHubSubscription,hub_input("TMF621"))?
+    let s = mixed_hub_server(path)?
     trial_mixed_hubs(config,s)?
     let db = openmsp.postgres.connect(config)?
     defer openmsp.postgres.close(move db)?
