@@ -2,7 +2,7 @@
 
 The [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) uses a fresh disposable database with the [current record schema](../adr/0006-record-storage.md). Keep earlier fixtures intact. The [note adapter](../../adapters/database/postgres/note.blood) qualifies [AppendTimelineEntry](../reference/workspace.md#appendtimelineentry) on an existing ticket.
 
-A new post resolves the ticket ID or display key in the selected company. The [work handler](../../domains/work.blood) checks ticket visibility, the body and the permitted note audience before any subject lookup. The [tokenizer](note-subjects.md) limits this record path to **64 distinct normalized email hashes**. A 65th distinct hash rejects the post with status 409. Repeated words sharing one hash use one lookup.
+A new post resolves the ticket ID or display key in the selected company. The [work handler](../../domains/work.blood) checks ticket visibility, the body, the permitted note audience and the types of any thread references before looking up subjects. The [tokenizer](note-subjects.md) limits this record path to **64 distinct normalized email hashes**. A 65th distinct hash rejects the post with status 409. Repeated words sharing one hash use one lookup.
 
 An absent selection leaves the token unrecognized. An existing selection must have exactly one authenticated subject from this company with the expected hash. The adapter keeps the identity and lookup fields needed for tokenization and discards the sealed profile. Known addresses become pseudonym references and unknown addresses become `[redacted]`.
 
@@ -13,9 +13,14 @@ A matching retry uses the saved ticket ID and checks current access to the ticke
 ## Run the offline controls
 
 ```sh
+blood test tests/timeline_references.blood tests/state/timeline_references.blood --engine native
 blood test tests/postgres/note.blood --engine native
 blood test tests/state/record_note.blood --engine native
 ```
+
+The [thread reference model](../../tests/state/timeline_references.blood) requires exhaustive `Proved` with 16 states and 256 transitions. Each state pairs a keyed or unkeyed post with omission, an empty string, padded Unicode text, `null`, a boolean, a number, an array or an object. Each choice can follow any other. The model varies each of the three references separately on a fresh ticket and keeps the other two as strings. It compares the full and selected command paths across 48 trials. Invalid references must return the same 400 before subject selection or any write. A valid or corrected post must preserve the supplied strings and add exactly one note. Replaying a keyed post must return the original reply without another append.
+
+The [native scenarios](../../tests/timeline_references.blood) check authorization and visibility before validation. A requester posts through the public RPC on a simulated disk. Rejection preserves the database bytes. The corrected request can use the same key, and changing a saved request conflicts. These checks exclude live SQL and simultaneous changes to multiple invalid fields.
 
 The [native examples](../../tests/postgres/note.blood) check author and thread metadata, known and unknown addresses, damaged selections and effects, replay and the final available row, receipt, sequence and generation slots.
 

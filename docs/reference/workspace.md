@@ -44,7 +44,9 @@ Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
+Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`.
+
+Supply `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` as optional strings. The entry preserves whitespace and empty strings exactly. Omitted fields stay absent. For a new post, `null` or any other non-string value returns 400 `invalid_argument` after the ticket and audience checks. Correct the input and retry with the same key. Once a post succeeds, changing the input under that key returns 409.
 
 ## ListTimelineEntries
 
