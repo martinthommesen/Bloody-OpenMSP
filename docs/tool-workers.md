@@ -80,6 +80,14 @@ Each action is one stateless [MCP 2026-07-28 Streamable HTTP](https://modelconte
 
 For an explicit failure return `FAILED` with `isError` true and evidence. A partial or uncertain change must not be reported as a definitive failure. A timeout, redirect, malformed result, unrecognized response ID or contradictory evidence requires [reconciliation](actions.md#worker-contract). Never automatically resend an uncertain action. For a delayed supplier profile response, the enrolled worker can [forward the evidence](managed-changes.md#record-a-delayed-supplier-reply) separately. The control gateway retains it for review.
 
+## Check a tool review
+
+Only `service.changeProfile` accepts a `profile` confirmation. If another tool returns one during its lease, the worker discards that evidence and reports `UNKNOWN` for the original action. An accepted report saves one receipt and places the action in `REVIEW`.
+
+At or after `leased_until`, an unresolved action appears in `REVIEW`. Expiry alone leaves the last lease revision intact and adds no receipt. A stop during the call keeps the recorded stop. The worker sends no second tool request. Only a valid delayed supplier result can add evidence against the original dispatch revision. If the queue rejects the worker's authority or cannot confirm storage, inspect the [current action](reference/automation.md#getagentaction) before taking any further step.
+
+The [cycle summary](worker.md) counts newly observed reviews in `reviewed_later`. Both workers exit 2 with `--once` when this counter is positive. An idle restart can exit 0 while the earlier action still awaits verification.
+
 ## Verify a peer integration
 
-Run `blood test tests/tools tests/state/tool_sessions.blood --engine native`. The network test connects a real worker to Blood's own MCP server over a private TLS listener. The server checks the protocol headers and exact typed arguments and produces a structured receipt. The state model reloads the worker profile and reopens a simulated encrypted store for a second cycle. It checks that a matching receipt survives each framing choice and that uncertain actions stay in review without a second dispatch. Neither test establishes the behavior of a deployed provider.
+Run `blood test tests/tools tests/state/tool_sessions.blood tests/state/tool_outcomes.blood --engine native`. The network test connects a real worker to Blood's own MCP server over a private TLS listener. The server checks the protocol headers and exact typed arguments and produces a structured receipt. The [worker models](verification/actions.md#reach-a-worker-or-supplier) reload the worker profile and reopen a simulated encrypted store for a second cycle. They check receipt framing, lease deadlines, printed counts, exit status and absence of a second dispatch. These checks cannot establish the behavior of a deployed provider.

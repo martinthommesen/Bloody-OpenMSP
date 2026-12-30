@@ -122,6 +122,8 @@ Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Send `agent_action_id`, `lease` and the provider `receipt` with matching action ID, outcome and [evidence reference](../actions.md#reasons-and-independent-evidence). The returned `action` reports the recorded state. An unknown outcome requires review before any further change.
 
+Only `service.changeProfile` accepts `profile` evidence. An unexpected confirmation returns 400. A wrong worker or lease returns 403. For a matching lease, this command and [CompleteEdgeTask](#completeedgetask) return 409 with `action_lease_ended` at expiry or `action_stopped` after a recorded stop. These codes replace `aborted` for those two cases. The refused report changes no receipt or revision. Inspect the action and [reconcile](#reconcileagentaction) without repeating the tool call. Other conflicts do not establish that the lease ended.
+
 ## RecordDelayedSupplierReceipt
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
