@@ -205,11 +205,15 @@ Sign in again from the same active session to replace it without using another s
 
 If a local sign-in returns you to the form, open the exact `http://127.0.0.1` address and port the server prints. Keep that origin for the entire visit. The workspace uses a secure, HTTP-only session cookie. Your browser must accept it on loopback. For a script, use the [documented API](../README.md#try-a-private-local-database) with its own bearer key.
 
-If you see **Sign-in failed**, check your access key. Ask your administrator for help if it still fails. After five consecutive failures the default wait is 30 seconds. A 401 indicates a failed attempt. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. A correct key can work as soon as the wait ends. Your open sessions keep working.
+If you see **Sign-in failed** (401), check your access key. Ask your administrator for help if it still fails. A 429 with `Retry-After` tells you how many seconds to wait, rounded up. Trying early never extends the wait. You can retry as soon as the wait ends. Your open sessions keep working.
 
-The private sign-in page gives each browser a random, secure, HTTP-only cookie for this purpose. It grants no access. The process keeps a digest, a count and deadlines. It never indexes failures by the submitted key. A successful authentication resets the count. Counts also expire after five idle minutes by default, measured from the end of any wait. A restart clears them. The demo has no retry limit.
+Each private server process counts failed sign-ins across all browsers. By default, five failures pause sign-ins for 30 seconds, even if you change browsers or clear cookies. The server also counts failures for each browser with a recognized retry cookie. Reaching either limit starts the same pause. The application receives no trusted client address from the listener, so everyone using that process can experience the pause.
 
-Missing, expired and unknown cookies share one additional counter. If all browser slots are in use, new browsers share that counter until a slot opens and they reload the sign-in page. A wait in one tracked browser cannot delay another. Different browsers and different processes have separate limits. Use [the policy settings](runtime.md#settings) to tune this short pause. Apply traffic controls at the network boundary as well.
+The random, secure, HTTP-only retry cookie grants no access. The server stores a digest, a count and deadlines. It never indexes failures by the submitted key. Successful authentication clears that browser’s record and leaves the process count intact. Each count expires after five idle minutes by default. The process and the browser that started a pause can count from zero at its deadline. Other browsers keep their own counts until success or idle expiry.
+
+Viewing the form alone cannot reserve a slot indefinitely. If every slot has a recent failure, a browser without a recognized cookie gets a 429 before the server checks the key. This adds no failures. Tracked browsers can still sign in unless a pause is active. A successful sign-in or an expired count frees room. Reload the sign-in page when the wait ends.
+
+A restart clears retry records. Processes have independent limits and the demo has none. Use [the policy settings](runtime.md#settings) to tune the limits. Apply traffic controls at the network boundary as well.
 
 ## Manage an organization
 
