@@ -1,0 +1,135 @@
+namespace openmsp
+
+// Reconstruct the provider rows independently with the original scalar
+// lookups. The command still decides whether a shift permits the read.
+priv fn compare_directory_rows(mut db: openmsp.postgres.Session,who: Principal,company: str)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let secret = STORE_TEST_KEY
+    selected_company(mut db,secret,company)?
+    let position = record_position(mut db,secret,"_provider",false)?
+    let expected = Partition { archived:record_prefix(position) }
+    load_document(mut db,secret,"_provider",mut expected,"tenant",company)?
+    if who.role == .ProviderOperator {
+        load_document(mut db,secret,"_provider",mut expected,"operator_schedule",operator_index_id(company,who.actor))?
+    }
+    let t = Tx { who:who.clone(),tenant:company.clone(),op:.GetNode,secret:secret.clone(),now:wall_seconds() }
+    let actual = read_record_directory(mut db,mut t)?
+    assert std.json.encode(actual) == std.json.encode(position)
+    assert std.json.encode(t.directory) == std.json.encode(expected) && t.data.rows.is_empty()
+}
+
+// Whitespace outside the envelope adjusts its exact wire size without
+// changing the authenticated content.
+priv fn pad_directory_sample(mut record: PreparedRecord,size: u64) fails { Fault } {
+    if record.sealed.len() > size { fail conflict("unexpected directory fixture size") }
+    record.sealed.push(std.text.repeat(" ",size-record.sealed.len()))
+    if record.sealed.len() != size { fail conflict("unavailable directory fixture size") }
+}
+
+priv fn add_directory_sample(mut db: openmsp.postgres.Session,company: str,size: u64)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let address = record_location(STORE_TEST_KEY,"_provider",RecordKey { family:"tenant",id:company.clone() })
+    let row = field("id",company)
+    row.set("tenant_id","_provider")
+    row.set("status","ACTIVE")
+    row.number("version",2)
+    let record = prepare_record(STORE_TEST_KEY,"_provider",address,2,row)?
+    pad_directory_sample(mut record,size)?
+    store_prepared_record(mut db,move record,.None)?
+}
+
+// Only after the command comparisons, stretch both fields to their
+// individual maxima. Two such values plus revisions exceed one reply.
+priv fn compare_maximum_directory(mut db: openmsp.postgres.Session)
+    needs { openmsp.postgres.Pg,std.sys.Random,std.sys.Clock,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,STORE_TEST_KEY,"_provider")?
+    let before = record_position(mut db,STORE_TEST_KEY,"_provider",false)?
+    let next = next_generation(before,0,0)?
+    let address = position_address(STORE_TEST_KEY,"_provider")
+    let record = prepare_record(STORE_TEST_KEY,"_provider",address,next.generation,next)?
+    pad_directory_sample(mut record,openmsp.postgres.FIELD_BYTES)?
+    store_prepared_record(mut db,move record,.Some(before.generation))?
+    add_directory_sample(mut db,"maximum",openmsp.postgres.FIELD_BYTES)?
+    compare_directory_rows(mut db,Principal { tenant:"maximum",actor:"desk",role:.Operator },"maximum")?
+}
+
+priv fn compare_directory_trial(config: openmsp.postgres.Config,trial: AssertionTrial,reads: Vec<ServiceRead>)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.sys.Clock,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    install_assertion_trial(mut db,trial)?
+    selected_company(mut db,STORE_TEST_KEY,"_provider")?
+    add_directory_sample(mut db,"inline",16384)?
+    add_directory_sample(mut db,"large",16385)?
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    let before = assertion_trial_image(mut db)?
+    for company in ["inline","large","acme"] {
+        compare_directory_rows(mut db,Principal { tenant:company.clone(),actor:"desk",role:.Operator },company)?
+    }
+    compare_directory_rows(mut db,assigned_responder(),"acme")?
+    for read in reads { compare_observation_call(mut db,read)? }
+    let now = wall_seconds()
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base((now+3600).to_i64()*1000000000)
+        compare_observation_call(mut db,expired_provider_read(trial.local))?
+    }
+    assert assertion_trial_image(mut db)? == before
+
+    // With a missing company the provider must still fail the schedule
+    // check before the ordinary staff reader's missing-settings error.
+    let local = Principal { tenant:"missing",actor:"desk",role:.Operator }
+    for (actor,expected) in [(assigned_responder(),403u64),(local,404)] {
+        let q = field("tenant_id","missing")
+        q.set("sid_uri",RECORD_SERVICE)
+        let rejected = try {
+            let _ = process_record_command(mut db,STORE_TEST_KEY,"missing",actor,.GetNode,q)?
+            false
+        } catch {
+            Fault { status,.. } => status == expected
+            _ => ?
+        }
+        assert rejected
+    }
+    if reads.len() != 3 { fail conflict("incomplete directory comparison") }
+    compare_observation_call(mut db,reads[0])?
+    assert assertion_trial_image(mut db)? == before
+    compare_maximum_directory(mut db)?
+    // The source, size probes and all record work roll back together.
+}
+
+priv fn provider_read_fixture(path: str) -> (AssertionTrial,Vec<ServiceRead>)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let trial = assertion_trial(path)?
+    let s = trial.local.clone()
+    let admin = Principal { tenant:"acme",actor:"company",role:.Admin }
+    let vote = shift_vote(s,admin)?
+    let _ = run_command(s.path,s.secret,admin,.DecideOperatorAssignment,vote)?
+    trial.checkpoint = inspect_store(s.path,s.secret,"")?.snapshot_id
+    let operator = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let direct = observed_service(s,operator,.GetNode,field("sid_uri",RECORD_SERVICE))
+    let history = observed_service(s,assigned_responder(),.ListNodeAssertions,observation_page(RECORD_SERVICE,3))
+    let refused = observed_service(s,assigned_responder("other"),.GetNode,field("sid_uri",RECORD_SERVICE))
+    assert direct.answer is .Ok(reply) && reply.child("node").text("sid_uri") == RECORD_SERVICE
+    assert history.answer is .Ok(page) && page.items("assertions").len() == 1
+    assert refused.answer is .Err(e) && e.status == 403
+    assert inspect_store(s.path,s.secret,trial.checkpoint)?.snapshot_id == trial.checkpoint
+    (trial,[direct,history,refused])
+}
+
+priv fn expired_provider_read(s: Server) -> ServiceRead
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } {
+    refused_observation(s,assigned_responder(),.GetNode,field("sid_uri",RECORD_SERVICE),403)
+}
+
+test "observation reads recheck the provider assignment at its exact end" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let (trial,reads) = provider_read_fixture("/directory/inventory.db")?
+        assert reads.len() == 3
+        std.sim.ClockCtrl.advance(3600000000000)
+        let _ = expired_provider_read(trial.local)
+        assert inspect_store(trial.local.path,trial.local.secret,trial.checkpoint)?.snapshot_id == trial.checkpoint
+    }
+}
