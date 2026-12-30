@@ -92,7 +92,7 @@ Supply `department_id`. Include `expected_version` and `confirmation` with the c
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `external_idp_subject` and a unique `email`. Optional fields include `display_name`, `is_external_guest` and `is_privileged_nis2_role`. The external identity selects the profile. Returns `subject_pseudonym_id` and `profile_version`. [Storage](../architecture.md) protects the profile separately.
+Pass `external_idp_subject` and a unique `email`. Optional fields include `display_name`, `is_external_guest` and `is_privileged_nis2_role`. The external identity selects the profile. Updating a profile preserves its SCIM fields even after [login withdrawal](directory.md#deleteuser). Returns `subject_pseudonym_id` and `profile_version`. [Storage](../architecture.md) protects the profile separately.
 
 ## BatchResolveSubjects
 

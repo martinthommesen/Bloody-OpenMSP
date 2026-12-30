@@ -50,7 +50,9 @@ Supply an optional `filter`, one-based `startIndex` and `count` (default 100, ma
 
 Write · Access `scim` · Scope `tenant` · Retry `no_receipt`
 
-Supply `id` to withdraw the login and update synchronized groups. This leaves the separate subject profile. Use [profile erasure](organization.md#erasesubjectpii) only for an authorized erasure request.
+Supply `id` to withdraw the login and remove the user from synchronized groups. The subject profile remains sealed. [UpsertSubject](organization.md#upsertsubject) can still update its display name and primary email. It preserves the SCIM external ID, login name, primary address type, secondary addresses and structured name. These edits do not restore the login or group membership.
+
+Use [profile erasure](organization.md#erasesubjectpii) only for an authorized erasure request. Privileged retention still applies after login withdrawal. Erasure removes the external identity link. A fresh upsert with that identity and an available email creates a separate subject without the old directory attributes.
 
 ## ProvisionGroup
 

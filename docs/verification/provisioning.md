@@ -12,8 +12,15 @@ blood test tests/state/scim/credentials.blood --engine native
 
 ## Provision users and groups
 
+To check what survives [login withdrawal](../reference/directory.md#deleteuser), run the subject scenarios and model together.
+
+```sh
+blood test tests/scim/subject_profile.blood tests/state/scim/subject_profile.blood --engine native
+```
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
+| [Subject profiles](../../tests/state/scim/subject_profile.blood) | Require `Proved` for 24 states and 192 edges. Cross linked, withdrawn and erased profiles with an update, keyed retry, duplicate address or denied role, before and after reloading the partition. An edit keeps all five sealed directory fields on a surviving profile. Erasure leaves the old marker intact. Refusals preserve both partitions. [Command scenarios](../../tests/scim/subject_profile.blood) also cover privileged retention, unreadable profiles and provisioning a new login. | One synthetic directory identity, selected contact fields and a local partition reload. No external identity provider or concurrent writes. |
 | [Provisioning credentials](../../tests/state/scim/credentials.blood) | 24 states and 192 edges vary user and group writes, credential rotation, revocation, expiry, company, a direct administrator and reopening. [Journal tests](../../tests/scim/attribution.blood) verify archived ranges, derived grants, one-time issuance and the original inclusion proof for older evidence. | External directory and rotation records |
 | [SCIM documents](../../tests/state/scim/limits.blood) | 90 states and 1,080 edges put both resources and three methods below, at and above each of five limits. Check SCIM status, unchanged journal and resource across reopen, and a corrected write. | Arbitrary document shapes and external clients |
 | [SCIM collections](../../tests/state/scim/routing.blood) | 20 states and 140 transitions combine users and groups, two URL spellings and five operations after creation. The header and resource agree on the canonical path. Schema-qualified filters, projections and edits select the same collection. | External identity providers and simultaneous writes |
