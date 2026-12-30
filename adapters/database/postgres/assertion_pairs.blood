@@ -1,0 +1,79 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum AssertionInsert { Hold, Group, Single }
+
+// Six records use 30 parameters. Six 1 MiB envelopes leave room for
+// all keys and revisions within the client's 8 MiB text budget.
+priv fn assertion_insert(pending: u64,bytes: u64) -> AssertionInsert {
+    if bytes > openmsp.postgres.FIELD_BYTES/4 { return .Single }
+    if pending == 5 { .Group } else { .Hold }
+}
+
+// RETURNING has no ordering contract. Each address must appear exactly
+// once with its submitted revision, independent of the row ordinal.
+priv fn assertion_inserts_match(params: Vec<str>,rows: Vec<Vec<str>>) -> bool {
+    if params.len() != 30 || rows.len() != 6 { return false }
+    let seen = Set.new<u64>()
+    for row in rows {
+        if row.len() != 4 { return false }
+        for i in 0..6 {
+            let k = 5*i
+            if row[0] == params[k] && row[1] == params[k+1] && row[2] == params[k+2] {
+                if row[3] != params[k+3] || !seen.insert(i) { return false }
+                break
+            }
+        }
+    }
+    seen.len() == 6
+}
+
+priv fn flush_assertion_records(mut db: openmsp.postgres.Session,mut pending: Vec<PreparedRecord>)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let records = std.mem.replace(mut pending,[])
+    if records.len() < 6 {
+        for record in move records { store_prepared_record(mut db,move record,.None)? }
+        return
+    }
+    let params: Vec<str> = []
+    for record in move records { bind_record(mut params,move record) }
+    let inserted = openmsp.postgres.query(mut db,
+        c"INSERT INTO work.records(tenant,family,row_id,revision,sealed) VALUES($1,$2,$3,$4::numeric,$5),($6,$7,$8,$9::numeric,$10),($11,$12,$13,$14::numeric,$15),($16,$17,$18,$19::numeric,$20),($21,$22,$23,$24::numeric,$25),($26,$27,$28,$29::numeric,$30) RETURNING tenant,family,row_id,revision::text",
+        params.view_of(),4,6)?
+    if !assertion_inserts_match(params,inserted) { fail conflict("stale record") }
+}
+
+priv fn queue_assertion_record<T: std.Json>(mut db: openmsp.postgres.Session,mut pending: Vec<PreparedRecord>,
+    t: Tx,address: RecordLocation,revision: u64,data: T)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let record = prepare_record(t.secret,t.tenant,address,revision,data) catch { error => {
+        // Preserve an earlier insert failure ahead of a later local fault.
+        flush_assertion_records(mut db,mut pending)?
+        fail error
+    } }
+    match assertion_insert(pending.len(),record.sealed.len()) {
+        .Hold => pending.push(move record)
+        .Group => {
+            pending.push(move record)
+            flush_assertion_records(mut db,mut pending)?
+        }
+        .Single => {
+            flush_assertion_records(mut db,mut pending)?
+            store_prepared_record(mut db,move record,.None)?
+        }
+    }
+}
+
+priv fn append_assertion_pairs(mut db: openmsp.postgres.Session,t: Tx,first: u64)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let pending: Vec<PreparedRecord> = []
+    for i in 0..t.data.journal.len() {
+        let key = t.data.journal[i].change.entity_id
+        let row = t.data.lookup("assertion",key) ?? fail conflict("missing assertion effect")
+        let slot = row_order_address(t.secret,t.tenant,first+i)
+        let address = record_location(t.secret,t.tenant,RecordKey { family:"assertion",id:key.clone() })
+        queue_assertion_record(mut db,mut pending,t,slot,0,"assertion/$key")?
+        queue_assertion_record(mut db,mut pending,t,address,1,row)?
+    }
+    flush_assertion_records(mut db,mut pending)?
+}

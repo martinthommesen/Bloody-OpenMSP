@@ -12,6 +12,8 @@ At query time, reject an invalid selection, a repeated ID or a journal position 
 
 In the [live trial](record-assertion-ingest.md), use the client’s first page of two service observations and the operator’s continuation. The first page contains the manual confirmation and the withdrawn relationship. Token `2` takes precedence over offset 1 and returns the five remaining observations. Verify each row, the visible total, the continuation and the consistency fields against v25. Confirm the source checkpoint and destination records remain unchanged.
 
+The [node fixture](../../tests/postgres/node_detail.blood) also compares a continuation containing an observation whose envelope exceeds 16 KiB. The [complete selection checks](record-fact-counts.md#check-a-complete-selection) apply even to a one-row page. Require a 409 for a member beyond the node count and for an outgoing member without a count. Neither refusal may change the stored evidence.
+
 ## Run the offline checks
 
 ```sh
