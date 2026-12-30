@@ -18,7 +18,7 @@ Write · Access `any` · Scope `tenant` · Retry `replay`
 
 Pass `kind` and `title` for a new item. An incident uses `TROUBLE_TICKET`. Priority defaults to 2, severity to `MINOR` and visibility to `PUBLIC_REQUESTER`. For a [catalog order](../catalog.md), use `catalog_request` instead. Supply selected fields as text in `catalog_request.values`. Leave out unselected fields. The [workspace form](../catalog.md) uses `value_mode` set to `browser_form` for placeholders. Returns `work_item` with an ID, display key and version. Requesters can submit incidents and orders but cannot set assignments or select an SLA policy.
 
-Only a trouble ticket accepts the optional [reported type](../verification/ticket-type.md) in `ticket_type`. Use a business label such as `Bill Dispute` on one line with 1–128 Unicode characters, visible text and no surrounding whitespace. The ticket retains the exact label, including case and internal spaces. Omit it to leave the type unspecified. The label can reach readers and subscribed systems, so keep personal details and secrets out. It has no effect on routing or priority.
+Only a trouble ticket accepts the optional [reported type](../verification/ticket-type.md) in `ticket_type`. Use a business label such as `Bill Dispute` on one line with 1–128 Unicode characters, visible text and no surrounding whitespace. The ticket retains the exact label, including case and internal spaces. Omit it to leave the type unspecified. The label can reach readers and subscribed systems, so keep personal details and secrets out. The label leaves work assignment, priority and work kind unchanged. A subscription’s `contains` filter can match the label or the field name `ticket_type` in a local work event.
 
 ## GetWorkItem
 
