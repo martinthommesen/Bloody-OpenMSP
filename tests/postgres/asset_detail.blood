@@ -69,6 +69,29 @@ priv struct RecordAssetSource {
     priv original: Tx
     priv checkpoint: str
     priv reads: Vec<ServiceRead>
+    priv unreadable: Vec<ServiceRead>
+}
+
+// Check the refusals on v25 before adding a wrong-owner asset to the
+// staged copy. Only a valid request should encounter the storage fault.
+priv fn unreadable_asset_calls(s: Server,site: str) -> Vec<ServiceRead>
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    let calls: Vec<ServiceRead> = []
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    for who in [staff,site_principal("viewer")] {
+        let q = field("asset_id","wrong-owner")
+        q.set("tenant_id","acme")
+        if who.role == .Requester { q.set("site_id",site) }
+        let extra = q.clone()
+        extra.toggle("details",true)
+        calls.push(checked_setting(s,who,.GetAsset,extra,.Err(invalid("unexpected field details"))))
+        if who.role == .Requester {
+            let other = Principal { tenant:"acme",actor:"viewer",role:.Client }
+            calls.push(checked_setting(s,other,.GetAsset,extra,.Err(denied())))
+        }
+        calls.push(ServiceRead { who:who.clone(),op:.GetAsset,input:q,answer:.Err(conflict("record does not match its address")) })
+    }
+    calls
 }
 
 priv fn record_asset_source(path: str) -> RecordAssetSource
@@ -130,6 +153,7 @@ priv fn record_asset_source(path: str) -> RecordAssetSource
         asset_reference_read(s,staff,stale,.Rejected(409))?,
         asset_reference_read(s,viewer,previous,.Rejected(409))?
     ]
+    let unreadable = unreadable_asset_calls(s,q.require("site_id")?)
     let source = open_verified_source(path,s.secret,checkpoint)?
     defer close_verified_source(move source)
     let .Some(provider) = next_source_partition(mut source)? else { fail missing("provider") }
@@ -138,7 +162,7 @@ priv fn record_asset_source(path: str) -> RecordAssetSource
     let SourcePartition { data:directory,.. } = move provider
     let SourcePartition { data,.. } = move company
     let original = Tx { who:staff,op:.GetAsset,tenant:"acme",secret:s.secret.clone(),now:wall_seconds(),data,directory }
-    RecordAssetSource { original,checkpoint,reads }
+    RecordAssetSource { original,checkpoint,reads,unreadable }
 }
 
 priv fn copy_asset_trial_row(mut t: Tx,source: Tx,family: str,id: str) {
@@ -147,7 +171,8 @@ priv fn copy_asset_trial_row(mut t: Tx,source: Tx,family: str,id: str) {
 
 // Substitute a frozen source only at the two storage primitives. Exercise
 // the actual read plan, authorization, handler and consistency checkpoint.
-priv fn projected_asset_answer(source: Tx,p: Principal,q: Doc) -> Result<Doc,Fault> fails { Fault } {
+priv fn projected_asset_answer(source: Tx,p: Principal,q: Doc,asset_fault: Option<Fault> = .None)
+    -> Result<Doc,Fault> fails { Fault } {
     let t = Tx { tenant:source.tenant.clone(),who:p.clone(),op:.GetAsset,secret:source.secret.clone(),
         now:source.now,directory:source.directory.clone() }
     t.data.archived = JournalPrefix { count:source.seq(),first:source.data.first_hash(),head:source.head() }
@@ -174,7 +199,10 @@ priv fn projected_asset_answer(source: Tx,p: Principal,q: Doc) -> Result<Doc,Fau
                     }
                 }
             }
-            .Asset(id,_) => copy_asset_trial_row(mut t,source,"asset",id)
+            .Asset(id,_) => {
+                if asset_fault is .Some(e) { return .Err(e.clone()) }
+                copy_asset_trial_row(mut t,source,"asset",id)
+            }
             .Space(id,_,_) => {
                 if !site_staff(t) { fail conflict("site viewers must not load space paths") }
                 copy_asset_trial_row(mut t,source,"site_space",id)
@@ -200,6 +228,11 @@ test "indexed asset detail matches v25 rights, custody history, current location
         assert sample.reads.len() == 21
         for read in sample.reads {
             assert same_service_answer(read,projected_asset_answer(sample.original,read.who,read.input)?)
+        }
+        assert sample.unreadable.len() == 5
+        for read in sample.unreadable {
+            let fault = conflict("record does not match its address")
+            assert same_service_answer(read,projected_asset_answer(sample.original,read.who,read.input,.Some(fault))?)
         }
     }
 }
@@ -232,6 +265,18 @@ priv fn compare_record_asset_detail(config: openmsp.postgres.Config,path: str)
         assert same
     }
     assert alarm_record_digest(mut db)? == before
+
+    let row = field("id","wrong-owner")
+    row.set("tenant_id","west")
+    row.number("version",1)
+    let address = record_location(secret,"acme",RecordKey { family:"asset",id:row.require("id")? })
+    assert lookup_record(mut db,address)?.is_none()
+    store_record(mut db,secret,"acme",address,1,row)?
+    let added = alert_trial_contents(mut db,secret)?
+    let progress = trial_progress_rows(mut db)?
+    assert sample.unreadable.len() == 5
+    for read in sample.unreadable { compare_observation_call(mut db,read)? }
+    assert alert_trial_contents(mut db,secret)? == added && trial_progress_rows(mut db)? == progress
 }
 
 priv fn asset_grant_batch(count: u64,repeat: bool) -> bool {
