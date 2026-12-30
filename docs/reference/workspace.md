@@ -113,7 +113,7 @@ The authenticated PUT route supplies `attachment_id`, `expires` and `signature` 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-As the uploader, supply `attachment_id` after the PUT finishes. Returns the verified `attachment`. Missing bytes or an expired pending upload prevent publication.
+As the uploader, supply `attachment_id` after the PUT finishes. The first confirmation checks the stored file against the upload declaration before returning the verified `attachment`. Missing bytes return 404. An expired pending upload or mismatched file returns 409 and leaves the upload pending.
 
 ## ListAttachments
 
@@ -131,7 +131,7 @@ Pass a verified `attachment_id` for the file metadata, `presigned_get_url` and `
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-The authenticated GET route passes `attachment_id`, `expires` and `signature` from a download URL. The command rechecks access and returns `filename` and base64 `data`. The object route serves the decoded file.
+The authenticated GET route passes `attachment_id`, `expires` and `signature` from a download URL. The command rechecks access and [verifies the stored file](../verification/attachment-evidence.md) before returning `filename` and base64 `data`. Missing bytes return 404. A mismatch returns 409. The object route serves the decoded file.
 
 ## DeleteAttachment
 
