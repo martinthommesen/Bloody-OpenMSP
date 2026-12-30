@@ -44,6 +44,7 @@ A successful check returns the [format](store-formats.md), aggregate counts and 
 - A provider directory, valid company identities and an entry for each stored company
 - The encrypted current records, every historical segment, the audit chain and its anchors
 - Agreement between the final change for each record and the [current projection](../application/store_audit.blood), including deletions and readable profiles
+- Every attachment declaration against its stored body, digest, size and work item, including orphan blobs; see [attachment evidence](verification/attachment-evidence.md)
 - Every retained [monitoring history](telemetry.md#how-history-is-stored) against its own measurement policy, including earlier revisions
 - Each occupied retry page against its recorded revision, the stored request fingerprints and the total numbers of historical segments and pages
 

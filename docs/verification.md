@@ -41,6 +41,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | When changing | Start with |
 | --- | --- |
 | [Commands, access and encrypted storage](verification/core.md) | Follow a change from role checks to the restored journal. |
+| [Attachment evidence](verification/attachment-evidence.md) | Check stored bytes against declarations on download, confirmation and recovery. |
 | [Verified source](verification/source.md) | Read a frozen snapshot in order and reject an incomplete transfer. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |

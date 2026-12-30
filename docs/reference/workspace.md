@@ -93,13 +93,13 @@ To stage a file, pass `work_item_id`, `filename`, `visibility`, `byte_size` and 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`. The command returns `stored` after checking the pending file's digest and size. Confirmation must follow before readers can download it.
+The authenticated PUT route supplies `attachment_id`, `expires` and `signature` from the upload URL and encodes the bytes as base64 `data`; the raw HTTP PUT carries no command key, so each raw PUT is a fresh request. A fresh `PutAttachment` returns `stored` after checking the pending file's format, size and digest. Before the deadline, the uploader may send another fresh `PutAttachment` to replace staged bytes with the exact declared bytes; invalid bytes return 400 and leave prior staged bytes unchanged. An invalid or expired grant, an already-verified upload, or a pending upload past its deadline returns 403 `access denied`. A keyed `PutAttachment` replay with the same key and input returns its saved receipt after current attachment, work visibility and audience checks and cannot rewrite bytes; use a fresh PUT or new command key before expiry to correct staged bytes. Confirmation must follow before readers can download it.
 
 ## ConfirmAttachmentUpload
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-As the uploader, supply `attachment_id` after the PUT finishes. Returns the verified `attachment`. Missing bytes or an expired pending upload prevent publication.
+As the uploader, supply `attachment_id` after the PUT finishes. Before the five-minute deadline, the first confirmation of a pending upload verifies the stored file against its declaration and returns the verified `attachment`. Missing bytes return 404 `blob not found`; a mismatch returns 409 `stored file does not match its attachment` and leaves the upload pending for a corrected `PutAttachment` before the deadline. An expired pending upload returns 409 `upload window ended`. An already-verified confirmation returns saved metadata; a keyed retry repeats current attachment lookup, work visibility and audience checks and replays the saved receipt. Neither rechecks the body. Pending uploads are hidden from non-uploaders with 404 `attachment not found`; a verified non-uploader confirmation returns 403 `access denied` after prechecks. See the [remediation matrix](../verification/attachment-evidence.md#rejections-and-remediation).
 
 ## ListAttachments
 
@@ -111,13 +111,13 @@ Pass `work_item_id` to get visible `attachments`, `deletable_attachment_ids`, `u
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Pass a verified `attachment_id` for the file metadata, `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes.
+Pass a verified `attachment_id` for the file metadata, `presigned_get_url` and `expires_at`. Fetch with the same identity. Request a fresh link after five minutes. A pending upload returns 409 `unverified attachment` for its uploader and is hidden from non-uploaders with 404 `attachment not found`.
 
 ## ReadAttachment
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-The authenticated GET route passes `attachment_id`, `expires` and `signature` from a download URL. The command rechecks access and returns `filename` and base64 `data`. The object route serves the decoded file.
+The authenticated GET route passes `attachment_id`, `expires` and `signature` from a download URL. After resolving the attachment, current work visibility and stored visibility/audience, it checks the signed grant and verifies the stored file before returning `filename` and base64 `data`; the object route serves decoded bytes. Pending uploads return 409 `unverified attachment` to the uploader and are hidden from non-uploaders with 404 `attachment not found`. Audience or grant denial returns 403 `access denied`. Missing bytes return 404 `blob not found`; a verified mismatch returns 409 and requires recovery from a verified copy. See [attachment prechecks and remediation](../verification/attachment-evidence.md#command-prechecks).
 
 ## DeleteAttachment
 
