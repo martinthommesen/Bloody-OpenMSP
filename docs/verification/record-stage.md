@@ -13,6 +13,7 @@ The [adapter](../../adapters/database/postgres/stage.blood) checks the role and 
 
 ## Handle an interruption
 
+- If the adapter cannot confirm a rollback, preserve both stores and inspect the target before retrying. An error alone cannot establish that the target is unchanged.
 - If the commit outcome is unknown, keep both stores intact. Retry with the same inputs against the same target. A confirmed install or reconciliation resolves that attempt. Still require an unchanged readback and the independent owner check.
 - If a checkpoint differs, an owner is missing, readback disagrees or the target has advanced, stop. Preserve both stores and investigate. Never overwrite the target to force a match. For a separate trial use a fresh, empty database.
 
@@ -28,4 +29,34 @@ blood test tests/postgres/transfer.blood --engine native
 
 Require an exhaustive `Proved` result for [RecordStage](../../tests/state/record_stage.blood) over 8 states and 64 transitions. Start with the provider and vary a stored numeric slug, a directory-only company and whether the target already contains this snapshot. Check exact counts and unchanged retries. A missing directory or a partition count that differs from the source must fail. A conflict, refusal or lost reply must never produce a success report. Model both possible outcomes of a lost commit reply and allow retry from either.
 
-The [transfer model](../../tests/state/record_transfer.blood) also checks a different pin and later writes. Neither model exercises SQL, disk durability, concurrency, unlisted target scopes or whole-database rollback. Run the [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) with the [live controls](../../tests/postgres/live.blood) for real transaction and retry evidence.
+Require `Proved` for the [transfer model](../../tests/state/record_transfer.blood) over 3 states and 18 transitions. It checks a different pin, later writes and lost replies. A changed target can report its original conflict only after a confirmed rollback. A failed rollback must surface as a database error. Neither model exercises SQL, disk durability, concurrency, unlisted target scopes or whole-database rollback. Run the [private PostgreSQL comparison](postgres-runner.md#exercise-the-private-database) with the [live controls](../../tests/postgres/live.blood) for real transaction and retry evidence.
+
+## Reproduce a failed rollback during import
+
+In a fresh Bash shell, follow the [private cluster procedure](stage-lab.md) from tool preparation through the preflight and layout check. Continue in that shell with the empty, disposable target. Keep other clients off the target. The adapter sets a ten-second idle-in-transaction timeout.
+
+```sh
+(
+    unset OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_STREAM
+    unset OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
+    export OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"
+    export BLOOD_NO_VERDICT_CACHE=1 BLOOD_TOOLCHAIN_AUTO=0 LD_LIBRARY_PATH="$CLIENT_LIB"
+    check_empty_target() {
+        require_layout || return 1
+        local counts
+        counts=$(owner_psql qualification -Atqc "
+            SELECT (SELECT count(*) FROM work.source_snapshot),
+                   (SELECT count(*) FROM work.transfer_progress),
+                   (SELECT count(*) FROM work.records),
+                   (SELECT count(*) FROM work.members)") || return 1
+        test "$counts" = '0|0|0|0'
+    }
+    check_empty_target || exit 1
+    OPENMSP_TEST_RECOVERY=controls timeout 7200s blood test tests/postgres/stage_rollback.blood --engine native --show-output || exit $?
+    check_empty_target
+)
+```
+
+Require exit 0, one uncached pass, no skips or refusals and a single `PostgreSQL stage rollback timeout verified.` line. Confirm one idle-in-transaction termination for this run in the private `$SOCKET/server.log`. Then [stop the cluster](stage-lab.md#stop-the-cluster).
+
+The [test](../../tests/postgres/stage_rollback.blood) interrupts the first partition after inserting the transfer header. An immediate failure returns the original 409 after rollback. A 12-second pause lets the server close the connection first. The adapter must return 503 `store_unavailable` because it cannot confirm the rollback. Both attempts must leave the frozen source unchanged and the target empty. A lost commit reply requires [separate recovery](#handle-an-interruption).
