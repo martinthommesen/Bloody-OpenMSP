@@ -1,0 +1,135 @@
+namespace openmsp
+
+priv struct FileRecoveryTrial {
+    priv frozen: Server
+    priv local: Server
+    priv source: StoreInspection
+    priv saved: StoreInspection
+    priv request: Doc
+    priv reply: Doc
+    priv expected: Tx
+}
+
+// The encrypted subject contributes to the journal head and later IDs.
+// Replay the tape only while creating each synthetic v25 starting point.
+priv fn file_trial_source(path: str) -> Server needs { std.sys.Clock,std.sys.Fs,std.test.Asserts } fails { Fault } {
+    provide { std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(430)
+        let (s,_,_) = subject_note_source(path)?
+        s
+    }
+}
+
+priv fn file_recovery_trial(original: str,comparison: str) -> FileRecoveryTrial
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let frozen = file_trial_source(original)?
+    let source = inspect_store(frozen.path,frozen.secret,"")?
+    let local = file_trial_source(comparison)?
+    let _ = inspect_store(local.path,local.secret,source.snapshot_id)?
+    let who = assigned_responder()
+    let expected = mixed_ticket_source(frozen,source,who)?
+    let request = log_declaration()
+    request.set("tenant_id","acme")
+    request.set("visibility","TENANT_INTERNAL")
+    request.set("data","YWJj")
+    request.set("idempotency_key","saved-file")
+    let reply = run_command(local.path,local.secret,who,.UploadAttachment,request)?
+    let saved = inspect_store(local.path,local.secret,"")?
+    assert saved.rows == source.rows+2 && saved.journal_entries == source.journal_entries+2 && saved.receipts == source.receipts+1
+    // v25 reloads receipts in page order. Run the identical command on the
+    // original decoded data to retain the record store's append order.
+    let posted = commit_test(mut expected,.UploadAttachment,request)?
+    let same = posted.ordered() == reply.ordered()
+    assert same && reply.read<AttachmentStatus>("upload_status")? == .Verified
+    let stored = mixed_ticket_source(local,saved,who)?
+    assert same_alarm_partition(expected.data,stored.data,false) && same_alarm_partition(expected.directory,stored.directory,true)
+    FileRecoveryTrial { frozen,local,source,saved,request,reply,expected }
+}
+
+priv struct FileProbe {
+    priv instant: i64
+    priv call: ServiceRead
+}
+
+priv fn observe_file(mut probes: Vec<FileProbe>,s: Server,who: Principal,op: Operation,q: Doc,status: u64 = 200)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault } {
+    let call = observed_service(s,who,op,q)
+    let result = match call.answer {
+        .Ok(body) => {
+            if status != 200 { fail conflict("unexpected file success") }
+            body.clone()
+        }
+        .Err(e) => {
+            if e.status != status { fail conflict("unexpected file refusal") }
+            Doc {}
+        }
+    }
+    probes.push(FileProbe { instant:std.sys.Clock.wall().ns,call })
+    result
+}
+
+priv fn file_recovery_probes(trial: FileRecoveryTrial) -> Vec<FileProbe>
+    needs { std.sys.Clock,std.sim.ClockCtrl,std.sys.Fs,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = trial.local
+    let actor = trial.expected.who
+    let requester = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let other = Principal { tenant:"acme",role:.Requester,actor:"other" }
+    let company = Principal { tenant:"acme",role:.Client,actor:"desk" }
+    let probes: Vec<FileProbe> = []
+    let replay = observe_file(mut probes,s,actor,.UploadAttachment,trial.request)?
+    let exact = replay.ordered() == trial.reply.ordered()
+    assert exact
+    let changed = trial.request.clone()
+    changed.set("data","eHl6")
+    let _ = observe_file(mut probes,s,actor,.UploadAttachment,changed,409)?
+    let file = trial.reply.only("attachment_id")
+    let grant = observe_file(mut probes,s,actor,.CreateAttachmentDownloadUrl,file)?
+    let row = trial.expected.get("attachment",file.require("attachment_id")?)?
+    let metadata = grant.child("attachment").ordered() == row.ordered() && row.require("content_type")? == "text/plain" &&
+        row.require("work_item_id")? == work_by_ref(trial.expected,"INC-1")?.require("id")? &&
+        row.require("uploaded_by_pseudonym_id")? == actor.actor && row.require("visibility")? == "TENANT_INTERNAL" &&
+        row.read<u64>("byte_size")? == 3 && row.require("sha256_digest")? == digest("abc")
+    assert metadata && grant.time("expires_at")? == wall_seconds()+300
+    let get = file_request(grant.require("presigned_get_url")?)?
+    let body = observe_file(mut probes,s,actor,.ReadAttachment,get)?
+    let bytes_match = body.require("data")? == trial.request.require("data")? && body.require("filename")? == "evidence.log"
+    assert bytes_match
+    let invalid = get.clone()
+    invalid.set("signature","different")
+    let _ = observe_file(mut probes,s,actor,.ReadAttachment,invalid,403)?
+    let _ = observe_file(mut probes,s,requester,.CreateAttachmentDownloadUrl,file,403)?
+    let _ = observe_file(mut probes,s,other,.CreateAttachmentDownloadUrl,file,404)?
+    let _ = observe_file(mut probes,s,company,.ReadAttachment,get,403)?
+    let own = observe_file(mut probes,s,company,.CreateAttachmentDownloadUrl,file)?
+    let link = file_request(own.require("presigned_get_url")?)?
+    let read = observe_file(mut probes,s,company,.ReadAttachment,link)?
+    let same = read.ordered() == body.ordered()
+    assert same
+    std.sim.ClockCtrl.advance(299000000000)
+    let _ = observe_file(mut probes,s,actor,.ReadAttachment,get)?
+    std.sim.ClockCtrl.advance(1000000000)
+    let _ = observe_file(mut probes,s,actor,.ReadAttachment,get,403)?
+    std.sim.ClockCtrl.advance(3299000000000)
+    let late = observe_file(mut probes,s,actor,.CreateAttachmentDownloadUrl,file)?
+    let fresh = file_request(late.require("presigned_get_url")?)?
+    let _ = observe_file(mut probes,s,actor,.ReadAttachment,fresh)?
+    std.sim.ClockCtrl.advance(1000000000)
+    assert late.time("expires_at")? > wall_seconds()
+    let _ = observe_file(mut probes,s,actor,.ReadAttachment,fresh,403)?
+    let _ = observe_file(mut probes,s,actor,.UploadAttachment,trial.request,403)?
+    let _ = inspect_store(s.path,s.secret,trial.saved.snapshot_id)?
+    let _ = inspect_store(trial.frozen.path,trial.frozen.secret,trial.source.snapshot_id)?
+    probes
+}
+
+test "the ticket file comparison rebuilds its source and checks both link and operator expiry on v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = file_recovery_trial("/files/source.db","/files/comparison.db")?
+        let probes = file_recovery_probes(trial)?
+        assert probes.len() == 16
+        for probe in probes {
+            assert record_command_scope(probe.call.who,probe.call.op,probe.call.input)? == "acme"
+        }
+    }
+}
