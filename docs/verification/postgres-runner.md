@@ -47,6 +47,8 @@ During `Phase.Fresh`, the runner executes the three groups below **one at a time
 
 Before and after each group, the restricted role [opens a new connection](../../tests/postgres/transfer.blood). It must find no snapshot header or transfer progress and no records or memberships for `_provider` or `acme`. These checks cannot rule out rows hidden from that role.
 
+After all three comparisons, the database owner runs the [same query as the stage preparer](../../.agents/skills/guide-setup/prepare_checks.blood). `Stage.Empty` requires the expected private database and owner, inactive row filtering and zero rows in `work.records`, `work.members`, `work.source_snapshot` and `work.transfer_progress`. It stops before installing alarms if any row remains, even for a different company. This guard runs only on the fresh alarm database.
+
 | Stage and file | Direct test title | `controls` marker | `timing-controls` marker |
 | --- | --- | --- | --- |
 | [`Stage.ReadControls`](../../tests/postgres/read_controls.blood) | `private read controls preserve the empty target` | `PostgreSQL alarm read controls verified.` | `PostgreSQL timing read controls verified.` |
@@ -163,9 +165,10 @@ An interruption can leave a postmaster running after the launcher exits. An unce
 
 `PostgresCompetition` requires exhaustive `Proved` across 26 states and 676 generated edges. For each case the model exercises the combined report parser at four job positions with both overlap values and a fixed valid paired group. It accepts the largest representable batch total and rejects one nanosecond more. It checks a one-nanosecond transaction window, exact opening and closing boundaries, touching endpoints and the reported overlap. It rejects zero or excessive connection times, transactions outside the window, missing, extra, swapped, unmatched or unsuccessful jobs, zero durations and failed validity or unchanged-state checks. It cannot observe the live clock.
 
-`PostgresQualification` requires a nonempty exhaustive `Proved` result across 360 states and 1,800 generated edges. It exercises ten fresh stages, seven reopened stages and seven restored stages for an ordinary run and each timing choice. For a wrong live reply it also checks bare passing summaries, swapped markers, altered test names or counts, incompatible timing reports and extra output. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands.
+`PostgresQualification` requires a nonempty exhaustive `Proved` result across 375 states and 1,875 generated edges. It exercises eleven fresh stages, seven reopened stages and seven restored stages for an ordinary run and each timing choice. For a wrong live reply it also checks bare passing summaries, swapped markers, altered test names or counts, incompatible timing reports and extra output. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands.
 
 - At `Stage.ReadControls`, `Stage.AssertionControls` and `Stage.CommandControls`, a passing summary with the wrong marker must stop the run at that group, with no saved totals or timing report.
+- At `Stage.Empty`, a nonzero count in any one of the four tables, wrong peer or database, or incorrectly framed reply must stop the run before `Stage.Live` without saving totals or timings.
 - At `Stage.Rollback`, a passing summary with the wrong marker must stop the run before inventory or dump. The fresh totals and any timing report must remain unchanged.
 
 Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem.
