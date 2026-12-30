@@ -4,7 +4,7 @@ The [bill archive](../../workspace/components/finance/archive.blood) and [downlo
 
 ## Check access before selecting the bill
 
-After current company access and consistency checks, the [reader](../../adapters/database/postgres/bill_detail.blood) requires an exact `site_id`. A missing or suspended site gives 403. An owner must select one company. Owners and company administrators need only the site and the issued bill.
+After current company access and consistency checks, the [reader](../../adapters/database/postgres/site_detail.blood) requires an exact `site_id`. A missing or suspended site gives 403. An owner must select one company. Owners and company administrators need only the site and the issued bill.
 
 For a client or requester, use the [ordered site grants](../../adapters/database/postgres/site_grants.blood) for that actor and role. Check `BILLING` at the transaction time. A grant can cover one site or the whole company. Its start is inclusive and its end exclusive. Revocation or expiry of the issuing grant also ends delegated access. Decode each live grant's rights before fetching a later issuer. An earlier invalid grant must keep its original error.
 
@@ -39,6 +39,8 @@ The model checks ordered lookups including misses, status, complete agreement wi
 
 Use the [ordinary Linux read controls](postgres-runner.md#check-the-temporary-comparisons) on an empty target. First complete the [financial transfer](../../tests/postgres/finance.blood) with nine receipts and an accepted four-line bill totaling 2,801 minor units. The [bill comparison](../../tests/postgres/bill_detail.blood) reuses that local store, adds another site and two delegations, then revokes one issuer. Pin this new source before staging it in a fresh transaction.
 
-Require 26 complete v25 comparisons. Four readers each open the statement and both exports. Two more reads repeat a key with a padded bill ID. The 12 refusals check wrong company, role, grant, site, input and consistency. Compare both owners' records and memberships and all three progress rows before and after.
+Require 26 complete v25 bill comparisons. Four readers each open the statement and both exports. Two more reads repeat a key with a padded bill ID. The 12 refusals check wrong company, role, grant, site, input and consistency. Compare both owners' records and memberships and all three progress rows before and after.
 
-Then insert two separate controls under fresh IDs. Six calls check that access and input errors precede a wrong-owner record, that selecting it gives 409 even with a bad format, and that an unexpected saved line field fails both the statement and CSV export. Recheck the changed fixture image and progress. Close without committing, require an empty target on a fresh connection and verify the source pin again. Timing runs omit this second comparison.
+Before inserting controls, check the [14 site and subscription replies or faults](record-site-detail.md#compare-the-staged-reads) on this same transfer. The client can see prices. The delegate can read the bill but cannot inspect the subscription. Recheck both owners and progress.
+
+Then insert two bill controls under fresh IDs. Six calls check that access and input errors precede a wrong-owner record, that selecting it gives 409 even with a bad format, and that an unexpected saved line field fails both the statement and CSV export. Recheck the changed fixture image and progress. Run the three contract controls and repeat the checks. Close without committing, require an empty target on a fresh connection and verify the source pin again. Timing runs omit this second comparison.
