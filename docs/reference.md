@@ -69,6 +69,7 @@ A [provider operator](administration.md#assign-a-provider-operator) needs a curr
 - **Revision** — Copy the saved record's `version` into `expected_version` when an edit requires it. Reread the result after a conflict and review the change before resubmitting. Some operations require additional revisions, such as the current team and schedule.
 - **Retry** — For `replay` and `omit_secret`, a fresh `idempotency_key` is optional. For `require_key` it is mandatory. Retry with the original key and body to recover the saved response. For `no_receipt`, inspect current state before acting again. See [receipt behavior](commands.md#retry-a-command).
 - **Pagination** — Operations using [standard pagination](../kernel/state.blood) take a `page` object. Set `page_size` to request up to 500 rows. Missing or zero means 100. Copy `page.next_page_token` to `page.page_token` for the next call. Keep the filters unchanged. These offsets can shift when rows change. For a consistent local projection follow [synchronization](sync.md).
+- **[Timestamp inputs](reference/timestamps.md)** — When a command accepts Unix seconds, supply a positive integer. Omit an optional field to use its default. Check the command for stricter date formats.
 - **Consistency** — To require a minimum committed position, pass `consistency.min_jetstream_seq`. Use `consistency.expected_store_epoch_id` to reject a different store epoch. A mismatch returns a conflict.
 
 ## Example
