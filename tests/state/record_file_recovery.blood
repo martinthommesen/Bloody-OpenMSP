@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv struct FileRecoveryModel {
+    priv trial: FileRecoveryTrial
+    priv probes: Vec<FileProbe>
+    priv position: RecordPosition
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FileRecovery { Stored, Checked, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum FileImage {
+    Exact, EarlierGeneration, RowOrder, WrongTicket, MissingBody, ReplacedBody, BrokenLink,
+    ReceiptOrder, MissingReceipt, Fingerprint, Reply
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum FileRecoveryAction { Inspect(FileImage), Request(u64) }
+
+priv fn inspect_file_image(m: FileRecoveryModel,image: FileImage) -> FileRecovery fails { Fault } {
+    let t = m.trial.expected.clone()
+    let position = m.position.clone()
+    let id = m.trial.reply.require("attachment_id")?
+    let identity = request_identity(t,m.trial.request,checked_assignment(t,t.who.actor)?)? ?? return .Broken
+    match image {
+        .Exact => {}
+        .EarlierGeneration => position.generation = 1
+        .RowOrder => {
+            let row = t.data.rows.remove("attachment/$id") ?? return .Broken
+            t.data.rows.insert("attachment/$id",row)
+        }
+        .WrongTicket => {
+            let row = t.get("attachment",id)?
+            row.set("work_item_id","INC-1")
+            put_row(mut t.data,"attachment",id,row)
+        }
+        .MissingBody => drop_row(mut t.data,"blob",id)
+        .ReplacedBody => {
+            let row = t.get("blob",id)?
+            row.set("data","eHl6")
+            put_row(mut t.data,"blob",id,row)
+        }
+        .BrokenLink => {
+            let size = t.data.journal.len()
+            if size < 2 { return .Broken }
+            t.data.journal[size-1].change.previous_hash = ""
+        }
+        .ReceiptOrder => {
+            let first = t.data.receipts.keys().get(0) ?? return .Broken
+            let prior = t.data.receipts.remove(first) ?? return .Broken
+            t.data.receipts.insert(first,prior)
+        }
+        .MissingReceipt => { let _ = t.data.receipts.remove(identity.key) ?? return .Broken }
+        .Fingerprint | .Reply => {
+            let receipt = t.data.receipts.get(identity.key) ?? return .Broken
+            if image == .Fingerprint { receipt.fingerprint = digest("another upload") }
+            else { receipt.result.remove("audit_seal") }
+            t.data.receipts.insert(identity.key.clone(),receipt)
+        }
+    }
+    let before = std.json.encode(t.data)
+    let accepted = (try check_restored_partition(t,position)).is_ok() && recovered_file_matches(m.trial,position,t.data)?
+    if accepted != (image == .Exact) || before != std.json.encode(t.data) { return .Broken }
+    if accepted { .Checked } else { .Stored }
+}
+
+priv fn file_recovery_step(m: FileRecoveryModel,a: FileRecoveryAction) -> FileRecovery fails { Fault } {
+    match a {
+        .Inspect(image) => inspect_file_image(m,image)?
+        .Request(i) => {
+            let probe = m.probes.get_view(i) ?? return .Broken
+            let t = m.trial.expected.clone()
+            t.now = probe.instant.to_u64()/1000000000
+            let result = service_readback(t,probe.call)?
+            if same_service_answer(probe.call,result) { .Stored } else { .Broken }
+        }
+    }
+}
+
+impl verify.Named<FileRecoveryAction> for FileRecoveryModel {
+    fn action_name(_m: Self,a: FileRecoveryAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<FileRecovery,FileRecoveryAction> for FileRecoveryModel {
+    fn init(_m: Self,mut out: Vec<FileRecovery>) { out.push(.Stored) }
+    fn actions(m: Self,s: FileRecovery,mut out: Vec<FileRecoveryAction>) {
+        if s == .Stored {
+            for image in FileImage.values() { out.push(.Inspect(image)) }
+        } else {
+            for i in 0..m.probes.len() { out.push(.Request(i)) }
+        }
+    }
+    fn step(m: Self,_s: FileRecovery,a: FileRecoveryAction) -> Option<FileRecovery> {
+        .Some(file_recovery_step(m,a) ?? FileRecovery.Broken)
+    }
+    fn check(_m: Self,s: FileRecovery,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("FileRecovery",.Custom("changed file evidence or response"))) }
+    }
+}
+
+test "model: exact ticket file recovery preserves the recorded decisions before and after expiry" {
+    let model = provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let trial = file_recovery_trial("/files/frozen.db","/files/local.db")?
+        let position = worker_checkpoint(trial.expected)?
+        position.generation = 2
+        let probes = file_recovery_probes(trial)?
+        assert probes.len() == 16
+        FileRecoveryModel { trial,probes,position }
+    }
+    let spec = verify.spec<FileRecoveryModel,FileRecovery,FileRecoveryAction>(model)
+    let run = spec.try_explore(.{ name:"FileRecovery",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 27
+}
