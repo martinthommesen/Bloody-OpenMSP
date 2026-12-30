@@ -27,7 +27,42 @@ priv fn order_progress_trial(s: Server) -> (str,Vec<ReviewDetailRead>)
     let active = conflict("Use the current reservation to report the outcome.")
     let reads: Vec<ReviewDetailRead> = [review_detail_read(s,worker,op,pins,.Err(active))]
     std.sim.ClockCtrl.set_wall_base(deadline.to_i64()*1000000000)
-    reads.push(review_detail_read(s,worker,op,pins,.Ok(expected)))
+    reads.push(review_detail_read(s,worker,op,pins,.Ok(expected.clone())))
+
+    let owner = Principal { tenant:"*",role:.Owner,actor:"runner" }
+    let edge = Principal { tenant:"acme",role:.Edge,actor:"runner" }
+    let west = Principal { tenant:"west",role:.Worker,actor:"runner" }
+    let other = Principal { tenant:"acme",role:.Worker,actor:"another" }
+    let lease = field("lease",job.require("lease")?)
+    let ahead = lease.clone()
+    ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    reads.push(review_detail_read(s,worker,op,ahead,.Err(conflict("replica behind requested sequence"))))
+    reads.push(review_detail_read(s,owner,op,lease,.Err(invalid("unexpected field lease"))))
+    for who in [owner,edge,west] {
+        reads.push(review_detail_read(s,who,op,pins,.Err(denied())))
+    }
+    let operation = job.require("operation_id")?
+    reads.push(review_detail_read(s,other,op,field("operation_id",operation),.Err(denied())))
+    reads.push(review_detail_read(s,worker,op,Doc {},.Err(invalid("missing or invalid operation_id"))))
+    reads.push(review_detail_read(s,worker,op,field("operation_id"," $operation"),.Err(invalid("use an exact operation_id"))))
+    reads.push(review_detail_read(s,worker,op,field("operation_id","absent"),.Err(denied())))
+    for key in ["connector_binding_id","connector_binding_version","payload_digest"] {
+        let changed = pins.clone()
+        if key == "connector_binding_version" { changed.number(key,pins.num(key)+1) } else { changed.set(key,"changed") }
+        reads.push(review_detail_read(s,worker,op,changed,.Err(conflict("Check the original provider dispatch."))))
+    }
+    let unversioned = pins.clone()
+    unversioned.remove("connector_binding_version")
+    reads.push(review_detail_read(s,worker,op,unversioned,.Err(invalid("invalid connector_binding_version"))))
+    let padded = pins.clone()
+    padded.set("payload_digest"," ${pins.text("payload_digest")}")
+    reads.push(review_detail_read(s,worker,op,padded,.Err(invalid("use an exact payload_digest"))))
+
+    // Neither a failed check nor a caller-supplied key can consume the read.
+    let retry = pins.clone()
+    retry.set("idempotency_key","check-again")
+    std.sim.ClockCtrl.set_wall_base((deadline+1).to_i64()*1000000000)
+    reads.push(review_detail_read(s,worker,op,retry,.Ok(expected)))
     assert inspect_store(s.path,s.secret,"")? == before
     (before.snapshot_id.clone(),reads)
 }
@@ -37,9 +72,38 @@ test "the original order worker can read both dispatch revisions at the deadline
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let s = transport_fixture("/order/progress.db")?
         let (_,reads) = order_progress_trial(s)?
-        assert reads.len() == 2 && reads[1].call.answer.is_ok()
+        assert reads.len() == 17 && reads[1].call.answer.is_ok() && reads[16].call.answer.is_ok()
         let call = reads[1].call
         assert !call.op.route().writes()
         assert (try record_command_scope(call.who,call.op,call.input)) is .Ok(tenant) && tenant == "acme"
+        for write in [Operation.ClaimOrderStep,.ReportOrderStep,.RecordDelayedOrderReceipt] {
+            let refused = try record_command_scope(call.who,write,call.input)
+            assert refused is .Err(e) && e.status == 400 && e.message == "command outside record qualification"
+        }
+    }
+}
+
+priv fn compare_record_order_progress(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let clock = std.sys.Clock.wall().ns
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(clock)
+        let s = transport_fixture(path)?
+        let (pin,reads) = order_progress_trial(s)?
+        {
+            let db = openmsp.postgres.connect(config)?
+            defer openmsp.postgres.close(move db)?
+            let before = stage_alert_states(mut db,s,pin)?
+            let marks = trial_progress_rows(mut db)?
+            assert marks.len() == 3
+            for read in reads {
+                std.sim.ClockCtrl.set_wall_base(read.at)
+                compare_observation_call(mut db,read.call)?
+            }
+            assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
+        }
+        expect_empty_acme_target(config,s.secret)?
+        let _ = inspect_store(path,s.secret,pin)?
     }
 }
