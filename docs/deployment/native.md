@@ -6,6 +6,8 @@ Use a trusted Linux x86-64-v3 host and synthetic data. This pre-alpha exercise r
 
 Use an unprivileged account, a clean Git checkout and the [pinned build environment](../development.md). Build and test `./openmsp` from that revision. The [staging tool](../../.agents/skills/guide-setup/stage_native.blood) needs Git, GNU binutils and coreutils in `/usr/bin`, system tzdata and a private local executable filesystem. Keep the checkout and destination under your exclusive control for the whole run.
 
+The staged executable runs with an empty environment. Install its libraries in the system loader's search path, including libpq when linked. The [runtime check](verify-runtime.md) needs writable space under `/tmp` for a private directory and a disposable encrypted store. It uses synthetic records and generates its own key.
+
 Obtain the 64 lowercase hex digits of the approved executable's SHA-256 from your trusted build record. A digest calculated from an unreviewed download cannot establish its origin. Set `APPROVED_SHA256` to that value. Run from the checkout root in Bash.
 
 ```bash
@@ -16,9 +18,17 @@ release="$(realpath "$parent")/release"
 blood run .agents/skills/guide-setup/stage_native.blood -- "$release" "${APPROVED_SHA256:?select the approved build}"
 ```
 
-Require exit zero and retain the printed SHA-256 of `SHA256SUMS` independently with the approved binary digest, source revision and build records. The directory contains only `openmsp`, `INSTALL.md` (this guide), `LICENSE`, `package.blood`, `package.lock`, `RELEASE.json` and `SHA256SUMS`. Keep keys, stores, backups and local settings outside this directory. The release record names the source checkout and direct ELF dependencies. It cannot prove which sources produced an executable. Checksums do not sign a release.
+Before writing `SHA256SUMS`, the stager runs three commands from the new directory. Each has a 30-second timeout. The stager captures the output and stops at the first failure.
+
+1. `./openmsp methods --json` must identify `CreateTenant` and `UpsertBusinessCalendar` as writes.
+2. `./openmsp verify-runtime` must exit 0 with only `{"ready":true}` and one newline on standard output. Standard error must be empty. This checks the Oslo clock transition, a store write, readback and cleanup.
+3. `./openmsp verify-runtime extra` must exit 1 with empty standard output and only `{"status":400,"code":"invalid_argument","message":"verify-runtime takes no arguments"}` and one newline on standard error.
+
+Require the stager to exit zero and print just the SHA-256 of `SHA256SUMS` on one line. Retain it independently with the approved binary digest, source revision and build records. The directory contains only `openmsp`, `INSTALL.md` (this guide), `LICENSE`, `package.blood`, `package.lock`, `RELEASE.json` and `SHA256SUMS`. Keep keys, stores, backups and local settings outside this directory. The release record names the source checkout and direct ELF dependencies. It cannot prove which sources produced an executable. Checksums do not sign a release.
 
 Staging requires a new absolute directory under a canonical mode 0700 parent. It refuses any existing output, even an empty directory. Use regular files with one link, a dynamically linked executable up to 256 MiB and system library names without embedded search paths. If a check fails or the process stops, leave the incomplete directory alone. Correct the cause and retry with a new name. Only use a release with an independently retained checksum from a completed run.
+
+After an interruption or a failed runtime check, a temporary directory can remain under `/tmp`. Confirm its ownership and contents before removing anything. Never clear a shared temporary directory.
 
 ## Verify without Blood
 
@@ -54,13 +64,14 @@ sha256sum --check --strict SHA256SUMS
 cat RELEASE.json
 ```
 
-Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, check the command registry in the same shell.
+Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, check the command registry and repeat the [runtime check](verify-runtime.md) on the receiving host.
 
 ```bash
 env -i ./openmsp methods --json | jq -e 'any(.[]; .name == "CreateTenant" and .write)'
+env -i ./openmsp verify-runtime
 ```
 
-A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. The stager checks the build host's Oslo time zone header. The calendar exercise below checks that the receiving host can actually load it.
+Expect `true` from the registry check and `{"ready":true}` from the runtime check. A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. Staging establishes behavior only on the build host.
 
 ## Rehearse a closed-store restore
 
@@ -200,10 +211,11 @@ cd .agents/skills
 blood test guide-setup/native_stage_model.blood --engine native
 ```
 
-Require exhaustive `Proved` for all three models on Linux.
+Require exhaustive `Proved` for all four models on Linux.
 
 * The restore model checks each copy against all three checkpoints in nine states and 27 edges. A mismatched checkpoint must fail, leave the copy unchanged and allow another verification.
 * The image model covers nine sample images and three digest choices, with 27 states and 324 edges. Only matching, approved ELF64 little-endian x86-64 executable and PIE headers pass the admission check.
 * The path model covers unused, partial and issued directories, with three states and 12 edges. It checks installation, failed startup, timeout and retry at another location against temporary files. A child marked as timed out must fail staging even if it reports exit code zero and prints the expected registry. Attempts at an occupied destination must leave the old executable and manifest status intact.
+* `RuntimeModel` covers two runtime commands and eleven outcomes per command, with 22 states and 242 edges. Each action selects a new outcome or repeats one. Only the exact pair can pass. Missing or incorrect output, mixed streams, trailing text, a missing newline, a reversed exit code or exit 2, a signal, a timeout or a failed launch must stop the sequence. A fresh attempt can succeed.
 
-The Linux examples use real filesystem calls and synthetic process results. The models exclude the loader, concurrent filesystem changes, power loss and release origin. Exercise the real build separately.
+The Linux staging tests use real filesystem calls and synthetic process results. They check that a timeout on the first runtime command or an incorrect usage error leaves no manifest and blocks reuse of the directory. The models exclude the loader, concurrent filesystem changes, power loss and release origin. [Stage the real build](#stage-on-the-build-host) separately.

@@ -50,7 +50,7 @@ The build checks the manifest and all six files, verifies the package list and i
 
 ## Run the checks
 
-With the same shell and local daemon, use the [Blood runner](../../.agents/skills/guide-setup/try_container.blood). It accepts an immutable local image configuration ID of the form `sha256:` plus 64 lowercase hexadecimal digits. Tags and remote endpoints are rejected.
+With the same shell and local daemon, use the [Blood runner](../../.agents/skills/guide-setup/try_container.blood). The ID from `image.id` must match the local image ID reported by that daemon's `docker image inspect`. It must be `sha256:` plus 64 lowercase hexadecimal digits. Tags and remote endpoints are rejected.
 
 ```bash
 blood run .agents/skills/guide-setup/try_container.blood -- "$docker_bin" "$socket" "$image"
@@ -68,7 +68,7 @@ The readback checks the first container’s configuration. Verify actual enforce
 
 For a refusal, check the named step and inspect the daemon locally. Check the runtime libraries and time-zone package first if the default command fails. A warning on a child process's error stream can invalidate the observed result. A 240-second client timeout can leave a container running. Identify it by its exact image ID and start time before stopping it. Remove only the disposable context and image from this exercise once no longer needed. Keep the verified release and evidence.
 
-For the [optional Kubernetes exercise](kubernetes.md), record and preload the **platform manifest digest** for the approved image. The local image configuration ID and a multi-platform index digest identify different objects.
+For the [optional Kubernetes exercise](kubernetes.md), independently verify, record and preload the **platform manifest digest** for the approved Linux amd64 image. The local image ID alone does not establish that digest. A multi-platform index can refer to several manifests.
 
 ## Check the runner
 
