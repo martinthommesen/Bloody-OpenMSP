@@ -13,7 +13,7 @@ An empty ID in a typed detail returns 403 after authorization and consistency ch
 ## Run the offline checks
 
 ```sh
-blood test tests/postgres/published_detail.blood tests/state/record_published_detail.blood --engine native
+blood test tests/postgres/published_detail.blood tests/state/record_published_detail.blood tests/postgres/order_progress.blood --engine native
 blood test tests/postgres/party_detail.blood tests/state/record_party_detail.blood tests/tmf/party_detail.blood --engine native
 ```
 
@@ -23,11 +23,19 @@ Require an exhaustive `Proved` result for 50 states and 750 generated edges in t
 
 The model supplies selected rows from a frozen partition and compares the row or full fault with the authorized source. It checks the saved ticket two hours after opening, the directory, the sequence and the absence of new journal entries and receipts.
 
+Run [PublishedWork](../../tests/state/record_published_detail.blood) once per saved work kind. Require exhaustive `Proved` with 16 states and 96 generated edges for **each** run. Select any of the four [published work collections](../../domains/integrations/resources.blood), including a repeat, switch between the original ID and display key, or switch between an operator and a worker. Across the four runs require eight exact rows, 24 wrong-kind faults (404) and 32 worker denials (403). A denied worker must load no work row. Check the requested key and kind, unchanged input, directory, sequence and journal head, and no new entries or receipts. Both models use frozen partitions and exclude SQL and provider shifts.
+
 ## Compare the private database
 
 The fresh [Linux database exercise](postgres-runner.md#exercise-the-private-database) compares 14 reads on the alarm fixture. Check that an operator in another company cannot read the first company's ticket and that the same display key resolves to a different ticket under that operator's own support lease. A blank time zone on one internal detail request detects accidental [zone loading](../../adapters/clock/inputs.blood). The test compares [sealed records](../../tests/postgres/progress.blood) across all three company scopes before and after the reads.
 
-The work and alarm model excludes SQL and provider shifts. The database comparison above covers a trouble ticket and an alarm. These checks exclude HTTP rendering, list pagination, concurrent changes and timing.
+### Check service orders, changes and problems
+
+Run the [ordinary read controls](postgres-runner.md#check-the-temporary-comparisons). The [dispatch fixture](../../tests/postgres/order_progress.blood) creates a service order (TMF641), change (TMF655) and problem (TMF656) through v25. It claims one dispatch without contacting the provider. Use the saved rows after that claim. The same transfer checks 17 dispatch progress requests, then [12 published work requests](../../tests/postgres/published_detail.blood).
+
+For each work item the operator must receive the complete saved row by both ID and display key. Look up the order key as a change, the change key as a problem and the problem key as an order. Each must give 404. The dispatch worker must get 403 for the matching collection and ID. Compare all six rows and six complete faults with v25 using the [staged command](../../tests/postgres/inventory_detail.blood). Check the source snapshot, both owners’ records and memberships and all three progress rows before and after the work reads. Verify an empty target after rollback and recheck the original snapshot.
+
+The timing controls omit this dispatch fixture. These checks exclude HTTP rendering, list pagination, concurrent changes and timing.
 
 ## Compare a party role
 
