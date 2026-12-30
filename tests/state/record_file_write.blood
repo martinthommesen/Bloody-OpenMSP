@@ -1,0 +1,136 @@
+namespace openmsp
+
+priv struct RecordUploadModel { priv source: Tx }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordUploadUser { Administrator, Client, Requester }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RecordUploadTrial {
+    Keyed, Unkeyed, Discard, Replay, Changed, Removed, Restricted, Private, WrongDigest, MissingWork, OtherTenant
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordUploadCase {
+    priv user: RecordUploadUser = .Requester
+    priv canonical: bool = false
+    priv trial: RecordUploadTrial = .Keyed
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordUploadStep { User(RecordUploadUser), SwitchReference, Trial(RecordUploadTrial) }
+
+priv fn record_upload_agrees(source: Tx,s: RecordUploadCase) -> bool fails { Fault } {
+    let stored = source.clone()
+    let role = match s.user {
+        .Administrator => Role.Admin
+        .Client => Role.Client
+        .Requester => Role.Requester
+    }
+    stored.who.role = role
+    let q = record_upload_input()
+    if s.canonical { q.set("work_item_id",work_by_ref(stored,"INC-1")?.require("id")?) }
+    let replay = s.trial is .Replay | .Changed | .Removed | .Restricted
+    if replay {
+        let prior = commit_test(mut stored,.UploadAttachment,q)?
+        if s.trial == .Removed { let _ = commit_test(mut stored,.DeleteAttachment,prior.only("attachment_id"))? }
+        if s.trial == .Restricted {
+            stored.who.role = .Admin
+            let edit = field("work_item_id","INC-1")
+            edit.set("visibility","MSP_INTERNAL")
+            edit.number("expected_version",1)
+            let _ = commit_test(mut stored,.UpdateWorkItem,edit)?
+            stored.who.role = role
+        }
+        stored.now += 1
+    }
+    match s.trial {
+        .Unkeyed => q.remove("idempotency_key")
+        .Changed => q.remove("work_item_id")
+        .Private => q.set("visibility","MSP_INTERNAL")
+        .WrongDigest => q.set("sha256_digest",digest("different"))
+        .MissingWork => q.set("work_item_id","INC-2")
+        .OtherTenant => q.set("tenant_id","west")
+        _ => {}
+    }
+    let status = match s.trial {
+        .Removed | .MissingWork => 404u64
+        .Restricted => if role == .Admin { 200u64 } else { 404u64 }
+        .Private => if role == .Admin { 200u64 } else { 403u64 }
+        .Changed => 409u64
+        .WrongDigest => 400u64
+        .OtherTenant => 403u64
+        _ => 200u64
+    }
+    let before = std.json.encode(stored.data)
+    let directory = std.json.encode(stored.directory)
+    let full = stored.clone()
+    let expected = try commit_test(mut full,.UploadAttachment,q)
+    if s.trial == .Discard {
+        let discarded = work_detail_snapshot(stored,stored.who)
+        let first = projected_upload(mut discarded,stored,q)?
+        if discarded.data.journal.len() != 2 || discarded.data.receipts.len() != 1 ||
+            first.require("attachment_id")? != stored.id("attachment") { return false }
+    }
+    let pending = work_detail_snapshot(stored,stored.who)
+    let actual = try projected_upload(mut pending,stored,q)
+    if std.json.encode(stored.data) != before || std.json.encode(pending.directory) != directory ||
+        std.json.encode(full.directory) != directory { return false }
+    if status != 200 {
+        return actual is .Err(a) && expected is .Err(b) && a.status == status && std.json.encode(a) == std.json.encode(b) &&
+            pending.data.journal.is_empty() && pending.data.count("blob") == 0 && std.json.encode(full.data) == before
+    }
+    let .Ok(result) = actual else { return false }
+    let .Ok(control) = expected else { return false }
+    if result.ordered() != control.ordered() || pending.head() != full.head() || pending.seq() != full.seq() ||
+        std.json.encode(pending.data.receipts) != std.json.encode(full.data.receipts) { return false }
+    if replay {
+        return pending.data.journal.is_empty() && pending.data.count("blob") == 0 &&
+            pending.data.count("attachment") == 1 && std.json.encode(full.data) == before
+    }
+    let start = stored.data.journal.len()
+    if full.data.journal.len() != start+2 || pending.data.journal.len() != 2 ||
+        std.json.encode(pending.data.journal) != std.json.encode(full.data.journal.slice(start,start+2)) { return false }
+    let id = result.require("attachment_id")?
+    for family in ["attachment","blob"] {
+        if pending.data.count(family) != 1 || std.json.encode(pending.get(family,id)?) != std.json.encode(full.get(family,id)?) {
+            return false
+        }
+    }
+    pending.data.receipts.len() == (if s.trial == .Unkeyed { 0u64 } else { 1u64 })
+}
+
+impl verify.Named<RecordUploadStep> for RecordUploadModel {
+    fn action_name(_m: Self,a: RecordUploadStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordUploadCase,RecordUploadStep> for RecordUploadModel {
+    fn init(_m: Self,mut out: Vec<RecordUploadCase>) { out.push(RecordUploadCase {}) }
+    fn actions(_m: Self,_s: RecordUploadCase,mut out: Vec<RecordUploadStep>) {
+        for user in RecordUploadUser.values() { out.push(.User(user)) }
+        for trial in RecordUploadTrial.values() { out.push(.Trial(trial)) }
+        out.push(.SwitchReference)
+    }
+    fn step(_m: Self,s: RecordUploadCase,a: RecordUploadStep) -> Option<RecordUploadCase> {
+        let next = s
+        match a {
+            .User(user) => next.user = user
+            .Trial(trial) => next.trial = trial
+            .SwitchReference => next.canonical = !s.canonical
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordUploadCase,mut errors: Vec<verify.FailureId>) {
+        if !(record_upload_agrees(m.source,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordUploadModel",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: authorized record uploads preserve both rows and replay without the body" {
+    let model = RecordUploadModel { source:record_upload_source()? }
+    let spec = verify.spec<RecordUploadModel,RecordUploadCase,RecordUploadStep>(model)
+    let run = spec.try_explore(.{ name:"RecordUploadModel",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 66 && run.space.generated_edges() == 990
+}
