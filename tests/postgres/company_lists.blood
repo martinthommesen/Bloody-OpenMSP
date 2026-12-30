@@ -1,29 +1,39 @@
 namespace openmsp
 
-priv fn company_pair_reply(name: str,position: Doc,rows: Vec<Doc>,more: bool = false) -> Doc {
-    let answer = field(name,rows)
-    let meta = field("total_count",2u64)
-    if more { meta.set("next_page_token","1") }
+priv fn expected_company_window(name: str,position: Doc,rows: Vec<Doc>,lo: u64,hi: u64) -> Doc {
+    let answer = field(name,rows.slice(lo,hi))
+    let meta = field("total_count",rows.len())
+    if hi < rows.len() { meta.set("next_page_token","$hi") }
     answer.put("page",meta)
     answer.put("consistency",position)
     answer
 }
 
-// Each pair is in write order. Follow the returned token even with an
-// invalid offset, then check the original total beyond the end.
-priv fn company_pair_reads(mut reads: Vec<ServiceRead>,s: Server,position: Doc,who: Principal,refused: Principal,
+// Follow each returned token with one row per request. The token takes
+// precedence over the deliberately malformed offset on later pages.
+priv fn company_list_reads(mut reads: Vec<ServiceRead>,s: Server,position: Doc,who: Principal,refused: Principal,
     op: Operation,name: str,rows: Vec<Doc>)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
-    assert rows.len() == 2 && rows[0].require("id")? != rows[1].require("id")?
-    let start = field("page",field("page_size",1u64))
-    let first = checked_setting(s,who,op,start,.Ok(company_pair_reply(name,position,rows.slice(0,1),true)))
-    let .Ok(reply) = first.answer else { fail missing("first company page") }
-    let next = field("page_token",reply.child("page").require("next_page_token")?)
-    next.set("offset","ignored")
-    reads.push(first)
-    reads.push(checked_setting(s,who,op,field("page",next),.Ok(company_pair_reply(name,position,rows.slice(1,2)))))
+    let count = rows.len()
+    assert count == (if op == .ListConnectorBindings { 3u64 } else { 2u64 })
+    assert rows[0].require("id")? != rows[1].require("id")?
+    if count == 3 {
+        assert rows[2].require("id")? != rows[0].require("id")?
+        assert rows[2].require("id")? != rows[1].require("id")?
+    }
+    let control = field("page_size",1u64)
+    for i in 0..count {
+        let expected = expected_company_window(name,position,rows,i,i+1)
+        let read = checked_setting(s,who,op,field("page",control),.Ok(expected))
+        let .Ok(reply) = read.answer else { fail missing("company page") }
+        if i+1 < count {
+            control.set("page_token",reply.child("page").require("next_page_token")?)
+            control.set("offset","ignored")
+        }
+        reads.push(read)
+    }
     let end = field("page",field("offset",std.u64.MAX))
-    reads.push(checked_setting(s,who,op,end,.Ok(company_pair_reply(name,position,[]))))
+    reads.push(checked_setting(s,who,op,end,.Ok(expected_company_window(name,position,rows,count,count))))
     let broken = field("page",field("page_token","bad"))
     reads.push(checked_setting(s,who,op,broken,.Err(invalid("invalid page token"))))
     reads.push(checked_setting(s,refused,op,broken,.Err(denied())))
@@ -35,10 +45,25 @@ priv fn company_pair_reads(mut reads: Vec<ServiceRead>,s: Server,position: Doc,w
         reads.push(checked_setting(s,who,op,extra,.Err(invalid("unexpected field name"))))
         Doc {}
     } else { field("name","absent") }
-    reads.push(checked_setting(s,who,op,query,.Ok(company_pair_reply(name,position,rows))))
+    if count > 2 { query.put("page",field("page_size",2u64)) }
+    reads.push(checked_setting(s,who,op,query,.Ok(expected_company_window(name,position,rows,0,2))))
 }
 
-priv fn company_list_trial(s: Server) -> (str,Vec<ServiceRead>)
+priv fn list_binding(s: Server,area: str,large: bool) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let binding = edge_assertion_source()?
+    binding.set("name","Collector $area")
+    binding.set("edge_zone",area)
+    binding.toggle("enabled",!large)
+    if large { binding.set("config_payload_json",field("description",std.text.repeat("x",13000)).ordered()) }
+    let registered = test_owner(s,.RegisterConnectorBinding,binding)?
+    let row = registered.child("binding")
+    let deferred = sealed_fixture_size("binding",row,[4u8;44])? > 16384
+    assert deferred == large && row.read<bool>("enabled")? == !large
+    registered
+}
+
+priv fn company_list_trial(s: Server) -> (str,Vec<ServiceRead>,ServiceRead)
     needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
     let bindings: Vec<Doc> = []
     let role_ids: Vec<str> = []
@@ -46,21 +71,10 @@ priv fn company_list_trial(s: Server) -> (str,Vec<ServiceRead>)
     let policies: Vec<Doc> = []
     let parties: Vec<Doc> = []
     let changes: Vec<Doc> = []
-    let position = Doc {}
     // Interleave the six kinds and retain disabled configuration. These
     // lists show the stored records even when an offering is unavailable.
     for area in ["west","east"] {
-        let binding = edge_assertion_source()?
-        binding.set("name","Collector $area")
-        binding.set("edge_zone",area)
-        binding.toggle("enabled",area == "west")
-        if area == "east" {
-            binding.set("config_payload_json",field("description",std.text.repeat("x",13000)).ordered())
-        }
-        let registered = test_owner(s,.RegisterConnectorBinding,binding)?.read<Doc>("binding")?
-        let deferred = sealed_fixture_size("binding",registered,[4u8;44])? > 16384
-        assert deferred == (area == "east") && registered.read<bool>("enabled")? == (area == "west")
-        bindings.push(registered)
+        bindings.push(list_binding(s,area,area == "east")?.child("binding"))
         let subject = test_owner(s,.ProvisionUser,field("userName","viewer-$area"))?.require("id")?
         let grant = field("engaged_subject_id",subject)
         grant.set("spicedb_relation","viewer")
@@ -90,8 +104,10 @@ priv fn company_list_trial(s: Server) -> (str,Vec<ServiceRead>)
         let change = saved.read<Doc>("override")?
         assert change.read<bool>("enabled")? == (area == "west")
         changes.push(change)
-        position = saved.read<Doc>("consistency")?
     }
+    let third = list_binding(s,"south",true)?
+    bindings.push(third.child("binding"))
+    let position = third.read<Doc>("consistency")?
     let before = inspect_store(s.path,s.secret,"")?
     // The role write returns only its ID. Look up each grant directly.
     let data = order_storage(s)?
@@ -103,12 +119,12 @@ priv fn company_list_trial(s: Server) -> (str,Vec<ServiceRead>)
     let client = Principal { tenant:"acme",actor:"viewer",role:.Client }
     let requester = s.keys.get(TEST_CLIENT) ?? fail missing("requester")
     let reads: Vec<ServiceRead> = []
-    company_pair_reads(mut reads,s,position,admin,operator,.ListConnectorBindings,"bindings",bindings)?
-    company_pair_reads(mut reads,s,position,admin,operator,.ListPartyRoles,"party_roles",roles)?
-    company_pair_reads(mut reads,s,position,client,requester,.ListBusinessCalendars,"calendars",calendars)?
-    company_pair_reads(mut reads,s,position,client,requester,.ListSlaPolicies,"sla_policies",policies)?
-    company_pair_reads(mut reads,s,position,owner,admin,.ListAgreementParties,"parties",parties)?
-    company_pair_reads(mut reads,s,position,operator,client,.ListTenantBlueprintOverrides,"overrides",changes)?
+    company_list_reads(mut reads,s,position,admin,operator,.ListConnectorBindings,"bindings",bindings)?
+    company_list_reads(mut reads,s,position,admin,operator,.ListPartyRoles,"party_roles",roles)?
+    company_list_reads(mut reads,s,position,client,requester,.ListBusinessCalendars,"calendars",calendars)?
+    company_list_reads(mut reads,s,position,client,requester,.ListSlaPolicies,"sla_policies",policies)?
+    company_list_reads(mut reads,s,position,owner,admin,.ListAgreementParties,"parties",parties)?
+    company_list_reads(mut reads,s,position,operator,client,.ListTenantBlueprintOverrides,"overrides",changes)?
 
     // checked_setting always selects Acme. Also exercise an owner who
     // supplies no company at all, before any list can be opened.
@@ -123,16 +139,18 @@ priv fn company_list_trial(s: Server) -> (str,Vec<ServiceRead>)
     let ahead = field("consistency",field("min_jetstream_seq",std.u64.MAX))
     ahead.set("name","absent")
     reads.push(checked_setting(s,owner,op,ahead,.Err(conflict("replica behind requested sequence"))))
+    let wide = checked_setting(s,admin,.ListConnectorBindings,field("page",field("offset",1u64)),
+        .Ok(expected_company_window("bindings",position,bindings,1,3)))
     assert inspect_store(s.path,s.secret,"")? == before
-    (before.snapshot_id.clone(),reads)
+    (before.snapshot_id.clone(),reads,wide)
 }
 
 test "company lists preserve source order, page tokens, totals and command-specific access" {
     provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
         std.sim.ClockCtrl.set_wall_base(1800000000000000000)
         let s = transport_fixture("/company-lists/local.db")?
-        let (_,reads) = company_list_trial(s)?
-        assert reads.len() == 41
+        let (_,reads,wide) = company_list_trial(s)?
+        assert reads.len() == 42 && wide.answer.is_ok()
         for read in reads {
             if read.answer.is_ok() { assert record_command_scope(read.who,read.op,read.input)? == "acme" }
         }
@@ -146,13 +164,18 @@ priv fn compare_record_company_lists(config: openmsp.postgres.Config,path: str)
     provide { std.sim.SimClockStore,std.sim.SimClock } {
         std.sim.ClockCtrl.set_wall_base(clock)
         let s = transport_fixture(path)?
-        let (pin,reads) = company_list_trial(s)?
+        let (pin,reads,wide) = company_list_trial(s)?
         {
             let db = openmsp.postgres.connect(config)?
             defer openmsp.postgres.close(move db)?
             let before = stage_alert_states(mut db,s,pin)?
             let marks = trial_progress_rows(mut db)?
             assert marks.len() == 3
+            // v25 can return both large bindings at once. The private store
+            // refuses that page, then serves the same rows one at a time.
+            let bounded = ServiceRead { who:wide.who.clone(),op:wide.op,input:wide.input.clone(),
+                answer:.Err(invalid("request a smaller page for large records")) }
+            compare_observation_call(mut db,bounded)?
             for read in reads { compare_observation_call(mut db,read)? }
             assert alert_trial_contents(mut db,s.secret)? == before && trial_progress_rows(mut db)? == marks
         }
