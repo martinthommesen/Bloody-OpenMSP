@@ -472,6 +472,30 @@ priv fn expected_stages(phase: Phase,stream: bool = false) -> Vec<Stage> {
     }
 }
 
+priv fn full_archive(cmd: std.sys.Command,stage: Stage) -> bool {
+    if cmd.cwd != "/tmp/new" || !(cmd.stderr is .MergeStdout) || cmd.timeout_ns != 120_000_000_000 { return false }
+    if stage == .Dump {
+        return cmd.program == "/target/bin/pg_dump" && cmd.args == [
+            "-w","-h","/tmp/test","-p","57543","-U","qa-user","-d",
+            "dbname=qualification require_auth=none requirepeer=qa-user passfile=/tmp/test/unused connect_timeout=5",
+            "--format=custom","--quote-all-identifiers","--load-via-partition-root","--file","/tmp/new/records.dump"
+        ]
+    }
+    stage == .Restore && cmd.program == "/target/bin/pg_restore" && cmd.args == [
+        "-w","-h","/tmp/new","-p","57543","-U","qa-user","-d",
+        "dbname=qualification require_auth=none requirepeer=qa-user passfile=/tmp/new/unused connect_timeout=5",
+        "--format=custom","--single-transaction","--exit-on-error","/tmp/new/records.dump"
+    ]
+}
+
+test "the full custom archive routes through the parents and restores ownership and grants atomically" {
+    provide { std.sys.Env.Test } {
+        let t = trial()
+        assert full_archive(stage_command(t,.Reopen,.Dump),.Dump)
+        assert full_archive(stage_command(t,.Restored,.Restore),.Restore)
+    }
+}
+
 priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Option<str>): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let i = calls.fetch_add(1,.Relaxed)
@@ -517,19 +541,14 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
             assert cmd.args.contains("dbname=$db require_auth=none requirepeer=qa-user passfile=$root/unused connect_timeout=5")
             assert cmd.args.contains("/checkout/schema.sql") == (stage == .Schema)
             if stage is .Dump | .Restore {
-                assert cmd.args.contains("--format=custom") && cmd.args.contains("/tmp/new/records.dump")
-                assert !cmd.args.contains("--no-acl") && !cmd.args.contains("--no-owner")
-                if stage == .Dump {
-                    assert cmd.program == "/target/bin/pg_dump"
-                    assert cmd.args.contains("--file") && cmd.args.contains("--quote-all-identifiers")
-                } else {
-                    assert cmd.program == "/target/bin/pg_restore"
-                    assert cmd.args.contains("--single-transaction") && cmd.args.contains("--exit-on-error")
-                }
+                assert full_archive(cmd,stage)
                 if answer == .Missing { fail std.sys.io(.Invalid,cmd.program) }
             } else {
                 assert cmd.program == (if target_tools { "/target/bin/psql" } else { "/approved/bin/psql" })
                 assert cmd.args.contains("-X") && cmd.args.contains("ON_ERROR_STOP=1")
+            }
+            if stage == .Grants {
+                assert cmd.args.len() > 1 && checks_partition_grants(cmd.args[cmd.args.len()-1])
             }
             if stage == .Records {
                 assert cmd.args.len() > 1
@@ -544,6 +563,7 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
                 assert sql.contains("token=(SELECT token FROM header)") && sql.contains("count(DISTINCT binding)=count(*)")
                 assert sql.contains("string_agg(token||binding,'' ORDER BY ordinal)")
                 assert sql.contains("NOT row_security_active('work.transfer_progress'::regclass)")
+                assert sql.contains("AND (SELECT attached AND isolated FROM work.record_layout)")
             }
         }
         let good = match stage {
@@ -551,7 +571,7 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
             .Create => "created"
             .Schema => "installed"
             .Dump | .Restore => ""
-            .Grants => "$PRIOR_GRANTS,transfer_progress.INSERT,transfer_progress.SELECT"
+            .Grants => complete_grants()
             .Client => "peer:qa-user"
             .Controls => control_fixture(s.measure != .Off)
             .Live if measuring && s.measure == .Cycles => cycle_output(cycle_fixture())

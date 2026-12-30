@@ -94,13 +94,15 @@ Supply `department_id`. Include `expected_version` and `confirmation` with the c
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `external_idp_subject` and a unique `email`. Optional fields include `display_name`, `is_external_guest` and `is_privileged_nis2_role`. The external identity selects the profile. Returns `subject_pseudonym_id` and `profile_version`. [Storage](../architecture.md) protects the profile separately.
+Pass `external_idp_subject` and a unique `email`. Optional fields include `display_name`, `is_external_guest` and `is_privileged_nis2_role`. The external identity selects the profile. Updating a profile preserves its SCIM fields even after [login withdrawal](directory.md#deleteuser). Returns `subject_pseudonym_id` and `profile_version`. [Storage](../architecture.md) protects the profile separately.
 
 ## BatchResolveSubjects
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Send `subject_pseudonym_ids` or `lookup_by_email`. Returns matching `subjects` with profile versions and available contact details. Treat this output as personal data.
+Send up to 128 `subject_pseudonym_ids`, a primary email in `lookup_by_email` or both. Each ID must occupy one line of 1–512 UTF-8 bytes without surrounding whitespace or control characters. Duplicate IDs count toward the limit. The lookup trims surrounding ASCII whitespace and compares primary addresses in lowercase. A supplied email must be nonempty after trimming. An empty request returns no matches.
+
+[Subject resolution](../verification/subject-resolution.md) returns each matching profile once in directory order in `subjects`. Use [standard pagination](../reference.md#common-fields) with a default and maximum page size of 100. Treat profile versions and contact details as personal data.
 
 ## EraseSubjectPii
 

@@ -31,7 +31,7 @@ The models exclude SQL, external storage and process restarts. The [upload tests
 
 ## Install once
 
-Follow the [private lab setup](stage-lab.md) through the preflight after restart. Stay in the same Bash shell. Use a fresh cluster for each matching Linux x86-64 server and client pair, 17 and 18. The other database runners use different fixtures.
+Follow the [private lab setup](stage-lab.md) through the preflight and `require_layout` after restart. Stay in the same Bash shell. Use a fresh cluster for each matching Linux x86-64 server and client pair, 17 and 18. The other database runners use different fixtures.
 
 ```sh
 ticket_file_trial() (
@@ -69,7 +69,7 @@ installed=$(ticket_file_image)
 [[ $installed =~ ^1\|3\|2\|1\|1\|[0-9a-f]{64}$ ]]
 ```
 
-For **each** invocation require exit 0, one executed and passing test, no skips, refusals or cache hits and exactly one `PostgreSQL ticket attachment verified.` line. An offline pass alone cannot establish recovery. The owner checks one source, three transfer markers, two checkpoints and one declaration and body. Keep the digest private. This comparison aggregates the four small tables in memory.
+For **each** invocation require exit 0, one executed and passing test, no skips, refusals or cache hits and exactly one `PostgreSQL ticket attachment verified.` line. An offline pass alone cannot establish recovery. The owner checks one source, three transfer markers, two checkpoints and one declaration and body. Keep the digest private. The comparison aggregates all four logical tables in memory. It reads records and memberships through their parents, so check partition attachment and isolation before trusting the digest.
 
 The [live test](../../tests/postgres/file_recovery.blood) checks the committed records, order and receipt before retrying. The [rollback check](../../tests/postgres/file_rollback.blood) collides with the second row position of another upload, then tries a separate transaction with an error after both rows are present. Both commits must fail. A second connection must see the original image during the complete provisional write and after each rollback.
 
@@ -80,24 +80,26 @@ Stop all other clients. Reopen without reinstalling.
 ```sh
 clean_pg "$BIN/pg_ctl" -D "$DATA" -m fast -w stop
 clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
+require_layout
 ticket_file_trial file-reopen
 restarted=$(ticket_file_image)
 test "$restarted" = "$installed"
 ```
 
-Restore only this lab’s own dump. Keep the installed database under a new name. Stop on any error or mismatch and preserve the cluster for inspection.
+Restore only this lab’s own full dump. Keep the installed database under a new name. [Load through the partition roots](postgres-runner.md#check-the-record-layout) so the target routes the declaration, body and related rows. Stop on any error or mismatch and preserve the cluster for inspection.
 
 ```sh
 archive=$(mktemp "$SOCKET/ticket.XXXXXXXX")
 connection="dbname=qualification requirepeer=$ACCOUNT require_auth=none passfile=$SOCKET/unused connect_timeout=5"
 flags=(-w -h "$SOCKET" -p 57543 -U "$ACCOUNT" -d "$connection")
-clean_pg "$BIN/pg_dump" "${flags[@]}" -Fc --quote-all-identifiers --file "$archive"
+clean_pg "$BIN/pg_dump" "${flags[@]}" -Fc --quote-all-identifiers --load-via-partition-root --file "$archive"
 owner_psql postgres \
     -c 'ALTER DATABASE qualification RENAME TO installed_ticket' \
     -c 'CREATE DATABASE qualification TEMPLATE template0' \
     -c 'REVOKE ALL ON DATABASE qualification FROM PUBLIC' \
     -c 'GRANT CONNECT ON DATABASE qualification TO openmsp'
 clean_pg "$BIN/pg_restore" "${flags[@]}" --single-transaction --exit-on-error "$archive"
+require_layout
 ticket_file_trial file-reopen
 restored=$(ticket_file_image)
 test "$restored" = "$installed"

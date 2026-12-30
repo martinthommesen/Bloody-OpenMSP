@@ -4,77 +4,121 @@ namespace openmsp
 priv struct LoginBudgetModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum RetryMoment { Below, Threshold, Before, Deadline, After, Expired, Restart }
+priv enum RetryMoment { Below, Anonymous, Threshold, Before, Deadline, After, Full, Expired, Restart, Remainder }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetryHandle { First, Second, Missing, Unissued }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct LoginBudgetCase {
     priv change: RetryMoment = .Below
-    priv tracked: bool = false
+    priv handle: RetryHandle = .First
     priv success: bool = false
     priv long_wait: bool = false
 }
 
 @derive(Copy,Eq,Hash,Show)
-priv enum LoginBudgetStep { Tracked, Success, Long_wait, Edit(RetryMoment) }
+priv enum LoginBudgetStep { Handle(RetryHandle), Success, Long_wait, Edit(RetryMoment) }
 
 impl verify.Named<LoginBudgetStep> for LoginBudgetModel {
     fn action_name(_m: Self,a: LoginBudgetStep) -> str { std.text.show(a) }
 }
 
+priv fn same_login_budget(before: LoginBook,after: LoginBook) -> bool {
+    if before.overall != after.overall || before.scopes.len() != after.scopes.len() { return false }
+    for id in before.scopes.keys_view() {
+        if before.scopes.get_cloned(id) != after.scopes.get_cloned(id) { return false }
+    }
+    true
+}
+
 priv fn check_login_budget(s: LoginBudgetCase) -> bool {
     let p = LoginPolicy { capacity:2,failures:3,wait_seconds:if s.long_wait { 7 } else { 1 },idle_seconds:3 }
     let book = LoginBook {}
-    let id = if s.tracked { "known" } else { "absent" }
-    let peer = "independent"
     let now = 17u64
-    if !reserve_browser(mut book,p,now,"","known") || !reserve_browser(mut book,p,now,"",peer) ||
-        reserve_browser(mut book,p,now,"","full") || reserve_browser(mut book,p,now,peer,"replace") { return false }
-    let principal = Principal { tenant:"north",actor:"jo",role:.Client }
-    for _ in 0..2 {
-        if !(scoped_attempt(mut book,p,now,id,|| { .None }) is .Refused) { return false }
+    if !reserve_browser(mut book,p,now,"","a") || !reserve_browser(mut book,p,now,"","b") ||
+        reserve_browser(mut book,p,now,"b","replace") || reserve_browser(mut book,p,now,"","a") { return false }
+
+    // Two failures occupy both slots only in the capacity and expiry histories.
+    let first = if s.change == .Anonymous { "" } else { "a" }
+    let second = match s.change {
+        .Anonymous => "unissued"
+        .Full | .Expired => "b"
+        _ => "a"
     }
-    let waiting = s.change is .Threshold | .Before | .Deadline | .After | .Restart
-    if waiting {
-        let at_limit = scoped_attempt(mut book,p,now,id,|| { .None })
-        if !(at_limit is .Wait(n) && n == p.wait_seconds) { return false }
+    for input in [first,second] {
+        if !(scoped_attempt(mut book,p,now,input,|| { .None }) is .Refused) { return false }
     }
-    let other = scoped_attempt(mut book,p,now,peer,|| { .Some(principal.clone()) })
-    if !(other is .Accepted(_)) { return false }
+    if s.change is .Threshold | .Before | .Deadline | .After | .Restart | .Remainder {
+        // In Remainder, a's two failures can outlive the wait started by b.
+        let last = if s.change == .Remainder { "b" } else { "a" }
+        let result = scoped_attempt(mut book,p,now,last,|| { .None })
+        if !(result is .Wait(n) && n == p.wait_seconds) { return false }
+    }
     let deadline = now+p.wait_seconds*LOGIN_SECOND
+    let expiry = now+p.idle_seconds*LOGIN_SECOND
     let tick = match s.change {
         .Before => deadline-1
-        .Deadline => deadline
+        .Deadline | .Remainder => deadline
         .After => deadline+1
-        .Expired => now+p.idle_seconds*LOGIN_SECOND
-        .Restart | .Threshold | .Below => now
+        .Full => expiry-1
+        .Expired => expiry
+        .Restart | .Threshold | .Below | .Anonymous => now
     }
     if s.change == .Restart { book = LoginBook {} }
-    if s.change == .Expired {
-        if reserve_browser(mut book,p,tick-1,"","spare") || !reserve_browser(mut book,p,tick,"","spare") { return false }
+
+    let waiting = s.change is .Threshold | .Before
+    let prompt = book.clone()
+    let issued = reserve_browser(mut prompt,p,tick,"","spare")
+    if issued == (waiting || s.change == .Full) || prompt.scopes.len() > 2 { return false }
+    if !issued && !same_login_budget(book,prompt) { return false }
+    if s.change == .Below && (!prompt.scopes.contains("a") || !prompt.scopes.contains("spare")) { return false }
+
+    let id = match s.handle {
+        .First => "a"
+        .Second => "b"
+        .Missing => ""
+        .Unissued => "unissued"
     }
+    let principal = Principal { tenant:"north",actor:"jo",role:.Client }
+    let before = book.clone()
+    let calls = 0u64
     let result = scoped_attempt(mut book,p,tick,id,|| {
+        calls += 1
         if s.success { .Some(principal.clone()) } else { .None }
     })
-    if s.change is .Before | .Threshold {
-        let left = if s.change == .Before { 1u64 } else { p.wait_seconds }
-        if !(result is .Wait(n) && n == left) { return false }
-        return scoped_attempt(mut book,p,deadline,id,|| { .Some(principal.clone()) }) is .Accepted(_)
+    let anonymous = s.handle is .Missing | .Unissued
+    if waiting || (s.change == .Full && anonymous) {
+        let left = if s.change == .Threshold { p.wait_seconds } else { 1u64 }
+        if calls != 0 || !same_login_budget(before,book) || !(result is .Wait(n) && n == left) { return false }
+        let ready = if waiting { deadline } else { expiry }
+        return scoped_attempt(mut book,p,ready,id,|| { .Some(principal.clone()) }) is .Accepted(_)
     }
+    if calls != 1 || book.scopes.len() > 2 { return false }
+    let partial = s.change is .Below | .Anonymous | .Full
     if s.success {
-        if !(result is .Accepted(_)) { return false }
-        for _ in 0..2 {
-            if !(scoped_attempt(mut book,p,tick,id,|| { .None }) is .Refused) { return false }
+        if !(result is .Accepted(who) && who == principal) { return false }
+        if before.scopes.get_cloned(id) is .Some(slot) && tick < slot.expires {
+            let _ = before.scopes.remove(id)
+        }
+        if !same_login_budget(before,book) { return false }
+        if !partial {
+            for _ in 0..2 {
+                if !(scoped_attempt(mut book,p,tick,id,|| { .None }) is .Refused) { return false }
+            }
         }
         return scoped_attempt(mut book,p,tick,id,|| { .None }) is .Wait(_)
     }
-    if s.change == .Below { return result is .Wait(n) && n == p.wait_seconds }
-    result is .Refused
+    let browser_limit = s.change == .Remainder && !s.long_wait && s.handle == .First
+    if !partial && !browser_limit { return result is .Refused }
+    if !(result is .Wait(n) && n == p.wait_seconds) { return false }
+    scoped_attempt(mut book,p,tick,"b",|| { .Some(principal.clone()) }) is .Wait(_)
 }
 
 impl verify.Model<LoginBudgetCase,LoginBudgetStep> for LoginBudgetModel {
     fn init(_m: Self,mut out: Vec<LoginBudgetCase>) { out.push(LoginBudgetCase {}) }
     fn actions(_m: Self,_s: LoginBudgetCase,mut out: Vec<LoginBudgetStep>) {
-        out.push(.Tracked)
+        for handle in RetryHandle.values() { out.push(.Handle(handle)) }
         out.push(.Success)
         out.push(.Long_wait)
         for change in RetryMoment.values() { out.push(.Edit(change)) }
@@ -82,7 +126,7 @@ impl verify.Model<LoginBudgetCase,LoginBudgetStep> for LoginBudgetModel {
     fn step(_m: Self,s: LoginBudgetCase,a: LoginBudgetStep) -> Option<LoginBudgetCase> {
         let next = s
         match a {
-            .Tracked => next.tracked = !s.tracked
+            .Handle(value) => next.handle = value
             .Success => next.success = !s.success
             .Long_wait => next.long_wait = !s.long_wait
             .Edit(value) => next.change = value
@@ -94,9 +138,9 @@ impl verify.Model<LoginBudgetCase,LoginBudgetStep> for LoginBudgetModel {
     }
 }
 
-test "model: shared retry policy isolates identified browsers and resets only on success, timeout or restart" {
+test "model: shared sign-in waits survive handle changes and idle slots recover without extending limits" {
     let spec = verify.spec<LoginBudgetModel,LoginBudgetCase,LoginBudgetStep>(LoginBudgetModel {})
     let run = spec.try_explore(.{ name:"LoginBudget",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 56 && run.space.generated_edges() == 560
+    assert run.space.states_len() == 160 && run.space.generated_edges() == 2560
 }

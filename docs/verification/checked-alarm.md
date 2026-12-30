@@ -4,7 +4,7 @@ Use this [native exercise](../../tests/postgres/checked_alarm.blood) to check wh
 
 ## Prepare one alarm
 
-Follow [Prepare a private target](stage-lab.md) through the preflight after restart. Use the same private Bash shell and checkout root, an unprivileged Linux x86-64 account, `jq`, and matching PostgreSQL and libpq versions. Repeat on a separate cluster for the other supported major. Exclude other sessions and keep tracing off.
+Follow [Prepare a private target](stage-lab.md) through the preflight and `require_layout` after restart. Use the same private Bash shell and checkout root, an unprivileged Linux x86-64 account, `jq`, and matching PostgreSQL and libpq versions. Repeat on a separate cluster for the other supported major. Exclude other sessions and keep tracing off.
 
 Create the source in a fresh private directory. The shell holds the disposable key until cleanup. Restrict access to this account and its process environments.
 
@@ -36,7 +36,7 @@ Require the same snapshot ID and two verified scopes, the provider and Acme. Sav
 
 Set `OPENMSP_TEST_CHECKED_ALARM` to the trusted source ID. The socket alone cannot select this exercise. The [shared test profile](../../tests/postgres/live.blood) rejects an invalid ID or any other exercise setting, even an empty one, before connecting. A valid ID selects only the frozen reader. Leave it unset for all other trials.
 
-Each invocation opens a fresh connection. The two negative controls must fail the selected test and print the specific refusal marker. A generic connection or compilation failure gives no evidence about grants.
+Each invocation opens a fresh connection. Each of the three negative controls must fail the selected test and print its own refusal marker. A generic connection or compilation failure gives no evidence about grants.
 
 ```sh
 checked_alarm_trial() (
@@ -49,28 +49,33 @@ checked_alarm_trial() (
         timeout 7200s blood test tests/postgres/checked_alarm.blood --engine native --show-output
 )
 expect_alarm_refusal() {
-    local log status=0
+    local expected=$1 log status=0
     log=$(mktemp "$SOCKET/alarm-refusal.XXXXXXXX")
     checked_alarm_trial >"$log" 2>&1 || status=$?
     test "$status" -ne 0
     test "$status" -ne 124
-    grep -F 'PostgreSQL frozen reader refused.' "$log"
+    test "$(grep -Fc -- "$expected" "$log")" = 1
     if grep -Fq 'PostgreSQL frozen alarm verified.' "$log"; then return 1; fi
+    printf '%s\n' "$expected"
 }
-expect_alarm_refusal
+expect_alarm_refusal 'PostgreSQL frozen reader refused.'
 owner_psql qualification <<'SQL'
 BEGIN;
 REVOKE INSERT ON work.source_snapshot, work.transfer_progress, work.records, work.members FROM openmsp;
 REVOKE UPDATE (revision) ON work.records FROM openmsp;
 COMMIT;
 SQL
-expect_alarm_refusal
+expect_alarm_refusal 'PostgreSQL frozen reader refused.'
 ```
 
-The second refusal matters because the role still has permission to update `sealed` on `work.records`. Remove this final grant and retry.
+The second refusal matters because the role still has permission to update `sealed` on `work.records`. Revoke that last write grant. Then grant read access to one column on one partition. Even with the parent tables frozen, the reader must refuse a direct grant on a child. Revoke it and confirm the layout before the positive trial.
 
 ```sh
 owner_psql qualification -c 'REVOKE UPDATE (sealed) ON work.records FROM openmsp'
+owner_psql qualification -c 'GRANT SELECT (tenant) ON work.records_p0 TO openmsp'
+expect_alarm_refusal 'PostgreSQL record layout refused.'
+owner_psql qualification -c 'REVOKE SELECT (tenant) ON work.records_p0 FROM openmsp'
+require_layout
 checked_alarm_trial
 alarm_cli verify-store --expect "$alarm_pin" >/dev/null
 alarm_recheck=$(alarm_cli verify-stage --synthetic "$SOCKET" "$ACCOUNT" "$ACCOUNT" --expect "$alarm_pin")
@@ -78,11 +83,11 @@ test "$alarm_recheck" = "$alarm_comparison"
 check_stage_owner
 ```
 
-Require three executed and passing tests with no skip, refusal or cached verdict and **one** `PostgreSQL frozen alarm verified.` line. Enter the original count and fingerprint at the owner prompts. Require the same owner results and commit. A timeout, changed receipt, missing marker or unknown outcome leaves the trial unconfirmed. Preserve both stores for investigation. After a successful trial, continue in this shell to [repeat the alarm read from the CLI](checked-alarm-cli.md). If you finish here, unset `alarm_key` and [stop the private cluster](stage-lab.md#stop-the-cluster). Never resume an old installation on the strength of this exercise.
+Require four executed and passing tests with no skip, refusal or cached verdict and **one** `PostgreSQL frozen alarm verified.` line. Enter the original count and fingerprint at the owner prompts. Require the same owner results and commit. A timeout, changed receipt, missing marker or unknown outcome leaves the trial unconfirmed. Preserve both stores for investigation. After a successful trial, continue in this shell to [repeat the alarm read from the CLI](checked-alarm-cli.md). If you finish here, unset `alarm_key` and [stop the private cluster](stage-lab.md#stop-the-cluster). Never resume an old installation on the strength of this exercise.
 
 ## What the read checks
 
-The [adapter](../../adapters/database/postgres/checked_alarm.blood) checks the peer and restricted role, starts a serializable read-only transaction and checks all four tables. It requires effective read access, no mutation grants and active row security on records and members. Control of the host, schema, policies and other writers stays with the operator.
+The [adapter](../../adapters/database/postgres/checked_alarm.blood) checks the peer and restricted role, starts a serializable read-only transaction and checks the [partition layout](postgres-runner.md#check-the-record-layout) and all four logical tables. It requires effective read access on those tables, no mutation grants, active row security on records and members and no direct grant on a child. Control of the host, schema, policies and other writers stays with the operator.
 
 Preparation reconciles the full source and target, then binds the header token, comparison, principal, company, alarm ID, both initial checkpoints and selected records in that transaction. Keep this evidence independent of the target. The ordinary `verify-stage` receipt retains its existing format.
 
@@ -94,8 +99,8 @@ A subsequent read uses a new session and checks completion against the exact sea
 blood test tests/state/record_checked_alarm.blood --engine native
 ```
 
-Require a nonempty exhaustive `Proved` result from the [model](../../tests/state/record_checked_alarm.blood) over 21 observations and 441 transitions. Each observation starts from the same projection and can follow any other, including retry after refusal. An assigned operator has five seconds of ticket-backed access and ten seconds left on duty. Only the initial read and the last second before lease expiry return the full reference reply. At handoff the model loads and validates the second approved assignment before requiring the prior lease to fail.
+Require a nonempty exhaustive `Proved` result from the [model](../../tests/state/record_checked_alarm.blood) over 24 observations and 576 transitions. Each observation starts from the same projection and can follow any other, including retry after refusal. An assigned operator has five seconds of ticket-backed access and ten seconds left on duty. Only the initial read and the last second before lease expiry return the full reference reply. At handoff the model loads and validates the second approved assignment before requiring the prior lease to fail.
 
-The remaining checks cover expiry, missing approval, closed ticket, three grant or inventory failures, another transfer, changed generations and checkpoints, changed settings or ticket, a missing alarm, an authenticated replacement at the same address and revision, and three failed commit outcomes. Every attempt preserves both selected partitions. The [admission model](record-read-cycles.md#check-each-read-starts-clean) checks exercise selection separately.
+The remaining checks cover expiry, missing approval, closed ticket, a missing root, a writable root, inactive row security, all three failing combinations of the two layout flags, another transfer, changed generations and checkpoints, changed settings or ticket, a missing alarm, an authenticated replacement at the same address and revision, and three failed commit outcomes. Every attempt preserves both selected partitions. The [admission model](record-read-cycles.md#check-each-read-starts-clean) checks exercise selection separately.
 
 The model substitutes query and commit reports. It excludes SQL execution, operating system ownership, concurrency, recovery and unrelated companies. The live read tests one local owner. Neither check qualifies a production handoff or a read from a changing installation.

@@ -21,9 +21,9 @@ The fresh read uses only the secret and the supplied inputs. The [record adapter
 
 ## Prepare the receipt
 
-Complete [the native frozen alarm exercise](checked-alarm.md#prepare-one-alarm) through the two grant refusals, successful frozen read and repeated owner check. **Pause before unsetting the key or stopping the cluster.** Continue in the same private shell with the [trial exit trap](stage-lab.md#start-an-empty-cluster). Keep the original frozen and ensure all writers and existing file handles have drained. See [the writer fence](stage-fence.md#freeze-the-original) for limitations.
+Complete [the native frozen alarm exercise](checked-alarm.md#prepare-one-alarm) through the repeated owner check. Require all three refusals and the successful frozen read. **Pause before unsetting the key or stopping the cluster.** Continue in the same private shell with the [trial exit trap](stage-lab.md#start-an-empty-cluster). Keep the original frozen and ensure all writers and existing file handles have drained. See [the writer fence](stage-fence.md#freeze-the-original) for limitations.
 
-Restart the private server to drop earlier sessions. Verify the data directory and repeat the [independent owner check](stage-owner.md). Require both results to be 1 and a final `COMMIT` each time it runs.
+Restart the private server to drop earlier sessions. Verify the data directory and [partition layout](postgres-runner.md#check-the-record-layout), then repeat the [independent owner check](stage-owner.md). Require both results to be 1 and a final `COMMIT` each time it runs.
 
 ```sh
 set -euo pipefail
@@ -45,6 +45,7 @@ alarm_stop
 clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
 current=$(owner_psql qualification -Atqc 'SHOW data_directory')
 test "$current" = "$DATA"
+require_layout
 check_stage_owner <<<"2"$'\n'"$alarm_fingerprint"
 ```
 

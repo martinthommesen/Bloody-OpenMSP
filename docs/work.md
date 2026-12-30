@@ -50,7 +50,9 @@ This example uses the local owner CLI in a fresh synthetic tenant named `acme` w
 ./openmsp call ListWorkItemLinks '{"tenant_id":"acme","work_item_id":"PRB-2"}'
 ```
 
-The problem now shows **May explain** and **Mitigation** links. Follow them in either direction. Record a competing explanation as a separate problem linked to the same incident. The [link command](reference/workspace.md#linkworkitems) leaves both records unchanged. Recheck the target before acting if the change has since been edited.
+The problem now shows **May explain** and **Mitigation** links. Follow them in either direction. Record a competing explanation as a separate problem linked to the same incident. The [link command](reference/workspace.md#linkworkitems) leaves both records unchanged.
+
+Choose a corrective change with a primary resource. If the problem names a resource, the change must target that same resource. The API checks this even when you omit both revisions for `mitigated_by`. Send both revisions as shown to catch edits since your review. Recheck the target before acting if the change has since been edited.
 
 For structured follow-up, select an existing [work extension](blueprint-releases.md#write-a-manifest) with `blueprint_id` at problem creation. Staff can see the assignee, planned end and declared `WORK_ITEM_EXTENSION` values on the problem. Use `UpdateWorkItem` or `TransitionWorkItem` with the current `expected_version` and complete `custom_fields_json` to record the review. The [synthetic example](../tests/problem_links.blood) defines keep, revise and stop choices and a verification reference. These fields and its transition guard belong to that example.
 

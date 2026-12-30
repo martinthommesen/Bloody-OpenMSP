@@ -58,7 +58,9 @@ Supply `work_item_id`, `expected_version` and `target_lifecycle_state`. Include 
 
 Write · Access `any` · Scope `tenant` · Retry `replay`
 
-Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`. Optional `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` preserve thread references.
+Pass `work_item_id`, `body_md` and `visibility`. The service assigns the author, tokenizes the body and returns `entry`.
+
+Supply `email_message_id`, `email_in_reply_to` and `external_chat_thread_id` as optional strings. The entry preserves whitespace and empty strings exactly. Omitted fields stay absent. For a new post, `null` or any other non-string value returns 400 `invalid_argument` after the ticket and audience checks. Correct the input and retry with the same key. Once a post succeeds, changing the input under that key returns 409.
 
 ## ListTimelineEntries
 
@@ -72,12 +74,12 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 Supply distinct, visible `source_work_item_id` and `target_work_item_id` in one tenant. Each accepts an ID or display key. The directed `link` stores stable IDs and display keys. Repeating a valid relationship returns the existing link.
 
-For [problem follow-up](../work.md#trace-a-suspected-cause), supply both `expected_problem_version` and `expected_target_version` as positive integers. A stale revision returns 409. A missing or invalid revision, incorrect work type or mismatched change resource returns 400.
+For [problem follow-up](../work.md#trace-a-suspected-cause), if you supply either `expected_problem_version` or `expected_target_version`, supply both as positive integers. A stale revision returns 409. A missing required revision, invalid revision, incorrect work type or mismatched change resource returns 400.
 
 - `suspected_cause_of` requires both revisions. The source is a problem and the target is an incident. A hypothesis can span resources.
-- `mitigated_by` with either revision supplied requires both. The source is a problem and the target is a change with a nonblank `primary_resource_uri`. If the problem names a primary resource, the values must match at review time.
+- `mitigated_by` links a problem to a change with a nonblank `primary_resource_uri`. If the problem names a primary resource, the change must name the same one. You may omit both revisions. The command still checks the current work types and resources.
 
-General links without these revision fields accept `caused_by`, `mitigated_by`, `duplicate_of`, `known_error_for` or `blocks`. Linking leaves work versions and states unchanged. It neither confirms causation nor approves a change.
+General links without these revision fields accept `caused_by`, `duplicate_of`, `known_error_for` or `blocks`. Linking leaves work versions and states unchanged. It neither confirms causation nor approves a change.
 
 ## ListWorkItemLinks
 

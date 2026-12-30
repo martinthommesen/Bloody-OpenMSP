@@ -1,0 +1,121 @@
+namespace openmsp
+
+priv const RETAINED_SCIM_FIELDS: str = "scim_external_id scim_login scim_email_type scim_secondary scim_name"
+
+priv fn directory_profile_user() -> Doc fails { Fault } {
+    let user = structured_user()?
+    user.set("externalId","directory-511")
+    user
+}
+
+priv fn directory_profile_update(t: Tx,email: str) -> Doc {
+    let identity = t.sign("scim-subject","directory-511")
+    let q = field("external_idp_subject","scim:$identity")
+    q.set("display_name","Service desk")
+    q.set("email",email)
+    q
+}
+
+priv fn directory_erasure(id: str,version: u64) -> Doc {
+    let q = field("subject_pseudonym_id",id)
+    q.number("expected_profile_version",version)
+    q.set("gdpr_request_reference","authorized-fixture")
+    q
+}
+
+test "subject edits retain the sealed directory fields before and after login withdrawal" {
+    let t = trial_tx()
+    let user = commit_test(mut t,.ProvisionUser,directory_profile_user()?)?
+    let id = user.require("id")?
+    let original = reveal(t,t.get("subject",id)?)?.only(RETAINED_SCIM_FIELDS)
+    for key in RETAINED_SCIM_FIELDS.split(" ") { assert original.has(key) }
+    let linked = directory_profile_update(t,"linked@example.invalid")
+    let first = commit_test(mut t,.UpsertSubject,linked)?
+    assert first.require("subject_pseudonym_id")? == id && first.read<u64>("profile_version")? == 2
+    assert reveal(t,t.get("subject",id)?)?.only(RETAINED_SCIM_FIELDS).ordered() == original.ordered()
+    let ref = field("id",id)
+    let _ = commit_test(mut t,.DeleteUser,ref)?
+    assert !t.data.has("user",id) && reveal(t,t.get("subject",id)?)?.only(RETAINED_SCIM_FIELDS).ordered() == original.ordered()
+    let detached = directory_profile_update(t,"after@example.invalid")
+    let last = commit_test(mut t,.UpsertSubject,detached)?
+    assert last.require("subject_pseudonym_id")? == id && last.read<u64>("profile_version")? == 3
+    let profile = reveal(t,t.get("subject",id)?)?
+    assert profile.only(RETAINED_SCIM_FIELDS).ordered() == original.ordered()
+    assert profile.require("display_name")? == "Service desk" && profile.require("email")? == "after@example.invalid"
+    assert !available(t,id) && refused_command(mut t,.GetUser,ref,404)
+    assert tokenize(t,"linked@example.invalid") == "[redacted]"
+    assert tokenize(t,"after@example.invalid") == "[subject:$id]"
+    assert verify_journal(t).flag("chain_intact")
+}
+
+test "erasing a withdrawn profile leaves its marker separate from a fresh external identity" {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,directory_profile_user()?)?.require("id")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",id))?
+    let _ = commit_test(mut t,.EraseSubjectPii,directory_erasure(id,1))?
+    let marker = t.get("subject",id)?
+    assert marker.flag("is_shredded") && !marker.has("sealed") && !marker.has("external_hash") && !marker.has("email_hash")
+    let q = directory_profile_update(t,"staff@example.invalid")
+    q.set("scim_login","untrusted")
+    let created = commit_test(mut t,.UpsertSubject,q)?
+    let fresh = created.require("subject_pseudonym_id")?
+    assert fresh != id && created.read<u64>("profile_version")? == 1
+    assert t.get("subject",id)?.ordered() == marker.ordered() && !available(t,id)
+    let profile = reveal(t,t.get("subject",fresh)?)?
+    assert profile.only(RETAINED_SCIM_FIELDS).fields.is_empty() && t.all("user").is_empty()
+}
+
+test "a withdrawn profile that cannot be opened cannot be overwritten" {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,directory_profile_user()?)?.require("id")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",id))?
+    let row = t.get("subject",id)?
+    let envelope = row.read<Envelope>("sealed")?
+    envelope.format = "unsupported"
+    row.put("sealed",envelope)
+    put_row(mut t.data,"subject",id,row)
+    let update = directory_profile_update(t,"new@example.invalid")
+    assert refused_command(mut t,.UpsertSubject,update,409)
+}
+
+test "a withdrawn profile keeps privileged retention and only provisioning replaces the sealed directory fields" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(511)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/directory/subjects.db")?
+        let t = trial_tx()
+        let id = test_owner(s,.ProvisionUser,directory_profile_user()?)?.require("id")?
+        let retain = directory_profile_update(t,"service@example.invalid")
+        retain.toggle("is_privileged_nis2_role",true)
+        let _ = test_owner(s,.UpsertSubject,retain)?
+        let _ = test_owner(s,.DeleteUser,field("id",id))?
+        let update = directory_profile_update(t,"new@example.invalid")
+        update.toggle("is_external_guest",true)
+        update.set("idempotency_key","profile-edit")
+        let response = test_owner(s,.UpsertSubject,update)?
+        assert response.read<u64>("profile_version")? == 3
+        let before = stored_text(s.path,"acme")?
+        assert test_owner(s,.UpsertSubject,update)?.ordered() == response.ordered()
+        assert (try test_owner(s,.EraseSubjectPii,directory_erasure(id,3))) is .Err(e) &&
+            e.status == 409 && e.message == "profile under retention"
+        assert stored_text(s.path,"acme")? == before
+        t.data = reopen_segment_fixture(s.path,.Complete)?
+        let withdrawn = t.get("subject",id)?
+        assert withdrawn.flag("is_privileged_nis2_role") && !available(t,id)
+        let details = reveal(t,withdrawn)?
+        assert details.require("scim_login")? == "María" && details.flag("is_external_guest")
+        let encoded = std.json.encode(t.data)
+        assert !encoded.contains("María") && !encoded.contains("@example.invalid")
+        let login = field("userName","returning")
+        login.set("externalId","directory-511")
+        let user = test_owner(s,.ProvisionUser,login)?
+        assert user.require("id")? == id && !user.has("emails")
+        t.data = reopen_segment_fixture(s.path,.Complete)?
+        let current = t.get("subject",id)?
+        assert current.flag("is_privileged_nis2_role") && available(t,id)
+        let profile = reveal(t,current)?
+        let expected = field("scim_login","returning")
+        expected.set("scim_external_id","directory-511")
+        assert profile.flag("is_external_guest") && profile.only(RETAINED_SCIM_FIELDS).ordered() == expected.ordered()
+    }
+}
