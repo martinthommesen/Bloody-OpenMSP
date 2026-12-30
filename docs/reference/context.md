@@ -68,4 +68,6 @@ Pass `origin_sid_uri` to find nearby `changes` linked by modification evidence. 
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Read `services` for the tenant. The result includes service references from subscriptions and provisioned orders, deduplicated by URI with display names.
+Read `services` for the tenant. Each eligible service appears once by `sid_uri`, with its display name when available. A subscription or a provisioned order can grant eligibility. On **New request**, the requester can [choose one affected service](../verification/request-service.md) from this list. The server checks eligibility again when creating the incident.
+
+Omit `page` for the complete list. Supply `page.page_size` for a page and pass the returned `page.next_page_token` as `page.page_token` to continue. The paged response includes `page.total_count`. A non-object `page` or non-string `page_token` returns 400. Paging limits the response size. The server still projects the tenant graph and identifies all eligible services before slicing the list.
