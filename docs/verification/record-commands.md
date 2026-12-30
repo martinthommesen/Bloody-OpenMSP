@@ -4,7 +4,7 @@ The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry po
 
 ```sh
 blood test tests/postgres/records.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
-blood test tests/postgres/settings_detail.blood --engine native
+blood test tests/postgres/settings_detail.blood tests/state/record_mixed_hubs.blood --engine native
 blood test tests/postgres/command_rollback.blood tests/state/record_command_rollback.blood --engine native
 ```
 
@@ -64,9 +64,11 @@ The model uses synthetic records and a fixed clock. It excludes encryption, data
 
 ## Compare company settings on both stores
 
-Run [the private database trial](postgres-runner.md#exercise-the-private-database) with timing and streaming off. The [settings comparison](../../tests/postgres/settings_detail.blood) uses the same principals, requests and clock on the local store and on a staged copy. Require 38 matching replies or faults before the shift ends and two at its exact end. The proposal must then show as expired without a review token. The assigned operator must lose access to the SLA policy.
+Run [the private database trial](postgres-runner.md#exercise-the-private-database) with timing and streaming off. The [settings comparison](../../tests/postgres/settings_detail.blood) uses the same principals, requests and clock on the local store and on a staged copy. Check the [hub list](record-deliveries.md) once before the first registration and 12 more times after it has both a ticket and an alarm subscription. The first transfer must include a sealed zero for the company that exists only in the directory. On the second transfer, check the order, continuation token, empty results, malformed requests and access failures. With a page size of one, filtering for TMF642 must return the second subscription on the first page.
 
-Both owners’ records and memberships and the three transfer progress rows must stay unchanged. Closing the session rolls back the staged copy. A fresh connection must find an empty target and the source snapshot must still match its original pin. This tests reads inside the staging transaction. It excludes committed recovery and concurrent writers. The two offline tests check the local replies and the limits on which subscriptions can enter the trial.
+For the five individual lookups, require 38 matching replies or faults before the shift ends and two at its exact end. The proposal must then show as expired without a review token. The assigned operator must lose access to the SLA policy.
+
+For each transfer, check that the records, memberships and three progress rows stay unchanged. Closing each session rolls back its staged copy. A fresh connection must find an empty target. Recheck the populated source against its original snapshot pin. This tests reads inside the staging transaction. It excludes committed recovery and concurrent writers. The two offline tests check the local replies and the limits on which subscriptions can enter the trial.
 
 ## Check command completion
 
