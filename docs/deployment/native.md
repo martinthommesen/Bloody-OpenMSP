@@ -66,14 +66,17 @@ sha256sum --check --strict SHA256SUMS
 cat RELEASE.json
 ```
 
-Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, check the command registry and repeat the [runtime check](verify-runtime.md) on the receiving host.
+Compare the source revision and library list with the intended deployment. Stop on a mismatch. Only after both match, check the command registry and [verify the installed release](verify-release.md) on the receiving host. Stay in the directory you just checked. The release check needs the running executable's identity through `/proc/self/exe`.
 
 ```bash
 env -i ./openmsp methods --json | jq -e 'any(.[]; .name == "CreateTenant" and .write)'
+env -i ./openmsp verify-release --expect "$MANIFEST_SHA256"
 env -i ./openmsp verify-runtime
 ```
 
-Expect `true` from the registry check and `{"ready":true}` from the runtime check. A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. Staging establishes behavior only on the build host.
+Expect `true` from the registry check. The release command checks the installed files and runs the [runtime check](verify-runtime.md). Require `ready` to be true and `release_sha256` to match the digest you brought from the build host. The separate runtime command must print only `{"ready":true}`. Each command must exit zero with empty standard error.
+
+A missing library or a filesystem mounted without execution permission can prevent startup even when every checksum matches. Staging establishes behavior only on the build host.
 
 ## Rehearse a closed-store restore
 

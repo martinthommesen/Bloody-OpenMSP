@@ -33,7 +33,7 @@ Open [127.0.0.1:3000](http://127.0.0.1:3000/) and try the [four sample accounts]
 
 ## Try a private local database
 
-To check a build before selecting a store, run the [disposable runtime check](docs/deployment/verify-runtime.md). You can [stage a Linux release](docs/deployment/native.md) for a host without a compiler, [build a disconnected container](docs/deployment/oci.md) and [check it on Kubernetes](docs/deployment/kubernetes.md).
+To check a build before selecting a store, run the [disposable runtime check](docs/deployment/verify-runtime.md). You can [stage a Linux release](docs/deployment/native.md) for a host without a compiler. Use its independently saved manifest digest to [check the installed release](docs/deployment/verify-release.md), [test a disconnected container](docs/deployment/oci.md) or [run the check on Kubernetes](docs/deployment/kubernetes.md).
 
 To keep a workspace across restarts on Linux, [set up a private store, exchange a ticket and restore a separate copy](docs/private-install.md).
 
