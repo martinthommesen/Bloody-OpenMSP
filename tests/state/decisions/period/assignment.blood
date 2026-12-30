@@ -1,0 +1,114 @@
+namespace openmsp
+
+priv struct PeriodAssignmentModel {
+    priv initial: Tx
+    priv scope: DecisionScope
+    priv id: str
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PeriodReader { Provider, Buyer, Witness, Subscriber }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PeriodAssignmentCase {
+    priv reader: PeriodReader
+    priv released: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PeriodAssignmentAction { ReadAs(PeriodReader), Release }
+
+impl verify.Named<PeriodAssignmentAction> for PeriodAssignmentModel {
+    fn action_name(_m: Self,a: PeriodAssignmentAction) -> str { std.text.show(a) }
+}
+
+priv fn period_assignment_matches(row: Doc,scope: DecisionScope,reader: PeriodReader) -> bool {
+    if row.text("activation_id") != scope.activation_id || row.num("activation_version") != scope.activation_version {
+        return false
+    }
+    let data = row.ordered()
+    if reader != .Provider {
+        for hidden in [scope.subscription_id.clone(),scope.site_order_id.clone(),"monthly_unit_minor","private/permission"] {
+            if data.contains(hidden) { return false }
+        }
+        if row.has("scope") { return false }
+    }
+    if reader == .Witness && (row.has("finance") || row.has("finance_summary") ||
+        data.contains("credit_basis_minor") || data.contains("credit_bps") || data.contains("currency")) { return false }
+    true
+}
+
+priv fn period_assignment_holds(m: PeriodAssignmentModel,s: PeriodAssignmentCase) -> bool fails { Fault } {
+    let t = m.initial.clone()
+    let site = field("site_id",m.scope.site_id)
+    let activation = site.clone()
+    activation.set("activation_id",m.scope.activation_id)
+    if s.released {
+        t.who = decision_buyer()
+        let row = scoped_call(mut t,"GetServiceActivation",activation)?.read<Doc>("activation")?
+        let _ = scoped_call(mut t,"WithdrawServiceActivation",assignment_release(row,false)?)?
+    }
+    t.who = match s.reader {
+        .Provider => agreement_owner()
+        .Buyer => decision_buyer()
+        .Witness => site_principal("witness")
+        .Subscriber => site_principal("reader")
+    }
+    let before = std.json.encode(t.data)
+    let live = scoped_call(mut t,"GetServiceActivation",activation)?.read<Doc>("activation")?
+    if live.text("id") != m.scope.activation_id || live.num("version") != m.scope.activation_version + (if s.released { 1 } else { 0 }) {
+        return false
+    }
+    if s.reader != .Provider && !refused_scoped_call(mut t,"ListServiceActivationHistory",activation,403) { return false }
+    let q = site.clone()
+    q.set("decision_id",m.id)
+    let rows = scoped_call(mut t,"ListServiceDecisions",site)?.read<Vec<Doc>>("decisions")?
+    if s.reader == .Subscriber {
+        return rows.is_empty() && refused_scoped_call(mut t,"GetServiceDecision",q,403) &&
+            refused_scoped_call(mut t,"ListServiceDecisionHistory",q,403) && std.json.encode(t.data) == before
+    }
+    if rows.len() != 1 || !period_assignment_matches(rows[0],m.scope,s.reader) { return false }
+    let current = decision_get(mut t,m.scope.site_id,m.id)?
+    if !period_assignment_matches(current,m.scope,s.reader) || current.read<bool>("current")? == s.released { return false }
+    if current.has("scope") != (s.reader == .Provider) || current.child("details").has("credit_bps") != (s.reader != .Witness) {
+        return false
+    }
+    let events = scoped_call(mut t,"ListServiceDecisionHistory",q)?.read<Vec<Doc>>("events")?
+    if events.len() != 2 { return false }
+    for event in events {
+        let prior = event.read<Doc>("decision")?
+        if !period_assignment_matches(prior,m.scope,s.reader) || prior.has("review_token") || prior.has("current") { return false }
+    }
+    std.json.encode(t.data) == before
+}
+
+impl verify.Model<PeriodAssignmentCase,PeriodAssignmentAction> for PeriodAssignmentModel {
+    fn init(_m: Self,mut out: Vec<PeriodAssignmentCase>) { out.push(PeriodAssignmentCase { reader:.Provider }) }
+    fn actions(_m: Self,s: PeriodAssignmentCase,mut out: Vec<PeriodAssignmentAction>) {
+        for reader in PeriodReader.values() { out.push(.ReadAs(reader)) }
+        if !s.released { out.push(.Release) }
+    }
+    fn step(_m: Self,s: PeriodAssignmentCase,a: PeriodAssignmentAction) -> Option<PeriodAssignmentCase> {
+        .Some(match a {
+            .ReadAs(reader) => PeriodAssignmentCase { reader,..s }
+            .Release => PeriodAssignmentCase { released:true,..s }
+        })
+    }
+    fn check(m: Self,s: PeriodAssignmentCase,mut errors: Vec<verify.FailureId>) {
+        if !(period_assignment_holds(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("PeriodAssignment",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: period readers retain only their authorized view of the original activation after release" {
+    let initial = period_base()
+    let d = period_fixture(mut initial)?
+    let _ = commerce_grant(mut initial,"reader",d.site,["VIEW","SUBSCRIPTIONS"])?
+    let id = period_create(mut initial,d,period_offer(d,period_april()?))?
+    let model = PeriodAssignmentModel { initial,scope:d.scope.clone(),id }
+    let spec = verify.spec<PeriodAssignmentModel,PeriodAssignmentCase,PeriodAssignmentAction>(move model)
+    let run = spec.try_explore(.{ name:"PeriodAssignment",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 36
+}
