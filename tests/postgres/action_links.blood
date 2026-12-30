@@ -1,0 +1,160 @@
+namespace openmsp
+
+test "current action authority and consistency take precedence over a malformed request" {
+    let t = action_read_source()?
+    let row = t.find("action","worker","runner")?
+    let id = row.require("id")?
+    let q = field("agent_action_id",1u64)
+    q.put("consistency",field("min_jetstream_seq",t.seq()+1))
+    let active = t.settings()?
+    put_row(mut t.directory,"tenant","acme",field("status","SUSPENDED"))
+    assert action_read_agrees(t,q,[],.Err(denied()))?
+    put_row(mut t.directory,"tenant","acme",active)
+    assert action_read_agrees(t,q,[],.Err(conflict("replica behind requested sequence")))?
+    q.put("consistency",field("expected_store_epoch_id","other"))
+    assert action_read_agrees(t,q,[],.Err(conflict("store epoch changed")))?
+    q.remove("consistency")
+    for bad in [q.clone(),Doc {},field("agent_action_id"," ")] {
+        assert action_read_agrees(t,bad,[],.Err(invalid("missing or invalid agent_action_id")))?
+    }
+    q.set("agent_action_id",id)
+    let execution = row.require("agent_execution_id")?
+    let work = row.require("work_item_id")?
+    let expected = setting_reply("action",expected_action_row(row,false,.Leased),current_position(t))
+    assert action_read_agrees(t,q,["action/$id","execution/$execution","work_item/$work"],.Ok(expected))?
+    for role in [Role.Admin,.Operator,.ProviderOperator,.Client,.Requester,.Edge,.Auditor,.Scim] {
+        t.who.role = role
+        t.who.tenant = if role == .ProviderOperator { "_provider" } else { "acme" }
+        assert action_read_agrees(t,q,[],.Err(denied()))?
+    }
+    t.who = Principal { role:.Owner,tenant:"*",actor:"owner" }
+    assert action_read_agrees(t,q,[],.Err(invalid("tenant_id required")))?
+    q.set("tenant_id","acme")
+    q.set("target_tenant_id","west")
+    assert action_read_agrees(t,q,[],.Err(denied()))?
+}
+
+test "matching actor names under a different or absent role cannot reveal a broken action link" {
+    let t = action_read_source()?
+    let row = t.find("action","worker","runner")?
+    let id = row.require("id")?
+    let q = field("agent_action_id",id)
+    for (actor,role) in [("planner","proposer_role"),("runner","dispatch_role")] {
+        t.who.actor = actor
+        let hidden = row.clone()
+        hidden.number("agent_execution_id",7)
+        hidden.remove("policy")
+        hidden.remove(role)
+        put_row(mut t.data,"action",id,hidden)
+        assert action_read_agrees(t,q,["action/$id"],.Err(missing("action")))?
+        for wrong in ["owner","edge","unknown-role"] {
+            hidden.set(role,wrong)
+            put_row(mut t.data,"action",id,hidden)
+            assert action_read_agrees(t,q,["action/$id"],.Err(missing("action")))?
+        }
+        hidden.put(role,Role.Worker)
+        put_row(mut t.data,"action",id,hidden)
+        assert action_read_agrees(t,q,["action/$id"],.Err(invalid("missing or invalid agent_execution_id")))?
+        hidden.set("tenant_id","west")
+        put_row(mut t.data,"action",id,hidden)
+        assert action_read_agrees(t,q,["action/$id"],.Err(missing("action")))?
+    }
+}
+
+test "the exact stored ticket link controls visibility before policy fields are decoded" {
+    let t = action_read_source()?
+    let row = t.find("action","worker","runner")?
+    let id = row.require("id")?
+    let q = field("agent_action_id",id)
+    let execution = row.require("agent_execution_id")?
+    let work = row.require("work_item_id")?
+    let ex = t.get("execution",execution)?
+    let first: Vec<str> = ["action/$id","execution/$execution"]
+    row.remove("policy")
+    put_row(mut t.data,"action",id,row)
+    ex.number("work_item_id",1)
+    ex.set("tenant_id","west")
+    put_row(mut t.data,"execution",execution,ex)
+    assert action_read_agrees(t,q,first,.Err(missing("action")))?
+    ex.set("tenant_id","acme")
+    put_row(mut t.data,"execution",execution,ex)
+    assert action_read_agrees(t,q,first,.Err(invalid("missing or invalid work_item_id")))?
+    ex.set("work_item_id"," $work ")
+    put_row(mut t.data,"execution",execution,ex)
+    assert action_read_agrees(t,q,["action/$id","execution/$execution","work_item/ $work "],.Err(missing("action")))?
+    ex.set("work_item_id",work)
+    put_row(mut t.data,"execution",execution,ex)
+    assert action_read_agrees(t,q,["action/$id","execution/$execution","work_item/$work"],.Err(invalid("invalid outcome")))?
+    t.who = Principal { role:.Owner,tenant:"*",actor:"owner" }
+    q.set("tenant_id","acme")
+    row.set("work_item_id","INC-1")
+    put_row(mut t.data,"action",id,row)
+    assert action_read_agrees(t,q,["action/$id","work_item/INC-1"],.Err(missing("action")))?
+}
+
+priv fn action_history_agrees(source: Tx,id: str,status: ActionStatus) -> bool fails { Fault } {
+    let t = source.clone()
+    let row = t.get("action",id)?
+    let execution = row.require("agent_execution_id")?
+    let work = row.require("work_item_id")?
+    let q = field("agent_action_id",id)
+    let worker = setting_reply("action",expected_action_row(row,false,status),current_position(t))
+    if !action_read_agrees(t,q,["action/$id","execution/$execution","work_item/$work"],.Ok(worker))? { return false }
+    t.who = Principal { role:.Owner,tenant:"*",actor:"owner" }
+    q.set("tenant_id","acme")
+    let owner = setting_reply("action",expected_action_row(row,true,status),current_position(t))
+    action_read_agrees(t,q,["action/$id","work_item/$work"],.Ok(owner))?
+}
+
+test "local results survive expiry without granting workers the impact graph" {
+    let local = agent_fixture()?
+    local.who = Principal { tenant:"acme",actor:"planner",role:.Worker }
+    let work = work_by_ref(local,"INC-1")?.require("id")?
+    let lookup = field("agent_execution_id",local.find("execution","work_item_id",work)?.require("id")?)
+    lookup.put("mcp_tool_name",AgentTool.Discover)
+    lookup.put("tool_input",ActionInput { target_uris:["sid:db"] })
+    let result = scoped_call(mut local,"EvaluateAgentAction",lookup)?
+    let id = result.require("agent_action_id")?
+    let _ = commit_test(mut local,.ClaimAgentAction,field("agent_action_id",id))?
+    let saved = local.get("action",id)?
+    assert saved.has("impact") && !saved.has("lease_hash")
+    local.now = saved.time("expires_at")?+1
+    assert action_history_agrees(local,id,.Succeeded)?
+}
+
+test "the proposing worker can check an edge action while neither the edge nor a namesake worker can" {
+    let t = trial_tx()
+    let d = delayed_dispatch(mut t,true)?
+    let q = field("agent_action_id",d.id)
+    assert action_read_agrees(t,q,[],.Err(denied()))?
+    t.who.role = .Worker
+    assert action_read_agrees(t,q,["action/${d.id}"],.Err(missing("action")))?
+    t.who.actor = "assistant"
+    assert action_history_agrees(t,d.id,.Leased)?
+}
+
+test "a delayed supplier reply after cancellation preserves the original connector and hides the evidence from workers" {
+    let t = trial_tx()
+    let d = delayed_dispatch(mut t,false)?
+    let worker = t.who.clone()
+    let first = t.get("action",d.id)?
+    let run = first.require("agent_execution_id")?
+    let binding = first.require("connector_binding_id")?
+    t.who = trial_tx().who
+    let stop = field("agent_execution_id",run)
+    stop.number("expected_version",t.get("execution",run)?.num("version"))
+    let _ = commit_test(mut t,.CancelAgentExecution,stop)?
+    let retire = field("connector_binding_id",binding)
+    retire.number("expected_version",first.num("connector_binding_version"))
+    retire.toggle("enabled",false)
+    let _ = commit_test(mut t,.UpdateConnectorBinding,retire)?
+    t.who = worker
+    let request = d.request.clone()
+    request.number("expected_version",t.get("action",d.id)?.num("version"))
+    let _ = commit_test(mut t,d.delayed,request)?
+    let latest = t.get("action",d.id)?
+    assert latest.has("delayed_receipt") && latest.has("delayed_fingerprint")
+    assert latest.num("connector_binding_version") < t.get("binding",binding)?.num("version")
+    assert t.get("execution",run)?.text("status") == "CANCELLED"
+    assert action_history_agrees(t,d.id,.Review)?
+}
