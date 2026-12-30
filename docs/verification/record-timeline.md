@@ -52,8 +52,8 @@ Require nonempty exhaustive `Proved` results and no skipped or refused tests.
 | --- | ---: | ---: | --- |
 | [Selections](../../tests/state/record_timeline_selection.blood) | 75 | 975 | For two entries with five shapes and three parent placements, preserve visible ordinals or reject the malformed history. |
 | [Counts](../../tests/state/record_timeline_count.blood) | 7 | 63 | Check eight candidate lengths and a fresh copy. Reject jumps, a missing seal, a mismatched tail and lengths above the signed 64-bit maximum. |
-| [Transfer](../../tests/state/record_timeline_transfer.blood) | 7 | 49 | Require every empty and populated list, count and member under seven inventory variants. |
+| [Transfer](../../tests/state/record_timeline_transfer.blood) | 7 | 49 | Start with a checked partition. Require every empty and populated list, count and member under seven inventory variants. |
 | [Pages](../../tests/state/record_timeline_page.blood) | 65 | 1,170 | For five readers and thirteen requests, match the v25 response or refusal, including a repeated read. |
-| [Continuation](../../tests/state/record_timeline_compare.blood) | 6 | 36 | Recheck a grant just before expiry, at expiry, on the next shift, after renewal and on resolved or reopened tickets. |
+| [Continuation](../../tests/state/record_timeline_compare.blood) | 7 | 49 | Recheck a grant just before expiry, after assignment revocation with time left, at expiry, on the next shift, after renewal and on resolved or reopened tickets. |
 
 A separate native case follows 501 visible entries with tied times across the 500-entry boundary. These checks cover the modeled requests and typed transitions. Use the database exercises for SQL behavior, rollback and restart. The models give no latency or concurrent paging guarantee.
