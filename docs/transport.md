@@ -79,6 +79,8 @@ Use a separate client profile like `client.json`. The address must reach the gat
 }
 ```
 
+For direct API calls, send `Authorization: Bearer <token>`. The [gateway](../gateway/bearer.blood) accepts any [letter case for the scheme](https://www.rfc-editor.org/rfc/rfc9110.html#section-11.1) and [one or more ASCII spaces](https://www.rfc-editor.org/rfc/rfc6750.html#section-2.1) before the token. Preserve the token exactly, including the lowercase `scim.` prefix on issued provisioning credentials.
+
 Supply `OPENMSP_TOKEN` through a trusted environment source using the provisioned tenant-scoped key. The client does not need the database, server key map or storage secret. Prefer standard input for sensitive payloads.
 
 ```sh
