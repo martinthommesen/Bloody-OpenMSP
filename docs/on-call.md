@@ -18,7 +18,9 @@ incident=$(./openmsp call ListIncidentPages '{"tenant_id":"acme","statuses":["TR
 
 The first page goes to `lee`. The acknowledgement stops escalation. Resolving the incident ends the page. The final row has version 3 and delivery status `INTERNAL_ONLY`. No external service is needed.
 
-In the workspace, open **On call** to check coverage, delivery status and available actions. Under **Incident pages**, **Page target** identifies the responder selected by the escalation policy. Another staff member can acknowledge the page. Look for **Acknowledged by** and the UTC time to see who took the page and when. This [handoff](verification/service-desk.md#investigate-incidents-and-page-responders) stays visible after resolution. A page resolved without acknowledgement has no such entry.
+In the workspace, open **On call** to check coverage, delivery status and available actions. Under **Incident pages**, **Page target** identifies the responder selected by the escalation policy. The desk puts responder IDs in quotation marks so you can see spaces at either end. **Unassigned** without quotation marks means the policy found no responder.
+
+Another staff member can acknowledge the page. Look for **Acknowledged by** and the UTC time to see who took the page and when. This [handoff](verification/service-desk.md#investigate-incidents-and-page-responders) stays visible after resolution. A page resolved without acknowledgement has no such entry.
 
 ## Choose what wakes someone up
 
