@@ -4,7 +4,7 @@ Use an isolated, unprivileged Linux x86-64 account and a trusted local disk. Run
 
 ## Prepare the tools
 
-Install the [pinned Blood toolchain and Linux dependencies](../toolchain.md), matching PostgreSQL server, client and libpq development files, GNU Coreutils and Bash. Use PostgreSQL 17 or 18 for the whole trial. Set linker and runtime paths for the build as needed. Build both programs **before** loading a key.
+Install the [pinned Blood toolchain and Linux dependencies](../toolchain.md), matching PostgreSQL server, client and libpq development files, GNU Coreutils, Bash and `jq`. Use one trusted PostgreSQL 17 or 18 installation throughout. Configure the build and runtime library paths for your checkout. Build all three programs **before** loading any application key.
 
 ```sh
 set -euo pipefail
@@ -15,62 +15,53 @@ mkdir -p bin
 blood pkg fetch
 blood build --dev -o openmsp
 blood build openmsp.postgres.main --dev -o bin/postgres-preflight
+(cd .agents/skills && blood pkg fetch && blood build pgprepare.main --dev -o ../../bin/prepare-stage)
 ```
 
 ## Start an empty cluster
 
-Set `BIN` to the absolute directory containing `postgres`, `initdb`, `pg_ctl` and `psql`. Set `CLIENT_LIB` to the matching directory containing `libpq.so.5`. The example uses Debian paths. Use only trusted tools and libraries. Check the [account requirements](postgres-runner.md#exercise-the-private-database) before starting.
+The [preparer](prepare-stage.md) owns a fresh server until it shuts down. It creates the database and application role, runs [preflight](postgres-preflight.md), installs the [schema](../../adapters/database/postgres/schema.sql) and verifies grants, row security and empty tables. The operator then starts that same cluster and checks the peer again.
 
-This example creates a new directory under sticky `/tmp`. Keep the printed path private. Save it with the selected tool and client library paths in case you need to reopen the same trial. The server listens only inside that directory. The same OS user connects as the database owner for setup and as the restricted `openmsp` role for staging. Use neither identity for a shared service.
+Choose the absolute directories containing the server tools and client libraries. The example uses Debian paths. Run as the [unprivileged lab account](postgres-runner.md#exercise-the-private-database). This one OS account acts as both database owner and restricted application user through peer authentication on a private Unix socket. Keep it isolated from other users and services.
 
 ```sh
 export LC_ALL=C
 BIN=/usr/lib/postgresql/17/bin
 CLIENT_LIB=/usr/lib/x86_64-linux-gnu
 ACCOUNT=$(id -un)
-test "$EUID" -ne 0
-[[ $ACCOUNT =~ ^[a-zA-Z_][a-zA-Z0-9_-]{0,62}$ ]]
-[[ $ACCOUNT != root && $ACCOUNT != openmsp && $ACCOUNT != pg_* ]]
 test -z "${OPENMSP_SECRET-}"
-SOCKET=$(mktemp -d /tmp/openmsp-stage.XXXXXXXX)
-DATA="$SOCKET/data"
-printf 'Private trial directory %s\n' "$SOCKET"
+notices=$(mktemp /tmp/openmsp-notices.XXXXXXXX)
+printf 'Keep this private setup log %s\n' "$notices"
+env -i PATH=/usr/bin:/bin LC_ALL=C TZ=UTC \
+    ./bin/prepare-stage --synthetic "$BIN" "$CLIENT_LIB" "$ACCOUNT" >"$notices"
+```
+
+**Stop if preparation fails.** The first line records a reservation. Only exit 0 and the matching second line confirm a stopped, empty target. Keep the log and the original tool paths. Follow the [failure instructions](prepare-stage.md#if-preparation-stops) for an incomplete run.
+
+```sh
+load_target() {
+    local fields
+    fields=$(jq -ers --arg user "$ACCOUNT" '
+        select(length == 2 and .[0].format == "openmsp-stage/1" and
+          .[0].state == "RESERVED" and .[0].data == null and
+          .[1].state == "STOPPED" and .[1].owner == $user and
+          (.[0] | del(.data,.state)) == (.[1] | del(.data,.state))) |
+        .[1] | [.socket,.root.device,.root.inode,.data.device,.data.inode] | @tsv
+    ' "$notices") || return 1
+    IFS=$'\t' read -r SOCKET root_device root_inode data_device data_inode <<<"$fields"
+    [[ $SOCKET =~ ^/tmp/\.openmsp-stage\.blood-tmp-[0-9]+-[0-9]+$ ]] || return 1
+    DATA="$SOCKET/data"
+    same_target
+}
+same_target() {
+    [[ -d $SOCKET && ! -L $SOCKET && -d $DATA && ! -L $DATA ]] &&
+        [[ $(stat -c '%u:%a:%d:%i' "$SOCKET") == "$EUID:700:$root_device:$root_inode" ]] &&
+        [[ $(stat -c '%u:%a:%d:%i' "$DATA") == "$EUID:700:$data_device:$data_inode" ]]
+}
 clean_pg() {
     env -i PATH=/usr/bin:/bin LANG=C.UTF-8 HOME="$SOCKET" \
         LD_LIBRARY_PATH="$CLIENT_LIB" "$@"
 }
-clean_pg "$BIN/initdb" -D "$DATA" --username="$ACCOUNT" --encoding=UTF8 \
-    --no-locale --data-checksums --auth-local=peer --auth-host=reject
-cat > "$DATA/postgresql.conf" <<CONFIG
-listen_addresses = ''
-unix_socket_directories = '$SOCKET'
-unix_socket_permissions = 0700
-port = 57543
-jit = off
-shared_buffers = '32MB'
-max_connections = 20
-fsync = on
-full_page_writes = on
-synchronous_commit = on
-log_statement = 'none'
-log_min_error_statement = 'panic'
-log_parameter_max_length = 0
-log_parameter_max_length_on_error = 0
-CONFIG
-printf 'application %s openmsp\n' "$ACCOUNT" > "$DATA/pg_ident.conf"
-cat > "$DATA/pg_hba.conf" <<RULES
-local qualification openmsp peer map=application
-local all "$ACCOUNT" peer
-local all all reject
-host all all all reject
-RULES
-stop_trial() {
-    if test -f "$DATA/postmaster.pid"; then
-        clean_pg "$BIN/pg_ctl" -D "$DATA" -m fast -w stop
-    fi
-}
-trap stop_trial EXIT
-clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
 owner_psql() {
     local database=$1
     shift
@@ -78,20 +69,26 @@ owner_psql() {
         -h "$SOCKET" -p 57543 -U "$ACCOUNT" \
         -d "dbname=$database requirepeer=$ACCOUNT require_auth=none passfile=$SOCKET/unused connect_timeout=5" "$@"
 }
-owner_psql postgres \
-    -c 'CREATE ROLE openmsp LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS' \
-    -c 'CREATE DATABASE qualification TEMPLATE template0' \
-    -c 'REVOKE ALL ON DATABASE qualification FROM PUBLIC' \
-    -c 'GRANT CONNECT ON DATABASE qualification TO openmsp'
+stop_trial() {
+    same_target || return 1
+    if test -f "$DATA/postmaster.pid"; then
+        clean_pg "$BIN/pg_ctl" -D "$DATA" -m fast -w stop
+    fi
+}
+load_target
+for marker in "$DATA/postmaster.pid" "$SOCKET/.s.PGSQL.57543" "$SOCKET/.s.PGSQL.57543.lock"; do
+    [[ ! -e $marker && ! -L $marker ]]
+done
+clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
+trap stop_trial EXIT
 clean_pg timeout 60s ./bin/postgres-preflight "$SOCKET" "$ACCOUNT" "$ACCOUNT"
-owner_psql qualification -f adapters/database/postgres/schema.sql
 ```
 
-Require a successful [preflight](postgres-preflight.md), a final schema `COMMIT` and no errors. Keep this shell and its variables for the [staging command](stage-cli.md#install-and-repeat) and [owner check](stage-owner.md). The preflight does not authenticate a later session. The command checks the peer and role again.
+Require `PostgreSQL peer and read-only transaction verified.` and exit 0. Keep this shell and its variables for the [staging command](stage-cli.md#install-and-repeat) and [owner check](stage-owner.md). Each new connection still checks its peer, login and transaction settings.
 
 ## Recover an interrupted shell
 
-A failed stage call leaves the interactive shell available. If the **shell itself** ended, keep the original directory. Never run the creation block again to resume a trial. In a fresh credential-free Bash shell, repeat the shell settings from the build block, then restore the same `BIN`, `CLIENT_LIB`, `ACCOUNT`, `SOCKET` and `DATA` settings and the three function definitions above. Verify the saved paths, ownership, permissions and account before accessing the cluster.
+A failed stage call leaves the interactive shell available. If the **shell itself** ended, keep the original directory. Never rerun preparation to resume a transfer. In a fresh credential-free Bash shell, restore the original shell settings, working directory, trusted `BIN`, `CLIENT_LIB`, `ACCOUNT` and private `notices` path. Confirm the OS account with `id -un`. Restore the five function definitions and run only `load_target`. It must verify both directory identities and permissions before you access this cluster.
 
 Capture the [server status](https://www.postgresql.org/docs/18/app-pg-ctl.html) without exiting the shell when the server is stopped.
 
@@ -118,6 +115,6 @@ test ! -e "$DATA/postmaster.pid"
 trap - EXIT
 ```
 
-The exit trap attempts a fast stop on ordinary shell exit. An interrupted shell can leave a server running. If that happens, locate the exact private path printed at startup. As the original account, use the same trusted `pg_ctl` with `-D` pointing to its `data` subdirectory. Check `status` and confirm the process and data directory before issuing `-m fast -w stop`. A missing client connection alone cannot establish shutdown.
+The exit trap attempts a fast stop on ordinary shell exit. An interrupted shell can leave a server running. If that happens, read the exact socket directory from the private setup log. As the original account, use the same trusted `pg_ctl` with `-D` pointing to its `data` subdirectory. Check `status` and confirm the process and data directory before issuing `-m fast -w stop`. A missing client connection alone cannot establish shutdown.
 
 Preserve the source, target and private logs if a result needs investigation. Never reuse an incompletely initialized cluster or remove a running server's directory. After confirming shutdown and recording the result, retire only the disposable trial directory according to your local data policy.

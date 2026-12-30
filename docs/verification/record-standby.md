@@ -6,7 +6,7 @@ Use a **new private test pair on one Linux x86-64 host**. Both clusters must use
 
 ## Copy the empty database
 
-Follow the [private cluster instructions](stage-lab.md) through the schema commit. Stay in that Bash shell. Leave the application tables empty. You also need `pg_basebackup`, `pg_verifybackup` and `pg_waldump` in `BIN`. Keep enough space for two clusters and WAL while replay is paused. Stop the trial if space runs low. A physical backup contains the entire cluster. Keep both copies private.
+Follow the [private cluster instructions](stage-lab.md) through the preflight after restart. Stay in that Bash shell. Leave the application tables empty. You also need `pg_basebackup`, `pg_verifybackup` and `pg_waldump` in `BIN`. Keep enough space for two clusters and WAL while replay is paused. Stop the trial if space runs low. A physical backup contains the entire cluster. Keep both copies private.
 
 Create a replication login separate from the application. Only the local test account can use it over the private socket. Restart the source to apply its connection rules.
 

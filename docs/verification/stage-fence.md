@@ -8,7 +8,7 @@ The application stays on v25 throughout. Staging writes the copy to PostgreSQL. 
 
 Use a fresh, unprivileged Linux x86-64 account, Bash, GNU Coreutils, cmp, jq and lsof. Use trusted local storage with SQLite locking. Keep listeners, schedulers, workers and other clients off. Never point these commands at an existing service. They change file permissions and the login and grants of a disposable database role.
 
-1. From the checkout root, follow [Prepare a private target](stage-lab.md) through the schema installation. Use PostgreSQL 17 or 18 with matching tools and libpq. Stay in that shell with its exit trap, `owner_psql` and `stop_trial` functions.
+1. From the checkout root, follow [Prepare a private target](stage-lab.md) through the preflight after restart. Use PostgreSQL 17 or 18 with matching tools and libpq. Stay in that shell with its exit trap, `owner_psql` and `stop_trial` functions.
 2. In the same shell, run just [Set up the trial](../deployment/native.md#set-up-the-trial) and [Save three checkpoints](../deployment/native.md#save-three-checkpoints). Leave the key unexported and tracing off. The final backup contains Acme's ticket and public reply, two West retry receipts and a directory entry for North.
 3. Keep the original key and latest checkpoint private and separate from the backup. This rehearsal keeps them in shell variables. Exiting loses them. If any unexpected result occurs, stop, preserve both stores and [confirm shutdown](stage-lab.md#stop-the-cluster). Never use an exit trap to restore write access.
 

@@ -31,7 +31,7 @@ The models exclude SQL, external storage and process restarts. The [upload tests
 
 ## Install once
 
-Follow the [private lab setup](stage-lab.md) through preflight and schema installation. Stay in the same Bash shell. Use a fresh cluster for each matching Linux x86-64 server and client pair, 17 and 18. The other database runners use different fixtures.
+Follow the [private lab setup](stage-lab.md) through the preflight after restart. Stay in the same Bash shell. Use a fresh cluster for each matching Linux x86-64 server and client pair, 17 and 18. The other database runners use different fixtures.
 
 ```sh
 ticket_file_trial() (

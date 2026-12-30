@@ -4,7 +4,7 @@ Use this [native exercise](../../tests/postgres/checked_alarm.blood) to check wh
 
 ## Prepare one alarm
 
-Follow [Prepare a private target](stage-lab.md) through schema installation. Use the same private Bash shell and checkout root, an unprivileged Linux x86-64 account, `jq`, and matching PostgreSQL and libpq versions. Repeat on a separate cluster for the other supported major. Exclude other sessions and keep tracing off.
+Follow [Prepare a private target](stage-lab.md) through the preflight after restart. Use the same private Bash shell and checkout root, an unprivileged Linux x86-64 account, `jq`, and matching PostgreSQL and libpq versions. Repeat on a separate cluster for the other supported major. Exclude other sessions and keep tracing off.
 
 Create the source in a fresh private directory. The shell holds the disposable key until cleanup. Restrict access to this account and its process environments.
 

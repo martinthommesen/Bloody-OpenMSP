@@ -48,6 +48,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Private PostgreSQL exercise](verification/postgres-runner.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore. |
 | [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
+| [Prepare the database](verification/prepare-stage.md) | Create and stop an isolated PostgreSQL target. Check ownership and empty tables before importing. |
 | [Stage a test copy](verification/stage-cli.md) | Run the command against a private cluster and verify its inputs. |
 | [Transfer completion](verification/record-completion.md) | Reject commands on an incomplete copy and reconcile each owner before reuse. |
 | [Resume an import](verification/stage-stream.md) | Save each confirmed position, recover after lost output and [test interrupted transfers](verification/record-stream.md). |

@@ -67,7 +67,7 @@ The [alarm model](../../tests/state/record_alarm.blood) covers rollback and repl
 
 Run this [two-writer exercise](../../tests/postgres/write_overlap.blood) **directly** on a separate empty cluster. The private recovery runner selects its own modes. Its success does not cover this trial.
 
-From the checkout root, follow [the private lab setup](stage-lab.md) through preflight and schema installation. Keep the same Bash shell. Use a new unprivileged Linux x86-64 lab for each matching server and libpq pair, 17 and 18. Never use a working store. Leave every other exercise setting unset, even if its value would be empty.
+From the checkout root, follow [the private lab setup](stage-lab.md) through the preflight after restart. Keep the same Bash shell. Use a new unprivileged Linux x86-64 lab for each matching server and libpq pair, 17 and 18. Never use a working store. Leave every other exercise setting unset, even if its value would be empty.
 
 ```sh
 writer_counts() {

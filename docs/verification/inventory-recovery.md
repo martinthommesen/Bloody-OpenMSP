@@ -25,7 +25,7 @@ The [profile check](record-read-cycles.md) selects one exercise. Without a profi
 
 ## Install once
 
-Follow the [private target setup](stage-lab.md) on Linux x86-64 through preflight and schema installation. Stay in that Bash shell. Use an empty database dedicated to this trial and matching PostgreSQL 17 or 18 tools, including `pg_dump` and `pg_restore`. Allow space for the original, dump, restored database and transaction log. Keep any failed trial intact for diagnosis.
+Follow the [private target setup](stage-lab.md) on Linux x86-64 through the preflight after restart. Stay in that Bash shell. Use an empty database dedicated to this trial and matching PostgreSQL 17 or 18 tools, including `pg_dump` and `pg_restore`. Allow space for the original, dump, restored database and transaction log. Keep any failed trial intact for diagnosis.
 
 ```sh
 inventory_trial() (
