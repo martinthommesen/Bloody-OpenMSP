@@ -45,8 +45,8 @@ The runner requires one passing native test for the temporary comparisons and on
 
 | Selection | Temporary comparisons | Required message |
 | --- | --- | --- |
-| Ordinary | `OPENMSP_TEST_RECOVERY=controls` runs 14 comparisons, including the [staged alert pages](record-scope.md). | `PostgreSQL alarm controls verified.` |
-| Paired or read cycles | `OPENMSP_TEST_RECOVERY=timing-controls` runs the same comparisons except the staged alert pages. | `PostgreSQL timing controls verified.` |
+| Ordinary | `OPENMSP_TEST_RECOVERY=controls` runs all 15 [temporary comparisons](../../tests/postgres/live.blood), including [staged alert pages](record-scope.md) and [company settings](record-commands.md#compare-company-settings-on-both-stores). | `PostgreSQL alarm controls verified.` |
+| Paired or read cycles | `OPENMSP_TEST_RECOVERY=timing-controls` runs the other 13 comparisons. It skips staged alert pages and company settings. | `PostgreSQL timing controls verified.` |
 
 At `Phase.Reopen Stage.Rollback` the runner calls `blood test tests/postgres/rollback_timeout.blood --engine native --show-output` with the same private socket, username and reopen setting as the preceding readback. Allow for a deliberate 12-second pause. The [failed rollback check](record-commands.md#observe-a-failed-rollback) requires an ordinary 409 refusal, a 503 after the pause and unchanged evidence on a new connection. The runner requires the exact direct test name, `PostgreSQL command rollback timeout verified.` and one uncached pass. A missing marker, extra output, timeout or nonzero exit stops the run before the owner inventory and dump. The runner keeps the rollback marker private.
 
