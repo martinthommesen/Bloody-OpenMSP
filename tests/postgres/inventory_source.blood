@@ -1,0 +1,104 @@
+namespace openmsp
+
+priv fn project_source_record(mut t: Tx,whole: Tx,key: RecordKey,mut reads: Vec<str>) {
+    reads.push("${key.family}/${key.id}")
+    copy_asset_trial_row(mut t,whole,key.family,key.id)
+}
+
+priv fn projected_inventory_source(mut t: Tx,whole: Tx,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    if t.who.role == .ProviderOperator && assigned_period(t.directory,t.tenant,t.who.actor,t.now)? is .Some(period) {
+        copy_asset_trial_row(mut t,whole,"operator_assignment",period.assignment_id)
+    }
+    let plan = authorize_command(t,q)?
+    if record_read(t.op)? != .InventorySource { fail conflict("expected a source detail") }
+    if first_inventory_source(t,q)? is .Some(first) {
+        project_source_record(mut t,whole,first,mut reads)
+        let source = t.get(first.family,first.id)?
+        let step = InventorySourceNeed.Site
+        for _ in 0..4 {
+            let (key,next) = next_inventory_source(t,source,step)?
+            project_source_record(mut t,whole,key,mut reads)
+            step = next
+            if step == .Complete { break }
+        }
+        if step != .Complete { fail conflict("source detail exceeded its bound") }
+    }
+    let before = t.data.clone()
+    let reply = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(t.data,before,true) { fail conflict("source read changed selected data") }
+    reply?
+}
+
+// Count missing rows as probes too. A reply alone cannot show an attempt
+// to read a paused collector's lease or a manifest after a bad poll.
+priv fn check_source_read(source: Tx,q: Doc,expected: Vec<str>) -> Result<Doc,Fault> fails { Fault } {
+    let selected = work_detail_snapshot(source,source.who)
+    selected.op = .GetInventorySource
+    let input = q.clone()
+    let reads: Vec<str> = []
+    let answer = try projected_inventory_source(mut selected,source,q,mut reads)
+    let call = ServiceRead { who:source.who.clone(),op:.GetInventorySource,input,answer }
+    let full = service_readback(source,call)?
+    if reads != expected || !same_service_answer(call,full) || q.ordered() != call.input.ordered() ||
+        !same_alarm_partition(selected.directory,source.directory,true) || selected.seq() != source.seq() ||
+        !selected.data.journal.is_empty() || !selected.data.receipts.is_empty() {
+        fail conflict("selected inventory source differs from the full read")
+    }
+    full
+}
+
+test "a source read keeps the installation and last capture across a collector revision and site suspension" {
+    let t = trial_tx()
+    let d = inventory_setup(mut t)?
+    let id = d.source.clone()
+    let q = field("source_id",id)
+    let _ = inventory_report(mut t,inventory_sample(t,id,[inventory_equipment("N-101")]))?
+    let change = q.clone()
+    change.number("expected_version",1)
+    change.number("poll_interval_secs",5)
+    change.set("reason","Switch to scheduled checks")
+    let _ = scoped_call(mut t,"UpdateInventorySource",change)?
+    let task = inventory_claim(mut t,inventory_routes(id,2))?
+    let deadline = task.read<u64>("expires_at")?
+    let active = ["inventory_source/$id","site/${d.site}","inventory_latest/$id","inventory_poll/$id/2/poll","inventory_manifest/$id"]
+    let manifest = t.get("inventory_manifest",id)?
+    for (at,outcome) in [(deadline-1,"COLLECTING"),(deadline,"EXPIRED")] {
+        t.now = at
+        let .Ok(reply) = check_source_read(t,q,active)? else { fail invalid("expected inventory source") }
+        let source = reply.child("source")
+        assert source.num("version") == 2 && source.child("latest").num("source_version") == 1
+        assert source.child("poll").text("outcome") == outcome && !source.ordered().contains("lease")
+        assert reply.child("manifest").ordered() == manifest.ordered()
+    }
+    change_site_state(mut t,d.site,"SUSPENDED")?
+    let paused = ["inventory_source/$id","site/${d.site}","inventory_latest/$id","inventory_manifest/$id"]
+    let .Ok(reply) = check_source_read(t,q,paused)? else { fail invalid("expected a paused source") }
+    assert reply.child("source").child("poll").text("outcome") == "PAUSED"
+    assert reply.child("manifest").ordered() == manifest.ordered()
+    change_site_state(mut t,d.site,"ACTIVE")?
+    let .Ok(resumed) = check_source_read(t,q,active)? else { fail invalid("expected a resumed source") }
+    assert resumed.child("source").child("poll").text("outcome") == "PENDING"
+}
+
+test "assignment and consistency precede source detail fields and a corrected retry" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","supply")?
+    let id = inventory_register(mut t,site)?
+    let _ = assign_operator(mut t,assignment_terms(t.now))?
+    t.who = assigned_responder()
+    let q = field("tenant_id","acme")
+    q.number("source_id",5)
+    q.put("consistency",field("min_jetstream_seq",t.seq()+1))
+    assert check_source_read(t,q,[])? is .Err(e) && e.status == 409
+    q.remove("consistency")
+    assert check_source_read(t,q,[])? is .Err(e) && e.status == 400
+    q.set("source_id",id)
+    let reads = ["inventory_source/$id","site/$site","inventory_latest/$id","inventory_manifest/$id"]
+    t.now += 3599
+    assert check_source_read(t,q,reads)? is .Ok(reply) && reply.child("source").text("id") == id
+    t.now += 1
+    assert check_source_read(t,q,[])? is .Err(e) && e.status == 403
+    t.who = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    assert check_source_read(t,q,reads)?.is_ok()
+}

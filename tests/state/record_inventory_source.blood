@@ -1,0 +1,148 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct InventorySourceModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceDetailQuery { Exact, Padded, Absent, Extra, Number }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SourceDetailEvidence {
+    Empty, Direct, Suspended, Disabled, NoState, Collecting, Expired, Resumed, Failed, Collected, Duplicate,
+    NoSite, NoName, BadInterval, BadState
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct SourceDetailCase {
+    priv reader: Role = .Operator
+    priv query: SourceDetailQuery = .Exact
+    priv evidence: SourceDetailEvidence = .Collecting
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum SourceDetailStep { Reader(Role), Query(SourceDetailQuery), Evidence(SourceDetailEvidence) }
+
+priv fn source_detail_fixture(shape: SourceDetailEvidence) -> Tx {
+    let t = trial_tx()
+    let source = inventory_profile("plant","cooler")
+    source.set("id","cold")
+    source.number("version",2)
+    source.toggle("enabled",shape != .Disabled)
+    if !(shape is .Empty | .Direct) {
+        source.number("poll_interval_secs",if shape == .BadInterval { 300u64 } else { 5u64 })
+    }
+    put_row(mut t.data,"inventory_source","cold",source)
+    let site = field("status",if shape == .Suspended { "SUSPENDED" } else { "ACTIVE" })
+    if shape != .NoName { site.set("name","Cold room") }
+    site.number("version",3)
+    if shape != .NoSite { put_row(mut t.data,"site","plant",site) }
+    if shape != .Empty {
+        let head = field("sequence",7u64)
+        head.number("source_version",1)
+        head.set("private_note","omit")
+        put_row(mut t.data,"inventory_latest","cold",head)
+        put_row(mut t.data,"inventory_manifest","cold",field("version",4u64))
+    }
+
+    // A poll under an earlier source revision cannot supply current status.
+    put_row(mut t.data,"inventory_poll","cold/1/poll",field("state","old"))
+    let state = PollState { site_version:3 }
+    match shape {
+        .Collecting | .Expired | .Resumed => {
+            if shape == .Resumed { state.site_version = 2 }
+            state.expires_at = if shape == .Expired { t.now } else { t.now+1 }
+            state.lease_hash = "private"
+        }
+        .Failed => state.last_failure = .Some(.Transport)
+        .Collected | .Duplicate => {
+            state.completed_at = .Some(t.now)
+            state.duplicate = shape == .Duplicate
+        }
+        .NoState => return t
+        .Empty | .Direct | .Disabled | .Suspended | .NoSite | .NoName | .BadInterval | .BadState => {
+            put_row(mut t.data,"inventory_poll","cold/2/poll",field("state","invalid"))
+            return t
+        }
+    }
+    put_row(mut t.data,"inventory_poll","cold/2/poll",field("state",state))
+    t
+}
+
+priv fn source_detail_agrees(s: SourceDetailCase) -> bool fails { Fault } {
+    let t = source_detail_fixture(s.evidence)
+    t.who.role = s.reader
+    let q = match s.query {
+        .Exact => field("source_id","cold")
+        .Padded => field("source_id"," cold ")
+        .Absent => field("source_id","other")
+        .Extra => field("extra",true)
+        .Number => field("source_id",1u64)
+    }
+    if s.reader == .Client { return check_source_read(t,q,[])? is .Err(e) && e.status == 403 }
+    match s.query {
+        .Extra => return check_source_read(t,q,[])? is .Err(e) && e.message == "unexpected field extra"
+        .Number => return check_source_read(t,q,[])? is .Err(e) && e.status == 400
+        .Absent => return check_source_read(t,q,["inventory_source/other"])? is .Err(e) && e.status == 404
+        .Exact | .Padded => {}
+    }
+    let reads = ["inventory_source/cold","site/plant"]
+    if s.evidence == .NoSite { return check_source_read(t,q,reads)? is .Err(e) && e.status == 404 }
+    if s.evidence == .NoName { return check_source_read(t,q,reads)? is .Err(e) && e.status == 400 }
+    reads.push("inventory_latest/cold")
+    if s.evidence == .BadInterval { return check_source_read(t,q,reads)? is .Err(e) && e.status == 400 }
+    if !(s.evidence is .Empty | .Direct | .Disabled | .Suspended) { reads.push("inventory_poll/cold/2/poll") }
+    if s.evidence == .BadState { return check_source_read(t,q,reads)? is .Err(e) && e.status == 400 }
+    reads.push("inventory_manifest/cold")
+    let .Ok(reply) = check_source_read(t,q,reads)? else { return false }
+    let row = reply.child("source")
+    if row.text("id") != "cold" || row.text("site_name") != "Cold room" || row.ordered().contains("lease_hash") { return false }
+    if s.evidence == .Empty { return !row.has("latest") && !row.has("poll") && !reply.has("manifest") }
+    let head = row.child("latest")
+    if head.num("sequence") != 7 || head.has("private_note") || reply.child("manifest").num("version") != 4 { return false }
+    let outcome = match s.evidence {
+        .Direct => return !row.has("poll")
+        .Suspended | .Disabled => "PAUSED"
+        .NoState | .Resumed => "PENDING"
+        .Collecting => "COLLECTING"
+        .Expired => "EXPIRED"
+        .Failed => "FAILED"
+        .Collected => "COLLECTED"
+        .Duplicate => "DUPLICATE"
+        .Empty | .NoSite | .NoName | .BadInterval | .BadState => return false
+    }
+    row.child("poll").text("outcome") == outcome
+}
+
+impl verify.Named<SourceDetailStep> for InventorySourceModel {
+    fn action_name(_m: Self,a: SourceDetailStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<SourceDetailCase,SourceDetailStep> for InventorySourceModel {
+    fn init(_m: Self,mut out: Vec<SourceDetailCase>) { out.push(SourceDetailCase {}) }
+    fn actions(_m: Self,_s: SourceDetailCase,mut out: Vec<SourceDetailStep>) {
+        for role in [Role.Admin,.Operator,.Client] { out.push(.Reader(role)) }
+        for query in SourceDetailQuery.values() { out.push(.Query(query)) }
+        for shape in SourceDetailEvidence.values() { out.push(.Evidence(shape)) }
+    }
+    fn step(_m: Self,s: SourceDetailCase,a: SourceDetailStep) -> Option<SourceDetailCase> {
+        let next = s
+        match a {
+            .Reader(role) => next.reader = role
+            .Query(query) => next.query = query
+            .Evidence(shape) => next.evidence = shape
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: SourceDetailCase,mut errors: Vec<verify.FailureId>) {
+        if !(source_detail_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant("InventorySource",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: source reads select only authorized inventory evidence in handler order" {
+    let spec = verify.spec<InventorySourceModel,SourceDetailCase,SourceDetailStep>(InventorySourceModel {})
+    let run = spec.try_explore(.{name:"InventorySource",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 225 && run.space.generated_edges() == 5175
+}
