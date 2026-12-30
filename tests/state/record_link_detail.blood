@@ -1,0 +1,120 @@
+namespace openmsp
+
+priv struct RecordLinkModel {
+    priv prefixes: Vec<Tx>
+    priv observer: Doc
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordLinkPhase { Active, Suspended, Resumed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RecordLinkWindow {
+    priv count: u64 = 0
+    priv phase: RecordLinkPhase = .Active
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RecordLinkAction { Read, Capture, Repeat, Suspend, Resume }
+
+// Compute addresses from the eight-slot contract, independently of the
+// production cursor. Even a one-row page must visit every retained slot.
+priv fn check_link_ring(m: RecordLinkModel,s: RecordLinkWindow) -> bool fails { Fault } {
+    let t = m.prefixes[s.count].clone()
+    let id = m.observer.require("id")?
+    let site = m.observer.require("site_id")?
+    let resource = m.observer.require("resource_id")?
+    let q = field("source_id",id)
+    if s.phase != .Active { map_suspend(mut t,site,true)? }
+    if s.phase == .Suspended {
+        for op in [Operation.GetLinkSource,.ListLinkHistory,.GetLinkSnapshot] {
+            let answer = check_link_read(t,op,q,["link_source/$id","site/$site"])?
+            if !(answer is .Err(e) && e.status == 403) { return false }
+        }
+        return true
+    }
+    if s.phase == .Resumed { map_suspend(mut t,site,false)? }
+    let summary: Vec<str> = ["link_source/$id","site/$site","service_resource/$resource","link_latest/$id"]
+    let .Ok(detail) = check_link_read(t,.GetLinkSource,q,summary)? else { return false }
+    let source = detail.read<Doc>("source")?
+    let revision = if s.phase == .Resumed { 3u64 } else { 1u64 }
+    if source.read<u64>("site_version")? != revision || source.has("latest") != (s.count > 0) ||
+        source.child("latest").num("sequence") != s.count || !source.flag("collecting") { return false }
+
+    let history: Vec<str> = ["link_source/$id","site/$site","link_latest/$id"]
+    let retained = std.num.min(s.count,8u64)
+    for i in 0..retained { history.push("link_snapshot/$id/${(s.count-i)%8}") }
+    let page = q.clone()
+    page.put("page",field("page_size",1u64))
+    let .Ok(list) = check_link_read(t,.ListLinkHistory,page,history)? else { return false }
+    let rows = list.read<Vec<Doc>>("snapshots")?
+    if list.child("page").read<u64>("total_count")? != retained || rows.len() != std.num.min(retained,1u64) { return false }
+    if retained > 0 && (rows[0].num("sequence") != s.count || rows[0].has("readings") || rows[0].has("device")) { return false }
+
+    let oldest = s.count-retained+1
+    q.number("sequence",oldest)
+    let present = check_link_read(t,.GetLinkSnapshot,q,["link_source/$id","site/$site","link_snapshot/$id/${oldest%8}"])?
+    if retained == 0 { return present is .Err(e) && e.status == 404 && e.message == "link_snapshot not found" }
+    let .Ok(data) = present else { return false }
+    let row = data.read<Doc>("snapshot")?
+    let readings = row.read<Vec<openmsp.links.Reading>>("readings")?
+    if row.num("sequence") != oldest || row.num("site_version") != 1 || readings.len() != 1 ||
+        row.read<openmsp.links.Device>("device")?.value != "switch" ||
+        readings[0].remote.device.value != "peer-${oldest-1}" { return false }
+    let previous = oldest-1
+    q.number("sequence",previous)
+    let absent = check_link_read(t,.GetLinkSnapshot,q,["link_source/$id","site/$site","link_snapshot/$id/${previous%8}"])?
+    let message = if retained == 8 { "link snapshot not found" } else { "link_snapshot not found" }
+    absent is .Err(e) && e.status == 404 && e.message == message
+}
+
+impl verify.Named<RecordLinkAction> for RecordLinkModel {
+    fn action_name(_m: Self,a: RecordLinkAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<RecordLinkWindow,RecordLinkAction> for RecordLinkModel {
+    fn init(_m: Self,mut out: Vec<RecordLinkWindow>) { out.push(RecordLinkWindow {}) }
+    fn actions(_m: Self,s: RecordLinkWindow,mut out: Vec<RecordLinkAction>) {
+        out.push(.Read)
+        match s.phase {
+            .Active => {
+                if s.count < 10 { out.push(.Capture) }
+                if s.count > 0 { out.push(.Repeat) }
+                out.push(.Suspend)
+            }
+            .Suspended => out.push(.Resume)
+            .Resumed => {}
+        }
+    }
+    fn step(_m: Self,s: RecordLinkWindow,a: RecordLinkAction) -> Option<RecordLinkWindow> {
+        let next = s
+        match a {
+            .Read | .Repeat => {}
+            .Capture => next.count += 1
+            .Suspend => next.phase = .Suspended
+            .Resume => next.phase = .Resumed
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: RecordLinkWindow,mut errors: Vec<verify.FailureId>) {
+        if !(check_link_ring(m,s) ?? false) {
+            errors.push(verify.FailureId.invariant("RecordLinkWindow",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: reads follow every retained report prefix through a site suspension and resumption" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","store")?
+    let observer = link_observer(mut t,site,"switch")?
+    let prefixes: Vec<Tx> = [t.clone()]
+    for i in 0..10 {
+        let _ = append_link_capture(mut t,observer,i)?
+        prefixes.push(t.clone())
+    }
+    let model = RecordLinkModel { prefixes,observer }
+    let spec = verify.spec<RecordLinkModel,RecordLinkWindow,RecordLinkAction>(model)
+    let run = spec.try_explore(.{ name:"RecordLinkWindow",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 33 && run.space.generated_edges() == 75
+}

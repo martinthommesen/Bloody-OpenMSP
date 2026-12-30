@@ -1,0 +1,74 @@
+namespace openmsp
+
+@derive(Copy,Eq)
+priv enum RecordLinkRead { Source, History, Snapshot }
+
+// Each step describes the point just visited. Only a source summary
+// follows the resource binding. A single report bypasses the latest row.
+@derive(Copy,Eq)
+priv enum RecordLinkStep { Source, Site, Resource, Poll, Latest, Slot(u64,u64) }
+
+priv fn first_link_record(kind: RecordLinkRead,q: Doc) -> RecordKey fails { Fault } {
+    let id = if kind == .Source { observer_query_id(q)? } else { service_id_field(q,"source_id")? }
+    RecordKey { family:"link_source",id }
+}
+
+priv fn link_report_slot(id: str,sequence: u64,left: u64) -> (RecordKey,RecordLinkStep) {
+    (RecordKey { family:"link_snapshot",id:link_slot(id,sequence) },RecordLinkStep.Slot(sequence,left))
+}
+
+priv fn next_link_record(t: Tx,kind: RecordLinkRead,q: Doc,id: str,step: RecordLinkStep)
+    -> Option<(RecordKey,RecordLinkStep)> fails { Fault } {
+    match step {
+        .Source => {
+            let row = t.data.lookup("link_source",id) ?? fail denied()
+            if row.text("tenant_id") != t.tenant { fail denied() }
+            return .Some((RecordKey { family:"site",id:row.require("site_id")? },RecordLinkStep.Site))
+        }
+        .Site => {
+            if kind == .Source {
+                let row = authorized_link_source(t,id)?
+                let (_,resource) = observer_target(t,row)?
+                return .Some((RecordKey { family:"service_resource",id:resource },RecordLinkStep.Resource))
+            }
+            if link_history_sequence(t,id,q)? is .Some(sequence) {
+                return .Some(link_report_slot(id,sequence,1))
+            }
+        }
+        .Resource => {
+            let row = t.data.lookup("link_source",id) ?? fail denied()
+            let binding = observer_binding(t,row,row.require("resource_id")?)?
+            if binding.scheduled && binding.collecting {
+                let route = poll_contract(.Link)
+                return .Some((RecordKey { family:route.records,id:poll_key(row) },RecordLinkStep.Poll))
+            }
+        }
+        .Poll => { let _ = poll_state(t,poll_contract(.Link),t.get("link_source",id)?)? }
+        .Latest => {
+            if kind != .History { return .None }
+            let head = link_history_head(t,id)
+            if head == 0 { return .None }
+            return .Some(link_report_slot(id,head,std.num.min(head,LINK_HISTORY)))
+        }
+        .Slot(sequence,left) => {
+            // Validate the full sequence and source before any older slot,
+            // including when the requested page would omit the bad row.
+            let _ = prior_observation(t,id,sequence)?
+            if left <= 1 || sequence == 0 { return .None }
+            return .Some(link_report_slot(id,sequence-1,left-1))
+        }
+    }
+    .Some((RecordKey { family:"link_latest",id:id.clone() },RecordLinkStep.Latest))
+}
+
+priv fn load_link_detail(mut db: openmsp.postgres.Session,mut t: Tx,kind: RecordLinkRead,q: Doc)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let first = first_link_record(kind,q)?
+    load_document(mut db,t.secret,t.tenant,mut t.data,first.family,first.id)?
+    let step = RecordLinkStep.Source
+    loop {
+        let .Some((key,next)) = next_link_record(t,kind,q,first.id,step)? else { return }
+        load_document(mut db,t.secret,t.tenant,mut t.data,key.family,key.id)?
+        step = next
+    }
+}

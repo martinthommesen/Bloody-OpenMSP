@@ -1,0 +1,360 @@
+namespace openmsp
+
+priv struct LinkReadTrial {
+    priv pin: str
+    priv reads: Vec<ServiceRead>
+    priv scheduled_id: str
+}
+
+priv fn append_link_capture(mut t: Tx,source: Doc,index: u64) -> Doc fails { Fault } {
+    t.now += 1
+    let receipt = report_port(mut t,source,"peer-$index")?
+    let row = receipt.read<Doc>("snapshot")?
+    let saved = t.data.clone()
+    let repeat = report_port(mut t,source,"peer-$index")?
+    if receipt.flag("duplicate") || row.read<u64>("sequence")? != index+1 || !repeat.flag("duplicate") ||
+        repeat.child("snapshot").ordered() != row.ordered() || !same_alarm_partition(t.data,saved,true) {
+        fail conflict("a repeated observation changed the retained reports")
+    }
+    row
+}
+
+// Save one partition after ten real submissions and their repeats.
+priv fn link_read_trial(s: Server) -> LinkReadTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl,std.test.Asserts } fails { Fault } {
+    let t = trial_tx()
+    t.directory = order_storage(s,"_provider")?
+    t.now = wall_seconds()
+    let site = site_fixture(mut t,"","depot")?
+    let _ = site_delegate(mut t,"viewer",site)?
+    let source = link_observer(mut t,site,"switch")?
+    let id = source.require("id")?
+    let reports: Vec<Doc> = []
+    for i in 0..10 { reports.push(append_link_capture(mut t,source,i)?) }
+    std.sim.ClockCtrl.advance(10000000000)
+    assert wall_seconds() == t.now && t.all("link_snapshot").len() == 8
+    let scheduled = poll_links(mut t,site)?
+    let claim = link_capture_context(mut t,scheduled,true)?
+    assert !claim.flag("idle") && claim.read<u64>("expires_at")? == t.now+45
+    save_office_company(s,t) ?? fail conflict("could not store the observer fixture")
+    let before = inspect_store(s.path,s.secret,"")?
+    let position = current_position(t)
+    let admin = t.who.clone()
+    let q = field("source_id",id)
+    let summary = observed_service(s,admin,operation("GetLinkSource")?,q)
+    let .Ok(data) = summary.answer else { fail conflict("expected a readable observer") }
+    let observer = data.read<Doc>("source")?
+    assert data.child("consistency").ordered() == position.ordered()
+    assert observer.require("id")? == id && observer.require("site_id")? == site && observer.flag("collecting")
+    assert observer.child("latest").ordered() == reports[9].ordered() && !observer.has("poll")
+    let history = observed_service(s,admin,operation("ListLinkHistory")?,q)
+    let .Ok(page) = history.answer else { fail conflict("expected retained link history") }
+    let headers = page.read<Vec<Doc>>("snapshots")?
+    assert headers.len() == 8 && page.child("page").num("total_count") == 8
+    for i in 0..8 { assert headers[i].ordered() == reports[9-i].ordered() }
+    let selected = q.clone()
+    selected.number("sequence",9)
+    let detail = observed_service(s,admin,operation("GetLinkSnapshot")?,selected)
+    let .Ok(reply) = detail.answer else { fail conflict("expected a retained link report") }
+    let snapshot = reply.read<Doc>("snapshot")?
+    assert snapshot.num("sequence") == 9 && snapshot.has("device") && snapshot.ordered().contains("peer-8")
+    selected.number("sequence",1)
+    let retired = checked_setting(s,admin,.GetLinkSnapshot,selected,.Err(missing("link snapshot")))
+    let reads: Vec<ServiceRead> = [summary,history,detail,retired]
+    let owner = commerce_reviewer()
+    let scheduled_id = scheduled.require("id")?
+    let empty = field("source_id",scheduled_id)
+    empty.set("idempotency_key","observe-only")
+    let waiting = observed_service(s,owner,.GetLinkSource,empty)
+    let .Ok(response) = waiting.answer else { fail conflict("expected scheduled observer") }
+    let active = response.read<Doc>("source")?
+    let poll = active.read<Doc>("poll")?
+    assert active.num("site_version") == 1 && active.child("resource").text("name") == "Service north"
+    assert !active.has("latest") && poll.text("outcome") == "COLLECTING" && poll.num("expires_at") == t.now+45
+    assert !poll.has("lease") && !poll.has("lease_hash") && !response.ordered().contains(claim.require("lease")?)
+    reads.push(waiting)
+    reads.push(checked_setting(s,owner,.ListLinkHistory,empty,.Ok(retained_inventory_page(position,[],0))))
+    let unused = empty.clone()
+    unused.number("sequence",1)
+    reads.push(checked_setting(s,admin,.GetLinkSnapshot,unused,.Err(missing("link_snapshot"))))
+    for sequence in [0u64,std.u64.MAX] {
+        selected.number("sequence",sequence)
+        reads.push(checked_setting(s,owner,.GetLinkSnapshot,selected,.Err(missing("link snapshot"))))
+    }
+    selected.set("sequence","9")
+    reads.push(checked_setting(s,admin,.GetLinkSnapshot,selected,.Err(invalid("invalid sequence"))))
+    let request = q.clone()
+    request.put("page",field("page_size",1u64))
+    let front = retained_inventory_page(position,[reports[9].clone()],8,"1")
+    reads.push(checked_setting(s,owner,.ListLinkHistory,request,.Ok(front)))
+    request.put("page",field("page_token","7"))
+    let last = retained_inventory_page(position,[reports[2].clone()],8)
+    reads.push(checked_setting(s,admin,.ListLinkHistory,request,.Ok(last)))
+    request.put("page",field("page_token","bad"))
+    reads.push(checked_setting(s,owner,.ListLinkHistory,request,.Err(invalid("invalid page token"))))
+    let foreign = Principal { tenant:"west",role:.Admin,actor:"manager" }
+    let worker = Principal { tenant:"acme",role:.Worker,actor:source.require("source_actor")? }
+    let absent = field("source_id","absent")
+    absent.toggle("extra",true)
+    let ahead = absent.clone()
+    ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    for op in [Operation.GetLinkSource,.ListLinkHistory,.GetLinkSnapshot] {
+        let err = if op == .GetLinkSource { invalid("unexpected field extra") } else { denied() }
+        reads.push(checked_setting(s,admin,op,absent,.Err(err)))
+        reads.push(checked_setting(s,admin,op,ahead,.Err(conflict("replica behind requested sequence"))))
+        reads.push(checked_setting(s,owner,op,field("source_id"," $id "),.Err(invalid("use an exact source_id"))))
+        reads.push(checked_setting(s,site_principal("viewer"),op,q,.Err(denied())))
+        reads.push(checked_setting(s,worker,op,absent,.Err(denied())))
+        reads.push(checked_setting(s,foreign,op,q,.Err(denied())))
+    }
+    let succeeded = 0u64
+    for read in reads { if read.answer.is_ok() { succeeded += 1 } }
+    assert reads.len() == 31 && succeeded == 7
+    assert inspect_store(s.path,s.secret,"")? == before
+    LinkReadTrial { pin:before.snapshot_id.clone(),reads,scheduled_id }
+}
+
+test "the record reader admits the observer, its eight headers and the requested report from v25" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sys.SimRandom } {
+        std.sim.TapeCtrl.seed(911)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let s = transport_fixture("/connections/read.db")?
+        let trial = link_read_trial(s)?
+        for read in trial.reads {
+            assert !read.op.route().writes()
+            let scope = try record_command_scope(read.who,read.op,read.input)
+            if read.who.tenant == "west" || read.who.role is .Worker | .Requester {
+                assert scope is .Err(e) && e.status == 403
+            } else { assert scope is .Ok(tenant) && tenant == "acme" }
+        }
+        let _ = inspect_store(s.path,s.secret,trial.pin)?
+    }
+}
+
+test "only administrators and owners can compare a single connection observer and its reports" {
+    let q = field("tenant_id","acme")
+    let owner = commerce_reviewer()
+    let admin = Principal { tenant:"acme",actor:"manager",role:.Admin }
+    let staff = Principal { tenant:"acme",actor:"desk",role:.Operator }
+    let worker = Principal { tenant:"acme",actor:"collector",role:.Worker }
+    let excluded = 0u64
+    for op in Operation.values() {
+        if op.route().domain != .LinkEvidence { continue }
+        if !(op is .GetLinkSource | .ListLinkHistory | .GetLinkSnapshot) {
+            let refused = try record_command_scope(owner,op,q)
+            assert refused is .Err(e) && e.status == 400 && e.message == "command outside record qualification"
+            excluded += 1
+            continue
+        }
+        assert record_command_scope(owner,op,q)? == "acme" && record_command_scope(admin,op,Doc {})? == "acme"
+        assert (try record_command_scope(owner,op,Doc {})) is .Err(e) && e.message == "tenant_id required"
+        assert (try record_command_scope(worker,op,q)) is .Err(e) && e.status == 403
+        assert (try record_command_scope(staff,op,field("tenant_id","west"))) is .Err(e) && e.status == 403
+        for who in [staff.clone(),assigned_responder()] {
+            assert resolve_scope(who,q,op.route())? == "acme"
+            let refused = try record_command_scope(who,op,q)
+            assert refused is .Err(e) && e.status == 400 && e.message == "command outside record qualification"
+        }
+    }
+    assert excluded == 10
+}
+
+// The scheduled source has no reports. Insert one wrong-owner row only
+// at a previously absent address, after the unmodified comparisons.
+priv fn check_link_slot_failure(mut db: openmsp.postgres.Session,trial: LinkReadTrial,before: str)
+    needs { openmsp.postgres.Pg,std.sys.Clock,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let source = trial.scheduled_id
+    let key = RecordKey { family:"link_snapshot",id:"$source/1" }
+    let address = record_location(STORE_TEST_KEY,"acme",key)
+    let wrong = field("id",key.id)
+    wrong.number("version",1)
+    wrong.set("tenant_id","west")
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    assert lookup_record(mut db,address)?.is_none()
+    store_record(mut db,STORE_TEST_KEY,"acme",address,1,wrong)?
+    let changed = alert_trial_contents(mut db,STORE_TEST_KEY)?
+    assert changed != before
+    let q = field("source_id",source)
+    q.number("sequence",1)
+    q.toggle("extra",true)
+    let owner = commerce_reviewer()
+    site_detail_failure(mut db,owner,.GetLinkSnapshot,q,invalid("unexpected field extra"))?
+    q.remove("extra")
+    site_detail_failure(mut db,owner,.GetLinkSnapshot,q,conflict("record does not match its address"))?
+    // Neither a source summary nor an empty history consults that slot.
+    let unaffected = 0u64
+    for read in trial.reads {
+        if read.input.text("source_id") == source && read.answer.is_ok() {
+            compare_observation_call(mut db,read)?
+            unaffected += 1
+        }
+    }
+    assert unaffected == 2 && alert_trial_contents(mut db,STORE_TEST_KEY)? == changed
+}
+
+priv fn compare_record_links(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let clock = std.sys.Clock.wall().ns
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(clock)
+        let s = transport_fixture(path)?
+        let trial = link_read_trial(s)?
+        {
+            let db = openmsp.postgres.connect(config)?
+            defer openmsp.postgres.close(move db)?
+            let before = stage_alert_states(mut db,s,trial.pin)?
+            let marks = trial_progress_rows(mut db)?
+            assert marks.len() == 3
+            for read in trial.reads { compare_observation_call(mut db,read)? }
+            assert alert_trial_contents(mut db,s.secret)? == before
+            check_link_slot_failure(mut db,trial,before)?
+            assert trial_progress_rows(mut db)? == marks
+        }
+        expect_empty_acme_target(config,s.secret)?
+        let _ = inspect_store(path,s.secret,trial.pin)?
+    }
+}
+
+// Substitute a frozen point lookup only. Count the probes, including
+// misses and the last one attempted before a validation failure.
+priv fn projected_link_read(mut t: Tx,source: Tx,q: Doc,mut reads: Vec<str>) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    let .Link(kind) = record_read(t.op)? else { fail conflict("expected a link read") }
+    let first = first_link_record(kind,q)?
+    project_source_record(mut t,source,first,mut reads)
+    let step = RecordLinkStep.Source
+    loop {
+        let .Some((key,next)) = next_link_record(t,kind,q,first.id,step)? else { break }
+        if reads.len() >= 11 { fail conflict("link read exceeded the retained window") }
+        project_source_record(mut t,source,key,mut reads)
+        step = next
+    }
+    let before = t.data.clone()
+    let reply = try execute_authorized(mut t,q,move plan)
+    if !same_alarm_partition(t.data,before,true) { fail conflict("link read changed selected data") }
+    reply?
+}
+
+priv fn check_link_read(source: Tx,op: Operation,q: Doc,expected: Vec<str>) -> Result<Doc,Fault> fails { Fault } {
+    let selected = work_detail_snapshot(source,source.who)
+    selected.op = op
+    let input = q.clone()
+    let reads: Vec<str> = []
+    let answer = try projected_link_read(mut selected,source,q,mut reads)
+    let call = ServiceRead { who:source.who.clone(),op,input,answer }
+    let full = service_readback(source,call)?
+    if reads != expected || !same_service_answer(call,full) || q.ordered() != call.input.ordered() ||
+        !same_alarm_partition(selected.directory,source.directory,true) || selected.seq() != source.seq() ||
+        selected.head() != source.head() || !selected.data.journal.is_empty() || !selected.data.receipts.is_empty() {
+        fail conflict("selected link reports differ from the full read")
+    }
+    full
+}
+
+test "the scheduled observer needs a current binding and poll before its optional latest report" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","annex")?
+    let source = poll_links(mut t,site)?
+    let id = source.require("id")?
+    let resource = source.require("resource_id")?
+    let claim = link_capture_context(mut t,source,true)?
+    let deadline = claim.read<u64>("expires_at")?
+    let q = field("source_id",id)
+    let active: Vec<str> = ["link_source/$id","site/$site","service_resource/$resource","link_poll/$id/2/poll","link_latest/$id"]
+    for (at,outcome) in [(deadline-1,"COLLECTING"),(deadline,"EXPIRED")] {
+        t.now = at
+        let .Ok(reply) = check_link_read(t,.GetLinkSource,q,active)? else { fail missing("observer") }
+        let poll = reply.child("source").child("poll")
+        assert poll.text("outcome") == outcome && poll.num("expires_at") == deadline
+        assert !poll.has("lease_hash") && !poll.has("lease")
+    }
+    map_suspend(mut t,site,true)?
+    map_suspend(mut t,site,false)?
+    let .Ok(revised) = check_link_read(t,.GetLinkSource,q,active)? else { fail missing("revised site") }
+    assert revised.child("source").num("site_version") == 3
+    assert revised.child("source").child("poll").text("outcome") == "PENDING"
+    let invalid_interval = t.clone()
+    let invalid_source = source.clone()
+    invalid_source.number("poll_interval_secs",180)
+    put_row(mut invalid_interval.data,"link_source",id,invalid_source)
+    let interval = check_link_read(invalid_interval,.GetLinkSource,q,active.slice(0,3))?
+    assert interval is .Err(e) && e.message == "collection interval must be shorter than freshness"
+    let key = "$id/2/poll"
+    let broken = t.get("link_poll",key)?
+    broken.set("state","wrong")
+    put_row(mut t.data,"link_poll",key,broken)
+    let fault = check_link_read(t,.GetLinkSource,q,active.slice(0,4))?
+    assert fault is .Err(e) && e.message == "invalid state"
+    let history = check_link_read(t,.ListLinkHistory,q,["link_source/$id","site/$site","link_latest/$id"])?
+    assert history is .Ok(reply) && reply.items("snapshots").is_empty()
+    let changed = map_edit(t.get("service_resource",resource)?)?
+    changed.set("name","Replacement")
+    let _ = scoped_call(mut t,"UpdateServiceResource",changed)?
+    let paused: Vec<str> = ["link_source/$id","site/$site","service_resource/$resource","link_latest/$id"]
+    let .Ok(updated) = check_link_read(t,.GetLinkSource,q,paused)? else { fail missing("paused observer") }
+    let row = updated.child("source")
+    assert !row.flag("collecting") && row.child("resource").text("name") == "Replacement"
+    assert row.child("poll").text("outcome") == "PAUSED"
+}
+
+@derive(Copy)
+priv enum LinkSlotDamage { Missing, OtherSource, OtherSequence }
+
+priv fn damaged_link_page(source: Tx,site: str,id: str,offset: u64,damage: LinkSlotDamage) -> bool fails { Fault } {
+    let t = source.clone()
+    let slot = "$id/${(10-offset)%8}"
+    let item = t.get("link_snapshot",slot)?
+    match damage {
+        .Missing => drop_row(mut t.data,"link_snapshot",slot)
+        .OtherSource | .OtherSequence => {
+            if damage is .OtherSource { item.set("source_id","other") }
+            else { item.number("sequence",18-offset) }
+            put_row(mut t.data,"link_snapshot",slot,item)
+        }
+    }
+    let probes: Vec<str> = ["link_source/$id","site/$site","link_latest/$id"]
+    for i in 0..=offset { probes.push("link_snapshot/$id/${(10-i)%8}") }
+    let q = field("source_id",id)
+    q.put("page",field("page_size",1u64))
+    let failure = check_link_read(t,.ListLinkHistory,q,probes)?
+    let expected = if damage is .Missing { "link_snapshot not found" } else { "link snapshot not found" }
+    if !(failure is .Err(e) && e.status == 404 && e.message == expected) { return false }
+    q.remove("page")
+    q.number("sequence",10)
+    let newest = check_link_read(t,.GetLinkSnapshot,q,["link_source/$id","site/$site","link_snapshot/$id/2"])?
+    newest is .Ok(reply) && reply.child("snapshot").num("sequence") == 10
+}
+
+test "a retained report survives disabling the observer and a fault outside its page still matters" {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","depot")?
+    let source = link_observer(mut t,site,"switch")?
+    let id = source.require("id")?
+    let resource = source.require("resource_id")?
+    for i in 0..10 { let _ = append_link_capture(mut t,source,i)? }
+    let q = field("source_id",id)
+    let change = q.clone()
+    change.number("expected_version",1)
+    change.number("resource_version",1)
+    change.toggle("enabled",false)
+    change.set("reason","Retired collector")
+    let _ = scoped_call(mut t,"UpdateLinkSource",change)?
+    let summary: Vec<str> = ["link_source/$id","site/$site","service_resource/$resource","link_latest/$id"]
+    let .Ok(detail) = check_link_read(t,.GetLinkSource,q,summary)? else { fail missing("disabled observer") }
+    let observer = detail.child("source")
+    assert !observer.flag("collecting") && observer.num("version") == 2 && observer.child("latest").num("source_version") == 1
+    assert damaged_link_page(t,site,id,1,.Missing)?
+    assert damaged_link_page(t,site,id,7,.OtherSource)?
+    assert damaged_link_page(t,site,id,2,.OtherSequence)?
+    verify.property(.{ name:"RecordLinkSlot",seed:911,trials:24 }) { mut tape =>
+        let offset = 1+tape.pick(7)
+        let damage = if tape.pick(2) == 0 { LinkSlotDamage.OtherSource } else { LinkSlotDamage.OtherSequence }
+        damaged_link_page(t,site,id,offset,damage) ?? false
+    }
+    drop_row(mut t.data,"service_resource",resource)
+    let failure = check_link_read(t,.GetLinkSource,q,summary.slice(0,3))?
+    assert failure is .Err(e) && e.status == 404 && e.message == "service_resource not found"
+}
