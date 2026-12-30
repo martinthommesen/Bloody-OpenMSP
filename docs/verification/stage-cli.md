@@ -8,7 +8,7 @@ For one commit per scope and recovery from a saved receipt, use [the stream proc
 
 1. [Start a private qualification cluster](stage-lab.md). Prepare a fresh database with the [schema](../../adapters/database/postgres/schema.sql). After restart, run the peer preflight and `require_layout` **before loading a key**. Stop if either check fails. Use the same dedicated Bash shell and keep other sessions disconnected.
 2. In a **separate private source shell**, stop writers and [record a checkpoint](../store-recovery.md#record-a-checkpoint) for the synthetic store. Restore a consistent copy to a private directory. Keep the source and copy offline. Return to the trial shell without exporting any key. Set `RESTORED_DB` to the copy's absolute filename and `TRUSTED_ID` to the independently retained `snapshot_id`, all 64 lowercase hexadecimal characters. Use the original key only for this synthetic store.
-3. Check the [record adapter limits](../adr/0006-record-storage.md). The logical identifier `record-qualification/11` can also appear on an older target without the [required partitions](postgres-runner.md#check-the-record-layout). Preserve all prior targets and use a fresh, inactive lab database for this trial. The [delivery comparison](record-deliveries.md) accepts only active TMF621 ticket and TMF642 alarm hubs. Both types share limits of 128 hubs and 16 pending or sending jobs per company. An unsupported fixture can fail even if the source passes `verify-store`.
+3. Check the [record adapter limits](../adr/0006-record-storage.md). The target must support the ordered company lists in [`record-qualification/12`](postgres-runner.md#check-the-record-layout). The [delivery comparison](record-deliveries.md) accepts only active TMF621 ticket and TMF642 alarm hubs. Both types share limits of 128 hubs and 16 pending or sending jobs per company. An unsupported fixture can fail even if the source passes `verify-store`.
 4. Before either import, count the provider directory and every company in the fixture, including suspended companies and those without a local partition. The required [read-only comparison](verify-stage.md) and [owner check](stage-owner.md) cover at most 65,535 scopes. The `partitions` count alone can miss directory-only companies. A larger trial cannot complete these checks.
 
 ## Install and repeat
@@ -37,7 +37,7 @@ test "$status" = 1
 test -z "$received"
 ```
 
-Now stage the trusted copy twice. The command cannot create a missing source or fall back to another store. It checks the login and settings inside each serializable write transaction. The [importer](../../adapters/database/postgres/transfer.blood) verifies attachment and isolation before reading the transfer header.
+Now stage the trusted copy twice. The command cannot create a missing source or fall back to another store. It checks the login and settings inside each serializable write transaction. The [importer](../../adapters/database/postgres/transfer.blood) checks partition attachment, isolation and the membership format before reading or creating the transfer header. A mismatch stops the import before any insert. Exit 1 alone cannot identify the failed check.
 
 ```sh
 stage_status=0

@@ -92,7 +92,7 @@ Run the **first** [owner check block](stage-owner.md) now. Enter 4 and the finge
 
 First try a statement that requires update privileges and matches no rows. Roll it back. Revoke the application role's insert and column-update privileges. Restart this private server to close prior sessions. A second attempt must fail with SQLSTATE `42501`. The independent owner retains administrative access.
 
-After restart, check the [partition layout](postgres-runner.md#check-the-record-layout) separately from the role's effective privileges. Count exactly four logical tables. The two partitioned parents and two standalone tables must all remain readable without any mutation rights, including column grants. The 32 leaves have no direct application grants.
+After restart, repeat `require_layout` from the [private lab](stage-lab.md#start-an-empty-cluster). Revoking writes must leave the [partition layout and membership format](postgres-runner.md#check-the-record-layout) intact. Check the role's effective privileges separately. Count exactly four logical tables. The two partitioned parents and two standalone tables must all remain readable without any mutation rights, including column grants. The 32 leaves have no direct application grants.
 
 ```sh
 write_probe() {

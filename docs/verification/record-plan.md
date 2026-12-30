@@ -10,12 +10,12 @@ Use a fresh, disposable Linux cluster for each run. Follow the [private peer req
 
 Never run this against a working store. The fixture inserts synthetic placeholders, uses disk and generates WAL even though the transaction rolls back. Keep personal data and credentials out of the cluster and environment.
 
-As the owner, check the layout before and after each plan run. Require one row with both `attached` and `isolated` true. The two hash-partitioned tables, `records` and `members`, each need 16 direct leaves in `work`. The application role must have no direct access to those leaves.
+As the owner, check the [record layout](postgres-runner.md#check-the-record-layout) before and after each plan run. Require exactly one row with `attached` and `isolated` true and `record_format` equal to `record-qualification/12`. Stop on a missing column or mismatch, even if the counts are zero.
 
 Require four zero counts. Count through the parents so each row is counted once. Disconnect before starting the fixture. It refuses other sessions.
 
 ```sql
-SELECT attached, isolated FROM work.record_layout;
+SELECT attached, isolated, record_format FROM work.record_layout;
 SELECT (SELECT count(*) FROM work.source_snapshot) AS headers,
        (SELECT count(*) FROM work.transfer_progress) AS progress,
        (SELECT count(*) FROM work.records) AS records,
@@ -36,17 +36,18 @@ env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$PREFIX/lib" \
   -f tests/postgres/plan.sql
 ```
 
-Use a new process each time. A failed guard raises a division error. Any SQL error stops the file and disconnects, abandoning the transaction.
+Use a new process each time. A false guard raises a division error. A missing column can stop the query earlier. Any SQL error stops the file and disconnects, abandoning the transaction.
 
 Both SQL files check the layout again as `openmsp`. The `empty_store` guard also rules out extra tables, foreign tables and materialized views in every user schema.
 
 For a valid `plan.sql` run, require exit 0 and a result of 1 for all eight guards. Check `private_peer`, `empty_store`, `one_visible` and `separated` before the plans. After all eleven plans check `company_hit`, `directory_hit` and `directory_miss`, then `ROLLBACK` and `rolled_back`.
 
-Test each refusal on a separate disposable setup. Have the owner disconnect after any setup change. Require a nonzero exit before the first insert and unchanged counts in each case.
+Test each refusal on a separate disposable setup. First confirm the layout and four zero counts. Then make only the indicated change, disconnect the owner and run the fixture. Require a nonzero exit before the first insert and unchanged counts in each case. Never reuse a modified target.
 
 | Change | Expected refusal |
 | --- | --- |
 | Substitute `application_name=wrong` | `private_peer` fails. |
+| As owner, run `ALTER TABLE work.members RENAME CONSTRAINT members_family_v12 TO other_marker` | Both flags stay true but `record_format` is empty. The `empty_store` guard fails. |
 | Grant `openmsp` direct read access to one leaf | `attached` stays true, `isolated` becomes false and `empty_store` fails. |
 | Create an extra table in another user schema | Both layout flags stay true and `empty_store` still fails. |
 
@@ -89,6 +90,10 @@ The fixture converts each input to hexadecimal and pads it to 64 digits. Inspect
 The two scopes reuse synthetic alarm rows. These plans cannot establish behavior under concurrent policy changes or across hundreds of companies. The [live exercise](postgres-runner.md) covers [assigned access](../../tests/postgres/access.blood) and [missing records](../../tests/postgres/owners.blood). The [record identity](record-order.md) and [envelope](records.md) models check exact ownership and binding.
 
 ## Observed plans
+
+The observations below predate `record-qualification/12`. On PostgreSQL 17.12 and 18.7, separate SQL checks on empty databases confirmed the new layout after restart and a same-version logical restore. Renaming the membership constraint left both flags true and the format empty. Those checks did not run the plan fixtures.
+
+### Earlier partitioned plans
 
 On fresh Linux x86-64 clusters with the partitioned `record-qualification/11` layout, PostgreSQL 17.12 and 18.7 each returned 25 rows for all eight pages. In plans 2, 3, 4 and 8 the current lookup used all three record key columns on a leaf index, with one row per loop for 25 loops. The plain joins discarded 749,675 candidates on each final page and 300 on the first page. Keep the correlated lookup when changing page queries.
 
