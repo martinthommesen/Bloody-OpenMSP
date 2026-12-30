@@ -1,0 +1,107 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LatePhase { Ready, UnknownPrior, UnknownSaved, SeenPrior, SeenSaved, Broken }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LateAction {
+    Rollback, Commit, Inspect, Denied, WrongBody, OtherKey, OtherTransfer, OtherOwner,
+    BadPosition, ChangedReceipt, WrongOrder, ChangedJournal, MissingDelivery, LostRead
+}
+
+// Each probe uses an independent copy of one of the two real command
+// outcomes. A rejected observation cannot alter the next inspection.
+priv fn inspect_late_case(m: LateFixture,saved: bool,a: LateAction) -> bool fails { Fault } {
+    let sample = if saved { m.saved.clone() } else { m.before.clone() }
+    let q = m.q.clone()
+    match a {
+        .Rollback | .Commit => return false
+        .Inspect | .LostRead => {}
+        .Denied => put_row(mut sample.current.directory,"tenant","acme",field("status","SUSPENDED"))
+        .WrongBody => q.toggle("acknowledged",false)
+        .OtherKey => q.set("idempotency_key","other-key")
+        .OtherTransfer => sample.inventory.token = digest("different transfer")
+        .OtherOwner => sample.inventory.contents[4] = digest("different west")
+        .BadPosition => sample.position.generation += 1
+        .ChangedReceipt => {
+            let keys = sample.current.data.receipts.keys()
+            if keys.is_empty() { return false }
+            let prior = sample.current.data.receipts.get(keys[0]) ?? return false
+            prior.result.remove("subscription")
+            sample.current.data.receipts.insert(keys[0].clone(),prior)
+        }
+        .WrongOrder => rotate_late_receipts(mut sample.current.data)?
+        .ChangedJournal => {
+            if sample.current.data.journal.is_empty() { return false }
+            sample.current.data.journal[0].change.actor = "other"
+        }
+        .MissingDelivery => {
+            let jobs = sample.current.all("delivery")
+            if jobs.len() != 1 { return false }
+            drop_row(mut sample.current.data,"delivery",jobs[0].require("id")?)
+        }
+    }
+    let data = std.json.encode(sample.current.data)
+    let directory = std.json.encode(sample.current.directory)
+    let inventory = sample.inventory.clone()
+    let checkpoint = std.json.encode(sample.position)
+    let before = q.ordered()
+    let read: Result<(),openmsp.postgres.Error> = if a == .LostRead { .Err(.Uncertain) } else { .Ok(()) }
+    let agrees = try {
+        let observed = decide_late(m.witness,sample,q)?
+        let answer = confirm_late(move observed,read)?
+        match answer {
+            .PriorImage => a == .Inspect && !saved
+            .Saved(reply) => a == .Inspect && saved && reply.ordered() == m.answer.ordered()
+        }
+    } catch {
+        e => match a {
+            .Rollback | .Commit | .Inspect => false
+            .Denied => e.status == 403
+            .LostRead => e.status == 503 && e.code == "commit_unknown"
+            _ => e.status == 409 && e.code == "aborted"
+        }
+    }
+    agrees && data == std.json.encode(sample.current.data) && directory == std.json.encode(sample.current.directory) &&
+        inventory == sample.inventory && checkpoint == std.json.encode(sample.position) && before == q.ordered()
+}
+
+impl verify.Named<LateAction> for LateFixture {
+    fn action_name(_m: Self,a: LateAction) -> str { std.text.show(a) }
+}
+
+impl verify.Model<LatePhase,LateAction> for LateFixture {
+    fn init(_m: Self,mut out: Vec<LatePhase>) { out.push(.Ready) }
+    fn actions(_m: Self,s: LatePhase,mut out: Vec<LateAction>) {
+        if s == .Ready {
+            out.push(.Rollback)
+            out.push(.Commit)
+            return
+        }
+        // The harness knows the first writer closed with a rollback.
+        // A prior image alone never permits issuing another write.
+        if s == .SeenPrior { out.push(.Commit) }
+        for action in LateAction.values() {
+            if !(action is .Rollback | .Commit) { out.push(action) }
+        }
+    }
+    fn step(m: Self,s: LatePhase,a: LateAction) -> Option<LatePhase> {
+        if a == .Rollback { return .Some(.UnknownPrior) }
+        if a == .Commit { return .Some(.UnknownSaved) }
+        let saved = s is .UnknownSaved | .SeenSaved
+        if !(inspect_late_case(m,saved,a) ?? false) { return .Some(.Broken) }
+        if a != .Inspect { return .Some(s) }
+        if saved { return .Some(.SeenSaved) }
+        .Some(.SeenPrior)
+    }
+    fn check(_m: Self,s: LatePhase,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("LateObservation",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: only a confirmed observation distinguishes the prior image from the saved late reply" {
+    let spec = verify.spec<LateFixture,LatePhase,LateAction>(late_fixture()?)
+    let run = spec.try_explore(.{ name:"LateObservation",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 5 && run.space.generated_edges() == 51
+}

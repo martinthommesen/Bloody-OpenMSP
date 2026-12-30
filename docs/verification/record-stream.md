@@ -59,7 +59,11 @@ Use the same [live exercise](#live-interruption-exercise). It performs the follo
 | 1 | Original alarm and a subscription registered after ingestion | The staged source still matches its trusted checkpoint. |
 | 2 | A saved reply for the existing acknowledgement state | The audit head stays fixed. Another import must fail. |
 | 3 | Acknowledgement, two audit entries, a pending delivery and another reply | Rebuild a [new encrypted store](../../tests/postgres/stage_resume/rebuild.blood) and reopen it. Leave the original frozen. |
-| 4 | A late request saves another reply without changing the alarm | Reject the first copy. Reconcile that reply, take a fresh copy at an unused path and compare it with a new read-only transaction. |
+| 4 | A late request saves another reply without changing the alarm | Recover that reply, reject the first copy, take a fresh copy at an unused path and compare it with a new read-only transaction. |
+
+The [return exercise](../../tests/postgres/stage_resume/return.blood) first predicts the late reply in memory from the verified generation 3 copy. It runs the write provisionally in PostgreSQL, checks that the new receipt exists, then closes the transaction to roll it back. A fresh read-only transaction must see exactly generation 3 and no late receipt. An ordinary command retry here could create the missing receipt and return the same alarm.
+
+After confirming rollback, the harness commits that command once and withholds the reply from the [reader](../../tests/postgres/stage_resume/late.blood). A fresh read-only transaction checks current access and the original operator, key and request body. It must recover the exact saved reply at generation 4. Only the new receipt may change Acme’s logical contents. The transfer, other four scopes, pending delivery and journal must stay fixed. Reusing the key to request a release must fail. Neither observation may change the target or the first copy.
 
 The [replay exercise](../../tests/postgres/stage_resume/replay.blood) checks all three saved replies, conflicting requests and current access on the second copy. Another operator and the same actor in an administrator role must each get a stale version error when they reuse the original claim key. Releasing the acknowledgement moves the alarm from revision 2 to 3 exactly once there. Both new journal entries must name the releasing operator and the acknowledgement command. Both delivery jobs stay pending without an attempt or lease. The fixture checks up to 200 records and 200 selection entries per scope. One company exists only in the directory and must still be empty.
 
@@ -70,10 +74,13 @@ To check the safeguards without a server, leave the profile settings unset and r
 ```sh
 blood test tests/postgres/stage_resume/inventory.blood tests/postgres/stage_resume/rebuild.blood tests/postgres/stage_resume/replay.blood --engine native
 blood test tests/state/return_generation.blood tests/state/return_owner.blood --engine native
+blood test tests/postgres/stage_resume/late.blood tests/state/return_late.blood --engine native
 ```
 
 Require nonempty exhaustive `Proved` verdicts. The [generation model](../../tests/state/return_generation.blood) crosses 15 nondecreasing pairs of generations 1 through 5 with 27 checks. Its 405 states and 11,610 edges cover a new write, recapture and repeated inspection. Only identical, complete [observations](../../tests/postgres/stage_resume/acceptance.blood) at generation 3 or 4 qualify. A separate property checks 48 generated substitutions with seed 26104. If it fails, retain the token and follow the [replay steps](../verification.md). The [owner model](return-inventory.md#verify-the-comparison) checks the final fingerprint.
 
-The models assume authenticated observations. They exclude storage failures, concurrent writers, physical crash recovery, external effects and comparison of arbitrary company histories. The live exercise uses five synthetic scopes on one host.
+The [late reply model](../../tests/state/return_late.blood) requires 5 states and 51 edges. After rollback or commit it checks both the unknown and observed outcomes. Each offers 12 actions covering inspection, withdrawn access, changed body or key, another transfer or owner, a different checkpoint, altered receipts or order, changed history, missing delivery and an uncertain read commit. Only a confirmed inspection may return an outcome. The harness can advance from an observed rollback to a controlled commit. The separate `LateReceipt` property tries 32 substitutions with seed 38801.
+
+The test withholds a successful answer and uses a confirmed rollback. It does not interrupt a live connection or withdraw database write privileges. A prior image alone cannot prove rollback or authorize a retry. The models assume authenticated observations. They exclude storage failures, concurrent writers, physical crash recovery, external effects and comparison of arbitrary company histories. The live exercise uses five synthetic scopes on one host.
 
 This trial leaves the target populated. [Stop it](stage-lab.md#stop-the-cluster) and preserve evidence of any failure. Use a separate cluster for the [restart and restore comparison](postgres-runner.md).
