@@ -1,0 +1,145 @@
+namespace openmsp
+
+priv struct RegionRegistration {
+    priv site_row: Doc
+    priv connector_id: str
+    priv connector_version: u64
+}
+
+// Private evidence only. The source assigned opaque IDs before transfer.
+// Opening the original administrator receipts never reissues a write.
+priv fn region_stock_keys(mut t: Tx,site: InventorySite) -> (RequestIdentity,RequestIdentity) fails { Fault } {
+    if t.tenant != site.tenant || t.who.tenant != t.tenant || t.who.role != .Admin { fail denied() }
+    t.op = .RegisterSite
+    let first = request_identity(t,workload_site_registration(site),"")? ?? fail missing("regional site key")
+    t.op = .RegisterConnectorBinding
+    let last = request_identity(t,workload_connector_registration(site),"")? ?? fail missing("regional feed key")
+    (first,last)
+}
+
+priv fn region_receipt_row(t: Tx,key: RequestIdentity,name: str) -> Doc fails { Fault } {
+    let receipt = checked_receipt(t,key)? ?? fail missing("regional $name receipt")
+    let reply = receipt.result.clone()
+    let position = reply.read<Doc>("consistency")?
+    let seq = position.read<u64>("jetstream_seq")?
+    let seal = reply.read<Doc>("audit_seal")?
+    let row = reply.read<Doc>(name)?
+    if position.text("store_epoch_id") != t.epoch() || seq == 0 || seq > t.seq() ||
+        seal.read<u64>("tenant_seq")? != seq || !digest_text(seal.text("entry_hash_sha256")) ||
+        row.text("tenant_id") != t.tenant || row.read<u64>("version")? != 1 ||
+        row.text("created_at") != stamp(1800000000) || row.text("updated_at") != stamp(1800000000) {
+        fail conflict("unexpected regional $name receipt")
+    }
+    row
+}
+
+priv fn region_registration(t: Tx,site: InventorySite,first: RequestIdentity,last: RequestIdentity,epoch: str,end: u64)
+    -> RegionRegistration fails { Fault } {
+    if t.epoch() != epoch || t.seq() != end { fail conflict("unexpected regional stock checkpoint") }
+    let saved = region_receipt_row(t,first,"site")?
+    let connector = region_receipt_row(t,last,"binding")?
+    let place = "tenant_id code name iana_timezone"
+    let feed = "tenant_id name connector_type execution_plane"
+    if saved.only(place).ordered() != workload_site_registration(site).only(place).ordered() ||
+        saved.read<SiteStatus>("status")? != .Active || !connector.read<bool>("enabled")? ||
+        connector.only(feed).ordered() != workload_connector_registration(site).only(feed).ordered() {
+        fail conflict("registration differs from the regional inventory")
+    }
+    // The installer uses the administrator's GetSite projection for the fingerprint.
+    let site_row = site_projection(t,saved,site_rights(t,saved)?)
+    let connector_id = service_id_field(connector,"id")?
+    RegionRegistration { site_row,connector_id,connector_version:connector.read<u64>("version")? }
+}
+
+priv fn region_stock_query(site: InventorySite,registration: RegionRegistration) -> Doc fails { Fault } {
+    let query = field("tenant_id",site.tenant)
+    query.set("site_id",service_id_field(registration.site_row,"id")?)
+    query.put("page",field("page_size",20u64))
+    query
+}
+
+// Recover purchase order by serial first. Rebuild the complete original
+// staff rows and sort by ID independently of the observed page order.
+priv fn region_stock_binding(site: InventorySite,registration: RegionRegistration,reply: Doc,epoch: str,end: u64)
+    -> WorkloadSite fails { Fault } {
+    let id = service_id_field(registration.site_row,"id")?
+    let rows = reply.read<Vec<Doc>>("assets")?
+    if rows.len() != 20 { fail conflict("incomplete regional stock") }
+    let purchase_id = service_id_field(rows[0],"purchase_id")?
+    let asset_ids = workload_asset_ids(site,id,purchase_id,rows)?
+    let order = inventory_site_purchase(site,id)?
+    let plan = line_plan(order.read<Vec<OrderedAssetLine>>("lines")?,order.time("purchased_at")?)?
+    let expected: Vec<Doc> = []
+    for i in 0..asset_ids.len() {
+        let item = inventory_asset(site,i) ?? fail missing("regional equipment")
+        let line = plan.lines.get(i/5) ?? fail missing("regional purchase line")
+        let unit = received_unit(order,purchase_id,line,item.unit,order.time("received_at")?)?
+        unit.set("id",asset_ids[i])
+        unit.set("tenant_id",site.tenant)
+        unit.number("version",1)
+        unit.set("created_at",stamp(1800000000))
+        unit.set("updated_at",stamp(1800000000))
+        if asset_visible(unit,.Site(id.clone()))? { fail conflict("regional stock visible to site viewers") }
+        expected.push(unit)
+    }
+    expected.sort_by { a,b => a.text("id").cmp(b.text("id")) }
+    let position = field("store_epoch_id",epoch)
+    position.number("jetstream_seq",end)
+    let page = field("assets",expected)
+    page.put("page",field("total_count",20u64))
+    page.put("consistency",position)
+    if reply.ordered() != page.ordered() { fail conflict("unexpected regional stock page") }
+    // This is the planned count. The trial separately checks the worker
+    // acceptance and every history before crediting the recovered binding.
+    let b = WorkloadSite {
+        site_row:registration.site_row.clone(),purchase_id,asset_ids,connector_id:registration.connector_id.clone(),
+        connector_version:registration.connector_version,assertion_count:80+site.edge_count
+    }
+    b.fingerprint = workload_site_fingerprint(b)
+    b
+}
+
+priv fn region_stock_registration(config: openmsp.postgres.Config,admin: Principal,site: InventorySite,epoch: str,end: u64)
+    -> RegionRegistration needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    require_transfer_completion(mut db,STORE_TEST_KEY)?
+    selected_company(mut db,STORE_TEST_KEY,site.tenant)?
+    let t = Tx { tenant:site.tenant.clone(),secret:STORE_TEST_KEY,who:admin.clone(),op:.RegisterSite,now:wall_seconds() }
+    let _ = read_record_directory(mut db,mut t)?
+    if t.settings()?.text("status") != "ACTIVE" { fail denied() }
+    t.data.archived = record_prefix(record_position(mut db,STORE_TEST_KEY,site.tenant,false)?)
+    let (first,last) = region_stock_keys(mut t,site)?
+    if !read_record_retry(mut db,mut t,first.key)? || !read_record_retry(mut db,mut t,last.key)? {
+        fail missing("regional registration")
+    }
+    let registration = region_registration(t,site,first,last,epoch,end)?
+    let viewers = record_asset_selection(service_id_field(registration.site_row,"id")?,true)
+    let index = record_location(STORE_TEST_KEY,site.tenant,member_count_key("asset",viewers))
+    if member_count(mut db,STORE_TEST_KEY,site.tenant,index)? != .Some(0) { fail conflict("expected empty viewer stock") }
+    openmsp.postgres.commit(mut db)?
+    registration
+}
+
+priv fn region_stock(config: openmsp.postgres.Config,p: WorkloadPlan,site: InventorySite,epoch: str,end: u64)
+    -> (WorkloadSite,Doc) needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random }
+    fails { Fault,openmsp.postgres.Error } {
+    if p != workload_plan(.Reference,.Distributed,1,42)? || site.number < 295 || wall_seconds() != 1800000060 {
+        fail invalid("unexpected regional stock trial")
+    }
+    let planned = inventory_site(p,299,site.number) ?? fail invalid("regional site outside the inventory")
+    if site.tenant != planned.tenant || site.code != planned.code || site.business != planned.business ||
+        site.variant != planned.variant || site.edge_count != planned.edge_count { fail invalid("unexpected regional site") }
+    let admin = workload_principal(p,299,.Admin)?
+    let registration = region_stock_registration(config,admin,site,epoch,end)?
+    let reader = workload_principal(p,299,.Operator)?
+    let q = region_stock_query(site,registration)?
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    let (_,reply) = record_read_cycle(mut db,STORE_TEST_KEY,reader,.ListAssets,q,false)?
+    let binding = region_stock_binding(site,registration,reply,epoch,end)?
+    (binding,reply)
+}
