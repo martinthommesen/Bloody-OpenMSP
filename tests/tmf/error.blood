@@ -1,0 +1,75 @@
+namespace openmsp
+
+priv fn tmf_error_matches(response: http.TestRes,status: u16,code: str,reason: str,message: str) -> bool {
+    if response.error.is_some() || response.status != status || response.content_type() != .Some("application/json") ||
+        response.header("Cache-Control") != .Some("no-store") || response.has_header("ETag") ||
+        response.has_header("Location") { return false }
+    let body = response.json<Doc>() ?? return false
+    body.fields.len() == 5 && body.text("@type") == "Error" && body.text("code") == code &&
+        body.text("reason") == reason && body.text("message") == message && body.text("status") == "$status"
+}
+
+test "a ticket client can correct a rejected request and recover the saved reply after a key conflict" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/error.db")?
+        let path = "$TICKET_API?tenantId=acme"
+        let q = field("name","Repair the freezer")
+        q.set("idempotencyKey","wrong-key")
+        let before = std.json.encode(order_storage(server)?)
+        let directory = stored_text(server.path,"_provider")?
+        provide { Web(server.clone()) } {
+            let invalid = exchange(http.TestReq.post(path).header("Idempotency-Key","repair").json(q),400)
+            assert tmf_error_matches(invalid,400,"invalid_argument","Bad Request","idempotency key mismatch")
+            assert std.json.encode(order_storage(server)?) == before
+
+            q.remove("idempotencyKey")
+            let saved = exchange(http.TestReq.post(path).header("Idempotency-Key","repair").json(q),201)
+            assert saved.json<Doc>()?.text("@type") == "TroubleTicket"
+            let after = stored_text(server.path,"acme")?
+            let changed = field("name","Private replacement title")
+            let conflict = exchange(http.TestReq.post(path).header("Idempotency-Key","repair").json(changed),409)
+            assert tmf_error_matches(conflict,409,"aborted","Conflict","idempotency key reused with different input")
+            let retry = exchange(http.TestReq.post(path).header("Idempotency-Key","repair").json(q),201)
+            assert retry.body_text()? == saved.body_text()? && stored_text(server.path,"acme")? == after
+            assert stored_text(server.path,"_provider")? == directory
+        }
+    }
+}
+
+test "only dispatched TMF requests return a TMF error for a missing bearer" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/dispatch.db")?
+        provide { Web(move server) } {
+            let ticket = http.call_req(http.TestReq.get(TICKET_API))
+            assert tmf_error_matches(ticket,401,"unauthenticated","Unauthorized","bearer required")
+            let scim = http.call_req(http.TestReq.get("/scim/v2/Users"))
+            assert scim.status == 401 && scim.content_type() == .Some("application/scim+json")
+            let expected = parse(r#"{"schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],"status":"401","detail":"bearer required"}"#)?
+            assert scim.json<Doc>()?.ordered() == expected.ordered() && scim.header("Cache-Control") == .Some("no-store")
+            let local = parse(r#"{"status":401,"code":"unauthenticated","message":"bearer required"}"#)?
+            let requests: Vec<http.TestReq> = [
+                http.TestReq.post("/rpc/GetTenant").body_json("{}"),
+                http.TestReq.post("/ingest/v1/cloudevents").body_json("{}"),
+                http.TestReq.get("/objects/acme/id/1/tag")
+            ]
+            for request in move requests {
+                let result = http.call_req(move request)
+                assert result.status == 401 && result.header("Cache-Control") == .Some("no-store")
+                assert result.content_type() == .Some("application/json") && result.json<Doc>()?.ordered() == local.ordered()
+            }
+        }
+    }
+}
+
+test "a TMF read keeps the store failure code and does not create a missing store" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        let server = transport_fixture("/tmf/available.db")?
+        server.path = "/tmf/missing.db"
+        provide { Web(server.clone()) } {
+            let result = exchange(http.TestReq.get("$TICKET_API?tenantId=acme"),503)
+            assert tmf_error_matches(result,503,"store_missing","Service Unavailable",
+                "database missing, check OPENMSP_DB and the selected volume")
+            assert !store_exists(server.path)?
+        }
+    }
+}

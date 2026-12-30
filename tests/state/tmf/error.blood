@@ -1,0 +1,92 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct TmfErrorModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum TmfRejection { List, Hidden, Create, Test, Stale, Media, Precondition, Delete }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct TmfErrorCase {
+    priv request: TmfRejection = .List
+    priv authenticated: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum TmfErrorStep { Request(TmfRejection), ToggleBearer }
+
+priv fn rejected_tmf_request(kind: TmfRejection,path: str) -> http.TestReq {
+    match kind {
+        .List => http.TestReq.get("/tmf-api/serviceInventory/v5/service?tenantId=acme&limit=bad")
+        .Hidden => http.TestReq.get("$path&fields=name").header("If-None-Match","*")
+        .Create => http.TestReq.post("$TICKET_API?tenantId=acme").body_json(r#"{"name":"Private","tenantId":"west"}"#)
+        .Test => edits(path,r#"[{"op":"replace","path":"/name","value":"After"},{"op":"test","path":"/name","value":"Before"}]"#)
+        .Stale => rename_with(path,"\"2\"")
+        .Media => edits(path,"{}",1,"text/plain")
+        .Precondition => rename_with(path,"")
+        .Delete => http.TestReq.delete("/tmf-api/troubleTicket/v5/hub/unknown?tenantId=acme")
+    }
+}
+
+priv fn check_tmf_rejection(s: TmfErrorCase) -> bool
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error,std.json.Bad,std.Malformed } {
+    let server = transport_fixture("/model/tmf-error.db")?
+    provide { Web(server.clone()) } {
+        let post = http.TestReq.post("$TICKET_API?tenantId=acme").json(field("name","Before"))
+        let original = http.call_req(post.bearer(TEST_OWNER))
+        if original.status != 201 || original.header("ETag") != .Some("\"1\"") { return false }
+        let path = "${original.json<Doc>()?.require("href")?}?tenantId=acme"
+        let before = stored_text(server.path,"acme")?
+        let directory = stored_text(server.path,"_provider")?
+        let request = rejected_tmf_request(s.request,path)
+        let result = if s.authenticated {
+            http.call_req(request.bearer(if s.request == .Hidden { TEST_CLIENT } else { TEST_OWNER }))
+        } else { http.call_req(move request) }
+        if stored_text(server.path,"acme")? != before || stored_text(server.path,"_provider")? != directory { return false }
+        if !s.authenticated { return tmf_error_matches(result,401,"unauthenticated","Unauthorized","bearer required") }
+        match s.request {
+            .List => tmf_error_matches(result,400,"invalid_argument","Bad Request","invalid limit")
+            .Hidden => tmf_error_matches(result,404,"not_found","Not Found","work item not found")
+            .Create => tmf_error_matches(result,403,"permission_denied","Forbidden","access denied")
+            .Test => tmf_error_matches(result,409,"aborted","Conflict","patch test failed")
+            .Stale => tmf_error_matches(result,412,"failed_precondition","Precondition Failed","stale ETag")
+            .Media => tmf_error_matches(result,415,"invalid_argument","Unsupported Media Type","unsupported patch type")
+            .Precondition => tmf_error_matches(result,428,"failed_precondition","Precondition Required","If-Match required")
+            .Delete => tmf_error_matches(result,404,"not_found","Not Found","subscription not found")
+        }
+    }
+}
+
+impl verify.Named<TmfErrorStep> for TmfErrorModel {
+    fn action_name(_m: Self,a: TmfErrorStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<TmfErrorCase,TmfErrorStep> for TmfErrorModel {
+    fn init(_m: Self,mut out: Vec<TmfErrorCase>) { out.push(TmfErrorCase {}) }
+    fn actions(_m: Self,_s: TmfErrorCase,mut out: Vec<TmfErrorStep>) {
+        out.push(.ToggleBearer)
+        for kind in TmfRejection.values() { out.push(.Request(kind)) }
+    }
+    fn step(_m: Self,s: TmfErrorCase,a: TmfErrorStep) -> Option<TmfErrorCase> {
+        let next = s
+        match a {
+            .Request(kind) => next.request = kind
+            .ToggleBearer => next.authenticated = !s.authenticated
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: TmfErrorCase,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            if !(check_tmf_rejection(s) ?? false) {
+                errors.push(verify.FailureId.invariant("TmfError",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: dispatched TMF errors preserve authorization precedence and both stored partitions" {
+    let spec = verify.spec<TmfErrorModel,TmfErrorCase,TmfErrorStep>(TmfErrorModel {})
+    let run = spec.try_explore(.{ name:"TmfError",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 16 && run.space.generated_edges() == 144
+}
