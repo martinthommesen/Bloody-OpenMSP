@@ -1,0 +1,214 @@
+namespace openmsp
+
+priv struct RecordSettingTrial {
+    priv local: Server
+    priv pin: str
+    priv reads: Vec<ServiceRead>
+    priv ends: i64
+    priv expired: Vec<ServiceRead>
+}
+
+priv fn setting_enrollment(s: Server) -> Doc
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let sites: Vec<str> = []
+    for code in ["cold","dry"] {
+        let q = site_input("",code)
+        q.set("idempotency_key","site-$code")
+        sites.push(test_owner(s,.RegisterSite,q)?.child("site").require("id")?)
+    }
+    let template = enrolled_monitor(s,sites[0])?
+    let q = enrollment_sheet(template.require("id")?)
+    let preview = test_owner(s,.PreviewMonitorEnrollment,q)?
+    q.set("review_token",preview.require("review_token")?)
+    q.set("idempotency_key","install-two")
+    let row = test_owner(s,.EnrollMonitors,q)?.read<Doc>("enrollment")?
+    let installed = row.read<Vec<Doc>>("monitors")?
+    assert installed.len() == 2 && installed[0].require("site_id")? == sites[0] && installed[1].require("site_id")? == sites[1]
+    assert row.child("review").ordered() == preview.child("preview").ordered()
+    row
+}
+
+priv fn setting_reply(name: str,row: Doc,position: Doc) -> Doc {
+    let expected = field(name,row)
+    expected.put("consistency",position)
+    expected
+}
+
+priv fn checked_setting(s: Server,who: Principal,op: Operation,q: Doc,expected: Result<Doc,Fault>) -> ServiceRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } {
+    let read = observed_service(s,who,op,q)
+    assert same_service_answer(read,expected)
+    read
+}
+
+// Hub, policy and connector reads look up the exact text, including padding.
+// Enrollment and assignment reject malformed IDs before lookup.
+priv fn setting_examples(mut reads: Vec<ServiceRead>,s: Server,who: Principal,op: Operation,
+    key: str,name: str,row: Doc,position: Doc)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let id = row.require("id")?
+    let q = field(key,id)
+    q.set("idempotency_key","read-only")
+    let expected = setting_reply(name,row,position)
+    reads.push(checked_setting(s,who,op,q,.Ok(expected)))
+    let family = match op {
+        .GetMonitorEnrollment => "monitor_enrollment"
+        .GetOperatorAssignment => "operator_assignment"
+        _ => name.clone()
+    }
+    reads.push(checked_setting(s,who,op,field(key,"absent"),.Err(missing(family))))
+    let strict = op is .GetMonitorEnrollment | .GetOperatorAssignment
+    let padded = if strict { invalid("use an exact $key") } else { missing(family) }
+    let malformed = if strict { invalid("missing or invalid $key") } else { missing(family) }
+    reads.push(checked_setting(s,who,op,field(key," $id "),.Err(padded)))
+    reads.push(checked_setting(s,who,op,field(key,1u64),.Err(malformed)))
+    let foreign = Principal { tenant:"west",role:.Admin,actor:"reviewer" }
+    let limited = Principal { tenant:"acme",actor:"desk",role:if op == .GetSlaPolicy { .Requester } else { .Operator } }
+    reads.push(checked_setting(s,foreign,op,q,.Err(denied())))
+    reads.push(checked_setting(s,limited,op,q,.Err(denied())))
+}
+
+priv fn record_setting_trial(path: str) -> RecordSettingTrial
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let admin = Principal { tenant:"acme",role:.Admin,actor:"company" }
+    let ticket = hub_input("TMF621")
+    ticket.set("hmac_secret_ref_uri","openbao://tenants/acme/events")
+    let hub = test_owner(s,.RegisterHubSubscription,ticket)?.read<Doc>("subscription")?
+    let alarm = test_owner(s,.RegisterHubSubscription,alarm_subscription())?.read<Doc>("subscription")?
+    assert hub.flag("active") && hub.require("id")? != alarm.require("id")?
+    let policy = test_owner(s,.UpsertSlaPolicy,sync_targets(60,600))?.read<Doc>("sla_policy")?
+    let first = test_owner(s,.RegisterConnectorBinding,edge_assertion_source()?)?.read<Doc>("binding")?
+    let disable = field("connector_binding_id",first.require("id")?)
+    disable.number("expected_version",1)
+    disable.toggle("enabled",false)
+    let binding = test_owner(s,.UpdateConnectorBinding,disable)?.read<Doc>("binding")?
+    assert binding.read<u64>("version")? == 2 && !binding.read<bool>("enabled")?
+    let enrollment = setting_enrollment(s)?
+    let vote = shift_vote(s,admin)?
+    let active = run_command(path,s.secret,admin,.DecideOperatorAssignment,vote)?.read<Doc>("assignment")?
+    let terms = assignment_terms(wall_seconds(),"blair")
+    terms.set("idempotency_key","second-shift")
+    let proposed = test_owner(s,.ProposeOperatorAssignment,terms)?
+    let pending = proposed.read<Doc>("assignment")?
+    assert active.read<OperatorStatus>("status")? == .Active && pending.read<OperatorStatus>("status")? == .Proposed
+    let position = proposed.read<Doc>("consistency")?
+    let snapshot = inspect_store(path,s.secret,"")?
+    let staff = Principal { tenant:"acme",role:.Operator,actor:"desk" }
+    let issuer = Principal { tenant:"acme",role:.Admin,actor:pending.require("proposed_by")? }
+    let reads: Vec<ServiceRead> = []
+    setting_examples(mut reads,s,admin,.GetHubSubscription,"subscription_id","subscription",hub,position)?
+    setting_examples(mut reads,s,staff,.GetSlaPolicy,"sla_policy_id","sla_policy",policy,position)?
+    setting_examples(mut reads,s,admin,.GetConnectorBinding,"connector_binding_id","binding",binding,position)?
+    setting_examples(mut reads,s,admin,.GetMonitorEnrollment,"enrollment_id","enrollment",enrollment,position)?
+    setting_examples(mut reads,s,issuer,.GetOperatorAssignment,"assignment_id","assignment",pending,position)?
+
+    let route = field("subscription_id",alarm.require("id")?)
+    route.number("expected_version",7)
+    reads.push(checked_setting(s,admin,.GetHubSubscription,route,.Ok(setting_reply("subscription",alarm,position))))
+    let selected = field("sla_policy_id",policy.require("id")?)
+    reads.push(checked_setting(s,assigned_responder(),.GetSlaPolicy,selected,.Ok(setting_reply("sla_policy",policy,position))))
+    let client = Principal { tenant:"acme",actor:"coordinator",role:.Client }
+    reads.push(checked_setting(s,client,.GetSlaPolicy,selected,.Ok(setting_reply("sla_policy",policy,position))))
+    let ahead = selected.clone()
+    ahead.put("consistency",field("min_jetstream_seq",std.u64.MAX))
+    reads.push(checked_setting(s,staff,.GetSlaPolicy,ahead,.Err(conflict("replica behind requested sequence"))))
+    let current = field("assignment_id",active.require("id")?)
+    reads.push(checked_setting(s,admin,.GetOperatorAssignment,current,.Ok(setting_reply("assignment",active,position))))
+    let review = field("assignment_id",pending.require("id")?)
+    let recipient = Principal { tenant:"acme",role:.Admin,actor:"blair" }
+    reads.push(checked_setting(s,recipient,.GetOperatorAssignment,review,.Ok(setting_reply("assignment",pending,position))))
+    let tokens: Vec<str> = []
+    let colleague = Principal { tenant:"acme",role:.Admin,actor:"other-reviewer" }
+    for reviewer in [admin.clone(),colleague] {
+        let eligible = observed_service(s,reviewer,.GetOperatorAssignment,review)
+        let .Ok(reply) = eligible.answer else { fail conflict("missing assignment review") }
+        let token = reply.require("review_token")?
+        assert digest_text(token)
+        let expected = setting_reply("assignment",pending,position)
+        expected.set("review_token",token)
+        assert same_service_answer(eligible,.Ok(expected))
+        tokens.push(move token)
+        reads.push(move eligible)
+    }
+    assert tokens.len() == 2 && tokens[0] != tokens[1]
+
+    let ends = active.time("ends_at")?
+    assert ends == pending.time("ends_at")?
+    let instant = ends.to_i64()*1000000000
+    let expired: Vec<ServiceRead> = []
+    provide { std.sim.SimClockStore,std.sim.SimClock } {
+        std.sim.ClockCtrl.set_wall_base(instant)
+        let closed = pending.clone()
+        closed.put("status",OperatorStatus.Expired)
+        expired.push(checked_setting(s,admin,.GetOperatorAssignment,review,.Ok(setting_reply("assignment",closed,position))))
+        expired.push(checked_setting(s,assigned_responder(),.GetSlaPolicy,selected,.Err(denied())))
+    }
+    assert inspect_store(path,s.secret,"")? == snapshot
+    RecordSettingTrial { local:s,pin:snapshot.snapshot_id.clone(),reads,ends:instant,expired }
+}
+
+test "v25 returns the current settings and withdraws both review and support access at shift expiry" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = record_setting_trial("/settings/reads.db")?
+        assert sample.reads.len() == 38 && sample.expired.len() == 2
+        assert delivery_index(order_storage(sample.local)?)?.is_empty()
+    }
+}
+
+test "retired hubs remain readable and team paging stays hidden before record admission refuses either source" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        for team in [false,true] {
+            let s = transport_fixture(if team { "/settings/team.db" } else { "/settings/retired.db" })?
+            let id = if team {
+                let q = parse(r#"{"slug":"desk","display_name":"Support","paging_webhook":"https://server.test:4533/events"}"#)?
+                test_owner(s,.UpsertTeam,q)?.child("team").require("paging_subscription_id")?
+            } else {
+                let hub = test_owner(s,.RegisterHubSubscription,alarm_subscription())?.child("subscription")
+                let q = field("subscription_id",hub.require("id")?)
+                q.number("expected_version",1)
+                let _ = test_owner(s,.UnregisterHubSubscription,q)?
+                hub.require("id")?
+            }
+            let pin = inspect_store(s.path,s.secret,"")?
+            let source = order_storage(s)?
+            let route = source.get("subscription",id)?
+            let read = try test_owner(s,.GetHubSubscription,field("subscription_id",id))
+            if team {
+                assert route.has("paging_team_id") && read is .Err(e) && e.status == 404 &&
+                    e.code == "not_found" && e.message == "subscription not found"
+            } else {
+                assert !route.read<bool>("active")? && route.read<u64>("version")? == 2
+                assert read is .Ok(reply) && reply.child("subscription").ordered() == route.ordered()
+            }
+            assert (try delivery_index(source)) is .Err(e) && e.status == 409 && e.code == "aborted" &&
+                e.message == "only active TMF621 and TMF642 hubs are supported"
+            assert inspect_store(s.path,s.secret,"")? == pin
+        }
+    }
+}
+
+// The staged rows are visible only in this session. Compare the complete
+// response or typed fault, then check both owners before rolling back.
+priv fn compare_record_settings(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let trial = record_setting_trial(path)?
+    {
+        let db = openmsp.postgres.connect(config)?
+        defer openmsp.postgres.close(move db)?
+        let before = stage_alert_states(mut db,trial.local,trial.pin)?
+        let marks = trial_progress_rows(mut db)?
+        assert marks.len() == 3
+        for read in trial.reads { compare_observation_call(mut db,read)? }
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(trial.ends)
+            for read in trial.expired { compare_observation_call(mut db,read)? }
+        }
+        assert alert_trial_contents(mut db,trial.local.secret)? == before && trial_progress_rows(mut db)? == marks
+    }
+    expect_empty_acme_target(config,trial.local.secret)?
+    let _ = inspect_store(path,trial.local.secret,trial.pin)?
+}
