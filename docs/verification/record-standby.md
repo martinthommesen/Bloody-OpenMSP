@@ -6,9 +6,9 @@ Use a **new private test pair on one Linux x86-64 host**. Both clusters must use
 
 ## Copy the empty database
 
-Follow the [private cluster instructions](stage-lab.md) through the preflight after restart. Stay in that Bash shell. Leave the application tables empty. You also need `pg_basebackup`, `pg_verifybackup` and `pg_waldump` in `BIN`. Keep enough space for two clusters and WAL while replay is paused. Stop the trial if space runs low. A physical backup contains the entire cluster. Keep both copies private.
+Follow the [private cluster instructions](stage-lab.md) through the preflight and `require_layout` after restart. Stay in that Bash shell. Leave the application tables empty. You also need `pg_basebackup`, `pg_verifybackup` and `pg_waldump` in `BIN`. Keep enough space for two clusters and WAL while replay is paused. Stop the trial if space runs low. A physical backup copies the entire cluster, including all partitions, policies and grants. Keep both copies private.
 
-Create a replication login separate from the application. Only the local test account can use it over the private socket. Restart the source to apply its connection rules.
+Create a replication login separate from the application. Only the local test account can use it over the private socket. Restart the source to apply its connection rules. As owner, confirm the [partition layout](postgres-runner.md#check-the-record-layout) before checking that all four logical tables are empty. Count records and memberships through their parents.
 
 ```sh
 [[ $ACCOUNT != stream_probe && $ACCOUNT != other_server ]]
@@ -21,6 +21,21 @@ printf 'replica %s stream_probe\n' "$ACCOUNT" >> "$DATA/pg_ident.conf"
 } > "$DATA/pg_hba.trial"
 mv "$DATA/pg_hba.trial" "$DATA/pg_hba.conf"
 clean_pg "$BIN/pg_ctl" -D "$DATA" -l "$SOCKET/server.log" -w start
+require_empty_trial() {
+    local counts
+    require_layout || return 1
+    counts=$(owner_psql qualification -Atqc "
+        SELECT (SELECT count(*) FROM work.records),
+               (SELECT count(*) FROM work.members),
+               (SELECT count(*) FROM work.source_snapshot),
+               (SELECT count(*) FROM work.transfer_progress)
+        WHERE NOT row_security_active('work.records'::regclass)
+          AND NOT row_security_active('work.members'::regclass)
+          AND NOT row_security_active('work.source_snapshot'::regclass)
+          AND NOT row_security_active('work.transfer_progress'::regclass)") || return 1
+    test "$counts" = '0|0|0|0'
+}
+require_empty_trial
 CANDIDATE="$SOCKET/candidate"
 REPLICA="$SOCKET/replica"
 mkdir -m 700 "$CANDIDATE"
@@ -68,7 +83,7 @@ require_candidate "$location" "$REPLICA|$CANDIDATE|t"
 candidate_query "SELECT pg_wal_replay_pause()"
 ```
 
-Check the [replay state](https://www.postgresql.org/docs/18/functions-admin.html) before making any writes. Wait for `paused`. A pause request may still be pending.
+Check the [replay state](https://www.postgresql.org/docs/18/functions-admin.html) before making any writes. Wait for `paused`. A pause request may still be pending. Repeat the layout and empty-table checks on the candidate. The temporary `SOCKET` assignment selects that server for just one function call.
 
 ```sh
 wait_for_candidate() {
@@ -81,7 +96,7 @@ wait_for_candidate() {
     return 1
 }
 wait_for_candidate "SELECT pg_get_wal_replay_pause_state() = 'paused'"
-require_candidate "SELECT count(*) FROM work.records" 0
+SOCKET="$CANDIDATE" require_empty_trial
 ```
 
 ## Locate the last confirmed write
@@ -89,7 +104,7 @@ require_candidate "SELECT count(*) FROM work.records" 0
 **Keep both servers running and leave the `stop_pair` trap installed.** Use only the two command blocks below from the other guides. Skip their setup, shutdown and restart steps.
 
 1. In the existing shell, run just the `stage_resume.blood` block from the [live interruption exercise](record-stream.md#live-interruption-exercise) once on the empty source. Require its success marker and one executed, passing test. Save the original `inventory` and `records` fingerprints outside both data directories.
-2. Run just the `check_return_owner` block from the [return inventory check](return-inventory.md#compare-the-two-observations). Supply the original inventory fingerprint. Require both values to equal 1 and the transaction to commit. Keep the function for the promoted server.
+2. Run `require_layout` on the source, then just the `check_return_owner` block from the [return inventory check](return-inventory.md#compare-the-two-observations). Supply the original inventory fingerprint. Require both values to equal 1 and the transaction to commit. Keep the function for the promoted server.
 
 Stop all client work. Leave only the owner checks and the replication connection. Keep every writer stopped through promotion. Record the durable WAL position after the final commit.
 
@@ -106,7 +121,7 @@ printf 'Last confirmed WAL position %s\n' "$fence"
 caught_up="SELECT pg_is_in_recovery() AND pg_last_wal_replay_lsn() >= '$fence'::pg_lsn"
 wait_for_candidate "SELECT pg_last_wal_receive_lsn() >= '$fence'::pg_lsn"
 require_candidate "$caught_up" f
-require_candidate "SELECT count(*) FROM work.records" 0
+SOCKET="$CANDIDATE" require_empty_trial
 candidate_query "SELECT pg_wal_replay_resume()"
 wait_for_candidate "$caught_up"
 wait_for_candidate "SELECT pg_get_wal_replay_pause_state() = 'not paused'"
@@ -144,6 +159,7 @@ require_stopped_source
 require_candidate "$identity" "$system_id"
 require_candidate "$location" "$REPLICA|$CANDIDATE|t"
 require_candidate "$caught_up" t
+SOCKET="$CANDIDATE" require_layout
 clean_pg "$BIN/pg_ctl" -D "$REPLICA" -w promote
 require_stopped_source
 require_candidate "$identity" "$system_id"
@@ -153,11 +169,12 @@ expect_refusal other_server
 clean_pg timeout 60s ./bin/postgres-preflight "$CANDIDATE" "$ACCOUNT" "$ACCOUNT"
 ```
 
-The wrong server account must fail. Require the [successful session message](postgres-preflight.md) for the correct one. Use the original inventory fingerprint again when prompted. The subshell selects the new socket without changing the cleanup paths.
+The wrong server account must fail. Require the [successful session message](postgres-preflight.md) for the correct one. Check attachment and isolation again on the promoted server before trusting its inventory. Use the original inventory fingerprint when prompted. The subshell selects the new socket without changing the cleanup paths.
 
 ```sh
 (
     SOCKET=$CANDIDATE
+    require_layout
     check_return_owner
     unset OPENMSP_TEST_RECOVERY OPENMSP_TEST_MEASURE OPENMSP_TEST_CYCLES OPENMSP_TEST_INVENTORY OPENMSP_TEST_CHECKED_ALARM
     export OPENMSP_TEST_STREAM=1 OPENMSP_TEST_SOCKET="$SOCKET" OPENMSP_TEST_USER="$ACCOUNT"

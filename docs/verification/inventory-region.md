@@ -4,7 +4,7 @@ Exercise a handoff from the local store to private PostgreSQL. Start with an app
 
 The [exercise](../../tests/postgres/region.blood) takes the last five sites, 295 through 299, of customer 299 in the [Reference plan](inventory-workloads.md). They form a complete region. Each site has 20 purchased assets, 80 configuration items and 300 directed links. Every tenth link crosses a site boundary. All five sites together have 100 assets, 400 items, 1,500 links and 150 cross-site links. Both managed connectivity and cold storage are represented.
 
-Use a fresh, disposable database. This is a serial check of one region with simulated time. It does not exercise all 300 customers, a full company, live cutover or concurrent demand. The [3,000-item recovery trial](inventory-recovery.md) has a different layout and a separate database.
+Use a fresh, disposable database. This is a serial check of one region with simulated time. It does not exercise all 300 customers, a full company, live cutover or concurrent demand. The [3,000-item recovery trial](inventory-recovery.md) uses a different inventory fixture and a separate database.
 
 ## Check the inputs and evidence
 
@@ -30,7 +30,7 @@ Native tests also check altered replies through the [answer checker](../../tests
 
 ## Install once
 
-Follow the [private lab procedure](stage-lab.md) through restart and peer preflight on Linux x86-64. Use matching PostgreSQL 17 or 18 client and server tools including `pg_dump` and `pg_restore`. Allow space for the original, backup, restored database and transaction log. Keep that Bash shell open with error checking enabled. Define the two functions below for this trial only.
+Follow the [private lab procedure](stage-lab.md) through restart, peer preflight and `require_layout` on Linux x86-64. Use matching PostgreSQL 17 or 18 client and server tools including `pg_dump` and `pg_restore`. Allow space for the original, backup, restored database and transaction log. Keep that Bash shell open with error checking enabled. Define the two functions below for this trial only.
 
 ```sh
 inventory_trial() (
@@ -68,7 +68,9 @@ The [installer](../../tests/postgres/region/install.blood) uses the distributed 
 
 ## Restart and restore
 
-Use the [restart and restore commands](inventory-recovery.md#reopen-and-restore) in the same Bash shell. **Keep the two regional functions above.** Start at the server stop command. Do not run the other guide's installation step. After each read require the original regional digest and owner counts. The read mode never posts another batch.
+Use the [restart and restore commands](inventory-recovery.md#reopen-and-restore) in the same Bash shell. **Keep the two regional functions above.** Start at the server stop command. Do not run the other guide's installation step. Keep the full dump and load through the partition roots.
+
+Run `require_layout` after restart and again after restore. Stop on failure. A detached partition can hide records or memberships from the owner counts. After each read require the original regional digest and counts. The read mode never posts another batch.
 
 At simulated second 1800000060 the [stock reader](../../tests/postgres/region/stock.blood) checks saved registrations and the Operator's complete site page. A requester without a grant and an operator from another company must each receive 403. Every node and its ordered history must match the generated inventory. The final digest includes both checkpoints, all five site bindings and asset pages, and all 400 node and history pairs. It excludes server process IDs and timings.
 

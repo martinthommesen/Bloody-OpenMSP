@@ -58,7 +58,7 @@ The checks use real alarm handlers and the [command result check](../../adapters
 
 ## Observe a failed rollback
 
-Follow the [private cluster procedure](stage-lab.md) through the preflight after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) on the empty target, then install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) needs that populated target. Run the three selections in order and stop on any failure.
+Follow the [private cluster procedure](stage-lab.md) through the preflight and `require_layout` after restart. Stay in that Bash shell with the same unprivileged account, socket and matching client library. Keep other sessions out of this trial. Run the [temporary comparisons](postgres-runner.md#exercise-the-private-database) on the empty target, then install the synthetic alarm fixture once. The [timeout test](../../tests/postgres/rollback_timeout.blood) needs that populated target. Run the three selections in order and stop on any failure.
 
 ```sh
 (

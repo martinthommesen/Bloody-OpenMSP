@@ -6,7 +6,7 @@ A new receipt can change the database without changing the audit head or initial
 
 ## Compare the two observations
 
-Require the success marker and exactly one `PostgreSQL return inventory` line in the test output. Retain its 64 lowercase hexadecimal characters separately from the database. From the checkout root, run the [read-only owner query](../../tests/postgres/return_inventory.sql) with the function below. Paste just those characters at the prompt. The [records fingerprint](return-records.md) measures a different property and must stay separate. This synthetic fingerprint can appear in the local command line.
+Require the success marker and exactly one `PostgreSQL return inventory` line in the test output. Retain its 64 lowercase hexadecimal characters separately from the database. From the checkout root, run the [read-only owner query](../../tests/postgres/return_inventory.sql) with the function below. Keep the [shared owner check](../../tests/postgres/private_owner.sql) beside the query. It confirms the session and the [partition layout](postgres-runner.md#check-the-record-layout) in the same transaction as the inventory. Paste just the 64 characters at the prompt. The [records fingerprint](return-records.md) measures a different property and must stay separate. This synthetic fingerprint can appear in the local command line.
 
 ```sh
 check_return_owner() {
