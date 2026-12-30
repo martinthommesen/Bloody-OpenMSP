@@ -28,10 +28,174 @@ test "a keyed record upload must admit the same two-row file and exact retry as 
     verify_attachment_row(t,id,t.get("attachment",id)?)?
     let before = std.json.encode(t.data)
     let retry = commit_test(mut t,.UploadAttachment,q)?
-    assert retry.ordered() == reply.ordered() && std.json.encode(t.data) == before
+    let unchanged = std.json.encode(t.data) == before
+    assert retry.ordered() == reply.ordered() && unchanged
     q.remove("work_item_id")
     let mismatch = try commit_test(mut t,.UploadAttachment,q)
     assert mismatch is .Err(e) && e.status == 409 && e.message == "idempotency key reused with different input"
-    assert std.json.encode(t.data) == before
+    let refused = std.json.encode(t.data) == before
+    assert refused
     assert record_command_scope(t.who,.UploadAttachment,record_upload_input())? == t.tenant
+}
+
+// Supply the same point reads as the record transaction without copying
+// the frozen owner's blob into the projection on a retry.
+priv fn projected_upload(mut t: Tx,source: Tx,q: Doc) -> Doc fails { Fault } {
+    t.op = .UploadAttachment
+    if record_command_scope(t.who,t.op,q)? != source.tenant { fail denied() }
+    let position = RecordPosition { sequence:source.seq(),first:source.data.first_hash(),head:source.head(),
+        rows:source.data.rows.len(),receipts:source.data.receipts.len(),generation:1 }
+    let plan = authorize_command(t,q)?
+    if plan.retry is .Some(identity) && source.data.receipts.get_view(identity.key) is .Some(saved) {
+        t.data.receipts.insert(identity.key.clone(),saved.to_owned())
+    }
+    match record_upload_intent(t,q,plan)? {
+        .Replay(id) => {
+            copy_asset_trial_row(mut t,source,"attachment",id)
+            if source.data.lookup("attachment",id) is .Some(a) {
+                let parent = a.text("work_item_id")
+                copy_asset_trial_row(mut t,source,"work_item",parent)
+            }
+            execute_authorized(mut t,q,move plan)?
+        }
+        .Create(ticket) => {
+            if source.data.has("work_item",ticket) { copy_asset_trial_row(mut t,source,"work_item",ticket) }
+            else {
+                let rows = source.data.select("work_item") { row => row.text("display_key") == ticket }
+                let count: Option<u64> = if rows.is_empty() { .None } else { .Some(rows.len()) }
+                install_work_member(mut t,ticket,count,rows)?
+            }
+            let (reply,key) = apply_record_upload(mut t,q,move plan,position,ticket)?
+            if key.is_some() != q.has("idempotency_key") { fail conflict("unexpected file receipt") }
+            reply
+        }
+    }
+}
+
+test "two file rows and their journal slots must fit before publishing the first change" {
+    let source = record_upload_source()?
+    let p = RecordPosition { sequence:std.u64.MAX-2,first:source.data.first_hash(),head:source.head(),
+        rows:std.u64.MAX-2,receipts:std.u64.MAX-1,generation:std.u64.MAX-1 }
+    for boundary in ["sequence","rows","generation","receipts","prefix","fit","unkeyed"] {
+        let q = record_upload_input()
+        let t = work_detail_snapshot(source,source.who)
+        t.op = .UploadAttachment
+        let ticket = work_by_ref(source,"INC-1")?
+        put_row(mut t.data,"work_item",ticket.require("id")?,ticket)
+        let at = p.clone()
+        match boundary {
+            "sequence" => at.sequence += 1
+            "rows" => at.rows += 1
+            "generation" => at.generation += 1
+            "receipts" => at.receipts += 1
+            "unkeyed" => {
+                at.receipts += 1
+                q.remove("idempotency_key")
+            }
+            _ => {}
+        }
+        if boundary != "prefix" { t.data.archived = record_prefix(at) }
+        let plan = authorize_command(t,q)?
+        let before = std.json.encode(t.data)
+        let result = try apply_record_upload(mut t,q,move plan,at,"INC-1")
+        if boundary is "fit" | "unkeyed" {
+            assert result.is_ok() && t.seq() == std.u64.MAX && t.data.journal.len() == 2
+            assert t.data.receipts.len() == (if boundary == "fit" { 1u64 } else { 0u64 })
+        } else {
+            assert result is .Err(e) && e.status == 409 && std.json.encode(t.data) == before
+        }
+    }
+}
+
+test "record admission keeps a full size file in one sealed blob and refuses a larger body" {
+    provide { std.sys.Random.Fixed } {
+        let source = record_upload_source()?
+        let before = std.json.encode(source.data)
+        let q = record_upload_input()
+        q.remove("byte_size")
+        q.remove("sha256_digest")
+        q.set("data",std.enc.base64_str(std.text.repeat("a",1048577),.Standard))
+        let pending = work_detail_snapshot(source,source.who)
+        assert (try projected_upload(mut pending,source,q)) is .Err(e) && e.status == 400
+        assert pending.data.journal.is_empty() && pending.data.receipts.is_empty()
+        let content = std.text.repeat("a",1048576)
+        q.set("data",std.enc.base64_str(content,.Standard))
+        let t = work_detail_snapshot(source,source.who)
+        let reply = projected_upload(mut t,source,q)?
+        let id = reply.require("attachment_id")?
+        let metadata = t.get("attachment",id)?
+        assert metadata.read<u64>("byte_size")? == 1048576 && metadata.text("sha256_digest") == digest(content)
+        let blob = t.data.lookup("blob",id) ?? fail missing("blob")
+        let address = record_location(t.secret,t.tenant,RecordKey { family:"blob",id })
+        let sealed = prepare_record(t.secret,t.tenant,address,1,blob)?
+        assert sealed.sealed.len() > 1398104 && sealed.sealed.len() <= openmsp.postgres.FIELD_BYTES
+        let restored = read_document(t.secret,t.tenant,address,read_sealed("1",sealed.sealed)?)?
+        let same = std.json.encode(restored) == std.json.encode(blob)
+        assert same
+        assert t.data.journal.len() == 2 && t.data.receipts.len() == 1 && std.json.encode(source.data) == before
+    }
+}
+
+test "a changed file effect aborts before staging and the intact upload remains usable" (seed: u64,mut tape: std.Tape) {
+    let source = record_upload_source()?
+    let q = record_upload_input()
+    q.set("idempotency_key","upload-$seed")
+    let ticket = work_by_ref(source,"INC-1")?.require("id")?
+    let identity = authorize_command(source,q)?.retry ?? fail missing("file key")
+    let original = work_detail_snapshot(source,source.who)
+    let reply = projected_upload(mut original,source,q)?
+    let id = reply.require("attachment_id")?
+    let pending = original.clone()
+    let index = tape.pick(2)
+    let family = if index == 0 { "attachment" } else { "blob" }
+    let altered = reply.clone()
+    match tape.pick(12) {
+        0 => pending.data.journal[index].change.deleted = true
+        1 => pending.data.journal[index].change.actor = "substitute"
+        2 => pending.data.journal[index].change.collection = "other"
+        3 => pending.data.journal[index].change.entity_id = "different"
+        4 => drop_row(mut pending.data,family,id)
+        5 => pending.data.journal.truncate(1)
+        6 => { let _ = pending.add("other",Doc {}) }
+        7 => pending.data.receipts.clear()
+        8 => {
+            let wrong = pending.data.receipts.get(identity.key)?
+            wrong.fingerprint = digest("different")
+            pending.data.receipts.insert(identity.key.clone(),move wrong)
+        }
+        9 => altered.remove("audit_seal")
+        10 => altered.set("attachment_id","different")
+        _ => altered.remove("consistency")
+    }
+    let before = std.json.encode(pending.data)
+    assert (try check_upload_effects(pending,ticket,.Some(identity.clone()),altered)) is .Err(e) && e.status == 409
+    let unchanged = std.json.encode(pending.data) == before
+    assert unchanged
+    assert check_upload_effects(original,ticket,.Some(identity.clone()),reply)? == .Some(identity.key.clone())
+}
+
+test "a valid second journal link cannot substitute different bytes of the declared size" {
+    let source = record_upload_source()?
+    let ticket = work_by_ref(source,"INC-1")?.require("id")?
+    let q = record_upload_input()
+    q.remove("idempotency_key")
+    let t = work_detail_snapshot(source,source.who)
+    let reply = projected_upload(mut t,source,q)?
+    let id = reply.require("attachment_id")?
+    let row = t.get("blob",id)?
+    row.set("data","eHl6")
+    put_row(mut t.data,"blob",id,row)
+    t.data.journal[1].change.payload_hash = digest(std.json.encode(row))
+    let hash = digest(std.json.encode(t.data.journal[1].change))
+    t.data.journal[1].hash = hash.clone()
+    let seal = reply.read<Doc>("audit_seal")?
+    seal.set("entry_hash_sha256",hash)
+    reply.put("audit_seal",seal)
+    assert valid_journal_link(t.data.journal[1],t.tenant,t.seq(),t.data.journal[0].hash)
+    assert matches_recorded_change(t.tenant,t.data.journal[1].change,row)
+    let before = std.json.encode(t.data)
+    let result = try check_upload_effects(t,ticket,.None,reply)
+    assert result is .Err(e) && e.status == 409 && e.message == "stored file does not match its attachment"
+    let unchanged = std.json.encode(t.data) == before
+    assert unchanged
 }
