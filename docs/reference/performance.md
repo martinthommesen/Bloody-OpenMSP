@@ -38,7 +38,9 @@ The caller must be a `worker` in this company with the monitor's exact `source_a
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
 
-Supply `monitor_id` and `metric_key`. Optional `profile_version` selects a historical policy and `since` sets an inclusive lower bound in Unix seconds. The default `view` is `RAW`. It returns a page of `points` with the `policy` and the `window` summary across matching retained points. Restricted to operators and administrators.
+Operators and administrators supply `monitor_id` and `metric_key`. Optional `profile_version` selects a historical policy. In both views, `since` sets an inclusive lower bound in Unix seconds. The current second is valid. A future start returns 400.
+
+The default `view` is `RAW`. It returns a page of `points` with the `policy` and the `window` summary across matching retained points.
 
 Use `view` set to `SUMMARY` on a revision with an enabled summary policy to read newest-first `buckets`. Each bucket retains its complete segment if its last acquisition is at or after `since`. The result includes the summary policy, collection timing, site status, profile revision and truncation information. See [response semantics](../performance-history.md#read-the-api).
 

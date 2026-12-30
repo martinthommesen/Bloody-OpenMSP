@@ -1,0 +1,101 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct MonitorRestartModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SeriesStorage { Columns, Missing, Object, EncodedSeries, Malformed }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct MonitorRestartCase {
+    priv storage: SeriesStorage = .Columns
+    priv evict: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum MonitorRestartStep { Store(SeriesStorage), Evict }
+
+impl verify.Named<MonitorRestartStep> for MonitorRestartModel {
+    fn action_name(_m: Self,a: MonitorRestartStep) -> str { std.text.show(a) }
+}
+
+priv fn monitor_restart_case(s: MonitorRestartCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","pier")?
+    let registration = monitor_definition(site,"power","DECLARED")?
+    let profile = registration.read<MonitorProfile>("profile")?
+    if profile.measures.len() != 1 { return false }
+    let limit = if s.evict { 1u64 } else { 2u64 }
+    profile.measures[0].policy.history_limit = limit
+    registration.put("profile",profile)
+    let id = scoped_call(mut t,"RegisterMonitor",registration)?.child("monitor").require("id")?
+    let query = field("monitor_id",id)
+    query.set("metric_key","ready")
+    let input = sample_input(t,id,"DECLARED",false)?
+    let first = attributed_sample(mut t,input)?
+    if first.read<u64>("raised")? != 0 || first.read<u64>("samples")? != 1 { return false }
+    let saved = std.json.encode(t.data)
+    let sid = stream_id(id,1,"ready")
+    let row = t.get("series",sid)?
+    let state = recorded_series(row)?
+    if state.history.len() != 1 || state.history[0].status.streak != 1 { return false }
+    match s.storage {
+        .Columns => {}
+        .Missing => row.remove("state")
+        .Object => row.put("state",state)
+        .EncodedSeries => row.set("state",std.json.encode(state))
+        .Malformed => row.set("state","{")
+    }
+    if s.storage != .Columns {
+        let _ = t.save("series",sid,row)
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+        if !refused_command(mut t,.GetPerformanceHistory,query,409) { return false }
+        let before = std.json.encode(t.data)
+        let attempt = try attributed_sample(mut t,input)
+        if !(attempt is .Err(e) && e.status == 409) || before != std.json.encode(t.data) { return false }
+    }
+    t.data = std.json.decode<Partition>(saved) ?? return false
+    let before = std.json.encode(t.data)
+    let replay = attributed_sample(mut t,input)?
+    if !replay.read<bool>("duplicate")? || replay.read<u64>("samples")? != 0 || before != std.json.encode(t.data) {
+        return false
+    }
+    t.now += 5
+    let second = monitor_sample(mut t,id,"DECLARED",false)?
+    if second.read<u64>("raised")? != 1 { return false }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false
+    let history = commit_test(mut t,.GetPerformanceHistory,query)?
+    let window = history.read<openmsp.telemetry.Window>("window")?
+    let points = history.read<Vec<openmsp.telemetry.Point>>("points")?
+    if points.len() != limit || window.samples != limit || window.truncated != s.evict { return false }
+    let last = points[limit-1]
+    last.status.active && last.sample.observed_at == t.now && t.all("monitor_alert").len() == 1
+}
+
+impl verify.Model<MonitorRestartCase,MonitorRestartStep> for MonitorRestartModel {
+    fn init(_m: Self,mut out: Vec<MonitorRestartCase>) { out.push(MonitorRestartCase {}) }
+    fn actions(_m: Self,_s: MonitorRestartCase,mut out: Vec<MonitorRestartStep>) {
+        out.push(.Evict)
+        for storage in SeriesStorage.values() { out.push(.Store(storage)) }
+    }
+    fn step(_m: Self,s: MonitorRestartCase,a: MonitorRestartStep) -> Option<MonitorRestartCase> {
+        let next = s
+        match a {
+            .Evict => next.evict = !s.evict
+            .Store(storage) => next.storage = storage
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: MonitorRestartCase,mut errors: Vec<verify.FailureId>) {
+        if !(monitor_restart_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("monitor history after reload",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: monitor reads and retries reject invalid records and resume the pending alarm after restore" {
+    let spec = verify.spec<MonitorRestartModel,MonitorRestartCase,MonitorRestartStep>(MonitorRestartModel {})
+    let run = spec.try_explore(.{ name:"MonitorRestart",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 10 && run.space.generated_edges() == 60
+}
