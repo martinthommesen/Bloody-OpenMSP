@@ -3,13 +3,16 @@
 The [PostgreSQL comparison](../adr/0006-record-storage.md) has a narrow entry point. Run the offline controls from the checkout root with the [pinned toolchain](../toolchain.md).
 
 ```sh
-blood test tests/postgres/records.blood tests/state/record_commands.blood --engine native
+blood test tests/postgres/records.blood tests/state/record_commands.blood tests/state/record_points.blood --engine native
 blood test tests/postgres/command_rollback.blood tests/state/record_command_rollback.blood --engine native
 ```
 
 | Commands | What to verify |
 | --- | --- |
 | `ListAlarms`, `GetAlarm` | Read an [ordered page](alarm-index.md) or a single row. |
+| [`GetSlaPolicy`](../reference/coverage.md#getslapolicy) | Check staff access and return the requested policy. |
+| [`GetConnectorBinding`](../reference/delivery.md#getconnectorbinding), [`GetHubSubscription`](../reference/delivery.md#gethubsubscription) | Check administrative access and return the binding or hub in this company. The [transfer limits](record-deliveries.md) still apply. |
+| [`GetMonitorEnrollment`](../reference/performance.md#getmonitorenrollment), [`GetOperatorAssignment`](../reference/organization.md#getoperatorassignment) | Check administrative access and the exact ID. Derive the assignment state and eligibility for a review token at read time. |
 | `GetWorkItem`, `GetAsset`, `GetNode` | Check [ticket visibility](record-work-detail.md), [site grants](record-asset-detail.md) and [current topology](record-node-detail.md) on selected records. |
 | `ListAssets` | Supply `site_id` and an optional `page`. Check the [inventory order and visible count](record-asset-page.md) for staff and site viewers. Other asset filters and company-wide listings remain outside the comparison. |
 | `ListNodeAssertions` | Return [observations for one subject](record-assertion-history.md), including withdrawals of outgoing relationships. |
@@ -43,9 +46,17 @@ If the commit for [`ClaimDelivery`](record-deliveries.md) is uncertain, discard 
 
 ## Check route coverage
 
-The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the sixteen commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
+The [route model](../../tests/state/record_commands.blood) crosses every operation with four inputs. Omit the tenant, specify the principal’s company, name a different company or supply conflicting company fields. From each case try every input again. Require an exhaustive `Proved` result with four states and 16 transitions per operation, currently 1,920 states and 7,680 transitions. At every state try the command alone and with each of the eleven published collections. Only the 21 commands in the table may pass without a detail selector. The `ListAssets` cases include a site. The native tests also reject a missing site and unsupported filters. The seven supported detail collections must pair with their read-only command. All accepted calls must use the principal’s company and preserve the input.
 
-The model uses an operator for ordinary commands and a worker for the two delivery commands. It excludes login, provider assignments, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the worker path.
+The model uses an administrator for the four administrative reads above, a worker for both delivery commands and an operator for the other commands. It excludes login, assignment validity, SQL, domain decisions and recovery. The [native controls](../../tests/postgres/records.blood) also check that an operator cannot use the administrative or worker paths.
+
+## Check a single document
+
+The [transaction](../../adapters/database/postgres/transactions.blood) checks authority and consistency before selecting the requested document. The handler still determines what the caller may see. A policy, hub or binding uses the supplied identifier as written. An alarm trims surrounding space. An enrollment or assignment rejects padding and unknown fields.
+
+Require an exhaustive `Proved` verdict for [RecordPoint](../../tests/state/record_points.blood) with 54 states and 486 transitions. Each of six commands starts with a selected row and an unrelated row. Try an existing, missing, omitted, numeric or padded ID, an extra field, another company, a suspended company and a requester. From each state, try each input again. Compare the reply or complete fault with the full handler. A valid request must select exactly one unchanged row. Rejections must select none. The directory, journal and receipts must remain unchanged.
+
+The model uses synthetic records and a fixed clock. It excludes encryption, database I/O, concurrent changes and provider login. A separate test checks retired hubs and hidden paging and service routes after selection. The transfer still rejects these subscription shapes.
 
 ## Check command completion
 

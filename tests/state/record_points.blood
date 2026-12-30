@@ -1,0 +1,149 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RecordPointModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PointInput { Current, Missing, Omitted, Number, Padded, Extra, WrongCompany, Suspended, Reporter }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PointCase {
+    priv op: Operation
+    priv input: PointInput = .Current
+}
+
+// The full handler sees two rows. The second transaction gets just the
+// key chosen by the production loader, after checking current authority.
+priv fn projected_point(mut t: Tx,source: Partition,q: Doc) -> Doc fails { Fault } {
+    if record_command_scope(t.who,t.op,q)? != t.tenant { fail denied() }
+    let plan = authorize_command(t,q)?
+    let key = record_point_key(t.op,q)?
+    if source.has(key.family,key.id) {
+        put_row(mut t.data,key.family,key.id,source.get(key.family,key.id)?)
+    }
+    execute_authorized(mut t,q,move plan)?
+}
+
+priv fn point_read_agrees(s: PointCase) -> bool fails { Fault } {
+    let (family,key) = match s.op {
+        .GetAlarm => ("alarm","alarm_id")
+        .GetConnectorBinding => ("binding","connector_binding_id")
+        .GetHubSubscription => ("subscription","subscription_id")
+        .GetMonitorEnrollment => ("monitor_enrollment","enrollment_id")
+        .GetOperatorAssignment => ("operator_assignment","assignment_id")
+        .GetSlaPolicy => ("sla_policy","sla_policy_id")
+        _ => return false
+    }
+    let t = trial_tx()
+    t.op = s.op
+    let q = field(key,"selected")
+    match s.input {
+        .Current => {}
+        .Missing => q.set(key,"absent")
+        .Omitted => q.remove(key)
+        .Number => q.number(key,1)
+        .Padded => q.set(key," selected ")
+        .Extra => q.set("unexpected","field")
+        .WrongCompany => q.set("tenant_id","west")
+        .Suspended => t.directory.rows.insert("tenant/acme",field("status","SUSPENDED"))
+        .Reporter => t.who.role = .Requester
+    }
+    let full = t.clone()
+    for id in ["other","selected"] {
+        let row = field("id",id)
+        row.set("tenant_id",t.tenant)
+        row.number("version",1)
+        if s.op == .GetOperatorAssignment {
+            row.put("decision",OperatorDecision.Propose)
+            row.set("operator_actor","operator")
+            row.set("proposed_by","owner")
+            row.number("operator_epoch",0)
+            row.number("ends_at",t.now+60)
+        }
+        if s.op == .GetHubSubscription {
+            row.set("tmf_api_code","TMF621")
+            row.toggle("active",true)
+        }
+        put_row(mut full.data,family,id,row)
+    }
+    let before = full.data.clone()
+    let directory = t.directory.clone()
+    let input = q.ordered()
+    let expected = try execute(mut full,q)
+    let actual = try projected_point(mut t,before,q)
+    if input != q.ordered() || !same_alarm_partition(full.data,before,true) ||
+        !same_alarm_partition(full.directory,directory,true) || !same_alarm_partition(t.directory,directory,true) ||
+        !t.data.journal.is_empty() || !t.data.receipts.is_empty() || t.seq() != full.seq() { return false }
+    let strict = s.op is .GetMonitorEnrollment | .GetOperatorAssignment
+    let status = match s.input {
+        .WrongCompany | .Suspended | .Reporter => 403u64
+        .Missing => 404u64
+        .Omitted | .Number => if strict || s.op == .GetAlarm { 400u64 } else { 404u64 }
+        .Padded => if strict { 400u64 } else if s.op == .GetAlarm { 200u64 } else { 404u64 }
+        .Extra => if strict { 400u64 } else { 200u64 }
+        .Current => 200u64
+    }
+    if status != 200 {
+        return t.data.rows.is_empty() && expected is .Err(a) && actual is .Err(b) &&
+            a.status == status && std.json.encode(a) == std.json.encode(b)
+    }
+    let .Ok(a) = expected else { return false }
+    let .Ok(b) = actual else { return false }
+    t.data.rows.len() == 1 && t.get(family,"selected")?.ordered() == before.get(family,"selected")?.ordered() &&
+        a.ordered() == b.ordered() && (s.op != .GetOperatorAssignment || !b.text("review_token").is_empty())
+}
+
+impl verify.Named<PointInput> for RecordPointModel {
+    fn action_name(_m: Self,a: PointInput) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PointCase,PointInput> for RecordPointModel {
+    fn init(_m: Self,mut out: Vec<PointCase>) {
+        for op in [Operation.GetAlarm,.GetConnectorBinding,.GetHubSubscription,.GetMonitorEnrollment,.GetOperatorAssignment,.GetSlaPolicy] {
+            out.push(PointCase { op })
+        }
+    }
+    fn actions(_m: Self,_s: PointCase,mut out: Vec<PointInput>) {
+        for input in PointInput.values() { out.push(input) }
+    }
+    fn step(_m: Self,s: PointCase,a: PointInput) -> Option<PointCase> {
+        .Some(PointCase { op:s.op,input:a })
+    }
+    fn check(_m: Self,s: PointCase,mut errors: Vec<verify.FailureId>) {
+        if !(point_read_agrees(s) ?? false) {
+            errors.push(verify.FailureId.invariant(s.op.wire(),.Custom(std.text.show(s.input))))
+        }
+    }
+}
+
+test "model: a point read selects only the authorized row and matches the complete handler" {
+    let spec = verify.spec<RecordPointModel,PointCase,PointInput>(RecordPointModel {})
+    let run = spec.try_explore(.{name:"RecordPoint",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 54 && run.space.generated_edges() == 486
+}
+
+// These extra shapes exercise the domain after selection. The import
+// still rejects retired, team and service-notice subscriptions.
+test "a point read preserves retired hub history and hides other subscription owners" {
+    for mark in ["","paging_team_id","notice_scope"] {
+        let t = trial_tx()
+        t.op = .GetHubSubscription
+        let q = field("subscription_id","retired")
+        let row = field("id","retired")
+        row.set("tenant_id",t.tenant)
+        row.set("tmf_api_code","TMF621")
+        row.toggle("active",false)
+        row.number("version",2)
+        if !mark.is_empty() { row.set(mark,"private") }
+        let source = Partition {}
+        put_row(mut source,"subscription","retired",row)
+        let result = try projected_point(mut t,source,q)
+        if mark.is_empty() {
+            assert result is .Ok(reply) && reply.child("subscription").ordered() == row.ordered()
+        } else {
+            assert result is .Err(e) && e.status == 404
+        }
+        assert same_alarm_partition(t.data,source,true)
+    }
+}
