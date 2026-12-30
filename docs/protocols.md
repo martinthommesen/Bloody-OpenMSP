@@ -177,7 +177,7 @@ For an editable ticket, problem or change, read the full item without `fields` a
 
 Patches accept top-level merge fields or ordered [JSON Patch](../adapters/tmf/patch.blood) operations. Each operation sees earlier edits in the same array. A successful test-only patch preserves the revision. Testing, replacing or removing a missing field fails with 409 and discards the entire patch. Use `add` for a new field.
 
-Send `status` on a trouble ticket only to request a change. Repeating the current public status returns 409 and discards the entire patch. For example, a ticket waiting for its vendor displays `pending`. Echoing `pending` must preserve the vendor wait and the service clock. Omit `status` when editing another field. To check it without changing it, use a JSON Patch `test` operation.
+Send `status` on a trouble ticket only to request a change. A target that maps to the current public status returns 409 and discards the entire patch. For example, a ticket waiting for its vendor displays `pending`. Sending either `pending` or `WAITING_CUSTOMER` preserves the vendor wait and the service clock. Use `TransitionWorkItem` for a deliberate move between two local waits. Omit `status` when editing another field. To check it without changing it, use a JSON Patch `test` operation.
 
 Clear `description`, or a change's `changeType` or `riskLevel`, with a JSON Patch `remove` or a merge patch `null`. Subsequent reads omit the property. An explicit empty string stays present. Required properties cannot be removed. To reopen a resolved or closed ticket, include both `status` and `statusChangeReason` in the patch, for example `{"status":"acknowledged","statusChangeReason":"Link flapping"}`. The reason is public to readers of the ticket.
 
