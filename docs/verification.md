@@ -48,6 +48,8 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Private PostgreSQL exercise](verification/postgres-runner.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore. |
 | [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
+| [Stage a test copy](verification/stage-cli.md) | Run the command against a private cluster and verify its inputs. |
+| [Staging receipt](verification/record-stage.md) | Check the result after a retry or lost response and [confirm the scope count as the owner](verification/stage-owner.md). |
 | [Record commands](verification/record-commands.md) | Check which commands can start, the selected company and the write lock requirement. |
 | [Detail selections](verification/record-detail-index.md) | Check the counts and order of display keys, site grants and topology facts. |
 | [Ticket detail](verification/record-work-detail.md) | Compare visibility, support access and timer projection for ID and display key reads. |
@@ -74,6 +76,7 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
 | [Paired command measurements](verification/record-measure.md) | Time seven alarm, ticket and delivery requests in both orders and keep refusal evidence. |
 | [Independent company reads](verification/record-competition.md) | Compare four read transactions with their local results and check which company intervals overlapped. |
+| [Read session reuse](verification/record-read-cycles.md) | Check current authorization and cleared scopes on fresh and reused connections. |
 | [Membership query plans](verification/record-plan.md) | Inspect the work needed to return 25 members near the end of a large selection. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |

@@ -1,10 +1,10 @@
 # Compare alarms after restart and logical restore
 
-Run the [runner checks](../../.agents/skills/guide-setup/postgres_model.blood) from the checkout root with the [pinned compiler](../toolchain.md). These tests work without a database.
+Run the [runner checks](../../.agents/skills/guide-setup/postgres_model.blood), [serial read examples](../../.agents/skills/guide-setup/read_cycles.blood) and [timing models](../../.agents/skills/guide-setup/read_cycles_model.blood) from the checkout root with the [pinned compiler](../toolchain.md). These tests work without a database.
 
 ```sh
 cd .agents/skills
-blood test guide-setup/postgres_model.blood --engine native
+blood test guide-setup/postgres_model.blood guide-setup/read_cycles.blood guide-setup/read_cycles_model.blood --engine native
 cd ../..
 ```
 
@@ -40,15 +40,33 @@ After **each** native run the owner checks the private database for exactly one 
 
 Look for `PostgreSQL alarm comparison passed.` and equal positive execution and pass counts per run. All three runs must report zero failures, skips, refusals and cache hits.
 
+Leave both timing options unset for an ordinary comparison. To collect timings, set exactly one of `OPENMSP_TEST_MEASURE` or `OPENMSP_TEST_CYCLES` to `1`. An empty value, any other spelling or setting both options stops the runner before it creates either directory. Only the fresh native test receives the selected option and `--show-output`. The runner prints the validated report after the fresh run, both recovery checks and cleanup all succeed. It discards child diagnostics.
+
+## Compare fresh and reused reads
+
+Start from the checkout root with both timing options unset. This example uses separate installations under `/opt` and selects the PostgreSQL 17 libraries for the source. Adjust the paths to match your installations.
+
+```sh
+LD_LIBRARY_PATH="/opt/pgsql17/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+LIBRARY_PATH="/opt/pgsql17/lib${LIBRARY_PATH:+:$LIBRARY_PATH}" \
+OPENMSP_TEST_CYCLES=1 blood run .agents/skills/guide-setup/try_postgres.blood -- /opt/pgsql17/bin "$(id -un)" /opt/pgsql18/bin
+```
+
+The runner creates the empty source cluster and installs the schema before the live test loads its synthetic records. It times only the fresh PostgreSQL 17 fixture. Reopening the source and restoring into a new empty PostgreSQL 18 target check recovery. To time PostgreSQL 18, repeat in a shell with matching PostgreSQL 18 libraries and pass only the PostgreSQL 18 binary directory and your OS username.
+
+Require one `OPENMSP_READ_CYCLES=` line with a canonical JSON report. The [serial comparison](record-read-cycles.md) visits four slots in order. Each slot has one fresh and one reused read. Keep the eight calls in round 0 as warmup and compare the 24 pairs in rounds 1 through 6. The fresh read goes first in even rounds and the reused read goes first in odd rounds. All 56 calls must have status 200, `matched` true and a positive `elapsed_ns`. Require `unchanged` and `valid` true and `failure` equal to `None`.
+
+For each fresh call, add its positive `open_ns`, `elapsed_ns` and `close_ns`. For a reused call, only `elapsed_ns` advances. The per-call opening and closing times must both be zero. Account for the positive top-level opening and closing times of the shared connection once across the entire run. All intervals, including warmup, must sum to at most 18,446,744,073,709,551,614 nanoseconds because the first clock reading is positive. The sum excludes gaps. The line limit is 16,384 bytes including the prefix and excluding the line feed. A single serial run cannot establish throughput or behavior under contention.
+
 ## Collect paired and concurrent timings
 
-To measure the fresh fixture, set `OPENMSP_TEST_MEASURE=1` on the runner. Leave it unset for an ordinary comparison. Any other value fails before setup.
+To measure the fresh fixture with the paired and concurrent workloads, set `OPENMSP_TEST_MEASURE=1` on the runner.
 
 ```sh
 OPENMSP_TEST_MEASURE=1 blood run .agents/skills/guide-setup/try_postgres.blood -- /usr/lib/postgresql/17/bin "$(id -un)"
 ```
 
-Only the fresh native run receives the option and `--show-output`. The runner requires one passing test with both groups of readings. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line. Its JSON object contains `paired` followed by `competition`. The runner checks the exact encoding and discards child diagnostics.
+The runner requires one passing test with both groups of readings. It prints one `OPENMSP_MEASURE=` line. Its canonical JSON object contains `paired` followed by `competition`.
 
 - `paired` covers [seven workloads](record-measure.md) in seven warmup pairs and 42 measured pairs. Read `elapsed_us` in microseconds. The runner checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores.
 - `competition` covers four PostgreSQL reads in separate sessions. The report lists `AcmeFirst`, `WestFirst`, `AcmeSecond` and `AcmePage` in that order, regardless of completion order. The first three look up tickets. The last reads a page of alarms. Each read must commit with status 200 and match its complete reference reply. Both groups must report valid results and unchanged data.
@@ -57,7 +75,7 @@ Compare timings within each group. The [paired test](../../tests/postgres/measur
 
 The [concurrent test](../../tests/postgres/competition.blood) reports nanoseconds. Its `total_ns` includes opening four connections in sequence, running the batch and closing the connections. The batch must start after tick zero, so its total cannot exceed 18,446,744,073,709,551,614 nanoseconds. The required `open_ns` and `close_ns` measure those two connection phases once per batch. Both must be positive and leave time for the transactions.
 
-Each `offset_ns` measures time from the batch start until just before `BEGIN`. Each positive `elapsed_ns` covers the transaction through `COMMIT`. A read may start exactly at `open_ns` and finish exactly at `total_ns - close_ns`. A read that enters either connection phase invalidates the report. The runner recomputes `cross_company_overlap` and requires it to be true exactly when West and at least one Acme transaction shared positive time. One batch cannot establish fairness or throughput.
+Each `offset_ns` runs from the batch start to the client’s scope check. Each positive `elapsed_ns` starts with that check and includes `BEGIN`, checks for a read-only session with cleared scopes, the command and `COMMIT`. A read may start exactly at `open_ns` and finish exactly at `total_ns - close_ns`. A read that enters either connection phase invalidates the report. The runner recomputes `cross_company_overlap` and requires it to be true exactly when West and at least one Acme read shared positive time on the client clock. One batch cannot establish fairness or throughput.
 
 The collector accepts at most 13,722 bytes per report line including the prefix and excluding the line feed. The 98 microsecond readings can each use 17 digits and `total_ns` can use 20. The two connection phases together can use 39 digits, as can each of the four offset and duration pairs. Each sum must fit in the batch duration. The rest of the line takes 11,841 bytes with `cross_company_overlap` set to `false`.
 
@@ -73,11 +91,15 @@ An interruption can leave a postmaster running after the launcher exits. An unce
 
 ## What the model proves
 
+`PostgresTimingOptions` requires exhaustive `Proved` across 16 states and 128 generated edges. Each switch can be absent, exactly `1`, empty or `01`. The [model](../../.agents/skills/guide-setup/read_cycles_model.blood) changes one switch at a time. It checks the option parser and the child arguments and environment at every qualification stage for each allowed choice.
+
+`PostgresReadCycles` requires exhaustive `Proved` across 784 states and 11,760 generated edges. Each of 56 call positions can advance or select one of 14 cases. The [model](../../.agents/skills/guide-setup/read_cycles_model.blood) accepts the original fixture and the last possible clock tick. It rejects changes to the round, slot, mode, connection times, measured duration, result or count, including a one-tick overrun and unsigned overflow. The [wire examples](../../.agents/skills/guide-setup/read_cycles.blood) check exact encoding and reject extra fields, diagnostics and unsuccessful summaries. The runner cannot independently observe backend identity, reply contents, clock gaps or unchanged storage.
+
 `PostgresPairedDuration` requires exhaustive `Proved` across three states and nine generated edges. The [model](../../.agents/skills/guide-setup/postgres_model.blood) changes each of the 98 readings in turn, keeping the others at 12 microseconds. The paired validator must accept zero and the largest representable reading and reject one microsecond more.
 
 `PostgresCompetition` requires exhaustive `Proved` across 26 states and 676 generated edges. For each case the model exercises the combined report parser at four job positions with both overlap values and a fixed valid paired group. It accepts the largest representable batch total and rejects one nanosecond more. It checks a one-nanosecond transaction window, exact opening and closing boundaries, touching endpoints and the reported overlap. It rejects zero or excessive connection times, transactions outside the window, missing, extra, swapped, unmatched or unsuccessful jobs, zero durations and failed validity or unchanged-state checks. It cannot observe the live clock.
 
-`PostgresQualification` requires a nonempty exhaustive `Proved` result across 200 states and 1,000 generated edges. It exercises seven fresh stages, six reopened stages and seven restored stages with measurement on and off. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands. Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem.
+`PostgresQualification` requires a nonempty exhaustive `Proved` result across 300 states and 1,500 generated edges. It exercises seven fresh stages, six reopened stages and seven restored stages for an ordinary run and each timing choice. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands. Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem.
 
 `PostgresArchive` requires `Proved` across eight states and 64 generated edges. Each action supplies a file metadata report. The production check accepts only the populated private file with the original identity. It rejects an empty file, directory, wider permissions, another link, replacement file, changed device or missing identity. A simulated reservation also checks that an existing file survives a second attempt.
 

@@ -2,7 +2,7 @@ namespace openmsp.postgres
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
 priv enum Observation {
-    Begin, Commit, Rollback, Tuples, Serialization, Deadlock, LockUnavailable, Unique,
+    Begin, Commit, Rollback, Discard, Tuples, Serialization, Deadlock, LockUnavailable, Unique,
     CompletionUnknown, StatementUnknown, Malformed, Missing, EmptyTag, BadStatus, Timeout
 }
 
@@ -25,6 +25,7 @@ priv fn observed_reply(s: Attempt) -> Option<Error> {
         .Begin => (1,"BEGIN","")
         .Commit => (1,"COMMIT","")
         .Rollback => (1,"ROLLBACK","")
+        .Discard => (1,"DISCARD ALL","")
         .Tuples => (2,"","")
         .Serialization => (7,"","40001")
         .Deadlock => (7,"","40P01")
@@ -43,7 +44,7 @@ priv fn observed_reply(s: Attempt) -> Option<Error> {
 }
 
 priv fn expected_reply(s: Attempt) -> Option<Error> {
-    if s.op == .Commit {
+    if s.op is .Commit | .FinishRead {
         if s.wire != .Idle { return .Some(.Uncertain) }
         return match s.reply {
             .Commit => .None
@@ -55,9 +56,10 @@ priv fn expected_reply(s: Attempt) -> Option<Error> {
     if s.wire == .Idle {
         if s.op == .Identity && s.reply == .Tuples { return .None }
         if s.op == .Rollback && s.reply == .Rollback { return .None }
+        if s.op == .Discard && s.reply == .Discard { return .None }
     }
     if s.wire == .InTransaction {
-        if s.op == .Begin && s.reply == .Begin { return .None }
+        if (s.op is .Begin | .BeginRead) && s.reply == .Begin { return .None }
         if s.op == .Query && s.reply == .Tuples { return .None }
     }
     if s.wire == .InError && s.op == .Query && s.reply is .Serialization | .Deadlock | .LockUnavailable {
@@ -68,18 +70,31 @@ priv fn expected_reply(s: Attempt) -> Option<Error> {
 
 priv fn admission(s: Attempt) -> bool {
     let send = match s.wire {
-        .Idle => s.op is .Begin | .Identity
-        .InTransaction => s.op is .Query | .Commit | .Rollback
+        .Idle => s.op is .Begin | .BeginRead | .Identity | .Discard
+        .InTransaction => s.op is .Query | .Commit | .FinishRead | .Rollback
         .InError => s.op == .Rollback
         .Active | .Lost => false
     }
     if may_send(s.op,s.wire) != send { return false }
     let phase = s.phase
-    let accepted = (try reserve(mut phase,s.op)) is .Ok(_)
-    let allowed = (s.phase == .Fresh && s.op == .Begin) ||
-        (s.phase == .Open && s.op is .Query | .Commit)
-    let terminal = s.phase == .CommitSent || (allowed && s.op == .Commit)
-    accepted == allowed && phase == (if terminal { Phase.CommitSent } else { Phase.Rejected })
+    let result = try reserve(mut phase,s.op)
+    let allowed = match s.phase {
+        .Fresh => s.op is .Begin | .BeginRead
+        .Open => s.op is .Query | .Commit
+        .ReadOnly => s.op is .Query | .Commit | .FinishRead
+        .Rejected | .CommitSent => false
+    }
+    let terminal = s.phase == .CommitSent || (allowed && s.op is .Commit | .FinishRead)
+    if phase != (if terminal { Phase.CommitSent } else { Phase.Rejected }) { return false }
+    if !allowed { return result is .Err(.Failed) }
+    let next = match s.op {
+        .Begin => Phase.Open
+        .BeginRead => Phase.ReadOnly
+        .Query => s.phase
+        .Commit | .FinishRead => Phase.CommitSent
+        .Identity | .Discard | .Rollback => return false
+    }
+    result is .Ok(after) && after == next
 }
 
 impl verify.Named<Change> for Protocol {
@@ -115,11 +130,11 @@ test "model: PostgreSQL admits only legal requests and distinguishes confirmed a
     let spec = verify.spec<Protocol,Attempt,Change>(Protocol {})
     let run = spec.try_explore(.{ name:"PostgresProtocol",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 1500 && run.space.generated_edges() == 43500
+    assert run.space.states_len() == 3200 && run.space.generated_edges() == 108800
 }
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum IdentityCase { Match, WrongPeer, Trust, Login, Role, Database, ClientIp, ServerIp, Missing, Extra }
+priv enum IdentityCase { Match, WrongPeer, Trust, Login, Role, Database, ClientIp, ServerIp, Tenant, Directory, Missing, Extra }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct Startup {
@@ -132,7 +147,7 @@ priv struct Startup {
 priv enum StartupEdit { Client(i32), Server(i32), Report(IdentityCase) }
 
 priv fn identity_rows(k: IdentityCase) -> Vec<Vec<str>> {
-    let row: Vec<str> = ["peer:agent","openmsp","openmsp","qualification","true","true"]
+    let row: Vec<str> = ["peer:agent","openmsp","openmsp","qualification","true","true","",""]
     match k {
         .Match => {}
         .WrongPeer => row[0] = "peer:other"
@@ -142,6 +157,8 @@ priv fn identity_rows(k: IdentityCase) -> Vec<Vec<str>> {
         .Database => row[3] = "other"
         .ClientIp => row[4] = "false"
         .ServerIp => row[5] = "false"
+        .Tenant => row[6] = "retained"
+        .Directory => row[7] = " "
         .Missing => return []
         .Extra => return [row.clone(),move row]
     }
@@ -186,5 +203,5 @@ test "model: only the expected local peer and a qualifying version pair can pass
     let spec = verify.spec<StartupModel,Startup,StartupEdit>(StartupModel {})
     let run = spec.try_explore(.{name:"PostgresIdentity",deadlock:true})
     run.verdict.assert_proved()
-    assert run.space.states_len() == 250 && run.space.generated_edges() == 5000
+    assert run.space.states_len() == 300 && run.space.generated_edges() == 6600
 }

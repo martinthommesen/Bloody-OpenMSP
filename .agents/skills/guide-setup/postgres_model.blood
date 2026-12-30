@@ -36,15 +36,15 @@ test "readback compares source-relative totals and the complete owner identity" 
 
 test "only explicit measurement reaches the fresh native test" {
     provide { std.sys.Env.Test } {
-        assert requested_measurement() == .Some(false)
+        assert requested_measurement() == .Some(Timing.Off)
         for bad in ["","0","true","1 ","=1","01","1\n"] {
             std.sys.Env.Test.set("OPENMSP_TEST_MEASURE",bad)
             assert requested_measurement().is_none()
         }
         std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","1")
-        assert requested_measurement() == .Some(true)
+        assert requested_measurement() == .Some(Timing.Paired)
         let t = trial()
-        t.measure = true
+        t.measure = .Paired
         for phase in Phase.values() {
             for stage in Stage.values() {
                 if !needed(phase,stage) { continue }
@@ -386,7 +386,7 @@ test "readiness requires the owned postmaster, exact data and socket paths and n
 priv enum Response { Good, Failed, TimedOut, Missing, Wrong }
 
 @derive(Copy,Eq,Hash,Show)
-priv struct Attempt { priv phase: Phase, priv stage: Stage, priv answer: Response, priv measure: bool }
+priv struct Attempt { priv phase: Phase, priv stage: Stage, priv answer: Response, priv measure: Timing }
 
 priv fn expected_stages(phase: Phase) -> Vec<Stage> {
     match phase {
@@ -396,7 +396,7 @@ priv fn expected_stages(phase: Phase) -> Vec<Stage> {
     }
 }
 
-priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>): std.sys.Process needs { std.sys.Process } {
+priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,live: Option<str>): std.sys.Process needs { std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let i = calls.fetch_add(1,.Relaxed)
         let stage = expected_stages(s.phase).get(i) ?? fail std.sys.io(.Invalid,cmd.program)
@@ -404,15 +404,18 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>): std.sys.Process
         let env = cmd.env ?? fail std.sys.io(.Invalid,cmd.program)
         let root = if s.phase == .Restored { "/tmp/new" } else { "/tmp/test" }
         let target_tools = s.phase == .Restored || stage == .Dump
-        let measuring = s.measure && s.phase == .Fresh && stage == .Live
+        let measuring = s.measure != .Off && s.phase == .Fresh && stage == .Live
         let libs = if target_tools { "/target/lib:/build/lib" } else { "/build/lib" }
         assert cmd.timeout_ns > 0
         assert env.contains("LD_LIBRARY_PATH=$libs")
         assert env.contains("BLOOD_CACHE_DIR=/private/build") == (stage == .Live)
         assert env.contains("BLOOD_PKG_CACHE=/private/packages") == (stage == .Live)
-        assert env.contains("OPENMSP_TEST_MEASURE=1") == measuring
+        assert env.contains("OPENMSP_TEST_MEASURE=1") == (measuring && s.measure == .Paired)
+        assert env.contains("OPENMSP_TEST_CYCLES=1") == (measuring && s.measure == .Cycles)
         for item in env {
             assert !item.starts_with("OPENMSP_SECRET=") && !item.starts_with("PG")
+            if item.starts_with("OPENMSP_TEST_MEASURE=") { assert item == "OPENMSP_TEST_MEASURE=1" }
+            if item.starts_with("OPENMSP_TEST_CYCLES=") { assert item == "OPENMSP_TEST_CYCLES=1" }
             if item.starts_with("OPENMSP_TEST_RECOVERY=") {
                 assert stage == .Live && s.phase != .Fresh && item == "OPENMSP_TEST_RECOVERY=reopen"
             }
@@ -463,11 +466,13 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>): std.sys.Process
             .Dump | .Restore => ""
             .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT"
             .Client => "peer:qa-user"
+            .Live if measuring && s.measure == .Cycles => cycle_output(cycle_fixture())
             .Live if measuring => measured_fixture()
-            .Live if s.measure => SUCCESS.replace("=2","=1")
+            .Live if s.measure != .Off => SUCCESS.replace("=2","=1")
             .Live => SUCCESS
             .Records => "$root/data|peer:qa-user|qa-user|qualification|23|5|50"
         }
+        if stage == .Live && live is .Some(reply) { good = reply.clone() }
         let stdout = match answer {
             .Missing => ""
             .Wrong if stage == .Grants => good.replace(",records.sealed.UPDATE","")
@@ -482,18 +487,23 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>): std.sys.Process
 }
 
 priv fn observed(s: Attempt,calls: std.sync.Atomic<u64>) -> bool needs { std.sys.Process, std.sys.Env } {
-    let tests = if s.measure { 1u64 } else { 2u64 }
+    let tests = if s.measure != .Off { 1u64 } else { 2u64 }
     let expected_counts = Counts { tests,records:23,replies:5,members:50 }
     let baseline: Option<Counts> = if s.phase == .Fresh { .None } else { .Some(expected_counts) }
-    let progress = Progress { baseline }
+    let retained = s.measure != .Off && s.phase != .Fresh
+    let progress = Progress { baseline,report:if retained { "fresh" } else { "" } }
     let t = trial()
     t.measure = s.measure
-    let result: Result<u64,Stage> = provide { FakePostgres(s,calls) } { try qualification(t,s.phase,mut progress) }
+    let result: Result<u64,Stage> = provide { FakePostgres(s,calls,.None) } { try qualification(t,s.phase,mut progress) }
     if s.phase == .Fresh && s.answer != .Good {
         if progress.baseline.is_some() { return false }
     } else if progress.baseline != .Some(expected_counts) { return false }
-    let reported = s.measure && s.phase == .Fresh && s.answer == .Good
-    if reported == progress.report.is_empty() { return false }
+    if retained {
+        if progress.report != "fresh" { return false }
+    } else {
+        let reported = s.measure != .Off && s.phase == .Fresh && s.answer == .Good
+        if reported == progress.report.is_empty() { return false }
+    }
     let expected = 0u64
     for stage in expected_stages(s.phase) {
         expected += 1
@@ -526,7 +536,7 @@ impl verify.Model<Attempt,Response> for Qualification {
     fn init(_m: Self,mut out: Vec<Attempt>) {
         for phase in Phase.values() {
             for stage in expected_stages(phase) {
-                for measure in [false,true] { out.push(Attempt {phase,stage,answer:.Good,measure}) }
+                for measure in Timing.values() { out.push(Attempt {phase,stage,answer:.Good,measure}) }
             }
         }
     }
@@ -550,6 +560,8 @@ test "model: fresh, reopened and restored comparisons require all stages and con
         std.sys.Env.Test.set("PGSERVICE","ignored")
         std.sys.Env.Test.set("OPENMSP_SECRET","unrelated")
         std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","ambient")
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","ambient")
+        std.sys.Env.Test.set("OPENMSP_TEST_CYCLES","ambient")
         std.sys.Env.Test.set("HOME","/build")
         std.sys.Env.Test.set("PATH","/build/bin")
         std.sys.Env.Test.set("LD_LIBRARY_PATH","/build/lib")
@@ -559,7 +571,7 @@ test "model: fresh, reopened and restored comparisons require all stages and con
         for phase in Phase.values() {
             for stage in expected_stages(phase) {
                 for answer in Response.values() {
-                    for measure in [false,true] {
+                    for measure in Timing.values() {
                         let s = Attempt {phase,stage,answer,measure}
                         let calls = std.sync.Atomic.new(0u64)
                         defer { let _ = std.sync.Atomic.into_inner(move calls) }
@@ -572,7 +584,7 @@ test "model: fresh, reopened and restored comparisons require all stages and con
     let spec = verify.spec<Qualification,Attempt,Response>(Qualification {passed})
     let run = spec.try_explore(.{name:"PostgresQualification",deadlock:true})
     run.verdict.assert_proved()
-    assert run.space.states_len() == 200 && run.space.generated_edges() == 1000
+    assert run.space.states_len() == 300 && run.space.generated_edges() == 1500
 }
 
 priv layer FreshCluster: std.sys.Process needs { std.sys.Process } {

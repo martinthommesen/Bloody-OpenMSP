@@ -12,19 +12,26 @@ priv struct Cluster {
     priv lib: str
 }
 
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Timing { Off, Paired, Cycles }
+
 priv struct Trial {
     priv source: Cluster
     priv target: Cluster
     priv user: str
     priv compiler: str
     priv schema: str
-    priv measure: bool = false
+    priv measure: Timing = .Off
 }
 
-priv fn requested_measurement() -> Option<bool> needs { std.sys.Env } {
-    let raw = std.sys.Env.var_bytes("OPENMSP_TEST_MEASURE") ?? return .Some(false)
-    if !std.bytes.eq(raw.view_of(),['1']) { return .None }
-    .Some(true)
+priv fn requested_measurement() -> Option<Timing> needs { std.sys.Env } {
+    let selected = Timing.Off
+    for (name,mode) in [("OPENMSP_TEST_MEASURE",Timing.Paired),("OPENMSP_TEST_CYCLES",Timing.Cycles)] {
+        let raw = std.sys.Env.var_bytes(name) ?? continue
+        if selected != .Off || !std.bytes.eq(raw.view_of(),['1']) { return .None }
+        selected = mode
+    }
+    .Some(selected)
 }
 
 priv fn valid_user(user: str) -> bool {
@@ -274,9 +281,13 @@ priv fn native_check(t: Trial,phase: Phase) -> std.sys.Command needs { std.sys.E
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
         "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
     if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
-    if phase == .Fresh && t.measure {
-        env.push("OPENMSP_TEST_MEASURE=1")
-        cmd.args.push("--show-output")
+    if phase == .Fresh {
+        match t.measure {
+            .Off => {}
+            .Paired => env.push("OPENMSP_TEST_MEASURE=1")
+            .Cycles => env.push("OPENMSP_TEST_CYCLES=1")
+        }
+        if t.measure != .Off { cmd.args.push("--show-output") }
     }
     for name in ["LD_LIBRARY_PATH","LIBRARY_PATH"] {
         if library_path(c,name) is .Some(path) { env.push("$name=$path") }
@@ -409,19 +420,83 @@ priv fn valid_competition(batch: RecordCompetition) -> bool {
     overlap == batch.cross_company_overlap
 }
 
-priv fn measurement(raw: str) -> Option<str> {
+@derive(Copy,Eq,std.Json)
+priv enum CycleFailure { None, Schedule, Clock, Open, Command, Close, Reply, Backend, Store }
+
+@derive(Copy,std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CycleReading {
+    priv round: u64
+    priv slot: u64
+    priv reuse: bool
+    priv open_ns: u64
+    priv elapsed_ns: u64
+    priv close_ns: u64
+    priv status: u64
+    priv matched: bool
+}
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields:true)
+priv struct CycleReport {
+    priv open_ns: u64
+    priv close_ns: u64
+    priv calls: Vec<CycleReading>
+    priv unchanged: bool
+    priv failure: CycleFailure
+    priv valid: bool
+}
+
+priv fn charge_ns(mut remaining: u64,amount: u64) -> bool {
+    if amount == 0 || amount > remaining { return false }
+    remaining -= amount
+    true
+}
+
+priv fn valid_cycles(report: CycleReport) -> bool {
+    if !report.valid || !report.unchanged || report.failure != .None || report.calls.len() != 56 { return false }
+    // All intervals are serial and the shared connection starts after tick zero.
+    let remaining = std.u64.MAX-1
+    if !charge_ns(mut remaining,report.open_ns) || !charge_ns(mut remaining,report.close_ns) { return false }
+    for i in 0..report.calls.len() {
+        let call = report.calls[i]
+        let round = i/8
+        if call.round != round || call.slot != (i/2)%4+1 || call.reuse != ((i+round)%2 == 1) ||
+            call.status != 200 || !call.matched || !charge_ns(mut remaining,call.elapsed_ns) { return false }
+        if call.reuse {
+            if call.open_ns != 0 || call.close_ns != 0 { return false }
+        } else if !charge_ns(mut remaining,call.open_ns) || !charge_ns(mut remaining,call.close_ns) { return false }
+    }
+    true
+}
+
+priv fn measurement(raw: str,mode: Timing = .Paired) -> Option<str> {
     let lines = raw.trim().split("\n")
     if lines.len() != 6 || lines[0] != "query-v2 test scope=reaching" || !lines[1].ends_with(" (depth 0, Direct) native") ||
         lines[2] != "  pass cases=1" || !lines[4].is_empty() || passed_tests(lines[5]) != .Some(1u64) { return .None }
-    // The 98 microsecond readings use at most 17 digits each and the batch total uses up to 20.
-    // Opening plus closing and each offset plus duration fit within that total (39 digits per pair).
-    if lines[3].len() > 13722 { return .None }
-    let json = lines[3].strip_prefix("OPENMSP_MEASURE=") ?? return .None
-    let report = std.json.decode<MeasurementReport>(json) ?? return .None
-    if !valid_pairs(report.paired) || !valid_competition(report.competition) { return .None }
-    let canonical = std.json.encode(report)
-    if canonical != json { return .None }
-    .Some("OPENMSP_MEASURE=$canonical")
+    if lines[1].contains("OPENMSP_MEASURE=") || lines[1].contains("OPENMSP_READ_CYCLES=") { return .None }
+    let line = lines[3]
+    let canonical = match mode {
+        .Off => return .None
+        .Paired => {
+            // The 98 readings use at most 17 digits each and the batch total uses up to 20.
+            // Opening plus closing and each offset plus duration fit within that total (39 digits per pair).
+            if line.len() > 13722 { return .None }
+            let json = line.strip_prefix("OPENMSP_MEASURE=") ?? return .None
+            let report = std.json.decode<MeasurementReport>(json) ?? return .None
+            if !valid_pairs(report.paired) || !valid_competition(report.competition) { return .None }
+            "OPENMSP_MEASURE=${std.json.encode(report)}"
+        }
+        .Cycles => {
+            if line.len() > 16384 { return .None }
+            let json = line.strip_prefix("OPENMSP_READ_CYCLES=") ?? return .None
+            let report = std.json.decode<CycleReport>(json) ?? return .None
+            if !valid_cycles(report) { return .None }
+            "OPENMSP_READ_CYCLES=${std.json.encode(report)}"
+        }
+    }
+    if canonical != line { return .None }
+    .Some(canonical)
 }
 
 @derive(Copy,Eq)
@@ -459,8 +534,8 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress) -> u64
             .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT"
             .Client => "peer:${t.user}"
             .Live => {
-                if phase == .Fresh && t.measure {
-                    report = measurement(raw) ?? fail stage
+                if phase == .Fresh && t.measure != .Off {
+                    report = measurement(raw,t.measure) ?? fail stage
                     count = 1
                 } else {
                     count = passed_tests(raw) ?? fail stage
@@ -617,11 +692,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("From the checkout root run blood run .agents/skills/guide-setup/try_postgres.blood -- ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN]")
         return 2
     }
-    let bin = std.sys.Fs.resolve(args[0]) ?? return 2
     let measure = requested_measurement() ?? {
-        std.sys.Stdio.eprintln("Set OPENMSP_TEST_MEASURE to 1 or leave it unset.")
+        std.sys.Stdio.eprintln("Set only one of OPENMSP_TEST_MEASURE or OPENMSP_TEST_CYCLES to 1, or leave both unset.")
         return 2
     }
+    let bin = std.sys.Fs.resolve(args[0]) ?? return 2
     let target = if args.len() == 3 { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
     let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
     let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
@@ -653,7 +728,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if !source_closed || !target_closed { return 1 }
     let count = result ?? return 1
     if count == 0 { return 1 }
-    if t.measure {
+    if t.measure != .Off {
         if progress.report.is_empty() { return 1 }
         std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
     }
