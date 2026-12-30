@@ -169,6 +169,71 @@ priv fn refuse_incomplete_fixture(stores: AlarmSessions,expected: str)
     assert refused
 }
 
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum AlarmControl { Read, Assertion, Command }
+
+priv struct AlarmControlPlan {
+    priv marker: str
+    priv extended_reads: bool
+}
+
+// The durable entry has no group. A temporary selection there would run
+// the wrong trial against the same fresh target.
+priv fn alarm_control_plan(mode: RecordTrialMode,group: Option<AlarmControl>) -> Option<AlarmControlPlan> fails { Fault } {
+    if !(mode is .Controls | .TimingControls) { return .None }
+    let label = match group {
+        .None => fail invalid("Run the temporary alarm comparisons separately before the live trial.")
+        .Some(.Read) => "read"
+        .Some(.Assertion) => "assertion"
+        .Some(.Command) => "command"
+    }
+    let kind = if mode == .Controls { "alarm" } else { "timing" }
+    .Some(AlarmControlPlan {
+        marker:"PostgreSQL $kind $label controls verified.",
+        extended_reads:mode == .Controls && group is .Some(.Read)
+    })
+}
+
+priv fn live_alarm_profile() -> Option<RecordTrial> needs { std.sys.Env } fails { Fault } {
+    let trial = record_test_profile(.Alarms)?
+    if trial is .Some(profile) { let _ = alarm_control_plan(profile.mode,.None)? }
+    move trial
+}
+
+priv fn selected_alarm_controls(group: AlarmControl) -> Option<(RecordTrial,AlarmControlPlan)>
+    needs { std.sys.Env } fails { Fault } {
+    let profile = record_test_profile(.Alarms)? ?? return .None
+    let plan = alarm_control_plan(profile.mode,.Some(group))? ?? return .None
+    .Some((move profile,move plan))
+}
+
+priv fn alarm_controls(group: AlarmControl) -> Option<(RecordTrial,AlarmControlPlan)>
+    needs { std.sys.Env,std.test.Asserts } fails { Fault } {
+    provide { std.sys.Env.Test } {
+        assert selected_alarm_controls(group)?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/controls")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        assert selected_alarm_controls(group)?.is_none()
+        for value in ["controls","timing-controls"] {
+            std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY",value)
+            assert selected_alarm_controls(group)?.is_some()
+            std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","1")
+            assert (try selected_alarm_controls(group)) is .Err(e) && e.status == 400
+            std.sys.Env.Test.unset("OPENMSP_TEST_MEASURE")
+        }
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        assert selected_alarm_controls(group)?.is_none()
+    }
+    selected_alarm_controls(group)?
+}
+
+priv fn start_alarm_controls() -> std.r#test.TempDir needs { std.sys.Env,std.sys.Fs } fails { Fault,std.sys.IoError } {
+    if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+        fail invalid("Use an unprivileged Linux x86-64 account for alarm controls.")
+    }
+    std.r#test.TempDir.with_prefix("alarm-comparison")?
+}
+
 test "alarm qualification compares the private record store with a fresh v25 fixture" {
     provide { std.sys.Env.Test } {
         assert record_test_profile(.Alarms)?.is_none()
@@ -209,145 +274,118 @@ test "alarm qualification compares the private record store with a fresh v25 fix
         assert (try record_test_profile(.Alarms)) is .Err(e) && e.status == 400
         std.sys.Env.Test.unset("OPENMSP_TEST_CYCLES")
         assert record_test_profile(.Alarms)? is .Some(p) && p.mode == .Initial
+        for value in ["controls","timing-controls"] {
+            std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY",value)
+            assert record_test_profile(.Alarms)?.is_some()
+            assert (try live_alarm_profile()) is .Err(e) && e.status == 400
+        }
     }
     provide { std.sys.Host } {
-        let trial = record_test_profile(.Alarms)?
+        let trial = live_alarm_profile()?
         let dir = std.r#test.TempDir.with_prefix("alarm-comparison")?
         defer dir.close_quiet()
         provide { std.sim.SimClockStore,std.sim.SimClock } {
             std.sim.ClockCtrl.set_wall_base(1800000000000000000)
-            if trial is .Some(profile) && (profile.mode is .Controls | .TimingControls) {
+            let s = transport_fixture(dir.join("baseline.db")?)?
+            let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
+            let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"north","display_name":"North"}"#)?)?
+            let input = disk_issue("sid:array","disk-a")
+            input.set("probable_cause",std.text.repeat("A",13000))
+            let first = test_owner(s,.IngestAlarm,input)?.child("alarm")
+            let other = test_owner(s,.IngestAlarm,disk_issue("sid:remote","remote"))?.child("alarm")
+            let last = test_owner(s,.IngestAlarm,disk_issue("sid:array","disk-b"))?.child("alarm")
+            let work = first.require("work_item_id")?
+            assert last.require("work_item_id")? == work && other.require("work_item_id")? != work
+            let _ = test_owner(s,.RegisterHubSubscription,alarm_subscription())?
+            let responder = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
+            let imported = alarm_ack(first.require("id")?,1,false)
+            imported.set("tenant_id","acme")
+            imported.set("idempotency_key","before-cutover")
+            let prior = run_command(s.path,s.secret,responder,.AcknowledgeAlarm,imported)?
+            assert prior.child("alarm").ordered() == first.ordered() && !prior.has("audit_seal")
+            setup_record_shift(s)?
+            let checkpoint = check_alarm_source(s)?
+            if trial is .Some(pair) && pair.mode == .Overlap {
                 if std.os.target() is .Linux {
                     if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
-                        fail invalid("Use an unprivileged Linux x86-64 account for alarm controls.")
+                        fail invalid("Use an unprivileged Linux x86-64 account for overlapping writes.")
                     }
                     provide { openmsp.postgres.Pg } {
-                        compare_financial_source(profile.config,dir.join("finance-control.db")?)?
-                        compare_service_source(profile.config,dir.join("services.db")?)?
-                        compare_record_asset_detail(profile.config,dir.join("asset-detail.db")?)?
-                        compare_record_asset_page(profile.config,dir.join("asset-page.db")?)?
-                        compare_record_node_detail(profile.config,dir.join("node-detail.db")?)?
-                        if profile.mode == .Controls {
-                            compare_record_alert_states(profile.config,dir.join("alert-states.db")?)?
-                            compare_record_settings(profile.config,dir.join("settings.db")?)?
-                            compare_retained_inventory(profile.config,dir.join("retained-inventory.db")?)?
-                            compare_record_review_details(profile.config,dir.join("review-details.db")?)?
-                            compare_record_company_lists(profile.config,dir.join("company-lists.db")?)?
-                        }
-                        compare_record_assertions(profile.config,dir.join("assertions.db")?)?
-                        compare_mixed_hubs(profile.config,dir.join("mixed-hubs.db")?)?
-                        compare_assertion_pairs(profile.config,dir.join("assertion-pairs.db")?)?
-                        compare_record_inventory_detail(profile.config,dir.join("inventory-detail.db")?)?
-                        compare_record_work_calendar(profile.config,dir.join("work-calendar.db")?)?
-                        compare_subject_note(profile.config,dir.join("subject-note.db")?)?
-                        compare_reply_capacity(profile.config,dir.join("reply-bounds.db")?)?
-                        compare_record_zone_failure(profile.config,dir.join("zone-control.db")?)?
+                        let stores = AlarmSessions { local:s,config:pair.config.clone() }
+                        exercise_write_overlap(stores,checkpoint,imported)?
                     }
-                    let kind = if profile.mode == .Controls { "alarm" } else { "timing" }
-                    assert output("PostgreSQL $kind controls verified.") == 0
-                } else { fail invalid("The live alarm fixture requires Linux.") }
-            } else {
-                let s = transport_fixture(dir.join("baseline.db")?)?
-                let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"west","display_name":"West"}"#)?)?
-                let _ = test_owner(s,.CreateTenant,parse(r#"{"slug":"north","display_name":"North"}"#)?)?
-                let input = disk_issue("sid:array","disk-a")
-                input.set("probable_cause",std.text.repeat("A",13000))
-                let first = test_owner(s,.IngestAlarm,input)?.child("alarm")
-                let other = test_owner(s,.IngestAlarm,disk_issue("sid:remote","remote"))?.child("alarm")
-                let last = test_owner(s,.IngestAlarm,disk_issue("sid:array","disk-b"))?.child("alarm")
-                let work = first.require("work_item_id")?
-                assert last.require("work_item_id")? == work && other.require("work_item_id")? != work
-                let _ = test_owner(s,.RegisterHubSubscription,alarm_subscription())?
-                let responder = Principal { tenant:"acme",role:.Operator,actor:"night-watch" }
-                let imported = alarm_ack(first.require("id")?,1,false)
-                imported.set("tenant_id","acme")
-                imported.set("idempotency_key","before-cutover")
-                let prior = run_command(s.path,s.secret,responder,.AcknowledgeAlarm,imported)?
-                assert prior.child("alarm").ordered() == first.ordered() && !prior.has("audit_seal")
-                setup_record_shift(s)?
-                let checkpoint = check_alarm_source(s)?
-                if trial is .Some(pair) && pair.mode == .Overlap {
-                    if std.os.target() is .Linux {
-                        if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
-                            fail invalid("Use an unprivileged Linux x86-64 account for overlapping writes.")
-                        }
-                        provide { openmsp.postgres.Pg } {
-                            let stores = AlarmSessions { local:s,config:pair.config.clone() }
-                            exercise_write_overlap(stores,checkpoint,imported)?
-                        }
-                        assert output("PostgreSQL overlapping writes verified.") == 0
-                    } else { fail invalid("Overlapping writes require Linux.") }
-                } else if trial is .Some(profile) {
-                    if std.os.target() is .Linux {
-                        provide { openmsp.postgres.Pg } {
-                            let stores = AlarmSessions { local:s,config:profile.config.clone() }
-                            let first_claim = if profile.mode != .Reopen {
-                                for stop in [TransferStop.BeforeWest,TransferStop.InvalidEnd] {
-                                    partial_transfer_trial(stores,checkpoint,responder,imported,stop)?
-                                }
-                                refuse_incomplete_fixture(stores,checkpoint)?
-                                let initial = stage_records(stores.config,stores.local.path,stores.local.secret,checkpoint)?
-                                // North adds a fourth scope despite having no source partition.
-                                assert !initial.reconciled && initial.snapshot_id == checkpoint && initial.verified_scopes == 4
-                                verify_record_scope(stores,checkpoint)?
-                                refuse_invalid_progress(stores,checkpoint)?
-                                compare_alarm_readback(stores,checkpoint,true)?
-                                compare_record_work_detail(stores,work)?
-                                compare_record_published_detail(stores,work)?
-                                // A resource mentioned by an alarm need not exist in inventory.
-                                rejected_alarm(stores,responder,.GetNode,field("sid_uri","sid:array"),404)?
-                                if profile.mode == .Cycles {
-                                    compare_read_renewal(profile.config)?
-                                    refuse_read_renewal(profile.config,false)?
-                                    refuse_read_renewal(profile.config,true)?
-                                    compare_record_cycles(stores)?
-                                }
-                                if profile.mode == .Measure {
-                                    let paired = measure_record_commands(stores,responder,imported,prior)?
-                                    if !paired.valid {
-                                        assert output("OPENMSP_PAIRED_FAILURE=${std.json.encode(paired)}") == 0
-                                    }
-                                    assert paired.valid
-                                    let outcome = try {
-                                        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
-                                            CompetitionOutcome.Completed(compare_record_competition(stores)?)
-                                        }
-                                    } catch {
-                                        Fault { status,code,message } => CompetitionOutcome.Interrupted(Fault { status,code,message })
-                                        openmsp.postgres.Error.Failed => CompetitionOutcome.Database(.Failed)
-                                        openmsp.postgres.Error.Conflict => CompetitionOutcome.Database(.Conflict)
-                                        openmsp.postgres.Error.Uncertain => CompetitionOutcome.Database(.Uncertain)
-                                    }
-                                    report_measured_competition(move paired,move outcome)?
-                                }
-                                refuse_surplus_member(stores)?
-                                retry_transfer(stores,checkpoint,.Reconcile)?
-                                verify_tenant_progress(stores,responder,imported)?
-                                std.sim.ClockCtrl.advance(2000000000)
-                                // Commit a key without a journal entry. The source
-                                // is still the exact frozen copy at this point.
-                                let idle = imported.clone()
-                                idle.set("idempotency_key","stay-open")
-                                let stored = run_record_command(stores.config,stores.local.secret,responder,.AcknowledgeAlarm,idle)?
-                                assert !stored.has("audit_seal")
-                                retry_transfer(stores,checkpoint,.AdvancedTarget)?
-                                verify_record_shift(stores,imported)?
-                                compare_alarm_sessions(stores,responder,imported,prior)?
-                                commit_alarm_lease(stores)?
-                            } else {
-                                std.sim.ClockCtrl.advance(2000000000)
-                                verify_reopened_note(stores)?
-                                verify_reopened_alarms(stores,responder,imported,prior)?
+                    assert output("PostgreSQL overlapping writes verified.") == 0
+                } else { fail invalid("Overlapping writes require Linux.") }
+            } else if trial is .Some(profile) {
+                if std.os.target() is .Linux {
+                    provide { openmsp.postgres.Pg } {
+                        let stores = AlarmSessions { local:s,config:profile.config.clone() }
+                        let first_claim = if profile.mode != .Reopen {
+                            for stop in [TransferStop.BeforeWest,TransferStop.InvalidEnd] {
+                                partial_transfer_trial(stores,checkpoint,responder,imported,stop)?
                             }
-                            check_empty_company(stores)?
-                            let updated = inspect_store(stores.local.path,stores.local.secret,"")?
-                            assert updated.snapshot_id != checkpoint
-                            compare_alarm_readback(stores,updated.snapshot_id)?
-                            retry_transfer(stores,updated.snapshot_id,.DifferentSource)?
-                            verify_record_deliveries(stores,first_claim)?
+                            refuse_incomplete_fixture(stores,checkpoint)?
+                            let initial = stage_records(stores.config,stores.local.path,stores.local.secret,checkpoint)?
+                            // North adds a fourth scope despite having no source partition.
+                            assert !initial.reconciled && initial.snapshot_id == checkpoint && initial.verified_scopes == 4
+                            verify_record_scope(stores,checkpoint)?
+                            refuse_invalid_progress(stores,checkpoint)?
+                            compare_alarm_readback(stores,checkpoint,true)?
+                            compare_record_work_detail(stores,work)?
+                            compare_record_published_detail(stores,work)?
+                            // A resource mentioned by an alarm need not exist in inventory.
+                            rejected_alarm(stores,responder,.GetNode,field("sid_uri","sid:array"),404)?
+                            if profile.mode == .Cycles {
+                                compare_read_renewal(profile.config)?
+                                refuse_read_renewal(profile.config,false)?
+                                refuse_read_renewal(profile.config,true)?
+                                compare_record_cycles(stores)?
+                            }
+                            if profile.mode == .Measure {
+                                let paired = measure_record_commands(stores,responder,imported,prior)?
+                                if !paired.valid {
+                                    assert output("OPENMSP_PAIRED_FAILURE=${std.json.encode(paired)}") == 0
+                                }
+                                assert paired.valid
+                                let outcome = try {
+                                    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                                        CompetitionOutcome.Completed(compare_record_competition(stores)?)
+                                    }
+                                } catch {
+                                    Fault { status,code,message } => CompetitionOutcome.Interrupted(Fault { status,code,message })
+                                    openmsp.postgres.Error.Failed => CompetitionOutcome.Database(.Failed)
+                                    openmsp.postgres.Error.Conflict => CompetitionOutcome.Database(.Conflict)
+                                    openmsp.postgres.Error.Uncertain => CompetitionOutcome.Database(.Uncertain)
+                                }
+                                report_measured_competition(move paired,move outcome)?
+                            }
+                            refuse_surplus_member(stores)?
+                            retry_transfer(stores,checkpoint,.Reconcile)?
+                            verify_tenant_progress(stores,responder,imported)?
+                            std.sim.ClockCtrl.advance(2000000000)
+                            // Commit a key without a journal entry. The source
+                            // is still the exact frozen copy at this point.
+                            let idle = imported.clone()
+                            idle.set("idempotency_key","stay-open")
+                            let stored = run_record_command(stores.config,stores.local.secret,responder,.AcknowledgeAlarm,idle)?
+                            assert !stored.has("audit_seal")
+                            retry_transfer(stores,checkpoint,.AdvancedTarget)?
+                            verify_record_shift(stores,imported)?
+                            compare_alarm_sessions(stores,responder,imported,prior)?
+                            commit_alarm_lease(stores)?
+                        } else {
+                            std.sim.ClockCtrl.advance(2000000000)
+                            verify_reopened_note(stores)?
+                            verify_reopened_alarms(stores,responder,imported,prior)?
                         }
-                    } else { fail invalid("The live alarm fixture requires Linux.") }
-                }
+                        check_empty_company(stores)?
+                        let updated = inspect_store(stores.local.path,stores.local.secret,"")?
+                        assert updated.snapshot_id != checkpoint
+                        compare_alarm_readback(stores,updated.snapshot_id)?
+                        retry_transfer(stores,updated.snapshot_id,.DifferentSource)?
+                        verify_record_deliveries(stores,first_claim)?
+                    }
+                } else { fail invalid("The live alarm fixture requires Linux.") }
             }
         }
     }
