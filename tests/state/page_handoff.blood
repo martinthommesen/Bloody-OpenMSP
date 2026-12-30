@@ -1,0 +1,120 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct PageHandoffModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum PageHistory { Initial, Escalated, Acknowledged, ResolvedAfterAck, ResolvedDirectly, Exhausted }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct PageHandoffCase {
+    priv history: PageHistory = .Initial
+    priv alarm: bool = false
+    priv client: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum PageHandoffStep { Visit(PageHistory), SwitchSource, SwitchReader }
+
+priv fn prepare_page_handoff(server: Server,s: PageHandoffCase)
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault } {
+    let policy = parse(r#"{"name":"Cooling","steps":[{"target_kind":"subject","target_id":"first"},{"target_kind":"subject","target_id":"backup","delay_seconds":10}],"final_step_timeout_seconds":20}"#)?
+    policy.set("team_id",plan_team(server)?)
+    let id = test_owner(server,.UpsertEscalationPolicy,policy)?.child("policy").require("id")?
+    let request = field("escalation_policy_id",id)
+    request.set("summary","Check cooling")
+    if s.alarm {
+        let alarm = test_owner(server,.IngestAlarm,panel_alarm("cooler"))?.child("alarm")
+        request.set("alarm_id",alarm.require("id")?)
+    } else {
+        let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Cooling failed","visibility":"TENANT_INTERNAL"}"#)?
+        let _ = test_owner(server,.CreateWorkItem,ticket)?
+        request.set("work_item_id","INC-1")
+    }
+    let page = test_owner(server,.TriggerIncidentPage,request)?.child("page")
+    if s.history == .Initial { return }
+    std.sim.ClockCtrl.advance(10000000000)
+    let _ = test_owner(server,.Tick,Doc {})?
+    let response = field("page_id",page.require("id")?)
+    response.number("expected_version",2)
+    if s.history is .Acknowledged | .ResolvedAfterAck {
+        let actor = Principal { actor:"lee&kim",tenant:"acme",role:.Operator }
+        response.set("note","Private handoff note")
+        let _ = run_command(server.path,server.secret,actor,.AcknowledgeIncidentPage,response)?
+        response.number("expected_version",3)
+    }
+    std.sim.ClockCtrl.advance(if s.history == .Exhausted { 20000000000 } else { 1000000000 })
+    if s.history is .ResolvedDirectly | .ResolvedAfterAck {
+        response.toggle("resolve",true)
+        let _ = test_owner(server,.AcknowledgeIncidentPage,response)?
+    } else if s.history == .Exhausted {
+        let _ = test_owner(server,.Tick,Doc {})?
+    }
+}
+
+priv fn check_page_handoff(s: PageHandoffCase) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sim.ClockCtrl } fails { Fault,std.Malformed,std.sys.IoError } {
+    let server = planning_fixture()?
+    prepare_page_handoff(server,s)?
+    provide { Web(server.clone()) } {
+        let cookie = plan_login(if s.client { "client-login" } else { "operator-login" })?
+        let before = std.sys.Fs.read(server.path)?
+        let reply = visit(PLAN_DESK,cookie)
+        let body = reply.body_text()?
+        if reply.status != 200 || before != std.sys.Fs.read(server.path)? || body.contains("Private handoff note") { return false }
+        if s.client && s.alarm {
+            return body.contains("No incident pages.") && !body.contains("Check cooling") &&
+                !body.contains("Page target") && !body.contains("Acknowledged by") && !body.contains("lee&amp;kim")
+        }
+        let status = match s.history {
+            .Initial | .Escalated => "Triggered"
+            .Acknowledged => "Acknowledged"
+            .ResolvedDirectly | .ResolvedAfterAck => "Resolved"
+            .Exhausted => "Exhausted"
+        }
+        let target = if s.history == .Initial { "first" } else { "backup" }
+        let acknowledged = s.history is .Acknowledged | .ResolvedAfterAck
+        body.contains("Check cooling") && body.contains("$status · Internal only") && body.contains("Page target · <bdi class='body-text'>“${target}”</bdi>") &&
+            body.contains("Acknowledged by") == acknowledged && !body.contains("lee&kim") &&
+            body.contains("Acknowledged by <bdi class='body-text'>“lee&amp;kim”</bdi> · 2027-01-15 08:00:10 UTC") == acknowledged &&
+            body.contains(">Acknowledge<") == (status == "Triggered") && body.contains(">Resolve<") == (status != "Resolved")
+    }
+}
+
+impl verify.Named<PageHandoffStep> for PageHandoffModel {
+    fn action_name(_m: Self,a: PageHandoffStep) -> str { std.text.show(a) }
+}
+
+impl verify.Model<PageHandoffCase,PageHandoffStep> for PageHandoffModel {
+    fn init(_m: Self,mut out: Vec<PageHandoffCase>) { out.push(PageHandoffCase {}) }
+    fn actions(_m: Self,_s: PageHandoffCase,mut out: Vec<PageHandoffStep>) {
+        for history in PageHistory.values() { out.push(.Visit(history)) }
+        out.push(.SwitchSource)
+        out.push(.SwitchReader)
+    }
+    fn step(_m: Self,s: PageHandoffCase,a: PageHandoffStep) -> Option<PageHandoffCase> {
+        let next = s
+        match a {
+            .Visit(history) => next.history = history
+            .SwitchSource => next.alarm = !s.alarm
+            .SwitchReader => next.client = !s.client
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: PageHandoffCase,mut errors: Vec<verify.FailureId>) {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            std.sim.TapeCtrl.seed(857)
+            if !(check_page_handoff(s) ?? false) {
+                errors.push(verify.FailureId.invariant("Visible page handoff",.Custom(std.text.show(s))))
+            }
+        }
+    }
+}
+
+test "model: the on-call desk keeps page targets separate from acknowledgements through resolution" {
+    let spec = verify.spec<PageHandoffModel,PageHandoffCase,PageHandoffStep>(PageHandoffModel {})
+    let run = spec.try_explore(.{name:"Page handoff",deadlock:true})
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 24 && run.space.generated_edges() == 192
+}

@@ -16,7 +16,11 @@ incident=$(./openmsp call ListIncidentPages '{"tenant_id":"acme","statuses":["TR
 ./openmsp call ListIncidentPages '{"tenant_id":"acme","statuses":["RESOLVED"]}'
 ```
 
-The first responder is `lee`. The acknowledgement stops escalation. Resolving the incident ends the page. The final row has version 3 and delivery status `INTERNAL_ONLY`. No external service is needed. In the workspace use **On call** to see current coverage, delivery status and the available actions.
+The first page goes to `lee`. The acknowledgement stops escalation. Resolving the incident ends the page. The final row has version 3 and delivery status `INTERNAL_ONLY`. No external service is needed.
+
+In the workspace, open **On call** to check coverage, delivery status and available actions. Under **Incident pages**, **Page target** identifies the responder selected by the escalation policy. The desk puts responder IDs in quotation marks so you can see spaces at either end. **Unassigned** without quotation marks means the policy found no responder.
+
+Another staff member can acknowledge the page. Look for **Acknowledged by** and the UTC time to see who took the page and when. This [handoff](verification/service-desk.md#investigate-incidents-and-page-responders) stays visible after resolution. A page resolved without acknowledgement has no such entry.
 
 ## Choose what wakes someone up
 
@@ -32,6 +36,8 @@ Use `UpsertOnCallSchedule` with `team_id`, `name`, `iana_timezone` and one or mo
 Create temporary cover with `CreateOnCallOverride`, supplying `schedule_id`, `expected_schedule_version`, `responder_pseudonym_id`, `starts_at`, `ends_at` and a reason. The service stores the validated schedule and responder IDs without surrounding whitespace. Filter `ListOnCallOverrides` by the stable schedule ID. The override includes its start and excludes its end. Remove even expired entries with `DeleteOnCallOverride` and the latest `expected_schedule_version` before retiring a schedule. An inactive or withdrawn directory user stays unavailable until active again. A manually named responder can cover the shift.
 
 An escalation step has `target_kind` equal to `subject`, `schedule` or `team_lead`. Supply the subject or schedule ID as `target_id`. Leads come from the policy team. The first delay is zero and later `delay_seconds` values are 1–86400. After the last step, `final_step_timeout_seconds` defaults to 300. `repeat_cycles` adds up to 100 repetitions. Each active page pins its policy revision. Every step resolves current coverage again. Editing a policy cannot orphan a schedule used by a live page. Use a [timers worker](worker.md) to advance timeouts.
+
+To check a first handoff, use a daily or weekly UTC layer with responders `a` and `b` in that order. Set `effective_from` to `2026-10-24T05:00:00Z` and `handoff_hour_local` to 7. With both responders available and no overrides, a 06:00 preview shows `b` on duty until 07:00. At 07:00, `a` takes over for the full day or week. A schedule step that pages `b` and repeats at 07:00 will page `a` on that repeat. The handoff alone sends no page.
 
 ## Send a page outside the workspace
 
