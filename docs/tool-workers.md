@@ -84,7 +84,9 @@ For an explicit failure return `FAILED` with `isError` true and evidence. A part
 
 Only `service.changeProfile` accepts a `profile` confirmation. If another tool returns one during its lease, the worker discards that evidence and reports `UNKNOWN` for the original action. An accepted report saves one receipt and places the action in `REVIEW`.
 
-At or after `leased_until`, an unresolved action appears in `REVIEW`. Expiry alone leaves the last lease revision intact and adds no receipt. A stop during the call keeps the recorded stop. The worker sends no second tool request. Only a valid delayed supplier result can add evidence against the original dispatch revision. If the queue rejects the worker's authority or cannot confirm storage, inspect the [current action](reference/automation.md#getagentaction) before taking any further step.
+The queue's clock decides whether a report reached it before `leased_until`. An edge worker still submits a definitive reply when its own clock reaches the deadline. At expiry an unresolved action appears in `REVIEW` with the last lease revision and no new receipt. If the worker has no usable supplier reply by the deadline, it can flag the review even when the queue is offline.
+
+After the queue confirms expiry, only a valid delayed supplier result can add evidence against the original dispatch revision. A stop during the call or before the delayed write preserves the stop and refuses the old revision. The worker never repeats the tool call. If the queue rejects the worker's authority or cannot confirm storage, inspect the [current action](reference/automation.md#getagentaction) before taking any further step.
 
 The [cycle summary](worker.md) counts newly observed reviews in `reviewed_later`. Both workers exit 2 with `--once` when this counter is positive. An idle restart can exit 0 while the earlier action still awaits verification.
 
