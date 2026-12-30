@@ -105,6 +105,23 @@ EXPLAIN (ANALYZE, BUFFERS) EXECUTE full_page(repeat('a',64),repeat('c',64),'alar
 SELECT set_config('openmsp.directory', repeat('d', 64), true);
 EXPLAIN (ANALYZE, BUFFERS) EXECUTE read_page(repeat('a',64),repeat('c',64),'alarm',29975,30000);
 
+-- Both scopes now contain the same last key. Keep this SELECT identical
+-- to the unlocked lookup_record in adapters/database/postgres/records.blood.
+SELECT set_config('openmsp.directory', repeat('b', 64), true);
+PREPARE read_record AS
+SELECT revision::text,sealed FROM work.records WHERE tenant=$1 AND family=$2 AND row_id=$3;
+EXPLAIN (ANALYZE, BUFFERS) EXECUTE read_record(repeat('a',64),'alarm',lpad(to_hex(29999),64,'0'));
+EXPLAIN (ANALYZE, BUFFERS) EXECUTE read_record(repeat('b',64),'alarm',lpad(to_hex(29999),64,'0'));
+EXPLAIN (ANALYZE, BUFFERS) EXECUTE read_record(repeat('b',64),'alarm',lpad(to_hex(30000),64,'0'));
+
+-- Count actual results separately from EXPLAIN's text rows.
+EXECUTE read_record(repeat('a',64),'alarm',lpad(to_hex(29999),64,'0')) \g /dev/null
+SELECT 1 / (:ROW_COUNT = 1)::int AS company_hit;
+EXECUTE read_record(repeat('b',64),'alarm',lpad(to_hex(29999),64,'0')) \g /dev/null
+SELECT 1 / (:ROW_COUNT = 1)::int AS directory_hit;
+EXECUTE read_record(repeat('b',64),'alarm',lpad(to_hex(30000),64,'0')) \g /dev/null
+SELECT 1 / (:ROW_COUNT = 0)::int AS directory_miss;
+
 ROLLBACK;
 SELECT 1 / (NOT EXISTS (SELECT FROM work.source_snapshot)
             AND NOT EXISTS (SELECT FROM work.transfer_progress))::int AS rolled_back;
