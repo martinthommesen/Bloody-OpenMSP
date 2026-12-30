@@ -1,30 +1,48 @@
 namespace openmsp
 
+priv fn definitive_supplier_reply(action: Doc,receipt: ToolReceipt) -> bool fails { Fault } {
+    if receipt.recovery.is_some() || !proven_receipt(receipt,action.require("id")?) { return false }
+    let proof = receipt.clone()
+    verify_profile_result(action,mut proof,false)?
+    proof.outcome != .Unknown
+}
+
 /// A vendor answer can cross the lease deadline while the queue commits
 /// another transaction. Submit only evidence, never a second tool call.
 priv fn record_tool_observation(action: Doc,request: Doc,observation: ToolObservation) -> ActionStatus
     needs { ToolQueue,std.sys.Clock } fails { Fault } {
-    let report = request.clone()
-    report.put("receipt",observation.receipt)
-    if observation.version == 0 || action.read<AgentTool>("mcp_tool_name")? != .ChangeProfile {
-        return ToolQueue.report(report)?.child("action").read<ActionStatus>("status")?
+    let supplier = observation.version != 0 && action.read<AgentTool>("mcp_tool_name")? == .ChangeProfile
+    let receipt = observation.receipt.clone()
+    let definitive = supplier && definitive_supplier_reply(action,receipt)?
+    // After the local deadline, keep unusable or private supplier evidence
+    // offline. The queue still decides whether an ordinary reply is timely.
+    if supplier && wall_seconds() >= observation.leased_until &&
+        (!definitive || receipt.evidence_reference.contains("@")) { return .Review }
+    if !supplier && receipt.profile.is_some() {
+        receipt = ToolReceipt { agent_action_id:action.require("id")?,outcome:.Unknown }
     }
-    if wall_seconds() < observation.leased_until {
-        let attempt = try ToolQueue.report(report)
-        match attempt {
-            .Ok(response) => return response.child("action").read<ActionStatus>("status")?
-            .Err(e) => if e.status != 409 { fail e }
+    let report = request.clone()
+    report.put("receipt",receipt)
+    match try ToolQueue.report(report) {
+        .Ok(response) => return response.read<Doc>("action")?.read<ActionStatus>("status")?
+        .Err(e) => {
+            if e.status != 409 { fail e }
+            if e.code == ACTION_STOPPED { return .Review }
+            if e.code != ACTION_LEASE_ENDED { fail e }
         }
     }
-    // Expiry already projects the unresolved action as REVIEW. A timeout
-    // contributes no evidence and cannot justify sending the lease again.
-    if observation.receipt.outcome == .Unknown { return .Review }
+    if !definitive || !exact_supplier_reference(receipt.evidence_reference) { return .Review }
     let id = action.require("id")?
     let evidence = action.only("connector_binding_id connector_binding_version payload_digest")
     evidence.set("agent_action_id",id)
     evidence.number("expected_version",observation.version)
-    evidence.put("receipt",observation.receipt)
-    let result = ToolQueue.delayed(evidence)?
+    evidence.put("receipt",receipt)
+    let result = ToolQueue.delayed(evidence) catch {
+        e => {
+            if e.status == 409 && e.code == ACTION_STOPPED { return .Review }
+            fail e
+        }
+    }
     let acknowledged = result.read<Doc>("action")?
     if acknowledged.text("id") != id || acknowledged.read<ActionStatus>("status")? != .Review {
         fail conflict("the queue did not confirm an observation for review")

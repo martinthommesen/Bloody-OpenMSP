@@ -122,6 +122,8 @@ Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 
 Send `agent_action_id`, `lease` and the provider `receipt` with matching action ID, outcome and [evidence reference](../actions.md#reasons-and-independent-evidence). The returned `action` reports the recorded state. An unknown outcome requires review before any further change.
 
+Only `service.changeProfile` accepts `profile` evidence. An unexpected confirmation returns 400. A wrong worker or lease returns 403. For a matching lease, this command and [CompleteEdgeTask](#completeedgetask) return 409 with `action_lease_ended` at expiry or `action_stopped` after a recorded stop. These codes replace `aborted` for those two cases. The refused report changes no receipt or revision. Inspect the action and [reconcile](#reconcileagentaction) without repeating the tool call. Other conflicts do not establish that the lease ended.
+
 ## RecordDelayedSupplierReceipt
 
 Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
@@ -129,6 +131,8 @@ Write · Access `worker` · Scope `tenant` · Retry `no_receipt`
 The original control-plane worker may submit one delayed `service.changeProfile` result for an action in `REVIEW`. Send the original `agent_action_id`, `connector_binding_id`, `connector_binding_version` and `payload_digest`, the action's `expected_version` and a definitive `receipt`. Use the latest acknowledged heartbeat version or the review version when reporting after an unknown result. Omit leases and idempotency keys. The [evidence rules](../managed-changes.md#record-a-delayed-supplier-reply) also apply after a restart.
 
 The response contains `action.id`, `action.status` and `action.version`. The action stays in `REVIEW`. An identical submission at the same resulting revision returns the same acknowledgement. Changing the input or submitting after a newer action revision fails.
+
+For this command and [RecordDelayedEdgeReceipt](#recorddelayededgereceipt), a stop can advance an unreported dispatch by one revision before the delayed write. An otherwise matching dispatch at the immediately preceding revision still returns 409. Its code is now `action_stopped` instead of `aborted`. The stop stands and the refused write adds no evidence. Other stale revisions retain their conflict behavior. Inspect the current action before reporting against a later review revision.
 
 ## ReconcileAgentAction
 
