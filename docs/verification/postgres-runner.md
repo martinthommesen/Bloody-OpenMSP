@@ -38,7 +38,9 @@ Each phase checks the server and peer identities, restricted login and [delegate
 
 After the native tests in each phase, the owner checks the private database for exactly one source snapshot, three alarms, two deliveries, at least four saved replies, membership for every alarm and a subscription membership. The first run sets the exact totals for records, saved replies and memberships. Both recovery runs must match those totals. This catches an empty first run and count changes after recovery while allowing further receipts in the source fixture. The live test must also check the replayed data.
 
-Look for `PostgreSQL alarm comparison passed.` and equal positive execution and pass counts for the three main runs. All three must report zero failures, skips, refusals and cache hits. The separate rollback check must pass before the runner can report success. It leaves the main counts unchanged.
+Look for `PostgreSQL alarm comparison passed.` and `executed=1 passed=1` for each of the three main runs. All three must report zero failures, skips, refusals and cache hits. The separate rollback check must pass before the runner can report success. It leaves the main counts unchanged.
+
+The [alarm test](../../tests/postgres/live.blood) can pass offline when the database profile is absent. The runner captures `--show-output` and checks the exact direct native test name, summary and one line printed only after the database assertions finish. The fresh run prints `PostgreSQL fresh alarms verified.` or the requested measurement. Reopen and restore each print `PostgreSQL recovered alarms verified.` to the runner. A summary alone cannot establish that the database was read.
 
 ## Check rollback after restart
 
@@ -79,7 +81,7 @@ To measure the fresh fixture, set `OPENMSP_TEST_MEASURE=1` on the runner. Leave 
 OPENMSP_TEST_MEASURE=1 blood run .agents/skills/guide-setup/try_postgres.blood -- /usr/lib/postgresql/17/bin "$(id -un)"
 ```
 
-The runner passes the measurement option only to the fresh alarm test and captures its output with `--show-output`. The runner requires one passing test, six warmup pairs and 36 measured pairs. It checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line containing the validated JSON timings and counters. It discards child diagnostics. These measurements describe six operations on this fixture.
+The runner passes the measurement option only to the fresh alarm test. The runner requires one passing test, six warmup pairs and 36 measured pairs. It checks the order, matching results, valid clocks, unchanged data and 14 expected refusals across the two stores. After both recovery checks and cleanup pass, it prints one `OPENMSP_MEASURE=` line containing the validated JSON timings and counters. It discards child diagnostics. These measurements describe six operations on this fixture.
 
 ## If the runner is interrupted
 
@@ -91,7 +93,7 @@ An interruption can leave a postmaster running after the launcher exits. An unce
 
 ## What the model proves
 
-`PostgresQualification` requires a nonempty exhaustive `Proved` result across 210 states and 1,050 generated edges. Each of the three phases has seven stages, exercised with measurement on and off. The reopened sequence places `Rollback` between `Live` and `Records`, followed by `Dump`. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands. Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem. The [runner tests](../../.agents/skills/guide-setup/postgres_model.blood) separately reject a changed test name, missing marker, extra output or a cached result from the rollback check.
+`PostgresQualification` requires a nonempty exhaustive `Proved` result across 210 states and 1,050 generated edges. Each of the three phases has seven stages, exercised with measurement on and off. The reopened sequence places `Rollback` between `Live` and `Records`, followed by `Dump`. Each action supplies a valid reply, nonzero exit, timeout, missing result or wrong reply for one stage. The two archive tools normally produce no output, so the missing case simulates an I/O failure for those commands. Each state checks the production command order, installed tool selection, role, database, forwarded paths, recovery and measurement flags, counted success and refusal at the first bad step. It also checks clean exit, uncertain exit and stale PID and socket markers with a simulated filesystem. The wrong-reply cases for `Live` also reject a bare summary, an incompatible phase or measurement, the wrong test, a cached result and extra output. The [runner tests](../../.agents/skills/guide-setup/postgres_model.blood) separately reject a changed test name, missing marker, extra output or a cached result from the rollback check.
 
 `PostgresArchive` requires `Proved` across eight states and 64 generated edges. Each action supplies a file metadata report. The production check accepts only the populated private file with the original identity. It rejects an empty file, directory, wider permissions, another link, replacement file, changed device or missing identity. A simulated reservation also checks that an existing file survives a second attempt.
 
