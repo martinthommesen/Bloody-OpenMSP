@@ -14,7 +14,7 @@ priv struct Attempts {
 
 priv struct LoginBook {
     priv scopes: Map<str,Attempts> = Map.new()
-    priv unknown: Attempts = Attempts {}
+    priv overall: Attempts = Attempts {}
 }
 
 priv enum SignIn {
@@ -23,45 +23,60 @@ priv enum SignIn {
     Wait(u64)
 }
 
-priv fn reserve_browser(mut book: LoginBook,p: LoginPolicy,now: u64,current: str,next: str) -> bool {
-    if book.scopes.get_view(current) is .Some(active) && now < active.expires { return false }
-    if book.scopes.len() >= p.capacity {
-        let expired: Vec<str> = []
-        for id in book.scopes.keys_view() {
-            if book.scopes.get_view(id) is .Some(slot) && now >= slot.expires { expired.push(id.clone()) }
-        }
-        for id in expired { let _ = book.scopes.remove(id) }
+priv enum BrowserRoom { Free, Reuse(str), Full(u64) }
+
+priv fn active_failures(slot: Attempts,now: u64) -> u64 {
+    if now >= slot.expires || (slot.retry > 0 && now >= slot.retry) { return 0 }
+    slot.failures
+}
+
+/// Merely viewing a sign-in page cannot hold a slot against another browser.
+/// Only live failures need protection until success, a completed wait or idle expiry.
+priv fn browser_room(book: LoginBook,p: LoginPolicy,now: u64) -> BrowserRoom {
+    if book.scopes.len() < p.capacity { return .Free }
+    let earliest = std.u64.MAX
+    for id in book.scopes.keys_view() {
+        let slot = book.scopes.get_view(id) ?? continue
+        if active_failures(slot,now) == 0 { return .Reuse(id.clone()) }
+        earliest = std.num.min(earliest,slot.expires)
     }
-    if book.scopes.len() >= p.capacity || book.scopes.contains(next) { return false }
+    .Full(earliest)
+}
+
+priv fn reserve_browser(mut book: LoginBook,p: LoginPolicy,now: u64,current: str,next: str) -> bool {
+    if now < book.overall.retry || book.scopes.contains(next) { return false }
+    if book.scopes.get_view(current) is .Some(active) && now < active.expires { return false }
+    match browser_room(book,p,now) {
+        .Free => {}
+        .Reuse(id) => { let _ = book.scopes.remove(id) }
+        .Full(_) => return false
+    }
     book.scopes.insert(next.clone(),Attempts { expires:now.saturating_add(p.idle_seconds*LOGIN_SECOND) })
     true
 }
 
-/// Only the first failure after an idle period starts a new count. Polling
-/// during a wait observes its remaining duration without extending it.
-priv fn attempt(mut slot: Attempts,p: LoginPolicy,now: u64,check: () -> Option<Principal>) -> SignIn {
-    if now < slot.retry { return .Wait(1+(slot.retry-now-1)/LOGIN_SECOND) }
-    if now >= slot.expires || slot.retry > 0 { slot = Attempts {} }
-    slot.expires = now.saturating_add(p.idle_seconds*LOGIN_SECOND)
+/// The listener has no trusted per-browser network address. Every failed
+/// check spends the same budget, even after a change of retry handle.
+priv fn scoped_attempt(mut book: LoginBook,p: LoginPolicy,now: u64,id: str,check: () -> Option<Principal>) -> SignIn {
+    if now < book.overall.retry { return .Wait(1+(book.overall.retry-now-1)/LOGIN_SECOND) }
+    let slot = book.scopes.get(id) ?? Attempts {}
+    let known = now < slot.expires
+    if !known && browser_room(book,p,now) is .Full(until) {
+        return .Wait(1+(until-now-1)/LOGIN_SECOND)
+    }
     if check() is .Some(person) {
-        slot.failures = 0
+        if known { let _ = book.scopes.remove(id) }
         return .Accepted(person)
     }
-    slot.failures += 1
-    if slot.failures < p.failures { return .Refused }
-    slot.retry = now.saturating_add(p.wait_seconds*LOGIN_SECOND)
-    slot.expires = slot.retry.saturating_add(p.idle_seconds*LOGIN_SECOND)
-    .Wait(p.wait_seconds)
-}
-
-priv fn scoped_attempt(mut book: LoginBook,p: LoginPolicy,now: u64,id: str,check: () -> Option<Principal>) -> SignIn {
-    let slot = book.scopes.get(id) ?? Attempts {}
-    if now < slot.expires {
-        let result = attempt(mut slot,p,now,check)
-        book.scopes.insert(id.clone(),slot)
-        return result
-    }
-    attempt(mut book.unknown,p,now,check)
+    let total = active_failures(book.overall,now)+1
+    let browser = active_failures(slot,now)+1
+    let pause = total >= p.failures || browser >= p.failures
+    let start = if pause { now.saturating_add(p.wait_seconds*LOGIN_SECOND) } else { now }
+    let expires = start.saturating_add(p.idle_seconds*LOGIN_SECOND)
+    let retry = if pause { start } else { 0u64 }
+    book.overall = Attempts { failures:total,retry,expires }
+    if known { book.scopes.insert(id.clone(),Attempts { failures:browser,retry,expires }) }
+    if pause { .Wait(p.wait_seconds) } else { .Refused }
 }
 
 priv fn browser_id(req: http.Request) -> str {
