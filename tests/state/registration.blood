@@ -24,6 +24,47 @@ impl verify.Named<EventRegistrationStep> for EventRegistrationModel {
     fn action_name(_m: Self,a: EventRegistrationStep) -> str { std.text.show(a) }
 }
 
+// These cases leave the ticket unchanged. Compare the whole local body to
+// the persisted row and its opening entry, independently of the TMF notice.
+priv fn opening_upsert_matches(data: Partition,delivery: Doc,id: str) -> bool fails { Fault } {
+    let seq = delivery.read<u64>("jetstream_seq")?
+    if seq == 0 || seq > data.journal.len() { return false }
+    let entry = data.journal[seq-1]
+    let c = entry.change
+    if c.tenant_seq != seq || c.collection != "work_item" || c.entity_id != id ||
+        c.deleted || c.tenant_id != delivery.require("tenant_id")? { return false }
+    let expected = field("eventType","io.openmsp.v1.work_item.upserted")
+    expected.set("eventId",entry.hash)
+    expected.set("eventTime",stamp(c.occurred_at))
+    expected.put("event",data.get("work_item",id)?)
+    parse(delivery.require("payload")?)?.ordered() == expected.ordered()
+}
+
+@derive(Copy,Eq)
+priv enum OpeningSelection { Both, Upsert, Create, FirstTitle, Neither }
+
+priv fn registered_openings(data: Partition,queue: Vec<Doc>,route: str,ids: Vec<str>,want: OpeningSelection) -> bool fails { Fault } {
+    let jobs = data.all("delivery")
+    if queue.len() != jobs.len() { return false }
+    for i in 0..jobs.len() {
+        let row = queue[i]
+        if row.has("payload") || row.require("id")? != jobs[i].require("id")? ||
+            row.text("subscription_id") != route || row.text("status") != "pending" ||
+            row.read<u64>("jetstream_seq")? != jobs[i].read<u64>("jetstream_seq")? { return false }
+    }
+    let at = 0u64
+    for i in 0..ids.len() {
+        if (want is .Both | .Upsert) || (want == .FirstTitle && i == 0) {
+            if at >= jobs.len() || !opening_upsert_matches(data,jobs[at],ids[i])? { return false }
+            at += 1
+        }
+        if want is .Both | .Create {
+            if at >= jobs.len() || !ticket_create_event_matches(data,jobs[at],ids[i])? { return false }
+            at += 1
+        }
+    }
+    at == jobs.len()
+}
 
 priv fn verify_event_registration(s: EventRegistrationCase) -> bool fails { Fault } {
     let t = trial_tx()
@@ -35,6 +76,7 @@ priv fn verify_event_registration(s: EventRegistrationCase) -> bool fails { Faul
     }
     let raw = if s.padding { " $api " } else { api.clone() }
     let registration = hub_input(raw)
+    registration.set("idempotency_key","subscribe")
     let url = match s.endpoint {
         .Secure => HUB_RECEIVER
         .Root => "https://receiver.invalid"
@@ -55,12 +97,15 @@ priv fn verify_event_registration(s: EventRegistrationCase) -> bool fails { Faul
     if !accepted || sub.text("callback_url") != url || sub.text("tmf_api_code") != api || !sub.flag("active") { return false }
     let listed = commit_test(mut t,.ListHubSubscriptions,field("tmf_api_code",api))?.items("subscriptions")
     if listed.len() != 1 || listed[0].ordered() != sub.ordered() { return false }
-    let _ = swarm_ticket(mut t,"Network outage")?
-    let _ = swarm_ticket(mut t,"Access request")?
-    let id = field("subscription_id",sub.require("id")?)
-    let events = commit_test(mut t,.ListWebhookDeliveries,id)?.items("deliveries")
-    let expected: u64 = if s.change == .Unrelated { 0 } else if s.filtered { 1 } else { 2 }
-    events.len() == expected
+    let first = swarm_ticket(mut t,"Network outage")?.require("id")?
+    let second = swarm_ticket(mut t,"Access request")?.require("id")?
+    let snapshot = std.json.encode(t.data)
+    let replay = commit_test(mut t,.RegisterHubSubscription,registration)?
+    if replay.ordered() != saved.ordered() || std.json.encode(t.data) != snapshot { return false }
+    let route = sub.require("id")?
+    let events = commit_test(mut t,.ListWebhookDeliveries,field("subscription_id",route))?.read<Vec<Doc>>("deliveries")?
+    let want: OpeningSelection = if s.change == .Unrelated { .Neither } else if s.filtered { .FirstTitle } else { .Both }
+    registered_openings(t.data,events,route,[first,second],want)?
 }
 
 impl verify.Model<EventRegistrationCase,EventRegistrationStep> for EventRegistrationModel {
@@ -97,7 +142,7 @@ test "model: registration acceptance list filters and delivery count agree" {
 priv struct HubFilterModel {}
 
 @derive(Copy,Eq,Hash,Show,std.Enum)
-priv enum HubConstraint { Absent, Matching, Unrelated, Escaped, Structured, Null, Duplicate }
+priv enum HubConstraint { Absent, Matching, Create, CreateText, CreateTitle, Unrelated, Escaped, Structured, Null, Duplicate }
 
 @derive(Copy,Eq,Hash,Show)
 priv struct HubFilterCase {
@@ -114,14 +159,17 @@ impl verify.Named<HubFilterStep> for HubFilterModel {
 
 priv fn verify_hub_filter(s: HubFilterCase) -> bool needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
     let server = hub_server()?
-    let filter = match s.filter {
-        .Absent => Doc {}
-        .Matching => field("value","eventType=io.openmsp.v1.work_item.upserted")
-        .Unrelated => field("value","eventType=io.openmsp.example")
-        .Escaped => field("value","contains=print%20%26%20scan")
-        .Structured => field("value",field("eventType","io.openmsp.example"))
-        .Null => parse(r#"{"value":null}"#)?
-        .Duplicate => field("value","contains=print&contains=scan")
+    let (filter,want) = match s.filter {
+        .Absent => (Doc {},OpeningSelection.Both)
+        .Matching => (field("value","eventType=io.openmsp.v1.work_item.upserted"),OpeningSelection.Upsert)
+        .Create => (field("value","eventType=TroubleTicketCreateEvent"),OpeningSelection.Create)
+        .CreateText => (field("value","contains=troubleticketcreateevent"),OpeningSelection.Create)
+        .CreateTitle => (field("value","eventType=TroubleTicketCreateEvent&contains=print%20%26%20scan"),OpeningSelection.Neither)
+        .Unrelated => (field("value","eventType=io.openmsp.example"),OpeningSelection.Neither)
+        .Escaped => (field("value","contains=print%20%26%20scan"),OpeningSelection.FirstTitle)
+        .Structured => (field("value",field("eventType","io.openmsp.example")),OpeningSelection.Neither)
+        .Null => (parse(r#"{"value":null}"#)?,OpeningSelection.Neither)
+        .Duplicate => (field("value","contains=print&contains=scan"),OpeningSelection.Neither)
     }
     let allowed = !(s.filter is .Structured | .Null | .Duplicate)
     let before = test_owner(server,.ListHubSubscriptions,Doc {})?
@@ -131,21 +179,19 @@ priv fn verify_hub_filter(s: HubFilterCase) -> bool needs { std.sys.Fs,std.sys.R
     }
     let after = test_owner(server,.ListHubSubscriptions,Doc {})?
     if !allowed && before.ordered() != after.ordered() { return false }
-    let subs = after.items("subscriptions")
+    let subs = after.read<Vec<Doc>>("subscriptions")?
     if subs.len() != (if allowed { 1 } else { 0 }) { return false }
     if allowed && subs[0].text("query_filter") != filter.text("value") { return false }
+    let ids: Vec<str> = []
     for title in ["Print & Scan","Something else"] {
         let ticket = field("kind","TROUBLE_TICKET")
         ticket.set("title",title)
-        let _ = test_owner(server,.CreateWorkItem,ticket)?
+        ids.push(test_owner(server,.CreateWorkItem,ticket)?.child("work_item").require("id")?)
     }
-    let queue = test_owner(server,.ListWebhookDeliveries,Doc {})?.items("deliveries")
-    let expected: u64 = if !allowed || s.filter == .Unrelated { 0 } else if s.filter == .Escaped { 1 } else { 2 }
-    if queue.len() != expected { return false }
-    for row in queue {
-        if row.text("subscription_id") != subs[0].text("id") || row.text("status") != "pending" { return false }
-    }
-    true
+    let queue = test_owner(server,.ListWebhookDeliveries,Doc {})?.read<Vec<Doc>>("deliveries")?
+    let data = order_storage(server)?
+    if !allowed { return queue.is_empty() && data.count("delivery") == 0 }
+    registered_openings(data,queue,subs[0].require("id")?,ids,want)?
 }
 
 impl verify.Model<HubFilterCase,HubFilterStep> for HubFilterModel {
@@ -175,5 +221,5 @@ test "model: both hub entry points preserve accepted filters and reject malforme
     let spec = verify.spec<HubFilterModel,HubFilterCase,HubFilterStep>(HubFilterModel {})
     let run = spec.try_explore(.{ name:"HubFilters",deadlock:true })
     run.verdict.assert_proved()
-    assert run.space.states_len() == 14 && run.space.generated_edges() == 112
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 220
 }

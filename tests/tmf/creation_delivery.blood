@@ -1,0 +1,55 @@
+namespace openmsp
+
+test "TMF621 and RPC subscribers can claim only the selected ticket creation after a keyed retry" {
+    for tmf in [true,false] {
+        provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = hub_server()?
+            s.keys.insert("ticket-worker",Principal { role:.Worker,tenant:"acme",actor:"notifier" })
+            provide { Web(s.clone()) } {
+                let query = field("value","eventType=TroubleTicketCreateEvent")
+                let accepted = http.call_req(hub_request(tmf,HUB_RECEIVER,query))
+                let status = if tmf { 201u16 } else { 200u16 }
+                assert accepted.status == status
+                let reply = accepted.json<Doc>()?
+                let route = if tmf { reply.require("id")? } else { reply.child("subscription").require("id")? }
+                for filter in ["eventType=troubleTicketCreateEvent","eventType=TroubleTicketCreateEvent&contains=Cold%20room"] {
+                    let other = hub_request(tmf,HUB_RECEIVER,field("value",filter))
+                    assert http.call_req(other).status == status
+                }
+
+                let body = ticket_for_customers([sample_ticket_customer("acme")])
+                let post = http.TestReq.post(TICKET_API).header("Idempotency-Key","cooling").json(body)
+                let ticket = exchange(move post,201).json<Doc>()?
+                let id = ticket.require("id")?
+                assert ticket_has_customer(ticket,"acme") && ticket.text("description") == "Cold room alarm"
+                let data = order_storage(s)?
+                let rows = data.all("delivery")
+                assert rows.len() == 1 && rows[0].text("subscription_id") == route
+                assert ticket_create_event_matches(data,rows[0],id)?
+                let payload = rows[0].require("payload")?
+                let snapshot = parse(payload)?.child("event").child("troubleTicket")
+                assert snapshot.ordered() == ticket.only("@type id href creationDate status").ordered()
+
+                let retry = http.TestReq.post(TICKET_API).header("Idempotency-Key","cooling").json(body)
+                assert exchange(move retry,201).json<Doc>()?.ordered() == ticket.ordered()
+                body.set("name","Different request")
+                let conflict = http.TestReq.post(TICKET_API).header("Idempotency-Key","cooling").json(body)
+                let _ = exchange(move conflict,409)
+                assert std.json.encode(order_storage(s)?) == std.json.encode(data)
+
+                let list = http.TestReq.post("/rpc/ListWebhookDeliveries").json(field("subscription_id",route))
+                let visible = exchange(move list,200,"hub-admin").json<Doc>()?.items("deliveries")
+                assert visible.len() == 1 && !visible[0].has("payload") && visible[0].text("id") == rows[0].text("id")
+                let request = field<Vec<str>>("subscription_ids",[route])
+                let claim = http.TestReq.post("/rpc/ClaimDelivery").json(request)
+                let grant = exchange(move claim,200,"ticket-worker").json<Doc>()?.child("delivery")
+                assert grant.require("id")? == rows[0].require("id")? && grant.require("payload")? == payload
+                let finish = http.TestReq.post("/rpc/CompleteDelivery").json(delivery_report(grant,204))
+                assert exchange(move finish,200,"ticket-worker").json<Doc>()?.text("status") == "delivered"
+                let poll = http.TestReq.post("/rpc/ClaimDelivery").json(request)
+                assert exchange(move poll,200,"ticket-worker").json<Doc>()?.flag("idle")
+            }
+        }
+    }
+}
