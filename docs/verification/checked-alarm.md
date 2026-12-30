@@ -9,6 +9,7 @@ Follow [Prepare a private target](stage-lab.md) through schema installation. Use
 Create the source in a fresh private directory. The shell holds the disposable key until cleanup. Restrict access to this account and its process environments.
 
 ```sh
+set -euo pipefail
 unset alarm_key OPENMSP_SECRET
 alarm_dir=$(mktemp -d /tmp/openmsp-alarm.XXXXXXXX)
 alarm_db="$alarm_dir/source.db"
@@ -70,7 +71,8 @@ The second refusal matters because the role still has permission to update `seal
 owner_psql qualification -c 'REVOKE UPDATE (sealed) ON work.records FROM openmsp'
 checked_alarm_trial
 alarm_cli verify-store --expect "$alarm_pin" >/dev/null
-test "$(alarm_cli verify-stage --synthetic "$SOCKET" "$ACCOUNT" "$ACCOUNT" --expect "$alarm_pin")" = "$alarm_comparison"
+alarm_recheck=$(alarm_cli verify-stage --synthetic "$SOCKET" "$ACCOUNT" "$ACCOUNT" --expect "$alarm_pin")
+test "$alarm_recheck" = "$alarm_comparison"
 check_stage_owner
 ```
 
