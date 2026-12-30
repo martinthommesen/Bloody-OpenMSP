@@ -224,6 +224,8 @@ Only the trouble ticket hub supports [TMF621 v5.0.1 `hubGet`](https://github.com
 
 A supported hub registration trims the API code and HTTPS callback and queues matching deliveries transactionally. Supply an exact [HTTPS destination and optional string filter](worker.md#event-contract). Use `callback` and `query` on the TMF hub or `callback_url` and `query_filter` on `RegisterHubSubscription`. An invalid host or filter returns 400 and leaves the tenant journal unchanged.
 
+To subscribe to [trouble ticket status changes](verification/ticket-status-events.md), set `query` to `eventType=TroubleTicketStatusChangeEvent`. An unfiltered TMF621 subscription also receives local work updates. When a transition changes the public status, expect two deliveries on that subscription. Use `eventType=io.openmsp.v1.work_item.upserted` to keep just the local updates.
+
 Reads and events use the same work kind or inventory layer. Company-wide hub callbacks exclude work tied to a site order or a service case. TMF638 includes `CUSTOMER_FACING_SERVICE` and TMF639 includes `RESOURCE`. Neither publishes `RESOURCE_FACING_SERVICE`. A registration alone does not authorize a network request. Approve a destination in the [worker profile](worker.md#approve-a-destination) and follow the [encryption policy](../SECURITY.md). Use `/livez` for process liveness and `/readyz` for the [provider read check](runtime.md#check-readiness).
 
 ## Track service link changes
