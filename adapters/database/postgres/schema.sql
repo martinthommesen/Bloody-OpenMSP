@@ -35,7 +35,7 @@ CREATE TABLE work.records (
     CHECK (family <> 'selection' OR revision = 0),
     CHECK (family <> 'fact_count' OR revision BETWEEN 1 AND 500),
     CHECK (family <> 'timeline_count' OR revision <= 9223372036854775807)
-);
+) PARTITION BY HASH (tenant);
 
 -- Acknowledgements preserve alarm order. Detail selections keep ticket
 -- references, subject candidates and grant histories in source order.
@@ -51,7 +51,29 @@ CREATE TABLE work.members (
     UNIQUE (tenant, selection, row_id),
     FOREIGN KEY (tenant, family, row_id)
         REFERENCES work.records (tenant, family, row_id)
-);
+) PARTITION BY HASH (tenant);
+
+-- Keep the shared record and selection indexes small for concurrent owners.
+-- Only the parents expose a policy. Application traffic must never address
+-- a leaf directly, including after a logical restore.
+DO $leaves$
+DECLARE
+    parent text;
+    child text;
+    slot integer;
+BEGIN
+    FOREACH parent IN ARRAY ARRAY['records', 'members'] LOOP
+        FOR slot IN 0..15 LOOP
+            child := parent || '_p' || slot;
+            EXECUTE format(
+                'CREATE TABLE work.%I PARTITION OF work.%I FOR VALUES WITH (modulus 16, remainder %s)',
+                child, parent, slot);
+            EXECUTE format('REVOKE ALL ON work.%I FROM PUBLIC, openmsp', child);
+            EXECUTE format('ALTER TABLE work.%I ENABLE ROW LEVEL SECURITY', child);
+        END LOOP;
+    END LOOP;
+END
+$leaves$;
 
 ALTER TABLE work.records ENABLE ROW LEVEL SECURITY;
 ALTER TABLE work.members ENABLE ROW LEVEL SECURITY;
@@ -75,4 +97,46 @@ CREATE POLICY insert_members ON work.members FOR INSERT TO openmsp
 
 GRANT SELECT, INSERT, UPDATE (revision, sealed) ON work.records TO openmsp;
 GRANT SELECT, INSERT ON work.members TO openmsp;
+
+-- Share the physical admission check across the owner, importer and
+-- frozen reader. Inspect the catalogs without reading application rows.
+CREATE VIEW work.record_layout WITH (security_invoker = true) AS
+WITH relations AS (
+    SELECT c.*, n.nspowner
+    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'work' AND c.relkind IN ('r', 'p', 'f', 'm')
+), roots AS (
+    SELECT c.oid, c.relname
+    FROM relations c
+    WHERE c.relpersistence = 'p' AND c.relowner = c.nspowner
+      AND c.nspowner = (SELECT datdba FROM pg_catalog.pg_database WHERE datname = current_database())
+      AND NOT c.relispartition
+      AND ((c.relname IN ('source_snapshot', 'transfer_progress') AND c.relkind = 'r'
+            AND NOT c.relrowsecurity AND NOT c.relhassubclass)
+        OR (c.relname IN ('records', 'members') AND c.relkind = 'p'
+            AND c.relrowsecurity AND pg_get_partkeydef(c.oid) = 'HASH (tenant)'))
+), leaves AS (
+    SELECT c.oid, c.relacl, c.relowner
+    FROM roots r
+    JOIN pg_catalog.pg_inherits i ON i.inhparent = r.oid
+    JOIN relations c ON c.oid = i.inhrelid
+    JOIN generate_series(0, 15) slot ON c.relname = r.relname || '_p' || slot
+    WHERE r.relname IN ('records', 'members')
+      AND NOT i.inhdetachpending AND c.relispartition AND c.relkind = 'r'
+      AND c.relpersistence = 'p' AND c.relowner = c.nspowner AND c.relrowsecurity
+      AND pg_get_expr(c.relpartbound, c.oid) = format('FOR VALUES WITH (modulus 16, remainder %s)', slot)
+)
+SELECT (SELECT count(*) FROM roots) = 4 AND (SELECT count(*) FROM relations) = 36
+       AND count(*) = 32 AS attached,
+       count(*) FILTER (WHERE
+           NOT has_any_column_privilege('openmsp', l.oid, 'SELECT,INSERT,UPDATE,REFERENCES')
+           AND NOT has_table_privilege('openmsp', l.oid, 'DELETE,TRUNCATE,TRIGGER,MAINTAIN')
+           AND NOT EXISTS (SELECT FROM pg_catalog.pg_policy WHERE polrelid = l.oid)
+           AND NOT EXISTS (SELECT FROM aclexplode(l.relacl) WHERE grantee <> l.relowner)
+           AND NOT EXISTS (SELECT FROM pg_catalog.pg_attribute, LATERAL aclexplode(attacl)
+                           WHERE attrelid = l.oid AND grantee <> l.relowner)
+       ) = 32 AS isolated
+FROM leaves l;
+
+GRANT SELECT ON work.record_layout TO openmsp;
 COMMIT;
