@@ -19,11 +19,12 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 
 | Area | Behavior |
 | --- | --- |
+| Time zone | Rotations and calendars accept `UTC` or an available IANA name such as `Europe/Oslo`. Saving removes [padding around the zone](reference/coverage.md#upsertbusinesscalendar). |
 | Rotation | Enter one responder ID per line in shift order. Additional layers provide parallel coverage. Handoff hours use the rotation's IANA zone. Daily boundaries follow local clock changes. One-off date and time fields use UTC. |
 | Override | An override starts at the selected instant and excludes the end. The latest applicable entry wins. The schedule revision changes on addition or removal. |
 | Escalation | The first remaining step runs immediately. Later steps wait up to a day. Choose a named responder, the team lead or a rotation on the same team. Active pages pin the policy they used. |
 | Page | Pick one open item or active alert. Enter a work item key for an item outside the first 500 options. The command checks the selected team and policy revisions. Previewing another time never changes dispatch time. |
-| Calendar | Select weekdays per window. Earlier closing times cross midnight. Overlaps count only once. Selecting all hours clears the weekly windows while preserving holidays. |
+| Calendar | Select weekdays per window. Earlier closing times cross midnight. Overlaps count only once. Selecting all hours clears the weekly windows while preserving holidays. A rename alone leaves open tickets unchanged. |
 | SLA | Enter exact targets in seconds, minutes, hours or days. Zero omits one target. Choose paused work states, optional validity bounds and a paging threshold. Defaults need an unrestricted rule. More specific rules win by work type, then priority. |
 
 **Add** on a repeating row previews the expanded form. Only **Save** commits the whole edit. Mark unwanted rows for removal and save. The editor supports up to 100 rows and a 256 KiB request. Larger rotations require the command API. The command validates duplicates, inactive responders, invalid windows and in-use deletions. Reload after a stale revision and reapply the change.

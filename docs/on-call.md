@@ -27,7 +27,11 @@ The first responder is `lee`. The acknowledgement stops escalation. Resolving th
 
 ## Define coverage
 
-Use `UpsertOnCallSchedule` with `team_id`, `name`, `iana_timezone` and one or more `layers`. Each layer has `participant_pseudonym_ids`, `rotation_interval_hours`, `handoff_hour_local` and optional `effective_from`. Omit the interval for a 168-hour week, or provide 1–8760 whole hours. The local handoff hour is 0–23. Whole-day intervals follow local dates. A repeated handoff hour transfers duty on its first occurrence. During a gap the transfer moves forward by the offset change. Other intervals count elapsed hours. Use `ResolveCurrentOnCall` to inspect a schedule, optionally at `at_time`.
+Use [UpsertOnCallSchedule](reference/coverage.md#upsertoncallschedule) with `team_id`, `name`, `iana_timezone` and one or more `layers`. The returned schedule shows the validated time zone. For example, ` Europe/Oslo ` becomes `Europe/Oslo`.
+
+Each layer has `participant_pseudonym_ids`, `rotation_interval_hours`, `handoff_hour_local` and optional `effective_from`. Omit the interval for a 168-hour week, or provide 1–8760 whole hours. The local handoff hour is 0–23. Whole-day intervals follow local dates. A repeated handoff hour transfers duty on its first occurrence. During a gap the transfer moves forward by the offset change. Other intervals count elapsed hours. Use `ResolveCurrentOnCall` to inspect a schedule, optionally at `at_time`.
+
+For a historical preview, set `effective_from` explicitly. It defaults to the time you save the layer. For example, use one daily layer in `Europe/Oslo` starting at `2026-01-01T00:00:00Z` with a midnight handoff. At `2026-07-01T12:00:00Z`, the next handoff is at 22:00 UTC.
 
 Create temporary cover with `CreateOnCallOverride`, supplying `schedule_id`, `expected_schedule_version`, `responder_pseudonym_id`, `starts_at`, `ends_at` and a reason. The service stores the validated schedule and responder IDs without surrounding whitespace. Filter `ListOnCallOverrides` by the stable schedule ID. The override includes its start and excludes its end. Remove even expired entries with `DeleteOnCallOverride` and the latest `expected_schedule_version` before retiring a schedule. An inactive or withdrawn directory user stays unavailable until active again. A manually named responder can cover the shift.
 

@@ -4,11 +4,21 @@
 
 Use a business calendar for service time, an SLA policy for targets and an escalation policy for routing. See [service deadlines](../deadlines.md) and [on-call response](../on-call.md) for examples. Review the saved revision before changing or deleting a record.
 
+To create a calendar, SLA policy, schedule or escalation policy, omit both its record ID and `expected_version`. To edit, copy the saved ID exactly into the field named below and send the current `version` as a JSON integer in `expected_version`.
+
+Supplying only one field returns 400. Use a nonempty, single-line ID without control characters or surrounding whitespace, including nonbreaking spaces. A malformed ID returns 400. An unknown ID returns 404. For an existing record, a quoted or zero version returns 400 and a stale version returns 409.
+
+For a [retry](../commands.md#retry-a-command), resend the original input with the same key. For example, changing `" UTC "` to `"UTC"` after a successful save returns 409 on that key.
+
 ## UpsertBusinessCalendar
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply a unique `name` and `iana_timezone`. Add `weekly_windows_json` as encoded JSON with `days` (Monday 1 to Sunday 7), `start` and `end`, plus `holiday_iso_dates` for exceptions. Omit weekly windows on creation for all hours. To edit, add `calendar_id` and `expected_version`. Returns `calendar`.
+Supply a unique `name` and `iana_timezone`. Use `UTC` or an available IANA name such as `Europe/Oslo`. Before validating and storing the zone, the service trims ASCII spaces, tabs, line feeds, form feeds and carriage returns from both ends. A blank or unavailable zone fails the write. Clock calculations use the trimmed name without rewriting saved records or historical agreement revisions.
+
+Add `weekly_windows_json` as encoded JSON with `days` (Monday 1 to Sunday 7), `start` and `end`, plus `holiday_iso_dates` for exceptions. Omit weekly windows on creation for all hours. To edit, add `calendar_id` and `expected_version`. Omit `iana_timezone` on an edit to keep the current zone. Returns `calendar`.
+
+Renaming a calendar keeps active ticket timers and versions unchanged. The editor can fill in empty lists for implicit all-hours coverage, reformat the weekly JSON, reorder weekdays or show a repeated weekday as one checkbox. Changing the zone, working hours or holiday list [updates affected tickets](../deadlines.md#count-working-time).
 
 ## ListBusinessCalendars
 
@@ -50,7 +60,9 @@ Supply `sla_policy_id` and `expected_version`. A reference from a work item prev
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `team_id`, `name`, `iana_timezone` and nonempty `layers`. Each layer lists ordered `participant_pseudonym_ids`. It can specify `effective_from`, `rotation_interval_hours` (default 168) and `handoff_hour_local` (default 0). Provide `schedule_id` and `expected_version` on edits. Returns `schedule`. Changing teams requires a new schedule.
+Pass `team_id`, `name`, `iana_timezone` and nonempty `layers` on creation and on every edit. The service trims and validates the zone [as it does for calendars](#upsertbusinesscalendar).
+
+Each layer lists ordered `participant_pseudonym_ids`. It can specify `effective_from`, `rotation_interval_hours` (default 168) and `handoff_hour_local` (default 0). Provide `schedule_id` and `expected_version` on edits. Returns `schedule`. Changing teams requires a new schedule.
 
 ## ListOnCallSchedules
 
