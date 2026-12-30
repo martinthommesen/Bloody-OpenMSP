@@ -1,0 +1,106 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum SubjectRead { Node, History }
+
+priv struct SubjectSeal {
+    priv revision: str
+    priv sealed: str
+}
+
+priv struct SubjectSelection {
+    priv index: RecordLocation
+    priv supplied: Option<SubjectSeal> = .None
+}
+
+priv struct SubjectInputs {
+    priv first: SubjectSelection
+    priv second: SubjectSelection
+}
+
+priv fn subject_selection(t: Tx,family: str,bucket: str) -> SubjectSelection {
+    let key = member_count_key(family,detail_selection(family,bucket))
+    SubjectSelection { index:record_location(t.secret,t.tenant,key) }
+}
+
+priv fn node_inputs(t: Tx,bucket: str) -> SubjectInputs {
+    SubjectInputs { first:subject_selection(t,"node",bucket),second:subject_selection(t,"assertion",bucket) }
+}
+
+priv fn subject_inputs(t: Tx,id: str,kind: SubjectRead) -> SubjectInputs {
+    match kind {
+        .Node => node_inputs(t,digest(id))
+        .History => SubjectInputs {
+            first:subject_selection(t,"assertion",record_assertion_key(id,false)),
+            second:subject_selection(t,"assertion",record_assertion_key(id,true))
+        }
+    }
+}
+
+priv fn subject_seal(fields: Vec<str>,slot: str) -> SubjectSeal fails { Fault } {
+    if fields.len() != 3 || fields[0] != slot { fail conflict("invalid subject selection response") }
+    SubjectSeal { revision:fields[1].clone(),sealed:fields[2].clone() }
+}
+
+// The alias and direct counts are mutually exclusive results. Keep count
+// fields unopened until the caller reaches that selection in source order.
+priv fn resolve_subject_inputs(mut t: Tx,id: str,kind: SubjectRead,alias: RecordLocation,
+    move direct: SubjectInputs,rows: Vec<Vec<str>>) -> (str,SubjectInputs) fails { Fault } {
+    if rows.len() == 1 && rows[0].len() == 3 && rows[0][0] == "0" {
+        let record = read_sealed(rows[0][1],rows[0][2])?
+        let row = read_document(t.secret,t.tenant,alias,record)?
+        put_row(mut t.data,"alias",id,row)
+        let subject = canonical(t,id)
+        let inputs = subject_inputs(t,subject,kind)
+        return (subject,inputs)
+    }
+    if rows.len() != 2 { fail conflict("invalid subject selection response") }
+    direct.first.supplied = .Some(subject_seal(rows[0],"1")?)
+    direct.second.supplied = .Some(subject_seal(rows[1],"2")?)
+    (id.clone(),move direct)
+}
+
+// A literal SID usually has no alias. Fetch both count addresses in the
+// same statement only on that branch. An alias can use the full field
+// budget. Each count over 16 KiB returns its revision for a point read.
+priv fn read_subject_inputs(mut db: openmsp.postgres.Session,mut t: Tx,id: str,kind: SubjectRead)
+    -> (str,SubjectInputs) needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let alias = record_location(t.secret,t.tenant,RecordKey { family:"alias",id:id.clone() })
+    let direct = subject_inputs(t,id,kind)
+    let rows = openmsp.postgres.query(mut db,
+        c"WITH a AS MATERIALIZED (SELECT revision,sealed FROM work.records WHERE tenant=$1 AND family='alias' AND row_id=$2) SELECT '0'::text,revision::text,sealed FROM a UNION ALL SELECT k.slot,coalesce(c.revision::text,''),CASE WHEN octet_length(c.sealed)<=16384 THEN c.sealed ELSE '' END FROM (VALUES ('1'::text,$3::text,$4::text),('2'::text,$5::text,$6::text)) AS k(slot,family,id) LEFT JOIN LATERAL (SELECT revision,sealed FROM work.records WHERE tenant=$1 AND family=k.family AND row_id=k.id LIMIT 1) c ON true WHERE NOT EXISTS (SELECT 1 FROM a) ORDER BY 1",
+        [alias.scope.clone(),alias.id.clone(),direct.first.index.family.clone(),direct.first.index.id.clone(),
+            direct.second.index.family.clone(),direct.second.index.id.clone()],3,2)?
+    resolve_subject_inputs(mut t,id,kind,alias,move direct,rows)?
+}
+
+@derive(Eq)
+priv enum SubjectCountRead { Lookup, Large(str), Known(Option<u64>) }
+
+priv fn subject_count_read(t: Tx,selection: SubjectSelection) -> SubjectCountRead fails { Fault } {
+    let .Some(fields) = selection.supplied else { return .Lookup }
+    let index = selection.index
+    if index.scope != record_scope(t.secret,t.tenant) { fail denied() }
+    if fields.sealed.is_empty() {
+        if fields.revision.is_empty() { return .Known(.None) }
+        return .Large(fields.revision.clone())
+    }
+    let record = read_sealed(fields.revision,fields.sealed)?
+    .Known(.Some(open_member_count(t.secret,t.tenant,index,record)?))
+}
+
+priv fn large_subject_count(t: Tx,index: RecordLocation,expected: str,stored: Option<SealedRecord>) -> u64 fails { Fault } {
+    let .Some(large) = stored else { fail conflict("missing referenced record") }
+    if "${large.revision}" != expected { fail conflict("unexpected record revision") }
+    open_member_count(t.secret,t.tenant,index,large)?
+}
+
+priv fn read_subject_count(mut db: openmsp.postgres.Session,t: Tx,selection: SubjectSelection)
+    -> Option<u64> needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let index = selection.index
+    match subject_count_read(t,selection)? {
+        .Lookup => sealed_member_count(mut db,t.secret,t.tenant,index)?
+        .Known(stored) => stored
+        .Large(expected) => .Some(large_subject_count(t,index,expected,lookup_record(mut db,index)?)?)
+    }
+}
