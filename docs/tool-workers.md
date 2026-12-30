@@ -86,7 +86,9 @@ Only `service.changeProfile` accepts a `profile` confirmation. If another tool r
 
 The queue's clock decides whether a report reached it before `leased_until`. An edge worker still submits a definitive reply when its own clock reaches the deadline. At expiry an unresolved action appears in `REVIEW` with the last lease revision and no new receipt. If the worker has no usable supplier reply by the deadline, it can flag the review even when the queue is offline.
 
-After the queue confirms expiry, only a valid delayed supplier result can add evidence against the original dispatch revision. A stop during the call or before the delayed write preserves the stop and refuses the old revision. The worker never repeats the tool call. If the queue rejects the worker's authority or cannot confirm storage, inspect the [current action](reference/automation.md#getagentaction) before taking any further step.
+A timely supplier reference can include an internal space, as in `supplier change 28`. After the queue confirms expiry, a [delayed supplier reference](managed-changes.md#record-a-delayed-supplier-reply) must contain no whitespace or `@`. A stop during the call or before the delayed write preserves the stop and refuses the old revision. The worker never repeats the tool call.
+
+If the queue denies access or cannot confirm storage, have the assigned local worker inspect the [current action](reference/automation.md#getagentaction). Edge credentials cannot read actions. Follow the [edge recovery steps](edge.md#after-an-interruption) so staff can check `ListAgentActions` by action ID or the proposing worker can use `GetAgentAction`.
 
 The [cycle summary](worker.md) counts newly observed reviews in `reviewed_later`. Both workers exit 2 with `--once` when this counter is positive. An idle restart can exit 0 while the earlier action still awaits verification.
 
