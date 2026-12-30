@@ -1,0 +1,101 @@
+namespace openmsp
+
+priv const RUNTIME_NAME: str = "OpenMSP runtime check"
+
+priv fn runtime_zone_matches(zone: time.TimeZone) -> bool {
+    // Spring transition at 2026-03-29 01:00:00 UTC.
+    zone.offset_at(1774745999).offset_secs == 3600 && zone.offset_at(1774746000).offset_secs == 7200
+}
+
+priv fn runtime_store_matches(status: StoreStatus,written: Doc,reopened: Doc) -> bool fails { Fault } {
+    let saved = written.read<Doc>("provider")?
+    let current = reopened.read<Doc>("provider")?
+    let position = written.read<Doc>("consistency")?
+    status.ready && status.initialized && status.format == FORMAT && digest_text(status.location_fingerprint) &&
+        saved.read<str>("id")? == "provider" && saved.read<str>("tenant_id")? == "_provider" &&
+        saved.read<str>("display_name")? == RUNTIME_NAME && saved.read<u64>("version")? == 1 &&
+        saved.ordered() == current.ordered() && position.read<u64>("jetstream_seq")? == 1 &&
+        position.ordered() == reopened.read<Doc>("consistency")?.ordered()
+}
+
+// Each command acquires and closes its own database connection.
+priv fn exercise_runtime_store(path: str) -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault } {
+    let bytes = std.sys.Random.bytes(32) ?? fail conflict("entropy unavailable")
+    defer bytes.zeroize()
+    let secret = std.enc.hex_str(bytes)
+    defer std.text.zeroize(mut secret)
+    initialize_store(path,secret)?
+    let input = field("display_name",RUNTIME_NAME)
+    input.number("expected_version",0)
+    let written = local_call(path,secret,.UpdateProvider,input)?
+    let status = store_status(path,secret)?
+    let reopened = local_call(path,secret,.GetProvider,Doc {})?
+    runtime_store_matches(status,written,reopened)?
+}
+
+priv fn runtime_directory(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if info.kind != .Dir || (!std.os.windows() && info.mode & 0o777 != 0o700) { return .None }
+    info.file_id()
+}
+
+priv fn runtime_removable(path: str,original: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    if original.is_none() || runtime_directory(path) != original { return false }
+    let files = std.sys.Fs.list(path) ?? return false
+    for file in files {
+        if file.kind != .File || !(file.name is "check.db" | "check.db-journal" | "check.db-wal" | "check.db-shm") {
+            return false
+        }
+    }
+    true
+}
+
+// A failed store operation still needs cleanup. Never remove a replacement
+// directory or an unrecognized entry, even when the exercise succeeded.
+priv fn finish_runtime(move dir: std.r#test.TempDir,original: Option<std.sys.FileId>) -> bool needs { std.sys.Fs } {
+    if !runtime_removable(dir.path(),original) {
+        let _ = dir.keep()
+        return false
+    }
+    (try dir.close()).is_ok()
+}
+
+priv fn runtime_drive_path(path: str) -> bool {
+    let bytes: [u8] = path
+    let prefix = std.path.parse_win_prefix(bytes)
+    (prefix.kind is .DriveAbs) && !path.contains("\x00")
+}
+
+priv fn runtime_base_for(flavor: std.path.PathFlavor) -> Option<str> needs { std.sys.Env } {
+    if flavor is .Posix { return .Some("/tmp") }
+    for name in std.path.WIN_TEMP_VARS {
+        let configured = std.sys.Env.var_strict(name) ?? return .None
+        let path = configured ?? continue
+        if path.is_empty() { continue }
+        if !runtime_drive_path(path) { return .None }
+        return .Some(move path)
+    }
+    .None
+}
+
+priv fn runtime_base() -> Option<str> needs { std.sys.Env } {
+    runtime_base_for(std.path.host_flavor())
+}
+
+priv fn verify_runtime() -> bool needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.sys.Env } {
+    let base = runtime_base() ?? return false
+    let files = ZoneFiles { portable:std.os.windows() }
+    let zone = named_zone(mut files,"Europe/Oslo") ?? return false
+    if !runtime_zone_matches(zone) { return false }
+    let dir = std.r#test.TempDir.new_in(base,"openmsp-runtime") ?? return false
+    let original = runtime_directory(dir.path())
+    if original.is_none() || !((try std.sys.Fs.list(dir.path())) is .Ok(entries) && entries.is_empty()) {
+        let _ = dir.keep()
+        return false
+    }
+    let ok = if (try dir.join("check.db")) is .Ok(path) {
+        exercise_runtime_store(path) ?? false
+    } else { false }
+    let cleaned = finish_runtime(move dir,original)
+    ok && cleaned
+}

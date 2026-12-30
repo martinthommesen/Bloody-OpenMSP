@@ -1,0 +1,276 @@
+namespace native_stage
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Image { Executable, Pie, Truncated, Text, Elf32, BigEndian, Object, Arm, Changed }
+
+priv fn sample_image(kind: Image) -> Vec<u8> {
+    let bytes: Vec<u8> = [127,69,76,70,2,1,1]
+    bytes.resize_u8(64,0)
+    bytes[16] = 2
+    bytes[18] = 62
+    match kind {
+        .Executable => {}
+        .Pie => bytes[16] = 3
+        .Truncated => bytes.truncate(19)
+        .Text => bytes[0] = 65
+        .Elf32 => bytes[4] = 1
+        .BigEndian => bytes[5] = 2
+        .Object => bytes[16] = 1
+        .Arm => bytes[18] = 183
+        .Changed => bytes[63] = 1
+    }
+    bytes
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Pin { Trusted, Other, Missing }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct Candidate { priv image: Image, priv pin: Pin }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum Change { Replace(Image), Select(Pin) }
+
+@derive(Copy)
+priv struct StageModel {}
+
+impl verify.Named<Change> for StageModel {
+    fn action_name(_m: Self,a: Change) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Candidate,Change> for StageModel {
+    fn init(_m: Self,mut out: Vec<Candidate>) { out.push(Candidate { image:.Executable,pin:.Trusted }) }
+    fn actions(_m: Self,_s: Candidate,mut out: Vec<Change>) {
+        for image in Image.values() { out.push(.Replace(image)) }
+        for pin in Pin.values() { out.push(.Select(pin)) }
+    }
+    fn step(_m: Self,s: Candidate,a: Change) -> Option<Candidate> {
+        let next = s
+        match a {
+            .Replace(image) => next.image = image
+            .Select(pin) => next.pin = pin
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: Candidate,mut errors: Vec<verify.FailureId>) {
+        let input = sample_image(s.image)
+        let approved = if s.image == .Changed { sample_image(.Executable) } else { input.clone() }
+        let digest = match s.pin {
+            .Trusted => std.enc.hex_32(std.crypto.sha256(approved.view_of()))
+            .Other => std.text.repeat("0",64)
+            .Missing => ""
+        }
+        let wanted = s.pin == .Trusted && (s.image is .Executable | .Pie)
+        if trusted_image(input.view_of(),digest) != wanted {
+            errors.push(verify.FailureId.invariant("approved Linux executable",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only an approved x86-64 executable or PIE passes the staging input check" {
+    let spec = verify.spec<StageModel,Candidate,Change>(StageModel {})
+    let run = spec.try_explore(.{ name:"native stage",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 27 && run.space.generated_edges() == 324
+}
+
+@derive(Copy,Eq,Show)
+priv enum Probe { Ready, Dirty, Root, LibraryPath, LocalOnly, FailedStart, TimedOut, WrongProgram }
+
+// Keep all child processes synthetic. Directory creation, writes, permissions,
+// link handling and digest verification use real files on Linux.
+priv layer BuildTools(probe: Probe): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let env = cmd.env ?? fail std.sys.io(.Invalid,cmd.program)
+        for item in env {
+            if item.starts_with("OPENMSP_") { fail std.sys.io(.Invalid,cmd.program) }
+        }
+        let status: std.sys.Exit = .Code { code:0 }
+        let stdout = match cmd.program {
+            "/usr/bin/id" => if probe == .Root { "0" } else { "1000" }
+            "/usr/bin/uname" => "x86_64"
+            "/usr/bin/git" => {
+                if cmd.args.contains("--show-toplevel") { cmd.cwd.clone() }
+                else if cmd.args.contains("HEAD") { std.text.repeat("a",40) }
+                else if cmd.args.contains("status") && probe == .Dirty { " M package.blood" }
+                else { "" }
+            }
+            "/usr/bin/readelf" => if probe == .LibraryPath { "(NEEDED) Shared library: [/private/path]" }
+                else if probe == .LocalOnly { "(NEEDED) Shared library: [libssl.so.3]" }
+                else { "(NEEDED) Shared library: [libssl.so.3]\n(NEEDED) Shared library: [libpq.so.5]" }
+            _ => {
+                if cmd.program != "${cmd.cwd}/openmsp" || cmd.args != ["methods","--json"] ||
+                    !env.is_empty() || cmd.timeout_ns != 30000000000 {
+                    fail std.sys.io(.Invalid,cmd.program)
+                }
+                if probe == .FailedStart { status = .Code { code:1 } }
+                if probe == .WrongProgram { "[]" }
+                else { r#"[{"name":"CreateTenant","write":true,"domain":"directory"},{"name":"UpsertBusinessCalendar","write":true},{"name":"ListBusinessCalendars","write":false}]"# }
+            }
+        }
+        let timed_out = probe == .TimedOut && cmd.program == "${cmd.cwd}/openmsp"
+        std.sys.Output { status,stdout,stderr:"private child diagnostic",timed_out }
+    }
+    ..
+}
+
+priv fn attempt(root: str,out: str,pin: str,probe: Probe) -> Result<str,Stop> needs { std.sys.Fs,std.sys.Process } {
+    let paths = StagePaths { checkout:root.clone(),destination:out.clone(),zones:"$root/zones" }
+    provide { BuildTools(probe) } { try stage(paths,pin) }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Site { New, Partial, Issued }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Action { Install, FailedStart, TimedOut, Elsewhere }
+
+@derive(Copy,Eq,Hash)
+priv struct Trial { priv site: Site, priv action: Action }
+
+priv struct PathModel { priv confirmed: Set<Trial> }
+
+impl verify.Named<Action> for PathModel {
+    fn action_name(_m: Self,a: Action) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Site,Action> for PathModel {
+    fn init(_m: Self,mut out: Vec<Site>) { out.push(.New) }
+    fn actions(_m: Self,_s: Site,mut out: Vec<Action>) {
+        for a in Action.values() { out.push(a) }
+    }
+    fn step(_m: Self,s: Site,a: Action) -> Option<Site> {
+        if a == .Elsewhere { return .Some(.Issued) }
+        if s != .New { return .Some(s) }
+        if a is .FailedStart | .TimedOut { return .Some(.Partial) }
+        .Some(.Issued)
+    }
+    fn check(m: Self,s: Site,mut errors: Vec<verify.FailureId>) {
+        for a in Action.values() {
+            if !m.confirmed.contains(Trial { site:s,action:a }) {
+                errors.push(verify.FailureId.invariant("exclusive staging",.Custom("${std.text.show(s)} ${std.text.show(a)}")))
+            }
+        }
+    }
+}
+
+priv fn verify_paths(root: str,parent: str,pin: str)
+    needs { std.sys.Fs,std.sys.Process,std.test.Asserts } fails { std.sys.IoError,std.Malformed } {
+    let confirmed = Set.new<Trial>()
+    for site in Site.values() {
+        for action in Action.values() {
+            let here = "$parent/${std.text.show(site)}-${std.text.show(action)}"
+            if site == .Issued { assert attempt(root,here,pin,.Ready).is_ok() }
+            if site == .Partial { assert attempt(root,here,pin,.FailedStart) is .Err(.Smoke) }
+            let old: Option<std.sys.Stat> = if site == .New { .None } else { .Some(std.sys.Fs.stat("$here/openmsp")?) }
+            let target = if action == .Elsewhere { "$here-retry" } else { here.clone() }
+            let probe: Probe = match action {
+                .FailedStart => .FailedStart
+                .TimedOut => .TimedOut
+                .Install | .Elsewhere => .LocalOnly
+            }
+            let result = attempt(root,target,pin,probe)
+            if old is .Some(before) {
+                if std.sys.Fs.stat("$here/openmsp")? != before ||
+                    std.sys.Fs.exists("$here/SHA256SUMS")? != (site == .Issued) { continue }
+            }
+            if target == here && site != .New {
+                if !(result is .Err(.Destination)) { continue }
+            } else if action is .FailedStart | .TimedOut {
+                if !(result is .Err(.Smoke)) || !std.sys.Fs.exists("$target/openmsp")? ||
+                    std.sys.Fs.exists("$target/SHA256SUMS")? { continue }
+            } else {
+                let .Ok(receipt) = result else { continue }
+                if digest(std.sys.Fs.read_text("$target/SHA256SUMS")?) != receipt ||
+                    std.sys.Fs.read_text("$target/RELEASE.json")?.contains("libpq") { continue }
+            }
+            let _ = confirmed.insert(Trial { site,action })
+        }
+    }
+    let spec = verify.spec<PathModel,Site,Action>(PathModel { confirmed })
+    let run = spec.try_explore(.{ name:"release destinations",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 12
+}
+
+test "native staging never replaces an occupied path or issues a failed installation" {
+    provide { std.sys.Process.Test } {
+        let ready = provide { BuildTools(.Ready) } { try smoke("/release") }
+        let timed_out = provide { BuildTools(.TimedOut) } { try smoke("/release") }
+        assert ready.is_ok()
+        assert timed_out is .Err(.Smoke)
+    }
+    if std.os.target() is .Linux {
+        provide { std.sys.Host } {
+            provide { std.sys.Process.Test } {
+                let temp = std.r#test.TempDir.with_prefix("native-stage")?
+                defer temp.close_quiet()
+                let dir = std.sys.Fs.resolve(temp.path())?
+                let root = "$dir/build"
+                let parent = "$dir/private"
+                std.sys.Fs.create_dir_mode(parent,448)?
+                std.sys.Fs.make_dir_all("$root/docs/deployment")?
+                let image = sample_image(.Pie)
+                let pin = std.enc.hex_32(std.crypto.sha256(image.view_of()))
+                std.sys.Fs.write("$root/openmsp",image)?
+                for name in ["docs/deployment/native.md","LICENSE","package.blood","package.lock","openmsp.db",".env"] {
+                    std.sys.write_text("$root/$name",name)?
+                }
+                let out = "$parent/release"
+                assert attempt(root,out,pin,.Ready) is .Err(.Host)
+                std.sys.Fs.make_dir_all("$root/zones/Europe")?
+                let alias = "$root/zones/Europe/Oslo"
+                std.sys.write_text("$root/Oslo","TZif2")?
+                std.sys.Fs.symlink("$root/Oslo",alias)?
+                assert attempt(root,out,pin,.Ready) is .Err(.Host)
+                std.sys.Fs.remove(alias)?
+                std.sys.write_text("$root/zones/base","TZif2")?
+                std.sys.Fs.symlink("../base",alias)?
+                assert attempt(root,out,pin,.Root) is .Err(.Host)
+                assert attempt(root,out,pin,.Dirty) is .Err(.Checkout)
+                assert attempt(root,out,std.text.repeat("0",64),.Ready) is .Err(.Image)
+                assert attempt(root,out,pin,.LibraryPath) is .Err(.Libraries)
+                assert !std.sys.Fs.exists(out)?
+                assert attempt(root,"relative",pin,.Ready) is .Err(.Destination)
+                std.sys.Fs.symlink(parent,"$dir/alias")?
+                assert attempt(root,"$dir/alias/release",pin,.Ready) is .Err(.Destination)
+                assert !std.sys.Fs.exists(out)?
+                std.sys.write_text("$parent/old","reserved")?
+                assert attempt(root,"$parent/old",pin,.Ready) is .Err(.Destination)
+                assert std.sys.Fs.read_text("$parent/old")? == "reserved"
+                std.sys.Fs.create_dir_mode(out,448)?
+                assert attempt(root,out,pin,.Ready) is .Err(.Destination)
+                assert std.sys.Fs.list(out)?.is_empty()
+                std.sys.Fs.symlink(out,"$parent/link")?
+                assert attempt(root,"$parent/link",pin,.Ready) is .Err(.Destination)
+                assert std.sys.Fs.list(out)?.is_empty()
+                verify_paths(root,parent,pin)?
+                assert attempt(root,"$parent/wrong",pin,.WrongProgram) is .Err(.Smoke)
+                assert !std.sys.Fs.exists("$parent/wrong/SHA256SUMS")?
+                let installed = "$parent/new release"
+                let .Ok(receipt) = attempt(root,installed,pin,.Ready) else { fail Stop.Smoke }
+                let sums = std.sys.Fs.read_text("$installed/SHA256SUMS")?
+                assert std.enc.hex_32(std.crypto.sha256(sums)) == receipt
+                assert std.sys.Fs.list(installed)?.len() == 7 && (std.sys.Fs.stat(installed)?.mode & 4095u16) == 448
+                for name in ["openmsp","LICENSE","INSTALL.md","package.blood","package.lock","RELEASE.json"] {
+                    let data = std.sys.Fs.read("$installed/$name")?
+                    let digest = std.enc.hex_32(std.crypto.sha256(data.view_of()))
+                    assert sums.contains("$digest  $name\n")
+                    let mode: u16 = if name == "openmsp" { 448 } else { 384 }
+                    assert (std.sys.Fs.stat("$installed/$name")?.mode & 4095u16) == mode
+                }
+                let release = std.sys.Fs.read_text("$installed/RELEASE.json")?
+                let info = std.json.decode<Release>(release)?
+                assert info.target == "linux-x86_64" && info.source_commit == std.text.repeat("a",40)
+                assert info.libraries == ["libssl.so.3","libpq.so.5"]
+                assert !release.contains(root) && !release.contains("private child diagnostic")
+                assert attempt(root,installed,pin,.Ready) is .Err(.Destination)
+                assert std.sys.Fs.read_text("$installed/SHA256SUMS")? == sums
+                std.sys.Fs.rename("$root/openmsp","$root/original")?
+                std.sys.Fs.symlink("$root/original","$root/openmsp")?
+                assert attempt(root,"$parent/linked",pin,.Ready) is .Err(.Image)
+                assert !std.sys.Fs.exists("$parent/linked")?
+            }
+        }
+    }
+}

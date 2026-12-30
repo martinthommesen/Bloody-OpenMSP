@@ -1,0 +1,198 @@
+namespace container_trial
+
+priv const PIN: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const CLI: str = "/opt/test tools/docker"
+priv const SOCKET: str = "/run/user/1000/docker.sock"
+
+priv fn inspection() -> str {
+    "{\"id\":\"$PIN\",\"os\":\"linux\",\"architecture\":\"amd64\",\"user\":\"10001:10001\",\"entrypoint\":[\"/opt/openmsp/openmsp\"],\"cmd\":[\"verify-runtime\"]}\n"
+}
+
+priv fn valid_output(step: u64) -> std.sys.Output {
+    if step == 4 {
+        let fault = "{\"status\":400,\"code\":\"invalid_argument\",\"message\":\"verify-runtime takes no arguments\"}\n"
+        return std.sys.Output { status:.Code { code:1 },stdout:"",stderr:fault }
+    }
+    let stdout = match step {
+        0 => inspection()
+        1 => "2 systemd true true true true\n"
+        2 => "100000 100000\n536870912\n128\n"
+        _ => "{\"ready\":true}\n"
+    }
+    std.sys.Output { status:.Code { code:0 },stdout,stderr:"" }
+}
+
+test "local qualification accepts only a complete approved image configuration" {
+    let good = inspection()
+    let other = std.text.repeat("f",64)
+    assert checked(.Inspect,PIN,valid_output(0))
+    for text in [
+        good.replace(PIN,"sha256:$other"),
+        good.replace("linux","windows"),good.replace("amd64","arm64"),
+        good.replace("10001:10001","0:0"),good.replace("10001:10001","10001"),
+        good.replace("/opt/openmsp/openmsp","/bin/sh"),
+        good.replace("verify-runtime","verify-runtime\",\"extra"),
+        good.replace("[\"verify-runtime\"]","null"),"{}"
+    ] {
+        let result = valid_output(0)
+        result.stdout = text.clone()
+        assert !checked(.Inspect,PIN,result)
+    }
+    for text in ["{\"ready\":true}","{\"ready\":true}\r\n","{\"ready\":true,\"detail\":1}\n"] {
+        let result = valid_output(3)
+        result.stdout = text.clone()
+        assert !checked(.Default,PIN,result)
+    }
+    let bad = valid_output(4)
+    bad.stderr = "{\"status\":400,\"code\":\"invalid_argument\",\"message\":\"unrelated failure\"}\n"
+    assert !checked(.Extra,PIN,bad)
+}
+
+test "all controllers must be available and report the requested limits" {
+    let engine = valid_output(1)
+    engine.stdout = "2 cgroupfs true true true true\n"
+    assert checked(.Engine,PIN,engine)
+    for report in [
+        "1 systemd true true true true","2 none true true true true",
+        "2 systemd false true true true","2 systemd true false true true",
+        "2 systemd true true false true","2 systemd true true true false"
+    ] {
+        engine.stdout = "$report\n"
+        assert !checked(.Engine,PIN,engine)
+    }
+    for (expected,wrong) in [("100000 100000","400000 100000"),("536870912","17179869184"),("128","max")] {
+        let observed = valid_output(2)
+        observed.stdout = observed.stdout.replace(expected,wrong)
+        assert !checked(.Limits,PIN,observed)
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Answer { Exact, Empty, Wrong, Mixed, Trailing, Exit, Signal, Timeout, Unavailable }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct Trial { priv step: u64, priv answer: Answer = .Exact }
+
+// The simulated process accepts just the five argument vectors in order.
+// No daemon, network access or host credentials are required.
+priv fn expected_args(step: u64) -> Vec<str> {
+    if step == 0 {
+        let fields = r#"{"id":{{json .Id}},"os":{{json .Os}},"architecture":{{json .Architecture}},"user":{{json .Config.User}},"entrypoint":{{json .Config.Entrypoint}},"cmd":{{json .Config.Cmd}}}"#
+        return ["--host","unix://$SOCKET","--config","/proc/self","image","inspect","--format",fields,PIN]
+    }
+    if step == 1 {
+        return ["--host","unix://$SOCKET","--config","/proc/self","info","--format",
+            "{{.CgroupVersion}} {{.CgroupDriver}} {{.CPUCfsQuota}} {{.CPUCfsPeriod}} {{.MemoryLimit}} {{.PidsLimit}}"]
+    }
+    let args: Vec<str> = ["--host","unix://$SOCKET","--config","/proc/self","run","--pull=never","--rm","--network","none",
+        "--read-only","--tmpfs","/tmp:size=67108864,nosuid,noexec,nodev,mode=1777","--cap-drop","ALL",
+        "--security-opt","no-new-privileges","--memory","512m","--pids-limit","128","--cpus","1","--cgroupns=private"]
+    if step == 2 { args.push("--entrypoint=/usr/bin/cat") }
+    args.push(PIN.clone())
+    if step == 2 {
+        args.push("/sys/fs/cgroup/cpu.max")
+        args.push("/sys/fs/cgroup/memory.max")
+        args.push("/sys/fs/cgroup/pids.max")
+    }
+    if step == 4 { args.push("verify-runtime"); args.push("extra") }
+    args
+}
+
+priv layer LocalClient(s: Trial,calls: std.sync.Atomic<u64>): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let step = calls.fetch_add(1,.Relaxed)
+        if step > 4 || cmd.program != CLI || cmd.args != expected_args(step) || cmd.cwd != "/" ||
+            !(cmd.env is .Some(env) && env.is_empty()) || cmd.timeout_ns != 240000000000 ||
+            !(cmd.stdout is .Capture) || !(cmd.stderr is .Capture) {
+            fail std.sys.io(.Invalid,"unexpected command")
+        }
+        let out = valid_output(step)
+        if step != s.step { return out }
+        match s.answer {
+            .Exact => {}
+            .Empty => { out.stdout = ""; out.stderr = "" }
+            .Wrong => {
+                if step == 0 { out.stdout = out.stdout.replace("amd64","arm64") }
+                else if step == 1 { out.stdout = "2 none false false false false\n" }
+                else if step == 2 { out.stdout = "400000 100000\n17179869184\nmax\n" }
+                else if step == 3 { out.stdout = "{\"ready\":false}\n" }
+                else { out.stderr = out.stderr.replace("400","409") }
+            }
+            .Mixed => {
+                if step == 4 { out.stdout = "private diagnostic" } else { out.stderr = "private diagnostic" }
+            }
+            .Trailing => {
+                if step == 4 { out.stderr.push("private diagnostic") } else { out.stdout.push("private diagnostic") }
+            }
+            .Exit => out.status = .Code { code:if step == 4 { 0 } else { 1 } }
+            .Signal => out.status = .Signal { number:9 }
+            .Timeout => out.timed_out = true
+            .Unavailable => fail std.sys.io(.NotFound,"private diagnostic")
+        }
+        out
+    }
+    ..
+}
+
+priv fn measured_check(host: std.os.Os,args: Vec<str>,s: Trial,calls: std.sync.Atomic<u64>) -> u8
+    needs { std.sys.Process,std.sys.Stdio } {
+    provide { LocalClient(s,calls) } { qualify(host,args) }
+}
+
+priv fn exercise(host: std.os.Os,args: Vec<str>,s: Trial,expected: u8,count: u64) -> bool {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    provide { std.sys.Process.Test,std.sys.Stdio.Capture } {
+        let code = measured_check(host,args,s,calls)
+        let receipt = std.sys.Stdio.Capture.stdout_text() ?? return false
+        let log = std.sys.Stdio.Capture.stderr_text() ?? return false
+        if code != expected || calls.load(.Relaxed) != count { return false }
+        if code == 0 { return receipt == "$PIN\n" && log.is_empty() }
+        receipt.is_empty() && !log.is_empty() && !log.contains("private diagnostic") && !log.contains(PIN) &&
+            !log.contains("ready") && !log.contains("invalid_argument")
+    }
+}
+
+test "untrusted arguments stop before any child and a fresh check can start after a refusal" {
+    let exact = Trial { step:0 }
+    let refused: Vec<Vec<str>> = [[],[CLI,SOCKET],[CLI,SOCKET,PIN,"extra"],["docker",SOCKET,PIN],
+        [CLI,"docker.sock",PIN],[CLI,"tcp://localhost:2375",PIN],[CLI,"/tmp/a/../docker.sock",PIN],
+        [CLI,"/tmp/docker.sock?extra",PIN],[CLI,SOCKET,"example:latest"],[CLI,SOCKET,"sha256:abc"],
+        [CLI,SOCKET,PIN.replace("ab","Ab")],[CLI,SOCKET,"$PIN "],[CLI,SOCKET,PIN.replace("0123","z123")]]
+    for input in refused { assert exercise(.Linux,input,exact,2,0) }
+    let args: Vec<str> = [CLI,SOCKET,PIN]
+    assert exercise(.Windows,args,exact,2,0)
+    assert exercise(.Linux,args,Trial { step:1,answer:.Unavailable },1,2)
+    assert exercise(.Linux,args,Trial { step:1,answer:.Wrong },1,2)
+    assert exercise(.Linux,args,Trial { step:2,answer:.Wrong },1,3)
+    assert exercise(.Linux,args,exact,0,5)
+}
+
+@derive(Copy)
+priv struct Qualification {}
+
+impl verify.Named<Answer> for Qualification {
+    fn action_name(_m: Self,a: Answer) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Trial,Answer> for Qualification {
+    fn init(_m: Self,mut out: Vec<Trial>) { for i in 0..5 { out.push(Trial { step:i }) } }
+    fn actions(_m: Self,_s: Trial,mut out: Vec<Answer>) {
+        for answer in Answer.values() { out.push(answer) }
+    }
+    fn step(_m: Self,s: Trial,a: Answer) -> Option<Trial> { .Some(Trial { step:s.step,answer:a }) }
+    fn check(_m: Self,s: Trial,mut errors: Vec<verify.FailureId>) {
+        let code: u8 = if s.answer == .Exact { 0 } else { 1 }
+        let count = if s.answer == .Exact { 5u64 } else { s.step+1 }
+        if !exercise(.Linux,[CLI,SOCKET,PIN],s,code,count) {
+            errors.push(verify.FailureId.invariant("offline image check",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: never launch the next command or issue a receipt after a failed image check" {
+    let spec = verify.spec<Qualification,Trial,Answer>(Qualification {})
+    let run = spec.try_explore(.{ name:"offline image check",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 45 && run.space.generated_edges() == 405
+}

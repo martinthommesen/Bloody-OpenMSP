@@ -1,0 +1,134 @@
+namespace runtime_job
+
+priv const TEST_DIGEST: str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+priv const ROOT: str = "../../deploy/kubernetes"
+
+priv fn expected_job() -> str needs { std.sys.Fs } fails { std.sys.IoError,std.Malformed,std.json.Bad } {
+    std.json.Value.parse(std.sys.Fs.read_text("$ROOT/job.json.in")?)?.encode()
+}
+
+test "a staged manifest digest renders only the reviewed isolated runtime Job" {
+    provide { std.sys.Host } {
+        let expected = expected_job()?.replace("MANIFEST_DIGEST",TEST_DIGEST)
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg(TEST_DIGEST)
+            assert main() == 0
+            assert std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+            assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+            std.sys.Stdio.Capture.clear_stdout()
+            std.sys.Env.Test.push_arg("do-not-echo")
+            assert main() == 2
+            assert std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert !std.sys.Stdio.Capture.stderr_text()?.contains("do-not-echo")
+        }
+    }
+}
+
+priv layer FailedWrite: std.sys.Stdio needs { std.sys.Stdio } {
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { fail std.sys.io(.Invalid,"stdout") }
+    ..
+}
+
+test "a failed Job output is reported and the same manifest can be rendered again" {
+    provide { std.sys.Host } {
+        let expected = expected_job()?.replace("MANIFEST_DIGEST",TEST_DIGEST)
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture } {
+            std.sys.Env.Test.push_arg(TEST_DIGEST)
+            let status = provide { FailedWrite } { main() }
+            assert status == 1 && std.sys.Stdio.Capture.stdout_text()?.is_empty()
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("Discard the incomplete file")
+            assert main() == 0 && std.sys.Stdio.Capture.stdout_text()? == "$expected\n"
+        }
+    }
+}
+
+test "the dedicated namespace restricts Pods, denies both network directions and grants no credentials" {
+    provide { std.sys.Host } {
+        let space = std.json.Value.parse(std.sys.Fs.read_text("$ROOT/namespace.json")?)?
+        assert space.encode() == r#"{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"openmsp-qualification","labels":{"pod-security.kubernetes.io/enforce":"restricted","pod-security.kubernetes.io/enforce-version":"latest"}}}"#
+        let account = std.json.Value.parse(std.sys.Fs.read_text("$ROOT/service-account.json")?)?
+        assert account.encode() == r#"{"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"openmsp-check","namespace":"openmsp-qualification"},"automountServiceAccountToken":false}"#
+        let policy = std.json.Value.parse(std.sys.Fs.read_text("$ROOT/network-policy.json")?)?
+        assert policy.encode() == r#"{"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"deny-all","namespace":"openmsp-qualification"},"spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":[],"egress":[]}}"#
+    }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Input {
+    First, Second, Missing, Extra, Tag, Algorithm, Repository, Short, Long, Uppercase, NonHex, Unicode, Newline, Zero
+}
+
+priv struct LayoutModel { priv expected: str }
+
+priv fn example(input: Input) -> Vec<str> {
+    match input {
+        .First => [TEST_DIGEST]
+        .Second => ["sha256:${std.enc.hex_32([255u8; 32])}"]
+        .Missing => []
+        .Extra => [TEST_DIGEST,"serve"]
+        .Tag => ["latest"]
+        .Algorithm => [TEST_DIGEST.replace("sha256","sha512")]
+        .Repository => ["other.invalid/openmsp@$TEST_DIGEST"]
+        .Short => [TEST_DIGEST[0..70]]
+        .Long => ["${TEST_DIGEST}0"]
+        .Uppercase => [TEST_DIGEST.replace("f","F")]
+        .NonHex => [TEST_DIGEST.replace("b","g")]
+        .Unicode => [TEST_DIGEST.replace("ab","ø")]
+        .Newline => [TEST_DIGEST.replace("e","\n")]
+        .Zero => ["sha256:${std.enc.hex_32([0u8; 32])}"]
+    }
+}
+
+priv fn matches_job(expected: str,args: Vec<str>,valid: bool) -> bool {
+    let digest = selected_manifest(args) ?? return !valid
+    valid && args.len() == 1 &&
+        std.json.encode(qualification_job(digest)) == expected.replace("MANIFEST_DIGEST",args[0])
+}
+
+impl verify.Named<Input> for LayoutModel {
+    fn action_name(_m: Self,a: Input) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Input,Input> for LayoutModel {
+    fn init(_m: Self,mut out: Vec<Input>) { out.push(.First) }
+    fn actions(_m: Self,s: Input,mut out: Vec<Input>) {
+        if s == .First {
+            for value in Input.values() { out.push(value) }
+        } else {
+            out.push(s)
+            out.push(.First)
+        }
+    }
+    fn step(_m: Self,_s: Input,a: Input) -> Option<Input> { .Some(a) }
+    fn check(m: Self,s: Input,mut errors: Vec<verify.FailureId>) {
+        if !matches_job(m.expected,example(s),s is .First | .Second) {
+            errors.push(verify.FailureId.invariant("RuntimeJob",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: only a canonical manifest digest can select the fixed offline runtime check" {
+    provide { std.sys.Host } {
+        let spec = verify.spec<LayoutModel,Input,Input>(LayoutModel { expected:expected_job()? })
+        let run = spec.try_explore(.{ name:"RuntimeJob",deadlock:true })
+        run.verdict.assert_proved()
+        assert run.space.states_len() == 14 && run.space.generated_edges() == 40
+    }
+}
+
+priv fn generated_image(expected: str,mut draws: std.Tape) -> bool {
+    let bytes = [0u8; 32]
+    for i in 0..31 { bytes[i] = draws.pick(256).to_u8() }
+    bytes[31] = (1+draws.pick(255)).to_u8()
+    let hex = std.enc.hex_32(bytes)
+    let at = draws.pick(64)
+    let invalid = "sha256:${hex[0..at]}g${hex[at+1..]}"
+    matches_job(expected,["sha256:$hex"],true) && matches_job(expected,[invalid],false)
+}
+
+test "generated image changes leave every other Job field fixed and reject a damaged digit" {
+    provide { std.sys.Host } {
+        let expected = expected_job()?
+        verify.property(.{ name:"RuntimeImage",seed:6591,trials:64 }) { mut draws => generated_image(expected,mut draws) }
+    }
+}
