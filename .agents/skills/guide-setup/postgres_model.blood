@@ -45,7 +45,7 @@ test "temporary comparisons run once before fresh installation without timing th
             for phase in Phase.values() {
                 let calls = 0u64
                 for stage in Stage.values() {
-                    if !needed(phase,stage) { continue }
+                    if !needed(phase,stage,t.stream) { continue }
                     let cmd = stage_command(t,phase,stage)
                     if cmd.program != t.compiler { continue }
                     calls += 1
@@ -77,12 +77,57 @@ test "only explicit measurement reaches the fresh native test" {
         t.measure = .Paired
         for phase in Phase.values() {
             for stage in Stage.values() {
-                if !needed(phase,stage) { continue }
+                if !needed(phase,stage,t.stream) { continue }
                 let cmd = stage_command(t,phase,stage)
                 let enabled = phase == .Fresh && stage == .Live
                 let env = cmd.env ?? []
                 assert env.contains("OPENMSP_TEST_MEASURE=1") == enabled
-                assert cmd.args.contains("--show-output") == enabled
+                assert cmd.args.contains("--show-output") == (stage == .Controls || enabled)
+            }
+        }
+    }
+}
+
+priv fn control_fixture(timed: bool) -> str {
+    let line = if timed { "PostgreSQL timing controls verified." } else { "PostgreSQL alarm controls verified." }
+    let title = "openmsp.alarm qualification compares the private record store with a fresh v25 fixture"
+    let one = SUCCESS.replace("=2","=1")
+    "query-v2 test scope=reaching\n$title (depth 0, Direct) native\n  pass cases=1\n$line\n\n$one"
+}
+
+test "the control marker must match the selected alarm trial and one uncached native pass" {
+    for mode in Timing.values() {
+        let raw = control_fixture(mode != .Off)
+        assert controls_passed(raw,mode) && controls_passed("$raw\n",mode)
+        for bad in ["",control_fixture(mode == .Off),SUCCESS.replace("=2","=1"),
+            raw.replace("openmsp.","other."),raw.replace("Direct","Reached"),raw.replace("native","vm"),
+            raw.replace("cases=1","cases=2"),raw.replace("verified.","pending."),
+            raw.replace("executed=1","executed=0"),raw.replace("passed=1","passed=0"),
+            raw.replace("failed=0","failed=1"),raw.replace("skipped=0","skipped=1"),
+            raw.replace("refused=0","refused=1"),"$raw cached=1","$raw\n$raw","\n$raw","$raw\n\n",
+            raw.replace("verified.","verified.\nOPENMSP_MEASURE=unexpected")] {
+            assert !controls_passed(bad,mode)
+        }
+    }
+}
+
+test "only a complete and cleaned up alarm run reports the selected controls" {
+    for mode in Timing.values() {
+        let t = trial()
+        t.measure = mode
+        let marker = if mode == .Off { "PostgreSQL alarm controls verified." } else { "PostgreSQL timing controls verified." }
+        let progress = Progress { report:if mode == .Off { "" } else { "validated" } }
+        for (count,source,target) in [(1u64,true,true),(0u64,true,true),(1u64,false,true),(1u64,true,false)] {
+            provide { std.sys.Stdio.Capture } {
+                let status = comparison_result(t,progress,.Some(count),source,target)
+                let log = std.sys.Stdio.Capture.stderr_text()?
+                let out = std.sys.Stdio.Capture.stdout_text()?
+                if count == 1 && source && target {
+                    assert status == 0 && log.starts_with("$marker\nPostgreSQL alarm comparison passed.")
+                    assert out == (if mode == .Off { "" } else { "validated\n" })
+                } else {
+                    assert status != 0 && log.is_empty() && out.is_empty()
+                }
             }
         }
     }
@@ -418,9 +463,10 @@ priv enum Response { Good, Failed, TimedOut, Missing, Wrong }
 @derive(Copy,Eq,Hash,Show)
 priv struct Attempt { priv phase: Phase, priv stage: Stage, priv answer: Response, priv measure: Timing }
 
-priv fn expected_stages(phase: Phase) -> Vec<Stage> {
+priv fn expected_stages(phase: Phase,stream: bool = false) -> Vec<Stage> {
     match phase {
-        .Fresh => [.Inspect,.Create,.Schema,.Grants,.Client,.Live,.Records]
+        .Fresh if stream => [.Inspect,.Create,.Schema,.Grants,.Client,.Live,.Records]
+        .Fresh => [.Inspect,.Create,.Schema,.Grants,.Client,.Controls,.Live,.Records]
         .Reopen => [.Inspect,.Grants,.Client,.Live,.Records,.Dump]
         .Restored => [.Inspect,.Create,.Restore,.Grants,.Client,.Live,.Records]
     }
@@ -438,28 +484,33 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
         let libs = if target_tools { "/target/lib:/build/lib" } else { "/build/lib" }
         assert cmd.timeout_ns > 0
         assert env.contains("LD_LIBRARY_PATH=$libs")
-        assert env.contains("BLOOD_CACHE_DIR=/private/build") == (stage == .Live)
-        assert env.contains("BLOOD_PKG_CACHE=/private/packages") == (stage == .Live)
+        let native = stage is .Controls | .Live
+        assert env.contains("BLOOD_CACHE_DIR=/private/build") == native
+        assert env.contains("BLOOD_PKG_CACHE=/private/packages") == native
         assert env.contains("OPENMSP_TEST_MEASURE=1") == (measuring && s.measure == .Paired)
         assert env.contains("OPENMSP_TEST_CYCLES=1") == (measuring && s.measure == .Cycles)
+        let settings = 0u64
         for item in env {
+            if item.starts_with("OPENMSP_TEST_") { settings += 1 }
             assert !item.starts_with("OPENMSP_SECRET=") && !item.starts_with("PG")
             if item.starts_with("OPENMSP_TEST_MEASURE=") { assert item == "OPENMSP_TEST_MEASURE=1" }
             if item.starts_with("OPENMSP_TEST_CYCLES=") { assert item == "OPENMSP_TEST_CYCLES=1" }
-            if item.starts_with("OPENMSP_TEST_RECOVERY=") {
-                assert stage == .Live && s.phase != .Fresh && item == "OPENMSP_TEST_RECOVERY=reopen"
-            }
         }
-        if stage == .Live {
-            assert cmd.program == "/selected/blood"
+        if native {
+            assert cmd.program == "/selected/blood" && cmd.timeout_ns == 7_200_000_000_000
+            assert cmd.stderr is .MergeStdout
+            let controls = if s.measure == .Off { "controls" } else { "timing-controls" }
+            assert env.contains("OPENMSP_TEST_RECOVERY=$controls") == (stage == .Controls)
+            assert settings == (if stage == .Controls || s.phase != .Fresh || measuring { 3u64 } else { 2u64 })
             let args: Vec<str> = ["test","tests/postgres/live.blood","--engine","native"]
-            if measuring { args.push("--show-output") }
+            if measuring || stage == .Controls { args.push("--show-output") }
             assert cmd.args == args
             assert env.contains("OPENMSP_TEST_SOCKET=$root") && env.contains("OPENMSP_TEST_USER=qa-user")
-            assert env.contains("BLOOD_NO_VERDICT_CACHE=1")
+            assert env.contains("BLOOD_NO_VERDICT_CACHE=1") && env.contains("BLOOD_TOOLCHAIN_AUTO=0")
             assert env.contains("LIBRARY_PATH=$libs")
             assert env.contains("OPENMSP_TEST_RECOVERY=reopen") == (s.phase != .Fresh)
         } else {
+            assert settings == 0
             assert cmd.args.contains("-w") && cmd.args.contains(root) && cmd.args.contains("57543")
             assert cmd.args.contains(if stage == .Client { "openmsp" } else { "qa-user" })
             let db = if stage is .Create | .Inspect { "postgres" } else { "qualification" }
@@ -502,6 +553,7 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
             .Dump | .Restore => ""
             .Grants => "$PRIOR_GRANTS,transfer_progress.INSERT,transfer_progress.SELECT"
             .Client => "peer:qa-user"
+            .Controls => control_fixture(s.measure != .Off)
             .Live if measuring && s.measure == .Cycles => cycle_output(cycle_fixture())
             .Live if measuring => measured_fixture()
             .Live if s.measure != .Off => SUCCESS.replace("=2","=1")
@@ -511,6 +563,7 @@ priv layer FakePostgres(s: Attempt,calls: std.sync.Atomic<u64>,replacement: Opti
         if stage == s.stage && replacement is .Some(reply) { good = reply.clone() }
         let stdout = match answer {
             .Missing => ""
+            .Wrong if stage == .Controls => control_fixture(s.measure == .Off)
             .Wrong if stage == .Grants => good.replace(",records.sealed.UPDATE","")
             .Wrong if stage == .Records && s.phase != .Fresh => good.replace("|23|","|24|")
             .Wrong => "wrong"
@@ -531,6 +584,7 @@ priv fn observed(s: Attempt,calls: std.sync.Atomic<u64>) -> bool needs { std.sys
     let t = trial()
     t.measure = s.measure
     let result: Result<u64,Stage> = provide { FakePostgres(s,calls,.None) } { try qualification(t,s.phase,mut progress) }
+    if progress.stream.is_some() { return false }
     if s.phase == .Fresh && s.answer != .Good {
         if progress.baseline.is_some() { return false }
     } else if progress.baseline != .Some(expected_counts) { return false }
@@ -598,6 +652,9 @@ test "model: fresh, reopened and restored comparisons require all stages and con
         std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","ambient")
         std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","ambient")
         std.sys.Env.Test.set("OPENMSP_TEST_CYCLES","ambient")
+        std.sys.Env.Test.set("OPENMSP_TEST_STREAM","ambient")
+        std.sys.Env.Test.set("OPENMSP_TEST_INVENTORY","ambient")
+        std.sys.Env.Test.set("OPENMSP_TEST_CHECKED_ALARM","ambient")
         std.sys.Env.Test.set("HOME","/build")
         std.sys.Env.Test.set("PATH","/build/bin")
         std.sys.Env.Test.set("LD_LIBRARY_PATH","/build/lib")
@@ -620,7 +677,7 @@ test "model: fresh, reopened and restored comparisons require all stages and con
     let spec = verify.spec<Qualification,Attempt,Response>(Qualification {passed})
     let run = spec.try_explore(.{name:"PostgresQualification",deadlock:true})
     run.verdict.assert_proved()
-    assert run.space.states_len() == 300 && run.space.generated_edges() == 1500
+    assert run.space.states_len() == 315 && run.space.generated_edges() == 1575
 }
 
 priv layer FreshCluster: std.sys.Process needs { std.sys.Process } {
