@@ -6,7 +6,7 @@ A shop still cannot take payments after a carrier reports recovery. A branch emp
 
 Open **Cases and notices** and choose a site. You can filter the list by service delivery. A site viewer can read notices and mark them as read. This changes only that reader’s inbox. With support access you can also see cases, customer deadlines and their status.
 
-- Choose **Report a problem**. If you filtered by delivery, the form uses that service. From **All services**, select the affected service and choose **Check available support**. If a duty picker appears, select a duty and choose **Check available support**. The form opens only when you can request support for that duty. Use **Change duty** to check another one.
+- Choose **Report a problem**. If you filtered by delivery, the form uses that service. From **All services**, select the affected service and choose **Check available support**. If a duty picker appears, select a duty and choose **Check available support**. The form opens only when you can request support for that duty. If the workspace cannot check support, contact your provider. When another duty applies, use **Change duty** to check it without losing the service or related case.
 - Enter a subject and describe the symptoms. Use **Submit request** once. If support becomes unavailable before submission, the request is not saved. Contact your provider for help. If the connection drops, check your cases before trying again.
 - To follow up about a shared outage, open the monitored incident and choose **Report a related problem**. To follow up after a private case closes, use **Open a follow-up**. The conversation stays private in either case.
 - To read a reply, open your case. The newest message appears first. **Needs your reply** shows reports waiting for your information. **Awaiting provider** shows other open reports where you sent the last message.
@@ -17,7 +17,7 @@ Provider staff can filter by **Needs a reply**. Use **Send reply** to write to t
 
 1. Select the company site. Use a client or requester account with both `VIEW` and `SUPPORT` at that site.
 2. Find the affected [delivery](service-map.md) and its current version. Call [ListSupportDuties](reference/agreements.md#listsupportduties) for that site and delivery. Keep the duty label exactly as published, including spaces and capitalization.
-3. Call [GetSupportCoverage](reference/agreements.md#getsupportcoverage) with `site_id`, `service_id`, `service_version`, `duty` and `check_intake` set to `true`. If `coverage.report_available` is false, contact your provider before writing a report.
+3. Call [GetSupportCoverage](reference/agreements.md#getsupportcoverage) with `site_id`, `service_id`, `service_version`, `duty` and `check_intake` set to `true`. Continue only when `coverage.report_available` is true. Contact your provider if the result is false or the check reports a missing time zone.
 4. Use [RequestServiceSupport](reference/assurance.md#requestservicesupport) with the same site, delivery, version and duty. Omit `check_intake`. Supply a plain subject and the symptoms, location and business impact. Leave out passwords and personal data. A word containing `@` is redacted. Other text can still identify people.
 5. Save the returned case reference. Use the same idempotency key and unchanged input if the response was lost. Use a new key for each new report or reply.
 
