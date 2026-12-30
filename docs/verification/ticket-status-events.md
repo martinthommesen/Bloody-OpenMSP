@@ -1,0 +1,63 @@
+# Verify ticket status notifications
+
+Register a [TMF621 hub](../protocols.md#subscribe-to-events) with `query` set to `eventType=TroubleTicketStatusChangeEvent`. Approve the [worker destination](../worker.md#approve-a-destination) separately. Move an incident from open to in progress. Check the receiver for one [status event](https://github.com/tmforum-apis/TMF621_TroubleTicket/blob/main/TMF621-Trouble_Ticket-v5.0.1.oas.yaml#L3679-L3708). This example uses synthetic identifiers.
+
+```json
+{
+  "@type": "TroubleTicketStatusChangeEvent",
+  "eventType": "TroubleTicketStatusChangeEvent",
+  "eventId": "af2969ff5297f86481e3771831beebe5f90889c338f71b75ceffe5e10419f8ec",
+  "eventTime": "2027-01-15T08:00:05Z",
+  "correlationId": "64104272-047c-81fc-a242-9a0305f66576",
+  "event": {
+    "troubleTicket": {
+      "@type": "TroubleTicket",
+      "id": "64104272-047c-81fc-a242-9a0305f66576",
+      "href": "/tmf-api/troubleTicket/v5/troubleTicket/64104272-047c-81fc-a242-9a0305f66576",
+      "status": "inProgress",
+      "statusChangeDate": "2027-01-15T08:00:05Z"
+    }
+  }
+}
+```
+
+Use the company from the [authenticated delivery](../worker.md#event-contract) and an authorized account to read the ticket. For company `acme`, append `?tenantId=acme&fields=status,statusChangeDate` to the link. At the same revision, the returned item must equal `event.troubleTicket`. The notice excludes the requester, title, comments, change reason and other ticket details.
+
+The [outbox](../../domains/deliveries/outbox.blood) records the timeline entry's sequence on the delivery and uses its hash as `eventId`. All matching subscriptions share that event ID. Each gets its own delivery ID. Deduplicate attempts by the delivery ID in the request header. Group changes by company and `correlationId`, the ticket ID. Two changes can share a timestamp or arrive out of order. Read the current ticket to reconcile them.
+
+## Compare the visible status
+
+The [ticket projection](../../domains/integrations/ticket_status.blood) maps local states to the TMF621 v5.0.1 vocabulary. The same mapping applies to item and collection reads.
+
+| Local lifecycle state | Ticket status |
+| --- | --- |
+| `OPEN`, `ACKNOWLEDGED` | `acknowledged` |
+| `IN_PROGRESS` | `inProgress` |
+| `WAITING_CUSTOMER`, `WAITING_VENDOR`, `WAITING_CHANGE`, `AWAITING_CLIENT_INFO`, `PENDING` | `pending` |
+| `AWAITING_CLIENT_SIGN_OFF`, `HELD` | `held` |
+| `REJECTED`, `CANCELLED`, `CLOSED`, `RESOLVED` | `rejected`, `cancelled`, `closed`, `resolved` respectively |
+
+On upgrade, refetch cached tickets without `If-None-Match`. The three `WAITING_*` states now render as `pending` on tickets. A full [validator](tmf-fields.md) can retain the same revision across that change. The local lifecycle, stored revisions and existing delivery bodies stay intact. Earlier transitions are never backfilled.
+
+Only a transition between different projected statuses produces the status event. For example, moving from `OPEN` to `ACKNOWLEDGED` still updates the local history and change date. The local work upsert still fires. An unfiltered subscription receives both events on a move from `OPEN` to `IN_PROGRESS`. Each event has its own source entry. Only approve destinations trusted with internal company records.
+
+## Run the checks
+
+Use the [pinned Blood toolchain](../toolchain.md) from the checkout root.
+
+```sh
+blood test tests/tmf/status_event.blood tests/worker/ticket_status.blood --engine native
+blood test tests/state/tmf/ticket_status.blood tests/state/tmf/ticket_fanout.blood tests/state/discovery.blood --engine native
+blood test tests/workflow_regressions.blood tests/recovery/settlement.blood tests/worker/event_body.blood --engine native
+```
+
+Require a nonempty exhaustive `Proved` result for each model.
+
+| Model | Finite inputs and expected outcome |
+| --- | --- |
+| [TicketStatus](../../tests/state/tmf/ticket_status.blood) | 484 states and 21,296 edges. Set either starting or requested state to any of the 22 local lifecycle states. Compare a staff command with the independent transition table and ticket spelling. Invalid states and refused moves must preserve both partitions. Each accepted move adds one timeline entry. The status-only subscription gets exactly one notification when the projected status changes. |
+| [TicketFanout](../../tests/state/tmf/ticket_fanout.blood) | 72 states and 1,008 edges. Combine creation, edit, comment, change, equivalent status or restricted case closure with six filters and active or retired registration. Check all events, local upserts, status events, a case mismatch, a matching text fragment and a title absent from the status body. Require the exact selected payloads and no second write on a keyed retry. |
+
+The [HTTP and outbox checks](../../tests/tmf/status_event.blood) compare the reopened queue with the authorized read and reject altered history. The [worker scenario](../../tests/worker/ticket_status.blood) uses a simulated receiver to check the signed bytes, current approval, replacement lease, revoked reader, dead-letter replay and retirement. The [swarm rollback test](../../tests/worker/event_body.blood) forces an oversized local upsert after a status change. Both companies must remain unchanged until a corrected retry. [Automatic recovery](../../tests/recovery/settlement.blood) must preserve alarm events and page handling.
+
+These checks cover synthetic tickets and the local queue. The finite models exclude concurrent actors, arbitrary filters and histories, transport and crashes. The [private PostgreSQL comparison](record-deliveries.md) accepts only active alarm hubs. This subset establishes no TM Forum certification.
