@@ -1,20 +1,20 @@
 # Check a Linux image offline
 
-Build an image that checks its own runtime without a compiler, database mount, credentials, listener or external connection. The [Dockerfile](../../deploy/oci/Dockerfile) installs one [staged Linux release](native.md) and the time-zone data for the [runtime check](verify-runtime.md). The default process exits after that check. Running a service, attaching a persistent volume and enabling remote access require separate qualification.
+Build an image that checks its own runtime without a compiler, database mount, credentials, listener or external connection. The [Dockerfile](../../deploy/oci/Dockerfile) installs one [staged Linux release](native.md) with the client libraries and time-zone data for the [runtime check](verify-runtime.md). The default process exits after that check. Running a service, attaching a persistent volume and enabling remote access require separate qualification.
 
 Use a trusted Linux x86-64-v3 host, a local Docker Engine with BuildKit, Buildx and delegated cgroup v2 controllers for CPU, memory and process limits, Bash, GNU coreutils and an unprivileged account. Access to a Docker socket grants control over that daemon. Use a dedicated builder. Keep the host, daemon and build context under your control throughout.
 
 ## Prepare the inputs
 
 1. Stage the release using the [native procedure](native.md#stage-on-the-build-host). Retain the approved binary digest and the separately recorded manifest digest. Keep the original staged directory unchanged.
-2. Preload the pinned Linux amd64 base from the [Ubuntu official image](https://hub.docker.com/_/ubuntu). Verify its manifest against the digest in the Dockerfile. The base supplies the loader, C runtime and OpenSSL. It lacks the Oslo zone.
-3. Obtain `tzdata_2026f-0ubuntu0.26.04.1_all.deb` from the [Ubuntu archive](https://archive.ubuntu.com/ubuntu/pool/main/t/tzdata/). Check the package hash against the signed Ubuntu 26.04 `resolute-updates` main index. If the archive has advanced, review the new package, update the pin and repeat the checks. Do the same when updating the base or runtime libraries. A missing library or zone must stop the build.
+2. Preload the pinned Linux amd64 base from the [Ubuntu official image](https://hub.docker.com/_/ubuntu). Verify its manifest against the digest in the Dockerfile. The base supplies the loader, C runtime and OpenSSL. It lacks the Oslo zone and the [PostgreSQL client](../verification/postgres.md) libraries. A Linux binary can require `libpq.so.5` at process startup even when the command uses only local storage.
+3. Obtain the paths in the [package list](../../deploy/oci/ubuntu-amd64.sha256) from the [Ubuntu archive](https://archive.ubuntu.com/ubuntu/). Preserve the paths under a private directory. Check the hashes against the signed Ubuntu 26.04 `resolute` and `resolute-updates` main amd64 indexes. The list includes tzdata, [libpq5](https://packages.ubuntu.com/resolute/libpq5) and its missing dependencies. On an update review the full set against the base, update the list and its SHA-256 in the Dockerfile, then repeat the build and checks. A missing library or zone must stop the build.
 
 Use a connected staging machine or an approved offline mirror to acquire the verified inputs. In a disconnected build the local builder must already have the base and frontend. The network setting below applies to build steps. Registry and image transfer are separate from those steps.
 
 ## Build without a store or keys
 
-From the checkout root, set `release` to the absolute staged directory, `MANIFEST_SHA256` to the independently retained SHA-256 of `SHA256SUMS` and `TZ_PACKAGE` to the absolute package filename. Set `DOCKER_SOCKET` to the local daemon's absolute Unix socket path. Use a fresh private context so no unrelated files are sent to the builder.
+From the checkout root, set `release` to the absolute staged directory, `MANIFEST_SHA256` to the independently retained SHA-256 of `SHA256SUMS` and `UBUNTU_PACKAGES` to the absolute directory containing `pool/main`. Set `DOCKER_SOCKET` to the local daemon's absolute Unix socket path. Use a fresh private context so no unrelated files are sent to the builder.
 
 ```bash
 set -euo pipefail
@@ -28,7 +28,13 @@ for name in openmsp LICENSE package.blood package.lock INSTALL.md RELEASE.json S
 do
     cp -- "${release:?select the staged release}/$name" "$trial/context/$name"
 done
-cp -- "${TZ_PACKAGE:?select the verified package}" "$trial/context/tzdata_2026f-0ubuntu0.26.04.1_all.deb"
+cp -- deploy/oci/ubuntu-amd64.sha256 "$trial/context/"
+while read -r digest package
+do
+    mkdir -p -- "$trial/context/${package%/*}"
+    cp -- "${UBUNTU_PACKAGES:?select the verified packages}/$package" "$trial/context/$package"
+done < deploy/oci/ubuntu-amd64.sha256
+(cd "$trial/context" && sha256sum --check --strict ubuntu-amd64.sha256)
 env -i HOME="$trial/client" PATH=/usr/local/bin:/usr/bin:/bin \
     "$docker_bin" --config "$trial/client" --host "unix://$socket" \
     buildx build --builder default --platform linux/amd64 \
@@ -40,7 +46,7 @@ image=$(cat "$trial/image.id")
 
 The empty client configuration and environment prevent a saved context or builder selection from redirecting this build. Install Buildx as a trusted system plugin. The default builder must use the selected local daemon's Docker driver.
 
-The build checks the manifest and all six files, checks and installs the pinned package, and runs the installed binary as UID and GID 10001. Keep the generated image ID with the build record. Check the builder and release evidence before running it. Avoid publishing a development build.
+The build checks the manifest and all six files, verifies the package list and installs all eleven pinned packages, and runs the installed binary as UID and GID 10001. Keep the generated image ID with the build record. Check the builder and release evidence before running it. Avoid publishing a development build.
 
 ## Run the checks
 

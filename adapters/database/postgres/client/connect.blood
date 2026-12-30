@@ -1,0 +1,75 @@
+namespace openmsp.postgres
+
+priv fn supported(version: i32) -> bool { version >= 170000 && version < 190000 }
+
+priv fn matching_versions(client: i32,server: i32) -> bool {
+    supported(client) && client / 10000 == server / 10000
+}
+
+priv fn open_socket(config: Config,passfile: str) -> Connection needs { Pg } fails { Error } {
+    provide { std.mem.Arena } {
+        let keys: Vec<u64> = []
+        let values: Vec<u64> = []
+        for (key,value) in [
+            ("host",config.directory.clone()),("port","${config.port}"),
+            ("dbname","qualification"),("user","openmsp"),
+            ("requirepeer",config.server.clone()),("require_auth","none"),
+            ("passfile",passfile.clone()),("sslmode","disable"),("gssencmode","disable"),
+            ("client_encoding","UTF8"),("application_name","openmsp_qualification"),
+            ("options","-csearch_path=pg_catalog -cclient_min_messages=error -clock_timeout=5s -cstatement_timeout=15s -cidle_in_transaction_session_timeout=10s -ctransaction_timeout=30s -csynchronous_commit=on")
+        ] {
+            let name = std.ffi.CStr.from_str(key) ?? fail Error.Failed
+            let word = std.ffi.CStr.from_str(value) ?? fail Error.Failed
+            keys.push(name.as_ptr())
+            values.push(word.as_ptr())
+        }
+        // libpq reads parallel, null-terminated arrays only during this call.
+        keys.push(0)
+        values.push(0)
+        Pg.begin(keys.view_of(),values.view_of(),0) ?? fail Error.Failed
+    }
+}
+
+priv fn same_peer(rows: Vec<Vec<str>>,client: str) -> bool {
+    rows.len() == 1 && rows[0].len() == 6 &&
+        rows[0][0] == "peer:$client" && rows[0][1] == "openmsp" &&
+        rows[0][2] == "openmsp" && rows[0][3] == "qualification" &&
+        rows[0][4] == "true" && rows[0][5] == "true"
+}
+
+priv fn verify_identity(c: Connection,config: Config,version: i32) needs { Pg } fails { Error } {
+    if wire(c) != .Idle || !matching_versions(version,Pg.server_version(c)) ||
+        Pg.used_password(c) != 0 { fail Error.Failed }
+    let host = Pg.host(c) ?? fail Error.Failed
+    let address = Pg.host_address(c) ?? fail Error.Failed
+    if (host.to_str() ?? fail Error.Failed) != config.directory || address.len() != 0 { fail Error.Failed }
+    // require_auth=none also permits trust. Verify peer authentication by the
+    // server, including the original OS identity before any role mapping.
+    let sql = c"SELECT system_user::text, session_user::text, current_user::text, pg_catalog.current_database()::text, (pg_catalog.inet_client_addr() IS NULL)::text, (pg_catalog.inet_server_addr() IS NULL)::text WHERE pg_catalog.current_setting('search_path') = 'pg_catalog' AND pg_catalog.current_setting('client_encoding') = 'UTF8' AND pg_catalog.current_setting('fsync') = 'on' AND pg_catalog.current_setting('full_page_writes') = 'on' AND pg_catalog.current_setting('synchronous_commit') = 'on' AND NOT pg_catalog.pg_is_in_recovery()"
+    let rows = response(c,.Identity,sql,[],6,1)?
+    if !same_peer(rows,config.client) { fail Error.Failed }
+}
+
+pub fn connect(config: Config) -> Session needs { Pg,std.sys.Env,std.sys.Fs,std.sys.Poll } fails { Error } {
+    if std.os.target() is .Linux {
+        if !valid_config(config) || !clean_environment() || !private_path(config.directory) { fail Error.Failed }
+        let version = Pg.version()
+        if !supported(version) { fail Error.Failed }
+        let socket = std.sys.Fs.stat(socket_file(config)) ?? fail Error.Failed
+        if socket.kind != .Other || socket.mode & 0o170000 != 0o140000 { fail Error.Failed }
+        let passfile = "${config.directory}/.openmsp-no-password"
+        match try std.sys.Fs.stat(passfile) {
+            .Err(error) => if error.kind != .NotFound { fail Error.Failed }
+            .Ok(_) => fail Error.Failed
+        }
+        // The business clock can be simulated. libpq ignores connect_timeout
+        // when the caller polls, so measure the entire handshake on the host.
+        let clock = HandshakeLimit { started:std.perf.now_ns() }
+        let native = open_socket(config,passfile)?
+        errdefer Pg.finish(native)
+        handshake(native,clock) ?? fail Error.Failed
+        verify_identity(native,config,version)?
+        return Session { native,phase:.Fresh }
+    }
+    fail Error.Failed
+}

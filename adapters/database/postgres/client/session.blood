@@ -1,0 +1,91 @@
+namespace openmsp.postgres
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Phase { Fresh, Open, Rejected, CommitSent }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Cleanup { Discard, Rollback, Unavailable }
+
+/// Fresh and commit-sent sessions finish without inspecting the wire.
+priv fn cleanup_needs_wire(phase: Phase) -> bool {
+    phase is .Open | .Rejected
+}
+
+/// Decide cleanup from the local phase and wire state. Unavailable means the
+/// rollback cannot be confirmed and close must return Error.Failed.
+priv fn cleanup(phase: Phase,wire: Wire) -> Cleanup {
+    if phase is .Fresh | .CommitSent { return .Discard }
+    if wire is .InTransaction | .InError { return .Rollback }
+    if phase == .Rejected && wire == .Idle { return .Discard }
+    .Unavailable
+}
+
+pub linear struct Session {
+    priv native: Connection
+    priv phase: Phase
+}
+
+// Mark failure before any fallible work. A rejected request must not leave
+// earlier statements available to commit. A sent commit is always terminal.
+priv fn reserve(mut phase: Phase,op: Operation) fails { Error } {
+    if phase == .CommitSent { fail Error.Failed }
+    let previous = phase
+    phase = .Rejected
+    match op {
+        .Begin => if previous != .Fresh { fail Error.Failed }
+        .Query | .Commit => {
+            if previous != .Open { fail Error.Failed }
+            if op == .Commit { phase = .CommitSent }
+        }
+        .Identity | .Rollback => fail Error.Failed
+    }
+}
+
+priv fn submit(mut s: Session,op: Operation,sql: std.ffi.CStr,params: [str],columns: u64,max_rows: u64)
+    -> Vec<Vec<str>> needs { Pg } fails { Error } {
+    if std.os.target() is .Linux {
+        reserve(mut s.phase,op)?
+        let rows = response(s.native,op,sql,params,columns,max_rows)?
+        if op != .Commit { s.phase = .Open }
+        return move rows
+    }
+    fail Error.Failed
+}
+
+priv fn begin_statement(read_only: bool) -> std.ffi.CStr {
+    if read_only { c"BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY" }
+    else { c"BEGIN ISOLATION LEVEL SERIALIZABLE" }
+}
+
+pub fn start(mut s: Session,read_only: bool = false) needs { Pg } fails { Error } {
+    let _ = submit(mut s,.Begin,begin_statement(read_only),[],0,0)?
+}
+
+/// Call only with a fixed adapter statement. Bind every variable and project
+/// non-null text. Enforce the same limits in SQL since libpq buffers the reply.
+pub fn query(mut s: Session,sql: std.ffi.CStr,params: [str],columns: u64,max_rows: u64)
+    -> Vec<Vec<str>> needs { Pg } fails { Error } {
+    submit(mut s,.Query,sql,params,columns,max_rows)?
+}
+
+pub fn commit(mut s: Session) needs { Pg } fails { Error } {
+    let _ = submit(mut s,.Commit,c"COMMIT",[],0,0)?
+}
+
+pub fn close(move s: Session) needs { Pg } fails { Error } {
+    let Session { native,phase } = s
+    if std.os.target() is .Linux {
+        defer Pg.finish(native)
+        // Discard even after failed cleanup. Never follow an uncertain commit
+        // with another command or reuse its connection to resolve a receipt.
+        if cleanup_needs_wire(phase) {
+            match cleanup(phase,wire(native)) {
+                .Discard => {}
+                .Rollback => {
+                    let _ = response(native,.Rollback,c"ROLLBACK",[],0,0)?
+                }
+                .Unavailable => fail Error.Failed,
+            }
+        }
+    }
+}
