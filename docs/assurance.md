@@ -49,6 +49,10 @@ A direct alarm can occur at the same time as a component failure. The deepest fa
 
 An interruption can open one internal trouble ticket and one corresponding customer case. The ticket routes to the signed support team. Staff work on that ticket, including paging and independent supplier commitments. Customers with site view and support can open [their case](reference/assurance.md#getservicecase) and check customer deadlines using a separate reference.
 
+The case heading follows the latest assessed impact. **Opened for** preserves the original reason. The observation time is the oldest reading supporting that assessment. An uncertain case shows the assessment time instead. **Verifying recovery** means the readings still need to meet the recovery rule.
+
+If an impairment becomes an outage, staff see the outage on the same ticket. Review its priority and check current permission for any customer update. Monitoring keeps manual edits, deadlines and the opening severity. Only a staff edit changes priority. The inbox preserves the notice as issued; use **Check current cases** to see changes. A change in severity never resends an interruption notice.
+
 Only the monitoring case follows the verified recovery. A [private report](support.md) about the same service stays open for a separate answer.
 
 A permitted notice appears once in the [site inbox](reference/assurance.md#listservicenotices). Acknowledging it changes only the reader’s receipt. To deliver new notices to an external customer system, configure a [service notice route](notice-delivery.md). Inbox access and receiver approval are independent. OpenMSP sends no email, text messages or supplier instructions from the inbox.
