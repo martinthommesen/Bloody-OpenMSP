@@ -1,0 +1,137 @@
+namespace pgcheck
+
+priv const DIRECTORY_LIVE: str = "tests/postgres/directory_live.blood"
+priv const DIRECTORY_CASE: str = "directory qualification requires an explicit private socket and a dedicated trial"
+
+// The directory fixture has its own empty database. Never run it against
+// an alarm import, a restored database or an operator-supplied socket.
+priv fn selected_stage(t: Trial,phase: Phase,stage: Stage) -> bool {
+    if !t.directory { return needed(phase,stage) }
+    if phase == .Restored || t.measure { return false }
+    match stage {
+        .Inspect | .Grants | .Client | .Live | .Records => true
+        .Create | .Schema | .Empty => phase == .Fresh
+        _ => false
+    }
+}
+
+// Confirm the independent owner sees only the committed trial, including
+// the colliding company rows. The 60,000 filler rows must have rolled back.
+priv fn directory_inventory_sql() -> str {
+    let sql = "SELECT current_setting('data_directory'),system_user,current_user,current_database(),'directory' FROM work.records"
+    sql.push(" HAVING count(*)=10 AND count(*) FILTER (WHERE revision=3 AND family='position')=1")
+    sql.push(" AND count(*) FILTER (WHERE revision=3 AND family='tenant' AND octet_length(sealed)=16384)=1")
+    sql.push(" AND count(*) FILTER (WHERE revision=3 AND family='tenant' AND octet_length(sealed)=16385)=1")
+    sql.push(" AND count(*) FILTER (WHERE revision=91 AND sealed='company-collision')=3")
+    sql.push(" AND count(*) FILTER (WHERE revision=1 AND family='operator_schedule')=2")
+    sql.push(" AND count(*) FILTER (WHERE revision=1 AND family='operator_assignment')=2")
+    sql.push(" AND NOT EXISTS (SELECT FROM work.members)")
+    sql.push(" AND (SELECT sealed FROM work.source_snapshot)='openmsp-directory-read-trial/1'")
+    sql
+}
+
+priv fn plan_line(count: u64,family: str,keys: u64) -> str {
+    "DIRECTORY_PLAN unrelated=$count family=$family keys=$keys index_scans=$keys key_conditions=$keys"
+}
+
+// Leave only elapsed nanoseconds variable. Require each revision, measured
+// query count, plan and authorization outcome in execution order.
+priv fn directory_lines(version: str,reopen: bool) -> Vec<str> {
+    let lines: Vec<str> = []
+    if !reopen {
+        for count in [0u64,1024u64,30000u64] {
+            lines.push("DIRECTORY_SETUP version=$version unrelated=$count ns=")
+            lines.push("DIRECTORY_READ unrelated=$count id=inline checkpoint=2 revision=2 queries=1 ns=")
+            lines.push(plan_line(count,"pair",2))
+            lines.push("DIRECTORY_READ unrelated=$count id=deferred checkpoint=2 revision=2 queries=2 ns=")
+            lines.push(plan_line(count,"pair",2))
+            lines.push(plan_line(count,"tenant",1))
+            for id in ["inline","deferred"] {
+                let queries = if id == "inline" { 3u64 } else { 4u64 }
+                lines.push("DIRECTORY_OPERATOR unrelated=$count id=$id revision=2 allowed=true queries=$queries ns=")
+                lines.push(plan_line(count,"operator_schedule",1))
+                lines.push(plan_line(count,"operator_assignment",1))
+            }
+        }
+        lines.push("DIRECTORY_FULL before_rollback_ns=")
+        lines.push("DIRECTORY_ROLLBACK records=0 members=0 snapshots=0")
+        lines.push("DIRECTORY_OPERATOR unrelated=0 id=inline revision=2 allowed=true queries=3 ns=")
+        lines.push("DIRECTORY_OPERATOR unrelated=0 id=deferred revision=2 allowed=true queries=4 ns=")
+        lines.push("DIRECTORY_EDIT previous=2 committed=3 inline_queries=1 deferred_queries=2 stale_writer=serialization")
+    }
+    lines.push("DIRECTORY_READ unrelated=0 id=inline checkpoint=3 revision=3 queries=1 ns=")
+    lines.push("DIRECTORY_OPERATOR unrelated=0 id=inline revision=3 allowed=false queries=2 ns=")
+    lines.push("DIRECTORY_READ unrelated=0 id=deferred checkpoint=3 revision=3 queries=2 ns=")
+    lines.push("DIRECTORY_OPERATOR unrelated=0 id=deferred revision=3 allowed=false queries=3 ns=")
+    lines.push("DIRECTORY_VERIFIED reopen=$reopen revision=3")
+    lines
+}
+
+priv fn directory_report(raw: str,phase: Phase) -> Option<str> {
+    if phase == .Restored || raw.len() > 8192 { return .None }
+    let lines = raw.trim().split("\n")
+    if lines.len() < 6 { return .None }
+    let version = if lines[3].starts_with("DIRECTORY_SETUP version=170012 ") { "170012" } else { "180007" }
+    let expected = directory_lines(version,phase == .Reopen)
+    if lines.len() != expected.len()+5 { return .None }
+    let body = ""
+    for i in 0..expected.len() {
+        let line = lines[i+3]
+        let prefix = expected[i]
+        if prefix.ends_with("ns=") {
+            let text = line.strip_prefix(prefix) ?? return .None
+            let ns = std.num.parse_u64(text) ?? return .None
+            if ns == 0 || ns >= 30000000000 || "$ns" != text { return .None }
+        } else if line != prefix { return .None }
+        if i > 0 { body.push("\n") }
+        body.push(line)
+    }
+    if !marked_pass(raw,DIRECTORY_CASE,body) { return .None }
+    .Some(body)
+}
+
+test "directory trial uses its own fresh and reopen selectors, inventory and receipts" {
+    provide { std.sys.Env.Test } {
+        let t = trial()
+        t.directory = true
+        for phase in Phase.values() {
+            let stages: Vec<Stage> = []
+            for stage in Stage.values() {
+                assert selected_stage(trial(),phase,stage) == needed(phase,stage)
+                if selected_stage(t,phase,stage) { stages.push(stage) }
+            }
+            if phase == .Restored { assert stages.is_empty(); continue }
+            if phase == .Fresh {
+                assert stages == [Stage.Inspect,.Create,.Schema,.Grants,.Client,.Empty,.Live,.Records]
+            } else { assert stages == [Stage.Inspect,.Grants,.Client,.Live,.Records] }
+            let cmd = stage_command(t,phase,.Live)
+            let env = cmd.env ?? []
+            assert cmd.args == ["test",DIRECTORY_LIVE,"--engine","native","--show-output"]
+            assert cmd.timeout_ns == 480000000000 && env.contains("OPENMSP_TEST_DIRECTORY=1")
+            assert env.contains("OPENMSP_TEST_RECOVERY=reopen") == (phase == .Reopen)
+            assert !env.contains("OPENMSP_TEST_MEASURE=1") && env.contains("BLOOD_NO_VERDICT_CACHE=1")
+            assert stage_command(t,phase,.Records).args.contains(directory_inventory_sql())
+            for version in ["170012","180007"] {
+                let body = ""
+                for line in directory_lines(version,phase == .Reopen) {
+                    if !body.is_empty() { body.push("\n") }
+                    body.push(line)
+                    if line.ends_with("ns=") { body.push("205") }
+                }
+                let header = "query-v2 test scope=reaching\nopenmsp.$DIRECTORY_CASE (depth 0, Direct) native\n  pass cases=1\n"
+                let summary = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+                let raw = "$header$body\n\n$summary"
+                assert directory_report(raw,phase) == .Some(body.clone())
+                for bad in ["$raw cached=1","$header\n$summary",raw.replace("ns=205","ns=30000000000"),
+                    raw.replace("ns=205","ns=0205"),raw.replace("revision=3","revision=2"),
+                    raw.replace("queries=2","queries=1"),raw.replace("ns=205","ns=private")] {
+                    assert directory_report(bad,phase).is_none()
+                }
+                if phase == .Fresh {
+                    assert directory_report(raw.replace("index_scans=2","index_scans=1"),phase).is_none()
+                    assert directory_report(raw.replace("records=0","records=1"),phase).is_none()
+                }
+            }
+        }
+    }
+}

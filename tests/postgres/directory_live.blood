@@ -1,0 +1,138 @@
+namespace openmsp
+
+priv fn empty_directory_trial(config: openmsp.postgres.Config) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll } fails { openmsp.postgres.Error } {
+    openmsp.postgres.control_count(config,
+        "SELECT ((SELECT count(*) FROM work.source_snapshot)+(SELECT count(*) FROM work.records)+(SELECT count(*) FROM work.members))::text")? == 0
+}
+
+priv fn install_directory_trial(config: openmsp.postgres.Config)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    seed_directory(mut db,directory_probes(2)?,true)?
+    openmsp.postgres.commit(mut db)?
+}
+
+priv fn edit_during_directory_read(config: openmsp.postgres.Config)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Random,std.sys.Stdio,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let next = directory_probes(3)?
+    let edits: Vec<str> = [next[0].address.scope.clone()]
+    for probe in next {
+        edits.push(probe.address.id.clone())
+        edits.push(probe.sealed.clone())
+    }
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    let inline = directory_address("inline")
+    let deferred = directory_address("deferred")
+    let start = openmsp.postgres.session_work(db)
+    let (p1,a) = select_directory_pair(mut db,STORE_TEST_KEY,inline)?
+    let (p2,b) = select_directory_pair(mut db,STORE_TEST_KEY,deferred)?
+    assert p1.generation == 2 && p2.generation == 2
+    assert a is .Inline(_) && b is .Deferred(r) && r == "2"
+    assert openmsp.postgres.session_work(db).queries-start.queries == 2
+    openmsp.postgres.directory_trial_edit(config,edits)?
+    let first = selected_settings(mut db,STORE_TEST_KEY,inline,move a)? ?? fail missing("inline")
+    assert openmsp.postgres.session_work(db).queries-start.queries == 2
+    let second = selected_settings(mut db,STORE_TEST_KEY,deferred,move b)? ?? fail missing("deferred")
+    assert openmsp.postgres.session_work(db).queries-start.queries == 3
+    assert first.num("version") == 2 && second.num("version") == 2
+    assert first.text("status") == "ACTIVE" && second.text("status") == "ACTIVE"
+    for id in ["inline","deferred"] { directory_assignment(mut db,id,0,2)? }
+    // An update in this stale serializable transaction must abort. Even
+    // the unrelated row inserted just before the conflict must disappear.
+    selected_company(mut db,STORE_TEST_KEY,"_provider")?
+    insert_directory_probe(mut db,directory_probe("rollback",2,1024)?,false)?
+    let locked = try openmsp.postgres.query(mut db,
+        c"SELECT revision::text FROM work.records WHERE tenant=$1 AND family='position' AND row_id=$2 FOR UPDATE",
+        [next[0].address.scope.clone(),next[0].address.id.clone()],1,1)
+    assert locked is .Err(.Conflict(.Serialization))
+    assert output("DIRECTORY_EDIT previous=2 committed=3 inline_queries=1 deferred_queries=2 stale_writer=serialization") == 0
+}
+
+priv fn directory_readback(config: openmsp.postgres.Config)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Stdio,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db,true)?
+    openmsp.postgres.check_qualification(mut db,true)?
+    let header = openmsp.postgres.query(mut db,
+        c"SELECT sealed FROM work.source_snapshot WHERE singleton AND sealed=$1",[DIRECTORY_TRIAL],1,1)?
+    assert header.len() == 1 && header[0][0] == DIRECTORY_TRIAL
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    let (_,absent) = read_directory_pair(mut db,STORE_TEST_KEY,"rollback")?
+    assert absent.is_none()
+    for id in ["inline","deferred"] {
+        timed_directory_read(mut db,id,3,0,false)?
+        directory_assignment(mut db,id,0,3)?
+    }
+    let stale = try {
+        let _ = selected_settings(mut db,STORE_TEST_KEY,directory_address("deferred"),.Deferred("2"))?
+        false
+    } catch {
+        Fault { status,message,.. } => status == 409 && message == "directory revision changed"
+        openmsp.postgres.Error.Failed => false
+        openmsp.postgres.Error.Uncertain => false
+        openmsp.postgres.Error.Conflict(_) => false
+    }
+    assert stale
+    openmsp.postgres.commit(mut db)?
+    assert openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.records")? == 10
+}
+
+priv fn directory_trial_selection() -> Option<AlarmTrial> needs { std.sys.Env } fails { Fault } {
+    let name = "OPENMSP_TEST_DIRECTORY"
+    let flag = alarm_setting_text(read_alarm_setting(name),name)? ?? return .None
+    if flag != "1" { fail invalid("Set OPENMSP_TEST_DIRECTORY=1 only for the dedicated directory test.") }
+    let trial = alarm_test_profile()? ?? fail invalid("Select a private trial cluster.")
+    if trial.measure || !openmsp.postgres.control_profile(trial.config) { fail invalid("Use a dedicated directory trial.") }
+    .Some(move trial)
+}
+
+test "directory qualification requires an explicit private socket and a dedicated trial" {
+    provide { std.sys.Env.Test } {
+        assert directory_trial_selection()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_DIRECTORY","1")
+        assert (try directory_trial_selection()).is_err()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/trial")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","runner")
+        assert directory_trial_selection()? is .Some(t) && !t.reopen
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","1")
+        assert (try directory_trial_selection()).is_err()
+        std.sys.Env.Test.unset("OPENMSP_TEST_MEASURE")
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        assert directory_trial_selection()? is .Some(t) && t.reopen
+        std.sys.Env.Test.set("OPENMSP_TEST_DIRECTORY","")
+        assert (try directory_trial_selection()).is_err()
+    }
+    provide { std.sys.Host } {
+        if directory_trial_selection()? is .Some(trial) {
+            if std.os.target() is .Linux {
+                assert openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid())
+                provide { openmsp.postgres.Pg } {
+                    let config = trial.config
+                    assert openmsp.postgres.control_preflight(config)?
+                    if !trial.reopen {
+                        assert empty_directory_trial(config)?
+                        populated_directory(config)?
+                        assert empty_directory_trial(config)?
+                        assert output("DIRECTORY_ROLLBACK records=0 members=0 snapshots=0") == 0
+                        install_directory_trial(config)?
+                        edit_during_directory_read(config)?
+                    }
+                    directory_readback(config)?
+                    assert output("DIRECTORY_VERIFIED reopen=${trial.reopen} revision=3") == 0
+                }
+            } else { fail invalid("The live directory test requires Linux.") }
+        }
+    }
+}
