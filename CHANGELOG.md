@@ -148,6 +148,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 - **PostgreSQL conflicts.** The qualification client preserves the typed cause of a transaction conflict. (2026-12-31: [#618](https://github.com/martinthommesen/Bloody-OpenMSP/pull/618))
 - **Queue reconciliation.** Reordering rows in a migration preview preserves the original source IDs of held incidents. (2026-12-30: [#541](https://github.com/martinthommesen/Bloody-OpenMSP/pull/541))
+- **Customer-facing text.** Articles, shared labels, service notices and billing adjustments redact addresses and internal subject references, including on saved replies. Private notes retain their local links. ([#611](https://github.com/martinthommesen/Bloody-OpenMSP/issues/611))
 - **Article search.** Search and related reading retain the cited revision. Readers can filter results by type. (2026-12-30: [#542](https://github.com/martinthommesen/Bloody-OpenMSP/pull/542))
 - **Uncertain tool replies.** Late or uncertain results stay under review without another dispatch. A one-shot worker exits with status 2 when its cycle defers a result for review. (2026-12-30: [#537](https://github.com/martinthommesen/Bloody-OpenMSP/pull/537))
 - **Diagnostics.** Monitoring explains inclusive history limits and rejected start times. Startup errors identify edge profile and metrics command problems. (2026-12-30: [#538](https://github.com/martinthommesen/Bloody-OpenMSP/pull/538), [#540](https://github.com/martinthommesen/Bloody-OpenMSP/pull/540))

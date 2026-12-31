@@ -10,7 +10,7 @@ Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
 As the provider owner in the supplying company, send `resource_id`, `expected_version`, `recipient_company`, a customer-safe `public_label`, future `ends_at` in RFC 3339 whole seconds and a private `reason`. Only a local resource with a current direct monitor and no dependencies qualifies. Returns an `offer` to review.
 
-Use one line of up to 150 characters for `public_label` after trimming. Before saving the offer, OpenMSP replaces each space-delimited token containing `@` or the literal marker `[subject:` with `[redacted]`. The result is independent of the supplier’s directory. The private reason can still link registered contacts.
+Use one line of up to 150 characters for `public_label` after trimming. Before saving the offer, OpenMSP replaces each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]`; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. The result is independent of the supplier’s directory. The private reason can still link registered contacts.
 
 Both companies see the same redaction on existing labels, including in decision, revocation and retry replies. Reading or retrying leaves the stored offer and receipt intact. This cannot recall labels already delivered.
 
