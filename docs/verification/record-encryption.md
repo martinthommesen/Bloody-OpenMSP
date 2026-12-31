@@ -16,3 +16,5 @@ The [record envelope](../../kernel/encryption.blood) encrypts the entire JSON pa
 | [Record binding](../../tests/state/record_encryption.blood) | For a tenant and the provider at revisions zero and `u64.MAX`, changing tenant, schema, collection, row key, revision, encryption key or format fails; only the original returns the payload, every read preserves its input and a retry with the original envelope and binding succeeds. | Multiple simultaneous changes, database transactions, entropy quality, key custody and cryptographic security |
 
 The [companion tests](../../tests/record_encryption.blood) check incomplete identities, compound keys, adjacent large revisions and separation from all four v25 store contexts. The record format is distinct from v25; existing v25 envelopes and read behavior are unchanged. Detecting a rollback of both the envelope and its expected revision requires independent evidence of the current revision. This slice adds no schema, migration, policy, activation or external I/O.
+
+Alarm, transaction, qualification and runner checks built on this envelope are documented in [encrypted records](records.md).

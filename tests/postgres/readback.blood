@@ -1,0 +1,116 @@
+namespace openmsp
+
+// v25 walks receipt pages. A new key in an existing page can precede keys
+// from other pages, even though the record store appends it at the end.
+priv fn same_alarm_partition(a: Partition,b: Partition,exact_receipt_order: bool) -> bool {
+    if a.lookups != b.lookups || std.json.encode(a.rows) != std.json.encode(b.rows) ||
+        std.json.encode(a.journal) != std.json.encode(b.journal) ||
+        std.json.encode(a.archived) != std.json.encode(b.archived) ||
+        !a.receipt_pages.is_empty() || !b.receipt_pages.is_empty() || a.receipts.len() != b.receipts.len() {
+        return false
+    }
+    if exact_receipt_order && a.receipts.keys() != b.receipts.keys() { return false }
+    for key in a.receipts.keys_view() {
+        let expected = a.receipts.get_view(key) ?? return false
+        let restored = b.receipts.get_view(key) ?? return false
+        if std.json.encode(expected) != std.json.encode(restored) { return false }
+    }
+    true
+}
+
+priv fn compare_alarm_readback(stores: AlarmSessions,expected: str,exact_receipt_order: bool = false)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let source = open_verified_source(stores.local.path,secret,expected)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(stores.config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let header = read_transfer(mut db,secret)? ?? fail conflict("missing transfer header")
+    assert header.schema == ALARM_SCHEMA && header.owners == source.owners
+    assert header.source.format == FORMAT && digest_text(header.source.snapshot_id)
+    assert header.source.partitions == source.report.partitions
+    if exact_receipt_order { assert header.source == source.report }
+    loop {
+        let .Some(item) = next_source_partition(mut source)? else { break }
+        let data = restore_record_partition(mut db,secret,item.owner)?
+        assert same_alarm_partition(item.data,data,exact_receipt_order)
+        if item.owner == "_provider" {
+            let extra = directory_only_companies(item.data,source.owners)?
+            assert extra == ["north"]
+            for owner in extra {
+                let empty = restore_record_partition(mut db,secret,owner)?
+                assert same_alarm_partition(empty,Partition {},true)
+            }
+        }
+    }
+    openmsp.postgres.commit(mut db)?
+}
+
+test "record paths preserve slash-delimited IDs and reserve qualification metadata" {
+    let RecordKey { family,id } = ordered_record_key("alarm/rack/øst/1")?
+    assert family == "alarm" && id == "rack/øst/1"
+    for key in ["","alarm","/id","alarm/","audit/1","reply/k","selection/k","position/k",
+        "row_order/1","receipt_order/1","transfer/1","a\x00b/id"] {
+        assert (try ordered_record_key(key)) is .Err(e) && e.status == 409
+    }
+    let long = std.text.repeat("a",80)
+    assert (try ordered_record_key("$long/id")).is_ok()
+    assert (try ordered_record_key("${long}a/id")).is_err()
+}
+
+test "record readback checks complete history and the final projection against the checkpoint" {
+    let t = fixture()
+    let _ = t.save("alarm","rack/øst/1",Doc {})
+    let _ = t.save("alarm","d",Doc {})
+    let p = RecordPosition { sequence:2,first:t.data.first_hash(),head:t.head(),rows:2 }
+    check_restored_partition(t,p)?
+    assert record_count_matches(p,7) && !record_count_matches(p,6) && !record_count_matches(p,8)
+    let damaged = p.clone()
+    damaged.rows = std.u64.MAX
+    assert !record_count_matches(damaged,std.u64.MAX)
+    damaged = p.clone()
+    damaged.first = p.head.clone()
+    assert (try check_restored_partition(t,damaged)).is_err()
+    damaged = p.clone()
+    damaged.head = p.first.clone()
+    assert (try check_restored_partition(t,damaged)).is_err()
+    let wrong = t.clone()
+    wrong.data.journal[1].change.previous_hash = ""
+    let forged = digest(std.json.encode(wrong.data.journal[1].change))
+    wrong.data.journal[1].hash = forged.clone()
+    damaged.head = forged
+    assert (try check_restored_partition(wrong,damaged)).is_err()
+    wrong = t.clone()
+    wrong.tenant = "elsewhere"
+    assert (try check_restored_partition(wrong,p)).is_err()
+    wrong = t.clone()
+    let row = wrong.get("alarm","rack/øst/1")?
+    row.set("note","changed")
+    put_row(mut wrong.data,"alarm","rack/øst/1",row)
+    assert (try check_restored_partition(wrong,p)).is_err()
+    assert !same_alarm_partition(t.data,wrong.data,true)
+    wrong = t.clone()
+    drop_row(mut wrong.data,"alarm","rack/øst/1")
+    put_row(mut wrong.data,"alarm","rack/øst/1",t.get("alarm","rack/øst/1")?)
+    assert !same_alarm_partition(t.data,wrong.data,false)
+}
+
+test "receipt-only readback keeps exact saved replies even when page order changes" {
+    let t = fixture()
+    let p = RecordPosition { sequence:0,first:"",head:"",receipts:2 }
+    let a = Receipt { fingerprint:digest("q1"),result:field("saved",1u64) }
+    let b = Receipt { fingerprint:digest("q2"),result:field("saved",2u64) }
+    t.data.receipts.insert(digest("a"),a.clone())
+    assert (try check_restored_partition(t,p)).is_err()
+    t.data.receipts.insert(digest("b"),b.clone())
+    check_restored_partition(t,p)?
+    let other = Partition {}
+    other.receipts.insert(digest("b"),b)
+    other.receipts.insert(digest("a"),a.clone())
+    assert !same_alarm_partition(t.data,other,true) && same_alarm_partition(t.data,other,false)
+    a.result.number("saved",3)
+    other.receipts.insert(digest("a"),a)
+    assert !same_alarm_partition(t.data,other,false)
+}

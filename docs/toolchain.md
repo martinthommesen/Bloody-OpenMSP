@@ -37,6 +37,8 @@ blood test tests/state/postgres_build_workflow.blood --engine native
 
 The source job's full Linux qualification, real downloads/builds and measured timings remain CI evidence. A failed run preserves its private root; inspect the reported path, free space, permissions, pins and build account before retrying in a fresh directory. See the [verification index](verification/setup.md#set-up-a-contributor-machine) for model scope and exclusions.
 
+The [recovery job](verification/record-linux.md) also builds 17.12 and 18.7 for the two recovery comparisons. Both jobs run the same reviewed time zone guard before tightening permissions. It checks the source digest, installed alias groups, ownership and link counts, then gives each alias its own file. A failed guard stops qualification. Preserve the private build root when cleanup cannot establish ownership or confirm shutdown.
+
 ## Validate a sealed PostgreSQL toolchain
 
 A sealed source prefix for PostgreSQL `17.12` or `18.7` is checked by the expected-version CLI:

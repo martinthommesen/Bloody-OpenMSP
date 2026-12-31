@@ -1,0 +1,116 @@
+namespace openmsp
+
+priv struct ScopeCount {
+    priv owner: str
+    priv records: u64
+    priv members: u64
+}
+
+priv fn same_scope_groups(rows: Vec<Vec<str>>,move expected: Map<str,u64>) -> bool {
+    for row in rows {
+        if row.len() != 2 { return false }
+        let count = expected.remove(row[0]) ?? return false
+        if row[1] != "$count" { return false }
+    }
+    expected.is_empty()
+}
+
+test "scope groups must contain each visible owner once with its exact count" {
+    let expected = Map.new<str,u64>()
+    expected.insert("directory",2)
+    expected.insert("company",5)
+    assert same_scope_groups([["company","5"],["directory","2"]],expected.clone())
+    assert !same_scope_groups([["company","5"],["company","5"]],expected.clone())
+    assert !same_scope_groups([["company","2"],["directory","5"]],expected.clone())
+    assert !same_scope_groups([["other","5"],["directory","2"]],expected.clone())
+    assert !same_scope_groups([["company","5"],["directory"]],move expected)
+}
+
+priv fn record_scope_matches(secret: str,selected: Option<str>,inventory: Vec<ScopeCount>,
+    records: Vec<Vec<str>>,members: Vec<Vec<str>>) -> bool {
+    let visible = Map.new<str,u64>()
+    let indexed = Map.new<str,u64>()
+    if selected is .Some(owner) {
+        for item in inventory {
+            if item.owner != owner && item.owner != "_provider" { continue }
+            let key = record_scope(secret,item.owner)
+            if visible.contains(key) { return false }
+            visible.insert(key.clone(),item.records)
+            if item.owner == owner && item.members > 0 { indexed.insert(key.clone(),item.members) }
+        }
+    }
+    same_scope_groups(records,move visible) && same_scope_groups(members,move indexed)
+}
+
+priv fn check_scope_rows(mut db: openmsp.postgres.Session,secret: str,header: TransferHeader,
+    inventory: Vec<ScopeCount>,selected: Option<str>)
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    if selected is .Some(owner) { selected_company(mut db,secret,owner)? }
+    // Leave out WHERE so the role's row policies alone determine visibility.
+    // At most two owners may appear. A third group always fails the check.
+    let records = openmsp.postgres.query(mut db,
+        c"SELECT tenant,count(*)::text FROM work.records GROUP BY tenant LIMIT 3",[],2,3)?
+    let members = openmsp.postgres.query(mut db,
+        c"SELECT tenant,count(*)::text FROM work.members GROUP BY tenant LIMIT 3",[],2,3)?
+    assert record_scope_matches(secret,selected,inventory,records,members)
+    assert transfer_plan(header,read_transfer(mut db,secret)?) == .Reconcile
+}
+
+priv fn verify_record_scope(stores: AlarmSessions,checkpoint: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let secret = stores.local.secret
+    let source = open_verified_source(stores.local.path,secret,checkpoint)?
+    defer close_verified_source(move source)
+    assert source.owners == ["_provider","acme","west"]
+    let header = TransferHeader { schema:ALARM_SCHEMA,source:source.report.clone(),owners:source.owners.clone() }
+    let inventory: Vec<ScopeCount> = []
+    let north = false
+    while next_source_partition(mut source)? is .Some(item) {
+        assert inventory.len() < source.owners.len() && item.owner == source.owners[inventory.len()]
+        if item.owner == "_provider" { north = item.data.has("tenant","north") }
+        let groups = expected_record_members(item.owner,item.data)?
+        let members = 0u64
+        for positions in groups.values_view() { members += positions.len() }
+        if item.owner == "acme" { assert members > 0 } else { assert members == 0 }
+        // The position, journal, values and their order, plus each sealed list length.
+        let records = 1u64 + item.data.journal.len() + 2*item.data.rows.len() + 2*item.data.receipts.len() + groups.len()
+        inventory.push(ScopeCount { owner:item.owner.clone(),records,members })
+    }
+    assert inventory.len() == source.owners.len()
+    if north { inventory.push(ScopeCount { owner:"north",records:2,members:0 }) }
+
+    for probe in [true,false] {
+        let db = openmsp.postgres.connect(stores.config)?
+        defer openmsp.postgres.close(move db)?
+        openmsp.postgres.start(mut db)?
+        let grants = openmsp.postgres.query(mut db,
+            c"SELECT has_table_privilege('work.source_snapshot','INSERT')::text,has_any_column_privilege('work.source_snapshot','UPDATE')::text,has_table_privilege('work.source_snapshot','DELETE,TRUNCATE')::text",
+            [],3,1)?
+        assert grants.len() == 1 && grants[0] == ["true","false","false"]
+        check_scope_rows(mut db,secret,header,inventory,.None)?
+        for item in inventory { check_scope_rows(mut db,secret,header,inventory,.Some(item.owner.clone()))? }
+        if probe {
+            // The fixture has no provider or West members. Give each one a
+            // distinct scoped row so accidental access to either is observable.
+            let staged = inventory.clone()
+            for i in 0..staged.len() {
+                let owner = staged[i].owner.clone()
+                if owner != "_provider" && owner != "west" { continue }
+                selected_company(mut db,secret,owner)?
+                let marker = alarm_subscription()
+                marker.set("id","scope-only")
+                marker.set("tenant_id",owner)
+                marker.number("version",1)
+                let row = record_location(secret,owner,RecordKey { family:"subscription",id:"scope-only" })
+                store_record(mut db,secret,owner,row,1,marker)?
+                let sizes = Map.new<str,u64>()
+                add_member(mut db,secret,owner,mut sizes,"scope-only",row)?
+                staged[i].records += 1
+                staged[i].members += 1
+            }
+            for item in staged { check_scope_rows(mut db,secret,header,staged,.Some(item.owner.clone()))? }
+            // Closing rolls back both probes. Recheck the source on a fresh connection.
+        }
+    }
+}

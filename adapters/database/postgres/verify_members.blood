@@ -1,0 +1,82 @@
+namespace openmsp
+
+// Keep source ordinals instead of copying each alarm into up to sixteen lists.
+// Even an owner without active hubs must have one sealed subscription count.
+priv fn expected_record_members(tenant: str,data: Partition) -> Map<str,Vec<u64>> fails { Fault } {
+    let groups = Map.new<str,Vec<u64>>()
+    groups.insert(ALARM_HUBS.clone(),[])
+    let paths = data.rows.keys_view()
+    let rows = data.rows.values_view()
+    for i in 0..paths.len() {
+        let RecordKey { family,id } = ordered_record_key(paths[i])?
+        let row = rows[i]
+        if row.text("tenant_id") != tenant || row.text("id") != id { fail conflict("unexpected selection owner or row") }
+        if family == "alarm" {
+            for key in alarm_memberships(row)? { groups.push_entry(key.clone(),i) }
+        } else if family == "subscription" && alarm_hub(row) {
+            groups.push_entry(ALARM_HUBS.clone(),i)
+        }
+    }
+    let hubs = groups.get_view(ALARM_HUBS) ?? fail conflict("missing alarm subscription count")
+    if hubs.len() > MAX_ALARM_HUBS { fail conflict("too many alarm subscriptions for qualification") }
+    groups
+}
+
+@derive(Copy)
+priv struct MemberInventory {
+    priv selections: u64
+    priv members: u64
+}
+
+priv fn account_selection(mut remaining: MemberInventory,expected: u64,stored: Option<u64>) fails { Fault } {
+    if stored != .Some(expected) || remaining.selections == 0 || expected > remaining.members {
+        fail conflict("incomplete selection records")
+    }
+    remaining.selections -= 1
+    remaining.members -= expected
+}
+
+priv fn require_complete_members(remaining: MemberInventory) fails { Fault } {
+    if remaining.selections != 0 || remaining.members != 0 { fail conflict("unexpected selection records") }
+}
+
+priv fn check_member_page(data: Partition,ordinals: Vec<u64>,page: Vec<Doc>) fails { Fault } {
+    if page.len() != ordinals.len() { fail conflict("incomplete selection page") }
+    let rows = data.rows.values_view()
+    for i in 0..page.len() {
+        let ordinal = ordinals[i]
+        if ordinal >= rows.len() || std.json.encode(page[i]) != std.json.encode(rows[ordinal]) {
+            fail conflict("selection differs from source order or content")
+        }
+    }
+}
+
+/// Offline readback only. Use the same selected owner and transaction that
+/// supplied the verified partition. Abandon the transaction on any failure.
+priv fn verify_record_members(mut db: openmsp.postgres.Session,secret: str,tenant: str,data: Partition)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let groups = expected_record_members(tenant,data)?
+    let totals = openmsp.postgres.query(mut db,
+        c"SELECT (SELECT count(*) FROM work.records WHERE tenant=$1 AND family='selection')::text,(SELECT count(*) FROM work.members WHERE tenant=$1)::text",
+        [record_scope(secret,tenant)],2,1)?
+    if totals.len() != 1 { fail conflict("missing selection totals") }
+    let remaining = MemberInventory {
+        selections:std.num.parse_u64(totals[0][0]) ?? fail conflict("invalid selection total"),
+        members:std.num.parse_u64(totals[0][1]) ?? fail conflict("invalid membership total")
+    }
+    for key in groups.keys_view() {
+        let index = record_location(secret,tenant,RecordKey { family:"selection",id:key.clone() })
+        let ordinals = groups.get_view(key) ?? fail conflict("missing selection")
+        let count = member_count(mut db,secret,tenant,index)?
+        account_selection(mut remaining,ordinals.len(),count)?
+        let family = if key == ALARM_HUBS { "subscription" } else { "alarm" }
+        let lo = 0u64
+        while lo < ordinals.len() {
+            let hi = lo+std.num.min(500,ordinals.len()-lo)
+            let rows = read_members(mut db,secret,tenant,index,family,lo,hi)?
+            check_member_page(data,ordinals.slice(lo,hi),rows)?
+            lo = hi
+        }
+    }
+    require_complete_members(remaining)?
+}

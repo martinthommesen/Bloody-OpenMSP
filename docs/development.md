@@ -251,6 +251,8 @@ The default runs `app` then `skills`; `host` is the shorter installation check a
 
 The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable and [test a real peer](verification/postgres-preflight.md#exercise-a-real-peer) in a disposable cluster. The demo, CLI, listener and workers still use the local encrypted store.
 
+To check the [record adapter](adr/0006-record-storage.md), also build the [private PostgreSQL runner](verification/postgres-runner.md#exercise-the-private-database) from `.agents/skills` and run it on Linux with sealed source-built PostgreSQL prefixes and a clean environment. Use one private `BLOOD_PKG_CACHE` outside the checkout for `blood pkg fetch` in both the checkout root and `.agents/skills`, for the skills build, and for every clean `env -i` runner invocation; verify both `package.lock` files are unchanged after each fetch. Pass a custom `BLOOD_CACHE_DIR` explicitly in the build and clean-env commands if you use one. The compiled runner accepts its two or three positional arguments directly, without `--`. CI runs it separately. The default suite exercises the client protocol and builds the local fixture without starting the database server.
+
 On Linux and macOS, run `./openmsp demo 3000`. On Windows, run `.\openmsp.exe demo 3000`. Visit [the local demo](http://127.0.0.1:3000/) and stop it with Ctrl+C. Replace `demo 3000` with `methods --json` to inspect the command inventory. The second binary is `.agents/skills/bin/workflows` or `.agents\skills\bin\workflows.exe`.
 
 ## Choose tests while editing
@@ -358,7 +360,7 @@ This verifies layout and bytes only. Before claiming installation support, verif
 
 The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks.
 
-- `full` runs application and contributor checks, builds and native exercises on all three hosts, plus the Linux PostgreSQL peer and [source build](toolchain.md#ci-postgresql-source-build).
+- `full` runs application and contributor checks, builds and native exercises on all three hosts, plus the Linux PostgreSQL peer, [source build](toolchain.md#ci-postgresql-source-build) and [both recovery comparisons](verification/record-linux.md).
 - `guides` runs Linux contributor checks, including installer pin and link checks, for eligible Markdown. Deletions, unknown files and deployment inputs used by release or application checks require `full`.
 - `verified` reuses a fresh (at most 24 hours old) full same-repository PR success for the exact tree and base, with intact guard code and final confirmation. Absent, failed, pending or stale former evidence gives no reuse; a failed confirmation forces `full`.
 
