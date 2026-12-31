@@ -44,6 +44,8 @@ Write · Access `staff` · Scope `tenant` · Retry `replay`
 
 A page naming an alarm requires `operations` access and remains private. Pass `escalation_policy_id` and exactly one of `work_item_id` or `alarm_id`; `summary` is optional. Add `expected_policy_version` and `expected_team_version` to guard the target. The source must still be active. Returns `page` and sets `reused_active_page` when an existing page applies.
 
+The same source and policy reuse a triggered or acknowledged page. A keyed retry returns its saved response. After exhaustion or resolution, a fresh request starts at the first step. Resolving an incident also ends its alarm pages, even if the alarm was linked to the incident after paging began.
+
 ## ListIncidentPages
 
 Read · Access `staff` · Scope `tenant` · Retry `read_only`
@@ -54,7 +56,7 @@ Read visible `pages` with their delivery status, newest first. Narrow the result
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-Pass `page_id` and `expected_version` to acknowledge a triggered page. Set `resolve` to true to resolve an open page instead. An optional `note` is tokenized. The returned `page` has no pending escalation deadline.
+Pass `page_id` and `expected_version` to acknowledge a triggered page while its current step deadline is still in the future. An expired step rejects acknowledgement with 409; the next tick advances or exhausts it. Set `resolve` to true to resolve a triggered, acknowledged or exhausted page under the same permission and revision rules. An optional `note` is tokenized. The returned `page` has no pending escalation deadline.
 
 ## PreviewMaintenanceWindow
 

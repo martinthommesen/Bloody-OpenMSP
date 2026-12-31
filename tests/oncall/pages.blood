@@ -45,6 +45,21 @@ priv fn pager_fixture(mut t: Tx,delivery: Option<DeliveryPolicy> = .None) -> Doc
     commit_test(mut t,.TriggerIncidentPage,q)?.child("page")
 }
 
+priv fn page_by_id(rows: Vec<Doc>, id: str) -> Doc fails { Fault } {
+    for p in rows {
+        if p.text("id") == id { return p.clone() }
+    }
+    fail missing("page")
+}
+
+priv fn page_notifications(t: Tx, id: str) -> Vec<Doc> {
+    let rows: Vec<Doc> = []
+    for n in t.all("notification") {
+        if n.text("page_id") == id { rows.push(n.clone()) }
+    }
+    rows
+}
+
 test "only a new or newly urgent assigned incident pages its team" {
     let t = trial_tx()
     let team = pager_team(mut t)?
@@ -108,4 +123,353 @@ test "an alarm crossing a severity threshold pages once and clearing closes the 
     alarm.set("perceived_severity","CLEARED")
     let _ = commit_test(mut t,.IngestAlarm,alarm)?
     assert listed_page(mut t,page.text("id"))?.text("status") == "RESOLVED"
+}
+
+test "page acknowledgement honors the current step deadline and ticks advance or exhaust once" {
+    let t = trial_tx()
+    let first = pager_fixture(mut t)?
+    let id = first.require("id")?
+    let deadline = first.num("deadline")
+    t.now = deadline - 1
+    let ack = field("page_id",id)
+    ack.number("expected_version",first.num("version"))
+    ack.set("note","Taking the page")
+    ack.set("idempotency_key","ack-before-deadline")
+    let saved = commit_test(mut t,.AcknowledgeIncidentPage,ack)?.child("page")
+    assert saved.text("status") == "ACKNOWLEDGED" && !saved.has("deadline") &&
+        saved.text("acknowledged_by_pseudonym_id") == "ada" &&
+        saved.text("current_responder_pseudonym_id") == "first"
+    let settled_notifications = t.all("notification").len()
+    let settled_deliveries = std.json.encode(t.all("delivery"))
+    let settled = std.json.encode(t.data)
+    let _ = run_deadlines(mut t,100)?
+    assert std.json.encode(t.data) == settled
+    assert commit_test(mut t,.AcknowledgeIncidentPage,ack)?.child("page").ordered() == saved.ordered()
+    assert std.json.encode(t.data) == settled
+    assert t.all("notification").len() == settled_notifications &&
+        std.json.encode(t.all("delivery")) == settled_deliveries
+    let active_request = field("work_item_id",first.text("work_item_id"))
+    active_request.set("escalation_policy_id",first.text("escalation_policy_id"))
+    let reused = commit_test(mut t,.TriggerIncidentPage,active_request)?
+    assert reused.flag("reused_active_page") &&
+        reused.child("page").text("id") == id &&
+        reused.child("page").text("status") == "ACKNOWLEDGED" &&
+        std.json.encode(t.data) == settled &&
+        t.all("notification").len() == settled_notifications &&
+        std.json.encode(t.all("delivery")) == settled_deliveries
+    let stale = ack.clone()
+    stale.set("idempotency_key","stale-form")
+    stale.set("note","Changed after acknowledgement")
+    assert refused_command(mut t,.AcknowledgeIncidentPage,stale,409)
+    assert std.json.encode(t.data) == settled
+
+    let t = trial_tx()
+    let early = pager_fixture(mut t)?
+    let early_id = early.require("id")?
+    t.now = early.num("deadline") - 1
+    let _ = run_deadlines(mut t,0)?
+    let still_first = listed_page(mut t,early_id)?
+    assert still_first.text("status") == "TRIGGERED" &&
+        still_first.num("version") == 1 &&
+        still_first.text("current_responder_pseudonym_id") == "first"
+    let early_ack = field("page_id",early_id)
+    early_ack.number("expected_version",still_first.num("version"))
+    let early_saved = commit_test(mut t,.AcknowledgeIncidentPage,early_ack)?.child("page")
+    assert early_saved.text("status") == "ACKNOWLEDGED" &&
+        early_saved.text("current_responder_pseudonym_id") == "first"
+
+    for offset in [0u64,1] {
+        let t = trial_tx()
+        let page = pager_fixture(mut t)?
+        let id = page.require("id")?
+        t.now = page.num("deadline") + offset
+        let ack = field("page_id",id)
+        ack.number("expected_version",page.num("version"))
+        let before = std.json.encode(t.data)
+        assert refused_command(mut t,.AcknowledgeIncidentPage,ack,409)
+        assert std.json.encode(t.data) == before
+        let notifications = t.all("notification").len()
+        let _ = run_deadlines(mut t,0)?
+        let advanced = listed_page(mut t,id)?
+        assert advanced.text("status") == "TRIGGERED" &&
+            advanced.text("current_responder_pseudonym_id") == "backup" &&
+            advanced.num("version") == 2 &&
+            advanced.num("deadline") == t.now + 20
+        assert t.all("notification").len() == notifications + 1
+        let after_tick = std.json.encode(t.data)
+        let _ = run_deadlines(mut t,0)?
+        assert std.json.encode(t.data) == after_tick
+        let old = field("page_id",id)
+        old.number("expected_version",1)
+        assert refused_command(mut t,.AcknowledgeIncidentPage,old,409)
+        let current = field("page_id",id)
+        current.number("expected_version",advanced.num("version"))
+        let acknowledged = commit_test(mut t,.AcknowledgeIncidentPage,current)?.child("page")
+        assert acknowledged.text("status") == "ACKNOWLEDGED" &&
+            acknowledged.text("current_responder_pseudonym_id") == "backup"
+        let after_ack = std.json.encode(t.data)
+        let _ = run_deadlines(mut t,100)?
+        assert std.json.encode(t.data) == after_ack
+    }
+
+    let t = trial_tx()
+    let page = pager_fixture(mut t)?
+    let id = page.require("id")?
+    t.now = page.num("deadline")
+    let _ = run_deadlines(mut t,0)?
+    let backup = listed_page(mut t,id)?
+    t.now = backup.num("deadline")
+    let ack = field("page_id",id)
+    ack.number("expected_version",backup.num("version"))
+    let before = std.json.encode(t.data)
+    assert refused_command(mut t,.AcknowledgeIncidentPage,ack,409)
+    assert std.json.encode(t.data) == before
+    let notifications = t.all("notification").len()
+    let _ = run_deadlines(mut t,0)?
+    let exhausted = listed_page(mut t,id)?
+    assert exhausted.text("status") == "EXHAUSTED" &&
+        exhausted.num("version") == 3 &&
+        !exhausted.has("deadline") &&
+        exhausted.text("current_responder_pseudonym_id") == "backup"
+    assert t.all("notification").len() == notifications + 1
+    let after_exhaust = std.json.encode(t.data)
+    let _ = run_deadlines(mut t,0)?
+    assert std.json.encode(t.data) == after_exhaust
+    let stale_resolve = field("page_id",id)
+    stale_resolve.number("expected_version",2)
+    stale_resolve.toggle("resolve",true)
+    assert refused_command(mut t,.AcknowledgeIncidentPage,stale_resolve,409)
+    let resolve = field("page_id",id)
+    resolve.number("expected_version",exhausted.num("version"))
+    resolve.toggle("resolve",true)
+    resolve.set("note","Explicitly ending the exhausted page")
+    resolve.set("idempotency_key","resolve-exhausted-page")
+    let resolved = commit_test(mut t,.AcknowledgeIncidentPage,resolve)?.child("page")
+    assert resolved.text("status") == "RESOLVED" && !resolved.has("deadline") &&
+        !resolved.has("acknowledged_by_pseudonym_id") &&
+        resolved.text("current_responder_pseudonym_id") == "backup"
+    let resolved_state = std.json.encode(t.data)
+    let resolved_replay = commit_test(mut t,.AcknowledgeIncidentPage,resolve)?.child("page")
+    assert resolved_replay.ordered() == resolved.ordered() &&
+        std.json.encode(t.data) == resolved_state
+    let history = page_notifications(t,id)
+    assert history.len() == 4
+    for i in 0..history.len() {
+        assert history[i].num("revision") == i + 1
+        assert history[i].text("page_id") == id
+    }
+    let terminal_request = field("work_item_id",page.require("work_item_id")?)
+    terminal_request.set("escalation_policy_id",page.require("escalation_policy_id")?)
+    let replacement_reply = commit_test(mut t,.TriggerIncidentPage,terminal_request)?
+    let replacement = replacement_reply.child("page")
+    let replacement_id = replacement.require("id")?
+    assert !replacement_reply.flag("reused_active_page") &&
+        replacement_id != id &&
+        replacement.text("status") == "TRIGGERED" &&
+        replacement.text("current_responder_pseudonym_id") == "first" &&
+        replacement.num("version") == 1 &&
+        t.all("page").len() == 2 &&
+        page_notifications(t,id).len() == history.len() &&
+        page_notifications(t,replacement_id).len() == 1
+}
+
+test "late alarm work correlation resolves its page cancels queued notices and survives reopen" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let path = "/oncall/page-correlation.db"
+        let server = transport_fixture(path)?
+        let team = test_owner(server,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support","paging_webhook":"https://server.test:4533/events","paging_webhook_secret_ref_uri":"openbao://tenants/acme/events"}"#)?)?.child("team")
+        let team_id = team.require("id")?
+        let rule = parse(r#"{"name":"Desk","auto_trigger_max_priority":2,"include_unassigned":true,"steps":[{"target_kind":"subject","target_id":"first"},{"target_kind":"subject","target_id":"backup","delay_seconds":10}],"final_step_timeout_seconds":20}"#)?
+        rule.set("team_id",team_id.clone())
+        let policy = test_owner(server,.UpsertEscalationPolicy,rule)?.child("policy")
+        let policy_id = policy.require("id")?
+        let target_input = field("kind","TROUBLE_TICKET")
+        target_input.set("title","Customer disk incident")
+        target_input.number("priority",4)
+        target_input.set("assigned_team_id",team_id.clone())
+        target_input.set("primary_resource_uri","sid:db")
+        let target_work = test_owner(server,.CreateWorkItem,target_input)?.child("work_item")
+        let target_id = target_work.require("id")?
+        let other_input = field("kind","TROUBLE_TICKET")
+        other_input.set("title","Other incident")
+        other_input.number("priority",1)
+        other_input.set("assigned_team_id",team_id)
+        let other_work = test_owner(server,.CreateWorkItem,other_input)?.child("work_item")
+        let other_id = other_work.require("id")?
+        let other_pages = test_owner(server,.ListIncidentPages,field("work_item_id",other_id))?.items("pages")
+        assert other_pages.len() == 1
+        let other_page_id = other_pages[0].require("id")?
+        let now = wall_seconds()
+        let window = field("title","Calibration")
+        window.set("window_kind","SUPPRESS_ALARMS")
+        window.number("starts_at",now)
+        window.number("ends_at",now + 10)
+        window.put<Vec<str>>("affected_sid_uris",["sid:db"])
+        let review = test_owner(server,.PreviewMaintenanceWindow,window)?.child("review")
+        let _ = test_owner(server,.UpsertMaintenanceWindow,include_booking_review(window,review)?)?
+        let alarm_input = disk_issue("sid:db","disk")
+        let first = test_owner(server,.IngestAlarm,alarm_input)?
+        assert first.flag("suppressed_by_maintenance")
+        let alarm = first.child("alarm")
+        let alarm_id = alarm.require("id")?
+        assert !alarm.has("work_item_id")
+        let alarm_request = field("alarm_id",alarm_id.clone())
+        alarm_request.set("escalation_policy_id",policy_id.clone())
+        alarm_request.set("summary","Check the disk")
+        let alarm_page = test_owner(server,.TriggerIncidentPage,alarm_request)?.child("page")
+        let alarm_page_id = alarm_page.require("id")?
+        assert alarm_page.text("alarm_id") == alarm_id &&
+            !alarm_page.has("work_item_id") &&
+            alarm_page.text("visibility") == "MSP_INTERNAL" &&
+            alarm_page.text("delivery_status") == "INTERNAL_ONLY"
+        std.sim.ClockCtrl.advance(10000000000)
+        let linked = test_owner(server,.IngestAlarm,alarm_input)?
+        assert !linked.flag("suppressed_by_maintenance")
+        assert linked.text("correlated_work_item_id") == target_id &&
+            linked.child("alarm").text("work_item_id") == target_id
+        let alarm_pages = test_owner(server,.ListIncidentPages,field("alarm_id",alarm_id))?.items("pages")
+        assert alarm_pages.len() == 1 && alarm_pages[0].text("id") == alarm_page_id
+        let work_request = field("work_item_id",target_id.clone())
+        work_request.set("escalation_policy_id",policy_id)
+        work_request.set("summary","Customer incident page")
+        let work_page = test_owner(server,.TriggerIncidentPage,work_request)?.child("page")
+        let work_page_id = work_page.require("id")?
+        assert work_page_id != alarm_page_id &&
+            work_page.text("work_item_id") == target_id &&
+            !work_page.has("alarm_id") &&
+            work_page.text("delivery_status") == "QUEUED"
+        let pages_before = test_owner(server,.ListIncidentPages,Doc {})?.items("pages")
+        assert pages_before.len() == 3
+        let before_deliveries = worker_events(server)?
+        assert before_deliveries.len() == 2
+        let transition_request = field("work_item_id",target_id.clone())
+        transition_request.number("expected_version",target_work.num("version"))
+        transition_request.set("target_lifecycle_state","RESOLVED")
+        transition_request.set("status_change_reason","Disk replaced")
+        transition_request.set("idempotency_key","resolve-disk-incident")
+        let transition = test_owner(server,.TransitionWorkItem,transition_request)?
+        let reopened = Server { path: path.clone(),secret:STORE_TEST_KEY,keys:Map.new() }
+        let replay = test_owner(reopened,.TransitionWorkItem,transition_request)?
+        assert replay.ordered() == transition.ordered()
+        let pages = test_owner(reopened,.ListIncidentPages,Doc {})?.items("pages")
+        assert pages.len() == 3
+        let resolved_alarm = page_by_id(pages.clone(),alarm_page_id)?
+        let resolved_work = page_by_id(pages.clone(),work_page_id)?
+        let active_other = page_by_id(pages,other_page_id.clone())?
+        assert resolved_alarm.text("status") == "RESOLVED" &&
+            resolved_alarm.num("version") == 2 &&
+            resolved_alarm.text("delivery_status") == "INTERNAL_ONLY" &&
+            !resolved_alarm.has("acknowledged_by_pseudonym_id")
+        assert resolved_work.text("status") == "RESOLVED" &&
+            resolved_work.num("version") == 2 &&
+            resolved_work.text("delivery_status") == "QUEUED" &&
+            !resolved_work.has("alarm_id")
+        assert active_other.text("status") == "TRIGGERED" &&
+            active_other.num("version") == 1 &&
+            active_other.text("delivery_status") == "QUEUED"
+        let deliveries = worker_events(reopened)?
+        assert deliveries.len() == 3
+        let work_deliveries = deliveries.filter { d => d.text("page_id") == work_page_id }
+        let other_deliveries = deliveries.filter { d => d.text("page_id") == other_page_id }
+        let alarm_deliveries = deliveries.filter { d => d.text("page_id") == alarm_page_id }
+        assert work_deliveries.len() == 2 && other_deliveries.len() == 1 && alarm_deliveries.is_empty()
+        assert work_deliveries.filter { d => d.text("status") == "cancelled" }.len() == 1 &&
+            work_deliveries.filter { d => d.text("status") == "pending" }.len() == 1
+        assert other_deliveries[0].text("status") == "pending"
+        let stored = trial_tx()
+        stored.data = reopen_segment_fixture(path,.Complete)?
+        let alarm_history = page_notifications(stored,alarm_page_id)
+        let work_history = page_notifications(stored,work_page_id)
+        let other_history = page_notifications(stored,other_page_id)
+        assert alarm_history.len() == 2 && alarm_history[0].num("revision") == 1 &&
+            alarm_history[1].num("revision") == 2
+        assert work_history.len() == 2 && work_history[0].num("revision") == 1 &&
+            work_history[1].num("revision") == 2
+        assert other_history.len() == 1 && other_history[0].num("revision") == 1
+    }
+}
+
+test "an alarm page is reused when present and created automatically after suppression with explicit counts" {
+    for manual in [false,true] {
+        let t = trial_tx()
+        let team = pager_team(mut t)?
+        let team_id = team.require("id")?
+        let policy = pager_policy(mut t,team_id.clone(),true)?.require("id")?
+        let target_input = field("kind","TROUBLE_TICKET")
+        target_input.set("title","Customer disk incident")
+        target_input.number("priority",4)
+        target_input.set("assigned_team_id",team_id)
+        target_input.set("primary_resource_uri","sid:db")
+        let target_work = commit_test(mut t,.CreateWorkItem,target_input)?.child("work_item")
+        let target_id = target_work.require("id")?
+        assert t.all("page").is_empty()
+        let _ = future_window(mut t)?
+        let event = panel_alarm("north","CRITICAL")
+        event.set("affected_resource_uri","sid:db")
+        t.now += 10
+        let first = commit_test(mut t,.IngestAlarm,event)?
+        assert first.flag("suppressed_by_maintenance") &&
+            !first.child("alarm").has("work_item_id") &&
+            t.all("page").is_empty()
+        let alarm_id = first.child("alarm").require("id")?
+        let manual_page_id = ""
+        if manual {
+            let request = field("alarm_id",alarm_id.clone())
+            request.set("escalation_policy_id",policy.clone())
+            request.set("summary","Check the disk")
+            let page = commit_test(mut t,.TriggerIncidentPage,request)?.child("page")
+            manual_page_id = page.require("id")?
+            assert page.text("alarm_id") == alarm_id &&
+                page.text("escalation_policy_id") == policy &&
+                page.text("trigger_reason") == "manual" &&
+                page.text("visibility") == "MSP_INTERNAL" &&
+                page.text("delivery_status") == "INTERNAL_ONLY" &&
+                page.text("current_responder_pseudonym_id") == "first" &&
+                page.text("status") == "TRIGGERED" &&
+                page.num("version") == 1 &&
+                !page.has("work_item_id") &&
+                t.all("page").len() == 1 &&
+                page_notifications(t,manual_page_id).len() == 1
+        }
+        t.now += 10
+        let linked = commit_test(mut t,.IngestAlarm,event)?
+        assert !linked.flag("suppressed_by_maintenance") &&
+            linked.text("correlated_work_item_id") == target_id &&
+            linked.child("alarm").text("work_item_id") == target_id
+        let alarm_pages = commit_test(mut t,.ListIncidentPages,field("alarm_id",alarm_id.clone()))?.items("pages")
+        assert alarm_pages.len() == 1
+        let page = alarm_pages[0].clone()
+        let alarm_page_id = page.require("id")?
+        assert page.text("alarm_id") == alarm_id &&
+            page.text("escalation_policy_id") == policy &&
+            page.text("current_responder_pseudonym_id") == "first" &&
+            page.text("status") == "TRIGGERED" &&
+            page.num("version") == 1 &&
+            page.text("delivery_status") == "INTERNAL_ONLY" &&
+            t.all("page").len() == 1 &&
+            page_notifications(t,alarm_page_id).len() == 1
+        if manual {
+            assert alarm_page_id == manual_page_id &&
+                page.text("trigger_reason") == "manual" &&
+                !page.has("work_item_id")
+        } else {
+            assert page.text("trigger_reason") == "critical_alarm" &&
+                page.text("work_item_id") == target_id
+        }
+        let _ = request_move(mut t,target_id.clone(),"RESOLVED","Disk replaced")?
+        let resolved = listed_page(mut t,alarm_page_id)?
+        let history = page_notifications(t,alarm_page_id)
+        assert resolved.text("status") == "RESOLVED" &&
+            resolved.num("version") == 2 &&
+            resolved.text("alarm_id") == alarm_id &&
+            resolved.text("escalation_policy_id") == policy &&
+            resolved.text("delivery_status") == "INTERNAL_ONLY" &&
+            resolved.has("work_item_id") != manual &&
+            t.all("page").len() == 1 &&
+            history.len() == 2 &&
+            history[0].num("revision") == 1 &&
+            history[1].num("revision") == 2
+        if !manual { assert resolved.text("work_item_id") == target_id }
+    }
 }
