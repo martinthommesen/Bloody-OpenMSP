@@ -1,0 +1,1208 @@
+namespace postgres_toolchain
+
+// Offline contract tests for the sealed private PostgreSQL 17.12/18.7
+// toolchain validator in postgres_toolchain.blood. They exercise the
+// production entry point through synthetic Process, Env and SimFs fixtures
+// only. No shell, package binary, download or server runs.
+
+priv const PREFIX_17: str = "/tmp/openmsp-pg17"
+priv const PREFIX_18: str = "/tmp/openmsp-pg18"
+priv const PREFIX_18_SHARE: str = "/tmp/openmsp-pgsql18"
+priv const LINK_ROOT: str = "/tmp/openmsp-pg-link"
+priv const OUTSIDE_ROOT: str = "/tmp/openmsp-outside"
+priv const TEST_TIMEOUT_NS: u64 = 120_000_000_000
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Gate {
+    Good17, Good18, Good18Share, ExpectedMismatch, DeniedStatus, FailedStatus,
+    WrongHost, WrongArch, RootUser, ReservedUser, ReservedPgUser, WrongUser,
+    MissingUid, ClaimedUidMismatch, EffectiveUidMismatch, RealUidMismatch,
+    MalformedEffectiveId, MalformedRealId,
+    RelativePrefix, PrefixTraversal, PrefixAncestorLink, NotDirectory,
+    ChildColon, HostPgConfig, OutsideSharedir, LibdirSymlinkEscape,
+    MissingLibrary, LibrarySymlinkEscape,
+    SystemLd, UnresolvedLibpq, LddEscape,
+    WrongServerVersion, WrongClientVersion, WrongPgConfigVersion, MixedVersion,
+    MissingTool, CommandFailure, Timeout, StderrOutput, ExtraWhitespace,
+    AmbientPG, AmbientOpenmsp, AmbientLd, AmbientDyld,
+    RelativeLinks, BindirSymlinkEscape, PgConfigSymlinkEscape, ToolSymlinkEscape,
+    EmptyTool, LibpqPairMismatch, InvalidExpectedVersion,
+    PgConfigFailure, PgConfigStderr, ToolFailure, ToolStderr, LddFailure, LddDuplicate,
+    LddEmptyAddress, LddBadHex,
+    PrefixOwner, PrefixWrite, BindirOwner, BindirWrite, LibdirOwner, LibdirWrite,
+    SharedirOwner, SharedirWrite, SharedirOwnerShare, SharedirWriteShare,
+    ToolOwner, ToolWrite, LibraryOwner, LibraryWrite,
+    LinkOwner, LoadedOwner, LoadedWrite, UnknownEvidence
+}
+
+priv fn ok_output(stdout: str) -> std.sys.Output {
+    std.sys.Output { status:.Code {code:0}, stdout:stdout.clone(), stderr:"", timed_out:false }
+}
+
+priv fn prefix_for(c: Gate) -> str {
+    match c {
+        .Good17 => PREFIX_17
+        .Good18Share | .SharedirOwnerShare | .SharedirWriteShare => PREFIX_18_SHARE
+        .PrefixAncestorLink => "$LINK_ROOT/pg18"
+        .RelativePrefix => "relative/pg"
+        .PrefixTraversal => "$PREFIX_18/../openmsp-pg18"
+        _ => PREFIX_18
+    }
+}
+
+priv fn libdir_for(c: Gate) -> str {
+    match c {
+        .HostPgConfig => "/usr/lib/x86_64-linux-gnu"
+        .ChildColon => "$PREFIX_18/lib:bad"
+        .LibdirSymlinkEscape => "$PREFIX_18/lib/sub"
+        _ => "${prefix_for(c)}/lib"
+    }
+}
+
+priv fn bindir_for(c: Gate) -> str {
+    if c == .HostPgConfig { "/usr/lib/postgresql/18/bin" } else { "${prefix_for(c)}/bin" }
+}
+
+priv fn sharedir_for(c: Gate) -> str {
+    if c is .HostPgConfig | .OutsideSharedir { "/usr/share/postgresql/18" }
+    else if c is .Good18Share | .SharedirOwnerShare | .SharedirWriteShare { "${prefix_for(c)}/share" }
+    else { "${prefix_for(c)}/share/postgresql" }
+}
+
+priv fn expected_version(c: Gate) -> str {
+    if c == .Good17 { VERSION_17 } else { VERSION_18 }
+}
+
+priv fn expected_parameter(c: Gate) -> str {
+    if c == .ExpectedMismatch { VERSION_17 }
+    else if c == .InvalidExpectedVersion { "18.8" }
+    else { expected_version(c) }
+}
+
+priv fn tool_version_for(c: Gate, tool: str) -> str {
+    if c == .Good17 { return VERSION_17 }
+    if c == .WrongServerVersion && tool == "postgres" { return "18.6" }
+    if c == .WrongClientVersion && tool == "psql" { return "18.6" }
+    if c == .MixedVersion && tool == "postgres" { return VERSION_17 }
+    VERSION_18
+}
+
+priv fn pg_config_version_for(c: Gate) -> str {
+    if c == .Good17 { VERSION_17 }
+    else if c == .WrongPgConfigVersion { "18.6" }
+    else { VERSION_18 }
+}
+
+priv fn tool_program(program: str) -> bool {
+    program.ends_with("/postgres") || program.ends_with("/initdb") ||
+        program.ends_with("/psql") || program.ends_with("/pg_dump") ||
+        program.ends_with("/pg_restore")
+}
+
+// pg_config and id need only the clean base environment. Tool version checks
+// and ldd must see the sealed libdir explicitly, never an ambient LD path.
+priv fn expected_env(program: str, libdir: str) -> Vec<str> {
+    let env: Vec<str> = ["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"]
+    if program == "/usr/bin/ldd" || tool_program(program) {
+        env.push("LD_LIBRARY_PATH=$libdir")
+    }
+    env
+}
+
+priv fn env_matches(actual: Option<Vec<str>>, expected: Vec<str>) -> bool {
+    let .Some(values) = actual else { return false }
+    if values.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if values[i] != expected[i] { return false }
+    }
+    true
+}
+
+priv fn ldd_output(c: Gate, libdir: str) -> str {
+    let libpq = if c == .SystemLd {
+        "libpq.so.5 => /usr/lib/x86_64-linux-gnu/libpq.so.5 (0x0000000000000000)"
+    } else if c == .UnresolvedLibpq {
+        "libpq.so.5 => not found"
+    } else if c == .LddEscape {
+        "libpq.so.5 => $OUTSIDE_ROOT/libpq.so.5.18 (0x0000000000000000)"
+    } else if c == .RelativeLinks {
+        "libpq.so.5 => $libdir/libpq.so.5.18 (0x0000000000000000)"
+    } else if c == .LddEmptyAddress {
+        "libpq.so.5 => $libdir/libpq.so.5 (0x)"
+    } else if c == .LddBadHex {
+        "libpq.so.5 => $libdir/libpq.so.5 (0xZZ)"
+    } else if c is .LoadedOwner | .LoadedWrite {
+        "libpq.so.5 => $libdir/loaded/libpq.so.5 (0x0000000000000000)"
+    } else {
+        "libpq.so.5 => $libdir/libpq.so.5 (0x0000000000000000)"
+    }
+    let out = "$libpq\n"
+    if c == .LddDuplicate { out.push("libpq.so.5 => $libdir/libpq.so.5 (0x0000000000000000)\n") }
+    out.push("libssl.so.3 => /usr/lib/x86_64-linux-gnu/libssl.so.3 (0x0000000000000000)\n")
+    out.push("libcrypto.so.3 => /usr/lib/x86_64-linux-gnu/libcrypto.so.3 (0x0000000000000000)\n")
+    out.push("libc.so.6 => /usr/lib/x86_64-linux-gnu/libc.so.6 (0x0000000000000000)\n")
+    out.push("libz.so.1 => /lib/x86_64-linux-gnu/libz.so.1 (0x0000000000000000)\n")
+    out.push("linux-vdso.so.1 (0x0000000000000000)\n")
+    out
+}
+
+priv fn mode_hex(mode: u16) -> str {
+    let text = ""
+    text.push_hex_u64(mode.to_u64(),4u64)
+    text
+}
+
+priv fn default_stat_mode(prefix: str, path: str) -> Option<u16> {
+    if path == prefix || path == "$prefix/bin" || path == "$prefix/lib" ||
+        path == "$prefix/share" || path == "$prefix/share/postgresql" ||
+        path == "$prefix/lib/loaded" {
+        return .Some(0x41c0u16)
+    }
+    if path == "$prefix/lib/libpq.so" || path == "$prefix/lib/libpq.so.5" ||
+        path == "$prefix/lib/loaded/libpq.so.5" {
+        return .Some(0xa1ffu16)
+    }
+    if path == "$prefix/lib/libpq.so.5.17" || path == "$prefix/lib/libpq.so.5.18" {
+        return .Some(0x8180u16)
+    }
+    for tool in ["postgres","initdb","psql","pg_dump","pg_restore","pg_config"] {
+        if path == "$prefix/bin/$tool" { return .Some(0x81c0u16) }
+    }
+    .None
+}
+
+priv fn other_uid(owner_uid: u32) -> u32 {
+    if owner_uid == 1000u32 { 1001u32 } else { 1000u32 }
+}
+
+priv fn stat_owner(c: Gate, path: str, owner_uid: u32) -> u32 {
+    let prefix = prefix_for(c)
+    if (c == .PrefixOwner && path == prefix) ||
+        (c == .BindirOwner && path == "$prefix/bin") ||
+        (c == .LibdirOwner && path == "$prefix/lib") ||
+        (c == .SharedirOwner && path == "$prefix/share/postgresql") ||
+        (c == .SharedirOwnerShare && path == "$prefix/share") ||
+        (c == .ToolOwner && path == "$prefix/bin/psql") ||
+        (c == .LibraryOwner && path == "$prefix/lib/libpq.so.5.18") ||
+        (c == .LinkOwner && path == "$prefix/lib/libpq.so") ||
+        (c == .LoadedOwner && path == "$prefix/lib/loaded/libpq.so.5") {
+        return other_uid(owner_uid)
+    }
+    owner_uid
+}
+
+priv fn stat_mode(c: Gate, path: str) -> Option<u16> {
+    let prefix = prefix_for(c)
+    if c == .PrefixWrite && path == prefix { return .Some(0x41fau16) }
+    if c == .BindirWrite && path == "$prefix/bin" { return .Some(0x41fdu16) }
+    if c == .LibdirWrite && path == "$prefix/lib" { return .Some(0x41c7u16) }
+    if c == .SharedirWrite && path == "$prefix/share/postgresql" { return .Some(0x41f8u16) }
+    if c == .SharedirWriteShare && path == "$prefix/share" { return .Some(0x41f8u16) }
+    if c == .ToolWrite && path == "$prefix/bin/pg_dump" { return .Some(0x81b6u16) }
+    if c == .LibraryWrite && path == "$prefix/lib/libpq.so.5.18" { return .Some(0x81b4u16) }
+    if c == .LoadedWrite && path == "$prefix/lib/loaded" { return .Some(0x41fdu16) }
+    .None
+}
+
+priv fn probe_id(flag: str) -> str { "/usr/bin/id $flag" }
+priv fn probe_stat(path: str) -> str { "/usr/bin/stat -c %u:%f -- $path" }
+priv fn probe_pg(prefix: str,option: str) -> str { "$prefix/bin/pg_config $option" }
+priv fn probe_tool(prefix: str,tool: str) -> str { "$prefix/bin/$tool --version" }
+priv fn probe_ldd(prefix: str) -> str { "/usr/bin/ldd $prefix/bin/psql" }
+
+priv fn command_probe(cmd: std.sys.Command) -> str {
+    let out = cmd.program.clone()
+    for i in 0..cmd.args.len() {
+        out.push(" ")
+        out.push(cmd.args[i].clone())
+    }
+    out
+}
+
+priv fn append_probes(mut out: Vec<str>, items: Vec<str>) {
+    for item in items { out.push(item.clone()) }
+}
+
+priv fn id_all_probes() -> Vec<str> {
+    [probe_id("-u"), probe_id("-ru"), probe_id("-un")]
+}
+
+priv fn prefix_valid_probes(prefix: str) -> Vec<str> {
+    [
+        probe_stat(prefix),
+        probe_stat("$prefix/bin"), probe_stat("$prefix/bin"),
+        probe_stat("$prefix/bin"), probe_stat("$prefix/bin/pg_config"),
+        probe_stat("$prefix/bin"), probe_stat("$prefix/bin/pg_config")
+    ]
+}
+
+priv fn append_base_probes(mut out: Vec<str>, prefix: str) {
+    append_probes(mut out,id_all_probes())
+    append_probes(mut out,prefix_valid_probes(prefix))
+}
+
+priv fn libdir_valid_probes(prefix: str) -> Vec<str> {
+    [probe_stat("$prefix/lib"), probe_stat("$prefix/lib")]
+}
+
+priv fn sharedir_valid_probes(prefix: str) -> Vec<str> {
+    [
+        probe_stat("$prefix/share"), probe_stat("$prefix/share/postgresql"),
+        probe_stat("$prefix/share"), probe_stat("$prefix/share/postgresql")
+    ]
+}
+
+priv fn sharedir_root_valid_probes(prefix: str) -> Vec<str> {
+    [probe_stat("$prefix/share"), probe_stat("$prefix/share")]
+}
+
+priv fn sharedir_probes(c: Gate,prefix: str) -> Vec<str> {
+    if c is .Good18Share | .SharedirOwnerShare | .SharedirWriteShare {
+        sharedir_root_valid_probes(prefix)
+    } else {
+        sharedir_valid_probes(prefix)
+    }
+}
+
+priv fn libpq_valid_probes(prefix: str,target: str) -> Vec<str> {
+    [
+        probe_stat("$prefix/lib"), probe_stat("$prefix/lib/libpq.so"),
+        probe_stat("$prefix/lib"), probe_stat("$prefix/lib/libpq.so.5"),
+        probe_stat("$prefix/lib"), probe_stat("$prefix/lib/$target")
+    ]
+}
+
+priv fn tool_valid_probes(prefix: str,tool: str) -> Vec<str> {
+    [
+        probe_stat("$prefix/bin"), probe_stat("$prefix/bin/$tool"),
+        probe_stat("$prefix/bin"), probe_stat("$prefix/bin/$tool")
+    ]
+}
+
+priv fn append_tool_valid_probes(mut out: Vec<str>, prefix: str) {
+    for tool in ["postgres","initdb","psql","pg_dump","pg_restore"] {
+        append_probes(mut out,tool_valid_probes(prefix,tool))
+    }
+}
+
+priv fn append_tool_version_probes(mut out: Vec<str>, prefix: str, tools: Vec<str>) {
+    for tool in tools { out.push(probe_tool(prefix,tool)) }
+}
+
+priv fn append_ldd_probes(mut out: Vec<str>, prefix: str, linked: str, resolved: str) {
+    out.push(probe_ldd(prefix))
+    out.push(probe_stat("$prefix/lib"))
+    out.push(probe_stat("$prefix/lib/$linked"))
+    out.push(probe_stat("$prefix/lib"))
+    out.push(probe_stat("$prefix/lib/$resolved"))
+}
+
+// Manual contract oracle: exact ordered probes, including every /usr/bin/stat
+// ownership/mode probe and the clean-env identity/pg_config/tool/ldd probes.
+// It is intentionally independent of the production validator implementation.
+priv fn expected_probes(c: Gate) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix = prefix_for(c)
+    let target = if c == .Good17 { "libpq.so.5.17" } else { "libpq.so.5.18" }
+    match c {
+        .WrongHost | .WrongArch | .RootUser | .ReservedUser | .ReservedPgUser |
+            .MissingUid | .InvalidExpectedVersion | .AmbientPG | .AmbientOpenmsp |
+            .AmbientLd | .AmbientDyld => {}
+        .DeniedStatus | .FailedStatus | .MissingTool | .CommandFailure | .Timeout |
+            .MalformedEffectiveId => { out.push(probe_id("-u")) }
+        .MalformedRealId => {
+            out.push(probe_id("-u"))
+            out.push(probe_id("-ru"))
+        }
+        .WrongUser | .ClaimedUidMismatch | .EffectiveUidMismatch | .RealUidMismatch |
+            .StderrOutput | .ExtraWhitespace => { append_probes(mut out,id_all_probes()) }
+        .RelativePrefix | .PrefixTraversal | .PrefixAncestorLink | .NotDirectory => {
+            append_probes(mut out,id_all_probes())
+        }
+        .PrefixOwner | .PrefixWrite | .BindirSymlinkEscape => {
+            append_probes(mut out,id_all_probes())
+            out.push(probe_stat(prefix))
+        }
+        .BindirOwner | .BindirWrite => {
+            append_probes(mut out,id_all_probes())
+            out.push(probe_stat(prefix))
+            out.push(probe_stat("$prefix/bin"))
+        }
+        .PgConfigSymlinkEscape => {
+            append_probes(mut out,id_all_probes())
+            out.push(probe_stat(prefix))
+            out.push(probe_stat("$prefix/bin"))
+            out.push(probe_stat("$prefix/bin"))
+        }
+        .ExpectedMismatch | .PgConfigFailure | .PgConfigStderr | .WrongPgConfigVersion => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+        }
+        .HostPgConfig => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+        }
+        .ChildColon | .LibdirSymlinkEscape => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+        }
+        .LibdirOwner | .LibdirWrite => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            out.push(probe_stat("$prefix/lib"))
+        }
+        .OutsideSharedir => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+        }
+        .SharedirOwner | .SharedirWrite => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            out.push(probe_stat("$prefix/share"))
+            out.push(probe_stat("$prefix/share/postgresql"))
+        }
+        .SharedirOwnerShare | .SharedirWriteShare => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            out.push(probe_stat("$prefix/share"))
+        }
+        .MissingLibrary | .LibrarySymlinkEscape | .LibpqPairMismatch => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+        }
+        .LinkOwner => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            out.push(probe_stat("$prefix/lib"))
+            out.push(probe_stat("$prefix/lib/libpq.so"))
+        }
+        .LibraryOwner | .LibraryWrite => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+        }
+        .ToolSymlinkEscape | .EmptyTool => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_probes(mut out,tool_valid_probes(prefix,"postgres"))
+            append_probes(mut out,tool_valid_probes(prefix,"initdb"))
+        }
+        .ToolOwner | .UnknownEvidence => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_probes(mut out,tool_valid_probes(prefix,"postgres"))
+            append_probes(mut out,tool_valid_probes(prefix,"initdb"))
+            out.push(probe_stat("$prefix/bin"))
+            out.push(probe_stat("$prefix/bin/psql"))
+        }
+        .ToolWrite => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_probes(mut out,tool_valid_probes(prefix,"postgres"))
+            append_probes(mut out,tool_valid_probes(prefix,"initdb"))
+            append_probes(mut out,tool_valid_probes(prefix,"psql"))
+            out.push(probe_stat("$prefix/bin"))
+            out.push(probe_stat("$prefix/bin/pg_dump"))
+        }
+        .WrongServerVersion | .MixedVersion => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres"])
+        }
+        .WrongClientVersion | .ToolFailure | .ToolStderr => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql"])
+        }
+        .LddFailure | .SystemLd | .UnresolvedLibpq | .LddEscape |
+            .LddEmptyAddress | .LddBadHex => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql","pg_dump","pg_restore"])
+            out.push(probe_ldd(prefix))
+        }
+        .LddDuplicate => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql","pg_dump","pg_restore"])
+            append_ldd_probes(mut out,prefix,"libpq.so.5",target)
+        }
+        .LoadedOwner => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql","pg_dump","pg_restore"])
+            out.push(probe_ldd(prefix))
+            out.push(probe_stat("$prefix/lib"))
+            out.push(probe_stat("$prefix/lib/loaded"))
+            out.push(probe_stat("$prefix/lib/loaded/libpq.so.5"))
+        }
+        .LoadedWrite => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql","pg_dump","pg_restore"])
+            out.push(probe_ldd(prefix))
+            out.push(probe_stat("$prefix/lib"))
+            out.push(probe_stat("$prefix/lib/loaded"))
+        }
+        .Good17 | .Good18 | .Good18Share => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql","pg_dump","pg_restore"])
+            append_ldd_probes(mut out,prefix,"libpq.so.5",target)
+        }
+        .RelativeLinks => {
+            append_base_probes(mut out,prefix)
+            out.push(probe_pg(prefix,"--version"))
+            out.push(probe_pg(prefix,"--bindir"))
+            out.push(probe_pg(prefix,"--libdir"))
+            append_probes(mut out,libdir_valid_probes(prefix))
+            out.push(probe_pg(prefix,"--sharedir"))
+            append_probes(mut out,sharedir_probes(c,prefix))
+            append_probes(mut out,libpq_valid_probes(prefix,target))
+            append_tool_valid_probes(mut out,prefix)
+            append_tool_version_probes(mut out,prefix,["postgres","initdb","psql","pg_dump","pg_restore"])
+            append_ldd_probes(mut out,prefix,target,target)
+        }
+    }
+    out
+}
+
+priv layer ToolchainPrograms(c: Gate, calls: std.sync.Atomic<u64>,
+    probes: std.sync.Atomic<u64>, sequence_ok: std.sync.Atomic<u64>, owner_uid: u32): std.sys.Process
+    needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let libdir = libdir_for(c)
+        let index = probes.fetch_add(1u64,.Relaxed)
+        let expected = expected_probes(c)
+        if index >= expected.len() || command_probe(cmd.clone()) != expected[index] {
+            sequence_ok.store(0u64,.Relaxed)
+        }
+        let env = (cmd.env ?? fail std.sys.io(.Invalid,cmd.program)).clone()
+        if !env_matches(.Some(env),expected_env(cmd.program,libdir)) ||
+            cmd.timeout_ns != TEST_TIMEOUT_NS {
+            sequence_ok.store(0u64,.Relaxed)
+            fail std.sys.io(.Invalid,cmd.program)
+        }
+        if cmd.program == "/usr/bin/stat" {
+            if cmd.args.len() != 4 || cmd.args[0] != "-c" ||
+                cmd.args[1] != "%u:%f" || cmd.args[2] != "--" {
+                fail std.sys.io(.Invalid,cmd.program)
+            }
+            let prefix = prefix_for(c)
+            let path = cmd.args[3]
+            if c == .UnknownEvidence && path == "$prefix/bin/psql" {
+                return ok_output("malformed\n")
+            }
+            let mode = default_stat_mode(prefix,path) ?? fail std.sys.io(.NotFound,cmd.program)
+            let actual_mode = stat_mode(c,path) ?? mode
+            return ok_output("${stat_owner(c,path,owner_uid)}:${mode_hex(actual_mode)}\n")
+        }
+        let _ = calls.fetch_add(1,.Relaxed)
+        if c == .DeniedStatus { fail std.sys.io(.Denied,cmd.program) }
+        if c == .MissingTool { fail std.sys.io(.NotFound,cmd.program) }
+        if c == .FailedStatus {
+            return std.sys.Output { status:.Signal { number:9 }, stdout:"", stderr:"", timed_out:false }
+        }
+        if c == .CommandFailure {
+            return std.sys.Output { status:.Code {code:1}, stdout:"", stderr:"", timed_out:false }
+        }
+        if c == .Timeout {
+            return std.sys.Output { status:.Code {code:0}, stdout:"", stderr:"", timed_out:true }
+        }
+        if cmd.program == "/usr/bin/id" {
+            let effective = if c == .EffectiveUidMismatch { other_uid(owner_uid) } else { owner_uid }
+            let real = if c is .RealUidMismatch | .EffectiveUidMismatch { other_uid(owner_uid) } else { owner_uid }
+            let account = match c {
+                .RootUser => "root"
+                .ReservedUser => "openmsp"
+                .ReservedPgUser => "pg_runner"
+                .WrongUser => "different"
+                _ => "runner"
+            }
+            if cmd.args == ["-u"] {
+                if c == .MalformedEffectiveId { return ok_output("1000x\n") }
+                return ok_output("${effective}\n")
+            }
+            if cmd.args == ["-ru"] {
+                if c == .MalformedRealId { return ok_output("+${real}\n") }
+                return ok_output("${real}\n")
+            }
+            if cmd.args == ["-un"] {
+                let stdout = if c == .ExtraWhitespace { " $account \n" } else { "$account\n" }
+                let stderr = if c == .StderrOutput { "warning\n" } else { "" }
+                return std.sys.Output { status:.Code {code:0}, stdout, stderr, timed_out:false }
+            }
+            fail std.sys.io(.Invalid,cmd.program)
+        }
+        if cmd.program == "/usr/bin/ldd" {
+            if cmd.args != ["${prefix_for(c)}/bin/psql"] { fail std.sys.io(.Invalid,cmd.program) }
+            if c == .LddFailure {
+                return std.sys.Output { status:.Code {code:1}, stdout:"", stderr:"", timed_out:false }
+            }
+            return ok_output(ldd_output(c,libdir))
+        }
+        let prefix = prefix_for(c)
+        let tool = if cmd.program == "$prefix/bin/postgres" { "postgres" }
+            else if cmd.program == "$prefix/bin/initdb" { "initdb" }
+            else if cmd.program == "$prefix/bin/psql" { "psql" }
+            else if cmd.program == "$prefix/bin/pg_dump" { "pg_dump" }
+            else if cmd.program == "$prefix/bin/pg_restore" { "pg_restore" }
+            else if cmd.program == "$prefix/bin/pg_config" { "pg_config" }
+            else { fail std.sys.io(.Invalid,cmd.program) }
+        if tool == "pg_config" {
+            if cmd.args.len() != 1 { fail std.sys.io(.Invalid,cmd.program) }
+            let option = cmd.args[0]
+            if c == .PgConfigFailure {
+                return std.sys.Output { status:.Code {code:1}, stdout:"", stderr:"", timed_out:false }
+            }
+            if option == "--version" {
+                if c == .PgConfigStderr {
+                    return std.sys.Output { status:.Code {code:0}, stdout:"PostgreSQL ${pg_config_version_for(c)}\n", stderr:"warning\n", timed_out:false }
+                }
+                return ok_output("PostgreSQL ${pg_config_version_for(c)}\n")
+            }
+            if option == "--bindir" { return ok_output("${bindir_for(c)}\n") }
+            if option == "--libdir" { return ok_output("$libdir\n") }
+            if option == "--sharedir" { return ok_output("${sharedir_for(c)}\n") }
+            fail std.sys.io(.Invalid,cmd.program)
+        }
+        if cmd.args != ["--version"] { fail std.sys.io(.Invalid,cmd.program) }
+        if c == .ToolFailure && tool == "psql" {
+            return std.sys.Output { status:.Code {code:1}, stdout:"", stderr:"", timed_out:false }
+        }
+        if c == .ToolStderr && tool == "psql" {
+            return std.sys.Output { status:.Code {code:0}, stdout:"$tool (PostgreSQL) ${tool_version_for(c,tool)}\n", stderr:"warning\n", timed_out:false }
+        }
+        ok_output("$tool (PostgreSQL) ${tool_version_for(c,tool)}\n")
+    }
+    ..
+}
+
+priv fn snapshot_entry(path: str) -> str needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return "missing"
+    let kind = match info.kind {
+        .Symlink => "link"
+        .File => "file"
+        .Dir => return "dir"
+        _ => return "other"
+    }
+    let detail = if kind == "link" {
+        std.sys.Fs.read_link(path) ?? "unreadable"
+    } else {
+        std.sys.Fs.read_text(path) ?? "unreadable"
+    }
+    "$kind:$detail"
+}
+
+priv fn snapshot(prefix: str, libdir: str) -> Vec<str> needs { std.sys.Fs } {
+    let paths: Vec<str> = [
+        prefix.clone(),
+        "$prefix/bin/postgres", "$prefix/bin/initdb", "$prefix/bin/psql",
+        "$prefix/bin/pg_dump", "$prefix/bin/pg_restore", "$prefix/bin/pg_config",
+        "$prefix/share", "$prefix/share/postgresql", "$prefix/lib",
+        "$libdir", "$libdir/libpq.so", "$libdir/libpq.so.5",
+        "$libdir/libpq.so.5.17", "$libdir/libpq.so.5.18",
+        "$PREFIX_17/lib/libpq.so", "$PREFIX_17/lib/libpq.so.5", "$PREFIX_17/lib/libpq.so.5.17",
+        "$PREFIX_18/lib/libpq.so", "$PREFIX_18/lib/libpq.so.5", "$PREFIX_18/lib/libpq.so.5.18",
+        "$LINK_ROOT",
+        "$OUTSIDE_ROOT/lib", "$OUTSIDE_ROOT/lib/sub",
+        "$OUTSIDE_ROOT/lib/sub/libpq.so", "$OUTSIDE_ROOT/lib/sub/libpq.so.5",
+        "$OUTSIDE_ROOT/libpq.so.5.18",
+        "$OUTSIDE_ROOT/bin", "$OUTSIDE_ROOT/bin/pg_config", "$OUTSIDE_ROOT/bin/psql",
+        "$OUTSIDE_ROOT/pg_config", "$OUTSIDE_ROOT/psql",
+        "$PREFIX_18/bin", "$PREFIX_18/lib/libpq.so.5.17",
+        "$PREFIX_18/lib/loaded", "$PREFIX_18/lib/loaded/libpq.so.5",
+        "$OUTSIDE_ROOT/pg18/bin/postgres", "$OUTSIDE_ROOT/pg18/lib/libpq.so.5.18"
+    ]
+    let out: Vec<str> = []
+    for path in paths { out.push(snapshot_entry(path)) }
+    out
+}
+
+priv fn write_tools(prefix: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("$prefix/bin") ?? return false
+    std.sys.Fs.make_dir_all("$prefix/share/postgresql") ?? return false
+    for tool in ["postgres","initdb","psql","pg_dump","pg_restore","pg_config"] {
+        std.sys.write_text("$prefix/bin/$tool","binary") ?? return false
+    }
+    true
+}
+
+priv fn write_good_links(prefix: str, libdir: str, version: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(libdir) ?? return false
+    let target = if version == VERSION_17 { "libpq.so.5.17" } else { "libpq.so.5.18" }
+    std.sys.write_text("$libdir/$target","library") ?? return false
+    std.sys.Fs.symlink("$libdir/libpq.so.5","$libdir/libpq.so") ?? return false
+    std.sys.Fs.symlink("$libdir/$target","$libdir/libpq.so.5") ?? return false
+    true
+}
+
+priv fn write_relative_links(libdir: str, version: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(libdir) ?? return false
+    let target = if version == VERSION_17 { "libpq.so.5.17" } else { "libpq.so.5.18" }
+    std.sys.write_text("$libdir/$target","library") ?? return false
+    std.sys.Fs.symlink("libpq.so.5","$libdir/libpq.so") ?? return false
+    std.sys.Fs.symlink(target,"$libdir/libpq.so.5") ?? return false
+    true
+}
+
+priv fn prepare(c: Gate) -> bool needs { std.sys.Fs } {
+    let prefix = prefix_for(c)
+    let libdir = libdir_for(c)
+    match c {
+        .RelativePrefix | .PrefixTraversal => return true
+        .NotDirectory => {
+            std.sys.Fs.make_dir_all("/tmp") ?? return false
+            std.sys.write_text(prefix,"not-a-directory") ?? return false
+            return true
+        }
+        .PrefixAncestorLink => {
+            if !write_tools("$OUTSIDE_ROOT/pg18") { return false }
+            if !write_good_links("$OUTSIDE_ROOT/pg18", "$OUTSIDE_ROOT/pg18/lib", VERSION_18) { return false }
+            std.sys.Fs.symlink(OUTSIDE_ROOT,LINK_ROOT) ?? return false
+            return true
+        }
+        .LibdirSymlinkEscape => {
+            if !write_tools(PREFIX_18) { return false }
+            std.sys.Fs.make_dir_all("$OUTSIDE_ROOT/lib/sub") ?? return false
+            std.sys.write_text("$OUTSIDE_ROOT/lib/sub/libpq.so","library") ?? return false
+            std.sys.write_text("$OUTSIDE_ROOT/lib/sub/libpq.so.5","library") ?? return false
+            std.sys.Fs.symlink("$OUTSIDE_ROOT/lib","$PREFIX_18/lib") ?? return false
+            return true
+        }
+        .ChildColon => {
+            if !write_tools(PREFIX_18) { return false }
+            std.sys.Fs.make_dir_all("$PREFIX_18/lib:bad") ?? return false
+            std.sys.write_text("$PREFIX_18/lib:bad/libpq.so","library") ?? return false
+            std.sys.write_text("$PREFIX_18/lib:bad/libpq.so.5","library") ?? return false
+            return true
+        }
+        .HostPgConfig => {
+            if !write_tools(prefix) { return false }
+            return true
+        }
+        .MissingLibrary => {
+            if !write_tools(prefix) { return false }
+            std.sys.Fs.make_dir_all(libdir) ?? return false
+            return true
+        }
+        .LibrarySymlinkEscape => {
+            if !write_tools(prefix) { return false }
+            std.sys.Fs.make_dir_all(libdir) ?? return false
+            std.sys.Fs.make_dir_all(OUTSIDE_ROOT) ?? return false
+            std.sys.write_text("$OUTSIDE_ROOT/libpq.so.5.18","library") ?? return false
+            std.sys.Fs.symlink("$libdir/libpq.so.5","$libdir/libpq.so") ?? return false
+            std.sys.Fs.symlink("$OUTSIDE_ROOT/libpq.so.5.18","$libdir/libpq.so.5") ?? return false
+            return true
+        }
+        .RelativeLinks => {
+            if !write_tools(prefix) { return false }
+            if !write_relative_links(libdir,expected_version(c)) { return false }
+            return true
+        }
+        .BindirSymlinkEscape => {
+            if !write_tools(OUTSIDE_ROOT) { return false }
+            if !write_good_links(OUTSIDE_ROOT,"$OUTSIDE_ROOT/lib",VERSION_18) { return false }
+            std.sys.Fs.make_dir_all(PREFIX_18) ?? return false
+            std.sys.Fs.symlink("$OUTSIDE_ROOT/bin","$PREFIX_18/bin") ?? return false
+            return true
+        }
+        .PgConfigSymlinkEscape => {
+            if !write_tools(PREFIX_18) { return false }
+            if !write_good_links(PREFIX_18,libdir,VERSION_18) { return false }
+            std.sys.Fs.make_dir_all(OUTSIDE_ROOT) ?? return false
+            std.sys.write_text("$OUTSIDE_ROOT/pg_config","binary") ?? return false
+            std.sys.Fs.remove("$PREFIX_18/bin/pg_config") ?? return false
+            std.sys.Fs.symlink("$OUTSIDE_ROOT/pg_config","$PREFIX_18/bin/pg_config") ?? return false
+            return true
+        }
+        .ToolSymlinkEscape => {
+            if !write_tools(PREFIX_18) { return false }
+            if !write_good_links(PREFIX_18,libdir,VERSION_18) { return false }
+            std.sys.Fs.make_dir_all(OUTSIDE_ROOT) ?? return false
+            std.sys.write_text("$OUTSIDE_ROOT/psql","binary") ?? return false
+            std.sys.Fs.remove("$PREFIX_18/bin/psql") ?? return false
+            std.sys.Fs.symlink("$OUTSIDE_ROOT/psql","$PREFIX_18/bin/psql") ?? return false
+            return true
+        }
+        .EmptyTool => {
+            if !write_tools(PREFIX_18) { return false }
+            if !write_good_links(PREFIX_18,libdir,VERSION_18) { return false }
+            std.sys.write_text("$PREFIX_18/bin/psql","") ?? return false
+            return true
+        }
+        .LibpqPairMismatch => {
+            if !write_tools(PREFIX_18) { return false }
+            std.sys.Fs.make_dir_all(libdir) ?? return false
+            std.sys.write_text("$libdir/libpq.so.5.17","library") ?? return false
+            std.sys.write_text("$libdir/libpq.so.5.18","library") ?? return false
+            std.sys.Fs.symlink("$libdir/libpq.so.5.17","$libdir/libpq.so") ?? return false
+            std.sys.Fs.symlink("$libdir/libpq.so.5.18","$libdir/libpq.so.5") ?? return false
+            return true
+        }
+        .LoadedOwner | .LoadedWrite => {
+            if !write_tools(prefix) { return false }
+            if !write_good_links(prefix,libdir,expected_version(c)) { return false }
+            std.sys.Fs.make_dir_all("$libdir/loaded") ?? return false
+            std.sys.Fs.symlink("$libdir/libpq.so.5.18","$libdir/loaded/libpq.so.5") ?? return false
+            return true
+        }
+        _ => {
+            if !write_tools(prefix) { return false }
+            if !write_good_links(prefix,libdir,expected_version(c)) { return false }
+            return true
+        }
+    }
+}
+
+priv fn verify_with_programs(c: Gate, calls: std.sync.Atomic<u64>, probes: std.sync.Atomic<u64>,
+    sequence_ok: std.sync.Atomic<u64>, prefix: str, account: str,
+    os: std.os.Os, arch: Option<std.os.CpuArch>, uid: Option<u32>, expected: str) -> Result<Toolchain, Refusal>
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    provide { ToolchainPrograms(c,calls,probes,sequence_ok,1000u32) } {
+        verify_toolchain_on(prefix,account,os,arch,uid,expected)
+    }
+}
+
+priv fn contract_holds(c: Gate) -> bool {
+    let calls = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move calls) }
+    let probes = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move probes) }
+    let sequence_ok = std.sync.Atomic.new(1u64)
+    defer { let _ = std.sync.Atomic.into_inner(move sequence_ok) }
+    provide { std.sys.Process.Test, std.sys.Env.Test, std.sim.SimDisk, std.sys.SimFs } {
+        let prefix = prefix_for(c)
+        let libdir = libdir_for(c)
+        let account = match c {
+            .RootUser => "root"
+            .ReservedUser => "openmsp"
+            .ReservedPgUser => "pg_runner"
+            _ => "runner"
+        }
+        let os: std.os.Os = if c == .WrongHost { .MacOs } else { .Linux }
+        let arch: Option<std.os.CpuArch> = if c == .WrongArch { .Some(.Aarch64) } else { .Some(.X86_64) }
+        let uid: Option<u32> = match c {
+            .RootUser => .Some(0)
+            .MissingUid => .None
+            .ClaimedUidMismatch => .Some(other_uid(1000u32))
+            _ => .Some(1000)
+        }
+        match c {
+            .AmbientPG => std.sys.Env.Test.set("PGHOSTADDR","synthetic")
+            .AmbientOpenmsp => std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","ambient")
+            .AmbientLd => std.sys.Env.Test.set("LD_LIBRARY_PATH","/host/lib")
+            .AmbientDyld => std.sys.Env.Test.set("DYLD_LIBRARY_PATH","/host/lib")
+            _ => {}
+        }
+        if !prepare(c) { return false }
+        let before = snapshot(prefix,libdir)
+        let result = verify_with_programs(c,calls,probes,sequence_ok,prefix,account,os,arch,uid,expected_parameter(c))
+        let after = snapshot(prefix,libdir)
+        if before != after { return false }
+        let correct = match c {
+            .Good17 => result is .Ok(t) && t.version == VERSION_17 &&
+                t.bindir == "$PREFIX_17/bin" && t.libdir == "$PREFIX_17/lib" &&
+                t.sharedir == "$PREFIX_17/share/postgresql"
+            .Good18 | .RelativeLinks => result is .Ok(t) && t.version == VERSION_18 &&
+                t.bindir == "$PREFIX_18/bin" && t.libdir == "$PREFIX_18/lib" &&
+                t.sharedir == "$PREFIX_18/share/postgresql"
+            .Good18Share => result is .Ok(t) && t.version == VERSION_18 &&
+                t.bindir == "$PREFIX_18_SHARE/bin" && t.libdir == "$PREFIX_18_SHARE/lib" &&
+                t.sharedir == "$PREFIX_18_SHARE/share"
+            .ExpectedMismatch | .InvalidExpectedVersion => result is .Err(.Version)
+            .WrongHost => result is .Err(.Host)
+            .WrongArch => result is .Err(.Arch)
+            .RootUser | .ReservedUser | .ReservedPgUser | .WrongUser | .MissingUid |
+                .ClaimedUidMismatch | .EffectiveUidMismatch | .RealUidMismatch => result is .Err(.Account)
+            .RelativePrefix | .PrefixTraversal | .PrefixAncestorLink | .NotDirectory |
+                .PrefixOwner | .PrefixWrite => result is .Err(.Prefix)
+            .ChildColon | .HostPgConfig | .OutsideSharedir | .LibdirSymlinkEscape |
+                .BindirSymlinkEscape | .PgConfigSymlinkEscape | .ToolSymlinkEscape | .EmptyTool |
+                .BindirOwner | .BindirWrite | .LibdirOwner | .LibdirWrite |
+                .SharedirOwner | .SharedirWrite | .SharedirOwnerShare | .SharedirWriteShare |
+                .ToolOwner | .ToolWrite | .UnknownEvidence => result is .Err(.Layout)
+            .MissingLibrary | .LibrarySymlinkEscape | .LibpqPairMismatch | .SystemLd |
+                .UnresolvedLibpq | .LddEscape | .LddDuplicate | .LddEmptyAddress | .LddBadHex |
+                .LibraryOwner | .LibraryWrite | .LinkOwner | .LoadedOwner | .LoadedWrite => result is .Err(.Library)
+            .WrongServerVersion | .WrongClientVersion | .WrongPgConfigVersion | .MixedVersion => result is .Err(.Version)
+            .DeniedStatus | .FailedStatus | .MissingTool | .CommandFailure | .Timeout |
+                .StderrOutput | .ExtraWhitespace | .PgConfigFailure | .PgConfigStderr |
+                .ToolFailure | .ToolStderr | .LddFailure |
+                .MalformedEffectiveId | .MalformedRealId => result is .Err(.Process)
+            .AmbientPG | .AmbientOpenmsp | .AmbientLd | .AmbientDyld => result is .Err(.Environment)
+        }
+        let expected = expected_probes(c)
+        let trace_ok = probes.load(.Relaxed) == expected.len() && sequence_ok.load(.Relaxed) == 1u64
+        correct && trace_ok
+    }
+}
+
+@derive(Copy)
+priv struct ToolchainModel {}
+
+impl verify.Named<Gate> for ToolchainModel {
+    fn action_name(_m: Self,a: Gate) -> str { std.text.show(a) }
+}
+
+impl verify.Model<Gate,Gate> for ToolchainModel {
+    fn init(_m: Self,mut out: Vec<Gate>) { out.push(.Good18) }
+    fn actions(_m: Self,_s: Gate,mut out: Vec<Gate>) {
+        for choice in Gate.values() { out.push(choice) }
+    }
+    fn step(_m: Self,_s: Gate,a: Gate) -> Option<Gate> { .Some(a) }
+    fn check(_m: Self,s: Gate,mut errors: Vec<verify.FailureId>) {
+        if !contract_holds(s) {
+            errors.push(verify.FailureId.invariant("PostgresToolchain",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: production validator accepts only sealed private PostgreSQL 17.12 and 18.7 toolchains" {
+    let spec = verify.spec<ToolchainModel,Gate,Gate>(ToolchainModel {})
+    let run = spec.try_explore(.{ name:"PostgresToolchain",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 77 && run.space.generated_edges() == 5929
+}
+
+test "probe oracle pins zero probes and stat/owner expectations" {
+    for c in [Gate.WrongHost,Gate.WrongArch,Gate.RootUser,Gate.ReservedUser,Gate.ReservedPgUser,
+        Gate.MissingUid,Gate.InvalidExpectedVersion,Gate.AmbientPG,Gate.AmbientOpenmsp,
+        Gate.AmbientLd,Gate.AmbientDyld] {
+        assert expected_probes(c).is_empty()
+    }
+    assert expected_probes(.PrefixOwner).len() == 4
+    assert expected_probes(.PrefixOwner)[3] == probe_stat(PREFIX_18)
+    assert expected_probes(.PrefixWrite).len() == 4
+    assert expected_probes(.BindirOwner).len() == 5
+    assert expected_probes(.BindirOwner)[4] == probe_stat("$PREFIX_18/bin")
+    assert expected_probes(.BindirSymlinkEscape).len() == 4
+    assert expected_probes(.PgConfigSymlinkEscape).len() == 6
+    assert expected_probes(.PgConfigSymlinkEscape)[5] == probe_stat("$PREFIX_18/bin")
+    assert expected_probes(.ExpectedMismatch)[10] == probe_pg(PREFIX_18,"--version")
+    assert expected_probes(.LibdirOwner).len() == 14
+    assert expected_probes(.LibdirOwner)[13] == probe_stat("$PREFIX_18/lib")
+    assert expected_probes(.LibdirWrite).len() == 14
+    assert expected_probes(.SharedirOwner).len() == 18
+    assert expected_probes(.SharedirWrite).len() == 18
+    assert expected_probes(.SharedirOwnerShare).len() == 17
+    assert expected_probes(.SharedirWriteShare).len() == 17
+    assert expected_probes(.SharedirOwnerShare)[16] == probe_stat("$PREFIX_18_SHARE/share")
+    assert expected_probes(.LinkOwner).len() == 22
+    assert expected_probes(.LibraryOwner).len() == 26
+    assert expected_probes(.LibraryWrite).len() == 26
+    assert expected_probes(.EmptyTool).len() == 34
+    assert expected_probes(.ToolSymlinkEscape).len() == 34
+    assert expected_probes(.ToolOwner).len() == 36
+    assert expected_probes(.ToolOwner)[35] == probe_stat("$PREFIX_18/bin/psql")
+    assert expected_probes(.UnknownEvidence).len() == 36
+    assert expected_probes(.ToolWrite).len() == 40
+    assert expected_probes(.LoadedOwner).len() == 55
+    assert expected_probes(.LoadedOwner)[54] == probe_stat("$PREFIX_18/lib/loaded/libpq.so.5")
+    assert expected_probes(.LoadedWrite).len() == 54
+    assert expected_probes(.LddEmptyAddress).len() == 52
+    assert expected_probes(.LddBadHex).len() == 52
+    assert expected_probes(.Good17).len() == 56
+    assert expected_probes(.Good18).len() == 56
+    assert expected_probes(.Good18Share).len() == 54
+    assert expected_probes(.RelativeLinks).len() == 56
+}
+
+test "child wait and timeout decisions map refusal cases" {
+    assert child_wait_result(.Some(std.sys.Exit.Code { code: 0u8 })) == .Ok(std.sys.Exit.Code { code: 0u8 })
+    assert child_wait_result(.Some(std.sys.Exit.Signal { number: 9u8 })) == .Ok(std.sys.Exit.Signal { number: 9u8 })
+    assert child_wait_result(.None) == .Err(.Process)
+    let ok = ok_output("")
+    assert command_output_result(move ok) is .Ok(output) && !output.timed_out
+    let timed = std.sys.Output { status:.Signal { number:9u8 }, stdout:"", stderr:"", timed_out:true }
+    assert command_output_result(move timed) is .Err(.Process)
+}
+
+test "simulated process fallback passes the budget and maps timed_out to Process" {
+    provide { std.sys.Process.Test } {
+        let good_calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move good_calls) }
+        let good_probes = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move good_probes) }
+        let good_sequence = std.sync.Atomic.new(1u64)
+        defer { let _ = std.sync.Atomic.into_inner(move good_sequence) }
+        let good = std.sys.command("/usr/bin/id")
+        good.args = ["-un"]
+        good.env = .Some(base_env())
+        let completed = execute_with_programs(good,.Good18,good_calls,good_probes,good_sequence)
+        assert completed is .Ok(output) && output.stdout == "runner\n" && !output.timed_out
+        assert good_calls.load(.Relaxed) == 1
+
+        let timeout_calls = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move timeout_calls) }
+        let timeout_probes = std.sync.Atomic.new(0u64)
+        defer { let _ = std.sync.Atomic.into_inner(move timeout_probes) }
+        let timeout_sequence = std.sync.Atomic.new(1u64)
+        defer { let _ = std.sync.Atomic.into_inner(move timeout_sequence) }
+        let slow = std.sys.command("/usr/bin/id")
+        slow.args = ["-un"]
+        slow.env = .Some(base_env())
+        let timed = execute_with_programs(slow,.Timeout,timeout_calls,timeout_probes,timeout_sequence)
+        assert timed is .Err(.Process)
+        assert timeout_calls.load(.Relaxed) == 1
+    }
+}
+
+test "workflow keeps current PostgreSQL safeguards without pinning independent jobs" {
+    provide { std.sys.Host } {
+        let wf = std.sys.Fs.read_text("../../.github/workflows/blood.yml")?
+        assert wf.contains("Select PostgreSQL 18 and a matching libpq for the build and tests")
+        assert wf.contains("Use only the verified extracted client libraries, not host pg_config.")
+        assert wf.contains("532223c1c952183b9de0435a2923853d5ef5d8c405a253bc6b36bd7adfec25c8  libpq5.deb")
+        assert wf.contains("441602126665f67437cfd409a7004fa89826749105733ed06f95697dbe5c2d83  libpq-dev.deb")
+        assert wf.contains(r#"test "$(readlink -f "$LIBRARY_PATH/libpq.so")" = "$(readlink -f "$pinned")""#)
+        assert wf.contains(r#"test "$(readlink -f "$LD_LIBRARY_PATH/libpq.so.5")" = "$(readlink -f "$pinned")""#)
+        assert wf.contains(r#"test "$LIBRARY_PATH" = "$LD_LIBRARY_PATH""#)
+        assert wf.contains(r#"test -f "$LIBRARY_PATH/libpq.so" && test "$LIBRARY_PATH/libpq.so" -ef "$LD_LIBRARY_PATH/libpq.so.5""#)
+        assert wf.contains(r#"ldd "$lab/preflight" | grep -F "libpq.so.5 => $LIBRARY_PATH/libpq.so.5 ""#)
+        assert wf.contains("tests/state/postgres/peer_selection.blood --engine native")
+        assert wf.contains("PostgreSQL peer fixture passed with libpq 180007.")
+        assert wf.contains("picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0")
+        assert wf.contains(r#"test "$(grep -Ec ': COMMIT$' "$lab/postgres.log")" = 2"#)
+        assert wf.contains(r#"test "$(grep -Ec ': ROLLBACK$' "$lab/postgres.log")" = 1"#)
+        assert wf.contains("SELECT count(*) FROM pg_stat_activity WHERE datname='qualification'")
+        assert wf.contains(r#"env -i PATH=/usr/bin:/bin LD_LIBRARY_PATH="$LD_LIBRARY_PATH""#)
+        assert wf.contains("PostgreSQL peer and read-only transaction verified.")
+    }
+}
+
+priv fn cli_result(c: Gate,calls: std.sync.Atomic<u64>,uid: u32) -> u8
+    needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Process } {
+    let probes = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move probes) }
+    let sequence_ok = std.sync.Atomic.new(1u64)
+    defer { let _ = std.sync.Atomic.into_inner(move sequence_ok) }
+    cli_result_with(c,calls,probes,sequence_ok,uid)
+}
+
+priv fn cli_result_with(c: Gate,calls: std.sync.Atomic<u64>,probes: std.sync.Atomic<u64>,
+    sequence_ok: std.sync.Atomic<u64>,uid: u32) -> u8
+    needs { std.sys.Env,std.sys.Stdio,std.sys.Fs,std.sys.Process } {
+    provide { ToolchainPrograms(c,calls,probes,sequence_ok,uid) } { cli() }
+}
+
+priv fn execute_with_programs(cmd: std.sys.Command,gate: Gate,calls: std.sync.Atomic<u64>,
+    probes: std.sync.Atomic<u64>,sequence_ok: std.sync.Atomic<u64>)
+    -> Result<std.sys.Output,Refusal> needs { std.sys.Process } {
+    provide { ToolchainPrograms(gate,calls,probes,sequence_ok,1000u32) } {
+        execute_command_budget(cmd,TEST_TIMEOUT_NS)
+    }
+}
+
+test "CLI rejects wrong arguments and unsupported versions and reports exact outcomes" {
+    provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+        assert main() == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Supply an absolute PostgreSQL prefix, the unprivileged OS account and the expected version 17.12 or 18.7.\n"
+    }
+    provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+        std.sys.Env.Test.push_arg("/tmp/openmsp-pg18")
+        std.sys.Env.Test.push_arg("runner")
+        std.sys.Env.Test.push_arg("18.6")
+        assert main() == 2
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == "Expected PostgreSQL version must be 17.12 or 18.7.\n"
+    }
+    if std.os.target() is .Linux && std.os.host_arch_raw() == .Some(.X86_64) {
+        let uid = 1000u32
+        assert uid != 0u32 && other_uid(uid) != uid
+        assert other_uid(1000u32) == 1001u32 && other_uid(1001u32) == 1000u32
+        provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+                let calls = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move calls) }
+                assert prepare(.Good18)
+                std.sys.Env.Test.push_arg("/tmp/openmsp-pg18")
+                std.sys.Env.Test.push_arg("runner")
+                std.sys.Env.Test.push_arg("18.7")
+                let code = cli_result(.Good18,calls,uid)
+                assert code == 0
+                assert std.sys.Stdio.Capture.stdout_text()? == "PostgreSQL 18.7 toolchain verified: bindir=/tmp/openmsp-pg18/bin libdir=/tmp/openmsp-pg18/lib sharedir=/tmp/openmsp-pg18/share/postgresql\n"
+                assert std.sys.Stdio.Capture.stderr_text()?.is_empty()
+                assert calls.load(.Relaxed) == 13
+            }
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+                let calls = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move calls) }
+                assert prepare(.ExpectedMismatch)
+                std.sys.Env.Test.push_arg("/tmp/openmsp-pg18")
+                std.sys.Env.Test.push_arg("runner")
+                std.sys.Env.Test.push_arg("17.12")
+                let code = cli_result(.ExpectedMismatch,calls,uid)
+                assert code == 1
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == "PostgreSQL toolchain verification failed: version\n"
+                assert calls.load(.Relaxed) == 4
+            }
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+                let calls = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move calls) }
+                assert prepare(.PrefixOwner)
+                std.sys.Env.Test.push_arg("/tmp/openmsp-pg18")
+                std.sys.Env.Test.push_arg("runner")
+                std.sys.Env.Test.push_arg("18.7")
+                let code = cli_result(.PrefixOwner,calls,uid)
+                assert code == 1
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == "PostgreSQL toolchain verification failed: prefix\n"
+                assert calls.load(.Relaxed) == 3
+            }
+            provide { std.sys.Env.Test,std.sys.Stdio.Capture,std.sim.SimDisk,std.sys.SimFs,std.sys.Process.Test } {
+                let calls = std.sync.Atomic.new(0u64)
+                defer { let _ = std.sync.Atomic.into_inner(move calls) }
+                assert prepare(.RealUidMismatch)
+                std.sys.Env.Test.push_arg("/tmp/openmsp-pg18")
+                std.sys.Env.Test.push_arg("runner")
+                std.sys.Env.Test.push_arg("18.7")
+                let code = cli_result(.RealUidMismatch,calls,uid)
+                assert code == 1
+                assert std.sys.Stdio.Capture.stdout_text()? == ""
+                assert std.sys.Stdio.Capture.stderr_text()? == "PostgreSQL toolchain verification failed: account\n"
+                assert calls.load(.Relaxed) == 3
+            }
+    }
+}
+
+test "native adapter closes successful child and classifies a short deadline as Process" {
+    if !(std.os.target() is .Windows | .Wasm) {
+        provide { std.sys.SystemProcess,std.sys.Clock.Live } {
+            let good = std.sys.command("/usr/bin/true")
+            good.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"])
+            good.timeout_ns = 5_000_000_000
+            let closed = execute_command_budget(good,5_000_000_000)
+            assert closed is .Ok(out) && out.status is .Code {code:0} && out.stderr.is_empty()
+            let slow = std.sys.command("/bin/sleep")
+            slow.args = ["5"]
+            slow.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"])
+            slow.timeout_ns = 50_000_000
+            let started = std.sys.Clock.now()
+            let timed = execute_command_budget(slow,50_000_000)
+            let elapsed = std.sys.Clock.now() - started
+            assert timed is .Err(.Process)
+            assert elapsed < 2_000_000_000
+        }
+    } else {
+        assert std.os.target() is .Windows | .Wasm
+    }
+}
+
+test "native adapter classifies a cancelled task scope as Process" {
+    if std.os.target() is .Windows | .Wasm { return }
+    if std.perf.steps() != 0u64 { return }
+    provide { std.sys.SystemProcess,std.sys.Clock.Live,std.tasks.Tasks = std.tasks.PoolTasks } {
+        let refused: bool = scope {
+            let slow = std.sys.command("/bin/sleep")
+            slow.args = ["5"]
+            slow.env = .Some(["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC"])
+            let started = std.sys.Clock.now()
+            std.tasks.scope_token().cancel()
+            let result = execute_command_budget(slow,3_000_000_000)
+            let elapsed = std.sys.Clock.now() - started
+            result is .Err(.Process) && elapsed < 1_000_000_000
+        }
+        assert refused
+    }
+}
