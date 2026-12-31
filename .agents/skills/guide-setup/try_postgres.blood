@@ -232,6 +232,7 @@ priv struct Trial {
     priv compiler: str
     priv schema: str
     priv measure: bool = false
+    priv directory: bool = false
 }
 
 priv fn requested_measurement() -> Option<bool> needs { std.sys.Env } {
@@ -525,6 +526,10 @@ priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command nee
             // A native test can pass with the live adapter disabled. Count as
             // the owner so the app's transaction-local tenant is unnecessary.
             args.push("-c")
+            if t.directory {
+                args.push(directory_inventory_sql())
+                return pg_command(c,"psql",args)
+            }
             let sql = "SELECT current_setting('data_directory'),system_user,current_user,current_database(),"
             sql.push(" (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(sealed,'UTF8')),'hex') FROM work.source_snapshot),")
             sql.push(" count(*),count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members) FROM work.records")
@@ -552,6 +557,7 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
     let selection = if stage == .Controls { TEMPORARY }
         else if stage == .Control { QUALIFICATION }
         else if stage == .Rollback { ROLLBACK }
+        else if t.directory { DIRECTORY_LIVE }
         else { LIVE }
     cmd.args = ["test",selection,"--engine","native","--show-output"]
     cmd.timeout_ns = native_timeout(stage)
@@ -559,6 +565,7 @@ priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command need
     let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
         "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
     if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
+    if t.directory && stage == .Live { env.push("OPENMSP_TEST_DIRECTORY=1") }
     let measuring = stage == .Live && phase == .Fresh && t.measure
     if measuring { env.push("OPENMSP_TEST_MEASURE=1") }
     if stage == .Control && phase == .Fresh { env.push("OPENMSP_TEST_QUALIFICATION=1") }
@@ -803,7 +810,7 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
     let count = 0u64
     let report = ""
     for stage in Stage.values() {
-        if !needed(phase,stage) { continue }
+        if !selected_stage(t,phase,stage) { continue }
         if trial_stopped(deadline,stop,watch) { fail stage }
         if stage == .Control {
             let result = control_output(stage_command(t,phase,stage),deadline,stop,watch)
@@ -834,7 +841,9 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
             }
             .Empty | .EmptyAfter => "empty"
             .Live => {
-                if phase == .Fresh && t.measure {
+                if t.directory {
+                    report = directory_report(raw,phase) ?? fail stage
+                } else if phase == .Fresh && t.measure {
                     report = measurement(raw) ?? fail stage
                 } else {
                     let marker = if phase == .Fresh { "PostgreSQL fresh alarms verified." } else { "PostgreSQL recovered alarms verified." }
@@ -849,6 +858,12 @@ priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64
             }
             .Records => {
                 let identity = "${c.root}/data|peer:${t.user}|${t.user}|qualification"
+                if t.directory {
+                    if count != 1 || raw != "$identity|directory" || report.is_empty() { fail stage }
+                    if phase == .Fresh { progress.report = report.clone() }
+                    else { progress.report.push("\n$report") }
+                    continue
+                }
                 let current = inventory(raw,identity,count) ?? fail stage
                 if phase == .Fresh {
                     progress.baseline = .Some(current)
@@ -914,7 +929,8 @@ priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
     let count = if outcome is .Ready {
         qualification(t,phase,mut progress,deadline,halt,watch) catch {
             stage => {
-                std.sys.Stdio.eprintln("PostgreSQL alarm comparison failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
+                let task = if t.directory { "directory trial" } else { "alarm comparison" }
+                std.sys.Stdio.eprintln("PostgreSQL $task failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
                 if stage == .Control {
                     match progress.control_failure {
                         .Some(outcome) => {
@@ -975,6 +991,7 @@ priv fn exercise(t: Trial,mut progress: Progress,deadline: u64,stop: std.sync.At
     }
     for phase in Phase.values() {
         if trial_stopped(deadline,stop,watch) { return .None }
+        if t.directory && phase == .Restored { return .Some(1u64) }
         let c = cluster(t,phase)
         if phase == .Restored && !((try std.sys.Fs.stat(archive(t))) is .Ok(current) && valid_archive(original,current)) {
             std.sys.Stdio.eprintln("Cannot verify the private archive.")
@@ -1058,8 +1075,10 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("Run this qualification as an unprivileged Linux x86-64 user.")
         return 2
     }
+    let directory = args.len() == 3 && args[2] == "directory"
     if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
-        (args.len() == 3 && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        (args.len() == 3 && !directory && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        (directory && !(std.sys.Fs.exists(DIRECTORY_LIVE) ?? false)) ||
         !(std.sys.Fs.exists(TEMPORARY) ?? false) || !(std.sys.Fs.exists(ROLLBACK) ?? false) ||
         !(std.sys.Fs.exists(QUALIFICATION) ?? false) {
         std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment.")
@@ -1079,7 +1098,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
         std.sys.Stdio.eprintln("Set OPENMSP_TEST_MEASURE to 1 or leave it unset.")
         return 2
     }
-    let target = if args.len() == 3 { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
+    if directory && measure {
+        std.sys.Stdio.eprintln("Run the directory trial separately from alarm measurements.")
+        return 2
+    }
+    let target = if args.len() == 3 && !directory { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
     let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
     let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
     if trial_stopped(deadline,halt,watch) { return 1 }
@@ -1098,7 +1121,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     let t = Trial {
         source:Cluster {root:source_dir.path(),bin,lib:""}
         target:Cluster {root:target_dir.path(),bin:target,lib:""}
-        user:args[1].clone(),compiler,schema,measure
+        user:args[1].clone(),compiler,schema,measure,directory
     }
     let progress = Progress {}
     let result = if source_id.is_some() && target_id.is_some() {
@@ -1122,7 +1145,7 @@ pub fn main() -> u8 needs { std.sys.Host } {
     if !finish_pair(move source_dir,source_id,move target_dir,target_id,final_result) { return 1 }
     let count = final_result ?? return 1
     if count == 0 { return 1 }
-    if t.measure {
+    if t.measure || t.directory {
         if trial_stopped(deadline,halt,watch) { return 1 }
         if progress.report.is_empty() { return 1 }
         std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
@@ -1132,6 +1155,11 @@ pub fn main() -> u8 needs { std.sys.Host } {
     // point. An interruption observed before this check never succeeds; a signal
     // delivered after this last pre-write check is outside the no-marker
     // guarantee because the write is already committed and cannot be retracted.
+    if t.directory {
+        if trial_stopped(deadline,halt,watch) { return 1 }
+        std.sys.Stdio.eprintln("PostgreSQL directory trial passed. Fresh and reopened native runs each executed=1 passed=1 failed=0 skipped=0 refused=0 cached=0")
+        return 0
+    }
     if trial_stopped(deadline,halt,watch) { return 1 }
     std.sys.Stdio.eprintln("PostgreSQL alarm comparison passed. Fresh, reopened and restored native runs each executed=$count passed=$count failed=0 skipped=0 refused=0 cached=0")
     0

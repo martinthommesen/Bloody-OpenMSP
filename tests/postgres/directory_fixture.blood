@@ -1,0 +1,137 @@
+namespace openmsp
+
+// Restricted to an empty, explicitly selected trial database. The marker
+// prevents the owner-side concurrent editor from acting on a normal import.
+priv const DIRECTORY_TRIAL: str = "openmsp-directory-read-trial/1"
+
+priv struct DirectoryProbe {
+    priv address: RecordLocation
+    priv revision: u64
+    priv sealed: str
+}
+
+priv fn directory_address(id: str) -> RecordLocation {
+    record_location(STORE_TEST_KEY,"_provider",RecordKey { family:"tenant",id:id.clone() })
+}
+
+priv fn directory_checkpoint(revision: u64) -> DirectoryProbe needs { std.sys.Random } fails { Fault } {
+    let address = position_address(STORE_TEST_KEY,"_provider")
+    let position = RecordPosition {
+        sequence:revision,first:digest("trial-first"),head:digest("trial-$revision"),generation:revision,rows:2,zone_names:["UTC"]
+    }
+    let random = std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable")
+    let box = encrypt(STORE_TEST_KEY,"_provider",record_binding(address,revision),position,random)?
+    DirectoryProbe { address,revision,sealed:sealed_parameter(box)? }
+}
+
+// Base64 grows in groups of four. Add up to three bytes of legal JSON
+// whitespace to a real envelope to hit the exact SQL octet boundary.
+priv fn directory_probe(id: str,revision: u64,size: u64,wrong: bool = false)
+    -> DirectoryProbe needs { std.sys.Random } fails { Fault } {
+    let address = directory_address(id)
+    let row = field("id",if wrong { "another-company" } else { id.clone() })
+    row.set("tenant_id","_provider")
+    row.number("version",revision)
+    row.number("operator_epoch",revision)
+    row.set("status",if revision == 2 { "ACTIVE" } else { "SUSPENDED" })
+    row.set("padding","")
+    let empty = encrypt(STORE_TEST_KEY,"_provider",record_binding(address,revision),row,
+        std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))?
+    let base = sealed_parameter(empty)?.len()
+    if base > size || size > 16385 { fail invalid("unexpected directory trial size") }
+    row.set("padding",std.text.repeat("x",((size-base)/4)*3))
+    let box = encrypt(STORE_TEST_KEY,"_provider",record_binding(address,revision),row,
+        std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))?
+    let sealed = sealed_parameter(box)?
+    if sealed.len() > size || size-sealed.len() > 3 { fail conflict("directory trial envelope size changed") }
+    sealed.push(std.text.repeat(" ",size-sealed.len()))
+    DirectoryProbe { address,revision,sealed }
+}
+
+priv fn directory_probes(revision: u64) -> Vec<DirectoryProbe> needs { std.sys.Random } fails { Fault } {
+    [directory_checkpoint(revision)?,directory_probe("inline",revision,16384)?,directory_probe("deferred",revision,16385)?]
+}
+
+test "both directory sizes authenticate at each revision and the fallback binds the selected address" {
+    provide { std.sys.Random.Fixed } {
+        for revision in [2u64,3u64] {
+            let probes = directory_probes(revision)?
+            for index in 1..3 {
+                let probe = probes[index]
+                assert probe.sealed.len() == 16383+index
+                let stored = read_sealed("$revision",probe.sealed)?
+                let document = read_document(STORE_TEST_KEY,"_provider",probe.address,stored)?
+                assert document.num("version") == revision
+                assert (try read_document(STORE_TEST_KEY,"_provider",probes[3-index].address,stored)).is_err()
+            }
+        }
+    }
+}
+
+priv fn insert_directory_probe(mut db: openmsp.postgres.Session,probe: DirectoryProbe,collision: bool)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    let address = probe.address
+    let scope = if collision { record_scope(STORE_TEST_KEY,"acme") } else { address.scope.clone() }
+    let version = if collision { "91" } else { "${probe.revision}" }
+    let sealed = if collision { "company-collision" } else { probe.sealed.clone() }
+    let created = openmsp.postgres.query(mut db,
+        c"INSERT INTO work.records(tenant,family,row_id,revision,sealed) VALUES ($1,$2,$3,$4::numeric,$5) RETURNING octet_length(sealed)::text",
+        [scope,address.family.clone(),address.id.clone(),version,sealed.clone()],1,1)?
+    if created.len() != 1 || created[0][0] != "${sealed.len()}" { fail conflict("directory probe was not stored") }
+}
+
+priv fn seed_directory(mut db: openmsp.postgres.Session,trial: Vec<DirectoryProbe>,collisions: bool)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let marker = openmsp.postgres.query(mut db,
+        c"INSERT INTO work.source_snapshot(sealed) VALUES ($1) RETURNING singleton::text",[DIRECTORY_TRIAL],1,1)?
+    if marker.len() != 1 || marker[0][0] != "true" { fail conflict("missing trial header") }
+    selected_company(mut db,STORE_TEST_KEY,"_provider")?
+    for probe in trial { insert_directory_probe(mut db,probe,false)? }
+    if collisions {
+        selected_company(mut db,STORE_TEST_KEY,"acme")?
+        for probe in trial { insert_directory_probe(mut db,probe,true)? }
+    }
+    for id in ["inline","deferred"] { seed_directory_authority(mut db,id)? }
+}
+
+priv const DIRECTORY_TIME: u64 = 1735689600
+
+priv fn seed_directory_authority(mut db: openmsp.postgres.Session,id: str)
+    needs { openmsp.postgres.Pg,std.sys.Random } fails { Fault,openmsp.postgres.Error } {
+    let period = AssignmentPeriod { assignment_id:"duty",revision:1,starts_at:DIRECTORY_TIME,ends_at:DIRECTORY_TIME+3600 }
+    let index = operator_index_id(id,"rowan")
+    let schedule = field("id",index)
+    schedule.set("tenant_id","_provider")
+    schedule.set("company",id)
+    schedule.number("version",1)
+    schedule.number("operator_epoch",2)
+    schedule.put<Vec<AssignmentPeriod>>("periods",[period.clone()])
+    selected_company(mut db,STORE_TEST_KEY,"_provider")?
+    let address = record_location(STORE_TEST_KEY,"_provider",RecordKey { family:"operator_schedule",id:index })
+    store_record(mut db,STORE_TEST_KEY,"_provider",address,1,schedule)?
+    let approval = field("id","duty")
+    approval.set("tenant_id",id)
+    approval.number("version",1)
+    approval.set("operator_actor","rowan")
+    approval.set("starts_at",stamp(period.starts_at))
+    approval.set("ends_at",stamp(period.ends_at))
+    approval.set("decision","APPROVE")
+    approval.number("operator_epoch",2)
+    selected_company(mut db,STORE_TEST_KEY,id)?
+    let duty = record_location(STORE_TEST_KEY,id,RecordKey { family:"operator_assignment",id:"duty" })
+    store_record(mut db,STORE_TEST_KEY,id,duty,1,approval)?
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+}
+
+priv fn grow_directory(mut db: openmsp.postgres.Session,first: u64,last: u64)
+    needs { openmsp.postgres.Pg } fails { Fault,openmsp.postgres.Error } {
+    if first > last || last > 30000 { fail invalid("unbounded directory trial") }
+    for owner in ["_provider","acme"] {
+        selected_company(mut db,STORE_TEST_KEY,owner)?
+        let family = if owner == "_provider" { "tenant" } else { "alarm" }
+        let added = openmsp.postgres.query(mut db,
+            c"WITH added AS (INSERT INTO work.records(tenant,family,row_id,revision,sealed) SELECT $1,$2,lpad(to_hex(n),64,'0'),1,repeat('z',256) FROM generate_series($3::int,$4::int) n RETURNING 1) SELECT count(*)::text FROM added",
+            [record_scope(STORE_TEST_KEY,owner),family,"$first","$last"],1,1)?
+        if added.len() != 1 || added[0][0] != "${last-first+1}" { fail conflict("incomplete directory trial") }
+    }
+}

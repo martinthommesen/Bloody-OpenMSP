@@ -42,6 +42,7 @@ Use the table to find a behavior, the production rule under test and the listed 
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
 | [Sealed records](verification/records.md) | Check identity, revision and tenant binding for individual records. |
+| [Provider directory](verification/record-directory.md) | Check settings and operator assignments during a concurrent edit, through rollback and after restart. |
 | [Staged PostgreSQL runner](verification/record-linux.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore on a disposable Linux cluster with sealed prefixes, private locked package cache, bounded stages and fail-closed cleanup. |
 | [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
 | [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |

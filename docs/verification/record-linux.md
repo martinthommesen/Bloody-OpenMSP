@@ -62,6 +62,10 @@ blood test tests/state/record_read_admission.blood --engine native
 
 Require exhaustive `Proved` with 1024 states and 20480 generated edges.
 
+## Check provider directory reads
+
+Use the separate [directory trial](record-directory.md) to check populated query plans, the exact settings size boundary, concurrent edits and restart. The `directory` argument selects a fresh disposable database and excludes alarms, paired timing and logical restore.
+
 ## Collect paired timings
 
 Only the staged runner's fresh measurement path is supported. After building the runner as above with the same exported private `BLOOD_PKG_CACHE`, set `OPENMSP_TEST_MEASURE=1` on the built runner and leave it unset for every ordinary qualification run:

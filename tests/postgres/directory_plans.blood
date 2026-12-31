@@ -1,0 +1,167 @@
+namespace openmsp
+
+// Explain the same literal statements with the same bound parameters. Keep
+// the C string alive through query execution and log no application values.
+priv fn directory_plan(mut db: openmsp.postgres.Session,sql: std.ffi.CStr,params: Vec<str>,keys: u64,count: u64)
+    needs { openmsp.postgres.Pg,std.sys.Stdio,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let statement = sql.to_str() ?? fail conflict("unreadable directory SQL")
+    let plan = provide { std.mem.Arena } {
+        let text = "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF) $statement"
+        let explain = std.ffi.CStr.from_str(text) ?? fail conflict("unavailable directory plan")
+        openmsp.postgres.query(mut db,explain,params.view_of(),1,80)?
+    }
+    let scans = 0u64
+    let predicates = 0u64
+    let seen = Set.new<str>()
+    let setting_index = if keys == 2 { 2u64 } else { 1u64 }
+    for row in plan {
+        let line = row[0]
+        if line.contains("Index Scan") {
+            // PostgreSQL 18 prints fractional per-loop averages.
+            assert line.contains("Index Scan using records_pkey") &&
+                (line.contains("actual rows=1 loops=1)") || line.contains("actual rows=1.00 loops=1)"))
+            scans += 1
+        }
+        if line.contains("Index Cond:") {
+            assert line.contains("tenant = '${params[0]}'")
+            if keys == 2 && line.contains("family = 'position'") {
+                assert line.contains("row_id = '${params[1]}'") && seen.insert("position")
+            } else if line.contains("family = 'tenant'") {
+                assert line.contains("row_id = '${params[setting_index]}'") && seen.insert("tenant")
+            } else {
+                assert keys == 1 && line.contains("family = '${params[1]}'") && line.contains("row_id = '${params[2]}'")
+            }
+            predicates += 1
+        }
+        if line.contains("Rows Removed by Filter:") && count > 0 { fail conflict("unexpected directory scan") }
+    }
+    if count > 0 { assert scans == keys && predicates == keys }
+    // Export the observed plan shape, never server text or bound values.
+    let family = if keys == 2 { "pair" } else if seen.contains("tenant") { "tenant" } else { params[1].clone() }
+    assert output("DIRECTORY_PLAN unrelated=$count family=$family keys=$keys index_scans=$scans key_conditions=$predicates") == 0
+}
+
+priv fn timed_directory_read(mut db: openmsp.postgres.Session,id: str,version: u64,count: u64,plans: bool)
+    needs { openmsp.postgres.Pg,std.sys.Stdio,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let checkpoint = position_address(STORE_TEST_KEY,"_provider")
+    let company = directory_address(id)
+    let before = openmsp.postgres.session_work(db)
+    let start = std.perf.now_ns()
+    let (position,settings) = read_directory_pair(mut db,STORE_TEST_KEY,id)?
+    let elapsed = std.perf.now_ns()-start
+    let work = openmsp.postgres.session_work(db)
+    let queries = work.queries-before.queries
+    let row = settings ?? fail missing("directory company")
+    let expected = if id == "inline" { 1u64 } else { 2u64 }
+    assert queries == expected && work.statements-before.statements == expected
+    assert position.generation == version && position.head == digest("trial-$version")
+    assert row.text("id") == id && row.num("version") == version && row.text("tenant_id") == "_provider"
+    assert row.text("status") == (if version == 2 { "ACTIVE" } else { "SUSPENDED" })
+    assert output("DIRECTORY_READ unrelated=$count id=$id checkpoint=${position.generation} revision=${row.num("version")} queries=$queries ns=$elapsed") == 0
+    if !plans { return }
+    directory_plan(mut db,directory_pair_sql(),[checkpoint.scope.clone(),checkpoint.id.clone(),company.id.clone()],2,count)?
+    if expected == 2 {
+        directory_plan(mut db,directory_revision_sql(),[company.scope.clone(),company.id.clone(),"$version"],1,count)?
+    }
+}
+
+priv fn directory_isolation(mut db: openmsp.postgres.Session,trial: Vec<DirectoryProbe>,count: u64)
+    needs { openmsp.postgres.Pg,std.test.Asserts } fails { Fault,openmsp.postgres.Error } {
+    let company = record_scope(STORE_TEST_KEY,"acme")
+    let provider = record_scope(STORE_TEST_KEY,"_provider")
+    let totals = openmsp.postgres.query(mut db,
+        c"SELECT count(*) FILTER (WHERE tenant=$1)::text,count(*) FILTER (WHERE tenant=$2)::text,count(*) FILTER (WHERE tenant=$1 AND revision=91 AND sealed='company-collision')::text FROM work.records",
+        [company,provider],3,1)?
+    assert totals.len() == 1 && totals[0] == ["${count+trial.len()}","${count+trial.len()+2}","${trial.len()}"]
+    selected_company(mut db,STORE_TEST_KEY,"west")?
+    let hidden = openmsp.postgres.query(mut db,
+        c"SELECT count(*)::text FROM work.records WHERE tenant=$1",[record_scope(STORE_TEST_KEY,"acme")],1,1)?
+    assert hidden.len() == 1 && hidden[0][0] == "0"
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+}
+
+priv fn populated_directory(config: openmsp.postgres.Config)
+    needs { openmsp.postgres.Pg,std.sys.Env,std.sys.Fs,std.sys.Poll,std.sys.Random,std.sys.Stdio,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    let started = std.perf.now_ns()
+    openmsp.postgres.start(mut db)?
+    openmsp.postgres.check_qualification(mut db,false)?
+    let limits = openmsp.postgres.query(mut db,
+        c"SELECT current_setting('transaction_timeout'),current_setting('statement_timeout'),current_setting('server_version_num')",[],3,1)?
+    assert limits.len() == 1 && limits[0][0] == "30s" && limits[0][1] == "15s"
+    assert limits[0][2] == "170012" || limits[0][2] == "180007"
+    selected_company(mut db,STORE_TEST_KEY,"acme")?
+    assert directory_failure(mut db,"inline","missing record checkpoint")?
+    let trial = directory_probes(2)?
+    trial.push(directory_probe("mismatch",2,16385,true)?)
+    seed_directory(mut db,trial,true)?
+    let (_,absent) = read_directory_pair(mut db,STORE_TEST_KEY,"absent")?
+    assert absent.is_none()
+    assert directory_failure(mut db,"mismatch","record does not match its address")?
+    let previous = 0u64
+    let begin = started
+    for count in [0u64,1024u64,30000u64] {
+        if count > 0 { grow_directory(mut db,previous+1,count)? }
+        let setup = std.perf.now_ns()-begin
+        assert output("DIRECTORY_SETUP version=${limits[0][2]} unrelated=$count ns=$setup") == 0
+        directory_isolation(mut db,trial,count)?
+        timed_directory_read(mut db,"inline",2,count,true)?
+        timed_directory_read(mut db,"deferred",2,count,true)?
+        for id in ["inline","deferred"] {
+            directory_assignment(mut db,id,count,2)?
+            let schedule = record_location(STORE_TEST_KEY,"_provider",
+                RecordKey { family:"operator_schedule",id:operator_index_id(id,"rowan") })
+            let duty = record_location(STORE_TEST_KEY,id,RecordKey { family:"operator_assignment",id:"duty" })
+            for key in [schedule,duty] {
+                directory_plan(mut db,record_lookup_sql(false),[key.scope.clone(),key.family.clone(),key.id.clone()],1,count)?
+            }
+        }
+        selected_company(mut db,STORE_TEST_KEY,"acme")?
+        previous = count
+        begin = std.perf.now_ns()
+    }
+    // Completion deliberately rolls back the entire populated fixture.
+    let elapsed = std.perf.now_ns()-started
+    assert elapsed < 30000000000
+    assert output("DIRECTORY_FULL before_rollback_ns=$elapsed") == 0
+}
+
+priv fn directory_failure(mut db: openmsp.postgres.Session,id: str,expected: str)
+    -> bool needs { openmsp.postgres.Pg } fails { openmsp.postgres.Error } {
+    let _ = read_directory_pair(mut db,STORE_TEST_KEY,id) catch {
+        Fault { status,message,.. } => return status == 409 && message == expected
+        openmsp.postgres.Error.Failed => fail openmsp.postgres.Error.Failed
+        openmsp.postgres.Error.Uncertain => fail openmsp.postgres.Error.Uncertain
+        openmsp.postgres.Error.Conflict(cause) => fail openmsp.postgres.Error.Conflict(cause)
+    }
+    false
+}
+
+priv fn directory_assignment(mut db: openmsp.postgres.Session,id: str,count: u64,revision: u64)
+    needs { openmsp.postgres.Pg,std.test.Asserts,std.sys.Stdio } fails { Fault,openmsp.postgres.Error } {
+    selected_company(mut db,STORE_TEST_KEY,id)?
+    let t = Tx { tenant:id.clone(),who:assigned_responder(),now:DIRECTORY_TIME,secret:STORE_TEST_KEY,op:.ListAlarms }
+    let before = openmsp.postgres.session_work(db)
+    let start = std.perf.now_ns()
+    let allowed = try {
+        read_alarm_directory(mut db,mut t)?
+        read_alarm_authority(mut db,mut t)?
+        checked_assignment(t,t.who.actor)? == "duty"
+    } catch {
+        Fault { status:403,.. } => false
+        Fault { status,code,message } => fail Fault { status,code,message }
+        openmsp.postgres.Error.Failed => fail openmsp.postgres.Error.Failed
+        openmsp.postgres.Error.Uncertain => fail openmsp.postgres.Error.Uncertain
+        openmsp.postgres.Error.Conflict(cause) => fail openmsp.postgres.Error.Conflict(cause)
+    }
+    let ns = std.perf.now_ns()-start
+    let work = openmsp.postgres.session_work(db)
+    let queries = work.queries-before.queries
+    let settings_queries = if id == "inline" { 1u64 } else { 2u64 }
+    assert allowed == (revision == 2)
+    assert queries == settings_queries+(if allowed { 2u64 } else { 1u64 })
+    assert t.directory.archived.head == digest("trial-$revision") && t.settings()?.num("version") == revision
+    assert output("DIRECTORY_OPERATOR unrelated=$count id=$id revision=$revision allowed=$allowed queries=$queries ns=$ns") == 0
+}
