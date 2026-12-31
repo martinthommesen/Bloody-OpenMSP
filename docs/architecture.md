@@ -4,6 +4,8 @@ A requester can send a ticket twice if the first reply never arrives. The server
 
 Read the [command orchestration decision](adr/0004-command-orchestration.md) to trace dependencies. Use the [service platform plan](service-platform.md) to place a new rule in its domain and identify which customers may see the result.
 
+The [record storage decision](adr/0006-record-storage.md) explains the separate PostgreSQL comparison, the commands it exercises and what still prevents switching an installation.
+
 ## From caller to commit
 
 1. **Identify the caller.** Local `call` runs as the owner with direct access to the database. HTTP uses a configured bearer or workspace session. A [remote request](transport.md) also authenticates both peers. The principal supplies the actor, role and tenant binding. Those fields cannot be selected in a command body.

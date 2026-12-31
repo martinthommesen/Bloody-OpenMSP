@@ -36,7 +36,7 @@ Pass a directory or an explicit filename to Blood. The same command works in eit
 
 ## What the proofs cover
 
-Use the table to find a behavior, the production rule under test and the limits of the evidence. Each guide starts with one focused test and links to the native models. You can also run [a file from your editor](editors.md#run-tests-for-the-file-youre-editing). A count describes one finite model or a named group. Some groups include a model also discussed separately. Avoid adding totals across rows. The checks establish only the listed properties within the declared bounds.
+Use the table to find a behavior, the production rule under test and the limits of the evidence. Model guides link to the Blood checks and their bounds. Operational guides name the required host, tools and fixtures. You can also run [a file from your editor](editors.md#run-tests-for-the-file-youre-editing). A count describes one finite model or a named group. Some groups include a model also discussed separately. Avoid adding totals across rows. The checks establish only the listed properties within the declared bounds.
 
 | When changing | Start with |
 | --- | --- |
@@ -46,6 +46,19 @@ Use the table to find a behavior, the production rule under test and the limits 
 | [PostgreSQL client](verification/postgres.md) | Check the peer identity and the outcome of a database transaction. |
 | [PostgreSQL preflight](verification/postgres-preflight.md) | Verify the local peer, restricted login and read-only transaction before loading a fixture. |
 | [Sealed record envelope](verification/record-encryption.md) | Check record identity, revision binding and separation from v25 storage contexts. |
+| [Sealed records](verification/records.md) | Check identity, revision and tenant binding for individual records. |
+| [Staged PostgreSQL runner](verification/record-linux.md) | Compare alarm commands with the local store and replay saved results after restart and logical restore on a disposable Linux cluster with sealed prefixes, private locked package cache, bounded stages and fail-closed cleanup. |
+| [Tenant progress](verification/progress.md) | Compare a blocked company writer with an independent transaction. |
+| [Ordered transfer](verification/record-order.md) | Reconcile the frozen source, original order, generations and saved replies. |
+| [Service links and ticket visibility](verification/record-services.md) | Check which tickets remain visible to each actor after restoring a company. |
+| [Issued bills](verification/record-finance.md) | Reconcile the signed amount, history and saved replies across a transfer. |
+| [Database row visibility](verification/record-scope.md) | Check the application role before and after selecting a company and rolling back provisional writes. |
+| [Projected time zones](verification/record-zones.md) | Require the same calendar and roster time zones for fresh commands and retries. |
+| [Sealed field capacity](verification/record-capacity.md) | Reserve space for alarm acknowledgements, nested payloads and delivery leases. |
+| [Selection reconciliation](verification/record-members.md) | Detect omitted, surplus or misplaced members of an alarm page or active delivery list. |
+| [Delivery leases](verification/record-deliveries.md) | Check the active queue, stale destinations, lease replacement and exact completion retries. |
+| [Lease recovery](verification/record-lease-recovery.md) | Check the first committed grant after restart, then test acknowledgement replay and lease replacement at expiry. |
+| [Paired command measurements](verification/record-measure.md) | Time the same six alarm and delivery requests in both orders and keep refusal evidence. |
 | [Toolchains and connections](verification/setup.md) | Check local setup, portable clocks, native cryptography and process metrics. |
 | [Companies, delegated access and sites](verification/organization.md) | Check company boundaries, temporary access, staffing and site visibility. |
 | [Workspace and self-service](verification/workspace.md) | Verify forms, account changes, attachments, navigation and customer access. |
