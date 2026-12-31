@@ -15,6 +15,31 @@ priv fn confirmation(t: Tx) -> Doc {
     q
 }
 
+priv fn guard_recovery_settlement(mut t: Tx,rule: str = "false") fails { Fault } {
+    let spec = field("key","service.recovery")
+    spec.set("kind","WORK_ITEM_EXTENSION")
+    spec.set("title","Guard every transition")
+    spec.set("json_schema",r#"{"type":"object","properties":{}}"#)
+    spec.put("cel_rules",field("transition_guard_expr",rule))
+    let pinned = publish(mut t,spec)?.child("blueprint")
+    put_row(mut t.directory,"blueprint",pinned.text("id"),pinned)
+    let work = t.all("work_item")[0].clone()
+    work.put("pinned_spec",pinned)
+    let _ = t.save("work_item",work.text("id"),work)
+}
+
+priv fn guarded_waiting_recovery(edge: bool,waiting: bool) -> Tx fails { Fault } {
+    let t = recovery_fixture(edge)?
+    guard_recovery_settlement(mut t,if waiting { r#"to_state != "RESOLVED""# } else { "false" })?
+    let lease = recovery_lease(mut t,edge)?
+    let condition = if waiting { "WAITING_CHANGE" } else { "" }
+    let _ = commit_test(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },recovery_evidence(lease,condition))?
+    let _ = recovery_tick(mut t)?
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed")
+    t.who = Principal { actor:"oncall",tenant:"acme",role:.Admin }
+    t
+}
+
 priv fn waiting_recovery(edge: bool,change: bool) -> Tx fails { Fault } {
     let t = recovery_fixture(edge)?
     let lease = recovery_lease(mut t,edge)?
@@ -44,16 +69,41 @@ test "recovery confirmation pins both records, requires independent evidence and
             assert (try commit_test(mut t,.ConfirmIncidentRecovery,missing)).is_err()
             assert std.json.encode(t.data) == before
         }
+        let initial_action = t.all("action")[0].clone()
+        let initial = initial_action.child("recovery")
+        let reviewed = initial.num("work_version")
+        let waiting_committed = initial.num("committed_work_version")
+        assert waiting_committed == if change { t.all("work_item")[0].num("version") } else { 0u64 }
+        if change { assert waiting_committed > reviewed }
+        let before_work = t.all("work_item")[0].num("version")
         let ok = commit_test(mut t,.ConfirmIncidentRecovery,q)?
         let saved = ok.child("action")
+        let committed = t.all("work_item")[0].num("version")
         assert saved.child("recovery").text("status") == "RESOLVED"
+        assert committed == before_work+1 &&
+            saved.child("recovery").num("work_version") == reviewed &&
+            saved.child("recovery").num("committed_work_version") == committed
+        let preview = action_preview(t.get("action",saved.require("id")?)?)?
+        assert preview.input.recover_incident_version == .Some(reviewed)
         assert saved.child("recovery_confirmation").text("verified_by") == "oncall"
         assert t.all("work_item")[0].text("lifecycle_state") == "RESOLVED"
+        let admin = t.who.clone()
+        t.who = Principal { actor:"owner",tenant:"*",role:.Owner }
+        let read = scoped_call(mut t,"GetAgentAction",field("agent_action_id",saved.require("id")?))?.child("action")
+        t.who = admin
+        assert read.child("recovery").num("work_version") == reviewed &&
+            read.child("recovery").num("committed_work_version") == committed
         assert t.all("execution")[0].text("status") == "COMPLETED"
         assert t.all("trace").len() == 2 && t.all("trace")[1].num("step_index") == 2
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reopen failed")
+        assert t.all("action")[0].child("recovery").num("work_version") == reviewed &&
+            t.all("action")[0].child("recovery").num("committed_work_version") == committed &&
+            t.all("work_item")[0].num("version") == committed
         let done = std.json.encode(t.data)
         let again = commit_test(mut t,.ConfirmIncidentRecovery,q)?
         assert again.child("action").ordered() == saved.ordered() && done == std.json.encode(t.data)
+        assert again.child("action").child("recovery").num("work_version") == reviewed &&
+            again.child("action").child("recovery").num("committed_work_version") == committed
         q.set("evidence_reference","new-observation")
         assert (try commit_test(mut t,.ConfirmIncidentRecovery,q)).is_err()
         assert done == std.json.encode(t.data)
@@ -89,4 +139,63 @@ test "provider uncertainty and invalid recovery observations never advance a tic
     let _ = commit_test(mut t,.ReconcileAgentAction,evidence)?
     assert recovery_tick(mut t)?.num("recoveries") == 1
     assert t.all("action")[0].child("initial_receipt").text("outcome") == "UNKNOWN"
+}
+
+test "competing edits and guarded settlement preserve the prior recovery revision" {
+    let t = waiting_recovery(false,true)?
+    let q = confirmation(t)
+    let action = t.all("action")[0].clone()
+    let reviewed = action.child("recovery").num("work_version")
+    let prior = action.child("recovery").num("committed_work_version")
+    assert prior == t.all("work_item")[0].num("version") && prior > reviewed
+    let traces = t.all("trace").len()
+    let work = t.all("work_item")[0].clone()
+    let edit = field("work_item_id",work.require("id")?)
+    edit.number("expected_version",work.num("version"))
+    edit.set("title","Competing edit")
+    let changed = scoped_call(mut t,"UpdateWorkItem",edit)?.child("work_item")
+    assert changed.num("version") == work.num("version")+1
+    let before = std.json.encode(t.data)
+    let refused = try commit_test(mut t,.ConfirmIncidentRecovery,q)
+    assert refused is .Err(e) && e.status == 409
+    assert before == std.json.encode(t.data)
+    let stored = t.all("action")[0].clone()
+    assert stored.child("recovery").num("work_version") == reviewed &&
+        stored.child("recovery").num("committed_work_version") == prior &&
+        stored.child("recovery").text("status") == action.child("recovery").text("status")
+    assert !stored.has("recovery_confirmation") && t.all("work_item")[0].text("title") == "Competing edit"
+    assert t.all("trace").len() == traces
+
+    for waiting in [false,true] {
+        let guarded = guarded_waiting_recovery(false,waiting)?
+        let q_guard = confirmation(guarded)
+        let action_guard = guarded.all("action")[0].clone()
+        let plan_guard = action_guard.child("recovery")
+        let prior_reviewed = plan_guard.num("work_version")
+        let prior_committed = plan_guard.num("committed_work_version")
+        let expected_status = if waiting { "WAITING_CHANGE" } else { "NEEDS_VERIFICATION" }
+        assert plan_guard.text("status") == expected_status
+        if waiting {
+            assert prior_committed == guarded.all("work_item")[0].num("version") && prior_committed > prior_reviewed &&
+                guarded.all("work_item")[0].text("lifecycle_state") == "WAITING_CHANGE"
+        } else {
+            assert prior_committed == 0 && guarded.all("work_item")[0].text("lifecycle_state") != "RESOLVED"
+        }
+        let traces_guard = guarded.all("trace").len()
+        let before_guard = std.json.encode(guarded.data)
+        let refused_guard = try commit_test(mut guarded,.ConfirmIncidentRecovery,q_guard)
+        assert refused_guard is .Err(e) && e.status == 409
+        assert before_guard == std.json.encode(guarded.data)
+        let stored_guard = guarded.all("action")[0].clone()
+        assert stored_guard.child("recovery").num("work_version") == prior_reviewed &&
+            stored_guard.child("recovery").num("committed_work_version") == prior_committed &&
+            stored_guard.child("recovery").text("status") == expected_status &&
+            !stored_guard.has("recovery_confirmation") &&
+            guarded.all("work_item")[0].text("lifecycle_state") != "RESOLVED"
+        assert guarded.all("trace").len() == traces_guard
+        let again_guard = std.json.encode(guarded.data)
+        let retry_guard = try commit_test(mut guarded,.ConfirmIncidentRecovery,q_guard)
+        assert retry_guard is .Err(e) && e.status == 409
+        assert again_guard == std.json.encode(guarded.data)
+    }
 }
