@@ -1,0 +1,1012 @@
+namespace pgcheck
+
+// Only the selected installations are external. Both clusters and the
+// archive belong to this run. Never restore caller-provided data.
+priv const SCHEMA: str = "adapters/database/postgres/schema.sql"
+priv const LIVE_NAME: str = "alarm qualification compares the private record store with a fresh v25 fixture"
+priv const LIVE: str = "tests/postgres/live.blood"
+priv const TEMPORARY: str = "tests/postgres/temporary.blood"
+priv const ROLLBACK: str = "tests/postgres/rollback_timeout.blood"
+priv const QUALIFICATION: str = "tests/postgres/qualification.blood"
+priv const PORT: str = "57543"
+priv const PG_COMMAND_TIMEOUT_NS: u64 = 120_000_000_000
+priv const READY_POLL_NS: u64 = 50_000_000
+priv const READY_POLLS: u64 = 600
+priv const STOP_WAIT_NS: u64 = 60_000_000_000
+priv const OUTER_TIMEOUT_NS: u64 = 2_700_000_000_000
+priv const TRIAL_BUDGET_NS: u64 = 2_400_000_000_000
+priv const CLEANUP_MARGIN_NS: u64 = 120_000_000_000
+priv const SIGNAL_POLL_NS: u64 = 20_000_000
+
+priv fn fresh_deadline() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now().saturating_add(TRIAL_BUDGET_NS)
+}
+
+priv fn remaining_ns(deadline: u64) -> u64 needs { std.sys.Clock } {
+    std.u64.saturating_sub(deadline,std.sys.Clock.now())
+}
+
+priv fn bounded_timeout(configured: u64,remaining: u64) -> u64 {
+    if remaining == 0u64 { return 0u64 }
+    if configured == 0u64 || remaining < configured { remaining } else { configured }
+}
+
+priv fn open_watch() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    try {
+        .Some(std.sys.Signals.open([std.sys.Signal.Int,std.sys.Signal.Term,std.sys.Signal.Hup])?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn close_watch(move watch: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move watch {
+        .Some(w) => {
+            let _ = try { std.sys.Signals.close(move w)?; true } catch { std.sys.IoError { .. } => false }
+        },
+        .None => (),
+    }
+}
+
+priv fn cancellation_pending(stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Signals } {
+    if stop.load(.Relaxed) != 0u64 { return true }
+    if watch is .Some(w) {
+        let pending: Option<std.sys.Signal> = std.sys.Signals.try_recv(w) ?? return true
+        if pending.is_some() {
+            stop.store(1u64,.Relaxed)
+            return true
+        }
+    }
+    false
+}
+
+priv fn trial_stopped(deadline: u64,stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Clock,std.sys.Signals } {
+    if cancellation_pending(stop,watch) { return true }
+    if std.sys.Clock.now() >= deadline {
+        stop.store(1u64,.Relaxed)
+        return true
+    }
+    false
+}
+
+priv fn probe_budget_remaining(deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<u64>
+    needs { std.sys.Clock,std.sys.Signals } {
+    if trial_stopped(deadline,stop,watch) { return .None }
+    let remaining = remaining_ns(deadline)
+    if remaining == 0u64 { .None } else { .Some(remaining) }
+}
+
+// The leader may exit before a same-group descendant. Drain only bytes already
+// buffered or ready through public bounded reads, then consume the owned handle
+// via abort so a retained owned group is signalled without reusing a reaped PID.
+priv fn finish_bounded(move child: std.sys.IoChild,exit: std.sys.Exit,started: u64,command_deadline: u64,
+    deadline: u64,stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> Option<std.sys.Output>
+    needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    let stdout = std.bytes.Bytes.new()
+    let stderr = std.bytes.Bytes.new()
+    let stdout_open = true
+    let stderr_open = true
+    let stopped = false
+    let failed = false
+    loop {
+        if trial_stopped(deadline,stop,watch) || std.perf.now_ns() >= command_deadline {
+            stopped = true
+            break
+        }
+        let progressed = false
+        let read_failed = false
+        if stdout_open {
+            match try std.sys.IoChild.read_stdout_within(mut child,mut stdout,0u64) {
+                .Ok(0u64) => { stdout_open = false },
+                .Ok(_) => { progressed = true },
+                .Err(error) => { if !(error.kind is std.sys.IoKind.TimedOut) { read_failed = true } },
+            }
+        }
+        if read_failed {
+            failed = true
+            break
+        }
+        if trial_stopped(deadline,stop,watch) || std.perf.now_ns() >= command_deadline {
+            stopped = true
+            break
+        }
+        if stderr_open {
+            match try std.sys.IoChild.read_stderr_within(mut child,mut stderr,0u64) {
+                .Ok(0u64) => { stderr_open = false },
+                .Ok(_) => { progressed = true },
+                .Err(error) => { if !(error.kind is std.sys.IoKind.TimedOut) { read_failed = true } },
+            }
+        }
+        if read_failed {
+            failed = true
+            break
+        }
+        if stdout.len() > std.sys.MAX_CAPTURE_BYTES || stderr.len() > std.sys.MAX_CAPTURE_BYTES {
+            failed = true
+            break
+        }
+        if !stdout_open && !stderr_open { break }
+        if !progressed { break }
+    }
+    let now = std.perf.now_ns()
+    // elapsed_ms uses the pre-spawn origin passed by run_bounded; the drain
+    // deadline is intentionally conservative relative to the pinned child budget.
+    let elapsed_ms = if now > started { (now - started) / 1_000_000u64 } else { 0u64 }
+    child.abort()
+    let trial_expired = trial_stopped(deadline,stop,watch)
+    if stopped || failed || now >= command_deadline || trial_expired { return .None }
+    .Some(std.sys.Output {
+        status:exit,
+        stdout:stdout.into_str_lossy(),
+        stderr:stderr.into_str_lossy(),
+        timed_out:false,
+        elapsed_ms
+    })
+}
+
+priv fn run_bounded(cmd: std.sys.Command,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<std.sys.Output>
+    needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    if trial_stopped(deadline,stop,watch) { return .None }
+    let remaining = remaining_ns(deadline)
+    let bounded = cmd.clone()
+    bounded.timeout_ns = bounded_timeout(bounded.timeout_ns,remaining)
+    if bounded.timeout_ns == 0u64 {
+        let _ = trial_stopped(deadline,stop,watch)
+        return .None
+    }
+    if !std.sys.allows_native_spawn() {
+        let result = std.sys.Process.run_status(bounded) ?? {
+            let _ = trial_stopped(deadline,stop,watch)
+            return .None
+        }
+        if trial_stopped(deadline,stop,watch) { return .None }
+        return .Some(result)
+    }
+    let command_timeout = bounded.timeout_ns
+    let options = std.sys.SpawnOptions {
+        stdin:.Null,
+        stdout:bounded.stdout.clone(),
+        stderr:bounded.stderr.clone(),
+        own_group:true,
+        reset_sigpipe:true
+    }
+    // Sampled before spawn_io so the command deadline is conservative: it is
+    // at or before the pinned child-budget origin sampled inside spawn_io. A
+    // leader exiting in the narrow interval between those origins is rejected,
+    // and elapsed_ms includes spawn overhead; drain remains bounded by this
+    // earlier deadline and the trial deadline.
+    let started = std.perf.now_ns()
+    let command_deadline = started.saturating_add(command_timeout)
+    let child = std.sys.spawn_io(bounded,options) ?? {
+        let _ = trial_stopped(deadline,stop,watch)
+        return .None
+    }
+    let active = child
+    loop {
+        if trial_stopped(deadline,stop,watch) {
+            active.abort()
+            return .None
+        }
+        let left = remaining_ns(deadline)
+        if left == 0u64 {
+            active.abort()
+            let _ = trial_stopped(deadline,stop,watch)
+            return .None
+        }
+        let slice = if left < SIGNAL_POLL_NS { left } else { SIGNAL_POLL_NS }
+        let waited: Option<std.sys.Exit> = match try active.wait_within(slice) {
+            .Ok(value) => value,
+            .Err(_) => {
+                active.abort()
+                let _ = trial_stopped(deadline,stop,watch)
+                return .None
+            },
+        }
+        if waited is .Some(exit) {
+            return finish_bounded(move active,exit,started,command_deadline,deadline,stop,watch)
+        }
+    }
+}
+
+@derive(Copy)
+priv struct HostEvidence {
+    priv os: std.os.Os
+    priv arch: Option<std.os.CpuArch>
+    priv uid: Option<u32>
+}
+
+priv struct Cluster {
+    priv root: str
+    priv bin: str
+    priv lib: str
+}
+
+priv struct Trial {
+    priv source: Cluster
+    priv target: Cluster
+    priv user: str
+    priv compiler: str
+    priv schema: str
+    priv measure: bool = false
+}
+
+priv fn requested_measurement() -> Option<bool> needs { std.sys.Env } {
+    let raw = std.sys.Env.var_bytes("OPENMSP_TEST_MEASURE") ?? return .Some(false)
+    if !std.bytes.eq(raw.view_of(),['1']) { return .None }
+    .Some(true)
+}
+
+priv fn valid_user(user: str) -> bool {
+    if user.is_empty() || user.len() > 63 || user == "root" || user == "openmsp" || user.starts_with("pg_") { return false }
+    for i in 0..user.len() {
+        let c = user.byte(i)
+        if !std.text.is_ascii_alpha(c) && c != '_' && !(i > 0 && (std.text.is_ascii_digit(c) || c == '-')) { return false }
+    }
+    true
+}
+
+priv fn valid_host(os: std.os.Os,arch: Option<std.os.CpuArch>,uid: Option<u32>) -> bool {
+    os == .Linux && arch is .Some(.X86_64) && uid is .Some(id) && id > 0
+}
+
+priv fn library_path(t: Cluster) -> Option<str> {
+    if t.lib.is_empty() { return .None }
+    .Some(t.lib.clone())
+}
+
+priv fn pg_command(t: Cluster,tool: str,args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("${t.bin}/$tool")
+    cmd.cwd = t.root.clone()
+    cmd.timeout_ns = PG_COMMAND_TIMEOUT_NS
+    cmd.args = args.clone()
+    let env: Vec<str> = ["PATH=/usr/bin:/bin","LC_ALL=C","TZ=UTC","HOME=${t.root}"]
+    if library_path(t) is .Some(path) { env.push("LD_LIBRARY_PATH=$path") }
+    cmd.env = .Some(env)
+    cmd
+}
+
+priv fn output(cmd: std.sys.Command,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>,trimmed: bool = true) -> Option<str>
+    needs { std.sys.Process,std.sys.Clock,std.sys.Signals } {
+    let result = run_bounded(cmd,deadline,stop,watch) ?? return .None
+    // Successful PostgreSQL tools must be quiet on stderr. The runner uses
+    // peer/reject authentication for initdb and the checked schema has no SET
+    // or NOTICE-producing statements; exact stages pass trimmed=false so merged
+    // stderr diagnostics, including whitespace, fail the raw check.
+    if result.timed_out || !(result.status is .Code {code:0}) || !result.stderr.is_empty() { return .None }
+    if !trimmed { return .Some(result.stdout) }
+    .Some(result.stdout.trim().clone())
+}
+
+priv fn supported_pair(source: str,target: str) -> bool {
+    (source == "17.12" && (target == "17.12" || target == "18.7")) ||
+        (source == "18.7" && target == "18.7")
+}
+
+priv fn prefix_for(bin: str) -> Option<str> {
+    if !bin.ends_with("/bin") { return .None }
+    let prefix = std.text.strip_suffix(bin,"/bin") ?? return .None
+    if prefix.is_empty() { return .None }
+    .Some(prefix)
+}
+
+priv fn ambient_library_path() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var_bytes("LIBRARY_PATH") {
+        .Some(_) => true,
+        .None => false
+    }
+}
+
+// The sealed validator rejects ambient OPENMSP_* variables. Hide only the
+// runner's valid measurement selector; every other variable stays visible so
+// ambient loader, PG and OPENMSP data still refuse.
+priv fn verify_prefix(prefix: str,user: str,host: HostEvidence,deadline: u64,
+    stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> Option<postgres_toolchain.Toolchain>
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    let measured = match std.sys.Env.var_bytes("OPENMSP_TEST_MEASURE") {
+        .Some(raw) => std.bytes.eq(raw.view_of(),['1']),
+        .None => false
+    }
+    let patch: std.sys.EnvPatch = if measured {
+        std.sys.EnvPatch.new().unset("OPENMSP_TEST_MEASURE")
+    } else {
+        std.sys.EnvPatch.new()
+    }
+    let result = provide { std.sys.Env.Overlay(move patch) } {
+        postgres_toolchain.verify_toolchain_bounded(prefix,user,host.os,host.arch,host.uid,"",
+            || -> Option<u64> { probe_budget_remaining(deadline,stop,watch) })
+    }
+    match result {
+        .Ok(value) => .Some(value)
+        .Err(_) => .None
+    }
+}
+
+priv fn preflight(mut t: Trial,host: HostEvidence,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    if trial_stopped(deadline,stop,watch) { return false }
+    if !valid_host(host.os,host.arch,host.uid) || ambient_library_path() { return false }
+    let source_prefix = prefix_for(t.source.bin) ?? return false
+    let source = verify_prefix(source_prefix,t.user,host,deadline,stop,watch) ?? return false
+    if trial_stopped(deadline,stop,watch) { return false }
+    t.source.bin = source.bindir.clone()
+    t.source.lib = source.libdir.clone()
+    let target_version = if t.target.bin == source.bindir {
+        t.target.bin = source.bindir.clone()
+        t.target.lib = source.libdir.clone()
+        source.version.clone()
+    } else {
+        let target_prefix = prefix_for(t.target.bin.clone()) ?? return false
+        let target = verify_prefix(target_prefix,t.user,host,deadline,stop,watch) ?? return false
+        if trial_stopped(deadline,stop,watch) { return false }
+        let version = target.version.clone()
+        t.target.bin = target.bindir
+        t.target.lib = target.libdir
+        version
+    }
+    if trial_stopped(deadline,stop,watch) { return false }
+    supported_pair(source.version,target_version)
+}
+
+priv fn initialize(t: Cluster,user: str,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> bool
+    needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals } {
+    let data = "${t.root}/data"
+    let init = pg_command(t,"initdb",["-D",data.clone(),"--username",user.clone(),"--encoding=UTF8",
+        "--no-locale","--data-checksums","--auth-local=peer","--auth-host=reject"])
+    if output(init,deadline,stop,watch).is_none() { return false }
+    if trial_stopped(deadline,stop,watch) { return false }
+    let config = "listen_addresses = ''\nunix_socket_directories = '${t.root}'\nunix_socket_permissions = 0700\nport = $PORT\n"
+    config.push("jit = off\nshared_buffers = '32MB'\nmax_connections = 20\n")
+    config.push("fsync = on\nfull_page_writes = on\nsynchronous_commit = on\n")
+    config.push("log_statement = 'none'\nlog_min_error_statement = 'panic'\n")
+    config.push("log_parameter_max_length = 0\nlog_parameter_max_length_on_error = 0\n")
+    let rules = "local qualification openmsp peer map=application\nlocal all \"$user\" peer\nlocal all all reject\nhost all all all reject\n"
+    std.sys.write_text("$data/postgresql.conf",config) ?? return false
+    std.sys.write_text("$data/pg_ident.conf","application $user openmsp\n") ?? return false
+    std.sys.write_text("$data/pg_hba.conf",rules) ?? return false
+    !trial_stopped(deadline,stop,watch)
+}
+
+priv fn ready(t: Cluster,pid: u32,record: str) -> bool {
+    let lines = record.split("\n")
+    lines.len() >= 8 && pid > 0 && lines[0] == "$pid" && lines[1] == "${t.root}/data" &&
+        lines[3] == PORT && lines[4] == t.root && lines[5].is_empty() && lines[7].trim() == "ready"
+}
+
+@derive(Copy,Eq,Show)
+priv enum ReadyOutcome { Ready, Failed, Interrupted }
+
+priv fn await_ready(t: Cluster, mut server: std.sys.IoChild,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> ReadyOutcome
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Signals } {
+    for _ in 0..READY_POLLS {
+        if trial_stopped(deadline,stop,watch) { return .Interrupted }
+        let left = remaining_ns(deadline)
+        if left == 0u64 { return .Interrupted }
+        let slice = if left < READY_POLL_NS { left } else { READY_POLL_NS }
+        let waited: Option<std.sys.Exit> = match try server.wait_within(slice) {
+            .Ok(value) => value,
+            .Err(_) => {
+                if trial_stopped(deadline,stop,watch) { return .Interrupted }
+                return .Failed
+            },
+        }
+        if waited.is_some() { return .Failed }
+        if trial_stopped(deadline,stop,watch) { return .Interrupted }
+        let record = std.sys.Fs.read_text("${t.root}/data/postmaster.pid") ?? continue
+        if ready(t,server.pid(),record) { return .Ready }
+    }
+    if trial_stopped(deadline,stop,watch) { .Interrupted } else { .Failed }
+}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Phase { Fresh, Reopen, Restored }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum Stage { Inspect, Create, Schema, Restore, Grants, Client, Controls, Empty, Control, EmptyAfter, Live, Rollback, Records, Dump }
+
+priv fn cluster(t: Trial,phase: Phase) -> Cluster {
+    if phase == .Restored { return t.target.clone() }
+    t.source.clone()
+}
+
+priv fn needed(phase: Phase,stage: Stage) -> bool {
+    match stage {
+        .Create => phase != .Reopen
+        .Schema | .Controls | .Empty | .Control | .EmptyAfter => phase == .Fresh
+        .Restore => phase == .Restored
+        .Rollback | .Dump => phase == .Reopen
+        .Inspect | .Grants | .Client | .Live | .Records => true
+    }
+}
+
+priv fn archive(t: Trial) -> str { "${t.target.root}/records.dump" }
+
+// Include column grants and PUBLIC. The application must receive exactly
+// the expected rights from the owner with no authority to delegate them.
+priv fn grant_query() -> str {
+    r#"WITH objects(label,owner,rights) AS (
+        SELECT 'database',datdba,datacl FROM pg_database WHERE datname=current_database()
+        UNION ALL SELECT 'schema',nspowner,nspacl FROM pg_namespace WHERE nspname='work'
+        UNION ALL SELECT relname::text,relowner,relacl FROM pg_class
+            WHERE relnamespace='work'::regnamespace AND relkind='r'
+        UNION ALL SELECT relname||'.'||attname,relowner,attacl FROM pg_class JOIN pg_attribute ON attrelid=pg_class.oid
+            WHERE relnamespace='work'::regnamespace AND relkind='r' AND attnum>0 AND NOT attisdropped
+    )
+    SELECT string_agg(label||'.'||privilege_type,',' ORDER BY label,privilege_type)
+    FROM objects CROSS JOIN LATERAL aclexplode(rights) WHERE grantee<>owner
+    HAVING bool_and(owner=(SELECT oid FROM pg_roles WHERE rolname=current_user)
+        AND grantor=owner AND grantee='openmsp'::regrole AND NOT is_grantable)
+        AND (SELECT count(*) FROM pg_class WHERE relnamespace='work'::regnamespace AND relkind='r'
+             AND relname IN ('records','members') AND relrowsecurity)=2
+        AND NOT EXISTS (SELECT FROM pg_auth_members WHERE member='openmsp'::regrole)"#
+}
+
+priv fn stage_command(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
+    let c = cluster(t,phase)
+    let user = if stage == .Client { "openmsp" } else { t.user.clone() }
+    let db = if stage is .Inspect | .Create { "postgres" } else { "qualification" }
+    let target = "dbname=$db require_auth=none requirepeer=${t.user} passfile=${c.root}/unused connect_timeout=5"
+    let args: Vec<str> = ["-w","-h",c.root.clone(),"-p",PORT,"-U",user,"-d",target]
+    if !(stage is .Dump | .Restore) {
+        for flag in ["-X","-qAt","-v","ON_ERROR_STOP=1"] { args.push(flag.clone()) }
+    }
+    match stage {
+        .Inspect => {
+            args.push("-c")
+            let sql = "SELECT current_setting('data_directory'),system_user,current_user WHERE inet_server_addr() IS NULL AND inet_client_addr() IS NULL"
+            sql.push(" AND current_setting('server_version_num')::int / 10000 IN (17,18) AND current_setting('server_encoding') = 'UTF8'")
+            sql.push(" AND current_setting('listen_addresses') = '' AND current_setting('data_checksums') = 'on'")
+            sql.push(" AND current_setting('fsync') = 'on' AND current_setting('full_page_writes') = 'on' AND current_setting('synchronous_commit') = 'on'")
+            sql.push(" AND current_setting('log_parameter_max_length') = '0' AND current_setting('log_parameter_max_length_on_error') = '0'")
+            args.push(sql)
+        }
+        .Create => {
+            for statement in ["CREATE ROLE openmsp LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS",
+                "CREATE DATABASE qualification TEMPLATE template0","REVOKE ALL ON DATABASE qualification FROM PUBLIC",
+                "GRANT CONNECT ON DATABASE qualification TO openmsp","SELECT 'created'"] {
+                args.push("-c")
+                args.push(statement.clone())
+            }
+        }
+        .Schema => {
+            args.push("-f")
+            args.push(t.schema.clone())
+            args.push("-c")
+            args.push("SELECT 'installed'")
+        }
+        .Grants => {
+            args.push("-c")
+            args.push(grant_query())
+        }
+        .Client => {
+            args.push("-c")
+            let sql = "SELECT system_user FROM pg_catalog.pg_roles WHERE rolname = current_user AND current_user = 'openmsp' AND session_user = current_user"
+            sql.push(" AND current_database() = 'qualification' AND inet_server_addr() IS NULL AND inet_client_addr() IS NULL")
+            sql.push(" AND rolcanlogin AND NOT (rolsuper OR rolcreatedb OR rolcreaterole OR rolinherit OR rolreplication OR rolbypassrls)")
+            args.push(sql)
+        }
+        .Controls | .Control | .Live | .Rollback => return native_check(t,phase,stage)
+        .Empty | .EmptyAfter => {
+            // The owner sees all tenants, including rows hidden from openmsp.
+            args.push("-c")
+            args.push("SELECT 'empty' WHERE NOT EXISTS (SELECT FROM work.source_snapshot) AND NOT EXISTS (SELECT FROM work.records) AND NOT EXISTS (SELECT FROM work.members)")
+        }
+        .Dump | .Restore => {
+            args.push("--format=custom")
+            if stage == .Dump {
+                args.push("--quote-all-identifiers")
+                args.push("--file")
+            } else {
+                args.push("--single-transaction")
+                args.push("--exit-on-error")
+            }
+            args.push(archive(t))
+            let tool = if stage == .Dump { "pg_dump" } else { "pg_restore" }
+            let cmd = pg_command(t.target,tool,args)
+            cmd.stderr = .MergeStdout
+            return cmd
+        }
+        .Records => {
+            // A native test can pass with the live adapter disabled. Count as
+            // the owner so the app's transaction-local tenant is unnecessary.
+            args.push("-c")
+            let sql = "SELECT current_setting('data_directory'),system_user,current_user,current_database(),"
+            sql.push(" (SELECT pg_catalog.encode(pg_catalog.sha256(pg_catalog.convert_to(sealed,'UTF8')),'hex') FROM work.source_snapshot),")
+            sql.push(" count(*),count(*) FILTER (WHERE family='reply'),(SELECT count(*) FROM work.members) FROM work.records")
+            sql.push(" HAVING count(*) FILTER (WHERE family='alarm') = 3 AND count(*) FILTER (WHERE family='delivery') = 2")
+            sql.push(" AND count(*) FILTER (WHERE family='reply') >= 4 AND (SELECT count(*) FROM work.source_snapshot)=1")
+            sql.push(" AND (SELECT count(DISTINCT (tenant,row_id)) FROM work.members WHERE family='alarm') = 3")
+            sql.push(" AND EXISTS (SELECT FROM work.members WHERE family='subscription')")
+            args.push(sql)
+        }
+    }
+    pg_command(c,"psql",args)
+}
+
+priv fn native_timeout(stage: Stage) -> u64 {
+    match stage {
+        .Controls | .Control | .Rollback => 120_000_000_000,
+        .Live => 480_000_000_000,
+        _ => 0
+    }
+}
+
+priv fn native_check(t: Trial,phase: Phase,stage: Stage) -> std.sys.Command needs { std.sys.Env } {
+    let c = cluster(t,phase)
+    let cmd = std.sys.command(t.compiler)
+    let selection = if stage == .Controls { TEMPORARY }
+        else if stage == .Control { QUALIFICATION }
+        else if stage == .Rollback { ROLLBACK }
+        else { LIVE }
+    cmd.args = ["test",selection,"--engine","native","--show-output"]
+    cmd.timeout_ns = native_timeout(stage)
+    cmd.stderr = .MergeStdout
+    let env: Vec<str> = ["BLOOD_NO_VERDICT_CACHE=1","BLOOD_TOOLCHAIN_AUTO=0",
+        "OPENMSP_TEST_SOCKET=${c.root}","OPENMSP_TEST_USER=${t.user}"]
+    if phase != .Fresh { env.push("OPENMSP_TEST_RECOVERY=reopen") }
+    let measuring = stage == .Live && phase == .Fresh && t.measure
+    if measuring { env.push("OPENMSP_TEST_MEASURE=1") }
+    if stage == .Control && phase == .Fresh { env.push("OPENMSP_TEST_QUALIFICATION=1") }
+    if library_path(c) is .Some(path) {
+        env.push("LD_LIBRARY_PATH=$path")
+        env.push("LIBRARY_PATH=$path")
+    }
+    for name in ["PATH","HOME","BLOOD_JOBS","BLOOD_JOBSERVER_SLOTS","XDG_CACHE_HOME","BLOOD_OFFLINE","BLOOD_CACHE_DIR","BLOOD_PKG_CACHE"] {
+        let value = std.os.env(name) ?? continue
+        env.push("$name=$value")
+    }
+    cmd.env = .Some(env)
+    cmd
+}
+
+// Pin the whole Blood v0.0.23 summary. A cached run appends a cached count.
+priv fn passed_tests(receipt: str) -> Option<u64> {
+    let raw = receipt.trim()
+    let tail = raw.strip_prefix("ok listed=0 picked=") ?? return .None
+    let count = tail.split_whitespace().get(0) ?? return .None
+    let n = std.num.parse_u64(count) ?? return .None
+    if n == 0 || raw != "ok listed=0 picked=$n executed=$n passed=$n failed=0 skipped=0 refused=0" { return .None }
+    .Some(n)
+}
+
+// Offline runs can pass the profile checks. Require the named direct test
+// and the marker it emits only after the database assertions complete.
+priv fn marked_pass(raw: str,name: str,marker: str) -> bool {
+    let header = "query-v2 test scope=reaching\nopenmsp.$name (depth 0, Direct) native\n  pass cases=1\n"
+    let summary = "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0"
+    let expected = "${header}$marker\n\n$summary"
+    raw == expected || raw == "$expected\n"
+}
+
+priv fn rollback_passed(raw: str) -> bool {
+    let name = "a real idle timeout blocks a normal command refusal on the reopened alarm fixture"
+    marked_pass(raw,name,"PostgreSQL command rollback timeout verified.")
+}
+
+// The fresh entry selection contains one plain profile test and one live
+// Linux test. Compact --show-output omits the plain pass and prints the live
+// test marker once after its database assertions; the summary must count both
+// tests as executed and passed with no cached result.
+priv fn entry_passed(raw: str) -> bool {
+    let name = "openmsp.fresh alarm commands check qualification before selecting a pre-existing scope"
+    let header = "query-v2 test scope=reaching\n$name (depth 0, Direct) native\n  pass cases=1\n"
+    let summary = "ok listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0"
+    let expected = "${header}PostgreSQL alarm entry qualification verified.\n\n$summary"
+    raw == expected || raw == "$expected\n"
+}
+
+// The opt-in test prints timings. Re-encode a closed result so command
+// diagnostics, database values and extra fields cannot reach the caller.
+@derive(Copy,Eq,std.Json,std.Enum)
+priv enum Workload {
+    ListAlarmsPage, ListAlarmsFiltered, GetAlarm, AcknowledgeAlarmReplay, ClaimDeliveryIdle, CompleteDeliveryRefused
+}
+
+@derive(Copy,std.Json)
+priv struct Reading {
+    priv elapsed_us: u64
+    priv clock_valid: bool
+    priv fault_status: u64
+    priv expected: bool
+}
+
+@derive(Copy,std.Json)
+priv struct Pair {
+    priv workload: Workload
+    priv trial: u64
+    priv record_first: bool
+    priv v25: Reading
+    priv record: Reading
+    priv matched: bool
+}
+
+@derive(std.Json)
+priv struct Measurements {
+    priv trials: Vec<Pair>
+    priv unchanged: bool
+    priv valid: bool
+    priv warmup_pairs: u64
+    priv measured_pairs: u64
+    priv refused_calls: u64
+    priv unexpected_calls: u64
+    priv invalid_clocks: u64
+    priv mismatched_pairs: u64
+}
+
+priv fn measurement(raw: str) -> Option<str> {
+    let lines = raw.trim().split("\n")
+    if lines.len() != 6 || passed_tests(lines[5]) != .Some(1u64) || !marked_pass(raw,LIVE_NAME,lines[3]) { return .None }
+    let json = lines[3].strip_prefix("OPENMSP_MEASURE=") ?? return .None
+    let m = std.json.decode<Measurements>(json) ?? return .None
+    if !m.valid || !m.unchanged || m.warmup_pairs != 6 || m.measured_pairs != 36 || m.refused_calls != 14 ||
+        m.unexpected_calls != 0 || m.invalid_clocks != 0 || m.mismatched_pairs != 0 || m.trials.len() != 42 { return .None }
+    let jobs = Workload.values()
+    for i in 0..m.trials.len() {
+        let pair = m.trials[i]
+        if !pair.matched || pair.workload != jobs[i/7] || pair.trial != i%7 ||
+            pair.record_first != (pair.trial > 0 && pair.trial%2 == 0) { return .None }
+        let status = if pair.workload == .CompleteDeliveryRefused { 404u64 } else { 0u64 }
+        for r in [pair.v25,pair.record] {
+            // The test reports whole microseconds from a u64 nanosecond interval.
+            if !r.expected || !r.clock_valid || r.elapsed_us > std.u64.MAX/1000 || r.fault_status != status { return .None }
+        }
+    }
+    let canonical = std.json.encode(m)
+    if canonical != json { return .None }
+    .Some("OPENMSP_MEASURE=$canonical")
+}
+
+@derive(Eq)
+priv struct Inventory {
+    priv source_digest: str
+    priv tests: u64
+    priv records: u64
+    priv replies: u64
+    priv members: u64
+}
+
+priv struct Progress {
+    priv baseline: Option<Inventory> = .None
+    priv report: str = ""
+}
+
+priv fn inventory(raw: str,identity: str,tests: u64) -> Option<Inventory> {
+    let values = raw.strip_prefix("$identity|") ?? return .None
+    let parts = values.split("|")
+    if parts.len() != 4 || parts[0].len() != 64 || !std.enc.is_lower_hex(parts[0]) { return .None }
+    let records = std.num.parse_u64(parts[1]) ?? return .None
+    let replies = std.num.parse_u64(parts[2]) ?? return .None
+    let members = std.num.parse_u64(parts[3]) ?? return .None
+    if records == 0 || replies == 0 || members == 0 || values != "${parts[0]}|$records|$replies|$members" { return .None }
+    .Some(Inventory {source_digest:parts[0].clone(),tests,records,replies,members})
+}
+
+priv fn qualification(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
+    stop: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> u64
+    needs { std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } fails { Stage } {
+    let c = cluster(t,phase)
+    let count = 0u64
+    let report = ""
+    for stage in Stage.values() {
+        if !needed(phase,stage) { continue }
+        if trial_stopped(deadline,stop,watch) { fail stage }
+        let raw = output(stage_command(t,phase,stage),deadline,stop,watch,
+            !(stage is .Controls | .Control | .Live | .Rollback | .Dump | .Restore)) ?? fail stage
+        if trial_stopped(deadline,stop,watch) { fail stage }
+        let expected = match stage {
+            .Inspect => "${c.root}/data|peer:${t.user}|${t.user}"
+            .Create => "created"
+            .Schema => "installed"
+            .Dump | .Restore => ""
+            .Grants => "database.CONNECT,members.INSERT,members.SELECT,records.INSERT,records.SELECT,records.revision.UPDATE,records.sealed.UPDATE,schema.USAGE,source_snapshot.INSERT,source_snapshot.SELECT"
+            .Client => "peer:${t.user}"
+            .Controls => {
+                let name = "temporary finance service reply and calendar checks roll back before alarm installation"
+                if !marked_pass(raw,name,"PostgreSQL temporary checks verified.") { fail stage }
+                continue
+            }
+            .Control => {
+                if !entry_passed(raw) { fail stage }
+                continue
+            }
+            .Empty | .EmptyAfter => "empty"
+            .Live => {
+                if phase == .Fresh && t.measure {
+                    report = measurement(raw) ?? fail stage
+                } else {
+                    let marker = if phase == .Fresh { "PostgreSQL fresh alarms verified." } else { "PostgreSQL recovered alarms verified." }
+                    if !marked_pass(raw,LIVE_NAME,marker) { fail stage }
+                }
+                count = 1
+                continue
+            }
+            .Rollback => {
+                if !rollback_passed(raw) { fail stage }
+                continue
+            }
+            .Records => {
+                let identity = "${c.root}/data|peer:${t.user}|${t.user}|qualification"
+                let current = inventory(raw,identity,count) ?? fail stage
+                if phase == .Fresh {
+                    progress.baseline = .Some(current)
+                    progress.report = report.clone()
+                } else if progress.baseline != .Some(current) { fail stage }
+                continue
+            }
+        }
+        if raw != expected { fail stage }
+    }
+    count
+}
+
+// Only signal our own unreaped foreground child. Do not use a pid read from disk.
+priv fn stop(move server: std.sys.IoChild) -> bool needs { std.sys.Process } {
+    let exited = server.try_wait() ?? {
+        server.abort()
+        return false
+    }
+    if exited.is_some() {
+        // try_wait reaped the leader but retained its owned process group when a
+        // descendant remained. close_exit would drop that retained pgid without
+        // signalling it; abort signals only the retained owned group and finishes
+        // cleanup before this failed stop preserves the private directories.
+        server.abort()
+        return false
+    }
+    std.sys.Process.kill(server.pid().to_u64(),std.os.SIGINT) ?? {
+        server.abort()
+        return false
+    }
+    let status = server.wait_within(STOP_WAIT_NS) ?? .None
+    if status.is_none() {
+        server.abort()
+        return false
+    }
+    // wait_within reaped the leader; abort still signals a retained owned group
+    // if a descendant remains, then consumes pipes and the action set. Keep the
+    // leader's exit status for the clean-stop decision.
+    let clean = match status {
+        .Some(exit) => exit is .Code {code:0},
+        .None => false,
+    }
+    server.abort()
+    clean
+}
+
+// None means the cluster may still be in use or the trial was interrupted.
+// Never restart or remove it.
+priv fn run_phase(t: Trial,phase: Phase,mut progress: Progress,deadline: u64,
+    halt: std.sync.Atomic<u64>,watch: Option<std.sys.SignalWatcher>) -> Option<u64>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } {
+    if trial_stopped(deadline,halt,watch) { return .None }
+    let c = cluster(t,phase)
+    let cmd = pg_command(c,"postgres",["-D","${c.root}/data"])
+    cmd.timeout_ns = 0
+    let server = std.sys.spawn_io(cmd,.{stdin:.Null,stdout:.Null,stderr:.Null,own_group:true,reset_sigpipe:true}) ?? {
+        if trial_stopped(deadline,halt,watch) { return .None }
+        std.sys.Stdio.eprintln("Cannot start the private PostgreSQL server.")
+        return .Some(0)
+    }
+    let outcome = await_ready(c,mut server,deadline,halt,watch)
+    let count = if outcome is .Ready {
+        qualification(t,phase,mut progress,deadline,halt,watch) catch {
+            stage => {
+                std.sys.Stdio.eprintln("PostgreSQL alarm comparison failed at ${std.text.show(phase)} ${std.text.show(stage)}.")
+                0u64
+            }
+        }
+    } else {
+        if outcome is .Failed {
+            std.sys.Stdio.eprintln("The private PostgreSQL server did not become ready.")
+        }
+        0u64
+    }
+    let interrupted = outcome is .Interrupted || trial_stopped(deadline,halt,watch)
+    let stopped = stop(move server)
+    if interrupted {
+        std.sys.Stdio.eprintln("The private PostgreSQL trial was interrupted.")
+        return .None
+    }
+    if !stopped { return .None }
+    .Some(count)
+}
+
+// Check both markers before restarting or removing files, even on setup errors.
+priv fn after_shutdown(t: Cluster,result: Option<u64>) -> Option<u64> needs { std.sys.Fs } {
+    if (std.sys.Fs.exists("${t.root}/data/postmaster.pid") ?? true) ||
+        (std.sys.Fs.exists("${t.root}/.s.PGSQL.$PORT") ?? true) { return .None }
+    result
+}
+
+priv fn reserve(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path),.CreateNew,0o600) ?? return .None
+    defer std.sys.Fs.close_quiet(move fd)
+    .Some(std.sys.Fs.stat_fd(fd) ?? return .None)
+}
+
+priv fn same_file(original: std.sys.Stat,current: std.sys.Stat) -> bool {
+    original.file_id().is_some() && original.file_id() == current.file_id()
+}
+
+priv fn valid_archive(original: std.sys.Stat,current: std.sys.Stat) -> bool {
+    current.kind == .File && current.mode & 0o777 == 0o600 && current.nlink == 1 && current.len > 0 &&
+        same_file(original,current)
+}
+
+priv fn exercise(t: Trial,mut progress: Progress,deadline: u64,stop: std.sync.Atomic<u64>,
+    watch: Option<std.sys.SignalWatcher>) -> Option<u64>
+    needs { std.sys.Stdio, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Signals } {
+    let original = reserve(archive(t)) ?? {
+        std.sys.Stdio.eprintln("Cannot reserve a private archive.")
+        return .Some(0)
+    }
+    for phase in Phase.values() {
+        if trial_stopped(deadline,stop,watch) { return .None }
+        let c = cluster(t,phase)
+        if phase == .Restored && !((try std.sys.Fs.stat(archive(t))) is .Ok(current) && valid_archive(original,current)) {
+            std.sys.Stdio.eprintln("Cannot verify the private archive.")
+            return .Some(0)
+        }
+        if phase != .Reopen && !initialize(c,t.user,deadline,stop,watch) {
+            if trial_stopped(deadline,stop,watch) { return .None }
+            std.sys.Stdio.eprintln("Cannot initialize the private PostgreSQL cluster.")
+            return after_shutdown(c,.Some(0))
+        }
+        if trial_stopped(deadline,stop,watch) { return .None }
+        let passed = after_shutdown(c,run_phase(t,phase,mut progress,deadline,stop,watch)) ?? return .None
+        if passed == 0 { return .Some(0) }
+    }
+    if trial_stopped(deadline,stop,watch) { return .None }
+    if progress.baseline is .Some(observed) { return .Some(observed.tests) }
+    .Some(0)
+}
+
+priv fn workspace(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let info = std.sys.Fs.stat(path) ?? return .None
+    if info.kind != .Dir || info.mode & 0o777 != 0o700 || info.file_id().is_none() { return .None }
+    .Some(info)
+}
+
+priv fn announce(label: str,path: str) -> Option<std.sys.Stat> needs { std.sys.Fs,std.sys.Stdio } {
+    let info = workspace(path) ?? return .None
+    std.sys.Stdio.eprintln("PostgreSQL comparison $label $path (device ${info.dev}, inode ${info.inode})")
+    .Some(info)
+}
+
+priv fn removable(path: str,original: Option<std.sys.Stat>,result: Option<u64>) -> bool needs { std.sys.Fs } {
+    result.is_some() && original is .Some(before) && workspace(path) is .Some(now) && same_file(before,now)
+}
+
+priv fn finish(move dir: std.r#test.TempDir,original: Option<std.sys.Stat>,result: Option<u64>) -> bool
+    needs { std.sys.Fs,std.sys.Stdio } {
+    let path = dir.path()
+    if removable(path,original,result) {
+        dir.close() catch {
+            _ => {
+                std.sys.Stdio.eprintln("Cannot remove the private PostgreSQL directory at $path.")
+                return false
+            }
+        }
+        return true
+    }
+    let retained = dir.keep()
+    std.sys.Stdio.eprintln("Cannot confirm shutdown or directory identity. Kept the private files at $retained.")
+    false
+}
+
+// Preserve both private directories together when either shutdown or identity
+// is uncertain. An unclean interruption must not remove one side while the
+// other may still contain a live cluster or unverified archive.
+priv fn finish_pair(move source: std.r#test.TempDir,source_id: Option<std.sys.Stat>,
+    move target: std.r#test.TempDir,target_id: Option<std.sys.Stat>,result: Option<u64>) -> bool
+    needs { std.sys.Fs,std.sys.Stdio } {
+    if !removable(source.path(),source_id,result) || !removable(target.path(),target_id,result) {
+        let source_path = source.keep()
+        let target_path = target.keep()
+        std.sys.Stdio.eprintln("Cannot confirm shutdown or directory identity. Kept the private files at $source_path and $target_path.")
+        return false
+    }
+    let source_closed = finish(move source,source_id,result)
+    if !source_closed {
+        let target_path = target.keep()
+        std.sys.Stdio.eprintln("Cannot remove the private PostgreSQL directory. Kept the private files at $target_path.")
+        return false
+    }
+    finish(move target,target_id,result)
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    // std.os.args() excludes argv[0]; this executable takes its two or three
+    // positional arguments directly. Never insert a "--" separator.
+    let deadline = fresh_deadline()
+    let args = std.os.args()
+    let host = HostEvidence { os:std.os.target(), arch:std.os.host_arch_raw(), uid:std.os.current_euid() }
+    if !valid_host(host.os,host.arch,host.uid) {
+        std.sys.Stdio.eprintln("Run this qualification as an unprivileged Linux x86-64 user.")
+        return 2
+    }
+    if (args.len() != 2 && args.len() != 3) || !std.path.is_abs(args[0]) || !valid_user(args[1]) ||
+        (args.len() == 3 && !std.path.is_abs(args[2])) || !(std.sys.Fs.exists(LIVE) ?? false) ||
+        !(std.sys.Fs.exists(TEMPORARY) ?? false) || !(std.sys.Fs.exists(ROLLBACK) ?? false) ||
+        !(std.sys.Fs.exists(QUALIFICATION) ?? false) {
+        std.sys.Stdio.eprintln("Build in .agents/skills with blood pkg fetch and blood build pgcheck.main --dev -o bin/pgcheck, then from the checkout root run .agents/skills/bin/pgcheck ABSOLUTE_POSTGRES_BIN OS_USERNAME [ABSOLUTE_TARGET_BIN] under a clean environment.")
+        return 2
+    }
+    let watch = open_watch()
+    if watch is .None {
+        close_watch(move watch)
+        std.sys.Stdio.eprintln("Cannot watch cancellation signals.")
+        return 2
+    }
+    defer { close_watch(move watch) }
+    let halt = std.sync.Atomic.new(0u64)
+    defer { let _ = std.sync.Atomic.into_inner(move halt) }
+    let bin = std.sys.Fs.resolve(args[0]) ?? return 2
+    let measure = requested_measurement() ?? {
+        std.sys.Stdio.eprintln("Set OPENMSP_TEST_MEASURE to 1 or leave it unset.")
+        return 2
+    }
+    let target = if args.len() == 3 { std.sys.Fs.resolve(args[2]) ?? return 2 } else { bin.clone() }
+    let compiler = std.sys.which("blood",.BinaryOnly) ?? return 2
+    let schema = std.sys.Fs.resolve(SCHEMA) ?? return 2
+    if trial_stopped(deadline,halt,watch) { return 1 }
+    let source_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
+        std.sys.Stdio.eprintln("Cannot create a private PostgreSQL directory.")
+        return 1
+    }
+    let source_id = announce("source",source_dir.path())
+    let target_dir = std.r#test.TempDir.new_in("/tmp","openmsp-pg") ?? {
+        std.sys.Stdio.eprintln("Cannot create a private restore directory.")
+        let kept = if trial_stopped(deadline,halt,watch) { Option<u64>.None } else { Option<u64>.Some(0) }
+        let _ = finish(move source_dir,source_id,kept)
+        return 1
+    }
+    let target_id = announce("target",target_dir.path())
+    let t = Trial {
+        source:Cluster {root:source_dir.path(),bin,lib:""}
+        target:Cluster {root:target_dir.path(),bin:target,lib:""}
+        user:args[1].clone(),compiler,schema,measure
+    }
+    let progress = Progress {}
+    let result = if source_id.is_some() && target_id.is_some() {
+        if preflight(mut t,host,deadline,halt,watch) {
+            exercise(t,mut progress,deadline,halt,watch)
+        } else if trial_stopped(deadline,halt,watch) {
+            Option<u64>.None
+        } else {
+            std.sys.Stdio.eprintln("Check private directories, OS username, a clean environment without ambient PG*, OPENMSP_* (except OPENMSP_TEST_MEASURE=1), LD_*, DYLD_* or LIBRARY_PATH, and validated PostgreSQL 17.12 or 18.7 prefixes. Transfers from 18 to 17 are unsupported.")
+            Option<u64>.Some(0)
+        }
+    } else {
+        std.sys.Stdio.eprintln("Check private directories, OS username, a clean environment without ambient PG*, OPENMSP_* (except OPENMSP_TEST_MEASURE=1), LD_*, DYLD_* or LIBRARY_PATH, and validated PostgreSQL 17.12 or 18.7 prefixes. Transfers from 18 to 17 are unsupported.")
+        Option<u64>.Some(0)
+    }
+    let final_result = if result.is_some() && trial_stopped(deadline,halt,watch) {
+        Option<u64>.None
+    } else {
+        result
+    }
+    if !finish_pair(move source_dir,source_id,move target_dir,target_id,final_result) { return 1 }
+    let count = final_result ?? return 1
+    if count == 0 { return 1 }
+    if t.measure {
+        if trial_stopped(deadline,halt,watch) { return 1 }
+        if progress.report.is_empty() { return 1 }
+        std.sys.Stdio.write_out("${progress.report}\n") ?? return 1
+    }
+    // Terminal publication boundary: each output write is preceded by a
+    // cancellation/expiry check. The success marker below is the publication
+    // point. An interruption observed before this check never succeeds; a signal
+    // delivered after this last pre-write check is outside the no-marker
+    // guarantee because the write is already committed and cannot be retracted.
+    if trial_stopped(deadline,halt,watch) { return 1 }
+    std.sys.Stdio.eprintln("PostgreSQL alarm comparison passed. Fresh, reopened and restored native runs each executed=$count passed=$count failed=0 skipped=0 refused=0 cached=0")
+    0
+}

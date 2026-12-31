@@ -13,6 +13,7 @@ pub struct Toolchain {
 priv const VERSION_17: str = "17.12"
 priv const VERSION_18: str = "18.7"
 pub const CHILD_TIMEOUT_NS: u64 = 120_000_000_000
+priv const PROBE_POLL_NS: u64 = 20_000_000u64
 
 /// Maps an observed child wait result to the command decision: a completed exit is ready to
 /// close, while `None` (deadline or cancelled task scope) maps to the typed `Process` refusal.
@@ -206,6 +207,31 @@ priv fn is_inside(root: str, path: str) -> bool {
     path.starts_with("$root/")
 }
 
+priv fn probe_budget_remaining(remaining: || -> Option<u64>) -> Option<u64> {
+    match remaining() {
+        .Some(value) if value > 0u64 => {
+            if value < CHILD_TIMEOUT_NS { .Some(value) } else { .Some(CHILD_TIMEOUT_NS) }
+        },
+        _ => .None,
+    }
+}
+
+priv fn probe_budget_active(remaining: || -> Option<u64>) -> bool {
+    match probe_budget_remaining(remaining) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn probe_poll_left(deadline: u64, remaining: || -> Option<u64>) -> Option<u64> {
+    let allowed = match probe_budget_remaining(remaining) {
+        .Some(value) => value,
+        .None => return .None,
+    }
+    let local = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    if local == 0u64 { .None } else if local < allowed { .Some(local) } else { .Some(allowed) }
+}
+
 /// Validator children never read stdin. Null gives every child EOF instead of a live parent pipe;
 /// stdout and stderr remain separately captured and the child keeps its own process group.
 priv fn probe_spawn_options() -> std.sys.SpawnOptions {
@@ -216,6 +242,25 @@ priv fn probe_spawn_options() -> std.sys.SpawnOptions {
         own_group: true,
         reset_sigpipe: true,
     }
+}
+
+priv fn execute_command_budget(cmd: std.sys.Command, budget_ns: u64) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    let gate = std.sync.Atomic.new(0u64)
+    execute_command_budget_observed(cmd,budget_ns,ProbeObserver {},gate)
+}
+
+/// Runs one validator probe under the active Process layer. `remaining` returns the current trial
+/// budget in nanoseconds, or `None` when the caller has observed cancellation/expiry. The native
+/// branch polls it while waiting and while draining inherited pipes; the fallback branch checks it
+/// before and after `run_status`. Every terminal path after spawn aborts through the single
+/// deferred child handle.
+pub fn probe_command_bounded(cmd: std.sys.Command, remaining: || -> Option<u64>) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    let budget = match probe_budget_remaining(remaining) {
+        .Some(value) => value,
+        .None => return .Err(.Process),
+    }
+    let gate = std.sync.Atomic.new(0u64)
+    execute_command_budget_with(cmd,budget,ProbeObserver {},gate,remaining)
 }
 
 /// Runs the native bounded probe. The launch gate observes `BeforeSpawn` and checks cancellation,
@@ -231,11 +276,15 @@ priv fn probe_capture_native(
     budget_ns: u64,
     observer: ProbeObserver,
     gate: std.sync.Atomic<u64>,
+    remaining: || -> Option<u64>,
 ) -> Result<ProbeCapture, Refusal> needs { std.sys.Process } {
     let started = std.perf.now_ns()
     let deadline = started.saturating_add(budget_ns)
     let spawn_fault = probe_observe(observer,.BeforeSpawn,gate)
-    let spawn_left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    let spawn_left = match probe_poll_left(deadline,remaining) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
     if !probe_launch_ok(std.tasks.scope_cancelled(),spawn_left,spawn_fault) {
         return .Err(.Process)
     }
@@ -245,17 +294,33 @@ priv fn probe_capture_native(
     }
     defer std.sys.IoChild.abort(move child)
     let wait_fault = probe_observe(observer,.BeforeWait,gate)
-    let wait_left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    let wait_left = match probe_poll_left(deadline,remaining) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
     if !probe_launch_ok(std.tasks.scope_cancelled(),wait_left,wait_fault) {
         return .Err(.Process)
     }
-    let waited: Option<std.sys.Exit> = match try std.sys.IoChild.wait_within(mut child, wait_left) {
-        .Ok(value) => value,
-        .Err(_) => return .Err(.Process),
+    let exit: std.sys.Exit = .Unknown
+    loop {
+        if std.tasks.scope_cancelled() { return .Err(.Process) }
+        let left = match probe_poll_left(deadline,remaining) {
+            .Some(value) => value,
+            .None => return .Err(.Process),
+        }
+        let slice = if left < PROBE_POLL_NS { left } else { PROBE_POLL_NS }
+        let waited: Option<std.sys.Exit> = match try std.sys.IoChild.wait_within(mut child,slice) {
+            .Ok(value) => value,
+            .Err(_) => return .Err(.Process),
+        }
+        if waited is .Some(value) {
+            exit = value
+            break
+        }
     }
     let after_wait = probe_observe(observer,.AfterWait,gate)
     if probe_fault_aborts(after_wait) { return .Err(.Process) }
-    let exit = match child_wait_result(waited) {
+    let exit = match child_wait_result(.Some(exit)) {
         .Ok(value) => value,
         .Err(error) => return .Err(error),
     }
@@ -263,39 +328,52 @@ priv fn probe_capture_native(
     let stderr = std.bytes.Bytes.new()
     let drain = ProbeLoopState { stdout_open: true, stderr_open: true }
     loop {
-        let left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+        if std.tasks.scope_cancelled() { return .Err(.Process) }
+        let left = match probe_poll_left(deadline,remaining) {
+            .Some(value) => value,
+            .None => return .Err(.Process),
+        }
         let before_drain = probe_observe(observer,.BeforeDrain,gate)
-        if left == 0u64 || std.tasks.scope_cancelled() || probe_fault_aborts(before_drain) {
+        if left == 0u64 || probe_fault_aborts(before_drain) {
             return .Err(.Process)
         }
         let read_fault = probe_observe(observer,.BeforeRead,gate)
         if probe_fault_aborts(read_fault) { return .Err(.Process) }
+        if !drain.stdout_open && !drain.stderr_open { break }
+        let slice = if left < PROBE_POLL_NS { left } else { PROBE_POLL_NS }
         let read = if drain.stdout_open {
-            match try std.sys.IoChild.read_stdout_within(mut child,mut stdout,left) {
+            match try std.sys.IoChild.read_stdout_within(mut child,mut stdout,slice) {
                 .Ok(0u64) => ProbeStreamRead.Eof
                 .Ok(_) => ProbeStreamRead.Data
-                .Err(_) => ProbeStreamRead.Failed
+                .Err(error) => if error.kind is std.sys.IoKind.TimedOut { continue } else { ProbeStreamRead.Failed },
             }
         } else if drain.stderr_open {
-            match try std.sys.IoChild.read_stderr_within(mut child,mut stderr,left) {
+            match try std.sys.IoChild.read_stderr_within(mut child,mut stderr,slice) {
                 .Ok(0u64) => ProbeStreamRead.Eof
                 .Ok(_) => ProbeStreamRead.Data
-                .Err(_) => ProbeStreamRead.Failed
+                .Err(error) => if error.kind is std.sys.IoKind.TimedOut { continue } else { ProbeStreamRead.Failed },
             }
         } else {
             break
         }
-        let left_after = std.u64.saturating_sub(deadline,std.perf.now_ns())
-        match probe_drain_step(drain,read,stdout.len(),stderr.len(),std.tasks.scope_cancelled(),left_after) {
+        let left_after = match probe_poll_left(deadline,remaining) {
+            .Some(value) => value,
+            .None => 0u64,
+        }
+        let cancelled = std.tasks.scope_cancelled() || !probe_budget_active(remaining)
+        match probe_drain_step(drain,read,stdout.len(),stderr.len(),cancelled,left_after) {
             .Abort => return .Err(.Process),
             .Complete => break,
             .ReadStdout(next) => { drain = next },
             .ReadStderr(next) => { drain = next },
         }
     }
-    let left = std.u64.saturating_sub(deadline,std.perf.now_ns())
+    let left = match probe_poll_left(deadline,remaining) {
+        .Some(value) => value,
+        .None => 0u64,
+    }
     let finish_fault = probe_observe(observer,.BeforeFinish,gate)
-    let finish_cancelled = std.tasks.scope_cancelled() ||
+    let finish_cancelled = std.tasks.scope_cancelled() || !probe_budget_active(remaining) ||
         (probe_fault_aborts(finish_fault) && !(finish_fault is .Expire))
     let finish_left = if finish_fault is .Expire { 0u64 } else { left }
     if !probe_finish_ok(finish_cancelled,finish_left,stdout.len(),stderr.len()) {
@@ -309,16 +387,18 @@ priv fn probe_capture_native(
     .Ok(ProbeCapture { status:exit, stdout, stderr, elapsed_ms })
 }
 
-priv fn execute_command_budget_observed(
+priv fn execute_command_budget_with(
     cmd: std.sys.Command,
     budget_ns: u64,
     observer: ProbeObserver,
     gate: std.sync.Atomic<u64>,
+    remaining: || -> Option<u64>,
 ) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    let capped = if budget_ns > CHILD_TIMEOUT_NS { CHILD_TIMEOUT_NS } else { budget_ns }
     let cmd = cmd.clone()
-    cmd.timeout_ns = budget_ns
+    cmd.timeout_ns = capped
     if std.sys.allows_native_spawn() {
-        let capture = match probe_capture_native(cmd,budget_ns,observer,gate) {
+        let capture = match probe_capture_native(cmd,capped,observer,gate,remaining) {
             .Ok(value) => value,
             .Err(error) => return .Err(error),
         }
@@ -331,28 +411,37 @@ priv fn execute_command_budget_observed(
             elapsed_ms,
         })
     } else {
-        match try std.sys.Process.run_status(cmd) {
+        if std.tasks.scope_cancelled() { return .Err(.Process) }
+        if !probe_budget_active(remaining) { return .Err(.Process) }
+        let result: Result<std.sys.Output,std.sys.IoError> = try std.sys.Process.run_status(cmd)
+        if std.tasks.scope_cancelled() { return .Err(.Process) }
+        if !probe_budget_active(remaining) { return .Err(.Process) }
+        match result {
             .Ok(value) => command_output_result(move value),
             .Err(_) => .Err(.Process),
         }
     }
 }
 
-priv fn execute_command_budget(cmd: std.sys.Command, budget_ns: u64) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
-    let gate = std.sync.Atomic.new(0u64)
-    execute_command_budget_observed(cmd,budget_ns,ProbeObserver {}, gate)
+priv fn execute_command_budget_observed(
+    cmd: std.sys.Command,
+    budget_ns: u64,
+    observer: ProbeObserver,
+    gate: std.sync.Atomic<u64>,
+) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+    execute_command_budget_with(cmd,budget_ns,observer,gate,|| -> Option<u64> { .Some(budget_ns) })
 }
 
 priv fn execute_command(cmd: std.sys.Command) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
     execute_command_budget(cmd,CHILD_TIMEOUT_NS)
 }
 
-priv fn run_command(program: str, args: Vec<str>, env: Vec<str>) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
+priv fn run_command(program: str, args: Vec<str>, env: Vec<str>, remaining: || -> Option<u64>) -> Result<std.sys.Output, Refusal> needs { std.sys.Process } {
     let cmd = std.sys.command(program)
     cmd.args = args.clone()
     cmd.timeout_ns = CHILD_TIMEOUT_NS
     cmd.env = .Some(env.clone())
-    let output = match execute_command(cmd) {
+    let output = match probe_command_bounded(cmd,remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -371,17 +460,17 @@ priv fn single_line(stdout: str) -> Result<str, Refusal> {
     .Ok(line)
 }
 
-priv fn run_line(program: str, args: Vec<str>, env: Vec<str>) -> Result<str, Refusal> needs { std.sys.Process } {
-    let output = match run_command(program,args,env) {
+priv fn run_line(program: str, args: Vec<str>, env: Vec<str>, remaining: || -> Option<u64>) -> Result<str, Refusal> needs { std.sys.Process } {
+    let output = match run_command(program,args,env,remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
     single_line(output.stdout)
 }
 
-priv fn config_line(program: str, option: str, env: Vec<str>) -> Result<str, Refusal> needs { std.sys.Process } {
+priv fn config_line(program: str, option: str, env: Vec<str>, remaining: || -> Option<u64>) -> Result<str, Refusal> needs { std.sys.Process } {
     let args: Vec<str> = [option.clone()]
-    run_line(program,args,env)
+    run_line(program,args,env,remaining)
 }
 
 priv fn base_env() -> Vec<str> {
@@ -394,9 +483,9 @@ priv struct AccessEvidence {
     priv mode: u16
 }
 
-priv fn stat_evidence(path: str) -> Option<AccessEvidence> needs { std.sys.Process } {
+priv fn stat_evidence(path: str, remaining: || -> Option<u64>) -> Option<AccessEvidence> needs { std.sys.Process } {
     let args: Vec<str> = ["-c","%u:%f","--",path.clone()]
-    let output = match run_command("/usr/bin/stat",args,base_env()) {
+    let output = match run_command("/usr/bin/stat",args,base_env(),remaining) {
         .Ok(value) => value
         .Err(_) => return .None
     }
@@ -419,8 +508,9 @@ priv fn kind_from_mode(mode: u16) -> std.sys.FileKind {
     else { .Other }
 }
 
-priv fn secure_entry(uid: u32, path: str, expected: std.sys.FileKind, allow_symlink: bool) -> bool needs { std.sys.Process } {
-    let evidence = stat_evidence(path) ?? return false
+priv fn secure_entry(uid: u32, path: str, expected: std.sys.FileKind, allow_symlink: bool,
+    remaining: || -> Option<u64>) -> bool needs { std.sys.Process } {
+    let evidence = stat_evidence(path,remaining) ?? return false
     if evidence.uid != uid { return false }
     let kind = kind_from_mode(evidence.mode)
     if kind == .Symlink { return allow_symlink }
@@ -429,7 +519,8 @@ priv fn secure_entry(uid: u32, path: str, expected: std.sys.FileKind, allow_syml
 }
 
 priv fn secure_path(prefix: str, uid: u32, path: str, expected: std.sys.FileKind,
-    allow_leaf_link: bool, allow_component_link: bool) -> bool needs { std.sys.Process } {
+    allow_leaf_link: bool, allow_component_link: bool,
+    remaining: || -> Option<u64>) -> bool needs { std.sys.Process } {
     if !path.starts_with("$prefix/") || std.path.normalize_in(.Posix,path) != path { return false }
     let rest = path[prefix.len()+1..].clone()
     let parts = rest.split("/")
@@ -442,21 +533,22 @@ priv fn secure_path(prefix: str, uid: u32, path: str, expected: std.sys.FileKind
         current.push(part)
         let last = i + 1 == parts.len()
         if last {
-            if !secure_entry(uid,current,expected,allow_leaf_link) { return false }
+            if !secure_entry(uid,current,expected,allow_leaf_link,remaining) { return false }
         } else {
-            if !secure_entry(uid,current,.Dir,allow_component_link) { return false }
+            if !secure_entry(uid,current,.Dir,allow_component_link,remaining) { return false }
         }
     }
     true
 }
 
-priv fn secure_contained_file(prefix: str, uid: u32, root: str, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+priv fn secure_contained_file(prefix: str, uid: u32, root: str, path: str,
+    remaining: || -> Option<u64>) -> bool needs { std.sys.Fs, std.sys.Process } {
     let resolved = std.sys.Fs.resolve(path) ?? return false
     if !is_inside(root,resolved) || !is_inside(prefix,resolved) { return false }
     let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return false
     if info.kind != .File || info.len == 0 { return false }
-    secure_path(prefix,uid,path,.File,true,true) &&
-        secure_path(prefix,uid,resolved,.File,false,false)
+    secure_path(prefix,uid,path,.File,true,true,remaining) &&
+        secure_path(prefix,uid,resolved,.File,false,false,remaining)
 }
 
 @derive(Copy)
@@ -473,7 +565,24 @@ pub fn verify_toolchain_on(
     uid: Option<u32>,
     expected_version: str = ""
 ) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    verify_toolchain_claim(prefix,user,os,arch,.Claim(uid),expected_version)
+    verify_toolchain_claim(prefix,user,os,arch,.Claim(uid),expected_version,|| -> Option<u64> { .Some(CHILD_TIMEOUT_NS) })
+}
+
+/// Shared validator entry for a caller that owns a trial deadline and signal watcher. `remaining`
+/// returns the trial budget left in nanoseconds, or `None` when cancellation or expiry is already
+/// observed. It is polled before each probe, while waiting and draining inherited pipes, and after
+/// each probe; the active Process layer remains the caller's SystemProcess, so no sealed token is
+/// forwarded through a wrapper.
+pub fn verify_toolchain_bounded(
+    prefix: str,
+    user: str,
+    os: std.os.Os,
+    arch: Option<std.os.CpuArch>,
+    uid: Option<u32>,
+    expected_version: str,
+    remaining: || -> Option<u64>
+) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    verify_toolchain_claim(prefix,user,os,arch,.Claim(uid),expected_version,remaining)
 }
 
 priv fn verify_toolchain_for(
@@ -485,7 +594,7 @@ priv fn verify_toolchain_for(
     expected_version: str
 ) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     match claim {
-        .Process => verify_toolchain_claim(prefix,user,os,arch,.Process,expected_version)
+        .Process => verify_toolchain_claim(prefix,user,os,arch,.Process,expected_version,|| -> Option<u64> { .Some(CHILD_TIMEOUT_NS) })
         .Claim(uid) => verify_toolchain_on(prefix,user,os,arch,uid,expected_version)
     }
 }
@@ -496,7 +605,8 @@ priv fn verify_toolchain_claim(
     os: std.os.Os,
     arch: Option<std.os.CpuArch>,
     claim: IdentityClaim,
-    expected_version: str
+    expected_version: str,
+    remaining: || -> Option<u64>
 ) -> Result<Toolchain, Refusal> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     if os != .Linux { return .Err(.Host) }
     if !(arch is .Some(.X86_64)) { return .Err(.Arch) }
@@ -515,17 +625,17 @@ priv fn verify_toolchain_claim(
     if expected_version != "" && !valid_version(expected_version) { return .Err(.Version) }
     if !environment_clean() { return .Err(.Environment) }
     let base = base_env()
-    let effective_text = match run_line("/usr/bin/id",["-u"],base.clone()) {
+    let effective_text = match run_line("/usr/bin/id",["-u"],base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
     let effective = decimal_uid(effective_text) ?? return .Err(.Process)
-    let real_text = match run_line("/usr/bin/id",["-ru"],base.clone()) {
+    let real_text = match run_line("/usr/bin/id",["-ru"],base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
     let real = decimal_uid(real_text) ?? return .Err(.Process)
-    let account = match run_line("/usr/bin/id",["-un"],base.clone()) {
+    let account = match run_line("/usr/bin/id",["-un"],base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -538,7 +648,7 @@ priv fn verify_toolchain_claim(
     let resolved_prefix = std.sys.Fs.resolve(prefix) ?? return .Err(.Prefix)
     if resolved_prefix != prefix { return .Err(.Prefix) }
     let prefix_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prefix)) ?? return .Err(.Prefix)
-    if prefix_info.kind != .Dir || !secure_entry(id,prefix,.Dir,false) { return .Err(.Prefix) }
+    if prefix_info.kind != .Dir || !secure_entry(id,prefix,.Dir,false,remaining) { return .Err(.Prefix) }
 
     let initial_bindir = "$prefix/bin"
     if !sealed_child(prefix,initial_bindir) { return .Err(.Layout) }
@@ -546,17 +656,17 @@ priv fn verify_toolchain_claim(
     if !is_inside(resolved_prefix,resolved_initial_bindir) { return .Err(.Layout) }
     let initial_bindir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(initial_bindir)) ?? return .Err(.Layout)
     if initial_bindir_info.kind != .Dir ||
-        !secure_path(prefix,id,initial_bindir,.Dir,true,true) ||
-        !secure_path(prefix,id,resolved_initial_bindir,.Dir,false,false) {
+        !secure_path(prefix,id,initial_bindir,.Dir,true,true,remaining) ||
+        !secure_path(prefix,id,resolved_initial_bindir,.Dir,false,false,remaining) {
         return .Err(.Layout)
     }
     let pg_config = "$prefix/bin/pg_config"
     if !sealed_child(prefix,pg_config) ||
-        !secure_contained_file(prefix,id,resolved_initial_bindir,pg_config) {
+        !secure_contained_file(prefix,id,resolved_initial_bindir,pg_config,remaining) {
         return .Err(.Layout)
     }
 
-    let config_version = match config_line(pg_config,"--version",base.clone()) {
+    let config_version = match config_line(pg_config,"--version",base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -570,7 +680,7 @@ priv fn verify_toolchain_claim(
     if expected_version != "" && expected_version != qualified { return .Err(.Version) }
     let expected = if expected_version == "" { qualified.clone() } else { expected_version.clone() }
 
-    let bindir = match config_line(pg_config,"--bindir",base.clone()) {
+    let bindir = match config_line(pg_config,"--bindir",base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -582,7 +692,7 @@ priv fn verify_toolchain_claim(
     let bindir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_bindir)) ?? return .Err(.Layout)
     if bindir_info.kind != .Dir { return .Err(.Layout) }
 
-    let libdir = match config_line(pg_config,"--libdir",base.clone()) {
+    let libdir = match config_line(pg_config,"--libdir",base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -591,12 +701,12 @@ priv fn verify_toolchain_claim(
     if !is_inside(resolved_prefix,resolved_libdir) { return .Err(.Layout) }
     let libdir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_libdir)) ?? return .Err(.Layout)
     if libdir_info.kind != .Dir ||
-        !secure_path(prefix,id,libdir,.Dir,true,true) ||
-        !secure_path(prefix,id,resolved_libdir,.Dir,false,false) {
+        !secure_path(prefix,id,libdir,.Dir,true,true,remaining) ||
+        !secure_path(prefix,id,resolved_libdir,.Dir,false,false,remaining) {
         return .Err(.Layout)
     }
 
-    let sharedir = match config_line(pg_config,"--sharedir",base.clone()) {
+    let sharedir = match config_line(pg_config,"--sharedir",base.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -605,8 +715,8 @@ priv fn verify_toolchain_claim(
     if !is_inside(resolved_prefix,resolved_sharedir) { return .Err(.Layout) }
     let sharedir_info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(resolved_sharedir)) ?? return .Err(.Layout)
     if sharedir_info.kind != .Dir ||
-        !secure_path(prefix,id,sharedir,.Dir,true,true) ||
-        !secure_path(prefix,id,resolved_sharedir,.Dir,false,false) {
+        !secure_path(prefix,id,sharedir,.Dir,true,true,remaining) ||
+        !secure_path(prefix,id,resolved_sharedir,.Dir,false,false,remaining) {
         return .Err(.Layout)
     }
 
@@ -627,30 +737,30 @@ priv fn verify_toolchain_claim(
             return .Err(.Library)
         }
     }
-    if !secure_path(prefix,id,libpq_so,.File,true,true) ||
-        !secure_path(prefix,id,libpq_so5,.File,true,true) ||
-        !secure_path(prefix,id,resolved_libpq,.File,false,false) {
+    if !secure_path(prefix,id,libpq_so,.File,true,true,remaining) ||
+        !secure_path(prefix,id,libpq_so5,.File,true,true,remaining) ||
+        !secure_path(prefix,id,resolved_libpq,.File,false,false,remaining) {
         return .Err(.Library)
     }
 
     for tool in ["postgres","initdb","psql","pg_dump","pg_restore"] {
         let path = "$prefix/bin/$tool"
         if !sealed_child(prefix,path) ||
-            !secure_contained_file(prefix,id,resolved_bindir,path) {
+            !secure_contained_file(prefix,id,resolved_bindir,path,remaining) {
             return .Err(.Layout)
         }
     }
     let tool_env = base.clone()
     tool_env.push("LD_LIBRARY_PATH=$libdir")
     for tool in ["postgres","initdb","psql","pg_dump","pg_restore"] {
-        let version = match run_line("$prefix/bin/$tool",["--version"],tool_env) {
+        let version = match run_line("$prefix/bin/$tool",["--version"],tool_env,remaining) {
             .Ok(value) => value
             .Err(error) => return .Err(error)
         }
         if version != "$tool (PostgreSQL) $expected" { return .Err(.Version) }
     }
 
-    let linkage = match run_command("/usr/bin/ldd",["$prefix/bin/psql"],tool_env.clone()) {
+    let linkage = match run_command("/usr/bin/ldd",["$prefix/bin/psql"],tool_env.clone(),remaining) {
         .Ok(value) => value
         .Err(error) => return .Err(error)
     }
@@ -682,8 +792,8 @@ priv fn verify_toolchain_claim(
             !is_inside(resolved_libdir,resolved_target) || !is_inside(resolved_prefix,resolved_target) {
             return .Err(.Library)
         }
-        if !secure_path(prefix,id,target,.File,true,true) ||
-            !secure_path(prefix,id,resolved_target,.File,false,false) {
+        if !secure_path(prefix,id,target,.File,true,true,remaining) ||
+            !secure_path(prefix,id,resolved_target,.File,false,false,remaining) {
             return .Err(.Library)
         }
     }
@@ -705,7 +815,7 @@ priv fn refusal_name(refusal: Refusal) -> str {
     }
 }
 
-priv fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
+pub fn cli() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Process } {
     let args = std.os.args()
     if args.len() != 3 {
         std.sys.Stdio.eprintln("Supply an absolute PostgreSQL prefix, the unprivileged OS account and the expected version 17.12 or 18.7.")
