@@ -31,6 +31,8 @@ The [deadline and correlation models](../../tests/state/page_deadline_correlatio
 
 ## Schedule support and maintenance
 
+The [precision model](../../tests/state/scheduling_precision.blood) checks offsets, fractional instants, skipped and repeated local times and reload (six states, six transitions). [Service configuration](../../tests/state/service_configuration.blood) checks edit and removal guards (33 states, 33 transitions). [Timer arithmetic](../../tests/state/sla_arithmetic.blood) covers the target range and checked calculations (25 states, 625 transitions). [Clock history](../../tests/state/clock_history.blood) checks completion around each threshold with and without an intervening poll (72 states, 72 transitions). Time and queues are controlled; live delivery and concurrent transactions are outside these models.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Maintenance review and effects](../../tests/state/maintenance/) | [Models](../maintenance.md#verification) cover actor, revision, overlap, alias and time changes, HTTP confirmation and retry, change policy, service recovery and alarm intake. | Arbitrary overlapping sets and real clock synchronization |

@@ -1,0 +1,263 @@
+namespace openmsp
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ClockHistoryAge { Below75, At75, After75, Below90, At90, After90, Below100, At100, Above100 }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ClockHistoryOrder { NoTick, TickSame, TickLower, TickAfter }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ClockHistoryMetric { Resolution, FirstResponse }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ClockHistoryCase {
+    priv metric: ClockHistoryMetric = .Resolution
+    priv age: ClockHistoryAge = .At75
+    priv order: ClockHistoryOrder = .NoTick
+}
+
+priv fn clock_history_metric_text(metric: ClockHistoryMetric) -> str {
+    match metric {
+        .Resolution => "resolution"
+        .FirstResponse => "first_response"
+    }
+}
+
+priv fn clock_history_seconds(age: ClockHistoryAge) -> u64 {
+    match age {
+        .Below75 => 74
+        .At75 => 75
+        .After75 => 76
+        .Below90 => 89
+        .At90 => 90
+        .After90 => 91
+        .Below100 => 99
+        .At100 => 100
+        .Above100 => 101
+    }
+}
+
+priv fn clock_history_threshold(age: u64) -> str {
+    if age >= 100 { "breached" }
+    else if age >= 90 { "urgent" }
+    else if age >= 75 { "warning" }
+    else { "" }
+}
+
+priv fn clock_history_route(mut t: Tx) -> Doc fails { Fault } {
+    let team = field("slug","history")
+    team.set("display_name","History")
+    let id = commit_test(mut t,.UpsertTeam,team)?.child("team").text("id")
+    let q = parse(r#"{"name":"History route","trigger_on_sla_warning":true,"steps":[{"target_kind":"subject","target_id":"respond"}]}"#)?
+    q.set("team_id",id)
+    commit_test(mut t,.UpsertEscalationPolicy,q)?.child("policy")
+}
+
+priv fn clock_history_incident(mut t: Tx, route: Doc, metric: ClockHistoryMetric) -> Doc fails { Fault } {
+    let p = if metric == .FirstResponse {
+        parse(r#"{"name":"History target","target_rules":[{"response_target_secs":100,"resolution_target_secs":1000}],"page_at":"warning"}"#)?
+    } else {
+        parse(r#"{"name":"History target","target_rules":[{"resolution_target_secs":100}],"page_at":"warning"}"#)?
+    }
+    p.set("escalation_policy_id",route.text("id"))
+    let policy = commit_test(mut t,.UpsertSlaPolicy,p)?.child("sla_policy")
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"History"}"#)?
+    q.set("sla_policy_id",policy.text("id"))
+    commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+}
+
+priv fn clock_history_timer(timers: Vec<ServiceTimer>, metric: ClockHistoryMetric) -> ServiceTimer fails { Fault } {
+    let expected = match metric {
+        .Resolution => ServiceMetric.Resolution
+        .FirstResponse => ServiceMetric.FirstResponse
+    }
+    for timer in timers {
+        if timer.metric_kind == expected { return timer.clone() }
+    }
+    fail missing("clock history timer")
+}
+
+priv fn clock_history_tick(mut t: Tx) -> Doc fails { Fault } {
+    let previous = t.who.role
+    t.who.role = .Worker
+    let result = commit_test(mut t,.Tick,Doc {})?
+    t.who.role = previous
+    result
+}
+
+priv fn clock_history_count(t: Tx, metric: ClockHistoryMetric) -> u64 {
+    let count = 0u64
+    for entry in t.all("timeline") {
+        if entry.text("entry_type") == "sla_threshold" &&
+            entry.child("deadline").text("metric") == clock_history_metric_text(metric) { count += 1 }
+    }
+    count
+}
+
+priv fn clock_history_case(s: ClockHistoryCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let route = clock_history_route(mut t)?
+    let work = clock_history_incident(mut t,route,s.metric)?
+    let start = t.now
+    let age = clock_history_seconds(s.age)
+    let lower = if age > 74 { age-1 } else { 74 }
+    let expected: Vec<str> = []
+    if s.order == .TickLower {
+        let first = clock_history_threshold(lower)
+        if !first.is_empty() { expected.push(first) }
+        t.now = start + lower
+        let _ = clock_history_tick(mut t)?
+    }
+    if s.order == .TickSame {
+        t.now = start + age
+        let _ = clock_history_tick(mut t)?
+    }
+    t.now = start + age
+    let target_state = if s.metric == .FirstResponse { "IN_PROGRESS" } else { "RESOLVED" }
+    let reason = if s.metric == .FirstResponse { "Started" } else { "Done" }
+    let completed = request_move(mut t,"INC-1",target_state,reason)?
+    let timers = completed.read<Vec<ServiceTimer>>("sla_timers")?
+    let timer = clock_history_timer(timers,s.metric)?
+    if timer.accumulated_active_secs != age || timer.warned_75_pct != (age >= 75) ||
+        timer.warned_90_pct != (age >= 90) || timer.breached != (age >= 100) ||
+        timer.completed_at.is_empty() { return false }
+    if s.metric == .FirstResponse {
+        let resolution = clock_history_timer(timers,.Resolution)?
+        if !resolution.completed_at.is_empty() || !resolution.clock_running ||
+            resolution.accumulated_active_secs != age || resolution.breached { return false }
+    }
+    if s.order == .TickAfter {
+        let before_poll = std.json.encode(t.data)
+        if clock_history_tick(mut t)?.num("changes") != 0 ||
+            std.json.encode(t.data) != before_poll { return false }
+    }
+    let final_level = clock_history_threshold(age)
+    if s.order == .TickLower {
+        let first = clock_history_threshold(lower)
+        if first != final_level && !final_level.is_empty() { expected.push(final_level) }
+    } else if !final_level.is_empty() {
+        expected.push(final_level)
+    }
+    let actual: Vec<str> = []
+    for entry in t.all("timeline") {
+        if entry.text("entry_type") == "sla_threshold" &&
+            entry.child("deadline").text("metric") == clock_history_metric_text(s.metric) {
+            actual.push(entry.child("deadline").text("threshold"))
+        }
+    }
+    expected.sort()
+    actual.sort()
+    if actual.len() != expected.len() { return false }
+    for i in 0..expected.len() {
+        if actual[i] != expected[i] { return false }
+    }
+    let pages = if s.order == .TickSame {
+        if age >= 75 { 1u64 } else { 0u64 }
+    } else if s.order == .TickLower {
+        if lower >= 75 { 1u64 } else { 0u64 }
+    } else { 0u64 }
+    let resolved = work_by_ref(t,"INC-1")?
+    let work_id = work.text("id")
+    t.all("page").len() == pages &&
+        work.text("display_key") == "INC-1" &&
+        resolved.text("display_key") == work.text("display_key") &&
+        resolved.text("id") == work_id &&
+        work_id != work.text("display_key")
+}
+
+test "completion before at and after each threshold records one crossing without paging finished work" {
+    for metric in ClockHistoryMetric.values() {
+        for age in ClockHistoryAge.values() {
+            for order in ClockHistoryOrder.values() {
+                assert clock_history_case(ClockHistoryCase { metric, age, order })?;
+            }
+        }
+    }
+}
+
+test "a missed 10:00 poll preserves the same breach evidence as a poll just before completion" {
+    let expected = ""
+    for polled in [true,false] {
+        let t = trial_tx()
+        t.now = field("start","2026-01-02T09:58:20Z").time("start")?
+        let route = clock_history_route(mut t)?
+        let _ = clock_history_incident(mut t,route,.Resolution)?
+        t.now += 101
+        if polled { let _ = clock_history_tick(mut t)? }
+        let _ = request_move(mut t,"INC-1","RESOLVED","Service restored")?
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("reload")
+        assert clock_history_count(t,.Resolution) == 1
+        for row in t.all("timeline") {
+            if row.text("entry_type") != "sla_threshold" { continue }
+            let event = row.child("deadline")
+            assert event.text("threshold") == "breached" && event.num("active_seconds") == 101
+            assert event.num("target_seconds") == 100 && event.text("due") == "2026-01-02T10:00:00Z"
+            assert row.text("visibility") == "TENANT_INTERNAL"
+            if polled { expected = event.ordered() }
+            else { assert event.ordered() == expected }
+        }
+        assert t.all("page").len() == (if polled { 1u64 } else { 0u64 })
+        let before = std.json.encode(t.data)
+        t.now += 1
+        assert clock_history_tick(mut t)?.num("changes") == 0
+        assert std.json.encode(t.data) == before
+    }
+}
+
+test "a completed target keeps its crossing after a later poll and reopen does not duplicate it" {
+    let t = trial_tx()
+    let route = clock_history_route(mut t)?
+    let _ = clock_history_incident(mut t,route,.Resolution)?
+    let start = t.now
+    t.now = start + 75
+    let _ = clock_history_tick(mut t)?
+    let count = clock_history_count(t,.Resolution)
+    assert count == 1 && t.all("page").len() == 1
+    t.now = start + 95
+    let done = request_move(mut t,"INC-1","RESOLVED","Done")?
+    let timer = done.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert timer.breached == false && timer.warned_90_pct && t.all("page").len() == 1
+    assert clock_history_count(t,.Resolution) == 2
+    let before = std.json.encode(t.data)
+    assert clock_history_tick(mut t)?.num("changes") == 0
+    assert std.json.encode(t.data) == before
+    t.now = start + 130
+    let _ = request_move(mut t,"INC-1","OPEN","Reopened")?
+    t.now = start + 135
+    let _ = clock_history_tick(mut t)?
+    let open = work_by_ref(t,"INC-1")?.read<Vec<ServiceTimer>>("sla_timers")?[0]
+    assert open.accumulated_active_secs == 100 && open.breached
+    assert clock_history_count(t,.Resolution) == 3
+}
+
+test "first-response completion keeps resolution active and repeat polls leave history and snapshot unchanged" {
+    let t = trial_tx()
+    let route = clock_history_route(mut t)?
+    let work = clock_history_incident(mut t,route,.FirstResponse)?
+    let start = t.now
+    t.now = start + 75
+    let _ = clock_history_tick(mut t)?
+    assert clock_history_count(t,.FirstResponse) == 1 && clock_history_count(t,.Resolution) == 0
+    assert t.all("page").len() == 1
+    t.now = start + 100
+    let started = request_move(mut t,"INC-1","IN_PROGRESS","Started")?
+    let timers = started.read<Vec<ServiceTimer>>("sla_timers")?
+    let response = clock_history_timer(timers,.FirstResponse)?
+    let resolution = clock_history_timer(timers,.Resolution)?
+    assert response.accumulated_active_secs == 100 && response.breached && response.warned_90_pct
+    assert !response.completed_at.is_empty()
+    assert resolution.completed_at.is_empty() && resolution.clock_running &&
+        resolution.accumulated_active_secs == 100 && !resolution.breached
+    assert clock_history_count(t,.FirstResponse) == 2 && clock_history_count(t,.Resolution) == 0
+    assert t.all("page").len() == 1
+    let before = std.json.encode(t.data)
+    assert clock_history_tick(mut t)?.num("changes") == 0
+    assert std.json.encode(t.data) == before
+    assert clock_history_count(t,.FirstResponse) == 2
+    let saved = work_by_ref(t,"INC-1")?
+    let saved_timers = saved.read<Vec<ServiceTimer>>("sla_timers")?
+    let saved_response = clock_history_timer(saved_timers,.FirstResponse)?
+    assert saved.text("display_key") == work.text("display_key") &&
+        saved_response.completed_at == response.completed_at &&
+        saved_response.accumulated_active_secs == 100
+}

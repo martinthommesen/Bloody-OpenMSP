@@ -1,0 +1,195 @@
+namespace openmsp
+
+priv fn shared_calendar_holidays() -> Vec<str> {
+    let holidays: Vec<str> = []
+    let start: u64 = 946684800
+    for i in 0..4096 {
+        let date = std.time.format_rfc3339(std.time.Timestamp { ns:(start+i*86400).to_i64()*1000000000 })
+        holidays.push(date[0..10].clone())
+    }
+    holidays
+}
+
+priv fn shared_calendar_create(mut t: Tx,label: str,holidays: Vec<str>) -> Doc fails { Fault } {
+    let shift = field("name","Shared $label")
+    shift.set("iana_timezone","UTC")
+    shift.put<Vec<str>>("holiday_iso_dates",holidays)
+    agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar")
+}
+
+priv fn shared_calendar_padded(mut t: Tx,label: str,padding: u64) -> Doc fails { Fault } {
+    let shift = field("name","Padded $label")
+    shift.set("iana_timezone","UTC")
+    shift.set("weekly_windows_json","[${std.text.repeat(" ",padding)}]")
+    agreement_call(mut t,"UpsertBusinessCalendar",shift)?.child("calendar")
+}
+
+priv fn shared_calendar_clause(party: str,site: str,id: str,calendar_id: str,version: u64) -> Doc {
+    let term = repair_term(party,site)
+    term.set("id",id)
+    let clock = field("metric_kind","resolution")
+    clock.number("target_duration_secs",3600)
+    clock.set("calendar_id",calendar_id)
+    clock.number("calendar_version",version)
+    term.put<Vec<Doc>>("clocks",[clock])
+    term
+}
+
+priv fn shared_calendar_offer(code: str,key: str,clauses: Vec<Doc>) -> Doc {
+    let offer = field("code",code)
+    offer.set("name","Operations")
+    offer.set("reason","Signed terms")
+    offer.put<Vec<Doc>>("clauses",clauses)
+    offer.set("idempotency_key",key)
+    offer
+}
+
+test "repeated clause references publish one shared calendar snapshot within the 256 KiB calendar limit" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let calendar = shared_calendar_create(mut t,"shared",shared_calendar_holidays())?
+    let calendar_id = calendar.require("id")?
+    let version = calendar.num("version")
+    let clauses: Vec<Doc> = []
+    for i in 0..6 {
+        clauses.push(shared_calendar_clause(provider,site,"shared-$i",calendar_id,version))
+    }
+    let offer = shared_calendar_offer("operations","shared-calendar",clauses)
+
+    let before = std.json.encode(t.data)
+    t.who = Principal { actor:"admin",role:.Admin,tenant:"acme" }
+    let denied = try agreement_call(mut t,"PublishAgreement",offer)
+    assert denied is .Err(e) && e.status == 403
+    assert std.json.encode(t.data) == before
+    t.who = agreement_owner()
+
+    let signed = agreement_call(mut t,"PublishAgreement",offer)?
+    assert signed.child("agreement").num("version") == 1
+    let agreement_id = signed.child("agreement").require("id")?
+    let saved = std.json.encode(t.data)
+    let replay = agreement_call(mut t,"PublishAgreement",offer)?
+    assert replay.ordered() == signed.ordered()
+    assert std.json.encode(t.data) == saved
+
+    let view = agreement_call(mut t,"GetAgreement",field("agreement_id",agreement_id))?
+    let publication = view.child("publication")
+    let calendars = publication.child("calendars")
+    assert publication.child("revision").items("clauses").len() == 6
+    assert calendars.fields.len() == 1
+    assert calendars.child(calendar_id).num("version") == version
+    let path = AgreementPath { site_id:site.clone() }
+    let eligible = agreement_coverage(t,path,"repair",t.now)?
+    assert eligible.decision.support_eligible && eligible.decision.automatic_case_allowed
+    assert eligible.customer_clocks.len() == 6
+    for clock in eligible.customer_clocks {
+        assert clock.calendar.text("id") == calendar_id && clock.calendar.num("version") == version
+    }
+
+    let replacement = offer.clone()
+    replacement.remove("code")
+    replacement.set("agreement_id",agreement_id)
+    replacement.number("expected_version",2)
+    replacement.set("idempotency_key","shared-calendar-replace")
+    let stale = try agreement_call(mut t,"PublishAgreement",replacement)
+    assert stale is .Err(e) && e.status == 409
+    assert std.json.encode(t.data) == saved
+}
+
+test "distinct calendar snapshots charge the serialized unique map and refuse true overflow" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let holidays = shared_calendar_holidays()
+    let calendars: Vec<Doc> = []
+    for i in 0..5 {
+        calendars.push(shared_calendar_create(mut t,"distinct-$i",holidays)?)
+    }
+    let four_clauses: Vec<Doc> = []
+    for i in 0..4 {
+        let calendar = calendars[i]
+        four_clauses.push(shared_calendar_clause(provider,site,"four-$i",calendar.require("id")?,calendar.num("version")))
+    }
+    let signed = agreement_call(mut t,"PublishAgreement",shared_calendar_offer("four","four-calendars",four_clauses))?
+    let agreement_id = signed.child("agreement").require("id")?
+    let view = agreement_call(mut t,"GetAgreement",field("agreement_id",agreement_id))?
+    assert view.child("publication").child("calendars").fields.len() == 4
+    let saved = std.json.encode(t.data)
+
+    let five_clauses: Vec<Doc> = []
+    for i in 0..5 {
+        let calendar = calendars[i]
+        five_clauses.push(shared_calendar_clause(provider,site,"five-$i",calendar.require("id")?,calendar.num("version")))
+    }
+    let five = shared_calendar_offer("five","five-calendars",five_clauses)
+    let refused = try agreement_call(mut t,"PublishAgreement",five)
+    assert refused is .Err(e) && e.status == 400 && e.message == "agreement calendars exceed 256 KiB"
+    assert std.json.encode(t.data) == saved
+    let preview = five.clone()
+    preview.remove("idempotency_key")
+    let previewed = try agreement_call(mut t,"PreviewAgreement",preview)
+    assert previewed is .Err(e) && e.status == 400 && e.message == "agreement calendars exceed 256 KiB"
+    assert std.json.encode(t.data) == saved
+}
+
+test "the calendar limit charges the serialized map rather than snapshot length alone" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let calendar = shared_calendar_padded(mut t,"boundary",0)?
+    let calendar_id = calendar.require("id")?
+    let version = calendar.num("version")
+    let snapshot = calendar.only("id version iana_timezone weekly_windows_json holiday_iso_dates")
+    let single = Map.new<str,Doc>()
+    single.insert(calendar_id.clone(),snapshot)
+    let base = std.json.encode(single).len()
+    assert base < 262145
+    let update = field("name","Padded boundary")
+    update.set("calendar_id",calendar_id.clone())
+    update.number("expected_version",version)
+    update.set("iana_timezone","UTC")
+    update.set("weekly_windows_json","[${std.text.repeat(" ",262145-base)}]")
+    let current = agreement_call(mut t,"UpsertBusinessCalendar",update)?.child("calendar")
+    let row = t.get("calendar",calendar_id)?
+    let pinned = row.only("id version iana_timezone weekly_windows_json holiday_iso_dates")
+    assert pinned.ordered().len() <= 262144
+    let map = Map.new<str,Doc>()
+    map.insert(calendar_id.clone(),pinned)
+    assert std.json.encode(map).len() == 262145
+    let clauses: Vec<Doc> = [shared_calendar_clause(provider,site,"boundary",calendar_id,current.num("version"))]
+    let before = std.json.encode(t.data)
+    let refused = try agreement_call(mut t,"PublishAgreement",shared_calendar_offer("boundary","boundary-map",clauses))
+    assert refused is .Err(e) && e.status == 400 && e.message == "agreement calendars exceed 256 KiB"
+    assert std.json.encode(t.data) == before
+}
+
+test "stale revised calendar versions refuse and current revised versions publish pinned snapshots" {
+    let t = agreement_tx()
+    let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+    let provider = agreement_party_id(mut t,"operations","PROVIDER")?
+    let calendar = shared_calendar_padded(mut t,"revised",1000)?
+    let calendar_id = calendar.require("id")?
+    let first = calendar.num("version")
+    let update = field("name","Padded revised")
+    update.set("calendar_id",calendar_id.clone())
+    update.number("expected_version",first)
+    update.set("iana_timezone","UTC")
+    update.set("weekly_windows_json","[${std.text.repeat(" ",1100)}]")
+    let current = agreement_call(mut t,"UpsertBusinessCalendar",update)?.child("calendar")
+    assert current.num("version") == first+1
+    let stale_clauses: Vec<Doc> = [shared_calendar_clause(provider,site,"stale",calendar_id.clone(),first)]
+    let before = std.json.encode(t.data)
+    let stale = try agreement_call(mut t,"PublishAgreement",shared_calendar_offer("stale","stale-calendar",stale_clauses))
+    assert stale is .Err(e) && e.status == 409 && e.message == "review the current calendar version"
+    assert std.json.encode(t.data) == before
+    let current_clauses: Vec<Doc> = [shared_calendar_clause(provider,site,"current",calendar_id.clone(),current.num("version"))]
+    let signed = agreement_call(mut t,"PublishAgreement",shared_calendar_offer("current","current-calendar",current_clauses))?
+    let agreement_id = signed.child("agreement").require("id")?
+    let view = agreement_call(mut t,"GetAgreement",field("agreement_id",agreement_id))?
+    let calendars = view.child("publication").child("calendars")
+    assert calendars.fields.len() == 1 && calendars.child(calendar_id).num("version") == current.num("version")
+    let path = AgreementPath { site_id:site.clone() }
+    let eligible = agreement_coverage(t,path,"repair",t.now)?
+    assert eligible.customer_clocks.len() == 1
+    assert eligible.customer_clocks[0].calendar.num("version") == current.num("version")
+}

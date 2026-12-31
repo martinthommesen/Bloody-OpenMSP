@@ -24,7 +24,7 @@ Send a proposed `PublishAgreement` body without an idempotency key. Returns `pre
 
 Write · Access `owner` · Scope `tenant` · Retry `require_key`
 
-Supply `code` for a new agreement. To replace terms, supply `agreement_id` and `expected_version` instead. Each publication needs `name`, `reason` and a complete array of [clauses](../terms.md#bind-an-agreement). Clause duties use the same validated 1-to-64-character lowercase contract as preview and support intake. A replacement preserves earlier revisions unchanged, including reference-valid historical labels outside the lowercase contract. Optional `starts_at` defaults to now. Optional `ends_at` is exclusive. Use RFC 3339 whole seconds. Returns `agreement` with the new version. Earlier publications and calendar snapshots remain immutable.
+Supply `code` for a new agreement. To replace terms, supply `agreement_id` and `expected_version` instead. Each publication needs `name`, `reason` and a complete array of [clauses](../terms.md#bind-an-agreement). Clause duties use the same validated 1-to-64-character lowercase contract as preview and support intake. A replacement preserves earlier revisions unchanged, including reference-valid historical labels outside the lowercase contract. Optional `starts_at` defaults to now. Optional `ends_at` is exclusive. Use RFC 3339 whole seconds. The serialized map of unique selected calendars is limited to 256 KiB: repeated references to one calendar version store one snapshot, while distinct calendars and revised versions are selected separately. Returns `agreement` with the new version. Earlier publications and calendar snapshots remain immutable.
 
 ## WithdrawAgreement
 

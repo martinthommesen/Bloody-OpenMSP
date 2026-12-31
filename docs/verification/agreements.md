@@ -12,6 +12,8 @@ blood test tests/state/journeys/shared.blood --engine native
 
 ## Publish terms and bind duties
 
+The [calendar evidence model](../../tests/state/agreements/calendar_size.blood) covers shared and distinct snapshots, serialized size, revisions, permission and retry. The [publication scenarios](../../tests/agreements/shared_calendar_evidence.blood) check repeated references and the serialized map limit. They exclude concurrent calendar edits.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Agreement terms](../terms.md#verify-changes) | [Proofs](../../tests/state/terms/) check combined paths, effective revisions, terminal withdrawals, responsibilities, exceptions, independent action permissions and clock versions. | Authenticity of an external instrument or impact report |
