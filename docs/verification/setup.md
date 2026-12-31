@@ -45,11 +45,62 @@ For a compiler-free host, [stage a Linux release](../deployment/native.md), then
 | [PostgreSQL recovery workflow](record-linux.md) | The [recovery checks](../../tests/state/postgres_recovery_workflow.blood) verify the two version pairs, reviewed shell fragments, sealed tools, runner evidence and cleanup. Linux fixtures exercise controlled processes and failures. | The real 17.12 → 18.7 and 18.7 → 18.7 comparisons require separate Linux jobs. A portable pass cannot confirm live SQL, timing or cleanup. |
 | [PostgreSQL validator](../toolchain.md#validate-a-sealed-postgresql-toolchain) | [Validator model](../../.agents/skills/guide-setup/postgres_toolchain_model.blood) and [probe model](../../.agents/skills/guide-setup/postgres_toolchain_probe.blood) check identity, ownership, canonical paths, library/tool probes, bounded process capture, cancellation and typed refusals. Run the models for current state and probe bounds. | Real `/usr/bin/id`/`stat`/`pg_config`/`ldd`, loader, filesystem metadata, concurrent replacement, native spawn/wait/read/abort and Linux execution; native controls skip Windows/Wasm and some cancellation controls skip the VM/fiber engine. |
 
+## Native certificate checks
+
+Run `BLOOD_NO_VERDICT_CACHE=1 blood test tests/transport/identity_profile.blood tests/state/identity_profile.blood --engine native --show-output` with a matching OpenSSL executable and libraries. On macOS 27.3.1 (Apple silicon), Blood 0.0.23 and OpenSSL 3.5.10 (`0x305000a0`), each row below used fresh local certificates. The dispatch counter increases on entry to the test application, before it checks the route.
+
+| Local identity or pair | Role checked | Startup or outbound preflight | Connection | Dispatches |
+| --- | --- | --- | --- | ---: |
+| Same signing root, exact names and usages | Both | Accepted | Authorized POST returned 200 | 1 |
+| Client SAN names another host | Client | Accepted | Server refused handshake | 0 |
+| Client uses its own unrelated trust root | Client | Accepted | Client refused handshake | 0 |
+| Server SAN matches its configured name, client expects a different name | Server | Accepted | Client refused handshake | 0 |
+| Server uses its own unrelated trust root | Server | Accepted | Client refused handshake | 0 |
+| Unrelated issuer for configured root | Server | Certificate error | No connection | 0 |
+| Unrelated issuer for configured root | Client | Certificate error | No connection | 0 |
+| Wrong private key | Server | Key error | No connection | 0 |
+| Wrong private key | Client | Key error | No connection | 0 |
+| Missing root CA constraint | Server | Certificate error | No connection | 0 |
+| Missing root key usage | Server | Certificate error | No connection | 0 |
+| Root permits only digital signatures | Server | Certificate error | No connection | 0 |
+| Extra root key usage | Server | Certificate error | No connection | 0 |
+| Expired root | Server | Certificate error | No connection | 0 |
+| Root valid in the future | Server | Certificate error | No connection | 0 |
+| CA leaf | Server | Certificate error | No connection | 0 |
+| Leaf without basic constraints | Server | Certificate error | No connection | 0 |
+| Missing leaf key usage | Server | Certificate error | No connection | 0 |
+| Leaf permits encipherment only | Server | Certificate error | No connection | 0 |
+| Extra leaf key usage | Server | Certificate error | No connection | 0 |
+| Client authentication only | Server | Certificate error | No connection | 0 |
+| Both authentication roles | Server | Certificate error | No connection | 0 |
+| Any extended usage | Server | Certificate error | No connection | 0 |
+| Extra extended usage | Server | Certificate error | No connection | 0 |
+| Unknown extended usage | Server | Certificate error | No connection | 0 |
+| Missing extended usage | Server | Certificate error | No connection | 0 |
+| Missing subject alternative name | Server | Certificate error | No connection | 0 |
+| Multiple DNS names | Server | Certificate error | No connection | 0 |
+| IP address as the only name | Server | Certificate error | No connection | 0 |
+| ML-DSA-65 leaf | Server | Certificate error | No connection | 0 |
+| Expired leaf | Server | Certificate error | No connection | 0 |
+| Leaf valid in the future | Server | Certificate error | No connection | 0 |
+| Wildcard | Server | Name error | No connection | 0 |
+| Control byte in a DNS name | Server | Name error | No connection | 0 |
+| Non-ASCII byte in a DNS name | Server | Name error | No connection | 0 |
+| Backslash in a DNS name | Server | Name error | No connection | 0 |
+| Configured server name differs from certificate | Server | Name error | No connection | 0 |
+| Server authentication only | Client | Certificate error | No connection | 0 |
+| Extra leaf key usage | Client | Certificate error | No connection | 0 |
+| Extra extended usage | Client | Certificate error | No connection | 0 |
+| Control byte in a DNS name | Client | Name error | No connection | 0 |
+
+The [matrix](../../tests/transport/identity_profile.blood) lists the individual certificate fixtures, including each extended usage variant. It also checks that outbound refusal leaves the listener idle. A connection refusal requires a certificate, name, chain or handshake error on at least one side. The other side may observe a socket reset. The [finite model](../../tests/state/identity_profile.blood) covers 34 profile states and 1,156 transitions. Native exchange exercises the library and transport separately from that model.
+
 ## Connect and observe the service
 
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Channel](../../tests/state/tls.blood) | Observations taken from two native peers include sending before authentication, a refused client, reply, closure and restart. | Cryptographic correctness or exhaustive protocol traces |
+| [Certificate profile](../../tests/state/identity_profile.blood) | Compare root and leaf constraints, key usage, extended usage, names and validity at their boundaries. The [native matrix](../../tests/transport/identity_profile.blood) creates disposable identities, exercises startup and connections in both directions and checks application dispatch. | External issuers, revocation, key custody and production certificate renewal |
 | [Company metrics arguments](../../tests/state/metrics_arguments.blood) | The model covers argument lists per command, including retries and corrections. Only `metrics-gateway` requires a profile. Both commands require one company slug and accept 1 to 604800 seconds, defaulting to 3600. [CLI tests](../../tests/provider/metrics.blood) check usage errors, empty standard output on rejection and unchanged store bytes. | Other argument strings, profile contents, listeners and live collectors |
 | [HTTP process metrics](../../tests/state/observability/) | The models cover duration buckets, response classes, setup and paired listener shutdown. [Native tests](../../tests/observability/) exercise the router, occupy either socket and rebind both addresses after cleanup. | External collector behavior and timing |
 | [HTTP routes](../../tests/state/http_endpoints.blood) | The model checks compiled path, verb, upload cap, client budget and metric label for a match, absent path and wrong method across registered routes. [Gateway tests](../../tests/gateway_identity.blood) use real cookies and bearer credentials on a simulated disk. | Operating system scheduling and remote peers |
