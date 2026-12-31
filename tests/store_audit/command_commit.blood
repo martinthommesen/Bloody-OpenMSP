@@ -1,0 +1,522 @@
+namespace openmsp
+
+// These scenarios use the real v25 writer from the shared incident fixture.
+// Faults are injected only by isolated test effects around the production
+// commit boundary; production code has no probe switch.
+
+@derive(Copy, Eq)
+priv enum CommitFaultKind { None, SyncDir }
+
+@derive(Copy)
+priv struct CommitFaultState {
+    priv kind: CommitFaultKind
+    priv skip: u64
+    priv busy_len: u64
+    priv busy_hash: u64
+}
+
+/// Offline test-provider control for real commit-boundary failures. Production
+/// never provides or arms this service.
+priv shareable service CommitFaultCtrl {
+    fn arm(kind: CommitFaultKind, skip: u64);
+    fn take(kind: CommitFaultKind) -> bool;
+    fn arm_busy(path: str);
+    fn take_busy(path: str) -> bool;
+}
+
+priv fn commit_fault_path_hash(path: str) -> u64 {
+    let hash = 14695981039346656037u64
+    for i in 0..path.len() {
+        hash = (hash ^ path.byte(i).to_u64()).wrapping_mul(1099511628211u64)
+    }
+    hash
+}
+
+pub layer CommitFaultCtrl.Memory: CommitFaultCtrl {
+    let state: std.sync.Shared<std.sync.Mutex<CommitFaultState>> =
+        std.sync.Shared.new_mutex<CommitFaultState>(CommitFaultState {
+            kind:.None, skip:0, busy_len:0, busy_hash:0
+        })
+    fn arm(kind: CommitFaultKind, skip: u64) {
+        state.with_mutex { s =>
+            s.kind = kind
+            s.skip = skip
+        }
+    }
+    fn take(kind: CommitFaultKind) -> bool {
+        state.with_mutex { s =>
+            if s.kind != kind {
+                false
+            } else if s.skip > 0 {
+                s.skip = s.skip - 1
+                false
+            } else {
+                s.kind = .None
+                true
+            }
+        }
+    }
+    fn arm_busy(path: str) {
+        let len = path.len()
+        let hash = commit_fault_path_hash(path)
+        state.with_mutex { s =>
+            s.busy_len = len
+            s.busy_hash = hash
+        }
+    }
+    fn take_busy(path: str) -> bool {
+        let len = path.len()
+        let hash = commit_fault_path_hash(path)
+        state.with_mutex { s =>
+            if s.busy_len == 0 || s.busy_len != len || s.busy_hash != hash {
+                false
+            } else {
+                s.busy_len = 0
+                true
+            }
+        }
+    }
+}
+
+priv layer CommitFaultFs: std.sys.Fs needs { std.sys.Fs,CommitFaultCtrl } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if CommitFaultCtrl.take(.SyncDir) {
+            fail std.sys.io(std.sys.IoKind.Other { code: std.os.EIO }, dir.display_safe())
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if CommitFaultCtrl.take_busy(path) {
+            fail std.sys.io(std.sys.IoKind.NotFound, path)
+        }
+        std.sys.Fs.stat(path)?
+    }
+    ..
+}
+
+priv fn init_commit_unknown_holds(fault: Fault) -> bool {
+    fault.status == 503 && fault.code == "commit_unknown" &&
+        fault.message.contains("initialization") && fault.message.contains("preserve") &&
+        fault.message.contains("read-only status") && fault.message.contains("original key") &&
+        fault.message.contains("do not delete") &&
+        fault.message.contains("automatically repeat init-store") &&
+        !fault.message.contains("retry")
+}
+
+/// Test-only wrapper that stages a real command through the production
+/// transaction helpers and then makes bsqlite's real COMMIT precheck observe a
+/// missing main name through CommitFaultFs.stat. No path is renamed, written or
+/// removed.
+priv fn transact_with_prepublication_busy(path: str, secret: str, who: Principal, op: Operation, q: Doc)
+    -> Doc needs { std.sys.Clock,std.sys.Fs,std.sys.Random,CommitFaultCtrl } fails { bsqlite.Error,Fault } {
+    let r = op.route()
+    let tenant = resolve_scope(who,q,r)?
+    if !store_exists(path)? {
+        fail Fault { status:503,code:"store_missing",message:"database missing, check OPENMSP_DB and the selected volume" }
+    }
+    let key = std.crypto.SipKey.random() ?? fail conflict("entropy unavailable")
+    let db = acquire_store(path,key,r.writes(),StoreBudget {})?
+    defer bsqlite.Database.close(move db)
+    let now = wall_seconds()
+    let directory = if tenant == "_provider" { Partition {} } else { read_partition(mut db,secret,"_provider",.Current)? }
+    if who.role == .ProviderOperator && r.scope == .Tenant &&
+        assigned_period(directory,tenant,who.actor,now)?.is_none() { fail denied() }
+    let data = read_partition(mut db,secret,tenant,journal_read(op))?
+    let entropy = std.enc.hex_str(std.sys.Random.bytes(44) ?? fail conflict("entropy unavailable"))
+    let tx = Tx { entropy, tenant:tenant.clone(), op, who:who.clone(), secret:secret.clone(), now, data, directory }
+    if r.domain == .Swarm { read_peers(mut db, mut tx, q)? }
+    if !r.writes() { let _ = db.exec("COMMIT")? }
+    let plan = authorize_command(tx,q)?
+    load_zones(mut tx, q)?
+    if plan.retry is .Some(identity) { load_receipt_page(mut db,secret,tenant,mut tx.data,identity.key)? }
+    let original = tx.seq()
+    let receipts = tx.data.receipts.len()
+    let directory_seq = tx.directory.sequence()
+    let result = execute_authorized(mut tx,q,move plan)?
+    if r.writes() {
+        if directory_seq != tx.directory.sequence() {
+            commit_partition(mut db,secret,"_provider",mut tx.directory,directory_seq)?
+        }
+        for peer in tx.changed_peers.items_view() {
+            let state = tx.peers.get_view(peer) ?? fail conflict("child transaction missing")
+            write_partition(mut db,secret,peer,state)?
+        }
+        if tx.seq() != original || receipts != tx.data.receipts.len() {
+            commit_partition(mut db,secret,tenant,mut tx.data,original)?
+        }
+        CommitFaultCtrl.arm_busy(path)
+        require_commit(finish_commit(mut db))?
+    }
+    result
+}
+
+/// Isolated test wrapper for the definite pre-publication Busy outcome.
+priv fn run_command_with_prepublication_busy(path: str, secret: str, who: Principal, op: Operation, q: Doc)
+    -> Result<Doc,Fault> needs { std.sys.Clock,std.sys.Fs,std.sys.Random,CommitFaultCtrl } {
+    let attempt: Result<Doc,Fault> = try {
+        let result = transact_with_prepublication_busy(path,secret,who,op,q)?
+        .Ok(result)
+    } catch {
+        bsqlite.Error.Busy => .Err(Fault { status:503,code:"store_busy",message:"database busy, retry the same command" })
+        Fault { status, code, message } => .Err(Fault { status, code, message })
+        _ => .Err(Fault { status:500,code:"internal",message:"database transaction failed" })
+    }
+    attempt
+}
+
+/// Isolated test wrapper for a lost acknowledgement after a real publication.
+/// Production `run_command` performs the complete real commit; only the test
+/// wrapper discards the acknowledgement and returns the production guidance.
+priv fn run_command_with_lost_reply(path: str, secret: str, who: Principal, op: Operation, q: Doc)
+    -> Result<Doc,Fault> needs { std.sys.Clock,std.sys.Fs,std.sys.Random } {
+    let published = try run_command(path,secret,who,op,q)
+    match published {
+        .Ok(_) => .Err(commit_unknown())
+        .Err(e) => .Err(e)
+    }
+}
+
+test "a real pre-publication database refusal rolls back a v25 command and leaves no receipt" {
+    let transition = Operation.TransitionWorkItem.route()
+    let claim = Operation.ClaimDelivery.route()
+    assert transition.domain == .Operations && transition.access == .Staff &&
+        transition.scope == .Tenant && transition.retry == .Replay && transition.writes()
+    assert claim.domain == .EventHub && claim.access == .Worker &&
+        claim.scope == .Tenant && claim.retry == .NoReceipt && claim.writes()
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+      provide { CommitFaultCtrl.Memory } {
+       provide { CommitFaultFs } {
+        std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+        let f = incident_storage_fixture("/incident-storage/command-commit-before.db")?
+        let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+        let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+        assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+        assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+        let acme_bytes = stored_text(f.path,"acme")?
+        let west_bytes = stored_text(f.path,"west")?
+        let provider_bytes = stored_text(f.path,"_provider")?
+        let store_before = inspect_store(f.path,f.secret,"")?
+        std.sim.ClockCtrl.advance(7000000000)
+        let request = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+            "Verified service recovery","resolve-before-publication")
+        let refused = run_command_with_prepublication_busy(f.path,f.secret,f.acme_staff,
+            .TransitionWorkItem,request)
+        assert refused is .Err(e) && e.status == 503 && e.code == "store_busy" &&
+            e.message == "database busy, retry the same command"
+        assert inspect_store(f.path,f.secret,"")? == store_before
+        assert stored_text(f.path,"acme")? == acme_bytes && stored_text(f.path,"west")? == west_bytes &&
+            stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+        let closed = incident_storage_partition(f.path,f.secret,"acme")?
+        assert closed.receipts.is_empty() && closed.receipt_pages.is_empty()
+
+        // A definite refusal leaves the original key available for one real retry.
+        let retry_reply = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        let after_retry = inspect_store(f.path,f.secret,"")?
+        assert after_retry.receipts == store_before.receipts+1 &&
+            after_retry.receipt_pages == store_before.receipt_pages+1 &&
+            after_retry.journal_entries == store_before.journal_entries+3
+        let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme_before,
+            INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,acme_before.receipts+1)
+        let observed = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_observation_matches(observed,expected)
+        assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+        let after_retry_replay = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        assert after_retry_replay.ordered() == retry_reply.ordered() && inspect_store(f.path,f.secret,"")? == after_retry &&
+            stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+       }
+      }
+    }
+}
+
+test "a lost reply after a real COMMIT keeps one keyed v25 result and never repeats effects" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+        let f = incident_storage_fixture("/incident-storage/command-commit-lost.db")?
+        let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+        let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+        assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+        assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+        let west_bytes = stored_text(f.path,"west")?
+        let provider_bytes = stored_text(f.path,"_provider")?
+        let store_before = inspect_store(f.path,f.secret,"")?
+        std.sim.ClockCtrl.advance(7000000000)
+        let request = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+            "Verified service recovery","resolve-lost-reply")
+        let lost = run_command_with_lost_reply(f.path,f.secret,f.acme_staff,
+            .TransitionWorkItem,request)
+        assert lost is .Err(e) && e.status == 503 && e.code == "commit_unknown" &&
+            e.message.contains("inspect") && e.message.contains("original key") &&
+            e.message.contains("no_receipt") && e.message.contains("external effects") &&
+            !e.message.contains("retry the same command")
+
+        // The acknowledgement was lost after the real v25 commit. Reopening the
+        // store must show the complete work, receipt, journal and outbox result.
+        let after_commit = inspect_store(f.path,f.secret,"")?
+        assert after_commit.receipts == store_before.receipts+1 &&
+            after_commit.receipt_pages == store_before.receipt_pages+1 &&
+            after_commit.journal_entries == store_before.journal_entries+3
+        let acme_closed = incident_storage_partition(f.path,f.secret,"acme")?
+        assert acme_closed.receipts.is_empty() && acme_closed.receipt_pages.len() == 1
+        let west_closed = incident_storage_partition(f.path,f.secret,"west")?
+        assert west_closed.receipts.is_empty() && west_closed.receipt_pages.is_empty()
+        let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme_before,
+            INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,acme_before.receipts+1)
+        let observed = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+        assert incident_storage_observation_matches(observed,expected)
+        assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+        let acme_after = stored_text(f.path,"acme")?
+
+        // Same-key retry after a fresh open passes current authorization and
+        // returns the saved result without another write, receipt or delivery.
+        std.sim.ClockCtrl.advance(60000000000)
+        let replay = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+        let work = replay.child("work_item")
+        assert work.num("version") == 2 && work.text("lifecycle_state") == "RESOLVED" &&
+            work.text("resolved_at") == stamp(INCIDENT_STORAGE_RESOLUTION_TIME)
+        assert inspect_store(f.path,f.secret,"")? == after_commit
+        assert stored_text(f.path,"acme")? == acme_after && stored_text(f.path,"west")? == west_bytes &&
+            stored_text(f.path,"_provider")? == provider_bytes
+        assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+
+        // Reusing the key with a changed body is still a conflict and changes nothing.
+        let conflict = incident_storage_transition_request("acme",f.acme_incident,2,"RESOLVED",
+            "Different resolution reason","resolve-lost-reply")
+        let conflict_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,conflict)
+        assert conflict_result is .Err(e) && e.status == 409
+        assert inspect_store(f.path,f.secret,"")? == after_commit
+        assert stored_text(f.path,"acme")? == acme_after
+    }
+}
+
+test "a no-receipt delivery claim reports commit_unknown with inspection guidance and no receipt" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+        let f = incident_storage_fixture("/incident-storage/command-commit-no-receipt.db")?
+        let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+        assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+        let west_bytes = stored_text(f.path,"west")?
+        let provider_bytes = stored_text(f.path,"_provider")?
+        let store_before = inspect_store(f.path,f.secret,"")?
+        let worker = Principal { actor:"delivery-worker",role:.Worker,tenant:"acme" }
+        let request = field<Vec<str>>("subscription_ids",[acme_before.creation_delivery.subscription_id.clone()])
+        let lost = run_command_with_lost_reply(f.path,f.secret,worker,.ClaimDelivery,request)
+        assert lost is .Err(e) && e.status == 503 && e.code == "commit_unknown" &&
+            e.message.contains("inspect") && e.message.contains("no_receipt") &&
+            e.message.contains("external effects") && !e.message.contains("retry the same command")
+        let after_commit = inspect_store(f.path,f.secret,"")?
+        assert after_commit.receipts == store_before.receipts &&
+            after_commit.receipt_pages == store_before.receipt_pages &&
+            after_commit.journal_entries == store_before.journal_entries+1
+        let stored = incident_storage_partition(f.path,f.secret,"acme")?
+        assert stored.receipts.is_empty() && stored.receipt_pages.is_empty()
+        let deliveries = stored.all("delivery")
+        assert deliveries.len() == 1
+        let claimed = deliveries[0].clone()
+        assert claimed.text("status") == "sending" && claimed.num("attempt_count") == 1 &&
+            claimed.text("lease_actor") == "delivery-worker" && !claimed.has("lease")
+        assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+        assert inspect_store(f.path,f.secret,"")? == after_commit
+
+        // The unacknowledged claim is already durable and still leased. A
+        // repeat claim is idle and cannot create another attempt or effect.
+        let repeat = run_command(f.path,f.secret,worker,.ClaimDelivery,request)?
+        assert repeat.flag("idle") && !repeat.has("delivery")
+        assert inspect_store(f.path,f.secret,"")? == after_commit
+        let after_repeat = incident_storage_partition(f.path,f.secret,"acme")?
+        let repeated = after_repeat.all("delivery")
+        assert repeated.len() == 1 && repeated[0].num("attempt_count") == 1 &&
+            repeated[0].text("status") == "sending" && repeated[0].text("lease_actor") == "delivery-worker"
+    }
+}
+
+test "a real pre-publication commit I/O failure poisons and recovers without publishing" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        provide { CommitFaultCtrl.Memory } {
+            provide { CommitFaultFs } {
+                std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+                let f = incident_storage_fixture("/incident-storage/command-commit-poison-before.db")?
+                let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+                let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+                assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+                assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+                let acme_bytes = stored_text(f.path,"acme")?
+                let west_bytes = stored_text(f.path,"west")?
+                let provider_bytes = stored_text(f.path,"_provider")?
+                let store_before = inspect_store(f.path,f.secret,"")?
+                std.sim.ClockCtrl.advance(7000000000)
+                let request = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+                    "Verified service recovery","resolve-poison-before")
+                CommitFaultCtrl.arm(.SyncDir,0)
+                let failed = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)
+                assert failed is .Err(e) && e.status == 503 && e.code == "commit_unknown" &&
+                    e.message.contains("inspect") && e.message.contains("original key") &&
+                    e.message.contains("no_receipt") && e.message.contains("external effects") &&
+                    !e.message.contains("retry the same command")
+
+                // The armed pre-publication journal is replayed on fresh open;
+                // the failed command published nothing and left no receipt.
+                assert inspect_store(f.path,f.secret,"")? == store_before
+                assert stored_text(f.path,"acme")? == acme_bytes && stored_text(f.path,"west")? == west_bytes &&
+                    stored_text(f.path,"_provider")? == provider_bytes
+                assert incident_storage_tenant_unchanged(f,"acme",f.acme_incident,acme_before)?
+                assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+                let closed = incident_storage_partition(f.path,f.secret,"acme")?
+                assert closed.receipts.is_empty() && closed.receipt_pages.is_empty()
+
+                let _ = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+                let after_retry = inspect_store(f.path,f.secret,"")?
+                assert after_retry.receipts == store_before.receipts+1 &&
+                    after_retry.receipt_pages == store_before.receipt_pages+1 &&
+                    after_retry.journal_entries == store_before.journal_entries+3
+                let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme_before,
+                    INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,acme_before.receipts+1)
+                let observed = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+                assert incident_storage_observation_matches(observed,expected)
+                assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+                assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+                let _ = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+                assert inspect_store(f.path,f.secret,"")? == after_retry &&
+                    stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+            }
+        }
+    }
+}
+
+test "a real post-publication directory drain failure poisons but retains the commit" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        provide { CommitFaultCtrl.Memory } {
+            provide { CommitFaultFs } {
+                std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+                let f = incident_storage_fixture("/incident-storage/command-commit-poison-after.db")?
+                let acme_before = incident_storage_baseline(f,"acme",f.acme_incident)?
+                let west_before = incident_storage_baseline(f,"west",f.west_incident)?
+                assert incident_storage_initial_baseline_holds(acme_before,"acme",f.acme_incident)
+                assert incident_storage_initial_baseline_holds(west_before,"west",f.west_incident)
+                let west_bytes = stored_text(f.path,"west")?
+                let provider_bytes = stored_text(f.path,"_provider")?
+                let store_before = inspect_store(f.path,f.secret,"")?
+                std.sim.ClockCtrl.advance(7000000000)
+                let request = incident_storage_transition_request("acme",f.acme_incident,1,"RESOLVED",
+                    "Verified service recovery","resolve-poison-after")
+                CommitFaultCtrl.arm(.SyncDir,1)
+                let failed = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)
+                assert failed is .Err(e) && e.status == 503 && e.code == "commit_unknown" &&
+                    e.message.contains("inspect") && e.message.contains("original key") &&
+                    e.message.contains("no_receipt") && e.message.contains("external effects") &&
+                    !e.message.contains("retry the same command")
+
+                let after_commit = inspect_store(f.path,f.secret,"")?
+                assert after_commit.receipts == store_before.receipts+1 &&
+                    after_commit.receipt_pages == store_before.receipt_pages+1 &&
+                    after_commit.journal_entries == store_before.journal_entries+3
+                let expected = incident_storage_resolved_expectation("acme",f.acme_incident,acme_before,
+                    INCIDENT_STORAGE_RESOLUTION_TIME,INCIDENT_STORAGE_ACTIVE_SECONDS,acme_before.receipts+1)
+                let observed = incident_storage_observe(f,"acme",f.acme_incident,acme_before)?
+                assert incident_storage_observation_matches(observed,expected)
+                assert stored_text(f.path,"west")? == west_bytes && stored_text(f.path,"_provider")? == provider_bytes
+                assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+                let acme_after = stored_text(f.path,"acme")?
+
+                std.sim.ClockCtrl.advance(60000000000)
+                let replay = run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,request)?
+                let work = replay.child("work_item")
+                assert work.num("version") == 2 && work.text("lifecycle_state") == "RESOLVED"
+                assert inspect_store(f.path,f.secret,"")? == after_commit
+                assert stored_text(f.path,"acme")? == acme_after && stored_text(f.path,"west")? == west_bytes &&
+                    stored_text(f.path,"_provider")? == provider_bytes
+                assert incident_storage_tenant_unchanged(f,"west",f.west_incident,west_before)?
+
+                let conflict = incident_storage_transition_request("acme",f.acme_incident,2,"RESOLVED",
+                    "Different resolution reason","resolve-poison-after")
+                let conflict_result = try run_command(f.path,f.secret,f.acme_staff,.TransitionWorkItem,conflict)
+                assert conflict_result is .Err(e) && e.status == 409
+                assert inspect_store(f.path,f.secret,"")? == after_commit
+                assert stored_text(f.path,"acme")? == acme_after
+            }
+        }
+    }
+}
+
+test "read-only commands retain ordinary close semantics without commit probes" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        let path = "/incident-storage/command-commit-read-only.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let owner = Principal { actor:"owner",role:.Owner,tenant:"*" }
+        let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,
+            parse(r#"{"slug":"acme","display_name":"Acme"}"#)?)?
+        let p = fixture().who
+        let store_before = inspect_store(path,STORE_TEST_KEY,"")?
+        let first = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?
+        let second = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?
+        assert first.items("teams").is_empty() && second.items("teams").is_empty()
+        assert inspect_store(path,STORE_TEST_KEY,"")? == store_before
+    }
+}
+
+test "init-store pre-publication commit failure reports unknown and preserves the file and unrelated store" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        provide { CommitFaultCtrl.Memory } {
+            provide { CommitFaultFs } {
+                let path = "/store-init/pre-publication.db"
+                let unrelated = "/store-init/unrelated.db"
+                std.sys.Fs.make_dir_all("/store-init")?
+                initialize_store(unrelated,OTHER_TEST_KEY)?
+                let unrelated_bytes = std.sys.Fs.read(unrelated)?
+                let unrelated_snapshot = std.json.encode(inspect_store(unrelated,OTHER_TEST_KEY,"")?)
+                assert !std.sys.Fs.exists(path)?
+                CommitFaultCtrl.arm(.SyncDir,0)
+                let failed = try initialize_store(path,STORE_TEST_KEY)
+                CommitFaultCtrl.arm(.None,0)
+                assert failed is .Err(e) && init_commit_unknown_holds(e)
+                assert std.sys.Fs.exists(path)?
+                let before = std.sys.Fs.read(path)?
+                assert (try store_status(path,STORE_TEST_KEY)).is_err()
+                assert (try inspect_store(path,STORE_TEST_KEY,"")).is_err()
+                assert std.sys.Fs.read(path)? == before
+                let second = try initialize_store(path,STORE_TEST_KEY)
+                assert second is .Err(e) && e.status == 409 && e.code == "aborted" &&
+                    e.message == "store already exists, check status with the original key"
+                assert std.sys.Fs.read(path)? == before
+                assert std.sys.Fs.read(unrelated)? == unrelated_bytes &&
+                    std.json.encode(inspect_store(unrelated,OTHER_TEST_KEY,"")?) == unrelated_snapshot
+            }
+        }
+    }
+}
+
+test "init-store post-publication commit failure reports unknown and reopens one initialized store" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        provide { CommitFaultCtrl.Memory } {
+            provide { CommitFaultFs } {
+                let path = "/store-init/post-publication.db"
+                let unrelated = "/store-init/unrelated.db"
+                std.sys.Fs.make_dir_all("/store-init")?
+                initialize_store(unrelated,OTHER_TEST_KEY)?
+                let unrelated_bytes = std.sys.Fs.read(unrelated)?
+                let unrelated_snapshot = std.json.encode(inspect_store(unrelated,OTHER_TEST_KEY,"")?)
+                assert !std.sys.Fs.exists(path)?
+                CommitFaultCtrl.arm(.SyncDir,1)
+                let failed = try initialize_store(path,STORE_TEST_KEY)
+                CommitFaultCtrl.arm(.None,0)
+                assert failed is .Err(e) && init_commit_unknown_holds(e)
+                let before = std.sys.Fs.read(path)?
+                let status = store_status(path,STORE_TEST_KEY)?
+                let snapshot = inspect_store(path,STORE_TEST_KEY,"")?
+                assert status.ready && status.initialized && status.format == FORMAT &&
+                    snapshot.partitions == 1 && snapshot.rows == 0 && snapshot.receipts == 0 &&
+                    snapshot.journal_entries == 0 && std.sys.Fs.read(path)? == before
+                let second = try initialize_store(path,STORE_TEST_KEY)
+                assert second is .Err(e) && e.status == 409 && e.code == "aborted" &&
+                    e.message == "store already exists, check status with the original key"
+                assert std.sys.Fs.read(path)? == before &&
+                    inspect_store(path,STORE_TEST_KEY,"")? == snapshot
+                assert std.sys.Fs.read(unrelated)? == unrelated_bytes &&
+                    std.json.encode(inspect_store(unrelated,OTHER_TEST_KEY,"")?) == unrelated_snapshot
+            }
+        }
+    }
+}

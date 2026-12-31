@@ -1,0 +1,175 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct EdgeReplyModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum EdgeReplyCase {
+    Unauthorized, Forbidden, LeaseEnded, LeaseStopped, ConflictOther,
+    GatewayError, StoreBusy, CommitUnknown, Malformed503, Mismatched503,
+    Other503, Oversized503
+}
+
+impl verify.Named<EdgeReplyCase> for EdgeReplyModel {
+    fn action_name(_m: Self,a: EdgeReplyCase) -> str { std.text.show(a) }
+}
+
+priv fn edge_reply_method(c: EdgeReplyCase) -> Operation {
+    match c {
+        .LeaseStopped => .RecordDelayedEdgeReceipt
+        .StoreBusy => .PollEdgeTask
+        _ => .CompleteEdgeTask
+    }
+}
+
+priv fn edge_reply(c: EdgeReplyCase) -> http.Reply {
+    match c {
+        .Unauthorized => http.Reply { status:401,headers:"",body:[] }
+        .Forbidden => http.Reply { status:403,headers:"",body:[] }
+        .LeaseEnded => http.Reply { status:409,headers:"",body:std.bytes.of_str(std.json.encode(
+            Fault { status:409,code:ACTION_LEASE_ENDED,message:"gateway details" })) }
+        .LeaseStopped => http.Reply { status:409,headers:"",body:std.bytes.of_str(std.json.encode(
+            Fault { status:409,code:ACTION_STOPPED,message:"gateway details" })) }
+        .ConflictOther => http.Reply { status:409,headers:"",body:std.bytes.of_str("{") }
+        .GatewayError => http.Reply { status:500,headers:"",body:std.bytes.of_str("SECRET internal") }
+        .StoreBusy => http.Reply { status:503,headers:"",body:std.bytes.of_str(std.json.encode(
+            Fault { status:503,code:"store_busy",message:"SECRET busy" })) }
+        .CommitUnknown => http.Reply { status:503,headers:"",body:std.bytes.of_str(std.json.encode(
+            Fault { status:503,code:"commit_unknown",message:"SECRET wrong advice retry the same command" })) }
+        .Malformed503 => http.Reply { status:503,headers:"",body:std.bytes.of_str("not-json SECRET") }
+        .Mismatched503 => http.Reply { status:503,headers:"",body:std.bytes.of_str(std.json.encode(
+            Fault { status:409,code:ACTION_STOPPED,message:"SECRET mismatch" })) }
+        .Other503 => http.Reply { status:503,headers:"",body:std.bytes.of_str(std.json.encode(
+            Fault { status:503,code:"store_missing",message:"SECRET missing" })) }
+        .Oversized503 => {
+            let text = std.text.repeat(" ",EDGE_GATEWAY_FAULT_LIMIT+1)
+            text.push(std.json.encode(Fault { status:503,code:"commit_unknown",message:"SECRET oversized" }))
+            http.Reply { status:503,headers:"",body:std.bytes.of_str(text) }
+        }
+    }
+}
+
+priv fn edge_reply_ok(c: EdgeReplyCase) -> bool {
+    let fault = edge_control_fault(edge_reply_method(c),edge_reply(c))
+    let expected_status: u64 = match c {
+        .Unauthorized | .Forbidden => 403
+        .LeaseEnded | .LeaseStopped | .ConflictOther => 409
+        .GatewayError => 502
+        _ => 503
+    }
+    let expected_code = match c {
+        .Unauthorized | .Forbidden => "permission_denied"
+        .LeaseEnded => ACTION_LEASE_ENDED
+        .LeaseStopped => ACTION_STOPPED
+        .ConflictOther => "aborted"
+        .GatewayError => "gateway"
+        .StoreBusy => "store_busy"
+        .CommitUnknown => "commit_unknown"
+        _ => "gateway"
+    }
+    let expected_retry = match c {
+        .LeaseEnded | .LeaseStopped | .ConflictOther | .GatewayError | .StoreBusy => true
+        _ => false
+    }
+    let canonical_unknown = commit_unknown()
+    let expected_message = match c {
+        .Unauthorized | .Forbidden => "access denied"
+        .LeaseEnded | .LeaseStopped => "lease ended, reconcile the outcome"
+        .ConflictOther => "task no longer belongs to this worker"
+        .GatewayError => "control gateway did not confirm the command"
+        .StoreBusy => "database busy, retry the same command"
+        .CommitUnknown => canonical_unknown.message.clone()
+        _ => "control gateway returned an unconfirmed 503 result; stop and reconcile before any retry"
+    }
+    let status = fault.status
+    let code = fault.code.clone()
+    let message = fault.message.clone()
+    let retry = edge_retryable(fault)
+    status == expected_status && code == expected_code && message == expected_message &&
+        retry == expected_retry && !message.contains("SECRET")
+}
+
+impl verify.Model<EdgeReplyCase,EdgeReplyCase> for EdgeReplyModel {
+    fn init(_m: Self,mut out: Vec<EdgeReplyCase>) { out.push(.Unauthorized) }
+    fn actions(_m: Self,_s: EdgeReplyCase,mut out: Vec<EdgeReplyCase>) {
+        for c in EdgeReplyCase.values() { out.push(c) }
+    }
+    fn step(_m: Self,_s: EdgeReplyCase,a: EdgeReplyCase) -> Option<EdgeReplyCase> { .Some(a) }
+    fn check(_m: Self,s: EdgeReplyCase,mut broken: Vec<verify.FailureId>) {
+        if !edge_reply_ok(s) { broken.push(verify.FailureId.invariant("edge gateway reply",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: edge gateway replies preserve only confirmed retryable outcomes and stop uncertain 503 results" {
+    let run = verify.spec<EdgeReplyModel,EdgeReplyCase,EdgeReplyCase>(EdgeReplyModel {})
+        .try_explore(.{ name:"edge gateway replies",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 12 && run.space.generated_edges() == 144
+}
+
+@derive(Copy)
+priv struct WorkspaceFailureModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum WorkspaceFailureCase { CommitUnknown, SessionCapacity, Internal, Stale, Denied, Missing, TooMany }
+
+impl verify.Named<WorkspaceFailureCase> for WorkspaceFailureModel {
+    fn action_name(_m: Self,a: WorkspaceFailureCase) -> str { std.text.show(a) }
+}
+
+priv fn workspace_failure(c: WorkspaceFailureCase) -> Fault {
+    match c {
+        .CommitUnknown => commit_unknown()
+        .SessionCapacity => Fault { status:503,code:"session_capacity",message:"All session slots are in use." }
+        .Internal => Fault { status:500,code:"internal",message:"SECRET internal" }
+        .Stale => Fault { status:409,code:"aborted",message:"stale version" }
+        .Denied => denied()
+        .Missing => Fault { status:404,code:"not_found",message:"work item not found" }
+        .TooMany => Fault { status:429,code:"rate_limited",message:"Too many requests." }
+    }
+}
+
+priv fn workspace_failure_ok(c: WorkspaceFailureCase) -> bool {
+    let problem = workspace_failure(c)
+    let status = problem.status
+    let message = problem.message.clone()
+    let page = failure_page(problem,"")
+    let page_status = page.status
+    let body = match page.body {
+        .Text(text) => text
+        _ => return false
+    }
+    if page_status != status.to_u16() { return false }
+    match c {
+        .CommitUnknown => body.contains("Commit outcome unknown") && body.contains(message) &&
+            body.contains("stop writers") && body.contains("original key") &&
+            body.contains("no_receipt") && body.contains("external effects") &&
+            !body.contains("Please try again later") && !body.contains("service is unavailable"),
+        .SessionCapacity => body.contains(message) && !body.contains("Please try again later"),
+        .Internal => body.contains("The service is unavailable. Please try again later.") && !body.contains("SECRET"),
+        .Stale => body.contains("This record changed while you were editing it."),
+        .Denied => body.contains("Access denied") && body.contains("access denied"),
+        .Missing => body.contains("This page is unavailable") && body.contains("work item not found"),
+        .TooMany => body.contains("Too many requests") && body.contains(message)
+    }
+}
+
+impl verify.Model<WorkspaceFailureCase,WorkspaceFailureCase> for WorkspaceFailureModel {
+    fn init(_m: Self,mut out: Vec<WorkspaceFailureCase>) { out.push(.CommitUnknown) }
+    fn actions(_m: Self,_s: WorkspaceFailureCase,mut out: Vec<WorkspaceFailureCase>) {
+        for c in WorkspaceFailureCase.values() { out.push(c) }
+    }
+    fn step(_m: Self,_s: WorkspaceFailureCase,a: WorkspaceFailureCase) -> Option<WorkspaceFailureCase> { .Some(a) }
+    fn check(_m: Self,s: WorkspaceFailureCase,mut broken: Vec<verify.FailureId>) {
+        if !workspace_failure_ok(s) {
+            broken.push(verify.FailureId.invariant("workspace failure page",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: workspace failure page preserves commit_unknown guidance and keeps other error advice" {
+    let run = verify.spec<WorkspaceFailureModel,WorkspaceFailureCase,WorkspaceFailureCase>(WorkspaceFailureModel {})
+        .try_explore(.{ name:"workspace failure pages",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 7 && run.space.generated_edges() == 49
+}

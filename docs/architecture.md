@@ -16,6 +16,8 @@ When another connection holds the store, the [database adapter](../adapters/data
 
 [Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter rejects a missing or expired assignment before company data. The [assignment check](../domains/operator_assignments/access.blood) matches the period to the original approval and binds the [retry fingerprint](../kernel/receipts.blood). A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
 
+After a write reaches `COMMIT`, only a successful rollback on a usable connection establishes refusal. Otherwise an error returns `503 commit_unknown`. Stop writers and [reconcile the result](verification/command-commit.md#reconcile-an-uncertain-outcome) before considering another write.
+
 ## Workspace commands
 
 The [request handler](../workspace/http.blood) binds browser sessions to [WorkspaceQueries](../workspace/commands.blood) and [ReviewSeals](../workspace/form_review.blood) to the server key. Queries include a company and refuse writes before opening the store. Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. The [command layer](../workspace/commands.blood) rechecks company, action key and current permissions, including across [companies](workspace.md#compare-two-companies). Shared-article withdrawal goes to the provider.

@@ -1,0 +1,504 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CommandCommitModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CommitAction {
+    Clean, BeforePublication, LostReply, PoisonCommit, PostPublicationPoison,
+    WrongReceipt, NoReceiptLostReply, ReadOnly
+}
+
+@derive(Eq,Hash,Show)
+priv struct CommandCommitState {
+    priv committed: bool = false
+    priv broken: str = ""
+}
+
+impl verify.Named<CommitAction> for CommandCommitModel {
+    fn action_name(_m: Self,a: CommitAction) -> str { std.text.show(a) }
+}
+
+priv fn command_team_input(slug: str,name: str,key: str) -> Doc {
+    let input = field("slug",slug)
+    input.set("display_name",name)
+    input.set("idempotency_key",key)
+    input
+}
+
+priv fn expect_command_unknown(outcome: Result<Doc,Fault>) fails { Fault } {
+    match outcome {
+        .Ok(_) => fail conflict("uncertain command returned success")
+        .Err(e) => {
+            if e.status != 503 || e.code != "commit_unknown" ||
+                !e.message.contains("inspect") || !e.message.contains("original key") ||
+                !e.message.contains("no_receipt") || !e.message.contains("external effects") ||
+                e.message.contains("retry the same command") {
+                fail conflict("uncertain command lost its commit_unknown guidance")
+            }
+        }
+    }
+}
+
+priv fn command_commit_step(s: CommandCommitState, action: CommitAction) -> CommandCommitState
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl,CommitFaultCtrl } {
+    let result = try {
+        let team = Operation.UpsertTeam.route()
+        let claim = Operation.ClaimDelivery.route()
+        if team.domain != .Team || team.access != .Admin ||
+            team.scope != .Tenant || team.retry != .Replay || !team.writes() ||
+            claim.domain != .EventHub || claim.access != .Worker ||
+            claim.scope != .Tenant || claim.retry != .NoReceipt || !claim.writes() {
+            fail conflict("unexpected command route")
+        }
+        let path = "/state/command-commit.db"
+        initialize_disposable_store(path,STORE_TEST_KEY)?
+        let owner = Principal { actor:"owner",role:.Owner,tenant:"*" }
+        let bootstrap = parse(r#"{"slug":"acme","display_name":"Acme"}"#)?
+        let _ = run_command(path,STORE_TEST_KEY,owner,.CreateTenant,bootstrap)?
+        let p = fixture().who
+        let create = command_team_input("ops","Operations","create")
+        let field_team = command_team_input("field","Field","field-create")
+        let wrong = command_team_input("ops","Operations changed","create")
+        let saved = Doc {}
+        if s.committed { saved = run_command(path,STORE_TEST_KEY,p,.UpsertTeam,create)? }
+        let baseline_store = inspect_store(path,STORE_TEST_KEY,"")?
+        let baseline_teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+        if s.committed {
+            if baseline_teams.len() != 1 || baseline_teams[0].text("display_name") != "Operations" ||
+                baseline_store.receipts != 1 || baseline_store.receipt_pages != 1 {
+                fail conflict("committed baseline did not persist one team and receipt")
+            }
+        } else {
+            if baseline_teams.len() != 0 || baseline_store.receipts != 0 ||
+                baseline_store.receipt_pages != 0 {
+                fail conflict("uncommitted baseline changed durable state")
+            }
+        }
+        match action {
+            .Clean => {
+                if s.committed {
+                    let replay = run_command(path,STORE_TEST_KEY,p,.UpsertTeam,create)?
+                    let after = inspect_store(path,STORE_TEST_KEY,"")?
+                    let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                    if replay.ordered() != saved.ordered() || teams.len() != 1 ||
+                        after.receipts != 1 || after.receipt_pages != 1 || after != baseline_store {
+                        fail conflict("old receipt replay changed durable state")
+                    }
+                    CommandCommitState { committed:true }
+                } else {
+                    let _ = run_command(path,STORE_TEST_KEY,p,.UpsertTeam,create)?
+                    let after = inspect_store(path,STORE_TEST_KEY,"")?
+                    let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                    if teams.len() != 1 || teams[0].text("display_name") != "Operations" ||
+                        after.receipts != 1 || after.receipt_pages != 1 {
+                        fail conflict("clean commit did not persist one team and receipt")
+                    }
+                    CommandCommitState { committed:true }
+                }
+            }
+            .BeforePublication => {
+                let input = if s.committed { field_team } else { create }
+                let attempt = run_command_with_prepublication_busy(path,STORE_TEST_KEY,p,
+                    .UpsertTeam,input)
+                let status = 0u64
+                let code = ""
+                let message = ""
+                match attempt {
+                    .Ok(_) => fail conflict("pre-publication refusal committed")
+                    .Err(e) => {
+                        status = e.status
+                        code = e.code.clone()
+                        message = e.message.clone()
+                    }
+                }
+                if status != 503 || code != "store_busy" ||
+                    message != "database busy, retry the same command" {
+                    fail conflict("pre-publication refusal lost the confirmed busy result")
+                }
+                let after = inspect_store(path,STORE_TEST_KEY,"")?
+                let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                let want_teams = if s.committed { 1u64 } else { 0u64 }
+                let want_receipts = if s.committed { 1u64 } else { 0u64 }
+                if teams.len() != want_teams || after.receipts != want_receipts ||
+                    after.receipt_pages != want_receipts || (s.committed && after != baseline_store) {
+                    fail conflict("pre-publication refusal changed durable state")
+                }
+                if !s.committed && (teams.len() != 0 || after.receipts != 0 || after.receipt_pages != 0) {
+                    fail conflict("pre-publication rollback from uncommitted state retained the team")
+                }
+                CommandCommitState { committed:s.committed }
+            }
+            .LostReply => {
+                let input = if s.committed { field_team } else { create }
+                let attempt = run_command_with_lost_reply(path,STORE_TEST_KEY,p,.UpsertTeam,input)
+                expect_command_unknown(attempt)?
+                let after_commit = inspect_store(path,STORE_TEST_KEY,"")?
+                let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                let want_teams = if s.committed { 2u64 } else { 1u64 }
+                let want_receipts = if s.committed { 2u64 } else { 1u64 }
+                if teams.len() != want_teams || after_commit.receipts != want_receipts ||
+                    after_commit.receipt_pages != want_receipts {
+                    fail conflict("lost reply did not retain the real commit")
+                }
+                let replay = run_command(path,STORE_TEST_KEY,p,.UpsertTeam,input)?
+                let replay_name = if s.committed { "Field" } else { "Operations" }
+                if replay.child("team").text("display_name") != replay_name ||
+                    inspect_store(path,STORE_TEST_KEY,"")? != after_commit {
+                    fail conflict("lost-reply replay repeated durable state")
+                }
+                let conflict_input = if s.committed {
+                    command_team_input("field","Different field","field-create")
+                } else { wrong }
+                let changed = try run_command(path,STORE_TEST_KEY,p,.UpsertTeam,conflict_input)
+                if !(changed is .Err(e) && e.status == 409) ||
+                    inspect_store(path,STORE_TEST_KEY,"")? != after_commit {
+                    fail conflict("changed lost-reply body did not conflict unchanged")
+                }
+                CommandCommitState { committed:true }
+            }
+            .PoisonCommit => {
+                let input = if s.committed { field_team } else { create }
+                CommitFaultCtrl.arm(.SyncDir,0)
+                let attempt = try run_command(path,STORE_TEST_KEY,p,.UpsertTeam,input)
+                CommitFaultCtrl.arm(.None,0)
+                expect_command_unknown(attempt)?
+                let after = inspect_store(path,STORE_TEST_KEY,"")?
+                let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                let want_teams = if s.committed { 1u64 } else { 0u64 }
+                let want_receipts = if s.committed { 1u64 } else { 0u64 }
+                if teams.len() != want_teams || after.receipts != want_receipts ||
+                    after.receipt_pages != want_receipts || (s.committed && after != baseline_store) {
+                    fail conflict("pre-publication poison failure changed durable state")
+                }
+                CommandCommitState { committed:s.committed }
+            }
+            .PostPublicationPoison => {
+                let input = if s.committed { field_team } else { create }
+                CommitFaultCtrl.arm(.SyncDir,1)
+                let attempt = try run_command(path,STORE_TEST_KEY,p,.UpsertTeam,input)
+                CommitFaultCtrl.arm(.None,0)
+                expect_command_unknown(attempt)?
+                let after = inspect_store(path,STORE_TEST_KEY,"")?
+                let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                let want_teams = if s.committed { 2u64 } else { 1u64 }
+                let want_receipts = want_teams
+                if teams.len() != want_teams || after.receipts != want_receipts ||
+                    after.receipt_pages != want_receipts {
+                    fail conflict("post-publication fault did not retain the real commit")
+                }
+                let replay = run_command(path,STORE_TEST_KEY,p,.UpsertTeam,input)?
+                let replay_name = if s.committed { "Field" } else { "Operations" }
+                if replay.child("team").text("display_name") != replay_name ||
+                    inspect_store(path,STORE_TEST_KEY,"")? != after {
+                    fail conflict("post-publication fault replay repeated durable state")
+                }
+                CommandCommitState { committed:true }
+            }
+            .WrongReceipt => {
+                if !s.committed { let _ = run_command(path,STORE_TEST_KEY,p,.UpsertTeam,create)? }
+                let after_commit = inspect_store(path,STORE_TEST_KEY,"")?
+                let attempt = try run_command(path,STORE_TEST_KEY,p,.UpsertTeam,wrong)
+                if !(attempt is .Err(e) && e.status == 409) {
+                    fail conflict("changed body under the saved key did not conflict")
+                }
+                let teams = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?.items("teams")
+                if teams.len() != 1 || teams[0].text("display_name") != "Operations" ||
+                    inspect_store(path,STORE_TEST_KEY,"")? != after_commit {
+                    fail conflict("wrong receipt changed durable state")
+                }
+                CommandCommitState { committed:true }
+            }
+            .NoReceiptLostReply => {
+                std.sim.ClockCtrl.set_wall_base(INCIDENT_STORAGE_WALL_BASE.to_i64())
+                let incident = incident_storage_fixture("/state/command-commit-claim.db")?
+                let baseline = incident_storage_baseline(incident,"acme",incident.acme_incident)?
+                let worker = Principal { actor:"delivery-worker",role:.Worker,tenant:"acme" }
+                let claim = field<Vec<str>>("subscription_ids",
+                    [baseline.creation_delivery.subscription_id.clone()])
+                let store_before = inspect_store(incident.path,incident.secret,"")?
+                let lost = run_command_with_lost_reply(incident.path,incident.secret,worker,
+                    .ClaimDelivery,claim)
+                expect_command_unknown(lost)?
+                let after_claim = inspect_store(incident.path,incident.secret,"")?
+                let stored = incident_storage_partition(incident.path,incident.secret,"acme")?
+                let deliveries = stored.all("delivery")
+                if after_claim.receipts != store_before.receipts ||
+                    after_claim.receipt_pages != store_before.receipt_pages ||
+                    stored.receipts.len() != 0 || stored.receipt_pages.len() != 0 ||
+                    deliveries.len() != 1 || deliveries[0].num("attempt_count") != 1 ||
+                    deliveries[0].text("status") != "sending" ||
+                    deliveries[0].text("lease_actor") != "delivery-worker" {
+                    fail conflict("no-receipt lost reply did not retain one durable claim without receipt")
+                }
+                let repeat = run_command(incident.path,incident.secret,worker,.ClaimDelivery,claim)?
+                if !repeat.flag("idle") || repeat.has("delivery") ||
+                    inspect_store(incident.path,incident.secret,"")? != after_claim {
+                    fail conflict("no-receipt repeat claim could repeat external work")
+                }
+                CommandCommitState { committed:s.committed }
+            }
+            .ReadOnly => {
+                let read = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?
+                let lost = run_command(path,STORE_TEST_KEY,p,.ListTeams,Doc {})?
+                let want_teams = if s.committed { 1u64 } else { 0u64 }
+                if read.items("teams").len() != want_teams || lost.items("teams").len() != want_teams ||
+                    inspect_store(path,STORE_TEST_KEY,"")? != baseline_store {
+                    fail conflict("read-only close semantics changed durable state")
+                }
+                CommandCommitState { committed:s.committed }
+            }
+        }
+    } catch {
+        e => CommandCommitState { committed:s.committed,broken:e.message.clone() }
+    }
+    result
+}
+
+priv fn simulated_commit_step(s: CommandCommitState,a: CommitAction) -> CommandCommitState
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,std.sim.ClockCtrl,CommitFaultCtrl } {
+    provide { CommitFaultFs } { command_commit_step(s,a) }
+}
+
+impl verify.Model<CommandCommitState,CommitAction> for CommandCommitModel {
+    fn init(_m: Self,mut out: Vec<CommandCommitState>) {
+        out.push(CommandCommitState {})
+    }
+    fn actions(_m: Self,_s: CommandCommitState,mut out: Vec<CommitAction>) {
+        for action in CommitAction.values() { out.push(action) }
+    }
+    fn step(_m: Self,s: CommandCommitState,a: CommitAction) -> Option<CommandCommitState> {
+        let next = provide {
+            std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,
+            std.sim.SimRandom,CommitFaultCtrl.Memory
+        } {
+            simulated_commit_step(s,a)
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CommandCommitState,mut broken: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() {
+            broken.push(verify.FailureId.invariant("command commit",.Custom(s.broken.clone())))
+        }
+    }
+}
+
+test "model: local commit outcomes distinguish confirmed rollback from uncertain publication" {
+    let model = verify.spec<CommandCommitModel,CommandCommitState,CommitAction>(CommandCommitModel {})
+    let run = model.try_explore(.{ name:"command commit",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 16
+}
+
+@derive(Copy)
+priv struct StoreInitCommitModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StoreInitCondition { Absent, Published, Blocked, Existing }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum StoreInitAction { Create, PrePublicationFault, PostPublicationFault, Preexisting }
+
+@derive(Eq,Hash,Show)
+priv struct StoreInitCommitState {
+    priv condition: StoreInitCondition = .Absent
+    priv broken: str = ""
+}
+
+impl verify.Named<StoreInitAction> for StoreInitCommitModel {
+    fn action_name(_m: Self,a: StoreInitAction) -> str { std.text.show(a) }
+}
+
+priv fn expect_init_store_unknown(outcome: Result<(),Fault>) fails { Fault } {
+    match outcome {
+        .Ok(_) => fail conflict("uncertain store initialization returned success")
+        .Err(e) => if !init_commit_unknown_holds(e) {
+            fail conflict("uncertain store initialization lost its guidance")
+        }
+    }
+}
+
+priv fn expect_existing_store_refusal(outcome: Result<(),Fault>) fails { Fault } {
+    match outcome {
+        .Ok(_) => fail conflict("existing store initialization succeeded")
+        .Err(e) => if e.status != 409 || e.code != "aborted" ||
+            e.message != "store already exists, check status with the original key" {
+            fail conflict("existing store refusal changed")
+        }
+    }
+}
+
+priv fn init_store_unchanged(path: str,bytes: Vec<u8>,snapshot: str,published: bool) -> bool
+    needs { std.sys.Fs,std.sys.Random } fails { Fault } {
+    let current = std.sys.Fs.read(path) ?? fail conflict("could not read store after initialization")
+    if current != bytes { return false }
+    if published && std.json.encode(inspect_store(path,STORE_TEST_KEY,"")?) != snapshot { return false }
+    true
+}
+
+priv fn store_init_step(s: StoreInitCommitState, action: StoreInitAction) -> StoreInitCommitState
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,CommitFaultCtrl } {
+    let result = try {
+        let path = "/state/store-init.db"
+        let unrelated = "/state/store-init-unrelated.db"
+        std.sys.Fs.make_dir_all("/state") ?? fail conflict("could not prepare store initialization state")
+        initialize_store(unrelated,OTHER_TEST_KEY)?
+        let unrelated_bytes = std.sys.Fs.read(unrelated) ?? fail conflict("could not read unrelated store")
+        let unrelated_snapshot = std.json.encode(inspect_store(unrelated,OTHER_TEST_KEY,"")?)
+        match s.condition {
+            .Absent => {}
+            .Published => initialize_store(path,STORE_TEST_KEY)?
+            .Blocked => {
+                CommitFaultCtrl.arm(.SyncDir,0)
+                let blocked = try initialize_store(path,STORE_TEST_KEY)
+                CommitFaultCtrl.arm(.None,0)
+                expect_init_store_unknown(blocked)?
+                if !(std.sys.Fs.exists(path) ?? fail conflict("could not check blocked initialization")) { fail conflict("blocked initialization file missing") }
+            }
+            .Existing => std.sys.write_text(path,"existing unrelated file") ?? fail conflict("could not write preexisting store")
+        }
+        let existed = std.sys.Fs.exists(path) ?? fail conflict("could not check store initialization state")
+        let before_bytes: Vec<u8> = if existed { std.sys.Fs.read(path) ?? fail conflict("could not read store initialization state") } else { [] }
+        let before_snapshot = if s.condition == .Published {
+            std.json.encode(inspect_store(path,STORE_TEST_KEY,"")?)
+        } else { "" }
+        let published = s.condition == .Published
+        let next = match action {
+            .Create => {
+                if s.condition == .Absent {
+                    initialize_store(path,STORE_TEST_KEY)?
+                    let status = store_status(path,STORE_TEST_KEY)?
+                    let snapshot = inspect_store(path,STORE_TEST_KEY,"")?
+                    if !status.ready || !status.initialized || status.format != FORMAT ||
+                        snapshot.partitions != 1 || snapshot.rows != 0 || snapshot.receipts != 0 ||
+                        snapshot.journal_entries != 0 {
+                        fail conflict("clean store initialization incomplete")
+                    }
+                    StoreInitCondition.Published
+                } else {
+                    let refused = try initialize_store(path,STORE_TEST_KEY)
+                    expect_existing_store_refusal(refused)?
+                    if !init_store_unchanged(path,before_bytes,before_snapshot,published)? {
+                        fail conflict("existing refusal changed the store")
+                    }
+                    s.condition
+                }
+            }
+            .PrePublicationFault => {
+                CommitFaultCtrl.arm(.SyncDir,0)
+                let attempt = try initialize_store(path,STORE_TEST_KEY)
+                CommitFaultCtrl.arm(.None,0)
+                if s.condition == .Absent {
+                    expect_init_store_unknown(attempt)?
+                    let preserved = std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")
+                    if (try store_status(path,STORE_TEST_KEY)).is_ok() ||
+                        (try inspect_store(path,STORE_TEST_KEY,"")).is_ok() ||
+                        (std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")) != preserved {
+                        fail conflict("pre-publication fault exposed a usable or changed store")
+                    }
+                    let second = try initialize_store(path,STORE_TEST_KEY)
+                    expect_existing_store_refusal(second)?
+                    if (std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")) != preserved {
+                        fail conflict("second initialization changed the preserved file")
+                    }
+                    StoreInitCondition.Blocked
+                } else {
+                    expect_existing_store_refusal(attempt)?
+                    if !init_store_unchanged(path,before_bytes,before_snapshot,published)? {
+                        fail conflict("pre-publication refusal changed the existing store")
+                    }
+                    s.condition
+                }
+            }
+            .PostPublicationFault => {
+                CommitFaultCtrl.arm(.SyncDir,1)
+                let attempt = try initialize_store(path,STORE_TEST_KEY)
+                CommitFaultCtrl.arm(.None,0)
+                if s.condition == .Absent {
+                    expect_init_store_unknown(attempt)?
+                    let preserved = std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")
+                    let status = store_status(path,STORE_TEST_KEY)?
+                    let snapshot = inspect_store(path,STORE_TEST_KEY,"")?
+                    if !status.ready || !status.initialized || status.format != FORMAT ||
+                        snapshot.partitions != 1 || snapshot.rows != 0 || snapshot.receipts != 0 ||
+                        snapshot.journal_entries != 0 || (std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")) != preserved {
+                        fail conflict("post-publication fault did not retain one initialized store")
+                    }
+                    let second = try initialize_store(path,STORE_TEST_KEY)
+                    expect_existing_store_refusal(second)?
+                    if (std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")) != preserved ||
+                        inspect_store(path,STORE_TEST_KEY,"")? != snapshot {
+                        fail conflict("second initialization changed the published store")
+                    }
+                    StoreInitCondition.Published
+                } else {
+                    expect_existing_store_refusal(attempt)?
+                    if !init_store_unchanged(path,before_bytes,before_snapshot,published)? {
+                        fail conflict("post-publication refusal changed the existing store")
+                    }
+                    s.condition
+                }
+            }
+            .Preexisting => {
+                if s.condition == .Absent {
+                    std.sys.write_text(path,"existing unrelated file") ?? fail conflict("could not write preexisting store")
+                    let preserved = std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")
+                    let refused = try initialize_store(path,STORE_TEST_KEY)
+                    expect_existing_store_refusal(refused)?
+                    if (std.sys.Fs.read(path) ?? fail conflict("could not read preserved store")) != preserved {
+                        fail conflict("preexisting refusal changed the file")
+                    }
+                    StoreInitCondition.Existing
+                } else {
+                    let refused = try initialize_store(path,STORE_TEST_KEY)
+                    expect_existing_store_refusal(refused)?
+                    if !init_store_unchanged(path,before_bytes,before_snapshot,published)? {
+                        fail conflict("preexisting refusal changed the store")
+                    }
+                    s.condition
+                }
+            }
+        }
+        if (std.sys.Fs.read(unrelated) ?? fail conflict("could not read unrelated store")) != unrelated_bytes ||
+            std.json.encode(inspect_store(unrelated,OTHER_TEST_KEY,"")?) != unrelated_snapshot {
+            fail conflict("initialization changed the unrelated store")
+        }
+        StoreInitCommitState { condition:next }
+    } catch {
+        e => StoreInitCommitState { condition:s.condition, broken:e.message.clone() }
+    }
+    result
+}
+
+priv fn simulated_init_step(s: StoreInitCommitState,a: StoreInitAction) -> StoreInitCommitState
+    needs { std.sys.Clock,std.sys.Fs,std.sys.Random,CommitFaultCtrl } {
+    provide { CommitFaultFs } { store_init_step(s,a) }
+}
+
+impl verify.Model<StoreInitCommitState,StoreInitAction> for StoreInitCommitModel {
+    fn init(_m: Self,mut out: Vec<StoreInitCommitState>) { out.push(StoreInitCommitState {}) }
+    fn actions(_m: Self,_s: StoreInitCommitState,mut out: Vec<StoreInitAction>) {
+        for action in StoreInitAction.values() { out.push(action) }
+    }
+    fn step(_m: Self,s: StoreInitCommitState,a: StoreInitAction) -> Option<StoreInitCommitState> {
+        let next = provide {
+            std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,
+            std.sim.SimRandom,CommitFaultCtrl.Memory
+        } {
+            simulated_init_step(s,a)
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: StoreInitCommitState,mut broken: Vec<verify.FailureId>) {
+        if !s.broken.is_empty() {
+            broken.push(verify.FailureId.invariant("store init commit",.Custom(s.broken.clone())))
+        }
+    }
+}
+
+test "model: store initialization distinguishes confirmed refusal, preserved uncertainty and one-shot publication" {
+    let model = verify.spec<StoreInitCommitModel,StoreInitCommitState,StoreInitAction>(StoreInitCommitModel {})
+    let run = model.try_explore(.{ name:"store init commit",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 4 && run.space.generated_edges() == 16
+}

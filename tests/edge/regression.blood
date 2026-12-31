@@ -83,3 +83,54 @@ test "an execution cancelled before claim leaves no outstanding tool review" {
         assert tool_status(gateway)?.text("status") == "CANCELLED"
     }
 }
+
+priv layer UncertainEdgeGateway(calls: std.sync.Atomic<u64>, complete: std.sync.Atomic<u64>): EdgeControl
+    needs { EdgeControl,CommitFaultCtrl } {
+    fn exchange(p: EdgeProfile, method: Operation, request: Doc) -> Doc fails { Fault } {
+        let n = calls.fetch_add(1,.Relaxed)+1
+        if n > 3 { fail Fault { status:500,code:"test_stopped",message:"edge worker repeated an uncertain exchange" } }
+        if method == .CompleteEdgeTask {
+            let _ = complete.fetch_add(1,.Relaxed)
+            CommitFaultCtrl.arm(.SyncDir,1)
+        }
+        EdgeControl.exchange(p,method,request) catch {
+            e => fail edge_control_fault(method,http.Reply {
+                status:e.status.to_u16(),headers:"",body:std.bytes.of_str(std.json.encode(e))
+            })
+        }
+    }
+}
+
+priv fn uncertain_edge_cycle(gateway: Server,calls: std.sync.Atomic<u64>,complete: std.sync.Atomic<u64>,sends: std.sync.Atomic<u64>)
+    -> Result<u8,Fault> needs { std.sys.Clock,std.sys.Fs,std.sys.Random,WorkerCredentials,CommitFaultCtrl } {
+    provide { std.sys.Stdio.Capture,LocalGateway(gateway,.Normal),
+        UncertainEdgeGateway(calls,complete),ModeledTool(ToolTransportCase {}),CountToolSends(sends) } {
+        try edge_cli(["edge","/zone.json"])
+    }
+}
+
+test "persistent edge worker stops on commit_unknown without repeating the report or provider send" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed,EdgeTestKeys,CommitFaultCtrl.Memory } {
+        provide { CommitFaultFs } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let gateway = transport_fixture("/edge/commit-unknown.db")?
+            let worker = tool_fixture(gateway,worker_endpoint(),"west")?
+            let zone = configured_zone(worker,worker_endpoint())?
+            std.sys.write_text("/zone.json",std.json.encode(zone)) ?? fail conflict("cannot save edge profile")
+            let sends = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move sends) }
+            let calls = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move calls) }
+            let complete = std.sync.Atomic.new(0u64)
+            defer { let _ = std.sync.Atomic.into_inner(move complete) }
+            let attempt = uncertain_edge_cycle(gateway,calls,complete,sends)
+            let .Err(problem) = attempt else { fail conflict("uncertain edge report did not stop the worker") }
+            assert problem.status == 503 && problem.code == "commit_unknown"
+            assert problem.message.contains("stop writers") && problem.message.contains("original key") &&
+                problem.message.contains("no_receipt") && problem.message.contains("external effects") &&
+                !problem.message.contains("retry the same command")
+            assert calls.load(.Relaxed) == 3 && complete.load(.Relaxed) == 1 && sends.load(.Relaxed) == 1
+            assert tool_status(gateway)?.text("status") == "SUCCEEDED"
+        }
+    }
+}

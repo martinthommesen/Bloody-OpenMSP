@@ -27,6 +27,10 @@ Use an explicit `tenant_id` for a tenant command from an [owner](runtime.md#bind
 
 ## Retry a command
 
+For `503 commit_unknown`, stop writers. Preserve the selected file and sidecars and inspect the store with the original storage key. [Reconcile the outcome](verification/command-commit.md#reconcile-an-uncertain-outcome) before retrying. Keep the original body, principal and idempotency key for a keyed retry. Unkeyed writes and `no_receipt` commands have no saved reply: inspect the current work, lease, action or delivery and reconcile external effects with the receiving system. Never automatically repeat a supplier call.
+
+If the request created the first directory entry, an old directory guard can block a committed receipt. Check `GetProvider` and `GetTenant` before planning any new work. See [first directory writes](verification/directory-epoch.md#first-guarded-keyed-provider-write-from-an-empty-directory).
+
 If a command returns 503 with `store_busy`, another connection prevented the transaction from completing. Pause before resending the same request with the same key. A 409 needs separate handling. Read the error and check the current record before changing a revision or the request body.
 
 Check the command's `retry` field before resending a request after a lost response. The [route](../kernel/routes.blood) selects the policy. The [kernel](../kernel/receipts.blood) validates the key and binds it to the caller. The [application](../application/receipts.blood) decides which fields to retain and which access checks to repeat.
