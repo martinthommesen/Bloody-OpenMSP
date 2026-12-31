@@ -216,7 +216,11 @@ test "a full form keeps its control namespace separate from submission keys and 
             let selection = help_transition(cookie,help_session(cookie)?,"ask","&question=Shared+desk")?
             let form = help_transition(cookie,selection,"choose")?
             let fields = help_payload(form,"review")?
-            for extra in ["&field.extra=true","&field.blank=---","&field.=x"] {
+            let accepted_extra = http.call_req(form_request(HELP_PATH,"$fields$values&field.extra=true",cookie))
+            assert accepted_extra.status == 200
+            let extra_page = accepted_extra.body_text()?
+            assert extra_page.contains(">Extra<") && extra_page.contains(">true<")
+            for extra in ["&field.blank=---","&field.=x"] {
                 assert http.call_req(form_request(HELP_PATH,"$fields$values$extra",cookie)).status == 400
             }
             assert http.call_req(form_request(HELP_PATH,"$fields&field.blank=&field.blank=---",cookie)).status == 400
@@ -224,16 +228,21 @@ test "a full form keeps its control namespace separate from submission keys and 
             assert omitted.contains("No additional details.") && !help_payload(omitted,"order")?.contains("field.blank")
             let listed = help_transition(cookie,form,"review","&field.blank=--")?
             assert help_payload(listed,"order")?.contains("field.blank=--")
-            let result = help_transition(cookie,form,"review",values)?
-            assert result.contains("Empty string") && !result.contains("<café>")
-            let body = help_payload(result,"order")?
+            let result = help_transition(cookie,form,"review","$values&field.extra=note")?
+            assert result.contains("Empty string") && result.contains(">Extra<") && !result.contains("<café>")
+            let edit = help_transition(cookie,result,"revise")?
+            assert edit.contains("name='field.extra'") && edit.contains("value='note'")
+            let reviewed = help_transition(cookie,edit,"review",values)?
+            let body = help_payload(reviewed,"order")?
+            assert body.contains("field.extra=note")
             assert http.call_req(form_request("/app/catalog","$body&description_md=Ready",cookie)).status == 303
             let orders = current_orders(s)?.items("work_items")
             assert orders.len() == 1
             let facts = parse(pinned_values(orders[0])?)?
-            assert facts.fields.len() == 128 && facts.has("blank") && facts.text("blank") == ""
+            assert facts.fields.len() == 129 && facts.has("blank") && facts.text("blank") == ""
             assert facts.text("Fée & <café>") == "L'été & <Fée & <café>>"
             assert facts.text("csrf") == "L'été & <csrf>" && facts.text("id") == "L'été & <id>"
+            assert facts.text("field.key") == "L'été & <field.key>" && facts.text("extra") == "note"
         }
     }
 }
@@ -270,6 +279,112 @@ test "guided pages preserve the organization branding and personal settings with
                 assert menu.len() == 2 && !menu[1].split("</form>")[0].contains("Kubernetes")
             }
             assert current_orders(s)?.items("work_items").is_empty()
+        }
+    }
+}
+
+test "guided review preserves open-schema extension fields through edit and order submission" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-extra")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("extra.db")?)?
+        let _ = test_owner(s,.ApplyBlueprint,namespace_offering())?
+        let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Kubernetes extra","Kubernetes namespace notes."))?
+        provide { Web(s.clone()) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            let start = help_session(cookie)?
+            let suggestion = help_transition(cookie,start,"ask",HELP_QUERY)?
+            let form = help_transition(cookie,suggestion,"choose")?
+            let ready = help_transition(cookie,form,"review","$HELP_VALUES&field.extra=note")?
+            assert ready.contains("Review your request") && ready.contains(">Extra<") && ready.contains(">note<")
+            let edit = help_transition(cookie,ready,"revise")?
+            assert edit.contains("name='field.extra'") && edit.contains("value='note'")
+            let review = help_transition(cookie,edit,"review",HELP_VALUES)?
+            let order = help_payload(review,"order")?
+            assert order.contains("field.extra=note")
+            let saved = http.call_req(form_request("/app/catalog",order,cookie))
+            assert saved.status == 303
+            let items = current_orders(s)?.items("work_items")
+            assert items.len() == 1 &&
+                pinned_values(items[0])? == r#"{"environment":"staging","extra":"note","logs":false,"quantity":9007199254740993}"#
+        }
+    }
+}
+
+priv fn guided_recovery_case(s: Server,closed: bool,bad_extra: str,hidden_marker: str) -> bool
+    needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let spec = namespace_offering()
+    if closed {
+        let schema = parse(spec.require("json_schema")?)?
+        schema.toggle("additionalProperties",false)
+        spec.set("json_schema",schema.ordered())
+    }
+    let _ = test_owner(s,.ApplyBlueprint,spec)?
+    let _ = test_owner(s,.UpsertKnowledgeEntry,article_input("Kubernetes recovery","Kubernetes namespace notes."))?
+    let cookie = desk_login(TEST_CLIENT)?
+    let start = help_session(cookie)?
+    let suggestion = help_transition(cookie,start,"ask",HELP_QUERY)?
+    let form = help_transition(cookie,suggestion,"choose")?
+    let bad = help_transition(cookie,form,"review","$HELP_VALUES$bad_extra",400)?
+    if !bad.contains("role='alert'") || bad.contains(hidden_marker) { return false }
+    let review = help_transition(cookie,bad,"review",HELP_VALUES)?
+    if !review.contains("Review your request") { return false }
+    let order = help_payload(review,"order")?
+    if order.contains("field.tenant_id") || order.contains("field.extra") || order.contains("field.=") { return false }
+    let saved = http.call_req(form_request("/app/catalog",order,cookie))
+    if saved.status != 303 { return false }
+    let items = current_orders(s)?.items("work_items")
+    items.len() == 1 && pinned_values(items[0])? == r#"{"environment":"staging","logs":false,"quantity":9007199254740993}"#
+}
+
+test "guided review drops invalid closed, reserved and empty extras for corrected submission" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-recovery")?
+        defer dir.close_quiet()
+        let first = transport_fixture(dir.join("recovery-reserved.db")?)?
+        provide { Web(first.clone()) } {
+            assert guided_recovery_case(first,false,"&field.tenant_id=other","name='field.tenant_id'")?
+        }
+        let second = transport_fixture(dir.join("recovery-empty.db")?)?
+        provide { Web(second.clone()) } {
+            assert guided_recovery_case(second,false,"&field.=x","name='field.'")?
+        }
+        let third = transport_fixture(dir.join("recovery-closed.db")?)?
+        provide { Web(third.clone()) } {
+            assert guided_recovery_case(third,true,"&field.extra=note","name='field.extra'")?
+        }
+    }
+}
+
+test "guided review edits and submits extensions when the schema declares no properties" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("guided-empty-schema")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("empty.db")?)?
+        let _ = test_owner(s,.ApplyBlueprint,item_spec(r#"{"type":"object","properties":{}}"#))?
+        provide { Web(s.clone()) } {
+            let cookie = desk_login(TEST_CLIENT)?
+            let selection = help_transition(cookie,help_session(cookie)?,"ask","&question=Shared+desk")?
+            let initial = help_transition(cookie,selection,"choose")?
+            let order = help_payload(initial,"order")?
+            let body = order.replace("action=order","action=review")
+            let submitted = http.call_req(form_request(HELP_PATH,"$body&question=Shared+desk&field.extra=note&field.empty=",cookie))
+            if submitted.status != 200 { fail conflict("empty-schema review refused") }
+            let ready = submitted.body_text()?
+            assert ready.contains("Review your request") && ready.contains(">Extra<") && ready.contains(">note<") && ready.contains("Empty string")
+            let edit = help_transition(cookie,ready,"revise")?
+            assert edit.contains("name='field.extra'") && edit.contains("value='note'")
+            assert edit.contains("name='field.empty'")
+            let reviewed = help_transition(cookie,edit,"review")?
+            assert reviewed.contains("Review your request") && reviewed.contains("Empty string")
+            let payload = help_payload(reviewed,"order")?
+            assert payload.contains("field.extra=note") && payload.contains("field.empty=")
+            let saved = http.call_req(form_request("/app/catalog",payload,cookie))
+            if saved.status != 303 { fail conflict("empty-schema order refused") }
+            let items = current_orders(s)?.items("work_items")
+            assert items.len() == 1
+            let facts = parse(pinned_values(items[0])?)?
+            assert facts.fields.len() == 2 && facts.text("extra") == "note" && facts.has("empty") && facts.text("empty") == ""
         }
     }
 }

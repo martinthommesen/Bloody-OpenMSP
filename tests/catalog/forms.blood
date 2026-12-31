@@ -6,6 +6,18 @@ priv struct RequestForm {
     priv body: str
 }
 
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CatalogParityInput {
+    Declared, Extra, ExtraOnly, EmptyDeclared, EmptyExtra, InvalidDeclared,
+    Placeholder, ReservedExtra, EmptyKey, ExpectedControl, TooManyExtras
+}
+
+priv fn catalog_body(markup: str,id: str) -> str fails { Fault } {
+    let body = "action=order&tenant=acme&id=$id"
+    for key in ["action_key","revision","csrf"] { body.push("&$key=${hidden_value(markup,key)?}") }
+    body
+}
+
 priv fn catalog_fixture(s: Server,spec: Doc) -> RequestForm
     needs { http.App,std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
     let id = test_owner(s,.ApplyBlueprint,spec)?.child("blueprint").require("id")?
@@ -13,8 +25,7 @@ priv fn catalog_fixture(s: Server,spec: Doc) -> RequestForm
     let page = visit(address(.Catalog,"acme",id),cookie)
     if page.status != 200 { fail conflict("missing offering") }
     let markup = page.body_text()?
-    let body = "action=order&tenant=acme&id=$id"
-    for key in ["action_key","revision","csrf"] { body.push("&$key=${hidden_value(markup,key)?}") }
+    let body = catalog_body(markup,id)?
     RequestForm { cookie,markup,body }
 }
 
@@ -129,4 +140,325 @@ test "the selection placeholder never hides another declared string" {
     }
     raw.insert("value","---")
     assert !catalog_input(schema,raw,.BrowserForm)?.has("value")
+}
+
+priv fn parity_submission(input: CatalogParityInput) -> (str,str) {
+    match input {
+        .Declared => ("&field.value=ok",r#"{"value":"ok"}"#)
+        .Extra => ("&field.value=ok&field.extra=note",r#"{"extra":"note","value":"ok"}"#)
+        .ExtraOnly => ("&field.extra=note",r#"{"extra":"note"}"#)
+        .EmptyDeclared => ("&field.value=",r#"{"value":""}"#)
+        .EmptyExtra => ("&field.value=ok&field.extra=",r#"{"extra":"","value":"ok"}"#)
+        .InvalidDeclared => ("&field.value=invalid",r#"{"value":"invalid"}"#)
+        .Placeholder => ("&field.value=-","{}")
+        .ReservedExtra => ("&field.value=ok&field.tenant_id=other",r#"{"tenant_id":"other","value":"ok"}"#)
+        .EmptyKey => ("&field.=x",r#"{"":"x"}"#)
+        .ExpectedControl => ("&field.value=ok&field.expected_sequence=1",r#"{"expected_sequence":"1","value":"ok"}"#)
+        .TooManyExtras => {
+            let form = "&field.value=ok"
+            let direct = "{\"value\":\"ok\""
+            for i in 0..129 {
+                form.push("&field.extra_$i=x")
+                direct.push(",\"extra_$i\":\"x\"")
+            }
+            direct.push("}")
+            (form,direct)
+        }
+    }
+}
+
+priv fn parity_accepted(input: CatalogParityInput,open: bool,required: bool) -> bool {
+    match input {
+        .Declared | .EmptyDeclared => true,
+        .Extra | .EmptyExtra => open,
+        .ExtraOnly => open && !required,
+        .InvalidDeclared | .ReservedExtra | .EmptyKey | .ExpectedControl | .TooManyExtras => false,
+        .Placeholder => !required
+    }
+}
+
+priv fn catalog_parity_case(open: bool,required: bool,input: CatalogParityInput) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/parity/forms.db")?
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string","enum":["","ok"]}}}"#)?
+    schema.toggle("additionalProperties",open)
+    if required { schema.put<Vec<str>>("required",["value"]) }
+    let (form_fields,direct_fields) = parity_submission(input)
+    let accepted = parity_accepted(input,open,required)
+    provide { Web(server.clone()) } {
+        let form = catalog_fixture(server,item_spec(schema.ordered()))?
+        if !form.markup.contains("<option value='-'>Choose") || !form.markup.contains("Empty string</option>") { return false }
+        let before = current_orders(server)?
+        let line = request_line("access.desk","desk")
+        line.set("service_characteristics_json",direct_fields)
+        let direct_order = order_request([line])
+        direct_order.set("title","Shared desk")
+        direct_order.set("idempotency_key","parity-direct")
+        if !accepted {
+            let direct_attempt = try test_owner(server,.CreateWorkItem,direct_order)
+            let .Err(problem) = direct_attempt else { return false }
+            if problem.status != 400 || current_orders(server)?.ordered() != before.ordered() { return false }
+            let res = submit_offering(form,form_fields)
+            if res.status != 400 || current_orders(server)?.ordered() != before.ordered() { return false }
+            let body = res.body_text()?
+            return body.contains(problem.message)
+        }
+        let form_res = submit_offering(form,form_fields)
+        if form_res.status != 303 { return false }
+        let location = (form_res.header("Location") ?? "").to_owned()
+        if location.is_empty() { return false }
+        let form_orders = current_orders(server)?.items("work_items")
+        if form_orders.len() != 1 { return false }
+        let form_item = form_orders[0].clone()
+        let form_retry = submit_offering(form,form_fields)
+        if form_retry.status != 303 || form_retry.header("Location") != .Some(location.clone()) ||
+            current_orders(server)?.items("work_items").len() != 1 { return false }
+        let direct_res = test_owner(server,.CreateWorkItem,direct_order)?
+        let direct_item = direct_res.child("work_item")
+        let direct_retry = test_owner(server,.CreateWorkItem,direct_order)?
+        if direct_retry.child("work_item").ordered() != direct_item.ordered() { return false }
+        let orders = current_orders(server)?.items("work_items")
+        if orders.len() != 2 { return false }
+        let expected_fields = parse(direct_fields)?.ordered()
+        if pinned_values(form_item)? != expected_fields || pinned_values(direct_item)? != expected_fields { return false }
+        if form_item.text("blueprint_id") != direct_item.text("blueprint_id") ||
+            form_item.child("pinned_spec").ordered() != direct_item.child("pinned_spec").ordered() { return false }
+        let form_lines = form_item.read<Vec<Doc>>("order_items")?
+        let direct_lines = direct_item.read<Vec<Doc>>("order_items")?
+        if form_lines.len() != 1 || direct_lines.len() != 1 { return false }
+        let form_plan = form_lines[0].clone().child("plan")
+        let direct_plan = direct_lines[0].clone().child("plan")
+        if form_plan.ordered() != direct_plan.ordered() ||
+            form_plan.text("spec_digest") != digest(direct_item.child("pinned_spec").ordered()) ||
+            form_item.text("title") != direct_item.text("title") ||
+            form_item.text("kind") != direct_item.text("kind") { return false }
+        true
+    }
+}
+
+priv fn check_catalog_parity(open: bool,required: bool,input: CatalogParityInput) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        catalog_parity_case(open,required,input) ?? false
+    }
+}
+
+test "workspace form and direct orders share open-schema fields, closed-schema refusals and exact retries" {
+    for open in [false,true] {
+        for required in [false,true] {
+            for input in CatalogParityInput.values() {
+                assert check_catalog_parity(open,required,input)
+            }
+        }
+    }
+}
+
+test "closed-schema requests share required-before-unknown validation precedence" {
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"#)?
+    let raw = Map.new<str,str>()
+    raw.insert("extra","note")
+    let form = try catalog_input(schema,raw,.Explicit)
+    assert form is .Err(e) && e.message == "missing value"
+    let direct = try check_fields(schema,parse(r#"{"extra":"note"}"#)?)
+    assert direct is .Err(e) && e.message == "missing value"
+    let open = schema.clone()
+    open.toggle("additionalProperties",true)
+    open.remove("required")
+    let allowed = catalog_input(open,raw,.Explicit)?
+    assert allowed.read<str>("extra")? == "note"
+}
+
+priv fn catalog_recovery_case_inner(open: bool,bad_fields: str,hidden_marker: str,preserve_extra: bool) -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/recovery/forms.db")?
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string","enum":["","ok"]}},"required":["value"]}"#)?
+    schema.toggle("additionalProperties",open)
+    provide { Web(server.clone()) } {
+        let form = catalog_fixture(server,item_spec(schema.ordered()))?
+        let before = current_orders(server)?
+        let res = submit_offering(form,bad_fields)
+        if res.status != 400 || current_orders(server)?.ordered() != before.ordered() { return false }
+        let markup = res.body_text()?
+        let id = hidden_value(form.markup,"id")?
+        let body = catalog_body(markup,id)?
+        if preserve_extra {
+            if !markup.contains(hidden_marker) { return false }
+            let extra = hidden_value(markup,"field.extra")?
+            let corrected = http.call_req(form_request("/app/catalog","$body&field.value=ok&field.extra=$extra",form.cookie))
+            if corrected.status != 303 { return false }
+            let orders = current_orders(server)?.items("work_items")
+            return orders.len() == 1 && pinned_values(orders[0])? == r#"{"extra":"note","value":"ok"}"#
+        }
+        if markup.contains(hidden_marker) { return false }
+        let corrected = http.call_req(form_request("/app/catalog","$body&field.value=ok",form.cookie))
+        if corrected.status != 303 { return false }
+        let orders = current_orders(server)?.items("work_items")
+        orders.len() == 1 && pinned_values(orders[0])? == r#"{"value":"ok"}"#
+    }
+}
+
+priv fn check_catalog_recovery(open: bool,bad_fields: str,hidden_marker: str,preserve_extra: bool = false) -> bool {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        catalog_recovery_case_inner(open,bad_fields,hidden_marker,preserve_extra) ?? false
+    }
+}
+
+test "workspace catalog drops invalid extras on error and preserves valid extras for corrected submit" {
+    assert check_catalog_recovery(false,"&field.value=ok&field.extra=note","name='field.extra'")
+    assert check_catalog_recovery(false,"&field.extra=note","name='field.extra'")
+    assert check_catalog_recovery(true,"&field.value=ok&field.tenant_id=other","name='field.tenant_id'")
+    assert check_catalog_recovery(true,"&field.value=ok&field.=x","name='field.'")
+    assert check_catalog_recovery(true,"&field.value=invalid&field.extra=note","name='field.extra'",true)
+}
+
+priv fn catalog_over_limit_recovery() -> bool
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } fails { Fault,std.Malformed } {
+    let server = transport_fixture("/recovery/limit.db")?
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#)?
+    provide { Web(server.clone()) } {
+        let form = catalog_fixture(server,item_spec(schema.ordered()))?
+        let before = current_orders(server)?
+        let bad = "&field.value=ok"
+        for i in 0..129 { bad.push("&field.extra_$i=x") }
+        let res = submit_offering(form,bad)
+        if res.status != 400 || current_orders(server)?.ordered() != before.ordered() { return false }
+        let markup = res.body_text()?
+        if !markup.contains("name='field.extra_0'") || markup.contains("name='field.extra_128'") { return false }
+        let id = hidden_value(form.markup,"id")?
+        let body = catalog_body(markup,id)?
+        let corrected = "&field.value=ok"
+        for i in 0..128 { corrected.push("&field.extra_$i=x") }
+        let saved = http.call_req(form_request("/app/catalog","$body$corrected",form.cookie))
+        if saved.status != 303 { return false }
+        let orders = current_orders(server)?.items("work_items")
+        orders.len() == 1 && parse(pinned_values(orders[0])?)?.fields.len() == 129
+    }
+}
+
+test "workspace recovery drops extensions beyond the shared allowance" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        assert catalog_over_limit_recovery() ?? false
+    }
+}
+
+test "declared command-shaped fields keep schema semantics while undeclared extensions reject controls" {
+    let declared = trial_tx()
+    let schema = parse(r#"{"type":"object","properties":{"value":{"type":"string"},"tenant_id":{"type":"string"},"assigned_team_id":{"type":"string"},"idempotency_key":{"type":"string"},"field.value":{"type":"string"},"nested.tenant_id":{"type":"string"}}}"#)?
+    let _ = install_desk(mut declared,item_spec(schema.ordered()))?
+    let line = request_line("access.desk","desk")
+    line.set("service_characteristics_json",r#"{"assigned_team_id":"team-value","field.value":"nested","idempotency_key":"key-value","nested.tenant_id":"nested-tenant","tenant_id":"tenant-value","value":"ok"}"#)
+    let saved = commit_test(mut declared,.CreateWorkItem,order_request([line]))?.child("work_item")
+    assert pinned_values(saved)? == r#"{"assigned_team_id":"team-value","field.value":"nested","idempotency_key":"key-value","nested.tenant_id":"nested-tenant","tenant_id":"tenant-value","value":"ok"}"#
+    let t = trial_tx()
+    let open = parse(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)?
+    let _ = install_desk(mut t,item_spec(open.ordered()))?
+    for key in ["tenant_id","target_tenant_id","assigned_team_id","assignee_pseudonym_id","requester_pseudonym_id","idempotency_key","action_key","blueprint_id","work_item_id","consistency","page","page_size","page_token","offset","min_jetstream_seq","expected_store_epoch_id","max_batch_entries","expected_from_seq","expected_revision","expected_override_id","expected_override_version","expected_sequence","expected_term_index","expected_count","expected_row_count","expected_line_count","expected_site_count","expected_skipped_site_count","expected_remaining_minor","expected_quantity","expected_received_quantity"] {
+        let before = std.json.encode(t.data)
+        let bad = request_line("access.desk","desk")
+        bad.set("service_characteristics_json","{\"$key\":\"other\",\"value\":\"ok\"}")
+        let result = try commit_test(mut t,.CreateWorkItem,order_request([bad]))
+        assert result is .Err(e) && e.status == 400 && std.json.encode(t.data) == before
+    }
+    let before_empty = std.json.encode(t.data)
+    for reserved in ["expected_amount_minor","expected_coverage_token","expected_duty_version","expected_payload_digest","expected_total_minor","expected_terms_digest"] {
+        let extra = field(reserved,"other")
+        extra.set("value","ok")
+        let reserved_line = request_line("access.desk","desk")
+        reserved_line.set("service_characteristics_json",extra.ordered())
+        assert refused_command(mut t,.CreateWorkItem,order_request([reserved_line]),400)
+    }
+    assert std.json.encode(t.data) == before_empty
+    let empty = request_line("access.desk","desk")
+    empty.set("service_characteristics_json",r#"{"":"x","value":"ok"}"#)
+    let empty_result = try commit_test(mut t,.CreateWorkItem,order_request([empty]))
+    assert empty_result is .Err(e) && e.status == 400 && std.json.encode(t.data) == before_empty
+}
+
+test "direct expanded extras accept exact JSON values and share the bounded extension policy" {
+    let t = trial_tx()
+    let open = parse(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)?
+    let _ = install_desk(mut t,item_spec(open.ordered()))?
+    let exact = request_line("access.desk","desk")
+    exact.set("service_characteristics_json",r#"{"enabled":true,"nested":{"count":2},"number":7,"value":"ok"}"#)
+    let saved = commit_test(mut t,.CreateWorkItem,order_request([exact]))?.child("work_item")
+    assert pinned_values(saved)? == r#"{"enabled":true,"nested":{"count":2},"number":7,"value":"ok"}"#
+    let bounded = field("value","ok")
+    for i in 0..128 { bounded.set("extra_$i","x") }
+    let allowed = request_line("access.desk","desk")
+    allowed.set("service_characteristics_json",bounded.ordered())
+    let accepted = commit_test(mut t,.CreateWorkItem,order_request([allowed]))?.child("work_item")
+    assert parse(pinned_values(accepted)?)?.fields.len() == 129
+    let before = std.json.encode(t.data)
+    let over = bounded.clone()
+    over.set("extra_128","x")
+    let refused_line = request_line("access.desk","desk")
+    refused_line.set("service_characteristics_json",over.ordered())
+    let refused = try commit_test(mut t,.CreateWorkItem,order_request([refused_line]))
+    assert refused is .Err(e) && e.status == 400 && std.json.encode(t.data) == before
+    let wide_t = trial_tx()
+    let props = Doc {}
+    for i in 0..128 { props.put("field_$i",field("type","string")) }
+    let wide = field("type","object")
+    wide.put("properties",props)
+    let _ = install_desk(mut wide_t,item_spec(wide.ordered()))?
+    let values = field("extra","note")
+    for i in 0..128 { values.set("field_$i","x") }
+    let line = request_line("access.desk","desk")
+    line.set("service_characteristics_json",values.ordered())
+    let saved = commit_test(mut wide_t,.CreateWorkItem,order_request([line]))?.child("work_item")
+    assert parse(pinned_values(saved)?)?.fields.len() == 129
+}
+
+test "work edits at capacity allow one replacement and reject a 129th extension without consuming the key" {
+    let t = trial_tx()
+    let _ = install_desk(mut t,item_spec(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#))?
+    let fields = field("value","ok")
+    for i in 0..128 { fields.set("extra_$i","original") }
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title","Allowance")
+    q.set("blueprint_id","access.desk")
+    q.set("custom_fields_json",fields.ordered())
+    let created = commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+    let change = field("work_item_id",created.require("id")?)
+    change.number("expected_version",created.num("version"))
+    change.set("idempotency_key","edit-fields-at-capacity")
+    fields.set("extra_128","one too many")
+    change.set("custom_fields_json",fields.ordered())
+    let before = std.json.encode(t.data)
+    assert refused_command(mut t,.UpdateWorkItem,change,400) && std.json.encode(t.data) == before
+    fields.remove("extra_128")
+    fields.set("extra_37","changed")
+    change.set("custom_fields_json",fields.ordered())
+    let saved = commit_test(mut t,.UpdateWorkItem,change)?
+    assert saved.child("work_item").text("custom_fields_json") == fields.ordered()
+    let written = std.json.encode(t.data)
+    assert commit_test(mut t,.UpdateWorkItem,change)?.ordered() == saved.ordered() && std.json.encode(t.data) == written
+}
+
+test "stored extension fields remain usable on work updates while new controls are rejected" {
+    let t = trial_tx()
+    let open = parse(r#"{"type":"object","properties":{"value":{"type":"string"}}}"#)?
+    let _ = install_desk(mut t,item_spec(open.ordered()))?
+    let q = field("kind","TROUBLE_TICKET")
+    q.set("title","Stored extension")
+    q.set("blueprint_id","access.desk")
+    q.set("custom_fields_json",r#"{"value":"ok"}"#)
+    let created = commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+    let id = created.require("id")?
+    let stored = created.clone()
+    let old_fields = field("value","ok")
+    old_fields.set("expected_sequence","legacy")
+    for i in 0..129 { old_fields.set("legacy_$i","x") }
+    stored.set("custom_fields_json",old_fields.ordered())
+    let row = t.save("work_item",id,stored)
+    let edit = field("work_item_id",id)
+    edit.number("expected_version",row.num("version"))
+    edit.set("title","Updated")
+    let updated = commit_test(mut t,.UpdateWorkItem,edit)?.child("work_item")
+    assert updated.text("title") == "Updated" && updated.text("custom_fields_json") == old_fields.ordered()
+    let before = std.json.encode(t.data)
+    let rejected = field("work_item_id",id)
+    rejected.number("expected_version",updated.num("version"))
+    rejected.set("custom_fields_json",r#"{"expected_quantity":"new","value":"ok"}"#)
+    let result = try commit_test(mut t,.UpdateWorkItem,rejected)
+    assert result is .Err(e) && e.status == 400 && std.json.encode(t.data) == before
 }
