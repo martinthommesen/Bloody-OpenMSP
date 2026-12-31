@@ -1,12 +1,31 @@
-# Review one carrier outage across three sites
+# Review a carrier outage against independent evidence
 
 [Verification guide](../verification.md) · [Site setup](../../tests/decisions/carrier/branches.blood) · [Scenario](../../tests/decisions/carrier/period.blood)
 
-Run the following command from the checkout root with Blood 0.0.23. The scenario uses synthetic identities, a simulated clock and a disposable store.
+Read the [answer key](decision-carrier-answers.md) before running the comparison. The [inputs and expected results](../../tests/decisions/carrier/fixtures) were committed at [21e82cec](https://github.com/martinthommesen/Bloody-OpenMSP/commit/21e82cec2df2a872e293c5d2d40cf45bd1c78568). You can inspect them without running OpenMSP. Run these checks from the checkout root with Blood 0.0.23. They use synthetic identities, a simulated clock and disposable stores.
 
 ```sh
-blood test tests/decisions/carrier tests/decisions/period/comparison.blood tests/state/topology/shared.blood --engine native
+blood test tests/decisions/carrier tests/decisions/period/comparison.blood tests/state/topology/shared.blood tests/state/decisions/period/evidence.blood --engine native --show-output
 ```
+
+## Independent comparison
+
+The [input reader](../../tests/decisions/carrier/sources.blood) loads separate operator and witness reports. The [comparison](../../tests/decisions/carrier/control.blood) assigns each report to a service, records the buyer's response and requires a separate resolver. The depot adds a control to the three-site exercise: both reports use the same original signal. The result is `NOT_INDEPENDENT`, even though the authors and report references differ.
+
+The [reopen check](../../tests/decisions/carrier/reopen.blood) reads each decision through `GetServiceDecision` after reopening SQLite. It checks the service, status, calculation, proposals, retry receipt and audit chain. Here is the mismatch report against the original answer key:
+
+| Input | Warehouse | Store | Clinic | Depot |
+| --- | --- | --- | --- | --- |
+| Original streams | Match | Match | Match | Match |
+| Only the store witness end changes to 11:01 | Match | **Mismatch** | Match | Match |
+
+With the changed input the store is `CONTRADICTORY` and `UNRESOLVED`. It has no selected calculation or credit. The supplier claim remains a separate warehouse proposal. Matching the clinic and depot means they correctly remain unresolved.
+
+The [notice and timing checks](../../tests/decisions/carrier/notices.blood) move the eligible 20-minute window, reject reuse, preserve the earlier decision in history and void the pending credit. They also check a window entirely outside the interruption, escalation exactly at the challenge deadline, the last fresh report and the exclusive supplier filing deadline.
+
+The [period evidence model](../../tests/state/decisions/period/evidence.blood) explores 1,210 states and 33,880 transitions across the two reports and five combinations of source identifiers. It checks how the production comparison classifies evidence. Source identifiers are assertions: the exercise cannot verify a physical probe's origin, the independence of two real organizations or the terms of a real contract.
+
+## Three-site service and access checks
 
 Three sites in one company share a carrier resource. At each site a worker fulfils a reviewed order. The site accepts the handover and activates the service. Each authorized buyer approves a separate April 2027 schedule covering 43,200 minutes.
 
