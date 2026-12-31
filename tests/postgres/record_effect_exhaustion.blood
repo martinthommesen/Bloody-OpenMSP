@@ -125,6 +125,34 @@ priv fn record_effect_complete_fixture(attempt: u64,expiry: u64,sequence: u64,no
     t
 }
 
+priv fn record_effect_pending_version_fixture(version: u64,sequence: u64) -> Tx fails { Fault } {
+    let t = queued_alarms(1)?
+    let row = t.all("delivery")[0].clone()
+    let id = row.require("id")?
+    row.number("version",version)
+    put_row(mut t.data,"delivery",id,row)
+    record_effect_set_sequence(mut t,sequence)
+    t
+}
+
+priv fn record_effect_expired_version_fixture(version: u64,sequence: u64) -> Tx fails { Fault } {
+    let t = record_effect_expired_fixture(1,0,sequence)?
+    let row = t.all("delivery")[0].clone()
+    let id = row.require("id")?
+    row.number("version",version)
+    put_row(mut t.data,"delivery",id,row)
+    t
+}
+
+priv fn record_effect_active_version_fixture(version: u64,sequence: u64,now: u64,expiry: u64) -> Tx fails { Fault } {
+    let t = record_effect_complete_fixture(1,expiry,sequence,now)?
+    let row = t.all("delivery")[0].clone()
+    let id = row.require("id")?
+    row.number("version",version)
+    put_row(mut t.data,"delivery",id,row)
+    t
+}
+
 priv fn record_effect_report(id: str,code: u64) -> Doc {
     let q = field("delivery_id",id)
     q.set("lease","effect-lease")
@@ -137,6 +165,106 @@ priv fn record_effect_all_status(t: Tx,status: DeliveryStatus) -> bool fails { F
     if rows.is_empty() { return false }
     for row in rows { if row.read<DeliveryStatus>("status")? != status { return false } }
     true
+}
+
+priv fn record_effect_claim_pending_max_minus_one_refused() -> bool fails { Fault } {
+    let t = record_effect_pending_version_fixture(std.u64.MAX-1,10)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let ids = delivery_candidates(t,p,ask)?
+    if ids.len() != 1 { return false }
+    validate_delivery_rows(t,p,ids)?
+    let before = std.json.encode(t.data)
+    let before_p = std.json.encode(p)
+    let before_directory = std.json.encode(t.directory)
+    let refused = try commit_test(mut t,.ClaimDelivery,ask)
+    if !(refused is .Err(e) && e.status == 409 && e.message == "record revision exhausted" &&
+        std.json.encode(t.data) == before && std.json.encode(p) == before_p &&
+        std.json.encode(t.directory) == before_directory && p.jobs == delivery_index(t.data)?) { return false }
+    let row = t.all("delivery")[0].clone()
+    row.read<DeliveryStatus>("status")? == .Pending && row.num("version") == std.u64.MAX-1 &&
+        row.num("attempt_count") == 0 && !row.has("lease_hash") && !row.has("lease_actor")
+}
+
+priv fn record_effect_claim_max_minus_two_completes() -> bool fails { Fault } {
+    let t = record_effect_pending_version_fixture(std.u64.MAX-2,10)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let ids = delivery_candidates(t,p,ask)?
+    if ids.len() != 1 { return false }
+    validate_delivery_rows(t,p,ids)?
+    let grant = commit_test(mut t,.ClaimDelivery,ask)?
+    let ticket = grant.child("delivery")
+    let id = ticket.require("id")?
+    let row = t.get("delivery",id)?
+    if !(ticket.num("version") == std.u64.MAX-1 && row.read<DeliveryStatus>("status")? == .Sending &&
+        row.num("version") == std.u64.MAX-1 && row.num("attempt_count") == 1) { return false }
+    refresh_delivery_index(mut p,t)?
+    if !(p.jobs.len() == 1 && p.jobs[0].revision == std.u64.MAX-1 && p.jobs == delivery_index(t.data)?) { return false }
+    p.sequence = t.seq()
+    p.first = t.data.first_hash()
+    p.head = t.head()
+    p.rows = t.data.rows.len()
+    p.receipts = t.data.receipts.len()
+    t.data.archived = record_prefix(p)
+    t.data.journal = []
+    let wrong = t.clone()
+    let wrong_q = delivery_report(ticket.clone(),204)
+    wrong_q.set("lease","wrong")
+    if !(refused_command(mut wrong,.CompleteDelivery,wrong_q,403) &&
+        std.json.encode(wrong.data) == std.json.encode(t.data)) { return false }
+    let expired = t.clone()
+    expired.now = ticket.read<u64>("next_attempt_at")?
+    if !(refused_command(mut expired,.CompleteDelivery,delivery_report(ticket.clone(),204),403) &&
+        std.json.encode(expired.data) == std.json.encode(t.data)) { return false }
+    let reply = commit_test(mut t,.CompleteDelivery,delivery_report(ticket,204))?
+    let done = t.get("delivery",id)?
+    if !(reply.text("status") == "delivered" && done.read<DeliveryStatus>("status")? == .Delivered &&
+        done.num("version") == std.u64.MAX && t.seq() == 12 && t.data.journal.len() == 1) { return false }
+    refresh_delivery_index(mut p,t)?
+    p.jobs.is_empty() && p.jobs == delivery_index(t.data)?
+}
+
+priv fn record_effect_claim_expire_max_minus_one() -> bool fails { Fault } {
+    let t = record_effect_expired_version_fixture(std.u64.MAX-1,10)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let ids = delivery_candidates(t,p,ask)?
+    if ids.len() != 1 { return false }
+    let reply = commit_test(mut t,.ClaimDelivery,ask)?
+    let row = t.all("delivery")[0].clone()
+    if !(reply.flag("idle") && reply.num("expired_deliveries") == 1 &&
+        row.read<DeliveryStatus>("status")? == .DeadLetter && row.num("version") == std.u64.MAX &&
+        t.seq() == 11 && t.data.journal.len() == 1) { return false }
+    refresh_delivery_index(mut p,t)?
+    p.jobs.is_empty() && p.jobs == delivery_index(t.data)?
+}
+
+priv fn record_effect_complete_exhausted_lease() -> bool fails { Fault } {
+    let t = record_effect_active_version_fixture(std.u64.MAX,10,std.u64.MAX-1,std.u64.MAX)?
+    let id = t.all("delivery")[0].require("id")?
+    t.op = .CompleteDelivery
+    let p = worker_checkpoint(t)?
+    let good = record_effect_report(id,204)
+    let ids = delivery_candidates(t,p,good)?
+    if ids.len() != 1 { return false }
+    let checked = try validate_delivery_rows(t,p,ids)
+    if checked.is_err() { return false }
+    let wrong = good.clone()
+    wrong.set("lease","wrong")
+    if !(refused_command(mut t,.CompleteDelivery,wrong,403) &&
+        p.jobs == delivery_index(t.data)?) { return false }
+    let expired = t.clone()
+    expired.now = std.u64.MAX
+    if !(refused_command(mut expired,.CompleteDelivery,good,403) &&
+        std.json.encode(expired.data) == std.json.encode(t.data)) { return false }
+    let before = std.json.encode(t.data)
+    let refused = try commit_test(mut t,.CompleteDelivery,good)
+    refused is .Err(e) && e.status == 409 && e.message == "record revision exhausted" &&
+        std.json.encode(t.data) == before && p.jobs == delivery_index(t.data)?
 }
 
 test "record effect exhaustion refuses only actual overflowing alarm and delivery writes" {
@@ -358,6 +486,12 @@ test "record effect exhaustion refuses only actual overflowing alarm and deliver
         std.json.encode(p) == before_p && p.jobs == delivery_index(t.data)?
     let refused = refused_command(mut t,.ClaimDelivery,ask,409)
     assert refused && std.json.encode(p) == before_p && p.jobs == delivery_index(t.data)?
+
+    // Active-lease revision boundaries use the shared production oracles.
+    assert record_effect_claim_pending_max_minus_one_refused()?
+    assert record_effect_claim_max_minus_two_completes()?
+    assert record_effect_claim_expire_max_minus_one()?
+    assert record_effect_complete_exhausted_lease()?
 
     // A production-registered filtered hub denies a new delivery, and a
     // synthetic prehistory maximum-revision unmodified slot does not reserve a

@@ -1,0 +1,155 @@
+namespace openmsp
+
+priv fn case_reading(mut t: Tx,item: ResponseFixture,ready: bool,latency: u64,interval: u64 = 2) -> Doc fails { Fault } {
+    t.now += interval
+    let q = sample_input(t,item.monitor,"DECLARED",ready)?
+    let values = q.child("values")
+    values.put("latency",field("value",latency))
+    q.put("values",values)
+    let _ = attributed_sample(mut t,q)?
+    q
+}
+
+priv fn impaired_delivery(mut t: Tx) -> SupportedDelivery fails { Fault } {
+    let site = site_fixture(mut t,"","dock")?
+    let q = monitor_definition(site,"dock-link","DECLARED")?
+    q.set("resource_uri","sid:device:dock-link")
+    let profile = q.child("profile")
+    let measures = profile.items("measures")
+    let policy = measures[0].child("policy")
+    policy.put("threshold",parse(r#"{"direction":"LOW","trigger":0,"clear":1}"#)?)
+    measures[0].put("policy",policy)
+    measures.push(parse(r#"{"key":"latency","impact":"PERFORMANCE","policy":{"kind":"GAUGE","unit":"ms","stale_after_secs":20,"threshold":{"direction":"HIGH","trigger":100,"clear":50}}}"#)?)
+    profile.put("measures",measures)
+    q.put("profile",profile)
+    let monitor = scoped_call(mut t,"RegisterMonitor",q)?.child("monitor").require("id")?
+    let node = map_resource(mut t,site,"path",monitor)?
+    let service = map_branch(mut t,site,"dock-network",node)?
+    let item = ResponseFixture { site,monitor,node,service }
+    let _ = enroll_response(mut t,item,3)?
+    let _ = case_reading(mut t,item,true,20)?
+    let d = accept_delivery(mut t,item,true,true)?
+    let settings = action_configuration(item)
+    let actions = settings.child("policy")
+    actions.toggle("include_impairment",true)
+    settings.put("policy",actions)
+    let _ = apply_reviewed_policy(mut t,settings)?
+    let _ = case_reading(mut t,item,true,150)?
+    d
+}
+
+test "a confirmed outage replaces the current impairment on one case without a second interruption notice" {
+    let t = trial_tx()
+    let d = impaired_delivery(mut t)?
+    let item = d.item
+    assert map_status(mut t,item.service,0)?.text("status") == "IMPAIRED"
+    let first = service_cases(mut t,item)?[0]
+    let id = first.require("id")?
+    let work = first.require("work_item_id")?
+    let request = conversation(item.site,id)
+    assert first.text("initial_impact") == "IMPAIRED" && first.text("current_impact") == "IMPAIRED"
+    assert !first.flag("priority_review_required") && first.num("impact_observed_at") == t.now
+    assert t.get("work_item",work)?.num("priority") == 3
+    let ticket = field("id_or_display_key",work)
+    let initial = scoped_call(mut t,"GetWorkItem",ticket)?.child("work_item")
+    assert initial.text("current_impact") == "IMPAIRED" && initial.text("severity") == "MAJOR"
+    let original = scoped_call(mut t,"GetServiceCase",request)?
+    assert case_caption(original.child("case"))? == "Service impairment"
+    let notice = service_notices(mut t,item)?[0]
+    assert notice.text("kind") == "IMPAIRED"
+    let outage = case_reading(mut t,item,false,150)?
+    assert map_status(mut t,item.service,0)?.text("status") == "FAILED"
+    assert impact_rows(mut t,item)?.len() == 1 && impact_row(mut t,item)?.text("status") == "OUTAGE"
+    let before = t.seq()
+    let _ = attributed_sample(mut t,outage)?
+    assert t.seq() == before
+    let current = scoped_call(mut t,"GetWorkItem",ticket)?.child("work_item")
+    assert current.text("current_impact") == "OUTAGE" && current.flag("priority_review_required")
+    assert current.num("priority") == 3 && current.num("version") == initial.num("version")
+    assert current.text("title") == initial.text("title") && current.text("severity") == initial.text("severity")
+    assert t.all("work_item").len() == 1 && t.all("timeline").is_empty()
+    assert t.all("action_authority").len() == 1 && t.all("service_action")[0].text("case_id") == id
+    let staff = scoped_call(mut t,"GetServiceCase",request)?
+    assert staff.child("case").flag("priority_review_required") && staff.child("case").num("priority") == 3
+    assert staff.items("deadlines").len() == 2
+    for i in 0..2 {
+        let due = original.items("deadlines")[i].time("projected_breach_at")?
+        assert due > t.now && staff.items("deadlines")[i].time("projected_breach_at")? == due
+    }
+    t.who = site_principal("lee")
+    let rows = service_cases(mut t,item)?
+    let detail = scoped_call(mut t,"GetServiceCase",request)?.child("case")
+    assert rows.len() == 1 && rows[0].text("id") == id && detail.text("id") == id
+    assert service_notices(mut t,item)?.len() == 1 && service_notices(mut t,item)?[0].text("id") == notice.text("id")
+    assert case_caption(detail)? == "Service outage"
+    for row in [rows[0].clone(),detail.clone()] {
+        assert row.text("initial_impact") == "IMPAIRED" && row.text("current_impact") == "OUTAGE"
+        assert row.num("impact_observed_at") == t.now
+        assert !row.has("work_item_id") && !row.has("suggested_priority") && !row.has("priority_review_required")
+        assert !row.has("priority") && !row.has("opening_priority") && !row.has("proof") && !row.has("impact_id")
+    }
+    assert refused_command(mut t,.GetWorkItem,ticket,404)
+}
+
+test "monitoring preserves staff edits and a separate customer report through changing evidence and recovery" {
+    let t = trial_tx()
+    let d = impaired_delivery(mut t)?
+    let item = d.item
+    let opened = service_cases(mut t,item)?[0]
+    let id = opened.require("id")?
+    let link = conversation(item.site,id)
+    let work = opened.require("work_item_id")?
+    let update = field("work_item_id",work)
+    update.number("expected_version",opened.num("work_version"))
+    update.number("priority",1)
+    update.set("title","Dispatch field engineer")
+    let changed = scoped_call(mut t,"UpdateWorkItem",update)?.child("work_item")
+    let comment = field("work_item_id",work)
+    comment.set("body_md","Track customer updates with the duty manager")
+    comment.set("visibility","MSP_INTERNAL")
+    let _ = scoped_call(mut t,"AppendTimelineEntry",comment)?
+    let timeline = std.json.encode(t.all("timeline"))
+    t.who = site_principal("lee")
+    let input = request_for(d)
+    input.set("related_case_id",id)
+    let personal = scoped_call(mut t,"RequestServiceSupport",input)?.child("case").require("id")?
+    let private_case = conversation(item.site,personal)
+    t.who = agreement_owner()
+    for online in [false,true,false] {
+        let _ = case_reading(mut t,item,online,150)?
+        t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("invalid monitoring snapshot")
+        let row = scoped_call(mut t,"GetServiceCase",link)?.child("case")
+        assert row.text("current_impact") == (if online { "IMPAIRED" } else { "OUTAGE" })
+        assert row.text("initial_impact") == "IMPAIRED" && row.num("impact_observed_at") == t.now
+        assert row.num("priority") == 1 && row.num("opening_priority") == 3 && row.flag("priority_review_required") == !online
+        assert t.get("work_item",work)?.ordered() == changed.ordered()
+        assert std.json.encode(t.all("timeline")) == timeline && service_notices(mut t,item)?.len() == 1
+    }
+    t.now += 21
+    let _ = assess_response(mut t)?
+    let unknown = scoped_call(mut t,"GetServiceCase",link)?.child("case")
+    assert case_caption(unknown)? == "Service impact uncertain" && !unknown.has("impact_observed_at")
+    assert unknown.num("impact_assessed_at") == t.now && !unknown.flag("priority_review_required")
+    let _ = case_reading(mut t,item,true,20)?
+    let verifying = scoped_call(mut t,"GetServiceCase",link)?.child("case")
+    assert case_caption(verifying)? == "Verifying recovery" && verifying.text("lifecycle_state") == "OPEN"
+    assert service_notices(mut t,item)?.len() == 1
+    let _ = case_reading(mut t,item,true,20,3)?
+    let done = scoped_call(mut t,"GetServiceCase",link)?
+    assert case_caption(done.child("case"))? == "Service restored" && done.child("case").text("lifecycle_state") == "RESOLVED"
+    assert done.child("case").num("priority") == 1 && t.get("work_item",work)?.text("title") == "Dispatch field engineer"
+    assert t.all("timeline").len() == 2 && t.all("timeline")[1].text("to_lifecycle_state") == "RESOLVED"
+    for deadline in done.items("deadlines") {
+        if deadline.text("metric_kind") == "resolution" { assert deadline.has("completed_at") }
+    }
+    t.who = site_principal("lee")
+    let report = scoped_call(mut t,"GetServiceCase",private_case)?.child("case")
+    assert report.text("lifecycle_state") == "OPEN" && !report.has("current_impact")
+    assert service_cases(mut t,item)?.len() == 2 && t.all("work_item").len() == 2
+    let notices = service_notices(mut t,item)?
+    assert notices.len() == 2 && notices[0].text("kind") == "RESTORED" && notices[1].text("kind") == "IMPAIRED"
+    let _ = case_reading(mut t,item,false,150)?
+    assert scoped_call(mut t,"GetServiceCase",link)?.child("case").text("current_impact") == "RECOVERED"
+    assert service_cases(mut t,item)?.len() == 3 && service_notices(mut t,item)?.len() == 3
+    assert verify_journal(t).flag("chain_intact")
+}

@@ -1,0 +1,101 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CaseImpactModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum CaseAuthority { Current, Disabled, Withdrawn, LostAccess }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct CaseImpactState {
+    priv authority: CaseAuthority = .Current
+    priv manual: bool = false
+    priv restart: bool = false
+    priv restored: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum CaseImpactStep { Authority(CaseAuthority), Manual, Restart, Restore }
+
+impl verify.Named<CaseImpactStep> for CaseImpactModel {
+    fn action_name(_m: Self,a: CaseImpactStep) -> str { std.text.show(a) }
+}
+
+priv fn check_case_impact(s: CaseImpactState) -> bool fails { Fault } {
+    let t = trial_tx()
+    let d = impaired_delivery(mut t)?
+    let first = service_cases(mut t,d.item)?[0]
+    let request = conversation(d.item.site,first.require("id")?)
+    let work = first.require("work_item_id")?
+    if s.manual {
+        let edit = field("work_item_id",work)
+        edit.number("expected_version",first.num("work_version"))
+        edit.number("priority",1)
+        let _ = scoped_call(mut t,"UpdateWorkItem",edit)?
+    }
+    match s.authority {
+        .Current => {}
+        .Disabled => {
+            let off = action_configuration(d.item).only("site_id service_id reason")
+            off.number("expected_version",1)
+            off.toggle("enabled",false)
+            let _ = apply_reviewed_policy(mut t,off)?
+        }
+        .Withdrawn => { let _ = scoped_call(mut t,"WithdrawAgreement",end_repair(d.customer,1))? }
+        .LostAccess => { let _ = site_revoke(mut t,d.grant)? }
+    }
+    let sample = case_reading(mut t,d.item,false,150)?
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let before = t.seq()
+    let _ = attributed_sample(mut t,sample)?
+    if before != t.seq() || t.all("service_notice").len() != 1 { return false }
+    if s.restored {
+        let _ = case_reading(mut t,d.item,true,20)?
+        let _ = case_reading(mut t,d.item,true,20,3)?
+    }
+    let staff = scoped_call(mut t,"GetServiceCase",request)?.child("case")
+    let expected = if s.restored { "RECOVERED" } else { "OUTAGE" }
+    let notify = s.restored && (s.authority is .Current | .LostAccess)
+    if staff.text("work_item_id") != work || staff.text("initial_impact") != "IMPAIRED" ||
+        staff.text("current_impact") != expected || staff.flag("priority_review_required") == s.restored ||
+        staff.num("priority") != (if s.manual { 1u64 } else { 3u64 }) ||
+        staff.num("impact_observed_at") != t.now || t.all("work_item").len() != 1 ||
+        t.all("service_case").len() != 1 || t.all("service_notice").len() != (if notify { 2u64 } else { 1u64 }) {
+        return false
+    }
+    t.who = site_principal("lee")
+    if s.authority == .LostAccess { return refused_command(mut t,.GetServiceCase,request,403) }
+    let view = scoped_call(mut t,"GetServiceCase",request)?.child("case")
+    view.text("current_impact") == expected && view.text("initial_impact") == "IMPAIRED" &&
+        !view.has("priority") && !view.has("priority_review_required") && !view.has("work_item_id")
+}
+
+impl verify.Model<CaseImpactState,CaseImpactStep> for CaseImpactModel {
+    fn init(_m: Self,mut out: Vec<CaseImpactState>) { out.push(CaseImpactState {}) }
+    fn actions(_m: Self,_s: CaseImpactState,mut out: Vec<CaseImpactStep>) {
+        for a in CaseAuthority.values() { out.push(.Authority(a)) }
+        out.push(.Manual)
+        out.push(.Restart)
+        out.push(.Restore)
+    }
+    fn step(_m: Self,s: CaseImpactState,a: CaseImpactStep) -> Option<CaseImpactState> {
+        let next = s
+        match a {
+            .Authority(value) => next.authority = value
+            .Manual => next.manual = !s.manual
+            .Restart => next.restart = !s.restart
+            .Restore => next.restored = !s.restored
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: CaseImpactState,mut errors: Vec<verify.FailureId>) {
+        if !(check_case_impact(s) ?? false) { errors.push(verify.FailureId.invariant("CaseImpact",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: changed impact keeps one case and staff priority across recovery and authority changes" {
+    let spec = verify.spec<CaseImpactModel,CaseImpactState,CaseImpactStep>(CaseImpactModel {})
+    let run = spec.try_explore(.{ name:"CaseImpact",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 224
+}

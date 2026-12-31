@@ -10,7 +10,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Added
 
-- **Recovery verification.** Contributors can verify alarm and delivery recovery on disposable PostgreSQL 17.12→18.7 and 18.7→18.7 while preserving store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550))
+- **Recovery verification.** Contributors can check alarms, acknowledgement retries and pending deliveries on disposable PostgreSQL 17.12→18.7 and 18.7→18.7. The runner identifies failed control stages without printing database output. The application keeps store format v25. ([#550](https://github.com/martinthommesen/Bloody-OpenMSP/issues/550), [#643](https://github.com/martinthommesen/Bloody-OpenMSP/issues/643))
 - **Changelog.** Contributors can trace changes back to the first two commits. Pull requests now have a [changelog check](CONTRIBUTING.md#update-the-changelog).
 - **Incident retries.** Regression tests follow an incident resolution and a public reply through a lost response, checking saved results and delivery identities. (2026-12-31: [#585](https://github.com/martinthommesen/Bloody-OpenMSP/pull/585))
 - **PostgreSQL builds.** A separate Linux CI job builds PostgreSQL 18.7 from pinned source, checks the installation and exercises a private test cluster. (2026-12-31: [#616](https://github.com/martinthommesen/Bloody-OpenMSP/pull/616))
@@ -141,7 +141,9 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Fixed
 
+- **Monitored cases.** Customers and staff now see a confirmed outage on a case opened for impairment. Staff can review priority while the original notice and opening reason stay on record. ([#621](https://github.com/martinthommesen/Bloody-OpenMSP/issues/621))
 - **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
+- **Work and paging.** Operators get a field error for invalid priorities and malformed alarm, schedule, page and alias filters. Invalid work fields leave the ticket and retry key unchanged. ([#601](https://github.com/martinthommesen/Bloody-OpenMSP/issues/601))
 - **Audit inputs.** Audit filters and seal limits now reject malformed numbers and flags with `400 invalid_argument`. `GetMerkleProof` returns 400 if `tenant_seq` is missing and 404 for an explicit zero.
 - **Edge ingestion.** Send `chunk_index` as a nonnegative JSON integer. Callers now get `400 invalid_argument` from `StreamEdgeAssertions` when it is missing or malformed, before the chunk is saved; zero remains valid.
 
@@ -154,6 +156,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Calendar and rotation edits.** Surrounding whitespace in a time zone no longer blocks the next lookup. Edits save the name the service validated. See [recovery for unreadable zones](docs/scheduling.md#recover-an-unreadable-time-zone). ([#591](https://github.com/martinthommesen/Bloody-OpenMSP/issues/591))
 - **Mitigation links.** Problem updates validate every link and the relevant work revisions before accepting a corrective change. (2026-12-30: [#528](https://github.com/martinthommesen/Bloody-OpenMSP/pull/528))
 - **Command inputs.** Invalid consistency, paging and directory controls are rejected. An explicit assertion end at the Unix epoch can no longer act like an omitted end. (2026-12-30: [#523](https://github.com/martinthommesen/Bloody-OpenMSP/pull/523), [#533](https://github.com/martinthommesen/Bloody-OpenMSP/pull/533))
+- **Command retries.** Correct malformed tenant selectors, revisions and audit controls before retrying. Commands now check these fields and the members of `page` and `consistency` before returning saved results. ([#600](https://github.com/martinthommesen/Bloody-OpenMSP/issues/600))
 - **Delivery claims.** A successful claim returns the revision and time actually saved. (2026-12-29: [#507](https://github.com/martinthommesen/Bloody-OpenMSP/pull/507))
 - **Environment files.** Saving a longer setting cannot produce a file larger than the reader accepts. (2026-12-29: [#503](https://github.com/martinthommesen/Bloody-OpenMSP/pull/503))
 - **Subscription terms.** Capacity checks skip superseded revisions that never took effect. Invalid monthly rates now explain the requirement for whole minor units. (2026-12-29: [#491](https://github.com/martinthommesen/Bloody-OpenMSP/pull/491), [#500](https://github.com/martinthommesen/Bloody-OpenMSP/pull/500))
@@ -168,6 +171,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Supplier reconciliation.** Late replies survive for independent review, and the next operation uses the reversal reference after a partial change. (2026-12-26: [#323](https://github.com/martinthommesen/Bloody-OpenMSP/pull/323), [#342](https://github.com/martinthommesen/Bloody-OpenMSP/pull/342), [#348](https://github.com/martinthommesen/Bloody-OpenMSP/pull/348))
 - **Delivery safety.** A cancelled tool claim reports pending review. Webhook delivery checks the exact queued event and reserves time to send it before the lease expires. (2026-12-26: [#349](https://github.com/martinthommesen/Bloody-OpenMSP/pull/349), [#351](https://github.com/martinthommesen/Bloody-OpenMSP/pull/351))
 - **Paging.** Validate the full destination before a team switches. Repeated triggers use the resolved source and policy. (2026-12-26: [#396](https://github.com/martinthommesen/Bloody-OpenMSP/pull/396), [#400](https://github.com/martinthommesen/Bloody-OpenMSP/pull/400))
+- **On-call pages.** Responders can acknowledge a step only before its deadline. Resolving an incident also ends alarm pages linked after maintenance and cancels obsolete notifications. ([#592](https://github.com/martinthommesen/Bloody-OpenMSP/issues/592))
 - **Alarm identity.** CloudEvents reject malformed text and resolve resource aliases before matching. Repeated acknowledgements preserve the responder, and list filters and delivery IDs retain their exact scope. (2026-12-26: [#220](https://github.com/martinthommesen/Bloody-OpenMSP/pull/220), [#359](https://github.com/martinthommesen/Bloody-OpenMSP/pull/359))
 - **HTTP clients.** Browser forms work on port 80. Inventory links resolve the selected resource, and `If-Match` accepts a current strong revision anywhere in its list. (2026-12-26: [#217](https://github.com/martinthommesen/Bloody-OpenMSP/pull/217), [#344](https://github.com/martinthommesen/Bloody-OpenMSP/pull/344), [#354](https://github.com/martinthommesen/Bloody-OpenMSP/pull/354))
 - **Store access.** Commands wait briefly for another writer before reporting a busy store. (2026-12-26: [#345](https://github.com/martinthommesen/Bloody-OpenMSP/pull/345))
@@ -179,6 +183,7 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 - **Topology.** Retired facts, service labels and incident health stay consistent when subscriptions end or tickets use aliases. (2026-12-26: [#223](https://github.com/martinthommesen/Bloody-OpenMSP/pull/223))
 - **Scheduling.** Overrides stay attached to the correct schedule. Editors can select every active service target across pages. (2026-12-26: [#218](https://github.com/martinthommesen/Bloody-OpenMSP/pull/218))
 - **Directory edits.** SCIM honors core field selection, ordered name and group edits and filter grouping. (2026-12-26: [#221](https://github.com/martinthommesen/Bloody-OpenMSP/pull/221))
+- **Pending files.** Only the original uploader can use a pending file, including after a retry. The service checks company binding, role and actor together. See [file storage requirements](docs/attachments.md). ([#590](https://github.com/martinthommesen/Bloody-OpenMSP/issues/590))
 - **Workspace tasks.** Recovery accepts ticket keys and waits for diagnostic reads. Article links retain the selected passage and explicit choices. Both upload paths accept plain controller logs. (2026-12-25: [#214](https://github.com/martinthommesen/Bloody-OpenMSP/pull/214), [#215](https://github.com/martinthommesen/Bloody-OpenMSP/pull/215), [#216](https://github.com/martinthommesen/Bloody-OpenMSP/pull/216))
 - **Local settings.** Repeated edits preserve both LF and CRLF line endings. (2026-12-25: [#211](https://github.com/martinthommesen/Bloody-OpenMSP/pull/211), [#212](https://github.com/martinthommesen/Bloody-OpenMSP/pull/212))
 - **Background protocols.** Sealing becomes idle once all activity is covered. MCP streams accept valid line endings and an initial byte-order mark. (2026-12-25: [#151](https://github.com/martinthommesen/Bloody-OpenMSP/pull/151), [#153](https://github.com/martinthommesen/Bloody-OpenMSP/pull/153))
@@ -198,7 +203,9 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Security
 
+- [External contributions](CONTRIBUTING.md#review-external-changes-safely) now have a static review route, isolation requirements for checks and an approval step for contributed examples. ([#520](https://github.com/martinthommesen/Bloody-OpenMSP/issues/520), [#521](https://github.com/martinthommesen/Bloody-OpenMSP/issues/521))
 - **Sealed records.** New record protection binds content to the tenant, schema, collection, key and revision. Existing v25 reads and data stay unchanged. (2026-12-31: [#619](https://github.com/martinthommesen/Bloody-OpenMSP/pull/619))
+- **Recycled logins.** A login alone can no longer restore a withdrawn person's profile and work history. Use a distinct `externalId` for a new person. [Resolve a provisioning conflict](docs/reference/directory.md). ([#589](https://github.com/martinthommesen/Bloody-OpenMSP/issues/589))
 - **PostgreSQL sessions.** Qualification requires row security and rejects a connection carrying tenant or directory scope from a previous session. (2026-12-30: [#584](https://github.com/martinthommesen/Bloody-OpenMSP/pull/584))
 - **Authentication.** Private sign-in shares a retry limit across browsers. The gateway accepts case variations of the Bearer scheme while preserving the token bytes. (2026-12-30: [#530](https://github.com/martinthommesen/Bloody-OpenMSP/pull/530), [#531](https://github.com/martinthommesen/Bloody-OpenMSP/pull/531))
 - **Attachment integrity.** Confirmation and recovery verify the stored bytes, including changes that leave the file size intact. (2026-12-30: [#534](https://github.com/martinthommesen/Bloody-OpenMSP/pull/534))

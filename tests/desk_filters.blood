@@ -1,0 +1,108 @@
+namespace openmsp
+
+priv struct DeskFilterRows {
+    priv snapshot: Tx
+    priv ticket: Doc
+    priv alarm: Doc
+}
+
+priv fn desk_filter_rows() -> DeskFilterRows fails { Fault } {
+    let t = trial_tx()
+    let _ = apply_mapping(mut t,"sid:database")?
+    let team = commit_test(mut t,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team")
+    let target = service_target(mut t,"Urgent",60,"")?
+    let q = parse(r#"{"kind":"TROUBLE_TICKET","title":"Cooling failure","visibility":"MSP_INTERNAL","primary_resource_uri":"sid:database","impacted_cfs_uris":["sid:database"],"assignee_pseudonym_id":"ada","requester_pseudonym_id":"lee"}"#)?
+    q.set("assigned_team_id",team.require("id")?)
+    q.set("sla_policy_id",target.require("id")?)
+    let ticket = commit_test(mut t,.CreateWorkItem,q)?.child("work_item")
+    let shared = parse(r#"{"kind":"TROUBLE_TICKET","title":"Printer","visibility":"PUBLIC_REQUESTER","primary_resource_uri":"sid:printer"}"#)?
+    let _ = commit_test(mut t,.CreateWorkItem,shared)?
+    let alarm = commit_test(mut t,.IngestAlarm,disk_issue("db-alias","first"))?.child("alarm")
+    let _ = commit_test(mut t,.IngestAlarm,disk_issue("sid:printer","second"))?
+    t.now += 60
+    DeskFilterRows { snapshot:t,ticket,alarm }
+}
+
+test "object filters cannot silently broaden a work or alarm list" {
+    let rows = desk_filter_rows()?
+    let t = rows.snapshot.clone()
+    let empty = trial_tx()
+    for key in ["assigned_team_id","assignee_pseudonym_id","requester_pseudonym_id","impacted_cfs_uri","search_query","only_sla_breached","work_item_id"] {
+        let op = operation(if key == "work_item_id" { "ListAlarms" } else { "ListWorkItems" })?
+        let q = field(key,Doc {})
+        std.r#test.assert_msg(refused_command(mut t,op,q,400),key)
+        std.r#test.assert_msg(refused_command(mut empty,op,q,400),key)
+    }
+}
+
+test "alarm lists resolve resource aliases but compare work IDs literally" {
+    let rows = desk_filter_rows()?
+    let t = rows.snapshot.clone()
+    let id = rows.ticket.require("id")?
+    let display = rows.ticket.require("display_key")?
+    let q = field("work_item_id",id)
+    q.set("affected_resource_uri"," db-alias\t")
+    q.put<Vec<str>>("states",[])
+    let found = commit_test(mut t,.ListAlarms,q)?.read<Vec<Doc>>("alarms")?
+    assert found.len() == 1 && found[0].require("id")? == rows.alarm.require("id")?
+    q.set("work_item_id",display)
+    assert commit_test(mut t,.ListAlarms,q)?.read<Vec<Doc>>("alarms")?.is_empty()
+    assert commit_test(mut t,.GetWorkItem,field("id_or_display_key",display))?.child("work_item").require("id")? == id
+    let service = field("impacted_cfs_uri","db-alias")
+    assert commit_test(mut t,.ListWorkItems,service)?.read<Vec<Doc>>("work_items")?.is_empty()
+    assert std.json.encode(t.data) == std.json.encode(rows.snapshot.data)
+}
+
+test "work and alarm ID filters compare literal text without trimming or widening" {
+    let rows = desk_filter_rows()?
+    let t = rows.snapshot.clone()
+    let empty = trial_tx()
+    for key in ["assigned_team_id","assignee_pseudonym_id","requester_pseudonym_id"] {
+        let value = rows.ticket.require(key)?
+        let valid = field(key,value.clone())
+        assert commit_test(mut t,.ListWorkItems,valid)?.items("work_items").len() == 1
+        for literal in [" ${value}","\t${value}","${value}\u{00a0}"] {
+            let q = field(key,literal)
+            let result = commit_test(mut t,.ListWorkItems,q)?
+            assert result.items("work_items").is_empty() && result.child("page").num("total_count") == 0
+            assert commit_test(mut empty,.ListWorkItems,q)?.items("work_items").is_empty()
+        }
+        let open = field(key,"")
+        assert commit_test(mut t,.ListWorkItems,open)?.items("work_items").len() == 2
+        assert commit_test(mut empty,.ListWorkItems,open)?.items("work_items").is_empty()
+    }
+    let id = rows.ticket.require("id")?
+    let alarm_valid = field("work_item_id",id.clone())
+    assert commit_test(mut t,.ListAlarms,alarm_valid)?.items("alarms").len() == 1
+    for literal in [" ${id}","\t${id}","${id}\u{00a0}"] {
+        let q = field("work_item_id",literal)
+        let result = commit_test(mut t,.ListAlarms,q)?
+        assert result.items("alarms").is_empty() && result.child("page").num("total_count") == 0
+        assert commit_test(mut empty,.ListAlarms,q)?.items("alarms").is_empty()
+    }
+    let open = field("work_item_id","")
+    assert commit_test(mut t,.ListAlarms,open)?.items("alarms").len() == 2
+    assert commit_test(mut empty,.ListAlarms,open)?.items("alarms").is_empty()
+    assert std.json.encode(t.data) == std.json.encode(rows.snapshot.data)
+}
+
+test "empty queue search preserves visible totals and only a projected breach narrows the list" {
+    let rows = desk_filter_rows()?
+    let t = rows.snapshot.clone()
+    let q = parse(r#"{"queue":"open","priority":0,"search_query":"","impacted_cfs_uri":"","only_sla_breached":false,"kinds":[],"lifecycle_states":[]}"#)?
+    let totals = commit_test(mut t,.ListWorkItems,q)?.read<Totals>("totals")?
+    assert totals.open == 2 && totals.mine == 1 && totals.unassigned == 1
+    q.toggle("only_sla_breached",true)
+    let late = commit_test(mut t,.ListWorkItems,q)?
+    assert late.read<Totals>("totals")?.open == 1
+    let items = late.read<Vec<Doc>>("work_items")?
+    assert items.len() == 1 && items[0].require("id")? == rows.ticket.require("id")? && items[0].flag("sla_breached")
+    t.who.role = .Requester
+    assert commit_test(mut t,.ListWorkItems,q)?.read<Totals>("totals")?.open == 0
+    q.toggle("only_sla_breached",false)
+    q.set("queue","unassigned")
+    let result = commit_test(mut t,.ListWorkItems,q)?
+    let visible = result.read<Vec<Doc>>("work_items")?
+    assert visible.len() == 1 && visible[0].text("title") == "Printer"
+    assert std.json.encode(t.data) == std.json.encode(rows.snapshot.data)
+}

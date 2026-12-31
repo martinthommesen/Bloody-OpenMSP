@@ -1,0 +1,518 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct RetainedLoginModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetainedOrigin { Linked, WithdrawnLoginOnly, WithdrawnExternal, Erased }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetainedAttempt { SameLoginNoExternal, SameLoginNewExternal, SameLoginMatchingExternal, OrdinaryUpdate }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RetainedLoginCase {
+    priv origin: RetainedOrigin = .WithdrawnLoginOnly
+    priv attempt: RetainedAttempt = .SameLoginNoExternal
+    priv reload: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RetainedLoginStep {
+    Origin(RetainedOrigin)
+    Attempt(RetainedAttempt)
+    Reload
+}
+
+@derive(Copy,Eq)
+priv enum RetainedLoginOutcome { Conflict, Missing, Independent, Restore, Update }
+
+impl verify.Named<RetainedLoginStep> for RetainedLoginModel {
+    fn action_name(_m: Self,a: RetainedLoginStep) -> str { std.text.show(a) }
+}
+
+priv fn retained_expected_outcome(origin: RetainedOrigin,attempt: RetainedAttempt) -> RetainedLoginOutcome {
+    match (origin,attempt) {
+        (.Linked,.OrdinaryUpdate) => .Update
+        (.Linked,.SameLoginNoExternal) => .Conflict
+        (.Linked,.SameLoginNewExternal) => .Conflict
+        (.Linked,.SameLoginMatchingExternal) => .Conflict
+        (.WithdrawnLoginOnly,.SameLoginNoExternal) => .Conflict
+        (.WithdrawnLoginOnly,.SameLoginNewExternal) => .Independent
+        (.WithdrawnLoginOnly,.SameLoginMatchingExternal) => .Independent
+        (.WithdrawnLoginOnly,.OrdinaryUpdate) => .Missing
+        (.WithdrawnExternal,.SameLoginNoExternal) => .Independent
+        (.WithdrawnExternal,.SameLoginNewExternal) => .Independent
+        (.WithdrawnExternal,.SameLoginMatchingExternal) => .Restore
+        (.WithdrawnExternal,.OrdinaryUpdate) => .Missing
+        (.Erased,.SameLoginNoExternal) => .Independent
+        (.Erased,.SameLoginNewExternal) => .Independent
+        (.Erased,.SameLoginMatchingExternal) => .Independent
+        (.Erased,.OrdinaryUpdate) => .Missing
+    }
+}
+
+priv fn retained_unchanged(t: Tx,before_data: str,before_directory: str,old_id: str,old_subject: str,
+    old_profile: Doc,refs: Doc) -> bool fails { Fault } {
+    std.json.encode(t.data) == before_data && std.json.encode(t.directory) == before_directory &&
+        t.get("subject",old_id)?.ordered() == old_subject &&
+        retained_profile(t,old_id)?.ordered() == old_profile.ordered() &&
+        retained_references_hold(t,old_id,refs)? && verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_login_case(s: RetainedLoginCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let external = if s.origin is .Linked | .WithdrawnExternal { "directory-old-589" } else { "" }
+    let old_id = commit_test(mut t,.ProvisionUser,retained_old_input("model-589",external)?)?.require("id")?
+    if s.origin is .Linked | .WithdrawnExternal {
+        let identity = t.sign("scim-subject","directory-old-589")
+        let guest = field("external_idp_subject","scim:$identity")
+        guest.set("display_name","Retained person")
+        guest.set("email","retained@example.invalid")
+        guest.toggle("is_external_guest",true)
+        let _ = commit_test(mut t,.UpsertSubject,guest)?
+    }
+    let refs = retained_references(mut t,old_id)?
+    if s.origin != .Linked { let _ = commit_test(mut t,.DeleteUser,field("id",old_id))? }
+    if s.origin == .Erased {
+        let erase = field("subject_pseudonym_id",old_id)
+        erase.number("expected_profile_version",1u64)
+        erase.set("gdpr_request_reference","authorized-fixture-589")
+        let _ = commit_test(mut t,.EraseSubjectPii,erase)?
+    }
+    if s.reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let old_subject = t.get("subject",old_id)?.ordered()
+    let old_profile = retained_profile(t,old_id)?
+    let old_version = t.get("subject",old_id)?.num("version")
+    let before_data = std.json.encode(t.data)
+    let before_directory = std.json.encode(t.directory)
+    let q = match s.attempt {
+        .OrdinaryUpdate => {
+            let q = field("id",old_id)
+            q.set("displayName","Updated person")
+            q
+        }
+        .SameLoginNoExternal => {
+            let q = field("userName","model-589")
+            q.set("displayName","New person")
+            q
+        }
+        .SameLoginNewExternal => {
+            let q = field("userName","model-589")
+            q.set("externalId","directory-new-589")
+            q.set("displayName","New person")
+            q
+        }
+        .SameLoginMatchingExternal => {
+            let q = field("userName","model-589")
+            q.set("externalId","directory-old-589")
+            q.set("displayName","New person")
+            q
+        }
+    }
+    let expected = retained_expected_outcome(s.origin,s.attempt)
+    let expected_external = if s.attempt == .SameLoginNewExternal { "directory-new-589" }
+        else if s.attempt == .SameLoginMatchingExternal { "directory-old-589" } else { "" }
+    // Login uniqueness is checked before external identity, so duplicate-both
+    // attempts on a live linked user report the login conflict first.
+    let conflict_detail = if s.origin == .Linked { "login already assigned" } else { RETAINED_LOGIN_CONFLICT }
+    let result = try commit_test(mut t,.ProvisionUser,q)
+    match expected {
+        .Conflict => match result {
+            .Err(e) => e.status == 409 && e.code == "uniqueness" && e.message == conflict_detail &&
+                retained_unchanged(t,before_data,before_directory,old_id,old_subject,old_profile,refs)?,
+            .Ok(_) => false
+        }
+        .Missing => match result {
+            .Err(e) => e.status == 404 && e.code == "not_found" &&
+                retained_unchanged(t,before_data,before_directory,old_id,old_subject,old_profile,refs)?,
+            .Ok(_) => false
+        }
+        .Update => match result {
+            .Ok(reply) => {
+                let shown = reveal(t,t.get("subject",old_id)?)?
+                reply.require("id")? == old_id &&
+                    retained_profile(t,old_id)?.ordered() == old_profile.ordered() &&
+                    shown.require("display_name")? == "Updated person" &&
+                    t.get("subject",old_id)?.num("version") == old_version+1 &&
+                    t.data.has("user",old_id) && available(t,old_id) &&
+                    retained_references_hold(t,old_id,refs)? && verify_journal(t).flag("chain_intact")
+            }
+            .Err(_) => false
+        }
+        .Restore => match result {
+            .Ok(reply) => {
+                let expected_profile = field("scim_login","model-589")
+                expected_profile.set("scim_external_id","directory-old-589")
+                reply.require("id")? == old_id &&
+                    retained_profile(t,old_id)?.ordered() == expected_profile.ordered() &&
+                    reveal(t,t.get("subject",old_id)?)?.flag("is_external_guest") &&
+                    t.data.has("user",old_id) && available(t,old_id) &&
+                    retained_references_hold(t,old_id,refs)? && verify_journal(t).flag("chain_intact")
+            }
+            .Err(_) => false
+        }
+        .Independent => match result {
+            .Ok(reply) => {
+                let fresh_id = reply.require("id")?
+                let fresh_profile = retained_profile(t,fresh_id)?
+                fresh_id != old_id && t.get("subject",old_id)?.ordered() == old_subject &&
+                    retained_profile(t,old_id)?.ordered() == old_profile.ordered() &&
+                    retained_references_hold(t,old_id,refs)? &&
+                    !t.data.has("user",old_id) && t.get("user",fresh_id)?.flag("active") &&
+                    fresh_profile.require("scim_login")? == "model-589" &&
+                    fresh_profile.text("scim_external_id") == expected_external &&
+                    !fresh_profile.has("scim_name") && !fresh_profile.has("scim_secondary") &&
+                    !fresh_profile.has("email") && verify_journal(t).flag("chain_intact")
+            }
+            .Err(_) => false
+        }
+    }
+}
+
+impl verify.Model<RetainedLoginCase,RetainedLoginStep> for RetainedLoginModel {
+    fn init(_m: Self,mut out: Vec<RetainedLoginCase>) { out.push(RetainedLoginCase {}) }
+    fn actions(_m: Self,_s: RetainedLoginCase,mut out: Vec<RetainedLoginStep>) {
+        for origin in RetainedOrigin.values() { out.push(.Origin(origin)) }
+        for attempt in RetainedAttempt.values() { out.push(.Attempt(attempt)) }
+        out.push(.Reload)
+    }
+    fn step(_m: Self,s: RetainedLoginCase,a: RetainedLoginStep) -> Option<RetainedLoginCase> {
+        let next = s
+        match a {
+            .Origin(origin) => next.origin = origin
+            .Attempt(attempt) => next.attempt = attempt
+            .Reload => next.reload = !s.reload
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RetainedLoginCase,mut errors: Vec<verify.FailureId>) {
+        if !(retained_login_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RetainedLogin",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: recycled logins stay separate while stable external identity restores the retained subject" {
+    let spec = verify.spec<RetainedLoginModel,RetainedLoginCase,RetainedLoginStep>(RetainedLoginModel {})
+    let run = spec.try_explore(.{ name:"RetainedLogin",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 32 && run.space.generated_edges() == 288
+}
+
+@derive(Copy)
+priv struct RetainedContractModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum RetainedContractCase {
+    LiveRenamePatch, LiveRenamePut, RestoreDifferentExternalReleasedName,
+    ExternalWithdrawalNoExternal, MismatchedRetainedExternal,
+    InactiveReservation, ActiveDuplicateLogin, ActiveDuplicateIdentity, ActiveDuplicateEmail, UnauthorizedRestore
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct RetainedContractState {
+    priv scenario: RetainedContractCase = .LiveRenamePatch
+    priv reload: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum RetainedContractStep { Scenario(RetainedContractCase), Reload }
+
+impl verify.Named<RetainedContractStep> for RetainedContractModel {
+    fn action_name(_m: Self,a: RetainedContractStep) -> str { std.text.show(a) }
+}
+
+priv fn retained_contract_live_rename(put: bool,reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let old_id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-old-589","")?)?.require("id")?
+    let old_refs = retained_references(mut t,old_id,"contract-old-589")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",old_id))?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let old_subject = t.get("subject",old_id)?.ordered()
+    let old_profile = retained_profile(t,old_id)?
+    let live_id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-live-589","contract-live-id-589","live")?)?.require("id")?
+    let live_profile = retained_profile(t,live_id)?
+    let live_refs = retained_references(mut t,live_id,"contract-live-589")?
+    let live_identity = t.get("user",live_id)?.text("identity")
+    let q = field("id",live_id)
+    if put {
+        q.toggle("replace",true)
+        q.set("userName","contract-old-589")
+        q.set("displayName","Contract live")
+    } else {
+        let edit = field("op","replace")
+        edit.set("path","userName")
+        edit.set("value","contract-old-589")
+        q.put<Vec<Doc>>("operations",[edit])
+    }
+    let reply = commit_test(mut t,.ProvisionUser,q)?
+    let renamed = retained_profile(t,live_id)?
+    let profile_ok = if put {
+        let expected = field("scim_login","contract-old-589")
+        expected.set("scim_external_id","contract-live-id-589")
+        renamed.ordered() == expected.ordered()
+    } else {
+        let expected = live_profile.clone()
+        expected.set("scim_login","contract-old-589")
+        renamed.ordered() == expected.ordered()
+    }
+    profile_ok && reply.require("id")? == live_id && reply.text("userName") == "contract-old-589" &&
+        t.get("user",live_id)?.text("identity") == live_identity &&
+        t.data.has("user",live_id) && available(t,live_id) &&
+        !t.data.has("user",old_id) && !available(t,old_id) &&
+        t.get("subject",old_id)?.ordered() == old_subject &&
+        retained_profile(t,old_id)?.ordered() == old_profile.ordered() &&
+        retained_references_hold(t,old_id,old_refs)? &&
+        retained_references_hold(t,live_id,live_refs)? &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_restore_released(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let old_id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-ext-589","contract-old-id-589")?)?.require("id")?
+    let old_refs = retained_references(mut t,old_id,"contract-ext-589")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",old_id))?
+    let released_id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-released-589","","released")?)?.require("id")?
+    let released_refs = retained_references(mut t,released_id,"contract-released-589")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",released_id))?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let released_subject = t.get("subject",released_id)?.ordered()
+    let released_profile = retained_profile(t,released_id)?
+    let q = field("userName","contract-released-589")
+    q.set("externalId","contract-old-id-589")
+    q.set("displayName","Restored contract")
+    let reply = commit_test(mut t,.ProvisionUser,q)?
+    let expected = field("scim_login","contract-released-589")
+    expected.set("scim_external_id","contract-old-id-589")
+    reply.require("id")? == old_id && reply.text("userName") == "contract-released-589" &&
+        reply.text("externalId") == "contract-old-id-589" &&
+        retained_profile(t,old_id)?.ordered() == expected.ordered() &&
+        t.data.has("user",old_id) && available(t,old_id) &&
+        retained_references_hold(t,old_id,old_refs)? &&
+        t.get("subject",released_id)?.ordered() == released_subject &&
+        retained_profile(t,released_id)?.ordered() == released_profile.ordered() &&
+        retained_references_hold(t,released_id,released_refs)? &&
+        !t.data.has("user",released_id) && !available(t,released_id) &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_external_no_external(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let old_id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-ext-589","contract-old-id-589")?)?.require("id")?
+    let old_refs = retained_references(mut t,old_id,"contract-ext-589")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",old_id))?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let old_subject = t.get("subject",old_id)?.ordered()
+    let old_profile = retained_profile(t,old_id)?
+    let q = field("userName","contract-ext-589")
+    q.set("displayName","Distinct contract")
+    let reply = commit_test(mut t,.ProvisionUser,q)?
+    let fresh_id = reply.require("id")?
+    let fresh_profile = retained_profile(t,fresh_id)?
+    fresh_id != old_id && reply.text("userName") == "contract-ext-589" && !reply.has("externalId") &&
+        t.get("subject",old_id)?.ordered() == old_subject &&
+        retained_profile(t,old_id)?.ordered() == old_profile.ordered() &&
+        retained_references_hold(t,old_id,old_refs)? &&
+        !t.data.has("user",old_id) && !available(t,old_id) &&
+        t.data.has("user",fresh_id) && available(t,fresh_id) && t.get("user",fresh_id)?.flag("active") &&
+        fresh_profile.require("scim_login")? == "contract-ext-589" &&
+        !fresh_profile.has("scim_external_id") && !fresh_profile.has("scim_name") &&
+        !fresh_profile.has("scim_secondary") && !fresh_profile.has("email") &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_mismatch(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let identity = t.sign("scim-subject","contract-mismatch-589")
+    let seed = field("external_idp_subject","scim:$identity")
+    seed.set("display_name","Upsert retained")
+    seed.set("email","contract-mismatch@example.invalid")
+    let id = commit_test(mut t,.UpsertSubject,seed)?.require("subject_pseudonym_id")?
+    let refs = retained_references(mut t,id,"contract-mismatch-589")?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let subject = t.get("subject",id)?.ordered()
+    let profile = retained_profile(t,id)?
+    let q = field("userName","contract-mismatch-request-589")
+    q.set("externalId","contract-mismatch-589")
+    retained_refused(mut t,.ProvisionUser,q.clone(),409,"uniqueness",RETAINED_EXTERNAL_CONFLICT)? &&
+        retained_refused(mut t,.ProvisionUser,q,409,"uniqueness",RETAINED_EXTERNAL_CONFLICT)? &&
+        t.get("subject",id)?.ordered() == subject &&
+        retained_profile(t,id)?.ordered() == profile.ordered() &&
+        retained_references_hold(t,id,refs)? &&
+        t.all("user").is_empty() && verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_inactive_reservation(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let inactive_q = retained_old_input("contract-inactive-589","contract-inactive-id-589")?
+    let inactive_id = commit_test(mut t,.ProvisionUser,inactive_q)?.require("id")?
+    let inactive_refs = retained_references(mut t,inactive_id,"contract-inactive-589")?
+    // Assign work and coverage while this person can still respond.
+    let deactivate = field("id",inactive_id)
+    deactivate.toggle("active",false)
+    let _ = commit_test(mut t,.ProvisionUser,deactivate)?
+    let other_q = field("userName","contract-other-live-589")
+    other_q.set("externalId","contract-other-live-id-589")
+    other_q.set("displayName","Other live")
+    let other_id = commit_test(mut t,.ProvisionUser,other_q)?.require("id")?
+    let other_identity = t.get("user",other_id)?.text("identity")
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let inactive_subject = t.get("subject",inactive_id)?.ordered()
+    let inactive_profile = retained_profile(t,inactive_id)?
+    let before_data = std.json.encode(t.data)
+    let before_directory = std.json.encode(t.directory)
+    let duplicate_login = field("userName","CONTRACT-INACTIVE-589")
+    duplicate_login.set("externalId","contract-new-id-589")
+    let duplicate_identity = field("userName","contract-other-new-589")
+    duplicate_identity.set("externalId","contract-inactive-id-589")
+    let rename_edit = field("op","replace")
+    rename_edit.set("path","userName")
+    rename_edit.set("value","contract-inactive-589")
+    let rename = field("id",other_id)
+    rename.put<Vec<Doc>>("operations",[rename_edit])
+    if !(retained_refused(mut t,.ProvisionUser,duplicate_login,409,"uniqueness","login already assigned")? &&
+        retained_refused(mut t,.ProvisionUser,duplicate_identity,409,"uniqueness","external identity in use")? &&
+        retained_refused(mut t,.ProvisionUser,rename,409,"uniqueness","login already assigned")? &&
+        std.json.encode(t.data) == before_data && std.json.encode(t.directory) == before_directory &&
+        t.get("subject",inactive_id)?.ordered() == inactive_subject &&
+        retained_profile(t,inactive_id)?.ordered() == inactive_profile.ordered() &&
+        retained_references_hold(t,inactive_id,inactive_refs)? &&
+        t.data.has("user",inactive_id) && !t.get("user",inactive_id)?.flag("active") &&
+        t.data.has("user",other_id) && t.get("user",other_id)?.text("identity") == other_identity &&
+        verify_journal(t).flag("chain_intact")) { return false }
+    let _ = commit_test(mut t,.DeleteUser,field("id",inactive_id))?
+    let after_withdraw = t.get("subject",inactive_id)?.ordered() == inactive_subject &&
+        retained_profile(t,inactive_id)?.ordered() == inactive_profile.ordered() &&
+        retained_references_hold(t,inactive_id,inactive_refs)? &&
+        !t.data.has("user",inactive_id) && !available(t,inactive_id)
+    let renamed_edit = field("op","replace")
+    renamed_edit.set("path","userName")
+    renamed_edit.set("value","contract-inactive-589")
+    let renamed_q = field("id",other_id)
+    renamed_q.put<Vec<Doc>>("operations",[renamed_edit])
+    let renamed = commit_test(mut t,.ProvisionUser,renamed_q)?
+    after_withdraw && renamed.require("id")? == other_id && renamed.text("userName") == "contract-inactive-589" &&
+        t.data.has("user",other_id) && available(t,other_id) &&
+        t.get("user",other_id)?.text("identity") == other_identity &&
+        retained_profile(t,other_id)?.text("scim_login") == "contract-inactive-589" &&
+        t.get("subject",inactive_id)?.ordered() == inactive_subject &&
+        retained_profile(t,inactive_id)?.ordered() == inactive_profile.ordered() &&
+        retained_references_hold(t,inactive_id,inactive_refs)? &&
+        !t.data.has("user",inactive_id) && !available(t,inactive_id) &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_active_login(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-active-589","contract-active-id-589")?)?.require("id")?
+    let refs = retained_references(mut t,id,"contract-active-589")?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let subject = t.get("subject",id)?.ordered()
+    let profile = retained_profile(t,id)?
+    let q = field("userName","CONTRACT-ACTIVE-589")
+    q.set("externalId","contract-other-id-589")
+    retained_refused(mut t,.ProvisionUser,q,409,"uniqueness","login already assigned")? &&
+        t.get("subject",id)?.ordered() == subject &&
+        retained_profile(t,id)?.ordered() == profile.ordered() &&
+        retained_references_hold(t,id,refs)? &&
+        t.data.has("user",id) && available(t,id) &&
+        t.all("user").len() == 1 && verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_active_identity(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-active-589","contract-active-id-589")?)?.require("id")?
+    let refs = retained_references(mut t,id,"contract-active-589")?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let subject = t.get("subject",id)?.ordered()
+    let profile = retained_profile(t,id)?
+    let q = field("userName","contract-other-589")
+    q.set("externalId","contract-active-id-589")
+    retained_refused(mut t,.ProvisionUser,q,409,"uniqueness","external identity in use")? &&
+        t.get("subject",id)?.ordered() == subject &&
+        retained_profile(t,id)?.ordered() == profile.ordered() &&
+        retained_references_hold(t,id,refs)? &&
+        t.data.has("user",id) && available(t,id) &&
+        t.all("user").len() == 1 && verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_active_email(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-email-589","contract-email-id-589")?)?.require("id")?
+    let refs = retained_references(mut t,id,"contract-email-589")?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let subject = t.get("subject",id)?.ordered()
+    let profile = retained_profile(t,id)?
+    let q = field("userName","contract-other-email-589")
+    q.set("externalId","contract-other-email-id-589")
+    let contact = field("value","OLD@example.invalid")
+    q.put<Vec<Doc>>("emails",[contact])
+    retained_refused(mut t,.ProvisionUser,q,409,"aborted","email in use")? &&
+        t.get("subject",id)?.ordered() == subject &&
+        retained_profile(t,id)?.ordered() == profile.ordered() &&
+        retained_references_hold(t,id,refs)? &&
+        t.data.has("user",id) && available(t,id) &&
+        t.all("user").len() == 1 && verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_unauthorized(reload: bool) -> bool fails { Fault } {
+    let t = trial_tx()
+    let id = commit_test(mut t,.ProvisionUser,retained_old_input("contract-auth-589","contract-auth-id-589")?)?.require("id")?
+    let refs = retained_references(mut t,id,"contract-auth-589")?
+    let _ = commit_test(mut t,.DeleteUser,field("id",id))?
+    if reload { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    let subject = t.get("subject",id)?.ordered()
+    let profile = retained_profile(t,id)?
+    t.who.role = .Operator
+    let q = field("userName","contract-auth-return-589")
+    q.set("externalId","contract-auth-id-589")
+    retained_refused(mut t,.ProvisionUser,q,403,"permission_denied","access denied")? &&
+        t.get("subject",id)?.ordered() == subject &&
+        retained_profile(t,id)?.ordered() == profile.ordered() &&
+        retained_references_hold(t,id,refs)? &&
+        t.all("user").is_empty() && !available(t,id) &&
+        verify_journal(t).flag("chain_intact")
+}
+
+priv fn retained_contract_case(s: RetainedContractState) -> bool fails { Fault } {
+    match s.scenario {
+        .LiveRenamePatch => retained_contract_live_rename(false,s.reload)?
+        .LiveRenamePut => retained_contract_live_rename(true,s.reload)?
+        .RestoreDifferentExternalReleasedName => retained_contract_restore_released(s.reload)?
+        .ExternalWithdrawalNoExternal => retained_contract_external_no_external(s.reload)?
+        .MismatchedRetainedExternal => retained_contract_mismatch(s.reload)?
+        .InactiveReservation => retained_contract_inactive_reservation(s.reload)?
+        .ActiveDuplicateLogin => retained_contract_active_login(s.reload)?
+        .ActiveDuplicateIdentity => retained_contract_active_identity(s.reload)?
+        .ActiveDuplicateEmail => retained_contract_active_email(s.reload)?
+        .UnauthorizedRestore => retained_contract_unauthorized(s.reload)?
+    }
+}
+
+impl verify.Model<RetainedContractState,RetainedContractStep> for RetainedContractModel {
+    fn init(_m: Self,mut out: Vec<RetainedContractState>) { out.push(RetainedContractState {}) }
+    fn actions(_m: Self,_s: RetainedContractState,mut out: Vec<RetainedContractStep>) {
+        for scenario in RetainedContractCase.values() { out.push(.Scenario(scenario)) }
+        out.push(.Reload)
+    }
+    fn step(_m: Self,s: RetainedContractState,a: RetainedContractStep) -> Option<RetainedContractState> {
+        let next = s
+        match a {
+            .Scenario(scenario) => next.scenario = scenario
+            .Reload => next.reload = !s.reload
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: RetainedContractState,mut errors: Vec<verify.FailureId>) {
+        if !(retained_contract_case(s) ?? false) {
+            errors.push(verify.FailureId.invariant("RetainedContract",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: retained identity contract covers renames restoration and live uniqueness" {
+    let spec = verify.spec<RetainedContractModel,RetainedContractState,RetainedContractStep>(RetainedContractModel {})
+    let run = spec.try_explore(.{ name:"RetainedContract",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 20 && run.space.generated_edges() == 220
+}
