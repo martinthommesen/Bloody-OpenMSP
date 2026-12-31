@@ -1,0 +1,154 @@
+namespace openmsp
+
+priv fn knowledge_known_contact(mut t: Tx,email: str) -> str fails { Fault } {
+    let profile = field("external_idp_subject","knowledge-customer-text")
+    profile.set("email",email)
+    commit_test(mut t,.UpsertSubject,profile)?.require("subject_pseudonym_id")?
+}
+
+priv fn knowledge_leaks(text: str) -> bool {
+    let folded = std.text.lower(text)
+    folded.contains("@") || folded.contains("[subject:") || folded.contains("{{subject:") ||
+        folded.contains("[pii:") || folded.contains("{{pii:")
+}
+
+test "customer articles redact known and unknown contacts and subject markers across detail, list, search and intent" {
+    let t = trial_tx()
+    let known = knowledge_known_contact(mut t,"alice@example.test")?
+    let title = "Énergie — [SUBJECT:local] {{Subject:other}} [PII:secret] {{Pii:value}} (réseau) !"
+    let body = "Énergie — contact ALICE@example.test ou dispatch@example.test ; [subject:local] {{subject:other}} [pii:secret] {{PII:value}} (réseau) !"
+    let expected_title = "Énergie — [redacted] [redacted] [redacted] [redacted] (réseau) !"
+    let expected_body = "Énergie — contact [redacted] ou [redacted] ; [redacted] [redacted] [redacted] [redacted] (réseau) !"
+    let q = article_input(title,body,"PUBLIC_REQUESTER")
+    q.set("idempotency_key","public-article")
+    let id = commit_test(mut t,.UpsertKnowledgeEntry,q)?.require("knowledge_entry_id")?
+    let stored = t.get("knowledge",id)?
+    assert stored.text("title") == expected_title && stored.text("body_tokenized_markdown") == expected_body
+    assert !stored.ordered().contains("alice@example.test") && !stored.ordered().contains("dispatch@example.test")
+    assert !knowledge_leaks(stored.ordered()) && !stored.ordered().contains(known)
+    t.who = Principal { actor:"reader",tenant:"acme",role:.Requester }
+    let detail = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert detail.text("title") == expected_title && detail.text("body_tokenized_markdown") == expected_body
+    let listed = commit_test(mut t,.ListKnowledgeEntries,Doc {})?.items("entries")
+    assert listed.len() == 1 && listed[0].text("title") == expected_title && !listed[0].ordered().contains(known)
+    let hits = commit_test(mut t,.SearchKnowledgeEntries,field("query_text","contact"))?.items("results")
+    assert hits.len() == 1 && hits[0].text("title") == expected_title
+    assert hits[0].text("snippet_md").contains("[redacted]")
+    assert !hits[0].ordered().contains("alice@example.test") && !hits[0].ordered().contains("dispatch@example.test")
+    assert !knowledge_leaks(hits[0].ordered()) && !hits[0].ordered().contains(known)
+    let intent = commit_test(mut t,.RouteConversationalIntent,field("user_utterance","contact"))?.items("cited_knowledge")
+    assert intent.len() == 1 && intent[0].text("title") == expected_title
+    assert !knowledge_leaks(intent[0].ordered()) && !intent[0].ordered().contains(known)
+    let encoded = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    t.data = std.json.decode<Partition>(encoded) ?? fail conflict("corrupt snapshot")
+    t.directory = std.json.decode<Partition>(directory) ?? fail conflict("corrupt snapshot")
+    let reopened = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert reopened.text("title") == expected_title && reopened.text("body_tokenized_markdown") == expected_body
+    assert !reopened.ordered().contains(known) && !knowledge_leaks(reopened.ordered())
+    t.who = Principal { actor:"operator",tenant:"acme",role:.Operator }
+    let internal = article_input("Interne","Contact alice@example.test (réseau).","MSP_INTERNAL")
+    let internal_id = commit_test(mut t,.UpsertKnowledgeEntry,internal)?.require("knowledge_entry_id")?
+    let internal_row = t.get("knowledge",internal_id)?
+    assert internal_row.text("body_tokenized_markdown") == "Contact [subject:$known] (réseau)."
+    assert internal_row.text("body_tokenized_markdown").contains(known)
+    let internal_detail = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",internal_id))?.child("entry")
+    assert internal_detail.text("body_tokenized_markdown") == "Contact [subject:$known] (réseau)."
+}
+
+test "audience changes and legacy public articles redact before wider reads without rewriting state on refusal" {
+    let t = trial_tx()
+    let known = knowledge_known_contact(mut t,"alice@example.test")?
+    let original = article_input("Interne [subject:local]","Contact alice@example.test ou [subject:$known].","MSP_INTERNAL")
+    let id = commit_test(mut t,.UpsertKnowledgeEntry,original)?.require("knowledge_entry_id")?
+    let internal_row = t.get("knowledge",id)?
+    assert internal_row.text("body_tokenized_markdown") == "Contact [subject:$known] ou [subject:$known]."
+    let edit = article_input("Public [SUBJECT:local] {{Subject:other}} [PII:secret] {{Pii:value}}","Contact alice@example.test ou [subject:$known] {{subject:other}} [PII:secret] (réseau) !","PUBLIC_REQUESTER")
+    edit.set("knowledge_entry_id",id)
+    edit.number("expected_version",1)
+    edit.set("idempotency_key","audience-change")
+    let saved = commit_test(mut t,.UpsertKnowledgeEntry,edit)?
+    assert saved.num("version") == 2
+    let public_row = t.get("knowledge",id)?
+    let expected = "Contact [redacted] ou [redacted] [redacted] [redacted] (réseau) !"
+    assert public_row.text("title") == "Public [redacted] [redacted] [redacted] [redacted]" && public_row.text("body_tokenized_markdown") == expected
+    assert !public_row.ordered().contains(known) && !knowledge_leaks(public_row.ordered())
+    t.who = Principal { actor:"reader",tenant:"acme",role:.Requester }
+    let detail = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert detail.text("body_tokenized_markdown") == expected && !detail.ordered().contains(known)
+    let legacy = t.get("knowledge",id)?
+    legacy.set("title","Legacy [SUBJECT:$known] {{Pii:value}}")
+    legacy.set("body_tokenized_markdown","Legacy alice@example.test [subject:$known] [pii:secret] (réseau) !")
+    t.data.rows.insert("knowledge/$id",legacy)
+    let before = std.json.encode(t.data)
+    let legacy_expected = "Legacy [redacted] [redacted] [redacted] (réseau) !"
+    let read = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert read.text("title") == "Legacy [redacted] [redacted]" && read.text("body_tokenized_markdown") == legacy_expected
+    let list = commit_test(mut t,.ListKnowledgeEntries,Doc {})?.items("entries")
+    assert list.len() == 1 && list[0].text("title") == "Legacy [redacted] [redacted]"
+    let search = commit_test(mut t,.SearchKnowledgeEntries,field("query_text","réseau"))?.items("results")
+    assert search.len() == 1 && !knowledge_leaks(search[0].ordered()) && !search[0].ordered().contains(known)
+    assert std.json.encode(t.data) == before
+    t.who = Principal { actor:"ada",tenant:"acme",role:.Admin }
+    let replay = commit_test(mut t,.UpsertKnowledgeEntry,edit)?
+    assert replay.num("version") == 2 && std.json.encode(t.data) == before
+    t.who = Principal { actor:"reader",tenant:"acme",role:.Requester }
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    let reopened = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert reopened.text("body_tokenized_markdown") == legacy_expected && !reopened.ordered().contains(known)
+    t.who = Principal { actor:"ada",tenant:"acme",role:.Admin }
+    let refused = article_input("Changed [subject:local]","Changed alice@example.test","PUBLIC_REQUESTER")
+    refused.set("knowledge_entry_id",id)
+    refused.number("expected_version",1)
+    assert refused_command(mut t,.UpsertKnowledgeEntry,refused,409)
+    assert t.get("knowledge",id)?.text("body_tokenized_markdown") == "Legacy alice@example.test [subject:$known] [pii:secret] (réseau) !"
+    let shared_id = "shared-legacy"
+    let copy = field("id",shared_id)
+    copy.set("tenant_id","_provider")
+    copy.set("entry_kind","provider_shared_runbook")
+    copy.set("visibility","MSP_INTERNAL")
+    copy.toggle("approved_for_sharing",true)
+    copy.set("title","Shared [subject:$known] {{Pii:shared}}")
+    copy.set("body_tokenized_markdown","Shared alice@example.test [subject:$known] {{Subject:shared}} (réseau) !")
+    copy.number("version",1)
+    copy.set("created_at",stamp(t.now))
+    copy.set("updated_at",stamp(t.now))
+    t.directory.rows.insert("knowledge/$shared_id",copy)
+    t.tenant = "delta"
+    t.who = Principal { actor:"desk",tenant:"delta",role:.Operator }
+    t.directory.rows.insert("tenant/delta",field("status","ACTIVE"))
+    let shared = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",shared_id))?.child("entry")
+    assert shared.text("title") == "Shared [redacted] [redacted]" && shared.text("body_tokenized_markdown") == "Shared [redacted] [redacted] [redacted] (réseau) !"
+    assert !shared.ordered().contains(known) && !knowledge_leaks(shared.ordered())
+    let other_list = commit_test(mut t,.ListKnowledgeEntries,Doc {})?.items("entries")
+    assert other_list.len() == 1 && other_list[0].text("title") == "Shared [redacted] [redacted]"
+}
+
+test "multilingual whitespace delimiters preserve words and bytes while redacting customer articles" {
+    let t = trial_tx()
+    let known = knowledge_known_contact(mut t,"alice@example.test")?
+    let title = "Énergie\u{00a0}[SUBJECT:local]\u{2003}{{Subject:other}}\u{3000}[PII:secret] (réseau) !"
+    let body = "Énergie\u{00a0}contact\u{2003}ALICE@example.test\u{3000}ou\u{00a0}dispatch@example.test\u{2003};\u{3000}[pii:secret]\u{00a0}{{PII:value}}\u{001f}(réseau) !"
+    let expected_title = "Énergie\u{00a0}[redacted]\u{2003}[redacted]\u{3000}[redacted] (réseau) !"
+    let expected_body = "Énergie\u{00a0}contact\u{2003}[redacted]\u{3000}ou\u{00a0}[redacted]\u{2003};\u{3000}[redacted]\u{00a0}[redacted]\u{001f}(réseau) !"
+    let q = article_input(title,body,"PUBLIC_REQUESTER")
+    q.set("idempotency_key","unicode-article")
+    let id = commit_test(mut t,.UpsertKnowledgeEntry,q)?.require("knowledge_entry_id")?
+    let stored = t.get("knowledge",id)?
+    assert stored.text("title") == expected_title && stored.text("body_tokenized_markdown") == expected_body
+    assert !knowledge_leaks(stored.ordered()) && !stored.ordered().contains(known)
+    t.who = Principal { actor:"reader",tenant:"acme",role:.Requester }
+    let detail = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert detail.text("title") == expected_title && detail.text("body_tokenized_markdown") == expected_body
+    let listed = commit_test(mut t,.ListKnowledgeEntries,Doc {})?.items("entries")
+    assert listed.len() == 1 && listed[0].text("title") == expected_title && !listed[0].ordered().contains(known)
+    let hits = commit_test(mut t,.SearchKnowledgeEntries,field("query_text","contact"))?.items("results")
+    assert hits.len() == 1 && hits[0].text("title") == expected_title && hits[0].text("snippet_md").contains("[redacted]")
+    assert !knowledge_leaks(hits[0].ordered()) && !hits[0].ordered().contains(known)
+    let intent = commit_test(mut t,.RouteConversationalIntent,field("user_utterance","contact"))?.items("cited_knowledge")
+    assert intent.len() == 1 && !knowledge_leaks(intent[0].ordered()) && !intent[0].ordered().contains(known)
+    t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? fail conflict("corrupt snapshot")
+    t.directory = std.json.decode<Partition>(std.json.encode(t.directory)) ?? fail conflict("corrupt snapshot")
+    let reopened = commit_test(mut t,.GetKnowledgeEntry,field("knowledge_entry_id",id))?.child("entry")
+    assert reopened.text("body_tokenized_markdown") == expected_body && !knowledge_leaks(reopened.ordered())
+}

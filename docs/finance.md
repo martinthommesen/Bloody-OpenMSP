@@ -34,6 +34,8 @@ For compensation beyond the price of the service, choose **Separate goodwill cre
 
 Under **Corrections**, the customer can accept or dispute the proposal. Every debit needs customer acceptance. An independent provider owner can approve an accepted debit or an undisputed credit. The proposer cannot authorize their own correction. The person giving a customer decision cannot also decide as provider. A disputed correction blocks that month’s bill until a finance owner rejects it. Use a new reference for revised terms.
 
+Adjustment reasons are visible to both parties. OpenMSP replaces each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]` before saving and in stored or replayed views, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Provider views keep authorized actor attribution; customer views omit it. Exported statements omit free-text reasons and actor identities.
+
 When the month ends and every correction is decided, review the first open month's full preview. **Issue bill** freezes that statement. A concurrent change to the reviewed amount or its sources invalidates the preview. Reload before issuing again.
 
 ## Compare and transfer

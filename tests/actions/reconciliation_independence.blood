@@ -1,0 +1,913 @@
+namespace openmsp
+
+priv fn independent_ordinary_review_on(mut t: Tx,edge: bool,prior: str) fails { Fault } {
+    let work = t.all("work_item")[0].require("id")?
+    t.who = Principal { actor:"requester",role:.Operator,tenant:"acme" }
+    let run = commit_test(mut t,.CreateAgentExecution,field("work_item_id",work))?.child("execution")
+    t.who = Principal { actor:"proposer",role:.Worker,tenant:"acme" }
+    let q = field("agent_execution_id",run.require("id")?)
+    q.put("mcp_tool_name",AgentTool.ScaleDeployment)
+    q.set("connector_binding_id",t.all("binding")[0].text("id"))
+    q.put("tool_input",ActionInput { target_uris:["sid:db"],expected_revision:"v1",parameters:field("replicas",3u64) })
+    q.put("model_reported_confidence",0.9f64)
+    q.set("idempotency_key","ordinary-offer")
+    let offer = commit_test(mut t,.EvaluateAgentAction,q)?
+    let approval = t.get("approval",offer.require("approval_request_id")?)?
+    t.who = Principal { actor:"reviewer",role:.Admin,tenant:"acme" }
+    let _ = decide_action(mut t,approval,true)?
+    let id = offer.require("agent_action_id")?
+    if edge { t.who = Principal { actor:"west",role:.Edge,tenant:"acme" } }
+    else { t.who = Principal { actor:"runner",role:.Worker,tenant:"acme" } }
+    let grant = commit_test(mut t,if edge { .PollEdgeTask } else { .ClaimAgentAction },action_claim(t))?
+    let report = grant.only("lease")
+    report.set("agent_action_id",grant.child("action").require("id")?)
+    report.put("receipt",ToolReceipt { agent_action_id:id.clone(),outcome:.Unknown,evidence_reference:prior.clone() })
+    let _ = commit_test(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },report)?
+}
+
+priv fn independent_ordinary_review(edge: bool,prior: str = "provider/pending-7") -> Tx fails { Fault } {
+    let t = action_fixture(edge,false)?
+    independent_ordinary_review_on(mut t,edge,prior)?
+    t
+}
+
+priv fn directory_subject(mut t: Tx,external: str,email: str) -> str fails { Fault } {
+    t.who = Principal { actor:"directory",role:.Admin,tenant:"acme" }
+    let q = field("external_idp_subject",external)
+    q.set("email",email)
+    q.set("display_name","Directory contact")
+    commit_test(mut t,.UpsertSubject,q)?.require("subject_pseudonym_id")?
+}
+
+priv fn erase_directory_subject(mut t: Tx,id: str) fails { Fault } {
+    t.who = Principal { actor:"directory",role:.Admin,tenant:"acme" }
+    let q = field("subject_pseudonym_id",id)
+    q.number("expected_profile_version",t.get("subject",id)?.num("version"))
+    q.set("gdpr_request_reference","synthetic-erasure")
+    let _ = commit_test(mut t,.EraseSubjectPii,q)?
+}
+
+priv fn independent_ordinary_decision(t: Tx,outcome: ToolOutcome,evidence: str,key: str) -> Doc fails { Fault } {
+    let a = t.all("action")[0]
+    let id = a.require("id")?
+    let q = field("agent_action_id",id)
+    q.number("expected_version",a.read<u64>("version")?)
+    q.set("reason","Checked the provider record independently")
+    q.put("receipt",ToolReceipt { agent_action_id:id,outcome,evidence_reference:evidence.clone() })
+    q.set("idempotency_key",key)
+    q
+}
+
+test "ordinary reconciliation needs an independent administrator and fresh evidence without a second dispatch" {
+    for edge in [false,true] {
+        let t = independent_ordinary_review(edge)?
+        let id = t.all("action")[0].require("id")?
+        let original = t.all("action")[0].clone()
+        let worker = if edge { "west" } else { "runner" }
+        let q = independent_ordinary_decision(t,.Succeeded,"provider/log/45","ordinary-settle-1")?
+        let before = std.json.encode(t.data)
+        for actor in ["requester","proposer",worker.clone()] {
+            t.who = Principal { actor:actor.clone(),role:.Admin,tenant:"acme" }
+            assert refused_command(mut t,.ReconcileAgentAction,q,403)
+            assert std.json.encode(t.data) == before
+        }
+        let stale = q.clone()
+        stale.number("expected_version",original.read<u64>("version")?+1)
+        t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+        assert refused_command(mut t,.ReconcileAgentAction,stale,409)
+        let reused = q.clone()
+        let receipt = reused.child("receipt")
+        receipt.set("evidence_reference","provider/pending-7")
+        reused.put("receipt",receipt)
+        assert refused_command(mut t,.ReconcileAgentAction,reused,400)
+        assert std.json.encode(t.data) == before
+        t.who = if edge { Principal { actor:"west",role:.Edge,tenant:"acme" } }
+            else { Principal { actor:"runner",role:.Worker,tenant:"acme" } }
+        assert !commit_test(mut t,if edge { .PollEdgeTask } else { .ClaimAgentAction },action_claim(t))?.flag("has_action")
+        t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+        let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+        assert settled.child("action").text("status") == "SUCCEEDED"
+        let saved = t.get("action",id)?
+        assert saved.child("initial_receipt").text("outcome") == "UNKNOWN" &&
+            saved.child("receipt").text("evidence_reference") == "provider/log/45" &&
+            saved.text("recorded_by") == "independent" &&
+            saved.text("reconciliation_reason").contains("independently")
+        let visible = commit_test(mut t,.ListAgentActions,field("agent_action_id",id))?.items("actions")[0]
+        assert visible.text("status") == "SUCCEEDED" &&
+            visible.child("receipt").text("evidence_reference") == "provider/log/45" &&
+            visible.text("reconciliation_reason") == saved.text("reconciliation_reason")
+        let snapshot = std.json.encode(t.data)
+        t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("reopen ordinary decision")
+        let retry = commit_test(mut t,.ReconcileAgentAction,q)?
+        assert retry.ordered() == settled.ordered() && std.json.encode(t.data) == snapshot
+        let competing = q.clone()
+        competing.set("idempotency_key","ordinary-settle-2")
+        assert refused_command(mut t,.ReconcileAgentAction,competing,409)
+        assert std.json.encode(t.data) == snapshot
+        t.who = if edge { Principal { actor:"west",role:.Edge,tenant:"acme" } }
+            else { Principal { actor:"runner",role:.Worker,tenant:"acme" } }
+        assert !commit_test(mut t,if edge { .PollEdgeTask } else { .ClaimAgentAction },action_claim(t))?.flag("has_action")
+    }
+}
+
+test "a recorded administrator cannot reconcile an ordinary action and a fresh independent failure settles once" {
+    let t = independent_ordinary_review(false)?
+    let id = t.all("action")[0].require("id")?
+    let row = t.get("action",id)?
+    row.set("recorded_by","recorder")
+    let _ = t.save("action",id,row)
+    let denied = independent_ordinary_decision(t,.Succeeded,"provider/log/46","ordinary-denied-1")?
+    t.who = Principal { actor:"recorder",role:.Admin,tenant:"acme" }
+    let before = std.json.encode(t.data)
+    assert refused_command(mut t,.ReconcileAgentAction,denied,403)
+    assert std.json.encode(t.data) == before && t.get("action",id)?.text("status") == "REVIEW"
+    t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let failed = independent_ordinary_decision(t,.Failed,"provider/log/47","ordinary-fail-1")?
+    let settled = commit_test(mut t,.ReconcileAgentAction,failed)?
+    let saved = t.get("action",id)?
+    t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    assert settled.child("action").text("status") == "FAILED" && saved.text("status") == "FAILED" &&
+        saved.child("receipt").text("evidence_reference") == "provider/log/47" &&
+        saved.text("recorded_by") == "independent" &&
+        !commit_test(mut t,.ClaimAgentAction,action_claim(t))?.flag("has_action")
+}
+
+priv struct IndependentReversal {
+    priv t: Tx
+    priv source: str
+    priv action: str
+    priv lease: str
+}
+
+priv fn independent_edge_source(mut t: Tx) -> Doc fails { Fault } {
+    let proposal = profile_scene(mut t,600,"",false,true)?
+    let id = approved_profile(mut t,proposal)?
+    t.who = Principal { actor:"west",role:.Edge,tenant:"acme" }
+    let grant = commit_test(mut t,.PollEdgeTask,action_claim(t))?
+    let _ = commit_test(mut t,.CompleteEdgeTask,profile_report(id,grant)?)?
+    t.get("action",id)?
+}
+
+priv fn independent_restoration_intent(mut t: Tx,source: Doc) -> Doc fails { Fault } {
+    t.who = Principal { role:.Operator,tenant:"acme",actor:"engineer" }
+    let change = restoration_work(mut t)?
+    let q = field("work_item_id",change.require("id")?)
+    q.number("expected_version",change.read<u64>("version")?)
+    q.set("connector_binding_id",source.require("connector_binding_id")?)
+    q.number("binding_version",source.read<u64>("connector_binding_version")?)
+    q.set("target_uri",PROFILE_TARGET)
+    q.set("from_profile","reserve")
+    q.set("to_profile","standard")
+    q.set("supplier_revision","rev-20")
+    q.set("reason","Maintenance ended and current supplier records confirm reserve operation")
+    let link = field("source_action_id",source.require("id")?)
+    link.number("source_version",source.read<u64>("version")?)
+    link.set("evidence_reference","controller/readback/29")
+    q.put("compensation",link)
+    q
+}
+
+priv fn independent_reversal_review(delayed: bool,reported_unknown: bool,edge: bool = false,live: bool = false) -> IndependentReversal fails { Fault } {
+    let t = trial_tx()
+    let source_doc = if edge { independent_edge_source(mut t)? } else {
+        let scene = supplier_restore_scenario(mut t,delayed)?
+        scene.source
+    }
+    let source = source_doc.require("id")?
+    let intent = independent_restoration_intent(mut t,source_doc)?
+    let request = reviewed_supplier_request(mut t,intent)?
+    let saved = scoped_call(mut t,"RequestSupplierChange",request)?.read<Doc>("request")?
+    let id = saved.require("agent_action_id")?
+    let approval = t.get("approval",saved.require("approval_request_id")?)?
+    t.who = trial_tx().who
+    let _ = decide_action(mut t,approval,true)?
+    if edge { t.who = Principal { role:.Edge,actor:"west",tenant:"acme" } }
+    else { t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" } }
+    let grant = commit_test(mut t,if edge { .PollEdgeTask } else { .ClaimAgentAction },action_claim(t))?
+    let lease = grant.require("lease")?
+    if reported_unknown {
+        let report = grant.only("lease")
+        report.set("agent_action_id",grant.child("action").require("id")?)
+        report.put("receipt",ToolReceipt { agent_action_id:id.clone(),outcome:.Unknown,evidence_reference:"provider/pending-reversal-7" })
+        let _ = commit_test(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },report)?
+    } else if !live {
+        t.now = grant.child("action").read<u64>("leased_until")?
+    }
+    IndependentReversal { t,source,action:id,lease }
+}
+
+priv fn independent_direct_reversal_report(t: Tx,id: str,lease: str,outcome: ToolOutcome,evidence: str) -> Doc fails { Fault } {
+    let q = field("agent_action_id",id)
+    q.set("lease",lease)
+    let receipt = ToolReceipt { agent_action_id:id.clone(),outcome,evidence_reference:evidence.clone() }
+    if outcome == .Succeeded {
+        receipt.profile = .Some(ProfileConfirmation {
+            target_uri:PROFILE_TARGET,previous_profile:"reserve",previous_revision:"rev-20",profile:"standard",revision:"rev-21"
+        })
+    }
+    q.put("receipt",receipt)
+    q
+}
+
+priv fn independent_reversal_decision(t: Tx,id: str,outcome: ToolOutcome,evidence: str,key: str) -> Doc fails { Fault } {
+    let action = t.get("action",id)?
+    let form = settlement_fields(action)?
+    form.set("outcome",if outcome == .Failed { "FAILED" } else { "SUCCEEDED" })
+    form.set("previous_profile","reserve")
+    form.set("profile","standard")
+    form.set("previous_revision","rev-20")
+    form.set("revision","rev-21")
+    form.set("evidence_reference",evidence)
+    form.set("reason","Checked reversal outcome independently")
+    let q = supplier_result_input(form)?
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn reversal_outcome_report(id: str,lease: str,outcome: ToolOutcome,evidence: str,
+    previous_profile: str,previous_revision: str,profile: str,revision: str) -> Doc fails { Fault } {
+    let q = field("agent_action_id",id)
+    q.set("lease",lease)
+    let receipt = ToolReceipt { agent_action_id:id.clone(),outcome,evidence_reference:evidence.clone() }
+    if outcome == .Succeeded {
+        receipt.profile = .Some(ProfileConfirmation {
+            target_uri:PROFILE_TARGET,previous_profile:previous_profile.clone(),previous_revision:previous_revision.clone(),
+            profile:profile.clone(),revision:revision.clone()
+        })
+    }
+    q.put("receipt",receipt)
+    q
+}
+
+priv fn restoration_decision(t: Tx,id: str,outcome: ToolOutcome,evidence: str,key: str,
+    previous_profile: str,previous_revision: str,profile: str,revision: str) -> Doc fails { Fault } {
+    let action = t.get("action",id)?
+    let form = settlement_fields(action)?
+    form.set("outcome",if outcome == .Failed { "FAILED" } else { "SUCCEEDED" })
+    form.set("previous_profile",previous_profile)
+    form.set("profile",profile)
+    form.set("previous_revision",previous_revision)
+    form.set("revision",revision)
+    form.set("evidence_reference",evidence)
+    form.set("reason","Checked restoration outcome independently")
+    let q = supplier_result_input(form)?
+    q.set("idempotency_key",key)
+    q
+}
+
+priv struct RestorationChain {
+    priv t: Tx
+    priv first: str
+    priv second: str
+    priv third: str
+    priv lease: str
+}
+
+priv fn restoration_base(mut t: Tx) -> (str,str) fails { Fault } {
+    let scene = supplier_restore_scenario(mut t,false)?
+    let first = scene.source.require("id")?
+    let request_b = reviewed_supplier_request(mut t,scene.intent)?
+    let saved_b = scoped_call(mut t,"RequestSupplierChange",request_b)?.read<Doc>("request")?
+    let second = saved_b.require("agent_action_id")?
+    let approval = t.get("approval",saved_b.require("approval_request_id")?)?
+    t.who = trial_tx().who
+    let _ = decide_action(mut t,approval,true)?
+    t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let grant = commit_test(mut t,.ClaimAgentAction,action_claim(t))?
+    let report = reversal_outcome_report(second,grant.require("lease")?,.Succeeded,"provider/restored/30",
+        "reserve","rev-20","standard","rev-21")?
+    let _ = commit_test(mut t,.ReportAgentAction,report)?
+    (first,second)
+}
+
+priv fn restoration_intent(mut t: Tx,second: str,readback: str) -> Doc fails { Fault } {
+    t.who = Principal { role:.Operator,tenant:"acme",actor:"engineer" }
+    let source = t.get("action",second)?
+    let change = restoration_work(mut t)?
+    let q = field("work_item_id",change.require("id")?)
+    q.number("expected_version",change.read<u64>("version")?)
+    q.set("connector_binding_id",source.require("connector_binding_id")?)
+    q.number("binding_version",source.read<u64>("connector_binding_version")?)
+    q.set("target_uri",PROFILE_TARGET)
+    q.set("from_profile","standard")
+    q.set("to_profile","reserve")
+    q.set("supplier_revision","rev-21")
+    q.set("reason","Restore reserve after the return to standard")
+    let link = field("source_action_id",second)
+    link.number("source_version",source.read<u64>("version")?)
+    link.set("evidence_reference",readback)
+    q.put("compensation",link)
+    q
+}
+
+priv fn restoration_chain() -> RestorationChain fails { Fault } {
+    let t = trial_tx()
+    let (first,second) = restoration_base(mut t)?
+    let intent = restoration_intent(mut t,second,"controller/readback/31")?
+    let request = reviewed_supplier_request(mut t,intent)?
+    request.set("idempotency_key","confirmed-third-change")
+    let saved = scoped_call(mut t,"RequestSupplierChange",request)?.read<Doc>("request")?
+    let third = saved.require("agent_action_id")?
+    let approval = t.get("approval",saved.require("approval_request_id")?)?
+    t.who = trial_tx().who
+    let _ = decide_action(mut t,approval,true)?
+    t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let grant = commit_test(mut t,.ClaimAgentAction,action_claim(t))?
+    RestorationChain { t,first,second,third,lease:grant.require("lease")? }
+}
+
+test "reversal reconciliation requires a fresh outcome for success and failure beyond read-back and source replies" {
+    for delayed in [false,true] {
+        for outcome in [ToolOutcome.Succeeded,ToolOutcome.Failed] {
+            let r = independent_reversal_review(delayed,false)?
+            let t = r.t
+            let id = r.action
+            let source = r.source
+            let source_before = t.get("action",source)?.ordered()
+            let original = t.get("action",id)?.clone()
+            let fresh = if outcome == .Succeeded { "provider/reversal/31" } else { "provider/reversal/32" }
+            let q = independent_reversal_decision(t,id,outcome,fresh,"reversal-settle-1")?
+            let before = std.json.encode(t.data)
+            for actor in ["engineer","runner"] {
+                t.who = Principal { actor:actor.clone(),role:.Admin,tenant:"acme" }
+                assert refused_command(mut t,.ReconcileAgentAction,q,403)
+                assert std.json.encode(t.data) == before
+            }
+            t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+            let stale = q.clone()
+            stale.number("expected_version",original.read<u64>("version")?+1)
+            assert refused_command(mut t,.ReconcileAgentAction,stale,409)
+            let reused_values: Vec<str> = if delayed {
+                ["controller/readback/29","supplier/change/28","supplier/record/28"]
+            } else {
+                ["controller/readback/29","supplier/change/28"]
+            }
+            for reused in reused_values {
+                let attempt = independent_reversal_decision(t,id,outcome,reused,"reversal-reuse")?
+                assert refused_command(mut t,.ReconcileAgentAction,attempt,400)
+                assert std.json.encode(t.data) == before
+            }
+            assert action_status(t.get("action",id)?,t.now)? == .Review &&
+                !t.get("action",id)?.has("receipt") && !t.get("action",id)?.has("completed_at") &&
+                t.get("action",source)?.ordered() == source_before
+            t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+            let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+            assert settled.child("action").text("status") == (if outcome == .Succeeded { "SUCCEEDED" } else { "FAILED" })
+            let saved = t.get("action",id)?
+            assert saved.child("receipt").text("evidence_reference") == fresh &&
+                saved.text("recorded_by") == "independent" &&
+                saved.child("compensation").text("evidence_reference") == "controller/readback/29" &&
+                t.get("action",source)?.ordered() == source_before
+            if outcome == .Succeeded { assert saved.num("profile_sequence") > 0 }
+            else { assert !saved.has("profile_sequence") }
+            let visible = commit_test(mut t,.ListAgentActions,field("agent_action_id",id))?.items("actions")[0]
+            assert visible.text("status") == saved.text("status") &&
+                visible.child("receipt").text("evidence_reference") == fresh
+            assert t.get("execution",saved.require("agent_execution_id")?)?.text("status") == "COMPLETED" &&
+                t.all("action").len() == 2
+            let snapshot = std.json.encode(t.data)
+            t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("reopen reversal decision")
+            let retry = commit_test(mut t,.ReconcileAgentAction,q)?
+            assert retry.ordered() == settled.ordered() && std.json.encode(t.data) == snapshot
+            let competing = q.clone()
+            competing.set("idempotency_key","reversal-settle-2")
+            let receipt = competing.child("receipt")
+            receipt.set("evidence_reference","provider/reversal/33")
+            competing.put("receipt",receipt)
+            assert refused_command(mut t,.ReconcileAgentAction,competing,409)
+            assert std.json.encode(t.data) == snapshot
+            t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+            assert !commit_test(mut t,.ClaimAgentAction,action_claim(t))?.flag("has_action")
+        }
+    }
+}
+
+test "reversal delayed and outcome observations cannot reuse the unknown result or planning read-back" {
+    let r = independent_reversal_review(false,true)?
+    let t = r.t
+    let id = r.action
+    let before = std.json.encode(t.data)
+    t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    for reused in ["provider/pending-reversal-7","controller/readback/29","supplier/change/28"] {
+        let q = independent_reversal_decision(t,id,.Succeeded,reused,"reversal-unknown")?
+        assert refused_command(mut t,.ReconcileAgentAction,q,400)
+        assert std.json.encode(t.data) == before
+    }
+    let q = independent_reversal_decision(t,id,.Succeeded,"provider/reversal/35","reversal-fresh")?
+    let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+    let saved = t.get("action",id)?
+    assert settled.child("action").text("status") == "SUCCEEDED" &&
+        saved.child("initial_receipt").text("outcome") == "UNKNOWN" &&
+        saved.child("receipt").text("evidence_reference") == "provider/reversal/35" &&
+        saved.child("compensation").text("evidence_reference") == "controller/readback/29"
+}
+
+test "a reversal delayed supplier report must be fresh and still needs a distinct outcome" {
+    for edge in [false,true] {
+        let r = independent_reversal_review(false,false,edge,false)?
+        let t = r.t
+        let id = r.action
+        let action = t.get("action",id)?
+        assert action.text("status") == "LEASED" && action_status(action,t.now)? == .Review
+        let base = field("agent_action_id",id)
+        base.number("expected_version",action.read<u64>("version")?)
+        base.set("connector_binding_id",action.require("connector_binding_id")?)
+        base.number("connector_binding_version",action.read<u64>("connector_binding_version")?)
+        base.set("payload_digest",action.require("payload_digest")?)
+        if edge { base.set("zone","west") }
+        let op: Operation = if edge { .RecordDelayedEdgeReceipt } else { .RecordDelayedSupplierReceipt }
+        let confirmation = ProfileConfirmation {
+            target_uri:PROFILE_TARGET,previous_profile:"reserve",previous_revision:"rev-20",profile:"standard",revision:"rev-21"
+        }
+        t.who = if edge { Principal { role:.Edge,actor:"west",tenant:"acme" } }
+            else { Principal { role:.Worker,actor:"runner",tenant:"acme" } }
+        let before = std.json.encode(t.data)
+        for reused in ["controller/readback/29","supplier/change/28"] {
+            let attempt = base.clone()
+            let receipt = ToolReceipt { agent_action_id:id.clone(),outcome:.Succeeded,evidence_reference:reused.clone() }
+            receipt.profile = .Some(confirmation.clone())
+            attempt.put("receipt",receipt)
+            assert refused_command(mut t,op,attempt,400)
+            assert std.json.encode(t.data) == before
+        }
+        let delayed = base.clone()
+        let delayed_receipt = ToolReceipt { agent_action_id:id.clone(),outcome:.Succeeded,evidence_reference:"provider/reversal-delayed/36" }
+        delayed_receipt.profile = .Some(confirmation.clone())
+        delayed.put("receipt",delayed_receipt)
+        let recorded = commit_test(mut t,op,delayed)?
+        assert recorded.child("action").text("status") == "REVIEW"
+        let after_delayed = std.json.encode(t.data)
+        let repeat = commit_test(mut t,op,delayed)?
+        assert recorded.has("audit_seal") && !repeat.has("audit_seal")
+        assert repeat.ordered() == recorded.only("action consistency").ordered() && std.json.encode(t.data) == after_delayed
+        let row = t.get("action",id)?
+        assert row.child("delayed_receipt").child("receipt").text("evidence_reference") == "provider/reversal-delayed/36"
+        let reused = independent_reversal_decision(t,id,.Succeeded,"provider/reversal-delayed/36","reversal-delayed-reuse")?
+        t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+        assert refused_command(mut t,.ReconcileAgentAction,reused,400)
+        assert std.json.encode(t.data) == after_delayed
+        let q = independent_reversal_decision(t,id,.Succeeded,"provider/reversal/37","reversal-delayed-fresh")?
+        let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+        assert settled.child("action").text("status") == "SUCCEEDED"
+    }
+}
+
+test "direct worker and edge reversal reports need fresh matched evidence and preserve live lease authority" {
+    for edge in [false,true] {
+        for outcome in [ToolOutcome.Succeeded,ToolOutcome.Failed] {
+            let r = independent_reversal_review(false,false,edge,true)?
+            let t = r.t
+            let id = r.action
+            let source = r.source
+            let lease = r.lease
+            let source_before = t.get("action",source)?.ordered()
+            let before = std.json.encode(t.data)
+            let op: Operation = if edge { .CompleteEdgeTask } else { .ReportAgentAction }
+            for reused in ["controller/readback/29","supplier/change/28"] {
+                let report = independent_direct_reversal_report(t,id,lease,outcome,reused)?
+                assert refused_command(mut t,op,report,400)
+                assert std.json.encode(t.data) == before
+                let held = t.get("action",id)?
+                assert held.text("status") == "LEASED" && held.has("lease_hash") &&
+                    !held.has("receipt") && !held.has("recorded_by") && !held.has("completed_at")
+            }
+            let fresh = if outcome == .Succeeded { "provider/reversal/41" } else { "provider/reversal/42" }
+            let report = independent_direct_reversal_report(t,id,lease,outcome,fresh)?
+            let settled = commit_test(mut t,op,report)?
+            let saved = t.get("action",id)?
+            assert settled.child("action").text("status") == (if outcome == .Succeeded { "SUCCEEDED" } else { "FAILED" }) &&
+                saved.child("receipt").text("evidence_reference") == fresh &&
+                saved.text("recorded_by") == (if edge { "west" } else { "runner" }) &&
+                saved.child("compensation").text("evidence_reference") == "controller/readback/29" &&
+                t.get("action",source)?.ordered() == source_before
+            let snapshot = std.json.encode(t.data)
+            assert refused_command(mut t,op,report,403)
+            assert std.json.encode(t.data) == snapshot
+            t.who = if edge { Principal { actor:"west",role:.Edge,tenant:"acme" } }
+                else { Principal { actor:"runner",role:.Worker,tenant:"acme" } }
+            assert !commit_test(mut t,if edge { .PollEdgeTask } else { .ClaimAgentAction },action_claim(t))?.flag("has_action")
+        }
+    }
+}
+
+test "expired reversal lease projects review and an eligible owner can settle with fresh evidence" {
+    for edge in [false,true] {
+        let r = independent_reversal_review(false,false,edge,true)?
+        let t = r.t
+        let id = r.action
+        let lease = r.lease
+        let report = independent_direct_reversal_report(t,id,lease,.Succeeded,"provider/reversal/43")?
+        t.now = t.get("action",id)?.read<u64>("leased_until")?
+        let before = std.json.encode(t.data)
+        assert refused_command(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },report,409)
+        assert std.json.encode(t.data) == before
+        let held = t.get("action",id)?
+        assert held.text("status") == "LEASED" && held.has("lease_hash") &&
+            !held.has("receipt") && !held.has("completed_at") &&
+            action_status(held,t.now)? == .Review
+        let q = independent_reversal_decision(t,id,.Succeeded,"provider/reversal/44","reversal-owner-1")?
+        q.set("tenant_id","acme")
+        for actor in ["engineer",if edge { "west" } else { "runner" }] {
+            t.who = Principal { actor:actor.clone(),role:.Admin,tenant:"acme" }
+            assert refused_command(mut t,.ReconcileAgentAction,q,403)
+            assert std.json.encode(t.data) == before
+        }
+        t.who = Principal { actor:"owner",role:.Owner,tenant:"*" }
+        let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+        let saved = t.get("action",id)?
+        assert settled.child("action").text("status") == "SUCCEEDED" &&
+            saved.text("recorded_by") == "owner" &&
+            saved.child("receipt").text("evidence_reference") == "provider/reversal/44"
+    }
+}
+
+test "malformed direct reversal success keeps the existing unknown review downgrade" {
+    for edge in [false,true] {
+        let r = independent_reversal_review(false,false,edge,true)?
+        let t = r.t
+        let id = r.action
+        let report = independent_direct_reversal_report(t,id,r.lease,.Succeeded,"provider/reversal/45")?
+        let receipt = report.child("receipt")
+        let profile = receipt.child("profile")
+        profile.set("revision","rev-20")
+        receipt.put("profile",profile)
+        report.put("receipt",receipt)
+        let result = commit_test(mut t,if edge { .CompleteEdgeTask } else { .ReportAgentAction },report)?
+        let saved = t.get("action",id)?
+        assert result.child("action").text("status") == "REVIEW" &&
+            saved.text("status") == "REVIEW" &&
+            saved.child("receipt").text("outcome") == "UNKNOWN" &&
+            saved.child("receipt").text("evidence_reference") == "provider/reversal/45" &&
+            saved.has("receipt_evidence_key") && saved.text("receipt_evidence_key").len() == 64 &&
+            !saved.has("completed_at")
+        let before = std.json.encode(t.data)
+        t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+        let reuse = restoration_decision(t,id,.Succeeded,"provider/reversal/45","malformed-reuse",
+            "reserve","rev-20","standard","rev-21")?
+        assert refused_command(mut t,.ReconcileAgentAction,reuse,400)
+        assert std.json.encode(t.data) == before &&
+            t.get("action",id)?.child("receipt").text("outcome") == "UNKNOWN"
+    }
+}
+
+test "supplier profile reconciliation enforces separate requester proposer worker recorder and reviewer identities" {
+    let t = trial_tx()
+    let proposal = profile_scene(mut t)?
+    let id = approved_profile(mut t,proposal)?
+    let grant = commit_test(mut t,.ClaimAgentAction,action_claim(t))?
+    let incomplete = profile_report(id,grant)?
+    let receipt = incomplete.child("receipt")
+    receipt.remove("profile")
+    incomplete.put("receipt",receipt)
+    let _ = commit_test(mut t,.ReportAgentAction,incomplete)?
+    let stored = t.get("action",id)?
+    stored.set("recorded_by","recorder")
+    let _ = t.save("action",id,stored)
+    let view = t.get("action",id)?
+    let form = settlement_fields(view)?
+    form.set("evidence_reference","supplier/record/28")
+    let q = supplier_result_input(form)?
+    q.set("idempotency_key","supplier-identity-1")
+    let before = std.json.encode(t.data)
+    for actor in ["ada","assistant","runner","recorder"] {
+        t.who = Principal { actor:actor.clone(),role:.Admin,tenant:"acme" }
+        assert refused_command(mut t,.ReconcileAgentAction,q,403)
+        assert std.json.encode(t.data) == before
+    }
+    t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let reused = q.clone()
+    let old = reused.child("receipt")
+    old.set("evidence_reference","supplier/change/28")
+    reused.put("receipt",old)
+    assert refused_command(mut t,.ReconcileAgentAction,reused,400)
+    assert std.json.encode(t.data) == before
+    let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+    let saved = t.get("action",id)?
+    assert settled.child("action").text("status") == "SUCCEEDED" &&
+        saved.child("initial_receipt").text("outcome") == "UNKNOWN" &&
+        saved.child("receipt").text("evidence_reference") == "supplier/record/28" &&
+        saved.text("recorded_by") == "independent"
+}
+
+test "ordinary reconciliation rejects tokenized prior evidence and accepts distinct visible references" {
+    for edge in [false,true] {
+        for fresh in ["provider log / 45","検証台帳/Å-45#الآن"] {
+            let t = independent_ordinary_review(edge,"user@example.test")?
+            let id = t.all("action")[0].require("id")?
+            let stored = t.get("action",id)?
+            assert stored.child("receipt").text("evidence_reference") == "[redacted]" &&
+                !std.json.encode(t.data).contains("user@example.test")
+            let before = std.json.encode(t.data)
+            let unknown = independent_ordinary_decision(t,.Unknown,"provider/log/45","ordinary-unknown")?
+            t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+            assert refused_command(mut t,.ReconcileAgentAction,unknown,400)
+            let raw = independent_ordinary_decision(t,.Succeeded,"user@example.test","ordinary-reuse-raw")?
+            assert refused_command(mut t,.ReconcileAgentAction,raw,400)
+            let tokenized = independent_ordinary_decision(t,.Succeeded,"[redacted]","ordinary-reuse-tokenized")?
+            assert refused_command(mut t,.ReconcileAgentAction,tokenized,400)
+            assert std.json.encode(t.data) == before
+            let q = independent_ordinary_decision(t,.Succeeded,fresh,"ordinary-fresh-visible")?
+            let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+            let saved = t.get("action",id)?
+            assert settled.child("action").text("status") == "SUCCEEDED" &&
+                saved.child("receipt").text("evidence_reference") == fresh &&
+                saved.text("recorded_by") == "independent" &&
+                !std.json.encode(t.data).contains("user@example.test")
+            let visible = commit_test(mut t,.ListAgentActions,field("agent_action_id",id))?.items("actions")[0]
+            assert visible.text("status") == "SUCCEEDED" &&
+                visible.child("receipt").text("evidence_reference") == fresh
+            let snapshot = std.json.encode(t.data)
+            t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("reopen ordinary visible evidence")
+            let retry = commit_test(mut t,.ReconcileAgentAction,q)?
+            assert retry.ordered() == settled.ordered() && std.json.encode(t.data) == snapshot
+        }
+    }
+}
+
+test "ordinary reconciliation accepts a distinct contact reference without persisting raw contact" {
+    let t = independent_ordinary_review(false)?
+    let id = t.all("action")[0].require("id")?
+    let q = independent_ordinary_decision(t,.Succeeded,"new@example.test","ordinary-contact-fresh")?
+    t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let settled = commit_test(mut t,.ReconcileAgentAction,q)?
+    let saved = t.get("action",id)?
+    assert settled.child("action").text("status") == "SUCCEEDED" &&
+        saved.child("receipt").text("evidence_reference") == "[redacted]" &&
+        !std.json.encode(t.data).contains("new@example.test")
+    let visible = commit_test(mut t,.ListAgentActions,field("agent_action_id",id))?.items("actions")[0]
+    assert !visible.has("receipt_evidence_key") && !visible.has("initial_evidence_key") &&
+        !visible.has("delayed_evidence_key") && !std.json.encode(visible).contains(saved.text("receipt_evidence_key"))
+    let snapshot = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(snapshot) ?? fail conflict("reopen ordinary contact evidence")
+    let retry = commit_test(mut t,.ReconcileAgentAction,q)?
+    assert retry.ordered() == settled.ordered() && std.json.encode(t.data) == snapshot
+}
+
+test "ordinary reconciliation keeps reuse blocked across directory creation" {
+    for edge in [false,true] {
+        let t = independent_ordinary_review(edge,"user@example.test")?
+        let id = t.all("action")[0].require("id")?
+        let stored = t.get("action",id)?
+        assert stored.child("receipt").text("outcome") == "UNKNOWN" &&
+            stored.child("receipt").text("evidence_reference") == "[redacted]" &&
+            stored.has("receipt_evidence_key") && !std.json.encode(t.data).contains("user@example.test")
+        let subject = directory_subject(mut t,"directory-created","user@example.test")?
+        assert tokenize(t,"user@example.test") == "[subject:$subject]"
+        t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+        let before = std.json.encode(t.data)
+        let reused = independent_ordinary_decision(t,.Succeeded,"user@example.test","ordinary-created-reuse")?
+        assert refused_command(mut t,.ReconcileAgentAction,reused,400)
+        assert std.json.encode(t.data) == before && t.get("action",id)?.text("status") == "REVIEW"
+        let fresh = independent_ordinary_decision(t,.Succeeded,"fresh@example.test","ordinary-created-fresh")?
+        let settled = commit_test(mut t,.ReconcileAgentAction,fresh)?
+        let saved = t.get("action",id)?
+        assert settled.child("action").text("status") == "SUCCEEDED" &&
+            saved.child("initial_receipt").text("outcome") == "UNKNOWN" &&
+            saved.child("initial_receipt").text("evidence_reference") == "[redacted]" &&
+            saved.child("receipt").text("evidence_reference") == "[redacted]" &&
+            saved.has("initial_evidence_key") && saved.has("receipt_evidence_key") &&
+            !std.json.encode(t.data).contains("fresh@example.test")
+        let visible = commit_test(mut t,.ListAgentActions,field("agent_action_id",id))?.items("actions")[0]
+        assert !visible.has("receipt_evidence_key") && !visible.has("initial_evidence_key") &&
+            !visible.has("delayed_evidence_key") && !std.json.encode(visible).contains(saved.text("receipt_evidence_key"))
+    }
+}
+
+test "ordinary reconciliation rejects reuse after subject erasure and email change" {
+    let t = action_fixture(false,false)?
+    let subject = directory_subject(mut t,"directory-erased","old@example.test")?
+    independent_ordinary_review_on(mut t,false,"old@example.test")?
+    let id = t.all("action")[0].require("id")?
+    assert t.get("action",id)?.child("receipt").text("evidence_reference") == "[subject:$subject]"
+    erase_directory_subject(mut t,subject)?
+    assert tokenize(t,"old@example.test") == "[redacted]"
+    t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let before = std.json.encode(t.data)
+    let reused = independent_ordinary_decision(t,.Succeeded,"old@example.test","ordinary-erased-reuse")?
+    assert refused_command(mut t,.ReconcileAgentAction,reused,400)
+    assert std.json.encode(t.data) == before
+    let replacement = independent_ordinary_decision(t,.Succeeded,"provider/log/45","ordinary-erased-fresh")?
+    let settled = commit_test(mut t,.ReconcileAgentAction,replacement)?
+    assert settled.child("action").text("status") == "SUCCEEDED" &&
+        t.get("action",id)?.child("receipt").text("evidence_reference") == "provider/log/45"
+
+    let changed = action_fixture(true,false)?
+    let changed_subject = directory_subject(mut changed,"directory-changed","old@example.test")?
+    independent_ordinary_review_on(mut changed,true,"old@example.test")?
+    let changed_id = changed.all("action")[0].require("id")?
+    assert changed.get("action",changed_id)?.child("receipt").text("evidence_reference") == "[subject:$changed_subject]"
+    let same = directory_subject(mut changed,"directory-changed","new@example.test")?
+    assert same == changed_subject && tokenize(changed,"old@example.test") == "[redacted]" &&
+        tokenize(changed,"new@example.test") == "[subject:$changed_subject]"
+    changed.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let changed_before = std.json.encode(changed.data)
+    let old_reuse = independent_ordinary_decision(changed,.Succeeded,"old@example.test","ordinary-changed-reuse")?
+    assert refused_command(mut changed,.ReconcileAgentAction,old_reuse,400)
+    assert std.json.encode(changed.data) == changed_before
+    let fresh = independent_ordinary_decision(changed,.Succeeded,"new@example.test","ordinary-changed-fresh")?
+    let changed_settled = commit_test(mut changed,.ReconcileAgentAction,fresh)?
+    let changed_saved = changed.get("action",changed_id)?
+    assert changed_settled.child("action").text("status") == "SUCCEEDED" &&
+        changed_saved.child("receipt").text("evidence_reference") == "[subject:$changed_subject]" &&
+        changed_saved.has("receipt_evidence_key") && !std.json.encode(changed.data).contains("new@example.test")
+}
+
+test "legacy tokenized receipts reject contact reuse conservatively and settle with a safe replacement" {
+    for legacy in ["[redacted]","[subject:legacy]","earlier [redacted] [redacted]","check [subject:legacy] /1"] {
+        let t = independent_ordinary_review(false,"provider/pending-7")?
+        let id = t.all("action")[0].require("id")?
+        let row = t.get("action",id)?
+        let receipt = row.child("receipt")
+        receipt.set("evidence_reference",legacy)
+        row.put("receipt",receipt)
+        row.remove("receipt_evidence_key")
+        let _ = t.save("action",id,row)
+        let stored = t.get("action",id)?
+        assert stored.child("receipt").text("outcome") == "UNKNOWN" &&
+            stored.child("receipt").text("evidence_reference") == legacy && !stored.has("receipt_evidence_key")
+        t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+        let before = std.json.encode(t.data)
+        let contact = independent_ordinary_decision(t,.Succeeded,"fresh@example.test","legacy-contact")?
+        assert refused_command(mut t,.ReconcileAgentAction,contact,400)
+        assert std.json.encode(t.data) == before && t.get("action",id)?.text("status") == "REVIEW" &&
+            t.get("action",id)?.child("receipt").text("outcome") == "UNKNOWN"
+        let tokenized = independent_ordinary_decision(t,.Succeeded,legacy.clone(),"legacy-tokenized")?
+        assert refused_command(mut t,.ReconcileAgentAction,tokenized,400)
+        assert std.json.encode(t.data) == before
+        let replacement = independent_ordinary_decision(t,.Succeeded,"provider/log/45","legacy-replacement")?
+        let settled = commit_test(mut t,.ReconcileAgentAction,replacement)?
+        let saved = t.get("action",id)?
+        assert settled.child("action").text("status") == "SUCCEEDED" &&
+            saved.child("initial_receipt").text("outcome") == "UNKNOWN" &&
+            saved.child("initial_receipt").text("evidence_reference") == legacy &&
+            saved.child("receipt").text("evidence_reference") == "provider/log/45"
+    }
+}
+
+test "three-effect restoration rejects every earlier lineage reference for worker and review outcomes" {
+    let direct = restoration_chain()?
+    let t = direct.t
+    let id = direct.third
+    let first_before = t.get("action",direct.first)?.ordered()
+    let second_before = t.get("action",direct.second)?.ordered()
+    let before = std.json.encode(t.data)
+    t.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    for reused in ["supplier/change/28","provider/restored/30","controller/readback/29","controller/readback/31"] {
+        let report = reversal_outcome_report(id,direct.lease,.Succeeded,reused,
+            "standard","rev-21","reserve","rev-22")?
+        assert refused_command(mut t,.ReportAgentAction,report,400)
+        assert std.json.encode(t.data) == before
+        let held = t.get("action",id)?
+        assert held.text("status") == "LEASED" && held.has("lease_hash") &&
+            !held.has("receipt") && !held.has("completed_at")
+    }
+    let fresh_report = reversal_outcome_report(id,direct.lease,.Succeeded,"provider/restored/32",
+        "standard","rev-21","reserve","rev-22")?
+    let settled = commit_test(mut t,.ReportAgentAction,fresh_report)?
+    let saved = t.get("action",id)?
+    assert settled.child("action").text("status") == "SUCCEEDED" &&
+        saved.child("receipt").text("evidence_reference") == "provider/restored/32" &&
+        saved.child("compensation").text("evidence_reference") == "controller/readback/31" &&
+        t.get("action",direct.first)?.ordered() == first_before &&
+        t.get("action",direct.second)?.ordered() == second_before
+
+    let review = restoration_chain()?
+    let t2 = review.t
+    let id2 = review.third
+    let first2_before = t2.get("action",review.first)?.ordered()
+    let second2_before = t2.get("action",review.second)?.ordered()
+    t2.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let unknown = field("agent_action_id",id2)
+    unknown.set("lease",review.lease)
+    unknown.put("receipt",ToolReceipt { agent_action_id:id2.clone(),outcome:.Unknown,evidence_reference:"provider/pending-chain-7" })
+    let _ = commit_test(mut t2,.ReportAgentAction,unknown)?
+    let reported = t2.get("action",id2)?
+    assert reported.text("status") == "REVIEW" && reported.child("receipt").text("outcome") == "UNKNOWN" &&
+        reported.child("receipt").text("evidence_reference") == "provider/pending-chain-7"
+    t2.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let before2 = std.json.encode(t2.data)
+    for reused in ["provider/pending-chain-7","supplier/change/28","provider/restored/30","controller/readback/29","controller/readback/31"] {
+        let q = restoration_decision(t2,id2,.Failed,reused,"lineage-review",
+            "standard","rev-21","reserve","rev-22")?
+        assert refused_command(mut t2,.ReconcileAgentAction,q,400)
+        assert std.json.encode(t2.data) == before2
+    }
+    let held = t2.get("action",id2)?
+    assert held.text("status") == "REVIEW" && held.child("receipt").text("outcome") == "UNKNOWN" &&
+        !held.has("completed_at")
+    let fresh_review = restoration_decision(t2,id2,.Failed,"provider/restored/33","lineage-review-fresh",
+        "standard","rev-21","reserve","rev-22")?
+    let reviewed = commit_test(mut t2,.ReconcileAgentAction,fresh_review)?
+    let final = t2.get("action",id2)?
+    assert reviewed.child("action").text("status") == "FAILED" &&
+        final.child("initial_receipt").text("outcome") == "UNKNOWN" &&
+        final.child("initial_receipt").text("evidence_reference") == "provider/pending-chain-7" &&
+        final.child("receipt").text("outcome") == "FAILED" &&
+        final.child("receipt").text("evidence_reference") == "provider/restored/33" &&
+        t2.get("action",review.first)?.ordered() == first2_before &&
+        t2.get("action",review.second)?.ordered() == second2_before
+}
+
+test "restoration lineage rejects cycles, stale source versions and excessive depth" {
+    let t = trial_tx()
+    let (_,second) = restoration_base(mut t)?
+    let old_plan = restoration_intent(mut t,second,"supplier/change/28")?
+    assert unchanged_map_error(mut t,"PreviewSupplierChange",old_plan,400)
+
+    let row = t.get("action",second)?
+    let link = row.child("compensation")
+    link.set("source_action_id",second.clone())
+    link.number("source_version",row.read<u64>("version")?)
+    row.put("compensation",link)
+    let _ = t.save("action",second,row)
+    let cycle_intent = restoration_intent(mut t,second,"controller/readback/31")?
+    assert unchanged_map_error(mut t,"PreviewSupplierChange",cycle_intent,409)
+
+    let t2 = trial_tx()
+    let (_,second2) = restoration_base(mut t2)?
+    let row2 = t2.get("action",second2)?
+    let link2 = row2.child("compensation")
+    link2.number("source_version",99u64)
+    row2.put("compensation",link2)
+    let _ = t2.save("action",second2,row2)
+    let version_intent = restoration_intent(mut t2,second2,"controller/readback/31")?
+    assert unchanged_map_error(mut t2,"PreviewSupplierChange",version_intent,409)
+
+    let depth = restoration_chain()?
+    let t3 = depth.t
+    let depth_second = depth.second
+    let depth_third = depth.third
+    let depth_lease = depth.lease
+    let _ = t3.save("action","lineage-0",field("mcp_tool_name","service.changeProfile"))
+    let previous = "lineage-0"
+    for i in 1..=32 {
+        let row3 = field("mcp_tool_name","service.changeProfile")
+        let link3 = field("source_action_id",previous.clone())
+        link3.number("source_version",1u64)
+        link3.set("evidence_reference","lineage/readback/$i")
+        row3.put("compensation",link3)
+        let _ = t3.save("action","lineage-$i",row3)
+        previous = "lineage-$i"
+    }
+    let row_depth = t3.get("action",depth_second)?
+    let depth_link = row_depth.child("compensation")
+    depth_link.set("source_action_id","lineage-32")
+    depth_link.number("source_version",1u64)
+    depth_link.set("evidence_reference","lineage/readback/32")
+    row_depth.put("compensation",depth_link)
+    put_row(mut t3.data,"action",depth_second,row_depth)
+    t3.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let before3 = std.json.encode(t3.data)
+    let depth_report = reversal_outcome_report(depth_third,depth_lease,.Succeeded,"provider/restored/36",
+        "standard","rev-21","reserve","rev-22")?
+    assert refused_command(mut t3,.ReportAgentAction,depth_report,409)
+    assert std.json.encode(t3.data) == before3
+
+    let r = restoration_chain()?
+    let t_cycle = r.t
+    let cycle_second = r.second
+    let cycle_third = r.third
+    let cycle_lease = r.lease
+    let row_cycle = t_cycle.get("action",cycle_second)?
+    let cycle_link = row_cycle.child("compensation")
+    cycle_link.set("source_action_id",cycle_second.clone())
+    cycle_link.number("source_version",row_cycle.read<u64>("version")?)
+    row_cycle.put("compensation",cycle_link)
+    put_row(mut t_cycle.data,"action",cycle_second,row_cycle)
+    t_cycle.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let before_cycle = std.json.encode(t_cycle.data)
+    let cycle_report = reversal_outcome_report(cycle_third,cycle_lease,.Succeeded,"provider/restored/34",
+        "standard","rev-21","reserve","rev-22")?
+    assert refused_command(mut t_cycle,.ReportAgentAction,cycle_report,409)
+    assert std.json.encode(t_cycle.data) == before_cycle
+
+    let stale = restoration_chain()?
+    let t_stale = stale.t
+    let stale_second = stale.second
+    let stale_third = stale.third
+    let stale_lease = stale.lease
+    let row_stale = t_stale.get("action",stale_second)?
+    let stale_link = row_stale.child("compensation")
+    stale_link.number("source_version",99u64)
+    row_stale.put("compensation",stale_link)
+    put_row(mut t_stale.data,"action",stale_second,row_stale)
+    t_stale.who = Principal { role:.Worker,actor:"runner",tenant:"acme" }
+    let before_stale = std.json.encode(t_stale.data)
+    let stale_report = reversal_outcome_report(stale_third,stale_lease,.Succeeded,"provider/restored/35",
+        "standard","rev-21","reserve","rev-22")?
+    assert refused_command(mut t_stale,.ReportAgentAction,stale_report,409)
+    assert std.json.encode(t_stale.data) == before_stale
+}
+
+test "ordinary reconciliation fails closed on malformed stored receipt evidence" {
+    let t = independent_ordinary_review(false)?
+    let id = t.all("action")[0].require("id")?
+    let row = t.get("action",id)?
+    row.put("receipt","damaged")
+    let _ = t.save("action",id,row)
+    let q = independent_ordinary_decision(t,.Succeeded,"provider/log/48","ordinary-malformed")?
+    t.who = Principal { actor:"independent",role:.Admin,tenant:"acme" }
+    let before = std.json.encode(t.data)
+    assert refused_command(mut t,.ReconcileAgentAction,q,400)
+    assert std.json.encode(t.data) == before
+}

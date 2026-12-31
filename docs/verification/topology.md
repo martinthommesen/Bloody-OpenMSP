@@ -12,6 +12,8 @@ blood test tests/state/service_map/definition.blood --engine native
 
 ## Model shared infrastructure
 
+The [public label model](../../tests/state/shared/labels.blood) checks 20 states and 140 transitions, including pasted subject markers, directory matches, unknown contacts and revocation. Both parties see the masked label. An authorized operator retains the local link in the private reason.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Service dependencies](../topology.md#bounds-and-verification) | [Topology models](../../tests/state/topology/) cover cycle detection, shared dependencies, quorum, stale observations and recovery. | Physical connectivity outside the declared graph |

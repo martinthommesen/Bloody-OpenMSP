@@ -1,0 +1,497 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct CommandControlsModel {}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ControlStage { Fresh, Saved, Broken }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ControlAction {
+    Submit, Replay, Corrected, TenantReject, RevisionReject, RevisionStale, ProviderZero,
+    AuditBatchReject, AuditExpectedReject, AuditBatchValues, PageReject, ConsistencyReject,
+    SelectorValues, ExpectedReject, PageValues, ConsistencyValues
+}
+
+impl verify.Named<ControlAction> for CommandControlsModel {
+    fn action_name(_m: Self,a: ControlAction) -> str { std.text.show(a) }
+}
+
+priv fn control_refused(mut t: Tx, op: Operation, q: Doc, status: u64) -> bool {
+    let before = std.json.encode(t.data)
+    let directory = std.json.encode(t.directory)
+    let attempt = try commit_test(mut t,op,q)
+    attempt is .Err(e) && e.status == status &&
+        std.json.encode(t.data) == before && std.json.encode(t.directory) == directory
+}
+
+priv fn control_ticket(key: str) -> Doc {
+    let q = repeated_ticket(key)
+    q.set("tenant_id","acme")
+    q
+}
+
+priv fn control_update(id: str,key: str) -> Doc {
+    let q = field("work_item_id",id)
+    q.set("title","Changed")
+    q.set("tenant_id","acme")
+    q.number("expected_version",1)
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn control_seal(key: str) -> Doc {
+    let q = field("tenant_id","acme")
+    q.set("idempotency_key",key)
+    q
+}
+
+priv fn control_work_fixture(mut t: Tx) -> str fails { Fault } {
+    let incident = audit_incident(1)
+    incident.set("tenant_id","acme")
+    let result = commit_test(mut t,.CreateWorkItem,incident)?
+    result.child("work_item").require("id")?
+}
+
+priv fn control_incident(mut t: Tx,index: u64) fails { Fault } {
+    let incident = audit_incident(index)
+    incident.set("tenant_id","acme")
+    let _ = commit_test(mut t,.CreateWorkItem,incident)?
+}
+
+priv fn control_step(stage: ControlStage, action: ControlAction) -> ControlStage fails { Fault } {
+    let t = trial_tx()
+    let null_value: std.json.Value = .Null
+    match action {
+        .Submit => {
+            if stage != .Fresh { return .Broken }
+            let result = commit_test(mut t,.CreateWorkItem,control_ticket("model-submit"))?
+            if result.child("work_item").text("tenant_id") != "acme" || t.data.receipts.len() != 1 { return .Broken }
+            .Saved
+        }
+        .Replay => {
+            if stage != .Saved { return .Broken }
+            let q = control_ticket("model-replay")
+            let first = commit_test(mut t,.CreateWorkItem,q.clone())?
+            let before = std.json.encode(t.data)
+            let replay = commit_test(mut t,.CreateWorkItem,q)?
+            if replay.ordered() != first.ordered() || std.json.encode(t.data) != before { return .Broken }
+            .Saved
+        }
+        .Corrected => {
+            if stage != .Fresh { return .Broken }
+            let key = "model-corrected"
+            let bad = control_ticket(key)
+            bad.put("tenant_id",null_value)
+            if !control_refused(mut t,.CreateWorkItem,bad,400) { return .Broken }
+            let good = control_ticket(key)
+            let created = commit_test(mut t,.CreateWorkItem,good.clone())?
+            let before = std.json.encode(t.data)
+            let replay = commit_test(mut t,.CreateWorkItem,good)?
+            if created.child("work_item").text("tenant_id") != "acme" || replay.ordered() != created.ordered() ||
+                std.json.encode(t.data) != before || t.data.receipts.len() != 1 { return .Broken }
+            .Saved
+        }
+        .TenantReject => {
+            let key = "model-tenant"
+            if stage == .Saved { let _ = commit_test(mut t,.CreateWorkItem,control_ticket(key))? }
+            let bad: Vec<Doc> = []
+            let q = control_ticket(key)
+            q.put("tenant_id",null_value)
+            bad.push(q)
+            let q = control_ticket(key)
+            q.number("tenant_id",1)
+            bad.push(q)
+            let q = control_ticket(key)
+            q.set("tenant_id","")
+            bad.push(q)
+            let q = control_ticket(key)
+            let empty: Vec<str> = []
+            q.put("tenant_ids",empty)
+            bad.push(q)
+            let q = control_ticket(key)
+            q.set("tenantId","west")
+            bad.push(q)
+            for attempt in bad {
+                if !control_refused(mut t,.CreateWorkItem,attempt.clone(),400) { return .Broken }
+            }
+            let conflict = control_ticket(key)
+            conflict.set("target_tenant_id","west")
+            if !control_refused(mut t,.CreateWorkItem,conflict,403) { return .Broken }
+            stage
+        }
+        .RevisionReject => {
+            let id = control_work_fixture(mut t)?
+            let key = "model-revision"
+            if stage == .Saved { let _ = commit_test(mut t,.UpdateWorkItem,control_update(id,key))? }
+            let bad: Vec<Doc> = []
+            let q = control_update(id,key)
+            q.put("expected_version",null_value)
+            bad.push(q)
+            let q = control_update(id,key)
+            q.set("expected_version","1")
+            bad.push(q)
+            let q = control_update(id,key)
+            q.put("expected_version",-1i64)
+            bad.push(q)
+            let q = control_update(id,key)
+            q.put("expected_version",0.5f64)
+            bad.push(q)
+            for attempt in bad {
+                if !control_refused(mut t,.UpdateWorkItem,attempt.clone(),400) { return .Broken }
+            }
+            stage
+        }
+        .RevisionStale => {
+            let id = control_work_fixture(mut t)?
+            let expected = if stage == .Saved {
+                let _ = commit_test(mut t,.UpdateWorkItem,control_update(id,"model-stale-save"))?
+                1u64
+            } else { 2u64 }
+            let q = control_update(id,"model-stale")
+            q.number("expected_version",expected)
+            if !control_refused(mut t,.UpdateWorkItem,q,409) { return .Broken }
+            stage
+        }
+        .ProviderZero => {
+            t.who = Principal { tenant:"*",actor:"operator",role:.Owner }
+            t.tenant = "_provider"
+            let key = "model-provider"
+            let q = field("display_name","Provider")
+            q.number("expected_version",0)
+            q.set("idempotency_key",key)
+            if stage == .Fresh {
+                let first = commit_test(mut t,.UpdateProvider,q.clone())?
+                let before = std.json.encode(t.data)
+                let replay = commit_test(mut t,.UpdateProvider,q)?
+                if first.child("provider").num("version") != 1 || replay.ordered() != first.ordered() ||
+                    std.json.encode(t.data) != before { return .Broken }
+                .Saved
+            } else {
+                let _ = commit_test(mut t,.UpdateProvider,q)?
+                let stale = field("display_name","Stale")
+                stale.number("expected_version",0)
+                stale.set("idempotency_key","model-provider-stale")
+                if !control_refused(mut t,.UpdateProvider,stale,409) { return .Broken }
+                stage
+            }
+        }
+        .AuditBatchReject => {
+            control_incident(mut t,1)?
+            let key = "model-audit"
+            if stage == .Saved {
+                let saved = control_seal(key)
+                saved.number("max_batch_entries",1)
+                let _ = commit_test(mut t,.SealMerkleAnchor,saved)?
+            }
+            let bad: Vec<Doc> = []
+            let q = control_seal(key)
+            q.put("max_batch_entries",null_value)
+            bad.push(q)
+            let q = control_seal(key)
+            q.set("max_batch_entries","1")
+            bad.push(q)
+            let q = control_seal(key)
+            q.put("max_batch_entries",-1i64)
+            bad.push(q)
+            let q = control_seal(key)
+            q.toggle("maxBatchEntries",true)
+            bad.push(q)
+            for attempt in bad {
+                if !control_refused(mut t,.SealMerkleAnchor,attempt.clone(),400) { return .Broken }
+            }
+            if stage == .Fresh {
+                let good = control_seal(key)
+                good.number("max_batch_entries",1)
+                let first = commit_test(mut t,.SealMerkleAnchor,good.clone())?
+                let before = std.json.encode(t.data)
+                let replay = commit_test(mut t,.SealMerkleAnchor,good)?
+                let anchor = first.read<Doc>("anchor")?
+                if replay.ordered() != first.ordered() || std.json.encode(t.data) != before ||
+                    anchor.num("from_seq") != 1 || anchor.num("to_seq") != 1 { return .Broken }
+                .Saved
+            } else { stage }
+        }
+        .AuditExpectedReject => {
+            control_incident(mut t,1)?
+            let key = "model-expected"
+            if stage == .Saved {
+                let saved = control_seal(key)
+                saved.number("max_batch_entries",1)
+                let _ = commit_test(mut t,.SealMerkleAnchor,saved)?
+            }
+            let bad: Vec<Doc> = []
+            let q = control_seal(key)
+            q.put("expected_from_seq",null_value)
+            bad.push(q)
+            let q = control_seal(key)
+            q.set("expected_from_seq","1")
+            bad.push(q)
+            let q = control_seal(key)
+            q.put("expected_from_seq",-1i64)
+            bad.push(q)
+            for attempt in bad {
+                if !control_refused(mut t,.SealMerkleAnchor,attempt.clone(),400) { return .Broken }
+            }
+            if stage == .Fresh {
+                let stale = control_seal("model-expected-stale")
+                stale.number("expected_from_seq",2)
+                if !control_refused(mut t,.SealMerkleAnchor,stale,409) { return .Broken }
+            }
+            stage
+        }
+        .AuditBatchValues => {
+            control_incident(mut t,1)?
+            control_incident(mut t,2)?
+            for limit in [1u64,100000u64,100001u64,std.u64.MAX] {
+                let copy = t.clone()
+                let q = control_seal("model-batch-limit")
+                q.number("max_batch_entries",limit)
+                let last = commit_test(mut copy,.SealMerkleAnchor,q)?.child("anchor").num("to_seq")
+                if last != (if limit == 1 { 1u64 } else { 2u64 }) { return .Broken }
+            }
+            let zero = control_seal("model-batch-zero")
+            zero.number("max_batch_entries",0)
+            let first = commit_test(mut t,.SealMerkleAnchor,zero)?
+            if first.child("anchor").num("from_seq") != 1 || first.child("anchor").num("to_seq") != 2 { return .Broken }
+            control_incident(mut t,3)?
+            let omitted = control_seal("model-batch-omitted")
+            let second = commit_test(mut t,.SealMerkleAnchor,omitted)?
+            if second.child("anchor").num("from_seq") != 3 || second.child("anchor").num("to_seq") != 4 { return .Broken }
+            stage
+        }
+        .PageReject => {
+            let bad: Vec<Doc> = []
+            let q = Doc {}
+            q.put("page",null_value)
+            bad.push(q)
+            let q = Doc {}
+            q.put("page",field("page_size","1"))
+            bad.push(q)
+            let q = Doc {}
+            let p = field("page_size",1u64)
+            p.toggle("pageSize",true)
+            q.put("page",p)
+            bad.push(q)
+            let q = Doc {}
+            q.put("page",field("page_token","later"))
+            bad.push(q)
+            let q = Doc {}
+            q.put("page",field("offset",true))
+            bad.push(q)
+            for attempt in bad {
+                if !control_refused(mut t,.ListWorkItems,attempt.clone(),400) { return .Broken }
+            }
+            let token_page = field("page_size",1u64)
+            token_page.set("page_token","0")
+            token_page.toggle("offset",true)
+            let q = Doc {}
+            q.put("page",token_page)
+            let result = commit_test(mut t,.ListWorkItems,q)?
+            if result.child("page").num("total_count") != 0 { return .Broken }
+            stage
+        }
+        .ConsistencyReject => {
+            let key = "model-consistency"
+            if stage == .Saved {
+                let saved = control_ticket(key)
+                saved.put("consistency",field("min_jetstream_seq",0u64))
+                let _ = commit_test(mut t,.CreateWorkItem,saved)?
+            }
+            let bad: Vec<Doc> = []
+            let q = control_ticket(key)
+            q.put("consistency",null_value)
+            bad.push(q)
+            let q = control_ticket(key)
+            q.put("consistency",field("minJetstreamSeq",0u64))
+            bad.push(q)
+            let q = control_ticket(key)
+            q.put("consistency",field("min_jetstream_seq","0"))
+            bad.push(q)
+            let q = control_ticket(key)
+            let extra = field("min_jetstream_seq",0u64)
+            extra.toggle("extra",true)
+            q.put("consistency",extra)
+            bad.push(q)
+            for attempt in bad {
+                if !control_refused(mut t,.CreateWorkItem,attempt.clone(),400) { return .Broken }
+            }
+            let combined = control_ticket(key)
+            combined.put("expected_version",null_value)
+            combined.put("consistency",field("min_jetstream_seq",999u64))
+            if !control_refused(mut t,.CreateWorkItem,combined,400) { return .Broken }
+            if stage == .Fresh {
+                let ahead = control_ticket("model-ahead")
+                ahead.put("consistency",field("min_jetstream_seq",1u64))
+                if !control_refused(mut t,.CreateWorkItem,ahead,409) { return .Broken }
+            }
+            stage
+        }
+        .SelectorValues => {
+            let t = trial_tx()
+            let _ = commit_test(mut t,.ListWorkItems,Doc {})?
+            let _ = commit_test(mut t,.ListWorkItems,field("tenant_id","acme"))?
+            for key in ["target_tenant_id","source_tenant_id","master_tenant_id"] {
+                let q = field("tenant_id","acme")
+                q.set(key,"acme")
+                let _ = commit_test(mut t,.ListWorkItems,q)?
+            }
+            let owner = trial_tx()
+            owner.who = Principal { actor:"root", role:.Owner, tenant:"*" }
+            owner.tenant = "_provider"
+            let _ = commit_test(mut owner,.GetProvider,field("tenant_id","_provider"))?
+            let desk = trial_tx()
+            desk.who = Principal { actor:"desk", role:.ProviderOperator, tenant:"_provider" }
+            desk.tenant = "_provider"
+            let _ = commit_test(mut desk,.GetProvider,field("tenant_id","_provider"))?
+            let bad: Vec<Doc> = []
+            let q = repeated_ticket("model-provider-route")
+            q.set("tenant_id","_provider")
+            bad.push(q)
+            let q = field("tenant_id","acme")
+            q.set("target_tenant_id","_provider")
+            bad.push(q)
+            let q = field("tenant_id","acme")
+            q.set("source_tenant_id","_provider")
+            bad.push(q)
+            let q = field("tenant_id","acme")
+            q.set("master_tenant_id","_provider")
+            bad.push(q)
+            let q = field("tenant_id","acme")
+            let ids: Vec<str> = ["_provider"]
+            q.put("tenant_ids",ids)
+            bad.push(q)
+            let route_t = trial_tx()
+            for attempt in bad {
+                if !control_refused(mut route_t,.CreateWorkItem,attempt.clone(),400) { return .Broken }
+            }
+            stage
+        }
+        .ExpectedReject => {
+            let t = trial_tx()
+            let null_value: std.json.Value = .Null
+            let usage = field("billing_period","2026-01")
+            usage.set("idempotency_key","model-expected-usage")
+            let bad_revision = usage.clone()
+            bad_revision.put("expected_revision",null_value)
+            if !control_refused(mut t,.GenerateTenantUsageStatement,bad_revision,400) { return .Broken }
+            let quoted_revision = usage.clone()
+            quoted_revision.set("expected_revision","1")
+            if !control_refused(mut t,.GenerateTenantUsageStatement,quoted_revision,400) { return .Broken }
+            let zero_revision = usage.clone()
+            zero_revision.number("expected_revision",0)
+            if !control_refused(mut t,.GenerateTenantUsageStatement,zero_revision,409) { return .Broken }
+            let first = commit_test(mut t,.GenerateTenantUsageStatement,usage.clone())?
+            let saved = std.json.encode(t.data)
+            let saved_bad = usage.clone()
+            saved_bad.put("expected_revision",null_value)
+            if !control_refused(mut t,.GenerateTenantUsageStatement,saved_bad,400) { return .Broken }
+            let replay = commit_test(mut t,.GenerateTenantUsageStatement,usage)?
+            if replay.ordered() != first.ordered() || std.json.encode(t.data) != saved { return .Broken }
+            let review_t = trial_tx()
+            let review = field("review_id","missing")
+            review.set("tenant_id","acme")
+            review.number("expected_version",1)
+            review.set("reason","Check")
+            review.set("evidence_reference","inspection")
+            review.set("idempotency_key","model-expected-review")
+            let bad_sequence = review.clone()
+            bad_sequence.put("expected_sequence",null_value)
+            if !control_refused(mut review_t,.DecideInventoryReview,bad_sequence,400) { return .Broken }
+            let quoted_sequence = review.clone()
+            quoted_sequence.set("expected_sequence","1")
+            if !control_refused(mut review_t,.DecideInventoryReview,quoted_sequence,400) { return .Broken }
+            let work = control_ticket("model-expected-work")
+            let work_saved = commit_test(mut t,.CreateWorkItem,work.clone())?
+            let work_state = std.json.encode(t.data)
+            for key in ["expected_term_index","expected_count","expected_row_count","expected_line_count","expected_site_count","expected_skipped_site_count","expected_remaining_minor","expected_quantity","expected_received_quantity"] {
+                let attempt = work.clone()
+                attempt.put(key,null_value)
+                if !control_refused(mut t,.CreateWorkItem,attempt,400) { return .Broken }
+            }
+            if std.json.encode(t.data) != work_state { return .Broken }
+            let work_replay = commit_test(mut t,.CreateWorkItem,work)?
+            if work_replay.ordered() != work_saved.ordered() || std.json.encode(t.data) != work_state { return .Broken }
+            stage
+        }
+        .PageValues => {
+            let t = trial_tx()
+            let _ = commit_test(mut t,.ListWorkItems,Doc {})?
+            let _ = commit_test(mut t,.ListWorkItems,field("page",field("page_size",0u64)))?
+            let _ = commit_test(mut t,.ListWorkItems,field("page",field("offset",0u64)))?
+            let _ = commit_test(mut t,.ListWorkItems,field("page",field("page_size",500u64)))?
+            let _ = commit_test(mut t,.ListWorkItems,field("page",field("page_size",501u64)))?
+            stage
+        }
+        .ConsistencyValues => {
+            let t = trial_tx()
+            let _ = commit_test(mut t,.ListWorkItems,Doc {})?
+            let _ = commit_test(mut t,.ListWorkItems,field("consistency",field("min_jetstream_seq",0u64)))?
+            let _ = commit_test(mut t,.ListWorkItems,field("consistency",field("min_jetstream_seq",t.seq())))?
+            let _ = commit_test(mut t,.ListWorkItems,field("consistency",field("expected_store_epoch_id",t.epoch())))?
+            let both = field("consistency",field("min_jetstream_seq",0u64))
+            let guards = both.child("consistency")
+            guards.set("expected_store_epoch_id",t.epoch())
+            both.put("consistency",guards)
+            let _ = commit_test(mut t,.ListWorkItems,both)?
+            let stale = field("consistency",field("expected_store_epoch_id","other"))
+            if !control_refused(mut t,.ListWorkItems,stale,409) { return .Broken }
+            stage
+        }
+    }
+}
+
+impl verify.Model<ControlStage,ControlAction> for CommandControlsModel {
+    fn init(_m: Self,mut out: Vec<ControlStage>) { out.push(.Fresh) }
+    fn actions(_m: Self,s: ControlStage,mut out: Vec<ControlAction>) {
+        match s {
+            .Fresh => {
+                out.push(.Submit)
+                out.push(.Corrected)
+                out.push(.TenantReject)
+                out.push(.RevisionReject)
+                out.push(.RevisionStale)
+                out.push(.ProviderZero)
+                out.push(.AuditBatchReject)
+                out.push(.AuditExpectedReject)
+                out.push(.AuditBatchValues)
+                out.push(.PageReject)
+                out.push(.ConsistencyReject)
+                out.push(.SelectorValues)
+                out.push(.ExpectedReject)
+                out.push(.PageValues)
+                out.push(.ConsistencyValues)
+            }
+            .Saved => {
+                out.push(.Replay)
+                out.push(.TenantReject)
+                out.push(.RevisionReject)
+                out.push(.RevisionStale)
+                out.push(.ProviderZero)
+                out.push(.AuditBatchReject)
+                out.push(.AuditExpectedReject)
+                out.push(.AuditBatchValues)
+                out.push(.PageReject)
+                out.push(.ConsistencyReject)
+                out.push(.SelectorValues)
+                out.push(.ExpectedReject)
+                out.push(.PageValues)
+                out.push(.ConsistencyValues)
+            }
+            .Broken => {}
+        }
+    }
+    fn step(_m: Self,s: ControlStage,a: ControlAction) -> Option<ControlStage> {
+        .Some(control_step(s,a) ?? ControlStage.Broken)
+    }
+    fn check(_m: Self,s: ControlStage,mut errors: Vec<verify.FailureId>) {
+        if s == .Broken { errors.push(verify.FailureId.invariant("command controls",.Custom("unexpected command result or mutation"))) }
+    }
+}
+
+test "model: supplied command controls validate before defaults writes and saved replies" {
+    let model = verify.spec<CommandControlsModel,ControlStage,ControlAction>(CommandControlsModel {})
+    let run = model.try_explore(.{ name:"command controls",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 2 && run.space.generated_edges() == 29
+}

@@ -37,6 +37,8 @@ An active service may reserve up to 16 distinct destinations across active and p
 
 A destination that records a shorter lease than the worker now requires shows `CHANGED`. The worker stops new attempts under that consent. Review and approve a new proposal with the effective lease. A previously issued attempt keeps its original deadline.
 
+Every notice reason — proposal, company decision, revocation and delivery retry — is visible to both companies. OpenMSP replaces each token delimited by ASCII controls (bytes 0–32) or Unicode White_Space and containing `@` or a case-insensitive marker from `[subject:`, `{{subject:`, `[pii:` or `{{pii:` with `[redacted]` before saving and when projecting stored reasons or saved replies, independent of the directory; the original delimiter bytes and ordinary punctuation or multibyte text outside those tokens are preserved. Actor fields stay visible to authorized administrators. A rejected edit leaves the previous reason and delivery state unchanged.
+
 ## Receive the event
 
 The worker sends a structured [CloudEvents 1.0](https://github.com/cloudevents/spec/blob/v1.0.2/cloudevents/formats/json-format.md) envelope with `Content-Type: application/cloudevents+json` over [mutually authenticated TLS](transport.md). Validate the [worker headers](worker.md#event-contract) including the optional signature against the original body. Record the event ID with its source before returning a 2xx response. Repeat delivery after a lost reply is possible. Use the delivery ID to deduplicate retries to a single destination.
