@@ -12,6 +12,8 @@ blood test tests/state/edge_zone.blood --engine native
 
 ## Reach a worker or supplier
 
+The [reconciliation model](../../tests/state/reconciliation_independence.blood) checks separate actors and fresh outcome evidence for ordinary and compensating actions, before and after reload. [Command checks](../../tests/actions/reconciliation_independence.blood) exercise holds, competing decisions, masked contacts and prior observations along a restoration chain. The fixtures exclude external provider behavior and simultaneous database writes.
+
 | Model | Finite scope and invariant | Outside this proof |
 | --- | --- | --- |
 | [Edge profile](../../tests/state/edge_profile.blood) | Single dots in a zone and its matching tool reference are accepted; consecutive dots in a matching reference fail as a credential mapping error. The decoder preserves accepted profiles, reports the expected first error and omits test names and timeout values. A [startup test](../../tests/edge/fixture.blood) rejects `30001` ms without changing the gateway store or sending a tool request, then dispatches once at `30000` ms. | Other profile combinations, real credentials and network timing |
