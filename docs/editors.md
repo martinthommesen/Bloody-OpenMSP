@@ -1,5 +1,7 @@
 # Edit and debug OpenMSP
 
+For external branches, [inspect the change and isolate execution](../CONTRIBUTING.md#review-external-changes-safely) before opening a workspace that can run tasks.
+
 Start your editor from the [shell you used for setup](development.md). It needs the same Blood, Clang and OpenSSL paths as the terminal. On Windows that includes the x64 developer environment. Open the checkout root for the application and workspace tasks. The [contributor tools](../.agents/skills/) form a separate Blood package.
 
 ## Run the checks in VS Code
