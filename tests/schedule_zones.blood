@@ -1,0 +1,461 @@
+namespace openmsp
+
+priv fn zone_schedule(team: str) -> Doc fails { Fault } {
+    let q = parse(r#"{"name":"Desk","layers":[{"participant_pseudonym_ids":["lee"],"rotation_interval_hours":24,"effective_from":"2026-01-01T00:00:00Z"}]}"#)?
+    q.set("team_id",team)
+    q
+}
+
+priv fn stored_utc_calendar(mut t: Tx) -> Doc {
+    t.op = .UpsertBusinessCalendar
+    let row = field("name","Desk")
+    row.set("iana_timezone"," UTC\t")
+    t.add("calendar",row)
+}
+
+priv fn zone_tenant_call(s: Server,tenant: str,op: Operation,data: Doc) -> Doc needs { std.sys.Fs,std.sys.Random,std.sys.Clock } fails { Fault } {
+    let q = data.clone()
+    q.set("tenant_id",tenant)
+    let owner = Principal { tenant:"*",actor:"operator",role:.Owner }
+    run_command(s.path,s.secret,owner,op,q)?
+}
+
+priv fn save_zone_fixture(s: Server,t: Tx) needs { std.sys.Fs,std.sys.Random } fails { Fault,bsqlite.Error } {
+    let key = std.crypto.SipKey.random() ?? fail conflict("test entropy unavailable")
+    let db = bsqlite.Database.open_rw_with_key(s.path,key)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    write_partition(mut db,s.secret,t.tenant,t.data)?
+    let _ = db.exec("COMMIT")?
+}
+
+test "a calendar saved with padding can be reopened, retried and edited without resupplying its zone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("calendar-zone")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let q = field("name","Desk")
+        q.set("iana_timezone","\tUTC ")
+        q.set("idempotency_key","hours")
+        let result = test_owner(s,.UpsertBusinessCalendar,q)?
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        assert test_owner(reopened,.UpsertBusinessCalendar,q)?.ordered() == result.ordered()
+        let row = result.child("calendar")
+        assert row.text("iana_timezone") == "UTC"
+        q.set("iana_timezone","UTC")
+        assert (try test_owner(reopened,.UpsertBusinessCalendar,q)) is .Err(err) && err.status == 409
+        let edit = field("calendar_id",row.require("id")?)
+        edit.number("expected_version",1)
+        edit.set("name","New desk")
+        let renamed = test_owner(reopened,.UpsertBusinessCalendar,edit)?.child("calendar")
+        assert renamed.text("iana_timezone") == "UTC" && renamed.num("version") == 2
+    }
+}
+
+priv fn check_calendar_rename(repeat_zone: bool) needs { std.test.Asserts } fails { Fault } {
+    let t = trial_tx()
+    let original = stored_utc_calendar(mut t)
+    let id = original.require("id")?
+    let target = service_target(mut t,"Desk",60,id)?
+    let ticket = service_ticket(mut t,target.require("id")?)?
+    let work = t.get("work_item",ticket.require("id")?)?
+    let timers = work.items("sla_timers")
+    assert timers.len() == 1 && timers[0].flag("clock_running")
+    let timeline = t.all("timeline").len()
+    let start = t.data.journal.len()
+    let directory = std.json.encode(t.directory)
+    let edit = field("calendar_id",id)
+    edit.number("expected_version",original.read<u64>("version")?)
+    edit.set("name","Renamed")
+    edit.set("idempotency_key","rename")
+    if repeat_zone { edit.set("iana_timezone",original.text("iana_timezone")) }
+    let result = commit_test(mut t,.UpsertBusinessCalendar,edit)?.child("calendar")
+    assert result.text("name") == "Renamed" && result.num("version") == 2
+    assert result.text("iana_timezone") == "UTC" && result.ordered() == t.get("calendar",id)?.ordered()
+    let after = t.get("work_item",ticket.require("id")?)?
+    assert after.num("version") == work.num("version") && after.ordered() == work.ordered()
+    assert t.all("timeline").len() == timeline && std.json.encode(t.directory) == directory
+    assert t.data.journal.len() == start+1
+    let change = t.data.journal[start].change
+    assert change.collection == "calendar" && change.entity_id == id && !change.deleted
+}
+
+test "repeating a stored padded zone on rename leaves the running ticket untouched" {
+    check_calendar_rename(true)?
+}
+
+test "omitting a stored padded zone on rename saves its validated name" {
+    check_calendar_rename(false)?
+}
+
+test "a named rotation survives reopen and a rejected time zone change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rotation-zone")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team")
+        let q = zone_schedule(team.require("id")?)?
+        q.set("iana_timezone"," Europe/Oslo\t")
+        q.set("idempotency_key","rotation")
+        let result = test_owner(s,.UpsertOnCallSchedule,q)?
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        assert test_owner(reopened,.UpsertOnCallSchedule,q)?.ordered() == result.ordered()
+        let row = result.child("schedule")
+        assert row.text("iana_timezone") == "Europe/Oslo"
+        q.set("schedule_id",row.require("id")?)
+        q.number("expected_version",1)
+        q.set("iana_timezone","Missing/Zone")
+        q.set("idempotency_key","edit")
+        q.set("tenant_id","acme")
+        let before = inspect_store(s.path,s.secret,"")?
+        for caller in [scheduling_actor(.Operator),scheduling_actor(.Foreign)] {
+            let refused = try run_command(reopened.path,reopened.secret,caller,.UpsertOnCallSchedule,q)
+            assert refused is .Err(err) && err.status == 403
+        }
+        assert (try test_owner(reopened,.UpsertOnCallSchedule,q)) is .Err(err) && err.status == 400
+        assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+        let rows = test_owner(reopened,.ListOnCallSchedules,Doc {})?.items("schedules")
+        assert rows.len() == 1 && rows[0].ordered() == row.ordered()
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        let current = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert current.len() == 1 && current[0].text("primary_responder_pseudonym_id") == "lee"
+        assert current[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        q.set("iana_timezone","UTC")
+        let edited = test_owner(reopened,.UpsertOnCallSchedule,q)?.child("schedule")
+        assert edited.text("iana_timezone") == "UTC" && edited.num("version") == 2
+    }
+}
+
+test "stored local, peer and historical clocks use the validated names without changing the records" {
+    provide { std.sys.Host } {
+        let t = trial_tx()
+        let schedule = zone_schedule("team")?
+        schedule.set("iana_timezone"," UTC\t")
+        let _ = t.add("schedule",schedule)
+        let _ = t.add("calendar",field("iana_timezone","\tEurope/Oslo"))
+        let peer = trial_tx()
+        peer.tenant = "child"
+        let _ = peer.add("calendar",field("iana_timezone","America/New_York\t"))
+        let clocks = field("original",field("iana_timezone","\tAntarctica/Troll "))
+        clocks.put("unavailable",field("iana_timezone","Missing/Zone"))
+        let _ = peer.add("agreement_revision",field("calendars",clocks))
+        t.peers.insert("child",peer.data)
+        let local = std.json.encode(t.data)
+        let peers = std.json.encode(t.peers)
+        load_zones(mut t,Doc {})?
+        assert t.zones.len() == 3
+        assert t.zones.contains("Europe/Oslo") && t.zones.contains("America/New_York") && t.zones.contains("Antarctica/Troll")
+        assert !t.zones.contains("Missing/Zone")
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        let pinned = calendar(t,clocks.read<Doc>("original")?)?
+        assert pinned.zone.offset_at(query.time("at_time")?.to_i64()).offset_secs == 7200
+        let unavailable = clocks.read<Doc>("unavailable")?
+        assert (try calendar(t,unavailable)) is .Err(err) && err.status == 400
+        let current = commit_test(mut t,.ResolveCurrentOnCall,query)?.items("responders")
+        assert current.len() == 1 && current[0].time("shift_ends_at")? == query.time("at_time")? + 12*3600
+        assert std.json.encode(t.data) == local && std.json.encode(t.peers) == peers
+        let _ = t.add("calendar",field("iana_timezone"," \t"))
+        assert (try load_zones(mut t,Doc {})) is .Err(err) && err.status == 400
+    }
+}
+
+test "stored unreadable zones block list, writes and deletion while direct detail reads keep the record" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("unreadable-zone")?
+        defer dir.close_quiet()
+        let owner = Principal { tenant:"*",actor:"operator",role:.Owner }
+        for kind in ["calendar","schedule"] {
+            for bad in [" \t","Missing/Zone","","missing"] {
+                let path = dir.join("$kind-${bad.len()}.db")?
+                let s = transport_fixture(path)?
+                let alarm = test_owner(s,.IngestAlarm,disk_issue("sid:clock","clock"))?.child("alarm")
+                let alarm_id = alarm.require("id")?
+                let team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team").require("id")?
+                let t = trial_tx()
+                t.data = order_storage(s,"acme")?
+                t.op = if kind == "calendar" { Operation.UpsertBusinessCalendar } else { Operation.UpsertOnCallSchedule }
+                let row = if kind == "calendar" { field("name","Legacy desk") } else { zone_schedule(team)? }
+                if bad != "missing" { row.set("iana_timezone",bad) }
+                let legacy = t.add(kind,row)
+                let legacy_id = legacy.require("id")?
+                save_zone_fixture(s,t)?
+                let before = inspect_store(s.path,s.secret,"")?
+                let before_acme = stored_text(s.path,"acme")?
+                let before_directory = stored_text(s.path,"_provider")?
+                let files = ZoneFiles { portable:std.os.windows() }
+                let expected_zone = if bad == "missing" { "" } else { bad.trim() }
+                let .Err(expected) = try named_zone(mut files,expected_zone) else { fail conflict("expected unreadable zone") }
+                let listed = try test_owner(s,.ListBusinessCalendars,Doc {})
+                assert listed is .Err(err) && err.status == expected.status && err.code == expected.code && err.message == expected.message
+                let alarm_read = field("tenant_id","acme")
+                alarm_read.set("alarm_id",alarm_id.clone())
+                let ordinary = try test_owner(s,.GetAlarm,alarm_read)
+                assert ordinary is .Err(err) && err.status == expected.status && err.code == expected.code && err.message == expected.message
+                let write_q = field("name","Replacement")
+                write_q.set("iana_timezone","UTC")
+                let written = try test_owner(s,.UpsertBusinessCalendar,write_q)
+                assert written is .Err(err) && err.status == expected.status && err.code == expected.code && err.message == expected.message
+                let delete_q = if kind == "calendar" { field("calendar_id",legacy_id) } else { field("schedule_id",legacy_id) }
+                delete_q.number("expected_version",1)
+                let delete_op = if kind == "calendar" { Operation.DeleteBusinessCalendar } else { Operation.DeleteOnCallSchedule }
+                let removed = try test_owner(s,delete_op,delete_q)
+                assert removed is .Err(err) && err.status == expected.status && err.code == expected.code && err.message == expected.message
+                let detail_q = field("tenant_id","acme")
+                let lookup = DetailLookup { source:.Alarms,id:alarm_id.clone() }
+                let detail = run_command(s.path,s.secret,owner,.ListAlarms,detail_q,StoreBudget {},.Some(lookup))?
+                assert detail.ordered() == alarm.ordered()
+                assert inspect_store(s.path,s.secret,before.snapshot_id)? == before
+                assert stored_text(s.path,"acme")? == before_acme && stored_text(s.path,"_provider")? == before_directory
+            }
+        }
+    }
+}
+
+test "legacy padded calendar and rotation can be listed, resolved and deleted with exact retry" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("legacy-delete")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team").require("id")?
+        let t = trial_tx()
+        t.data = order_storage(s,"acme")?
+        t.op = .UpsertBusinessCalendar
+        let calendar_row = field("name","Legacy desk")
+        calendar_row.set("iana_timezone","\tUTC ")
+        let calendar = t.add("calendar",calendar_row)
+        t.op = .UpsertOnCallSchedule
+        let rotation_row = zone_schedule(team)?
+        rotation_row.set("iana_timezone"," Europe/Oslo\t")
+        let rotation = t.add("schedule",rotation_row)
+        save_zone_fixture(s,t)?
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        let calendars = test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert calendars.len() == 1 && calendars[0].text("iana_timezone") == "\tUTC "
+        let rotations = test_owner(reopened,.ListOnCallSchedules,Doc {})?.items("schedules")
+        assert rotations.len() == 1 && rotations[0].text("iana_timezone") == " Europe/Oslo\t"
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        let responders = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert responders.len() == 1 && responders[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        let delete_calendar = field("calendar_id",calendar.require("id")?)
+        delete_calendar.number("expected_version",1)
+        delete_calendar.set("idempotency_key","delete-legacy-calendar")
+        let calendar_result = test_owner(reopened,.DeleteBusinessCalendar,delete_calendar)?
+        let after_calendar = stored_text(reopened.path,"acme")?
+        let directory = stored_text(reopened.path,"_provider")?
+        assert test_owner(reopened,.DeleteBusinessCalendar,delete_calendar)?.ordered() == calendar_result.ordered()
+        assert stored_text(reopened.path,"acme")? == after_calendar && stored_text(reopened.path,"_provider")? == directory
+        let delete_rotation = field("schedule_id",rotation.require("id")?)
+        delete_rotation.number("expected_version",1)
+        delete_rotation.set("idempotency_key","delete-legacy-rotation")
+        let rotation_result = test_owner(reopened,.DeleteOnCallSchedule,delete_rotation)?
+        let after_rotation = stored_text(reopened.path,"acme")?
+        assert test_owner(reopened,.DeleteOnCallSchedule,delete_rotation)?.ordered() == rotation_result.ordered()
+        assert stored_text(reopened.path,"acme")? == after_rotation && stored_text(reopened.path,"_provider")? == directory
+        assert test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars").is_empty()
+        assert test_owner(reopened,.ListOnCallSchedules,Doc {})?.items("schedules").is_empty()
+    }
+}
+
+test "agreement publication snapshots the trimmed calendar zone while legacy padding still resolves" {
+    provide { std.sys.Host } {
+        let t = agreement_tx()
+        t.zones.insert("Europe/Oslo",host_zone("Europe/Oslo")?)
+        let site = agreement_call(mut t,"RegisterSite",site_input("","market"))?.child("site").require("id")?
+        let party = agreement_party_id(mut t,"operations","PROVIDER")?
+        t.op = .UpsertBusinessCalendar
+        let legacy_row = field("name","Legacy desk")
+        legacy_row.set("iana_timezone"," Europe/Oslo\t")
+        let legacy = t.add("calendar",legacy_row)
+        let calendar_id = legacy.require("id")?
+        let term = repair_term(party,site)
+        let clock = field("metric_kind","resolution")
+        clock.number("target_duration_secs",3600)
+        clock.set("calendar_id",calendar_id)
+        clock.number("calendar_version",legacy.num("version"))
+        term.put<Vec<Doc>>("clocks",[clock])
+        let _ = agreement_call(mut t,"PublishAgreement",repair_offer(term))?
+        let path = AgreementPath { site_id:site.clone() }
+        let current = agreement_coverage(t,path,"repair",t.now)?
+        assert current.customer_clocks.len() == 1
+        let snapshot = current.customer_clocks[0].calendar
+        assert snapshot.text("iana_timezone") == "Europe/Oslo"
+        assert t.get("calendar",calendar_id)?.text("iana_timezone") == " Europe/Oslo\t"
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        assert calendar(t,snapshot)?.zone.offset_at(query.time("at_time")?.to_i64()).offset_secs == 7200
+        let before = std.json.encode(t.data)
+        t.zones = Map.new<str,time.TimeZone>()
+        load_zones(mut t,Doc {})?
+        assert t.zones.contains("Europe/Oslo")
+        assert std.json.encode(t.data) == before
+    }
+}
+
+test "accepted zone edits survive retry, unrelated tenant writes, coverage and removal with another tenant unchanged" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("zone-lifecycle")?
+        defer dir.close_quiet()
+        let path = dir.join("store.db")?
+        let s = transport_fixture(path)?
+        let admin = Principal { role:.Owner,tenant:"*",actor:"tester" }
+        let other = field("slug","other")
+        other.set("display_name","Other")
+        let _ = run_command(path,STORE_TEST_KEY,admin,.CreateTenant,other)?
+        let acme_team = test_owner(s,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team").require("id")?
+        let other_team = zone_tenant_call(s,"other",.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Other support"}"#)?)?.child("team").require("id")?
+        let calendar_input = field("name","Desk hours")
+        calendar_input.set("iana_timezone"," Europe/Oslo\t")
+        calendar_input.set("idempotency_key","calendar-hours")
+        let calendar_result = test_owner(s,.UpsertBusinessCalendar,calendar_input)?
+        let cal = calendar_result.child("calendar")
+        let calendar_id = cal.require("id")?
+        assert cal.text("iana_timezone") == "Europe/Oslo"
+        let other_calendar_input = field("name","Other hours")
+        other_calendar_input.set("iana_timezone","\tUTC ")
+        other_calendar_input.set("idempotency_key","other-hours")
+        let other_calendar = zone_tenant_call(s,"other",.UpsertBusinessCalendar,other_calendar_input)?.child("calendar")
+        assert other_calendar.text("iana_timezone") == "UTC"
+        let rotation_input = zone_schedule(acme_team)?
+        rotation_input.set("iana_timezone"," Europe/Oslo\t")
+        rotation_input.set("idempotency_key","rotation-hours")
+        let rotation_result = test_owner(s,.UpsertOnCallSchedule,rotation_input)?
+        let rotation = rotation_result.child("schedule")
+        let rotation_id = rotation.require("id")?
+        assert rotation.text("iana_timezone") == "Europe/Oslo"
+        let other_rotation_input = zone_schedule(other_team)?
+        other_rotation_input.set("iana_timezone"," UTC\t")
+        other_rotation_input.set("idempotency_key","other-rotation")
+        let other_rotation = zone_tenant_call(s,"other",.UpsertOnCallSchedule,other_rotation_input)?.child("schedule")
+        assert other_rotation.text("iana_timezone") == "UTC"
+        let reopened = Server { path,secret:STORE_TEST_KEY,keys:Map.new() }
+        let listed = test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert listed.len() == 1 && listed[0].ordered() == cal.ordered()
+        let other_listed = zone_tenant_call(reopened,"other",.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert other_listed.len() == 1 && other_listed[0].ordered() == other_calendar.ordered()
+        let policy = field("name","Desk target")
+        policy.put<Vec<Doc>>("target_rules",[field("resolution_target_secs",3600u64)])
+        let policy_id = test_owner(reopened,.UpsertSlaPolicy,policy)?.child("sla_policy").require("id")?
+        let ticket = parse(r#"{"kind":"TROUBLE_TICKET","title":"Covered incident"}"#)?
+        ticket.set("sla_policy_id",policy_id)
+        let work = test_owner(reopened,.CreateWorkItem,ticket)?.child("work_item")
+        let timers = work.items("sla_timers")
+        assert timers.len() == 1 && timers[0].flag("clock_running") && timers[0].has("projected_breach_at")
+        let query = field("at_time","2026-07-01T12:00:00Z")
+        let responders = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert responders.len() == 1 && responders[0].text("primary_responder_pseudonym_id") == "lee"
+        assert responders[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        let unrelated = field("slug","ops")
+        unrelated.set("display_name","Other ops")
+        let _ = zone_tenant_call(reopened,"other",.UpsertTeam,unrelated)?
+        assert test_owner(reopened,.UpsertBusinessCalendar,calendar_input)?.ordered() == calendar_result.ordered()
+        assert test_owner(reopened,.UpsertOnCallSchedule,rotation_input)?.ordered() == rotation_result.ordered()
+        let invalid_edit = field("calendar_id",calendar_id)
+        invalid_edit.number("expected_version",1)
+        invalid_edit.set("name","Invalid desk")
+        invalid_edit.set("iana_timezone","Missing/Zone")
+        let before_invalid = inspect_store(reopened.path,reopened.secret,"")?
+        assert (try test_owner(reopened,.UpsertBusinessCalendar,invalid_edit)) is .Err(err) && err.status == 400
+        assert inspect_store(reopened.path,reopened.secret,before_invalid.snapshot_id)? == before_invalid
+        let rename = field("calendar_id",calendar_id)
+        rename.number("expected_version",1)
+        rename.set("name","Renamed desk")
+        rename.set("idempotency_key","rename-desk")
+        let rename_result = test_owner(reopened,.UpsertBusinessCalendar,rename)?
+        let renamed = rename_result.child("calendar")
+        assert renamed.text("iana_timezone") == "Europe/Oslo" && renamed.num("version") == 2
+        let renamed_list = test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert renamed_list.len() == 1 && renamed_list[0].ordered() == renamed.ordered()
+        let renamed_coverage = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert renamed_coverage.len() == 1 && renamed_coverage[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        let unrelated_rename = field("slug","ops-rename")
+        unrelated_rename.set("display_name","Other ops rename")
+        let _ = zone_tenant_call(reopened,"other",.UpsertTeam,unrelated_rename)?
+        let renamed_state = stored_text(reopened.path,"acme")?
+        let renamed_directory = stored_text(reopened.path,"_provider")?
+        let renamed_other = stored_text(reopened.path,"other")?
+        assert test_owner(reopened,.UpsertBusinessCalendar,rename)?.ordered() == rename_result.ordered()
+        assert stored_text(reopened.path,"acme")? == renamed_state && stored_text(reopened.path,"_provider")? == renamed_directory
+        let changed_rename = rename.clone()
+        changed_rename.set("name","Different desk")
+        assert (try test_owner(reopened,.UpsertBusinessCalendar,changed_rename)) is .Err(err) && err.status == 409
+        assert stored_text(reopened.path,"acme")? == renamed_state && stored_text(reopened.path,"_provider")? == renamed_directory
+        assert (try zone_tenant_call(reopened,"other",.UpsertBusinessCalendar,rename)) is .Err(err) && err.status == 404
+        assert stored_text(reopened.path,"acme")? == renamed_state && stored_text(reopened.path,"_provider")? == renamed_directory &&
+            stored_text(reopened.path,"other")? == renamed_other
+        let rotation_edit = zone_schedule(acme_team)?
+        rotation_edit.set("schedule_id",rotation_id)
+        rotation_edit.number("expected_version",1)
+        rotation_edit.set("name","Desk rotation revised")
+        rotation_edit.set("iana_timezone","\tEurope/Oslo ")
+        rotation_edit.set("idempotency_key","rotation-edit")
+        let rotation_edit_result = test_owner(reopened,.UpsertOnCallSchedule,rotation_edit)?
+        let revised = rotation_edit_result.child("schedule")
+        assert revised.text("iana_timezone") == "Europe/Oslo" && revised.num("version") == 2
+        let revised_calendars = test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert revised_calendars.len() == 1 && revised_calendars[0].ordered() == renamed.ordered()
+        let after = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert after.len() == 1 && after[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        let unrelated_rotation = field("slug","ops-rotation")
+        unrelated_rotation.set("display_name","Other ops rotation")
+        let _ = zone_tenant_call(reopened,"other",.UpsertTeam,unrelated_rotation)?
+        let revised_state = stored_text(reopened.path,"acme")?
+        let revised_directory = stored_text(reopened.path,"_provider")?
+        assert test_owner(reopened,.UpsertOnCallSchedule,rotation_edit)?.ordered() == rotation_edit_result.ordered()
+        assert stored_text(reopened.path,"acme")? == revised_state && stored_text(reopened.path,"_provider")? == revised_directory
+        let changed_rotation = rotation_edit.clone()
+        changed_rotation.set("name","Different rotation")
+        assert (try test_owner(reopened,.UpsertOnCallSchedule,changed_rotation)) is .Err(err) && err.status == 409
+        assert stored_text(reopened.path,"acme")? == revised_state && stored_text(reopened.path,"_provider")? == revised_directory
+        let temporary_input = field("name","Temporary hours")
+        temporary_input.set("iana_timezone","\tUTC ")
+        temporary_input.set("idempotency_key","temporary-hours")
+        let temporary_result = test_owner(reopened,.UpsertBusinessCalendar,temporary_input)?
+        let temporary = temporary_result.child("calendar")
+        let temporary_id = temporary.require("id")?
+        assert temporary.text("iana_timezone") == "UTC"
+        assert test_owner(reopened,.UpsertBusinessCalendar,temporary_input)?.ordered() == temporary_result.ordered()
+        let temporary_edit = field("calendar_id",temporary_id)
+        temporary_edit.number("expected_version",1)
+        temporary_edit.set("name","Temporary renamed")
+        temporary_edit.set("iana_timezone"," UTC\t")
+        temporary_edit.set("idempotency_key","temporary-edit")
+        let temporary_edit_result = test_owner(reopened,.UpsertBusinessCalendar,temporary_edit)?
+        let temporary_changed = temporary_edit_result.child("calendar")
+        assert temporary_changed.text("iana_timezone") == "UTC" && temporary_changed.num("version") == 2
+        let temporary_list = test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert temporary_list.len() == 2
+        let temporary_coverage = test_owner(reopened,.ResolveCurrentOnCall,query)?.items("responders")
+        assert temporary_coverage.len() == 1 && temporary_coverage[0].time("shift_ends_at")? == query.time("at_time")? + 10*3600
+        let unrelated_temporary = field("slug","ops-temporary")
+        unrelated_temporary.set("display_name","Other ops temporary")
+        let _ = zone_tenant_call(reopened,"other",.UpsertTeam,unrelated_temporary)?
+        let temporary_state = stored_text(reopened.path,"acme")?
+        let temporary_directory = stored_text(reopened.path,"_provider")?
+        assert test_owner(reopened,.UpsertBusinessCalendar,temporary_edit)?.ordered() == temporary_edit_result.ordered()
+        assert stored_text(reopened.path,"acme")? == temporary_state && stored_text(reopened.path,"_provider")? == temporary_directory
+        let changed_temporary = temporary_edit.clone()
+        changed_temporary.set("name","Different temporary")
+        assert (try test_owner(reopened,.UpsertBusinessCalendar,changed_temporary)) is .Err(err) && err.status == 409
+        assert stored_text(reopened.path,"acme")? == temporary_state && stored_text(reopened.path,"_provider")? == temporary_directory
+        let remove_calendar = field("calendar_id",temporary_id)
+        remove_calendar.number("expected_version",2)
+        let _ = test_owner(reopened,.DeleteBusinessCalendar,remove_calendar)?
+        let remaining = test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert remaining.len() == 1 && remaining[0].require("id")? == calendar_id
+        let remove_rotation = field("schedule_id",rotation_id)
+        remove_rotation.number("expected_version",2)
+        let _ = test_owner(reopened,.DeleteOnCallSchedule,remove_rotation)?
+        assert test_owner(reopened,.ListOnCallSchedules,Doc {})?.items("schedules").is_empty()
+        let remove_renamed = field("calendar_id",calendar_id)
+        remove_renamed.number("expected_version",2)
+        remove_renamed.set("idempotency_key","delete-renamed-calendar")
+        let _ = test_owner(reopened,.DeleteBusinessCalendar,remove_renamed)?
+        assert test_owner(reopened,.ListBusinessCalendars,Doc {})?.items("calendars").is_empty()
+        let other_calendars = zone_tenant_call(reopened,"other",.ListBusinessCalendars,Doc {})?.items("calendars")
+        assert other_calendars.len() == 1 && other_calendars[0].ordered() == other_calendar.ordered()
+        let other_rotations = zone_tenant_call(reopened,"other",.ListOnCallSchedules,Doc {})?.items("schedules")
+        assert other_rotations.len() == 1 && other_rotations[0].ordered() == other_rotation.ordered()
+    }
+}

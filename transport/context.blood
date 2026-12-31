@@ -11,10 +11,25 @@ pub fn Context.close(move c: Context) needs { NativeTls } {
     NativeTls.context_free(native)
 }
 
-pub fn supported() -> bool needs { NativeTls } {
-    let version = NativeTls.version().to_u64()
+pub fn supported_version(version: u64) -> bool {
     version >= 0x30500000 && version < 0x40000000
 }
+
+pub fn supported() -> bool needs { NativeTls } {
+    supported_version(NativeTls.version().to_u64())
+}
+
+// OpenSSL NID, GEN, ASN.1 string and purpose constants from
+// <openssl/obj_mac.h>, <openssl/x509v3.h> and <openssl/asn1.h>.
+priv const SUBJECT_ALT_NAME: i32 = 85
+priv const EXTENDED_KEY_USAGE: i32 = 126
+priv const NID_SERVER_AUTH: i32 = 129
+priv const NID_CLIENT_AUTH: i32 = 130
+priv const NID_ANY_EXTENDED_KEY_USAGE: i32 = 910
+priv const GEN_DNS: i32 = 2
+priv const V_ASN1_IA5STRING: i32 = 22
+priv const X509_PURPOSE_SSL_CLIENT: i32 = 1
+priv const X509_PURPOSE_SSL_SERVER: i32 = 2
 
 priv fn memory_bio() -> BioPtr needs { NativeTls } fails { Problem } {
     let kind = NativeTls.bio_method() ?? fail Problem.Allocation
@@ -41,7 +56,101 @@ priv fn check_certificate(cert: CertPtr) needs { NativeTls } fails { Problem } {
         NativeTls.key_is(key,c"ML-DSA-87") != 1 { fail Problem.Certificate }
 }
 
-priv fn configure_certificate(ctx: CtxPtr, path: str, root: bool) needs { NativeTls, std.sys.Fs } fails { Problem } {
+priv fn time_position(comparison: i32) -> Option<TimePosition> {
+    if comparison == -1 { .Some(.Earlier) }
+    else if comparison == 0 { .Some(.Equal) }
+    else if comparison == 1 { .Some(.Later) }
+    else { .None }
+}
+
+priv fn san_state(cert: CertPtr,expected: Option<str>) -> SanState needs { NativeTls } fails { Problem } {
+    let names = NativeTls.extension(cert,SUBJECT_ALT_NAME,
+        Option<std.ffi.Ptr<i32>>.None,Option<std.ffi.Ptr<i32>>.None) ?? return .Missing
+    defer NativeTls.free_names(names)
+    let count = NativeTls.names_len(names)
+    if count == 0 { return .Missing }
+    if count != 1 { return .Multiple }
+    let entry = NativeTls.name_at(names,0) ?? fail Problem.Certificate
+    let kind = [0i32;1]
+    let value = NativeTls.general_name_value(entry,mut kind) ?? fail Problem.Certificate
+    if kind[0] != GEN_DNS { return .WrongType }
+    if NativeTls.string_type(value) != V_ASN1_IA5STRING { return .WrongType }
+    let length = NativeTls.string_length(value)
+    if length <= 0 || length > 253 { return .InvalidName }
+    let data = NativeTls.string_data(value) ?? fail Problem.Certificate
+    let bio = NativeTls.mem_bio(data,length) ?? fail Problem.Allocation
+    defer release_bio(bio)
+    let block = [0u8;256]
+    let read = NativeTls.bio_read(bio,mut block,length)
+    if read <= 0 || read != length { fail Problem.Allocation }
+    let name = std.text.from_utf8_slice(block[0..read.to_u64()]) ?? return .InvalidName
+    if !exact_name(name) { return .InvalidName }
+    if expected is .Some(wanted) {
+        if name == wanted { return .Valid }
+        return .Mismatch
+    }
+    .Valid
+}
+
+priv fn eku_state(cert: CertPtr,side: Side) -> EkuState needs { NativeTls } fails { Problem } {
+    let usage = NativeTls.eku_extension(cert,EXTENDED_KEY_USAGE,
+        Option<std.ffi.Ptr<i32>>.None,Option<std.ffi.Ptr<i32>>.None) ?? return .Missing
+    defer NativeTls.free_eku(usage)
+    let count = NativeTls.eku_len(usage)
+    if count <= 0 { return .Missing }
+    if count != 1 { return .Multiple }
+    let object = NativeTls.eku_at(usage,0) ?? fail Problem.Certificate
+    let nid = NativeTls.object_nid(object)
+    let required = if side == .Client { NID_CLIENT_AUTH } else { NID_SERVER_AUTH }
+    if nid == required { .Exact }
+    else if nid == NID_ANY_EXTENDED_KEY_USAGE { .Any }
+    else if nid == NID_SERVER_AUTH || nid == NID_CLIENT_AUTH { .WrongRole }
+    else { .Unknown }
+}
+
+priv fn certificate_facts(cert: CertPtr,side: Side,expected: Option<str>) -> CertificateFacts needs { NativeTls } fails { Problem } {
+    let flags = NativeTls.extension_flags(cert)
+    let before = NativeTls.not_before(cert) ?? fail Problem.Certificate
+    let after = NativeTls.not_after(cert) ?? fail Problem.Certificate
+    if NativeTls.valid_time(before) != 1 || NativeTls.valid_time(after) != 1 { fail Problem.Certificate }
+    let before_position = time_position(NativeTls.compare_time(before)) ?? fail Problem.Certificate
+    let after_position = time_position(NativeTls.compare_time(after)) ?? fail Problem.Certificate
+    let eku = eku_state(cert,side)?
+    let san = san_state(cert,expected)?
+    CertificateFacts {
+        invalid_extensions:(flags & EXFLAG_INVALID) != 0,
+        basic_constraints:(flags & EXFLAG_BCONS) != 0,
+        is_ca:(flags & EXFLAG_CA) != 0,
+        key_usage_present:(flags & EXFLAG_KUSAGE) != 0,
+        key_usage:NativeTls.key_usage(cert),
+        eku,
+        not_before:before_position,
+        not_after:after_position,
+        san
+    }
+}
+
+priv fn check_profile(cert: CertPtr,role: CertificateRole,side: Side,expected: Option<str>)
+    needs { NativeTls } fails { Problem } {
+    let facts = certificate_facts(cert,side,expected)?
+    match certificate_problem(role,side,facts) {
+        .Some(problem) => fail problem,
+        .None => {}
+    }
+}
+
+priv fn verify_local_chain(ctx: CtxPtr,side: Side) needs { NativeTls } fails { Problem } {
+    let leaf = NativeTls.leaf(ctx) ?? fail Problem.Certificate
+    let store = NativeTls.trust_store(ctx) ?? fail Problem.Allocation
+    let check = NativeTls.store_ctx_new() ?? fail Problem.Allocation
+    defer NativeTls.store_ctx_free(check)
+    if NativeTls.store_ctx_init(check,store,leaf,Option<std.ffi.Ptr<u8>>.None) != 1 { fail Problem.Certificate }
+    let purpose = if side == .Client { X509_PURPOSE_SSL_CLIENT } else { X509_PURPOSE_SSL_SERVER }
+    if NativeTls.store_ctx_purpose(check,purpose) != 1 { fail Problem.Certificate }
+    if NativeTls.verify_cert(check) != 1 { fail Problem.Certificate }
+}
+
+priv fn configure_certificate(ctx: CtxPtr, path: str, side: Side, root: bool) needs { NativeTls, std.sys.Fs } fails { Problem } {
     let bio = memory_bio()?
     defer release_bio(bio)
     load_der(path,bio)?
@@ -50,9 +159,13 @@ priv fn configure_certificate(ctx: CtxPtr, path: str, root: bool) needs { Native
     if NativeTls.bio_pending(bio).to_u64() != 0 { fail Problem.Certificate }
     check_certificate(cert)?
     if root {
+        check_profile(cert,.Root,side,.None)?
         let store = NativeTls.trust_store(ctx) ?? fail Problem.Allocation
         if NativeTls.add_trust(store,cert) != 1 { fail Problem.Certificate }
-    } else if NativeTls.use_cert(ctx,cert) != 1 { fail Problem.Certificate }
+    } else {
+        check_profile(cert,.Leaf,side,.None)?
+        if NativeTls.use_cert(ctx,cert) != 1 { fail Problem.Certificate }
+    }
 }
 
 priv fn configure_key(ctx: CtxPtr, path: str) needs { NativeTls, std.sys.Fs } fails { Problem } {
@@ -97,8 +210,9 @@ pub fn context(identity: Identity, side: Side) -> Context needs { NativeTls, std
     let ctx = NativeTls.context_new(method) ?? fail Problem.Allocation
     try {
         set_profile(ctx)?
-        configure_certificate(ctx,identity.trust_root,true)?
-        configure_certificate(ctx,identity.certificate,false)?
+        configure_certificate(ctx,identity.trust_root,side,true)?
+        configure_certificate(ctx,identity.certificate,side,false)?
+        verify_local_chain(ctx,side)?
         configure_key(ctx,identity.private_key)?
     } catch {
         cause => { NativeTls.context_free(ctx); fail cause }

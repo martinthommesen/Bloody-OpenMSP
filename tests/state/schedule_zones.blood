@@ -1,0 +1,133 @@
+namespace openmsp
+
+priv struct ScheduleZoneModel { priv oslo: time.TimeZone }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ZoneInput { Utc, PaddedUtc, PaddedNamed, Missing, Blank, WrongType, Unknown }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum ZoneForm { NewCalendar, NewRotation, EditCalendar, EditRotation, EditPaddedCalendar, EditPaddedRegionalCalendar }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct ScheduleZoneCase {
+    priv form: ZoneForm = .NewCalendar
+    priv input: ZoneInput = .Utc
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum ScheduleZoneStep { Open(ZoneForm), Enter(ZoneInput) }
+
+impl verify.Named<ScheduleZoneStep> for ScheduleZoneModel {
+    fn action_name(_m: Self,a: ScheduleZoneStep) -> str { std.text.show(a) }
+}
+
+priv fn stored_regional_calendar(mut t: Tx) -> Doc {
+    t.op = .UpsertBusinessCalendar
+    let row = field("name","Desk")
+    row.set("iana_timezone"," Europe/Oslo ")
+    t.add("calendar",row)
+}
+
+priv fn schedule_zone_case(oslo: time.TimeZone,s: ScheduleZoneCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    t.zones.insert("Europe/Oslo",oslo.clone())
+    let schedule = s.form is .NewRotation | .EditRotation
+    let edit = s.form is .EditCalendar | .EditRotation | .EditPaddedCalendar | .EditPaddedRegionalCalendar
+    let padded_utc = s.form == .EditPaddedCalendar
+    let padded_regional = s.form == .EditPaddedRegionalCalendar
+    let op = if schedule { Operation.UpsertOnCallSchedule } else { Operation.UpsertBusinessCalendar }
+    let kind = if schedule { "schedule" } else { "calendar" }
+    let q = if schedule {
+        let team = commit_test(mut t,.UpsertTeam,parse(r#"{"slug":"desk","display_name":"Support"}"#)?)?.child("team")
+        zone_schedule(team.require("id")?)?
+    } else { field("name","Desk") }
+    let work = Doc {}
+    if edit {
+        let row = if padded_utc { stored_utc_calendar(mut t) } else if padded_regional {
+            stored_regional_calendar(mut t)
+        } else {
+            let original = q.clone()
+            original.set("iana_timezone","Europe/Oslo")
+            commit_test(mut t,op,original)?.child(kind)
+        }
+        q.set("name","Renamed")
+        q.set("${kind}_id",row.require("id")?)
+        q.number("expected_version",1)
+        if !schedule {
+            let target = service_target(mut t,"Desk",60,row.require("id")?)?
+            let ticket = service_ticket(mut t,target.require("id")?)?
+            work = t.get("work_item",ticket.require("id")?)?
+        }
+    }
+    q.set("idempotency_key","hours")
+    match s.input {
+        .Utc => q.set("iana_timezone","UTC")
+        .PaddedUtc => q.set("iana_timezone"," UTC\t")
+        .PaddedNamed => q.set("iana_timezone","\tEurope/Oslo ")
+        .Missing => {}
+        .Blank => q.set("iana_timezone"," \t")
+        .WrongType => q.number("iana_timezone",42)
+        .Unknown => q.set("iana_timezone","Missing/Zone")
+    }
+    let allowed = match s.input {
+        .Utc | .PaddedUtc | .PaddedNamed => true
+        .Missing => edit && !schedule
+        .Blank | .WrongType | .Unknown => false
+    }
+    if !allowed {
+        if !refused_command(mut t,op,q,400) { return false }
+        q.set("iana_timezone","UTC")
+    }
+    let prior = if padded_utc { "UTC" } else { "Europe/Oslo" }
+    let expected = if allowed && s.input == .Missing { prior.clone() }
+        else if s.input == .PaddedNamed { "Europe/Oslo" } else { "UTC" }
+    let start = t.data.journal.len()
+    let saved = commit_test(mut t,op,q)?
+    let record = saved.child(kind)
+    let before = std.json.encode(t.data)
+    t.data = std.json.decode<Partition>(before) ?? return false
+    let loaded = t.get(kind,record.require("id")?)?
+    if t.all(kind).len() != 1 || loaded.text("iana_timezone") != expected || loaded.ordered() != record.ordered() ||
+        commit_test(mut t,op,q)?.ordered() != saved.ordered() || before != std.json.encode(t.data) { return false }
+    let noon = field("at_time","2026-07-01T12:00:00Z").time("at_time")?
+    let offset: u64 = if expected == "UTC" { 0 } else { 7200 }
+    if schedule {
+        if roster(t,loaded,noon)?.time("shift_ends_at")? != noon + 12*3600 - offset { return false }
+    } else if calendar(t,loaded)?.zone.offset_at(noon.to_i64()).offset_secs.to_i64() != offset.to_i64() { return false }
+    if !edit { return true }
+    if !schedule && expected == prior {
+        if t.data.journal.len() != start+1 || t.data.journal[start].change.collection != "calendar" ||
+            t.get("work_item",work.require("id")?)?.ordered() != work.ordered() { return false }
+    }
+    q.remove("idempotency_key")
+    refused_command(mut t,op,q,409)
+}
+
+impl verify.Model<ScheduleZoneCase,ScheduleZoneStep> for ScheduleZoneModel {
+    fn init(_m: Self,mut out: Vec<ScheduleZoneCase>) { out.push(ScheduleZoneCase {}) }
+    fn actions(_m: Self,_s: ScheduleZoneCase,mut out: Vec<ScheduleZoneStep>) {
+        for form in ZoneForm.values() { out.push(.Open(form)) }
+        for value in ZoneInput.values() { out.push(.Enter(value)) }
+    }
+    fn step(_m: Self,s: ScheduleZoneCase,a: ScheduleZoneStep) -> Option<ScheduleZoneCase> {
+        let next = s
+        match a {
+            .Open(form) => next.form = form
+            .Enter(value) => next.input = value
+        }
+        .Some(next)
+    }
+    fn check(m: Self,s: ScheduleZoneCase,mut errors: Vec<verify.FailureId>) {
+        if !(schedule_zone_case(m.oslo,s) ?? false) {
+            errors.push(verify.FailureId.invariant("schedule zone",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: schedule and calendar edits preserve the validated time zone through rejection, reload and retry" {
+    let oslo = provide { std.sys.Host } { host_zone("Europe/Oslo")? }
+    let spec = verify.spec<ScheduleZoneModel,ScheduleZoneCase,ScheduleZoneStep>(ScheduleZoneModel { oslo })
+    let run = spec.try_explore(.{ name:"schedule zones",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 42 && run.space.generated_edges() == 546
+}

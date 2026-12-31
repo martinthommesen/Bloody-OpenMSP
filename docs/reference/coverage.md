@@ -8,7 +8,7 @@ Use a business calendar for service time, an SLA policy for targets and an escal
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Supply a unique `name` and `iana_timezone`. Add `weekly_windows_json` as encoded JSON with `days` (Monday 1 to Sunday 7), `start` and `end`, plus `holiday_iso_dates` for exceptions. Omit weekly windows on creation for all hours. To edit, add `calendar_id` and `expected_version`. Returns `calendar`.
+Supply a unique `name` and `iana_timezone`. Use `UTC` or an available IANA name such as `Europe/Oslo`. The service trims surrounding ASCII whitespace from the zone before validation and storage. A blank or unavailable zone fails the write without changing the calendar. Add `weekly_windows_json` as encoded JSON with `days` (Monday 1 to Sunday 7), `start` and `end`, plus `holiday_iso_dates` for exceptions. Omit weekly windows on creation for all hours. To edit, add `calendar_id` and `expected_version`. Omit `iana_timezone` on an edit to keep the current zone; an existing padded spelling is saved trimmed when edited. Clock calculations use the trimmed name without rewriting saved records. Publishing an agreement snapshots the trimmed calendar zone name. If a stored zone cannot be loaded, follow [recover an unreadable time zone](../scheduling.md#recover-an-unreadable-time-zone). Returns `calendar`.
 
 ## ListBusinessCalendars
 
@@ -50,7 +50,7 @@ Supply `sla_policy_id` and `expected_version`. A reference from a work item prev
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `team_id`, `name`, `iana_timezone` and nonempty `layers`. Each layer lists ordered `participant_pseudonym_ids`. It can specify `effective_from`, `rotation_interval_hours` (default 168) and `handoff_hour_local` (default 0). Provide `schedule_id` and `expected_version` on edits. Returns `schedule`. Changing teams requires a new schedule.
+Pass `team_id`, `name`, `iana_timezone` and nonempty `layers`. Use `UTC` or an available IANA name such as `Europe/Oslo`. The service trims surrounding ASCII whitespace from the zone before validation and saves the validated name. A blank or unavailable zone fails the write without changing the schedule. Use the original request, including the zone spelling, for a [retry](../commands.md#retry-a-command). Each layer lists ordered `participant_pseudonym_ids`. It can specify `effective_from`, `rotation_interval_hours` (default 168) and `handoff_hour_local` (default 0). Provide `schedule_id` and `expected_version` on edits. Returns `schedule`. Changing teams requires a new schedule.
 
 ## ListOnCallSchedules
 
