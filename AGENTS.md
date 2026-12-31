@@ -84,7 +84,7 @@ blood run .agents/skills/check.blood
 
 The runner checks types, lints, tests and builds both the application and [skill tools](.agents/skills/package.blood). It runs `tests/state` with the native engine and lets Blood select the engine for the full suite. Use the [shorter selections](docs/development.md#build-and-test) to isolate a failure. Keep every executable skill resource in Blood. Test with synthetic input and offline providers.
 
-After editing Markdown, [verify local links and JSON examples](docs/development.md#verify-a-guide). Check that a reader can reach the new or revised task from the README.
+For every PR to `main`, [update the changelog](CONTRIBUTING.md#update-the-changelog) under `Unreleased` and check the entry against the PR base. After editing Markdown, [verify local links and JSON examples](docs/development.md#verify-a-guide). Check that a reader can reach the new or revised task from the README.
 
 A focused test can leave uncalled code unchecked. Inspect the counts for refused or skipped tests. Report commands, environment, observed results and untested boundaries. Use disposable stores and synthetic principals. For behavior changes, reproduce the failure on the base and demonstrate it passing on the proposed revision.
 

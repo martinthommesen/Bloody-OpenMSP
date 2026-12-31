@@ -1,7 +1,8 @@
 ## Summary
 
 <!-- Show the change with one short call tree, component tree or diff sketch.
-Link the issue. Use a closing keyword only for a complete fix. -->
+Link the issue. Use a closing keyword only for a complete fix.
+Add or revise a bullet under Unreleased in CHANGELOG.md (see CONTRIBUTING.md). -->
 
 ## Evidence
 

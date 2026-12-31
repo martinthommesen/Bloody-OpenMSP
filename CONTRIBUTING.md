@@ -34,6 +34,18 @@ The second command should run and pass one test. If it fails, save the command a
 
 Use [the proof guide](docs/verification.md#what-the-proofs-cover) to pick a model for your change. For a bug, show the failure on the base revision. Add a Blood test at the user-visible boundary and cover the decision with an exhaustive, nonempty state check. Include rejection and recovery. Use synthetic data and isolated peers. Keep secrets out of fixtures, output and screenshots.
 
+## Update the changelog
+
+Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Under `## [Unreleased]`, use the appropriate `###` heading: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Add a heading only when needed.
+
+Write one `- ` bullet per outcome on a single line. Name who is affected and what changes. For example: “Cancelling an order now stops queued work before the next supplier call.” Explain any action needed for a breaking change. Link a public issue or PR when available. Leave dates to releases; the dates on the initial entries record repository history. Keep sensitive details private.
+
+The Linux `verify` job compares the proposed merge with the PR base. Moving or copying a bullet, changing only whitespace or editing only an older release fails the check. Reviewers check accuracy and preservation of earlier entries. To compare a checkout with an up-to-date `origin/main` in Bash or Zsh, run from the repository root:
+
+```sh
+(set -o pipefail; git show origin/main:CHANGELOG.md | blood run .agents/skills/changelog.blood)
+```
+
 ## Prepare a pull request
 
 Run the [full checks](docs/development.md#build-and-test) from the new worktree. This command checks both packages and exercises a temporary database. The [editor tasks](docs/editors.md) use the same runner.
