@@ -1,0 +1,200 @@
+namespace openmsp.postgres
+
+// Unpublished synthetic-control helper. It uses the disposable cluster's
+// database owner (the OS account that initialized it) to prepare a harmless
+// pre-existing application scope in fresh openmsp sessions. It grants no
+// privilege and never relaxes a restriction.
+@derive(Copy,Eq,Hash,Show,std.Enum)
+pub enum ControlGate { Stop, Alter, Verified }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+pub enum ControlScopeShape { Clean, EmptyTenant, EmptyDirectory }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+pub enum ControlSessionState { FreshIdle, OpenTransaction, RejectedError, RejectedIdle, CommitSent, Unavailable }
+
+pub fn control_entry_gate(confirmed: bool) -> ControlGate {
+    if confirmed { .Alter } else { .Stop }
+}
+
+pub fn control_advance_gate(check: bool, reset_confirmed: bool) -> ControlGate {
+    if check && reset_confirmed { .Alter } else { .Stop }
+}
+
+pub fn control_final_gate(precondition: bool,tenant: bool,directory: bool,reset_confirmed: bool,post_empty: bool,supported: bool) -> ControlGate {
+    if precondition && tenant && directory && reset_confirmed && post_empty && supported { .Verified } else { .Stop }
+}
+
+pub fn control_expected_failure(error: openmsp.postgres.Error) -> bool {
+    match error {
+        openmsp.postgres.Error.Failed => true
+        openmsp.postgres.Error.Conflict(_) => false
+        openmsp.postgres.Error.Uncertain => false
+    }
+}
+
+pub fn control_transaction_evidence(rows: Vec<Vec<str>>,read_only: bool,shape: ControlScopeShape) -> bool {
+    let mode = if read_only { "on" } else { "off" }
+    if rows.len() != 1 || rows[0].len() != 6 { return false }
+    let tenant_absent = rows[0][2] == "true" && rows[0][3] == "false"
+    let tenant_empty = rows[0][2] == "false" && rows[0][3] == "true"
+    let directory_absent = rows[0][4] == "true" && rows[0][5] == "false"
+    let directory_empty = rows[0][4] == "false" && rows[0][5] == "true"
+    let scopes = match shape {
+        .Clean => tenant_absent && directory_absent
+        .EmptyTenant => tenant_empty && directory_absent
+        .EmptyDirectory => tenant_absent && directory_empty
+    }
+    rows[0][0] == "serializable" && rows[0][1] == mode && scopes
+}
+
+pub fn control_rollback_completed(result: Result<(),openmsp.postgres.Error>) -> bool {
+    result is .Ok(_)
+}
+
+pub fn control_role_setting_applied(count: Result<u64,openmsp.postgres.Error>) -> bool {
+    count is .Ok(value) && value == 1u64
+}
+
+pub fn control_empty_transaction_evidence(started: bool,mode: bool,rejected: bool,observed: ControlSessionState,closed: bool) -> bool {
+    started && mode && rejected && observed == .OpenTransaction && closed
+}
+
+// Pure test-only classification shared by control_session_state and the
+// offline Phase × Wire model. Keep the production Phase/Wire shapes private.
+priv fn control_session_phase_wire(phase: Phase,wire: Wire) -> ControlSessionState {
+    match phase {
+        .Fresh => if wire == .Idle { .FreshIdle } else { .Unavailable }
+        .Open => if wire == .InTransaction { .OpenTransaction } else { .Unavailable }
+        .Rejected => if wire == .InError { .RejectedError } else if wire == .Idle { .RejectedIdle } else { .Unavailable }
+        .CommitSent => if wire == .Idle { .CommitSent } else { .Unavailable }
+    }
+}
+
+pub fn control_session_state(s: Session) -> ControlSessionState needs { Pg } {
+    control_session_phase_wire(s.phase,wire(s.native))
+}
+
+priv fn control_account(name: str) -> bool {
+    if name.is_empty() || name.len() > 63 || name == "root" || name == "openmsp" || name.starts_with("pg_") { return false }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_alpha(c) && c != '_' && !(i > 0 && (std.text.is_ascii_digit(c) || c == '-')) { return false }
+    }
+    true
+}
+
+pub fn control_profile(config: Config) -> bool {
+    config.port == 57543 && config.server == config.client && control_account(config.server) && valid_config(config)
+}
+
+priv fn control_connection(config: Config) -> Connection needs { Pg,std.sys.Poll } fails { Error } {
+    if std.os.target() is .Linux {
+        let native = provide { std.mem.Arena } {
+            let keys: Vec<u64> = []
+            let values: Vec<u64> = []
+            for (key,value) in [
+                ("host",config.directory.clone()),("port","57543"),
+                ("dbname","qualification"),("user",config.server.clone()),
+                ("requirepeer",config.server.clone()),("require_auth","none"),
+                ("passfile","${config.directory}/.openmsp-no-password"),("sslmode","disable"),("gssencmode","disable"),
+                ("client_encoding","UTF8"),("application_name","openmsp_qualification_control"),
+                ("options","-csearch_path=pg_catalog -cclient_min_messages=error -clock_timeout=5s -cstatement_timeout=15s -cidle_in_transaction_session_timeout=10s -ctransaction_timeout=30s -csynchronous_commit=on")
+            ] {
+                let name = std.ffi.CStr.from_str(key) ?? fail Error.Failed
+                let word = std.ffi.CStr.from_str(value) ?? fail Error.Failed
+                keys.push(name.as_ptr())
+                values.push(word.as_ptr())
+            }
+            keys.push(0)
+            values.push(0)
+            Pg.begin(keys.view_of(),values.view_of(),0) ?? fail Error.Failed
+        }
+        errdefer Pg.finish(native)
+        let clock = HandshakeLimit { started:std.perf.now_ns() }
+        handshake(native,clock) ?? fail Error.Failed
+        if wire(native) != .Idle || !matching_versions(Pg.version(),Pg.server_version(native)) ||
+            Pg.used_password(native) != 0 { fail Error.Failed }
+        let host = Pg.host(native) ?? fail Error.Failed
+        let address = Pg.host_address(native) ?? fail Error.Failed
+        if (host.to_str() ?? fail Error.Failed) != config.directory || address.len() != 0 { fail Error.Failed }
+        return native
+    }
+    fail Error.Failed
+}
+
+pub fn control_sql(config: Config, sql: str) needs { Pg,std.sys.Poll } fails { Error } {
+    let c = control_connection(config)?
+    defer Pg.finish(c)
+    let statement = provide { std.mem.Arena } { std.ffi.CStr.from_str(sql) ?? fail Error.Failed }
+    let values: Vec<u64> = []
+    let result = Pg.execute(c,statement,0,.None,values.view_of(),.None,.None,0) ?? fail Error.Failed
+    defer Pg.clear(result)
+    let status = Pg.result_status(result)
+    if status != 1 && status != 2 { fail Error.Failed }
+}
+
+pub fn control_count(config: Config, sql: str) -> u64 needs { Pg,std.sys.Poll } fails { Error } {
+    let c = control_connection(config)?
+    defer Pg.finish(c)
+    let statement = provide { std.mem.Arena } { std.ffi.CStr.from_str(sql) ?? fail Error.Failed }
+    let values: Vec<u64> = []
+    let result = Pg.execute(c,statement,0,.None,values.view_of(),.None,.None,0) ?? fail Error.Failed
+    defer Pg.clear(result)
+    if Pg.result_status(result) != 2 || Pg.rows(result) != 1 || Pg.columns(result) != 1 ||
+        Pg.type_id(result,0) != 25 || Pg.format(result,0) != 0 || Pg.is_null(result,0,0) != 0 {
+        fail Error.Failed
+    }
+    let len = Pg.length(result,0,0)
+    if len <= 0 { fail Error.Failed }
+    let raw = Pg.value(result,0,0) ?? fail Error.Failed
+    let text = raw.to_str() ?? fail Error.Failed
+    if text.len() != len.to_u64() { fail Error.Failed }
+    std.num.parse_u64(text) ?? fail Error.Failed
+}
+
+priv fn control_row(config: Config, sql: str, columns: u64) -> Vec<str> needs { Pg,std.sys.Poll } fails { Error } {
+    let c = control_connection(config)?
+    defer Pg.finish(c)
+    let statement = provide { std.mem.Arena } { std.ffi.CStr.from_str(sql) ?? fail Error.Failed }
+    let values: Vec<u64> = []
+    let result = Pg.execute(c,statement,0,.None,values.view_of(),.None,.None,0) ?? fail Error.Failed
+    defer Pg.clear(result)
+    if Pg.result_status(result) != 2 || Pg.rows(result) != 1 || Pg.columns(result) != columns.to_i32() {
+        fail Error.Failed
+    }
+    let out: Vec<str> = []
+    for col in 0..columns {
+        let j = col.to_i32()
+        if Pg.type_id(result,j) != 25 || Pg.format(result,j) != 0 || Pg.is_null(result,0,j) != 0 {
+            fail Error.Failed
+        }
+        let len = Pg.length(result,0,j)
+        if len <= 0 { fail Error.Failed }
+        let raw = Pg.value(result,0,j) ?? fail Error.Failed
+        let text = raw.to_str() ?? fail Error.Failed
+        if text.len() != len.to_u64() { fail Error.Failed }
+        out.push(text)
+    }
+    out
+}
+
+pub fn control_preflight(config: Config) -> bool needs { Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } fails { Error } {
+    if !control_profile(config) { fail Error.Failed }
+    let account = config.server.clone()
+    let identity_sql = "SELECT system_user::text,session_user::text,current_user::text,pg_catalog.current_database()::text,(pg_catalog.inet_client_addr() IS NULL AND pg_catalog.inet_server_addr() IS NULL)::text,(pg_catalog.current_setting('search_path')='pg_catalog' AND pg_catalog.current_setting('client_encoding')='UTF8')::text,(pg_catalog.current_setting('fsync')='on' AND pg_catalog.current_setting('full_page_writes')='on' AND pg_catalog.current_setting('synchronous_commit')='on' AND NOT pg_catalog.pg_is_in_recovery())::text,(SELECT count(*) FROM pg_catalog.pg_database d JOIN pg_catalog.pg_roles r ON r.oid=d.datdba WHERE d.datname='qualification' AND r.rolname=current_user)::text"
+    let identity = control_row(config,identity_sql,8)?
+    let owner_ok = peer_identity(identity[0].clone(),account) && identity[1] == account &&
+        identity[2] == account && identity[3] == "qualification" &&
+        identity[4] == "true" && identity[5] == "true" && identity[6] == "true" && identity[7] == "1"
+    if !owner_ok { fail Error.Failed }
+    let settings_sql = "SELECT count(*)::text FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_roles r ON r.oid=s.setrole WHERE r.rolname='openmsp'"
+    let settings = control_count(config,settings_sql)?
+    if settings != 0 { fail Error.Failed }
+    let db = connect(config)?
+    defer close(move db)?
+    start(mut db,true)?
+    check_qualification(mut db,true)?
+    commit(mut db)?
+    true
+}

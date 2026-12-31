@@ -1,0 +1,386 @@
+namespace openmsp
+
+priv fn record_effect_set_sequence(mut t: Tx,sequence: u64) {
+    t.data.journal = []
+    t.data.archived = JournalPrefix { count:sequence, first:"effect-first", head:"effect-head" }
+}
+
+priv fn record_effect_production_wall_max() -> u64 {
+    std.i64.MAX.to_u64() / 1000000000
+}
+
+priv fn record_effect_next_change_tx(prefix: u64,suffix: u64) -> Tx {
+    let t = trial_tx()
+    for _ in 0..suffix { t.record("alarm","sample",Doc {},false) }
+    t.data.archived = JournalPrefix { count:prefix, first:"effect-first", head:"effect-head" }
+    t
+}
+
+priv fn record_effect_next_change(prefix: u64,suffix: u64,version: u64) -> Result<(),Fault> {
+    let t = record_effect_next_change_tx(prefix,suffix)
+    try checked_next_change(t,version)
+}
+
+priv fn record_effect_filtered_max_slot_fixture() -> Tx fails { Fault } {
+    let t = trial_tx()
+    let registered = alarm_subscription()
+    registered.set("query_filter","eventType=other")
+    let hub = commit_test(mut t,.RegisterHubSubscription,registered)?.child("subscription")
+    let hub_id = hub.require("id")?
+    let hub_row = t.get("subscription",hub_id)?
+    if hub_row.text("query_filter") != "eventType=other" ||
+        hub_row.child("filter").text("eventType") != "other" { fail conflict("filtered hub authority mismatch") }
+    let _ = commit_test(mut t,.IngestAlarm,disk_issue("sid:array","disk"))?
+    if !t.all("delivery").is_empty() { fail conflict("filtered hub queued a delivery") }
+    // Synthetic prehistory only: production enqueue_delivery creates one typed
+    // pending row for this registered filtered hub; public outbox denied it.
+    // Revision MAX and the archived prefix are synthetic because public writes
+    // cannot reach u64.MAX revisions or prefix counts.
+    let sequence = t.seq()+1
+    let _ = enqueue_delivery(mut t,hub_id.clone(),sequence,"{}")?
+    let delivery = t.all("delivery")[0].clone()
+    delivery.number("version",std.u64.MAX)
+    put_row(mut t.data,"delivery",delivery.require("id")?,delivery)
+    t.who = Principal { tenant:"acme",actor:"responder",role:.Operator }
+    record_effect_set_sequence(mut t,std.u64.MAX-1)
+    t
+}
+
+priv fn record_effect_max_slot_candidate_denied(mut t: Tx) -> bool fails { Fault } {
+    t.who = record_worker("day")
+    t.op = .ClaimDelivery
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let p = worker_checkpoint(t)?
+    let ids = delivery_candidates(t,p,ask)?
+    if ids.len() != 1 { return false }
+    let before = std.json.encode(t.data)
+    let before_p = std.json.encode(p)
+    let checked = try validate_delivery_rows(t,p,ids)
+    checked is .Err(e) && e.status == 409 && e.code == "aborted" &&
+        std.json.encode(t.data) == before && std.json.encode(p) == before_p &&
+        p.jobs == delivery_index(t.data)?
+}
+
+priv fn refused_record_delivery(mut t: Tx,p: RecordPosition,op: Operation,q: Doc,status: u64) -> bool fails { Fault } {
+    let before = std.json.encode(p)
+    let before_data = std.json.encode(t.data)
+    let before_directory = std.json.encode(t.directory)
+    t.op = op
+    let ids = delivery_candidates(t,p,q)?
+    validate_delivery_rows(t,p,ids)?
+    let refused = refused_command(mut t,op,q,status)
+    refused && !p.jobs.is_empty() && std.json.encode(p) == before &&
+        std.json.encode(t.data) == before_data && std.json.encode(t.directory) == before_directory &&
+        p.jobs == delivery_index(t.data)?
+}
+
+priv fn record_effect_alarm_fixture(sequence: u64,hubs: u64,filtered: bool,version: u64) -> Tx fails { Fault } {
+    let t = trial_tx()
+    for i in 0..hubs {
+        let sub = alarm_subscription()
+        sub.set("callback_url","https://monitor.test/events/$i")
+        if filtered { sub.set("query_filter","eventType=other") }
+        let _ = commit_test(mut t,.RegisterHubSubscription,sub)?
+    }
+    let _ = commit_test(mut t,.IngestAlarm,disk_issue("sid:array","disk"))?
+    let alarm = t.all("alarm")[0].clone()
+    let id = alarm.require("id")?
+    alarm.number("version",version)
+    put_row(mut t.data,"alarm",id,alarm)
+    t.who = Principal { tenant:"acme",actor:"responder",role:.Operator }
+    record_effect_set_sequence(mut t,sequence)
+    t
+}
+
+priv fn record_effect_expired_fixture(expired: u64,pending: u64,sequence: u64) -> Tx fails { Fault } {
+    let t = queued_alarms(expired+pending,1)?
+    let rows = t.all("delivery")
+    for i in 0..expired {
+        let row = rows[i].clone()
+        row.put("status",DeliveryStatus.Sending)
+        row.set("lease_actor","day")
+        row.set("lease_hash",digest("effect-lease"))
+        row.number("attempt_count",1)
+        row.number("next_attempt_at",t.now)
+        put_row(mut t.data,"delivery",row.require("id")?,row)
+    }
+    record_effect_set_sequence(mut t,sequence)
+    t
+}
+
+priv fn record_effect_complete_fixture(attempt: u64,expiry: u64,sequence: u64,now: u64) -> Tx fails { Fault } {
+    let t = queued_alarms(1)?
+    let row = t.all("delivery")[0].clone()
+    let id = row.require("id")?
+    row.put("status",DeliveryStatus.Sending)
+    row.set("lease_actor","day")
+    row.set("lease_hash",digest("effect-lease"))
+    row.number("next_attempt_at",expiry)
+    row.number("attempt_count",attempt)
+    row.number("version",2)
+    put_row(mut t.data,"delivery",id,row)
+    t.who = record_worker("day")
+    t.now = now
+    record_effect_set_sequence(mut t,sequence)
+    t
+}
+
+priv fn record_effect_report(id: str,code: u64) -> Doc {
+    let q = field("delivery_id",id)
+    q.set("lease","effect-lease")
+    q.number("http_status",code)
+    q
+}
+
+priv fn record_effect_all_status(t: Tx,status: DeliveryStatus) -> bool fails { Fault } {
+    let rows = t.all("delivery")
+    if rows.is_empty() { return false }
+    for row in rows { if row.read<DeliveryStatus>("status")? != status { return false } }
+    true
+}
+
+test "record effect exhaustion refuses only actual overflowing alarm and delivery writes" {
+    let production_wall_max = record_effect_production_wall_max()
+    assert production_wall_max == 9223372036
+    assert production_wall_max < std.u64.MAX-86400
+    assert checked_delivery_due(production_wall_max,86400)? == production_wall_max+86400
+    assert checked_delivery_due(std.u64.MAX-5,5)? == std.u64.MAX
+    let over_delay = try checked_delivery_due(std.u64.MAX-4,5)
+    assert over_delay is .Err(e) && e.status == 409
+
+    // Unchanged acknowledgements write no journal and work at both maxima.
+    let t = record_effect_alarm_fixture(std.u64.MAX,1,false,std.u64.MAX)?
+    let id = t.all("alarm")[0].require("id")?
+    let before = std.json.encode(t.data)
+    let unchanged = commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,std.u64.MAX,false))?
+    assert !unchanged.has("audit_seal") && t.seq() == std.u64.MAX &&
+        std.json.encode(t.data) == before
+    let t = record_effect_alarm_fixture(std.u64.MAX,1,false,std.u64.MAX)?
+    let id = t.all("alarm")[0].require("id")?
+    let alarm_before = t.get("alarm",id)?.ordered()
+    let keyed = alarm_ack(id,std.u64.MAX,false)
+    keyed.set("idempotency_key","unchanged-at-max")
+    let replay = commit_test(mut t,.AcknowledgeAlarm,keyed)?
+    assert !replay.has("audit_seal") && t.seq() == std.u64.MAX &&
+        t.data.journal.is_empty() && t.data.receipts.len() == 1 &&
+        t.get("alarm",id)?.ordered() == alarm_before
+
+    // Changed acknowledgements fit exactly when their actual entries fit.
+    let t = record_effect_alarm_fixture(std.u64.MAX-1,0,false,1)?
+    let id = t.all("alarm")[0].require("id")?
+    let changed = commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true))?
+    assert changed.child("alarm").num("version") == 2 && t.seq() == std.u64.MAX &&
+        t.data.journal.len() == 1 && t.all("delivery").is_empty()
+    let t = record_effect_alarm_fixture(std.u64.MAX-1,1,true,1)?
+    let id = t.all("alarm")[0].require("id")?
+    let filtered = commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true))?
+    assert filtered.child("alarm").num("version") == 2 && t.seq() == std.u64.MAX &&
+        t.data.journal.len() == 1 && t.all("delivery").is_empty()
+    let t = record_effect_alarm_fixture(std.u64.MAX-2,1,false,1)?
+    let id = t.all("alarm")[0].require("id")?
+    let p = worker_checkpoint(t)?
+    let matched = commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true))?
+    assert matched.child("alarm").num("version") == 2 && t.seq() == std.u64.MAX &&
+        t.data.journal.len() == 2 && t.all("delivery").len() == 2
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs == delivery_index(t.data)?
+
+    // Each overflowing actual write refuses before arithmetic and rolls back.
+    let t = record_effect_alarm_fixture(std.u64.MAX-1,1,false,1)?
+    let id = t.all("alarm")[0].require("id")?
+    assert refused_command(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true),409)
+    let t = record_effect_alarm_fixture(std.u64.MAX-2,2,false,1)?
+    let id = t.all("alarm")[0].require("id")?
+    assert refused_command(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true),409)
+    let t = record_effect_alarm_fixture(std.u64.MAX-2,0,false,std.u64.MAX)?
+    let id = t.all("alarm")[0].require("id")?
+    assert refused_command(mut t,.AcknowledgeAlarm,alarm_ack(id,std.u64.MAX,true),409)
+    let t = record_effect_alarm_fixture(std.u64.MAX-1,0,false,std.u64.MAX)?
+    let id = t.all("alarm")[0].require("id")?
+    put_row(mut t.directory,"tenant","acme",field("status","SUSPENDED"))
+    assert refused_command(mut t,.AcknowledgeAlarm,alarm_ack(id,std.u64.MAX,false),403)
+
+    // Idle claims, one-job claims and their actual lease delay boundaries.
+    let t = queued_alarms(0)?
+    record_effect_set_sequence(mut t,std.u64.MAX)
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let idle_ids = delivery_candidates(t,p,ask)?
+    assert idle_ids.is_empty()
+    let idle = commit_test(mut t,.ClaimDelivery,ask)?
+    assert idle.flag("idle") && t.seq() == std.u64.MAX && t.data.journal.is_empty()
+    let t = queued_alarms(1)?
+    record_effect_set_sequence(mut t,std.u64.MAX-1)
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let claim_ids = delivery_candidates(t,p,ask)?
+    assert claim_ids.len() == 1
+    let grant = commit_test(mut t,.ClaimDelivery,ask)?
+    let granted = grant.child("delivery")
+    let granted_id = granted.require("id")?
+    let row = t.get("delivery",granted_id)?
+    assert row.read<DeliveryStatus>("status")? == .Sending &&
+        row.num("version") == 2 && row.num("next_attempt_at") == t.now+60 &&
+        t.seq() == std.u64.MAX && t.data.journal.len() == 1
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs == delivery_index(t.data)?
+    let t = queued_alarms(1)?
+    record_effect_set_sequence(mut t,std.u64.MAX)
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let overflow_ids = delivery_candidates(t,p,ask)?
+    assert overflow_ids.len() == 1 && refused_record_delivery(mut t,p,.ClaimDelivery,ask,409)?
+    let t = queued_alarms(1)?
+    record_effect_set_sequence(mut t,std.u64.MAX-1)
+    t.op = .ClaimDelivery
+    t.now = std.u64.MAX-10
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let delay_ids = delivery_candidates(t,p,ask)?
+    assert delay_ids.len() == 1 && refused_record_delivery(mut t,p,.ClaimDelivery,ask,409)?
+    let t = queued_alarms(1)?
+    record_effect_set_sequence(mut t,std.u64.MAX-1)
+    t.now = std.u64.MAX-60
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let edge = commit_test(mut t,.ClaimDelivery,ask)?
+    assert edge.child("delivery").num("next_attempt_at") == std.u64.MAX &&
+        t.seq() == std.u64.MAX
+    let t = queued_alarms(1)?
+    record_effect_set_sequence(mut t,std.u64.MAX-1)
+    t.now = production_wall_max
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let ordinary = commit_test(mut t,.ClaimDelivery,ask)?
+    assert ordinary.child("delivery").num("next_attempt_at") == production_wall_max+60 &&
+        t.seq() == std.u64.MAX
+
+    // Expiring multiple exhausted leases writes each dead letter before a grant.
+    let t = record_effect_expired_fixture(2,0,std.u64.MAX-2)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let expired_ids = delivery_candidates(t,p,ask)?
+    assert expired_ids.len() == 2
+    let expired = commit_test(mut t,.ClaimDelivery,ask)?
+    assert expired.flag("idle") && expired.num("expired_deliveries") == 2 &&
+        t.seq() == std.u64.MAX && t.data.journal.len() == 2 &&
+        record_effect_all_status(t,.DeadLetter)?
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs.is_empty() && p.jobs == delivery_index(t.data)?
+    let t = record_effect_expired_fixture(2,0,std.u64.MAX-1)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let expired_overflow_ids = delivery_candidates(t,p,ask)?
+    assert expired_overflow_ids.len() == 2 && refused_record_delivery(mut t,p,.ClaimDelivery,ask,409)?
+    let t = record_effect_expired_fixture(2,1,std.u64.MAX-3)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let next_ids = delivery_candidates(t,p,ask)?
+    assert next_ids.len() == 3
+    let next = commit_test(mut t,.ClaimDelivery,ask)?
+    assert next.num("expired_deliveries") == 2 &&
+        next.child("delivery").require("id")? == t.all("delivery")[2].require("id")? &&
+        t.seq() == std.u64.MAX && t.data.journal.len() == 3
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs == delivery_index(t.data)? && p.jobs.len() == 1
+    let t = record_effect_expired_fixture(2,1,std.u64.MAX-2)?
+    t.op = .ClaimDelivery
+    let p = worker_checkpoint(t)?
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let next_overflow_ids = delivery_candidates(t,p,ask)?
+    assert next_overflow_ids.len() == 3 && refused_record_delivery(mut t,p,.ClaimDelivery,ask,409)?
+
+    // A 2xx completion has no delay arithmetic; retry/backoff checks its due point.
+    let t = record_effect_complete_fixture(1,std.u64.MAX,std.u64.MAX-1,std.u64.MAX-1)?
+    let id = t.all("delivery")[0].require("id")?
+    t.op = .CompleteDelivery
+    let p = worker_checkpoint(t)?
+    let complete_q = record_effect_report(id,204)
+    let complete_ids = delivery_candidates(t,p,complete_q)?
+    assert complete_ids.len() == 1
+    let delivered = commit_test(mut t,.CompleteDelivery,complete_q)?
+    let done = t.get("delivery",id)?
+    assert delivered.text("status") == "delivered" &&
+        done.read<DeliveryStatus>("status")? == .Delivered && done.num("version") == 3 &&
+        done.num("last_http_status") == 204 && t.seq() == std.u64.MAX &&
+        t.data.journal.len() == 1
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs.is_empty() && p.jobs == delivery_index(t.data)?
+    let t = record_effect_complete_fixture(1,std.u64.MAX,std.u64.MAX,std.u64.MAX-1)?
+    let id = t.all("delivery")[0].require("id")?
+    t.op = .CompleteDelivery
+    let p = worker_checkpoint(t)?
+    let overflow_q = record_effect_report(id,204)
+    let overflow_ids = delivery_candidates(t,p,overflow_q)?
+    assert overflow_ids.len() == 1 && refused_record_delivery(mut t,p,.CompleteDelivery,overflow_q,409)?
+    let t = record_effect_complete_fixture(2,std.u64.MAX,std.u64.MAX-1,std.u64.MAX-20)?
+    let id = t.all("delivery")[0].require("id")?
+    t.op = .CompleteDelivery
+    let p = worker_checkpoint(t)?
+    let retry_q = record_effect_report(id,503)
+    let retry_ids = delivery_candidates(t,p,retry_q)?
+    assert retry_ids.len() == 1
+    let retry = commit_test(mut t,.CompleteDelivery,retry_q)?
+    let pending = t.get("delivery",id)?
+    assert retry.text("status") == "pending" &&
+        pending.read<DeliveryStatus>("status")? == .Pending &&
+        pending.num("next_attempt_at") == std.u64.MAX && pending.num("version") == 3 &&
+        t.seq() == std.u64.MAX && t.data.journal.len() == 1
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs == delivery_index(t.data)? && p.jobs.len() == 1
+    let t = record_effect_complete_fixture(2,std.u64.MAX,std.u64.MAX-1,std.u64.MAX-19)?
+    let id = t.all("delivery")[0].require("id")?
+    t.op = .CompleteDelivery
+    let p = worker_checkpoint(t)?
+    let delay_q = record_effect_report(id,503)
+    let delay_ids = delivery_candidates(t,p,delay_q)?
+    assert delay_ids.len() == 1 && refused_record_delivery(mut t,p,.CompleteDelivery,delay_q,409)?
+
+    // Delivery revision validation remains ahead of writes.
+    let t = queued_alarms(1)?
+    let p = worker_checkpoint(t)?
+    let id = t.all("delivery")[0].require("id")?
+    let row = t.get("delivery",id)?
+    row.number("version",std.u64.MAX)
+    put_row(mut t.data,"delivery",id,row)
+    p.jobs[0].revision = std.u64.MAX
+    t.op = .ClaimDelivery
+    let ask = alarm_destinations(t.all("subscription")[0])?
+    let ids = delivery_candidates(t,p,ask)?
+    let before = std.json.encode(t.data)
+    let before_p = std.json.encode(p)
+    let checked = try validate_delivery_rows(t,p,ids)
+    assert checked is .Err(e) && e.status == 409 && std.json.encode(t.data) == before &&
+        std.json.encode(p) == before_p && p.jobs == delivery_index(t.data)?
+    let refused = refused_command(mut t,.ClaimDelivery,ask,409)
+    assert refused && std.json.encode(p) == before_p && p.jobs == delivery_index(t.data)?
+
+    // A production-registered filtered hub denies a new delivery, and a
+    // synthetic prehistory maximum-revision unmodified slot does not reserve a
+    // revision or block an acknowledgement that writes only its alarm.
+    let t = record_effect_filtered_max_slot_fixture()?
+    let hub = t.all("subscription")[0]
+    let hub_id = hub.require("id")?
+    assert hub.text("query_filter") == "eventType=other" &&
+        hub.child("filter").text("eventType") == "other"
+    let id = t.all("alarm")[0].require("id")?
+    let p = worker_checkpoint(t)?
+    let before_p = std.json.encode(p)
+    assert p.jobs.len() == 1 && p.jobs[0].revision == std.u64.MAX &&
+        p.jobs[0].subscription == hub_id
+    let filtered_max = commit_test(mut t,.AcknowledgeAlarm,alarm_ack(id,1,true))?
+    let after_hub = t.get("subscription",hub_id)?
+    assert filtered_max.child("alarm").num("version") == 2 && t.seq() == std.u64.MAX &&
+        t.data.journal.len() == 1 && t.all("delivery").len() == 1 &&
+        after_hub.text("query_filter") == "eventType=other" &&
+        after_hub.child("filter").text("eventType") == "other"
+    refresh_delivery_index(mut p,t)?
+    assert p.jobs.len() == 1 && p.jobs[0].revision == std.u64.MAX &&
+        std.json.encode(p) == before_p && p.jobs == delivery_index(t.data)?
+    let denied = t.clone()
+    assert record_effect_max_slot_candidate_denied(mut denied)?
+}

@@ -1,0 +1,230 @@
+namespace openmsp
+
+priv struct FinancialSource {
+    priv snapshot: str
+    priv tx: Tx
+    priv confirmation: Doc
+    priv accepted: Doc
+}
+
+priv fn finance_request(q: Doc,key: str) -> Doc {
+    let input = q.clone()
+    input.set("tenant_id","acme")
+    input.set("idempotency_key",key)
+    input
+}
+
+// Each call reopens the local store. A proposer cannot supply the review.
+priv fn financial_source(path: str) -> FinancialSource
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let registration = finance_request(site_input("","cold-room"),"site")
+    let site = test_owner(s,.RegisterSite,registration)?.child("site").require("id")?
+    let rates = finance_request(sale_plan("maintenance","USD",2800),"rates")
+    let plan = test_reviewed_plan(s,rates)?.read<Doc>("plan")?
+    let order = finance_request(subscription_order(site,plan,1,FEB_1,"private-order"),"order")
+    let sale = test_owner(s,.CreateSubscription,order)?.read<Doc>("subscription")?
+    let meter = finance_request(metered_request(sale,FEB_1,3,"reading-42"),"meter")
+    let _ = test_owner(s,.RecordSubscriptionCharge,meter)?
+    let credit = finance_request(adjustment_input(sale,"CREDIT"),"outage")
+    let proposal = test_owner(s,.ProposeBillingAdjustment,credit)?.read<Doc>("adjustment")?
+    let vote = finance_request(adjustment_vote(proposal,"APPROVE"),"review")
+    let before = inspect_store(path,s.secret,"")?
+    assert (try test_owner(s,.DecideBillingAdjustment,vote)) is .Err(e) && e.status == 403
+    assert inspect_store(path,s.secret,"")? == before
+    let reviewer = commerce_reviewer()
+    let _ = run_command(path,s.secret,reviewer,.DecideBillingAdjustment,vote)?
+    let quote = test_owner(s,.PreviewSiteBill,bill_period(site,"2026-02"))?.read<Doc>("bill")?
+    let issue = finance_request(bill_issuance(quote),"issue")
+    let bill = test_owner(s,.IssueSiteBill,issue)?.read<Doc>("bill")?
+    let pending = test_owner(s,.PrepareSiteBillDelivery,transfer_input(bill,0,"JSON"))?.read<Doc>("delivery")?
+    let confirmation = transfer_outcome(pending,wall_seconds(),true,"posting-35")
+    confirmation.set("tenant_id","acme")
+    let accepted = run_command(path,s.secret,reviewer,.ConfirmSiteBillDelivery,confirmation)?
+
+    let report = inspect_store(path,s.secret,"")?
+    assert report.format == FORMAT && report.partitions == 2 && report.receipts == 9
+    let source = open_verified_source(path,s.secret,report.snapshot_id)?
+    defer close_verified_source(move source)
+    let .Some(directory) = next_source_partition(mut source)? else { fail missing("directory") }
+    let .Some(company) = next_source_partition(mut source)? else { fail missing("company") }
+    assert directory.owner == "_provider" && company.owner == "acme" && next_source_partition(mut source)?.is_none()
+    let SourcePartition { data:provider,.. } = move directory
+    let SourcePartition { data,.. } = move company
+    let tx = Tx {
+        tenant:"acme",secret:s.secret.clone(),now:wall_seconds(),who:reviewer,op:.ConfirmSiteBillDelivery,
+        directory:provider,data
+    }
+    FinancialSource { snapshot:report.snapshot_id.clone(),tx,confirmation,accepted }
+}
+
+priv fn offline_financial_source() -> FinancialSource needs { std.test.Asserts } fails { Fault } {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sim.SimTapeStore,std.sim.SimRandom } {
+        std.sim.TapeCtrl.seed(5801)
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        financial_source("/transfer/finance.db")?
+    }
+}
+
+priv fn financial_row(t: Tx,kind: str,version: u64) -> Doc fails { Fault } {
+    let rows = t.all(kind)
+    if rows.len() != 1 || rows[0].read<u64>("version")? != version {
+        fail conflict("unexpected financial record for $kind")
+    }
+    rows[0].clone()
+}
+
+// Use the agreed prices and source identities independently of the rating
+// code. Two changed lines could still have the right count and total.
+priv fn financial_lines_agree(bill: Doc,plan: str,sale: str,charge: str,credit: str) -> bool fails { Fault } {
+    let lines = bill.read<Vec<BillLine>>("lines")?
+    if lines.len() != 4 || bill.read<u64>("line_count")? != 4 || bill.read<i64>("total_minor")? != 2801 ||
+        bill.time("period_start")? != FEB_1 || bill.time("period_end")? != MAR_1 ||
+        bill.read<u64>("pending_adjustment_count")? != 0 { return false }
+    for i in 0..lines.len() {
+        let line = lines[i].entry
+        if line.subscription_id != sale || lines[i].origin.is_some() { return false }
+        if i < 3 && (line.source_version != 1 || line.plan_id != plan || line.plan_version != .Some(1)) { return false }
+        if i < 2 && (line.source_id != sale || line.quantity != 1) { return false }
+    }
+    let activation = lines[0].entry
+    let monthly = lines[1].entry
+    let usage = lines[2].entry
+    let discount = lines[3].entry
+    activation.kind == .Activation && activation.amount_minor == 100 && activation.unit_minor == 100 &&
+        monthly.kind == .Monthly && monthly.amount_minor == 2800 && monthly.unit_minor == 2800 &&
+        monthly.covered_seconds == .Some(MAR_1-FEB_1) &&
+        usage.kind == .Usage && usage.source_id == charge && usage.meter_code == "traffic" &&
+        usage.unit == "GB" && usage.quantity == 3 && usage.unit_minor == 7 && usage.amount_minor == 21 &&
+        discount.kind == .Credit && discount.source_id == credit && discount.source_version == 2 &&
+        discount.purpose == .Some(.Goodwill) && discount.unit_minor == 120 && discount.amount_minor == -120
+}
+
+priv fn financial_terms_agree(t: Tx,site: str,bill: Doc) -> bool fails { Fault } {
+    let plan = financial_row(t,"subscription_plan",1)?
+    let sale = financial_row(t,"commercial_subscription",1)?
+    let charge = financial_row(t,"subscription_charge",1)?
+    let credit = financial_row(t,"billing_adjustment",2)?
+    let plan_id = plan.require("id")?
+    let sale_id = sale.require("id")?
+    if plan.text("code") != "maintenance" || plan.text("currency") != "USD" ||
+        plan.read<u64>("monthly_unit_minor")? != 2800 || plan.read<u64>("activation_unit_minor")? != 100 ||
+        sale.text("site_id") != site || sale.text("currency") != "USD" || sale.text("external_order_ref") != "private-order" ||
+        charge.text("site_id") != site || charge.text("currency") != "USD" || charge.text("billing_period") != "2026-02" ||
+        credit.text("site_id") != site || credit.text("currency") != "USD" || credit.text("billing_period") != "2026-02" ||
+        bill.text("site_id") != site || bill.text("currency") != "USD" || bill.text("billing_period") != "2026-02" { return false }
+    let terms = contract_history(sale)?
+    if terms.len() != 1 || terms[0].quantity != 1 || terms[0].effective_at != FEB_1 || terms[0].mode != .Active ||
+        terms[0].price.plan_id != plan_id || terms[0].price.plan_version != 1 ||
+        terms[0].price.monthly_unit_minor != 2800 || terms[0].price.activation_unit_minor != 100 { return false }
+    if charge.text("subscription_id") != sale_id || charge.read<u64>("subscription_version")? != 1 ||
+        charge.text("plan_id") != plan_id || charge.read<u64>("plan_version")? != 1 ||
+        charge.text("external_charge_ref") != "reading-42" || charge.read<u64>("quantity")? != 3 ||
+        charge.read<u64>("unit_minor")? != 7 || charge.read<u64>("amount_minor")? != 21 { return false }
+    if credit.text("subscription_id") != sale_id || credit.text("status") != "APPROVED" ||
+        credit.text("proposed_by") != "operator" || credit.text("reviewed_by") != "reviewer" ||
+        credit.text("direction") != "CREDIT" || credit.read<u64>("amount_minor")? != 120 { return false }
+    financial_lines_agree(bill,plan_id,sale_id,charge.require("id")?,credit.require("id")?)?
+}
+
+priv fn financial_records_agree(t: Tx,sample: FinancialSource) -> bool fails { Fault } {
+    if t.directory.get("tenant","acme")?.text("status") != "ACTIVE" || t.data.receipts.len() != 9 ||
+        t.data.rows.len() != 9 || t.seq() != 11 { return false }
+    for row in t.data.rows.values_view() {
+        if row.read<str>("tenant_id")? != "acme" { return false }
+    }
+    let site = financial_row(t,"site",1)?
+    let site_id = site.require("id")?
+    let bill = financial_row(t,"site_bill",1)?
+    if site.text("status") != "ACTIVE" || site.text("code") != "cold-room" ||
+        !financial_terms_agree(t,site_id,bill)? { return false }
+    let delivery = financial_row(t,"bill_delivery",2)?
+    let id = bill.require("id")?
+    let bytes = bill.ordered()
+    let events = t.all("bill_delivery_event")
+    if events.len() != 2 || events[0].text("status") != "PENDING" || events[1].text("status") != "ACCEPTED" ||
+        events[0].read<u64>("delivery_version")? != 1 || events[1].read<u64>("delivery_version")? != 2 { return false }
+    if delivery.text("id") != id || delivery.text("bill_id") != id || delivery.text("site_id") != site_id ||
+        delivery.text("digest") != bill.require("digest")? || delivery.text("sha256") != digest(bytes) ||
+        delivery.read<u64>("byte_count")? != bytes.len() || delivery.read<u64>("attempt")? != 1 ||
+        delivery.text("system_code") != "accounts" || delivery.text("prepared_by") != "operator" ||
+        delivery.text("status") != "ACCEPTED" || delivery.text("external_reference") != "posting-35" ||
+        delivery.text("recorded_by") != "reviewer" { return false }
+    for event in events {
+        if event.read<u64>("version")? != 1 || event.text("bill_id") != id || event.text("site_id") != site_id ||
+            event.text("sha256") != delivery.text("sha256") ||
+            event.text("transfer_reference") != delivery.require("transfer_reference")? { return false }
+    }
+    if events[0].has("external_reference") || events[1].text("external_reference") != "posting-35" { return false }
+    let identity = request_identity(t,sample.confirmation,"")? ?? return false
+    let receipt = t.data.receipts.get_view(identity.key) ?? return false
+    receipt.fingerprint == identity.fingerprint && receipt.result.ordered() == sample.accepted.ordered() &&
+        receipt.result.child("delivery").ordered() == delivery.ordered() &&
+        receipt.result.child("audit_seal").text("entry_hash_sha256") == t.head()
+}
+
+priv fn check_financial_image(t: Tx,sample: FinancialSource) needs { std.test.Asserts } fails { Fault } {
+    assert financial_records_agree(t,sample)?
+    let trial = t.clone()
+    let bill = financial_row(t,"site_bill",1)?
+    let query = bill_query(bill)
+    query.set("tenant_id","acme")
+    query.put("expected_total_minor",2801i64)
+    query.number("expected_line_count",4)
+    let report = commit_test(mut trial,.ReconcileSiteBill,query)?.read<Doc>("reconciliation")?
+    assert report.read<bool>("reconciled")?
+    let replay = commit_test(mut trial,.ConfirmSiteBillDelivery,sample.confirmation)?
+    assert replay.ordered() == sample.accepted.ordered()
+    let changed = sample.confirmation.clone()
+    changed.set("external_reference","posting-36")
+    assert refused_command(mut trial,.ConfirmSiteBillDelivery,changed,409)
+    trial.who.actor = "operator"
+    assert refused_command(mut trial,.ConfirmSiteBillDelivery,sample.confirmation,409)
+    let stale = transfer_input(bill,0,"JSON")
+    stale.set("tenant_id","acme")
+    assert refused_command(mut trial,.PrepareSiteBillDelivery,stale,409)
+    assert same_alarm_partition(t.data,trial.data,true) && same_alarm_partition(t.directory,trial.directory,true)
+}
+
+// The caller supplies a fresh target. Closing this open session rolls back
+// both owners and the transfer header before the main alarm seed.
+priv fn compare_financial_source(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let sample = financial_source(path)?
+    check_financial_image(sample.tx,sample)?
+    let source = open_verified_source(path,STORE_TEST_KEY,sample.snapshot)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,STORE_TEST_KEY,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    let restored = Tx {
+        tenant:"acme",secret:STORE_TEST_KEY,who:commerce_reviewer(),op:.ConfirmSiteBillDelivery,now:sample.tx.now,
+        directory:restore_record_partition(mut db,STORE_TEST_KEY,"_provider")?,
+        data:restore_record_partition(mut db,STORE_TEST_KEY,"acme")?
+    }
+    assert same_alarm_partition(sample.tx.directory,restored.directory,true)
+    assert same_alarm_partition(sample.tx.data,restored.data,true)
+    check_financial_image(restored,sample)?
+}
+
+test "financial transfer checks a closed invoice, independent credit and accepted accounting receipt offline" {
+    let sample = offline_financial_source()?
+    check_financial_image(sample.tx,sample)?
+    let before = std.json.encode(sample.tx.data)
+    let changed = sample.tx.clone()
+    let bill = financial_row(changed,"site_bill",1)?
+    let lines = bill.read<Vec<BillLine>>("lines")?
+    assert lines.len() == 4
+    lines[2].entry.amount_minor += 1
+    lines[3].entry.amount_minor -= 1
+    bill.put("lines",lines)
+    assert lines_match(bill)?
+    assert !bill_records_agree(assess_bill(changed,bill)?)
+    put_row(mut changed.data,"site_bill",bill.require("id")?,bill)
+    assert !financial_records_agree(changed,sample)?
+    assert std.json.encode(sample.tx.data) == before
+}

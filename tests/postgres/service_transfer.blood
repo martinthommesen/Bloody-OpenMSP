@@ -1,0 +1,194 @@
+namespace openmsp
+
+priv const RECORD_SERVICE: str = "sid:cfs:cold-room"
+priv const RECORD_OTHER_SERVICE: str = "sid:cfs:dispatch"
+priv const RECORD_RESOURCE: str = "sid:unit:chiller"
+
+priv struct ServiceRead {
+    priv who: Principal
+    priv op: Operation
+    priv input: Doc
+    priv answer: Result<Doc,Fault>
+}
+
+priv struct ServiceSource {
+    priv original: Tx
+    priv checkpoint: str
+    priv visible: str
+    priv hidden: str
+    priv reads: Vec<ServiceRead>
+}
+
+priv fn observed_service(s: Server,who: Principal,op: Operation,q: Doc) -> ServiceRead
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random } {
+    let input = q.clone()
+    input.set("tenant_id","acme")
+    let answer = try run_command(s.path,s.secret,who,op,input)
+    ServiceRead { who:who.clone(),op,input,answer }
+}
+
+priv fn service_source(path: str) -> ServiceSource
+    needs { std.sys.Fs,std.sys.Clock,std.sys.Random,std.test.Asserts } fails { Fault } {
+    let s = transport_fixture(path)?
+    let client = s.keys.get(TEST_CLIENT) ?? fail missing("test requester")
+    let staff = Principal { role:.Operator,actor:"desk",tenant:"acme" }
+    let party = evidence_node("sid:tenant:acme","PARTY")
+    let service = evidence_node(RECORD_SERVICE,"CUSTOMER_FACING_SERVICE")
+    service.set("attributes_json",field("display_name","Cold room").ordered())
+    let other = evidence_node(RECORD_OTHER_SERVICE,"CUSTOMER_FACING_SERVICE")
+    let unit = evidence_node(RECORD_RESOURCE,"RESOURCE")
+    let subscription = evidence_edge(party,"SUBSCRIBES_TO",service)
+    let connection = evidence_edge(service,"REALIZED_BY",unit)
+    let batch = field<Vec<Doc>>("assertions",[party,service,other,unit,subscription,connection])
+    assert test_owner(s,.IngestAssertions,batch)?.num("accepted_count") == 6
+
+    let issue = field("kind","TROUBLE_TICKET")
+    issue.set("title","Room too warm")
+    issue.put<Vec<str>>("impacted_cfs_uris",[RECORD_SERVICE])
+    let visible = run_command(path,s.secret,client,.CreateWorkItem,issue)?.read<Doc>("work_item")?
+    // The same requester and service also appear on staff-only work. The
+    // resource link must supply its impact through the inventory graph.
+    let repair = field("kind","TROUBLE_TICKET")
+    repair.set("title","Chiller inspection")
+    repair.set("visibility","MSP_INTERNAL")
+    repair.set("requester_pseudonym_id",client.actor)
+    repair.set("primary_resource_uri",RECORD_RESOURCE)
+    let hidden = run_command(path,s.secret,staff,.CreateWorkItem,repair)?.read<Doc>("work_item")?
+    assert visible.require("id")? != hidden.require("id")? && hidden.text("primary_resource_uri") == RECORD_RESOURCE
+    for row in [visible.clone(),hidden.clone()] {
+        assert row.text("requester_pseudonym_id") == client.actor && row.read<Vec<str>>("impacted_cfs_uris")? == [RECORD_SERVICE]
+    }
+    let checkpoint = inspect_store(path,s.secret,"")?.snapshot_id
+    issue.put<Vec<str>>("impacted_cfs_uris",[RECORD_OTHER_SERVICE])
+    assert (try run_command(path,s.secret,client,.CreateWorkItem,issue)) is .Err(e) && e.status == 403
+
+    let portal = observed_service(s,client,.ListPortalServices,Doc {})
+    let root = field("root_sid_uri",RECORD_SERVICE)
+    let inventory = observed_service(s,staff,.GetServiceSubgraph,root)
+    let restricted = observed_service(s,client,.GetServiceSubgraph,root)
+    let filter = field("impacted_cfs_uri",RECORD_SERVICE)
+    let mine = observed_service(s,client,.ListWorkItems,filter)
+    let both = observed_service(s,staff,.ListWorkItems,filter)
+    let detail = observed_service(s,client,.GetWorkItem,field("id_or_display_key",visible.require("display_key")?))
+    let masked = observed_service(s,client,.GetWorkItem,field("id_or_display_key",hidden.require("id")?))
+    let foreign = Principal { role:.Requester,actor:client.actor.clone(),tenant:"west" }
+    let refused = observed_service(s,foreign,.ListWorkItems,filter)
+    let .Ok(list) = portal.answer else { fail conflict("missing portal inventory") }
+    let expected = field("sid_uri",RECORD_SERVICE)
+    expected.set("display_name","Cold room")
+    let services = list.read<Vec<Doc>>("services")?
+    assert services.len() == 1 && services[0].ordered() == expected.ordered()
+    let .Ok(graph) = inventory.answer else { fail conflict("missing service inventory") }
+    let edges = graph.read<Vec<Doc>>("edges")?
+    assert graph.read<Vec<Doc>>("nodes")?.len() == 3 && edges.len() == 2
+    assert edges[0].text("source_uri") == "sid:tenant:acme" && edges[0].text("predicate") == "SUBSCRIBES_TO"
+    assert edges[0].text("target_uri") == RECORD_SERVICE && edges[1].text("source_uri") == RECORD_SERVICE
+    assert edges[1].text("predicate") == "REALIZED_BY" && edges[1].text("target_uri") == RECORD_RESOURCE
+    assert restricted.answer is .Err(e) && e.status == 403
+    let .Ok(page) = mine.answer else { fail conflict("missing customer tickets") }
+    let .Ok(all) = both.answer else { fail conflict("missing staff tickets") }
+    let customer = page.read<Vec<Doc>>("work_items")?
+    let team = all.read<Vec<Doc>>("work_items")?
+    assert page.child("page").num("total_count") == 1 && customer.len() == 1 && customer[0].ordered() == visible.ordered()
+    assert all.child("page").num("total_count") == 2 && team.len() == 2
+    assert team[0].ordered() == visible.ordered() && team[1].ordered() == hidden.ordered()
+    assert detail.answer is .Ok(found) && found.child("work_item").ordered() == visible.ordered()
+    assert masked.answer is .Err(e) && e.status == 404
+    assert refused.answer is .Err(e) && e.status == 403
+
+    let source = open_verified_source(path,s.secret,checkpoint)?
+    defer close_verified_source(move source)
+    let .Some(provider) = next_source_partition(mut source)? else { fail missing("provider") }
+    let .Some(company) = next_source_partition(mut source)? else { fail missing("company") }
+    assert provider.owner == "_provider" && company.owner == "acme" && next_source_partition(mut source)?.is_none()
+    let SourcePartition { data:directory,.. } = move provider
+    let SourcePartition { data,.. } = move company
+    let original = Tx { who:client,op:.ListPortalServices,tenant:"acme",secret:s.secret.clone(),now:wall_seconds(),data,directory }
+    ServiceSource { original,checkpoint,visible:visible.require("id")?,hidden:hidden.require("id")?,
+        reads:[portal,inventory,restricted,mine,both,detail,masked,refused] }
+}
+
+// Use the same application authorization and handlers on complete records.
+// The PostgreSQL adapter has no service command path.
+priv fn service_readback(t: Tx,read: ServiceRead) -> Result<Doc,Fault> fails { Fault } {
+    let copy = t.clone()
+    copy.who = read.who.clone()
+    copy.op = read.op
+    let answer = try execute(mut copy,read.input)
+    if !same_alarm_partition(t.data,copy.data,true) || !same_alarm_partition(t.directory,copy.directory,true) {
+        fail conflict("service read changed stored data")
+    }
+    answer
+}
+
+priv fn same_service_answer(read: ServiceRead,actual: Result<Doc,Fault>) -> bool {
+    match read.answer {
+        .Ok(a) => actual is .Ok(b) && a.ordered() == b.ordered()
+        .Err(a) => actual is .Err(b) && std.json.encode(a) == std.json.encode(b)
+    }
+}
+
+priv fn redirect_service_ticket(mut t: Tx,id: str) fails { Fault } {
+    let ticket = t.get("work_item",id)?
+    ticket.put<Vec<str>>("impacted_cfs_uris",[RECORD_OTHER_SERVICE])
+    put_row(mut t.data,"work_item",id,ticket)
+}
+
+priv fn check_service_copy(sample: ServiceSource,t: Tx) needs { std.test.Asserts } fails { Fault } {
+    assert same_alarm_partition(sample.original.directory,t.directory,true)
+    assert same_alarm_partition(sample.original.data,t.data,true) && sample.reads.len() == 8
+    let altered = t.clone()
+    redirect_service_ticket(mut altered,sample.hidden)?
+    assert (try inspect_partition(altered)) is .Err(e) && e.status == 409
+    for read in sample.reads {
+        assert same_service_answer(read,service_readback(t,read)?)
+        let answer = service_readback(altered,read)?
+        if read.who.role == .Operator && read.op == .ListWorkItems {
+            let .Ok(page) = answer else { fail conflict("missing staff view after redirection") }
+            let rows = page.read<Vec<Doc>>("work_items")?
+            assert rows.len() == 1 && rows[0].require("id")? == sample.visible
+        } else { assert same_service_answer(read,answer) }
+    }
+}
+
+priv fn rebuild_service_rows(original: Partition) -> Partition fails { Fault } {
+    let rebuilt = Partition { journal:original.journal.clone() }
+    let paths = original.rows.keys_view()
+    for i in 0..paths.len() {
+        let RecordKey { family,id } = ordered_row_address(rebuilt,i,paths[i])?
+        put_row(mut rebuilt,family,id,original.get(family,id)?)
+    }
+    rebuilt
+}
+
+test "verified service links preserve public and staff tickets under current authority" {
+    provide { std.sim.SimClockStore,std.sim.SimClock,std.sim.SimDisk,std.sys.SimFs,std.sys.Random.Fixed } {
+        std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+        let sample = service_source("/services/local.db")?
+        let restored = sample.original.clone()
+        restored.directory = rebuild_service_rows(sample.original.directory)?
+        restored.data = rebuild_service_rows(sample.original.data)?
+        check_service_copy(sample,restored)?
+    }
+}
+
+// A fresh schema is required again for the next fixture. Closing this
+// session rolls back the transfer header and all staged owners together.
+priv fn compare_service_source(config: openmsp.postgres.Config,path: str)
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Fs,std.sys.Clock,std.sys.Env,std.sys.Random,std.test.Asserts }
+    fails { Fault,openmsp.postgres.Error } {
+    let sample = service_source(path)?
+    let secret = sample.original.secret
+    let source = open_verified_source(path,secret,sample.checkpoint)?
+    defer close_verified_source(move source)
+    let db = openmsp.postgres.connect(config)?
+    defer openmsp.postgres.close(move db)?
+    openmsp.postgres.start(mut db)?
+    let plan = begin_transfer(mut db,secret,source.report,source.owners)?
+    assert plan == .Install
+    transfer_source(mut db,mut source,plan)?
+    let restored = sample.original.clone()
+    restored.directory = restore_record_partition(mut db,secret,"_provider")?
+    restored.data = restore_record_partition(mut db,secret,"acme")?
+    check_service_copy(sample,restored)?
+}

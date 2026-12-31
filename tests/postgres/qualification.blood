@@ -1,0 +1,421 @@
+namespace openmsp
+
+// Explicit opt-in only: this control temporarily sets and resets a role-level
+// GUC on a fresh disposable qualification cluster. It grants no role privilege
+// and relaxes no policy. Run it only on an empty fresh target; an interruption
+// or process failure between SET and RESET can leave role settings behind, so
+// discard that cluster and never reuse it.
+priv fn qualification_control_profile() -> Option<AlarmTrial> needs { std.sys.Env } fails { Fault } {
+    let AlarmTrialSettings { socket:socket_value,user:user_value,recovery:recovery_value,measure:measure_value,qualification:qualification_value } = read_alarm_selection()
+    let control = match qualification_value {
+        .Absent => return .None,
+        .Empty => fail invalid("Unset OPENMSP_TEST_QUALIFICATION instead of leaving it empty."),
+        .Malformed => fail invalid("Use UTF-8 for OPENMSP_TEST_QUALIFICATION."),
+        .Present(text) => text.clone()
+    }
+    if control != "1" { fail invalid("Set OPENMSP_TEST_QUALIFICATION=1 alone.") }
+    let recovery = alarm_setting_text(recovery_value,"OPENMSP_TEST_RECOVERY")? ?? ""
+    let measure = alarm_setting_text(measure_value,"OPENMSP_TEST_MEASURE")? ?? ""
+    if !recovery.is_empty() || !measure.is_empty() { fail invalid("Run the qualification control alone on a fresh cluster.") }
+    let directory = alarm_setting_text(socket_value,"OPENMSP_TEST_SOCKET")? ?? ""
+    let user = alarm_setting_text(user_value,"OPENMSP_TEST_USER")? ?? ""
+    if directory.is_empty() || user.is_empty() { fail invalid("Set both qualification socket and user.") }
+    let config = openmsp.postgres.Config { directory,port:57543,server:user.clone(),client:user }
+    if !openmsp.postgres.control_profile(config) { fail invalid("Use the explicit fresh runner profile.") }
+    .Some(AlarmTrial { config,reopen:false,measure:false })
+}
+
+priv fn qualification_request(op: Operation) -> (Principal,Doc) {
+    let who = if op is .ClaimDelivery | .CompleteDelivery {
+        Principal { tenant:"acme",actor:"day",role:.Worker }
+    } else {
+        Principal { tenant:"acme",actor:"night-watch",role:.Operator }
+    }
+    let q = field("tenant_id","acme")
+    match op {
+        .GetAlarm => q.set("alarm_id","absent"),
+        .ListAlarms => {}
+        .AcknowledgeAlarm => {
+            q.set("alarm_id","absent")
+            q.number("expected_version",1)
+            q.toggle("acknowledged",true)
+            q.set("idempotency_key","qualification-retry")
+        }
+        .ClaimDelivery => {}
+        .CompleteDelivery => {
+            q.set("delivery_id","absent")
+            q.set("lease","synthetic")
+            q.number("http_status",204)
+        }
+        _ => {}
+    }
+    (who,q)
+}
+
+priv fn qualification_call(config: openmsp.postgres.Config,secret: str,op: Operation) -> Result<Doc,Fault>
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } {
+    let (who,q) = qualification_request(op)
+    try run_record_alarm(config,secret,who,op,q)
+}
+
+// A 503 store_unavailable maps both a preserved refusal after rollback and a
+// failed rollback. The direct live helpers below separately require close.
+priv fn qualification_negative_matches(config: openmsp.postgres.Config,secret: str) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } {
+    for op in [Operation.GetAlarm,.ListAlarms,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery] {
+        let answer = qualification_call(config,secret,op)
+        if !(answer is .Err(e) && e.status == 503 && e.code == "store_unavailable") { return false }
+    }
+    let first = qualification_call(config,secret,.AcknowledgeAlarm)
+    if !(first is .Err(a) && a.status == 503 && a.code == "store_unavailable") { return false }
+    let second = qualification_call(config,secret,.AcknowledgeAlarm)
+    second is .Err(b) && b.status == 503 && b.code == "store_unavailable"
+}
+
+priv fn qualification_supported_matches(config: openmsp.postgres.Config,secret: str) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } {
+    for op in [Operation.GetAlarm,.ListAlarms,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery] {
+        let answer = qualification_call(config,secret,op)
+        if !(answer is .Err(e) && e.status == 409 && e.code == "aborted" &&
+            e.message == "missing record checkpoint") { return false }
+    }
+    true
+}
+
+priv fn qualification_reset_confirmed(config: openmsp.postgres.Config) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } {
+    match try openmsp.postgres.control_preflight(config) {
+        .Ok(value) => value
+        .Err(_) => false
+    }
+}
+
+priv fn qualification_role_setting_count(config: openmsp.postgres.Config) -> Result<u64,openmsp.postgres.Error>
+    needs { openmsp.postgres.Pg,std.sys.Poll } {
+    try openmsp.postgres.control_count(config,
+        "SELECT count(*)::text FROM pg_catalog.pg_db_role_setting s JOIN pg_catalog.pg_roles r ON r.oid=s.setrole WHERE r.rolname='openmsp'")
+}
+
+priv fn qualification_connect_refused_matches(config: openmsp.postgres.Config) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } {
+    match try openmsp.postgres.connect(config) {
+        .Ok(db) => {
+            let _ = try openmsp.postgres.close(move db)
+            false
+        }
+        .Err(error) => openmsp.postgres.control_expected_failure(error)
+    }
+}
+
+// An empty role placeholder is admitted by connect (absent or empty) but must
+// be refused by strict check_qualification after start on that same session.
+// The session must still be open in its transaction after that refusal; observing
+// that state before close distinguishes the real refusal/rollback path from a
+// pre-BEGIN failure followed by idle discard.
+priv fn qualification_empty_check_refused_matches(config: openmsp.postgres.Config) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } {
+    for op in [Operation.GetAlarm,.ListAlarms,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery] {
+        let opened = try openmsp.postgres.connect(config)
+        let db = match opened {
+            .Ok(db) => db
+            .Err(_) => return false
+        }
+        let read_only = record_entry_read_only(op)
+        let started = try openmsp.postgres.start(mut db,read_only)
+        if started is .Err(_) {
+            let _ = try openmsp.postgres.close(move db)
+            return false
+        }
+        let rejected = match try openmsp.postgres.check_qualification(mut db,read_only) {
+            .Ok(_) => false
+            .Err(error) => openmsp.postgres.control_expected_failure(error)
+        }
+        let observed = openmsp.postgres.control_session_state(db) == .OpenTransaction
+        let closed = openmsp.postgres.control_rollback_completed(try openmsp.postgres.close(move db))
+        if !(rejected && observed && closed) { return false }
+    }
+    true
+}
+
+// Positively prove that an admitted empty-placeholder connection opens the
+// requested serializable read-only/read-write transaction with the exact
+// placeholder scope state, is refused by the strict qualification check, and
+// remains open until close confirms rollback rather than idle discard.
+priv fn qualification_empty_transaction_matches(config: openmsp.postgres.Config,shape: openmsp.postgres.ControlScopeShape) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Env,std.sys.Fs } {
+    for op in [Operation.GetAlarm,.ListAlarms,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery] {
+        let opened = try openmsp.postgres.connect(config)
+        let db = match opened {
+            .Ok(db) => db
+            .Err(_) => return false
+        }
+        let read_only = record_entry_read_only(op)
+        let started = try openmsp.postgres.start(mut db,read_only)
+        if started is .Err(_) {
+            let _ = try openmsp.postgres.close(move db)
+            return false
+        }
+        let started_ok = started is .Ok(_)
+        let settings = try openmsp.postgres.query(mut db,
+            c"SELECT pg_catalog.current_setting('transaction_isolation'),pg_catalog.current_setting('transaction_read_only'),(pg_catalog.current_setting('openmsp.tenant',true) IS NULL)::text,COALESCE(pg_catalog.current_setting('openmsp.tenant',true) = '',false)::text,(pg_catalog.current_setting('openmsp.directory',true) IS NULL)::text,COALESCE(pg_catalog.current_setting('openmsp.directory',true) = '',false)::text",
+            [],6,1)
+        let evidence = match settings {
+            .Ok(rows) => openmsp.postgres.control_transaction_evidence(rows,read_only,shape)
+            .Err(_) => false
+        }
+        if !evidence {
+            let _ = try openmsp.postgres.close(move db)
+            return false
+        }
+        let rejected = match try openmsp.postgres.check_qualification(mut db,read_only) {
+            .Ok(_) => false
+            .Err(error) => openmsp.postgres.control_expected_failure(error)
+        }
+        let observed = openmsp.postgres.control_session_state(db)
+        let closed = openmsp.postgres.control_rollback_completed(try openmsp.postgres.close(move db))
+        if !openmsp.postgres.control_empty_transaction_evidence(started_ok,evidence,rejected,observed,closed) { return false }
+    }
+    true
+}
+
+priv fn qualification_direct_matches(config: openmsp.postgres.Config,secret: str) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } {
+    for op in [Operation.GetAlarm,.ListAlarms,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery] {
+        let opened = try openmsp.postgres.connect(config)
+        let db = match opened {
+            .Ok(db) => db
+            .Err(_) => return false
+        }
+        let read_only = record_entry_read_only(op)
+        let started = try openmsp.postgres.start(mut db,read_only)
+        if started is .Err(_) {
+            let _ = try openmsp.postgres.close(move db)
+            return false
+        }
+        let settings = try openmsp.postgres.query(mut db,
+            c"SELECT pg_catalog.current_setting('transaction_isolation'),pg_catalog.current_setting('transaction_read_only'),(pg_catalog.current_setting('openmsp.tenant',true) IS NULL)::text,COALESCE(pg_catalog.current_setting('openmsp.tenant',true) = '',false)::text,(pg_catalog.current_setting('openmsp.directory',true) IS NULL)::text,COALESCE(pg_catalog.current_setting('openmsp.directory',true) = '',false)::text",
+            [],6,1)
+        let evidence = match settings {
+            .Ok(rows) => openmsp.postgres.control_transaction_evidence(rows,read_only,openmsp.postgres.ControlScopeShape.Clean)
+            .Err(_) => false
+        }
+        if !evidence {
+            let _ = try openmsp.postgres.close(move db)
+            return false
+        }
+        let qualified = match try openmsp.postgres.check_qualification(mut db,read_only) {
+            .Ok(_) => true
+            .Err(_) => false
+        }
+        let refused = if qualified {
+            let (who,q) = qualification_request(op)
+            try {
+                let _ = process_record_alarm(mut db,secret,"acme",who,op,q)?
+                false
+            } catch {
+                Fault { status,code,message } if status == 409 && code == "aborted" &&
+                    message == "missing record checkpoint" => true
+                Fault { .. } => false
+                openmsp.postgres.Error.Failed => false
+                openmsp.postgres.Error.Conflict(_) => false
+                openmsp.postgres.Error.Uncertain => false
+            }
+        } else { false }
+        let observed = openmsp.postgres.control_session_state(db) == .OpenTransaction
+        let closed = openmsp.postgres.control_rollback_completed(try openmsp.postgres.close(move db))
+        if !(qualified && refused && observed && closed) { return false }
+    }
+    true
+}
+
+// The existing internal handler stays intentionally pre-scoped for the
+// already-scoped fixtures. It must reach scope rather than run preflight.
+priv fn qualification_internal_call(config: openmsp.postgres.Config,secret: str,op: Operation) -> Doc
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } fails { Fault } {
+    let (who,q) = qualification_request(op)
+    let db = openmsp.postgres.connect(config) catch { e => fail record_problem(e) }
+    let command = try {
+        openmsp.postgres.start(mut db) catch { e => fail record_problem(e) }
+        selected_company(mut db,secret,"acme") catch {
+            Fault { status,code,message } => fail Fault { status,code,message }
+            openmsp.postgres.Error.Conflict(cause) => fail record_problem(.Conflict(cause))
+            openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+            openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+        }
+        process_record_alarm(mut db,secret,"acme",who,op,q) catch {
+            Fault { status,code,message } => fail Fault { status,code,message }
+            openmsp.postgres.Error.Conflict(cause) => fail record_problem(.Conflict(cause))
+            openmsp.postgres.Error.Uncertain => fail record_problem(.Uncertain)
+            openmsp.postgres.Error.Failed => fail record_problem(.Failed)
+        }
+    }
+    finish_record_transaction(move db,move command)?
+}
+
+priv fn qualification_internal_matches(config: openmsp.postgres.Config,secret: str) -> bool
+    needs { openmsp.postgres.Pg,std.sys.Poll,std.sys.Random,std.sys.Fs,std.sys.Env,std.sys.Clock } {
+    for op in [Operation.ListAlarms,.AcknowledgeAlarm] {
+        let answer = try qualification_internal_call(config,secret,op)
+        if !(answer is .Err(e) && e.status == 409 && e.code == "aborted" &&
+            e.message == "missing record checkpoint") { return false }
+    }
+    true
+}
+
+test "qualification control profile requires explicit opt-in and a fresh connection pair" {
+    provide { std.sys.Env.Test } {
+        assert qualification_control_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","")
+        assert qualification_control_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/fixture")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        assert qualification_control_profile()?.is_none()
+        std.sys.Env.Test.set("OPENMSP_TEST_QUALIFICATION","1")
+        assert qualification_control_profile()? is .Some(p) && !p.reopen && !p.measure
+        for bad in ["true","01","1 ","0"] {
+            std.sys.Env.Test.set("OPENMSP_TEST_QUALIFICATION",bad)
+            assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        }
+        std.sys.Env.Test.set_bytes("OPENMSP_TEST_QUALIFICATION",b"\xff")?
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_QUALIFICATION","1")
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","reopen")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_RECOVERY","")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.unset("OPENMSP_TEST_RECOVERY")
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","1")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_MEASURE","true")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.unset("OPENMSP_TEST_MEASURE")
+        std.sys.Env.Test.set("OPENMSP_TEST_QUALIFICATION","")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.unset("OPENMSP_TEST_QUALIFICATION")
+        std.sys.Env.Test.unset("OPENMSP_TEST_SOCKET")
+        std.sys.Env.Test.unset("OPENMSP_TEST_USER")
+        std.sys.Env.Test.set("OPENMSP_TEST_QUALIFICATION","1")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/fixture")
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","openmsp")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_USER","agent")
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","relative/path")
+        assert (try qualification_control_profile()) is .Err(e) && e.status == 400
+        std.sys.Env.Test.set("OPENMSP_TEST_SOCKET","/private/fixture")
+        assert qualification_control_profile()? is .Some(p) && !p.reopen && !p.measure
+    }
+    for op in [Operation.GetAlarm,.ListAlarms,.AcknowledgeAlarm,.ClaimDelivery,.CompleteDelivery] {
+        assert record_entry_read_only(op) == (op is .GetAlarm | .ListAlarms)
+    }
+}
+
+@target(os: "linux")
+test "fresh alarm commands check qualification before selecting a pre-existing scope" {
+    provide { std.sys.Host } {
+        if qualification_control_profile()? is .Some(profile) {
+            if !openmsp.postgres.preflight_account(std.os.host_arch_raw(),std.os.current_euid()) {
+                fail invalid("Use an unprivileged Linux x86-64 account for alarm qualification.")
+            }
+            provide { std.sim.SimClockStore,std.sim.SimClock,openmsp.postgres.Pg } {
+                std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+                let config = profile.config.clone()
+                let secret = STORE_TEST_KEY
+                let provider_scope = record_scope(secret,"_provider")
+                let preflight = try openmsp.postgres.control_preflight(config)
+                let before_records = try openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.records")
+                let before_members = try openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.members")
+                let before_snapshot = try openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.source_snapshot")
+                let preflight_ok = match preflight {
+                    .Ok(value) => value
+                    .Err(_) => false
+                }
+                let precondition = preflight_ok &&
+                    (before_records is .Ok(r) && r == 0u64) &&
+                    (before_members is .Ok(m) && m == 0u64) &&
+                    (before_snapshot is .Ok(s) && s == 0u64)
+                if !(openmsp.postgres.control_entry_gate(precondition) is .Alter) {
+                    fail conflict("Qualification requires an empty fresh runner target.")
+                }
+                let direct = qualification_direct_matches(config,secret)
+
+                let set_tenant = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp SET openmsp.tenant = '$provider_scope'")
+                let tenant_refused = if set_tenant.is_ok() {
+                    let count = qualification_role_setting_count(config)
+                    openmsp.postgres.control_role_setting_applied(count) &&
+                        qualification_connect_refused_matches(config) &&
+                        qualification_negative_matches(config,secret)
+                } else { false }
+                let reset_tenant = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp RESET openmsp.tenant")
+                let tenant_reset = reset_tenant.is_ok() && qualification_reset_confirmed(config)
+                let tenant_checked = set_tenant.is_ok() && tenant_refused
+                if !(openmsp.postgres.control_advance_gate(tenant_checked,tenant_reset) is .Alter) {
+                    fail conflict("Qualification tenant scope reset or checks were not confirmed.")
+                }
+
+                let set_directory = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp SET openmsp.directory = '$provider_scope'")
+                let directory_refused = if set_directory.is_ok() {
+                    let count = qualification_role_setting_count(config)
+                    openmsp.postgres.control_role_setting_applied(count) &&
+                        qualification_connect_refused_matches(config) &&
+                        qualification_negative_matches(config,secret)
+                } else { false }
+                let reset_directory = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp RESET openmsp.directory")
+                let directory_reset = reset_directory.is_ok() && qualification_reset_confirmed(config)
+                let directory_checked = set_directory.is_ok() && directory_refused
+                if !(openmsp.postgres.control_advance_gate(directory_checked,directory_reset) is .Alter) {
+                    fail conflict("Qualification directory scope reset or checks were not confirmed.")
+                }
+
+                let set_empty_tenant = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp SET openmsp.tenant = ''")
+                let empty_tenant_fresh = if set_empty_tenant.is_ok() {
+                    let count = qualification_role_setting_count(config)
+                    openmsp.postgres.control_role_setting_applied(count) &&
+                        qualification_negative_matches(config,secret) &&
+                        qualification_empty_check_refused_matches(config) &&
+                        qualification_empty_transaction_matches(config,openmsp.postgres.ControlScopeShape.EmptyTenant) &&
+                        qualification_internal_matches(config,secret)
+                } else { false }
+                let reset_empty_tenant = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp RESET openmsp.tenant")
+                let empty_tenant_reset = reset_empty_tenant.is_ok() && qualification_reset_confirmed(config)
+                let empty_tenant_checked = set_empty_tenant.is_ok() && empty_tenant_fresh
+                if !(openmsp.postgres.control_advance_gate(empty_tenant_checked,empty_tenant_reset) is .Alter) {
+                    fail conflict("Qualification empty tenant placeholder reset or checks were not confirmed.")
+                }
+
+                let set_empty_directory = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp SET openmsp.directory = ''")
+                let empty_directory_fresh = if set_empty_directory.is_ok() {
+                    let count = qualification_role_setting_count(config)
+                    openmsp.postgres.control_role_setting_applied(count) &&
+                        qualification_negative_matches(config,secret) &&
+                        qualification_empty_check_refused_matches(config) &&
+                        qualification_empty_transaction_matches(config,openmsp.postgres.ControlScopeShape.EmptyDirectory) &&
+                        qualification_internal_matches(config,secret)
+                } else { false }
+                let reset_empty_directory = try openmsp.postgres.control_sql(config,"ALTER ROLE openmsp RESET openmsp.directory")
+                let empty_directory_reset = reset_empty_directory.is_ok() && qualification_reset_confirmed(config)
+                let empty_directory_checked = set_empty_directory.is_ok() && empty_directory_fresh
+                if !(openmsp.postgres.control_advance_gate(empty_directory_checked,empty_directory_reset) is .Alter) {
+                    fail conflict("Qualification empty directory placeholder reset or checks were not confirmed.")
+                }
+
+                let supported_run = qualification_supported_matches(config,secret)
+                let supported = direct && supported_run
+                let after_records = try openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.records")
+                let after_members = try openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.members")
+                let after_snapshot = try openmsp.postgres.control_count(config,"SELECT count(*)::text FROM work.source_snapshot")
+                let post_empty = (after_records is .Ok(r) && r == 0u64) &&
+                    (after_members is .Ok(m) && m == 0u64) &&
+                    (after_snapshot is .Ok(s) && s == 0u64)
+                let resets = tenant_reset && directory_reset && empty_tenant_reset && empty_directory_reset
+                let checked_tenant = tenant_checked && empty_tenant_checked
+                let checked_directory = directory_checked && empty_directory_checked
+                if !(openmsp.postgres.control_final_gate(precondition,checked_tenant,checked_directory,
+                    resets,post_empty,supported) is .Verified) {
+                    fail conflict("Qualification entry checks were not fully confirmed.")
+                }
+                assert output("PostgreSQL alarm entry qualification verified.") == 0
+            }
+        }
+    }
+}
