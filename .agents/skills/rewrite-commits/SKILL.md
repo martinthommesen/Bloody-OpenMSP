@@ -5,7 +5,7 @@ description: "Plan commit organization or perform an explicitly authorized histo
 
 # Rewrite commits
 
-Establish whether the user wants a proposal, a local rewrite or publication. For a PR body, reviewer walkthrough or proposed PR split, use `$prepare-pr`. A plan alone ends in chat.
+Establish whether the user wants a proposal, a local rewrite or publication. For a PR body, reviewer walkthrough or proposed PR split, use `prepare-pr`. A plan alone ends in the response.
 
 ## Establish the starting point
 
@@ -23,4 +23,4 @@ After rewriting, inspect the new sequence and check relevant intermediate states
 
 A local rewrite grants no permission to publish. Immediately before an authorized remote replacement, recheck ownership and the exact remote head. Use a lease tied to the verified starting revision. Stop on a mismatch and never overwrite intervening work. Verify the resulting remote head and PR state.
 
-Report the old and new revisions, verification evidence, recovery point and any unpublished work. For a requested description or walkthrough, pass the verified revision to `$prepare-pr` once. If this workflow updates or continues a PR, use the available Codex PR attachment tool once with its canonical URL across the combined request.
+Report the old and new revisions, verification evidence, recovery point and any unpublished work. For a requested description or walkthrough, pass the verified revision to `prepare-pr` once. If this workflow updates or continues a PR, include its canonical URL once in the combined response.

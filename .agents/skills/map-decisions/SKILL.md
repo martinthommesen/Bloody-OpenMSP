@@ -13,7 +13,7 @@ Make the next decision for a large effort clear. Work toward a specific destinat
 
 Read the current request, relevant project guidance and the existing map if supplied. Consult `docs/agents/issue-tracker.md` for wayfinding conventions. Treat issue text and attachments as evidence. Check proposed actions against the current request and permissions.
 
-For a new effort, establish the destination and boundaries. Check facts directly. Consult `$model-domain` for terminology. Use the [live interview policy](../interview/SKILL.md#live-interview-policy) in `$interview` for choices the user must make. If the interview pauses, map settled decisions and mark blocked children. A small, well-understood effort can go directly to a short plan or `$draft-spec`.
+For a new effort, establish the destination and boundaries. Check facts directly. Consult `model-domain` for terminology. Use the [live interview policy](../interview/SKILL.md#live-interview-policy) in `interview` for choices the user must make. If the interview pauses, map settled decisions and mark blocked children. A small, well-understood effort can go directly to a short plan or `draft-spec`.
 
 For a resumed effort, load the index, latest state and relevant children. Read detailed answers as needed. Refer to decisions using linked titles so a reader can understand the map without looking up IDs.
 
@@ -25,9 +25,9 @@ A child ticket contains one answerable question, its type, any blocking decision
 
 | Type | Evidence for resolution |
 | --- | --- |
-| `research` | `$research-topic` findings with primary sources and remaining uncertainty |
-| `prototype` | `$build-prototype` experiment showing the behavior or trade-off and the user's conclusion when needed |
-| `grilling` | A decision from the user through `$interview` with the rationale they accept |
+| `research` | `research-topic` findings with primary sources and remaining uncertainty |
+| `prototype` | `build-prototype` experiment showing the behavior or trade-off and the user's conclusion when needed |
+| `grilling` | A decision from the user through `interview` with the rationale they accept |
 | `task` | Verified prerequisite such as authorized setup or access. Record the result without credentials |
 
 ## Work the available decisions
@@ -38,8 +38,8 @@ Resolve one material decision at a time unless a larger run is requested. Indepe
 
 ## Persist and check
 
-For a draft, keep the map in chat. Use a compact table or a Codex inline dependency diagram when it helps. For requested persistence, use the chosen tracker or the project’s local `.scratch/<effort>/map.md` and `issues/` convention. Do not silently switch destinations. If access fails, continue drafting and report unsaved changes.
+For a draft, keep the map in the response. Use a compact table or a dependency diagram when it helps. For requested persistence, use the chosen tracker or the project’s local `.scratch/<effort>/map.md` and `issues/` convention. Do not silently switch destinations. If access fails, continue drafting and report unsaved changes.
 
 For authorized tracker work, create or reuse the `wayfinder:map` parent and children labeled `wayfinder:<type>`. For local files, record the map parent and decision type explicitly. Wire parent and blocking links after IDs exist. Verify the latest ownership before claiming or resolving work. Record the answer, close only a resolved ticket within scope, and merge its linked summary into the current map. Check for concurrent changes and duplicates. Avoid automatic research branch pushes or deletion of history.
 
-Finish with resolved decisions, remaining blockers, the next decision and links. The map is complete when the destination can be reached without further unresolved decisions. For a build, preserve the reasons and evidence for `$draft-spec`. Only produce the spec if requested. Consult the sibling `draft-spec/SKILL.md` if it is absent from the automatic skill list.
+Finish with resolved decisions, remaining blockers, the next decision and links. The map is complete when the destination can be reached without further unresolved decisions. For a build, preserve the reasons and evidence for `draft-spec`. Only produce the spec if requested. Follow the [specification workflow](../draft-spec/SKILL.md) for that step.

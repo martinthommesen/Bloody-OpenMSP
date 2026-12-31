@@ -5,7 +5,7 @@ description: "Draft questions for another person to answer later or in a meeting
 
 # Draft a questionnaire
 
-Work out who will answer, what they know and which facts or decisions the user needs back. Reuse known context. Clarify only missing delivery information through the native question tool. For a live discussion with the user follow `$interview`. Keep the recipient's questions in the document.
+Work out who will answer, what they know and which facts or decisions the user needs back. Reuse known context. Clarify only missing delivery information. For a live discussion with the user follow `interview`. Keep the recipient's questions in the document.
 
 Write for the recipient's role, expertise and relationship to the user. Separate the user-facing interview from the questions intended for the document. Keep private speculation, internal notes and unrelated background out of the document.
 
@@ -16,4 +16,4 @@ Write for the recipient's role, expertise and relationship to the user. Separate
 - Put the most consequential question first. Group by theme, use one idea per question and leave an answer space. Add a short reason only when it would improve the answer. Close with space for omitted constraints.
 - For example, ask for the expected peak requests per second at launch. If needed, separately ask how long that peak could last. Explain that the estimates inform provisioning.
 
-Check every requested decision against the questions. Remove duplicates, leading language and information already established. For a requested document, use the selected destination or follow the project's naming convention. If neither exists, create `questionnaire-<topic>.md` in the project. Avoid overwriting unrelated files. For a draft in chat, return copyable Markdown. Verify the saved file if applicable and link it. Send only when separately authorized.
+Check every requested decision against the questions. Remove duplicates, leading language and information already established. For a requested document, use the selected destination or follow the project's naming convention. If neither exists, create `questionnaire-<topic>.md` in the project. Avoid overwriting unrelated files. For a draft in the response, return copyable Markdown. Verify the saved file if applicable and link it. Send only when separately authorized.

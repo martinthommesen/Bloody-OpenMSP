@@ -1,6 +1,6 @@
 # Decisions about rejected enhancements
 
-Check the project's `.out-of-scope/` records for the underlying concept. A request for a night theme may relate to a previous dark-mode decision. Compare the actual use cases and ask for a maintainer decision through the native question tool when the distinction matters. A new accessibility requirement may justify revisiting an older decision.
+Check the project's `.out-of-scope/` records for the underlying concept. A request for a night theme may relate to a previous dark-mode decision. Compare the actual use cases and ask for a maintainer decision when the distinction matters. A new accessibility requirement may justify revisiting an older decision.
 
 Use these records for an explicit, durable rejection of an enhancement, including a rejected enhancement PR. Exclude bugs, duplicates, already implemented features, temporary deferrals and unresolved ideas.
 

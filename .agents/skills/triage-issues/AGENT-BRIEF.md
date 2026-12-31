@@ -1,6 +1,6 @@
 # Agent briefs
 
-An agent brief gives the next implementer a verifiable contract. Draft in chat by default. Attach it to the intended issue or change only when posting is authorized. Follow the attribution convention in [Triage](SKILL.md).
+An agent brief gives the next implementer a verifiable contract. Draft in the response by default. Attach it to the intended issue or change only when posting is authorized. Follow the attribution convention in [Triage](SKILL.md).
 
 ## What to include
 

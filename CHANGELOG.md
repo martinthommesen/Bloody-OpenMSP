@@ -92,6 +92,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
+- **Project skills.** All 40 [workflows](.agents/skills/find-skill/WORKFLOWS.md) can be followed from Markdown without a specific assistant or interface. Use `write-project-instructions` to revise project guidance.
+
 - **Record decoding.** Check duplicate JSON members while inserting fields, avoiding a separate traversal of the whole document. (2026-12-31: [#617](https://github.com/martinthommesen/Bloody-OpenMSP/pull/617))
 - **Alarms.** Selection and acknowledgement now use shared rules so readers agree on the affected alarm and responder. (2026-12-30: [#526](https://github.com/martinthommesen/Bloody-OpenMSP/pull/526))
 - **Contributor checks.** Workspace model setup runs in isolation. Contributor guidance requires inspection and isolation before running external changes or guide examples. (2026-12-30: [#527](https://github.com/martinthommesen/Bloody-OpenMSP/pull/527), [#535](https://github.com/martinthommesen/Bloody-OpenMSP/pull/535))

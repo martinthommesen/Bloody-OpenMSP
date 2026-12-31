@@ -11,14 +11,14 @@ Review the accessible conversation and relevant tool results for user correction
 
 ## Decide what belongs in a skill
 
-Read the actual skill that ran or should have applied, its referenced guidance and its nearest alternatives. Connect each durable lesson to a concrete future decision. Drop one-off facts, changing versions and advice already covered. Distinguish a bad trigger from a missing instruction or a check that was simply skipped. Prefer one responsible skill. Route repeatable mechanical failures to a proposed test or check. When `$review-session` has already identified the incident, reuse its evidence and limit this step to the skill change.
+Read the actual skill that ran or should have applied, its referenced guidance and its nearest alternatives. Connect each durable lesson to a concrete future decision. Drop one-off facts, changing versions and advice already covered. Distinguish a bad trigger from a missing instruction or a check that was simply skipped. Prefer one responsible skill. Route repeatable mechanical failures to a proposed test or check. When `review-session` has already identified the incident, reuse its evidence and limit this step to the skill change.
 
-Show the accepted proposals in chat with the incident, intended behavior, exact destination and how to check it. Briefly explain material rejections and list any separate engineering work. A valid result can include no changes.
+Show the accepted proposals in the response with the incident, intended behavior, exact destination and how to check it. Briefly explain material rejections and list any separate engineering work. A valid result can include no changes.
 
 ## Apply agreed changes
 
-Honor approval already given for a specific change. When approval is needed, use the native question tool and wait for the actual decision before editing. Without it, leave proposals in chat. Keep unrelated work moving. A request to reflect alone authorizes analysis.
+Honor approval already given for a specific change. When approval is needed, ask the user and wait for the actual decision before editing. Without it, leave proposals in the response. Keep unrelated work moving. A request to reflect alone authorizes analysis.
 
-For approved edits, follow `$write-codex-instructions`. Resolve project-local `.agents/skills` links to the editable source and check ownership. Never edit managed plugin caches, bundled system skills or a global installation by default. If the source is managed, propose a project-local copy at a distinct, agreed destination. Check for name conflicts before creating one. Avoid duplicate registrations.
+For approved edits, follow `write-project-instructions`. Resolve project-local `.agents/skills` links to the editable source and check ownership. Never edit managed plugin caches, bundled system skills or a global installation by default. If the source is managed, propose a project-local copy at a distinct, agreed destination. Check for name conflicts before creating one. Avoid duplicate registrations.
 
 Preserve existing metadata and invocation policy unless the approved lesson concerns them. Validate changed skills, references and behavior with a representative prompt and a nearby request that should go elsewhere. Report changes, evidence and any untested behavior. Leave publishing, personal memory and settings untouched.

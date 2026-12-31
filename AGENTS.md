@@ -18,23 +18,25 @@ Use only quantum-resistant encryption. Require authenticated AES-256 for stored 
 
 ## Agent skills
 
-Every agent, including a reviewer, must follow the applicable project workflows. After the Blood prerequisite, choose by the requested outcome. Read `.agents/skills/<name>/SKILL.md` before that work, including when the host does not list local skills. Use the [workflow index](.agents/skills/find-skill/WORKFLOWS.md) to resolve overlaps. Carry decisions, baselines and evidence across phases. Skills do not expand the user's authorization.
+Every agent, including a reviewer, must follow the applicable project workflows. After the Blood prerequisite, choose by the requested outcome. Use the [workflow index](.agents/skills/find-skill/WORKFLOWS.md) to resolve overlaps. Leave workflows marked manual unopened until the user explicitly selects them.
+
+Each name below refers to `.agents/skills/<name>/SKILL.md`. Read that file directly before the work. No installation, command prefix or automatic discovery is required. Use available, authorized tools for the operations described. Plain text works for questions, diagrams and suggested replies unless the user requires another format. If no reply is possible, report the pending decision and continue independent work. Carry decisions, baselines and evidence across phases. Skills do not expand the user's authorization.
 
 | When | Use |
 | --- | --- |
-| Choosing a workflow or configuring this collection | `$find-skill` for routing advice, `$configure-project-skills` for project conventions |
-| Defining the problem | `$reframe-problem` for terminology, `$research-topic` for primary evidence, `$model-domain` for a glossary or decision record |
-| A discussion is requested | `$interview` for open choices, `$grill-me` to challenge an answer, `$draft-questionnaire` for asynchronous questions |
-| Planning a feature | `$map-decisions` for unresolved dependencies, `$draft-spec` for acceptance criteria, `$draft-tickets` for verifiable slices, `$triage-issues` for intake |
-| Comparing designs | `$build-prototype` for an experiment, `$design-module` for an interface, `$review-architecture` for structural alternatives |
-| Implementing | `$implement-spec` for end-to-end delivery, `$implement-change` for each bounded change, `$develop-test-first` for behavior and regressions |
-| Investigating | `$verify-claim` to measure a result, `$diagnose-bug` to isolate a cause or fix it |
-| Refactoring | `$reduce-coupling` for dependencies, `$simplify-code` for implementation, `$audit-code-comments` for comments and suppressions, `$prune-tests` for test quality |
-| Reviewing and delivering | `$review-code` for every diff and review, `$prepare-pr` for every PR. Use `$rewrite-commits` for history planning or an explicitly requested rewrite |
-| Documentation and onboarding | `$improve-library-docs` for API documentation, `$edit-prose` for drafts, `$guide-setup` for manual setup, `$teach-topic` for lessons, `$explain-again` for a simpler explanation |
-| Continuity | `$prepare-handoff` for the next contributor, `$manage-admin-tasks` for index or coordination work, `$review-session` for retrospectives |
-| Improving instructions | `$refine-prompt` for one prompt, `$write-codex-instructions` for durable instructions |
-| Only on explicit selection | `$audit-instructions` for rule audits, `$refine-skills` for lessons from a session, `$recap-recent-work` for reconstructing recent work |
+| Choosing a workflow or configuring this collection | `find-skill` for routing advice, `configure-project-skills` for project conventions |
+| Defining the problem | `reframe-problem` for terminology, `research-topic` for primary evidence, `model-domain` for a glossary or decision record |
+| A discussion is requested | `interview` for open choices, `grill-me` to challenge an answer, `draft-questionnaire` for asynchronous questions |
+| Planning a feature | `map-decisions` for unresolved dependencies, `draft-spec` for acceptance criteria, `draft-tickets` for verifiable slices, `triage-issues` for intake |
+| Comparing designs | `build-prototype` for an experiment, `design-module` for an interface, `review-architecture` for structural alternatives |
+| Implementing | `implement-spec` for end-to-end delivery, `implement-change` for each bounded change, `develop-test-first` for behavior and regressions |
+| Investigating | `verify-claim` to measure a result, `diagnose-bug` to isolate a cause or fix it |
+| Refactoring | `reduce-coupling` for dependencies, `simplify-code` for implementation, `audit-code-comments` for comments and suppressions, `prune-tests` for test quality |
+| Reviewing and delivering | `review-code` for every diff and review, `prepare-pr` for every PR. Use `rewrite-commits` for history planning or an explicitly requested rewrite |
+| Documentation and onboarding | `improve-library-docs` for API documentation, `edit-prose` for drafts, `guide-setup` for manual setup, `teach-topic` for lessons, `explain-again` for a simpler explanation |
+| Continuity | `prepare-handoff` for the next contributor, `manage-admin-tasks` for index or coordination work, `review-session` for retrospectives |
+| Improving instructions | `refine-prompt` for one prompt, `write-project-instructions` for durable instructions |
+| Only on explicit selection | `audit-instructions` for rule audits, `refine-skills` for lessons from a session, `recap-recent-work` for reconstructing recent work |
 
 Use GitHub Issues for this project. Consult the [domain vocabulary](docs/agents/domain.md) for terminology, [tracker conventions](docs/agents/issue-tracker.md) for GitHub work and [label mapping](docs/agents/triage-labels.md) during triage. Resolve routine choices from project evidence. A missing integration blocks only the affected operation.
 
@@ -88,4 +90,4 @@ For every PR to `main`, [update the changelog](CONTRIBUTING.md#update-the-change
 
 A focused test can leave uncalled code unchecked. Inspect the counts for refused or skipped tests. Report commands, environment, observed results and untested boundaries. Use disposable stores and synthetic principals. For behavior changes, reproduce the failure on the base and demonstrate it passing on the proposed revision.
 
-Use a dedicated, descriptive worktree and branch such as `feat/on-call-rotation`. Use semantic commits and PR titles such as `fix(paging): stop escalation when the incident closes`. Target `main`. Follow the [PR skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md) with a small diagram, before-and-after evidence, reversibility and blast radius. Address the initial review, verify fixes and merge when authorized and ready. Do not request a repeat Codex review.
+Use a dedicated, descriptive worktree and branch such as `feat/on-call-rotation`. Use semantic commits and PR titles such as `fix(paging): stop escalation when the incident closes`. Target `main`. Follow the [PR skill](https://github.com/mattpocock/skills/blob/main/skills/engineering/pr/SKILL.md) with a small diagram, before-and-after evidence, reversibility and blast radius. Address the initial review, verify fixes and merge when authorized and ready. Do not request a repeat automated review.

@@ -15,7 +15,7 @@ Record the source and scope of each rule, where it is enforced and what would go
 
 - **Redundant.** Verify that a canonical rule, script or check covers the same cases and is actually applied in this context. Preserve discoverability, trigger conditions and exceptions. Remove proven duplicates only within an editing request.
 - **Enforceable.** Prefer a type, API constraint, lint or test with a useful failure message. If implementing a check is authorized, prove it rejects a real violation and accepts valid use. Verify the project runs it on the intended path before removing the rule it replaces.
-- **Judgment or policy.** Retain concise rationale, operational knowledge, authorization boundaries and safety requirements while they matter. Keep task-specific guidance close to the task. Use `$write-codex-instructions` for a requested rewrite of the remaining guidance.
+- **Judgment or policy.** Retain concise rationale, operational knowledge, authorization boundaries and safety requirements while they matter. Keep task-specific guidance close to the task. Use `write-project-instructions` for a requested rewrite of the remaining guidance.
 
 If a check is outside scope or cannot be verified, keep its rule and propose the missing work. Never infer that a rule is dispensable just because it was absent from one run.
 
@@ -25,4 +25,4 @@ For substantial uncertainty, use a controlled comparison when in scope and suppo
 
 Use repeated independent trials per condition, for example three. Inspect available run records for which sources were read and any leakage between conditions. Grade anonymized outputs in varied order against the rubric and probes. Report per-condition scores, spread, failures, unread guidance and limits to blinding. When isolation or grading is unavailable, complete the static audit and label the comparison unrun. An inconclusive trial is no basis for deletion.
 
-Apply an agreed pruning rule only within the authorized scope. Preserve unique protections and user-required workflows. Verify the resulting instructions, references, discovery and checks. Report evidence, retained exceptions and remaining proposals in chat.
+Apply an agreed pruning rule only within the authorized scope. Preserve unique protections and user-required workflows. Verify the resulting instructions, references, discovery and checks. Report evidence, retained exceptions and remaining proposals in the response.

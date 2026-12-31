@@ -5,15 +5,15 @@ description: "Teach a concept through explanation, practice and feedback."
 
 # Teach a topic
 
-Identify the concrete outcome the learner wants and what they can already do. Use the topic, available work and earlier answers. If the goal is clear, teach immediately. For a consequential missing choice, use the native Codex question tool. Never require a new workspace just to explain something.
+Identify the concrete outcome the learner wants and what they can already do. Use the topic, available work and earlier answers. If the goal is clear, teach immediately. For a consequential missing choice, ask the learner. Never require a new workspace just to explain something.
 
 ## Build the next lesson
 
 Choose one useful skill just beyond demonstrated ability. Give a worked example in the learner's terms. Explain the minimum concepts needed to try it, then let the learner apply them to a slightly different example.
 
-Use the current `$visualize` skill for a concept that benefits from direct manipulation, an interactive diagram or a simulation in chat. Follow its native delivery contract. Prefer ordinary text or code for simple explanations. Do not open an external browser or save lesson files for an in-chat request.
+If supported, use an interactive diagram or simulation when the learner benefits from direct manipulation. Prefer ordinary text or code for simple explanations. Do not open an external browser or save lesson files for an in-chat request.
 
-For live practice, use the native question tool for answers and predictions. Let the learner try an inline simulation before asking about observations. For a requested interview, follow `$interview`.
+For live practice, ask the learner for answers and predictions. When using a simulation, let the learner try it before asking about observations. For a requested interview, follow `interview`.
 
 If interaction is unavailable and the format is flexible, provide a self-check exercise. When the learner explicitly requested an interactive lesson or simulation, finish the independent teaching material, identify the missing interaction and ask for agreement before changing the format. Keep that part open until it can be delivered or the learner accepts an alternative.
 

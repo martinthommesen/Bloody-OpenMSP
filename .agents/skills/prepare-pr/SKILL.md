@@ -5,7 +5,7 @@ description: "Prepare a semantic PR description, reviewer walkthrough or split u
 
 # Prepare an OpenMSP PR
 
-Check the actual target repository, `main` revision, branch, merge base and published head. Review the entire comparison including new files, linked requirements and initial review if one exists. Preserve concurrent edits. Use `$review-code` for findings and `$rewrite-commits` only for commit planning or an authorized history change.
+Check the actual target repository, `main` revision, branch, merge base and published head. Review the entire comparison including new files, linked requirements and initial review if one exists. Preserve concurrent edits. Use `review-code` for findings and `rewrite-commits` only for commit planning or an authorized history change.
 
 ## Write for the reviewer
 
@@ -19,6 +19,6 @@ For a walkthrough, group the diff by behavior and point to the public entry, dec
 
 ## Deliver within scope
 
-Before authorized publication verify the head, latest base and effective diff again. Update the evidence when any changes affect it. Reconcile uncertain writes before retrying. Read back the resulting PR and attach its canonical URL once when a Codex task attachment tool is available.
+Before authorized publication verify the head, latest base and effective diff again. Update the evidence when any changes affect it. Reconcile uncertain writes before retrying. Read back the resulting PR and include its canonical URL once in the response.
 
-For authorized merges, wait for both initial reviews, address findings and verify the corrections. Resolve covered threads and merge the verified head into `main` when ready. Do not request a repeat Codex review. Confirm the merged revision. Report any issue left unresolved.
+For authorized merges, wait for both initial reviews, address findings and verify the corrections. Resolve covered threads and merge the verified head into `main` when ready. Do not request a repeat automated review. Confirm the merged revision. Report any issue left unresolved.

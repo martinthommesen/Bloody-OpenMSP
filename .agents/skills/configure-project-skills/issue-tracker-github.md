@@ -4,7 +4,7 @@ Record the target owner and repository here. Prefer the connected GitHub tools. 
 
 ## Issues and dependencies
 
-- Resolve the project and item type before acting. An issue and PR share a number space. Read the body, labels, comments, state and relevant links. For a PR, include the diff and reviews. Use `$prepare-pr` for a requested description or reviewer walkthrough.
+- Resolve the project and item type before acting. An issue and PR share a number space. Read the body, labels, comments, state and relevant links. For a PR, include the diff and reviews. Use `prepare-pr` for a requested description or reviewer walkthrough.
 - For authorized creation, check for an existing issue first. Create prerequisites before dependants. Use native sub-issues and blocking relationships where supported. When an API requires a database ID, resolve it from the actual issue. Verify relationship direction by reading the result.
 - Where relationships are unavailable, use `Part of #42` and `Blocked by: #12, #18` in the child body with actual numbers. Check blocker outcomes, including issues closed without implementation.
 - Preserve unrelated labels. For authorized comments or status changes, check current state first. Verify the comment separately from closure. Reconcile ambiguous results before retrying. Return issue or PR links.

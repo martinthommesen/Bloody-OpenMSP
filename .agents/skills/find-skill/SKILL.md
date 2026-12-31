@@ -5,9 +5,9 @@ description: "Recommend a project workflow for a requested outcome."
 
 # Find a skill
 
-Identify the user's intended result, what already exists and any permissions or constraints. Use the [workflow index](WORKFLOWS.md) to choose a lead workflow and check eligibility before opening a candidate. Use the native question tool only if the evidence leaves a material choice unresolved.
+Identify the user's intended result, what already exists and any permissions or constraints. Use the [workflow index](WORKFLOWS.md) to choose a lead workflow and check eligibility before opening a candidate. Ask the user only if the evidence leaves a material choice unresolved.
 
-Recommend the smallest useful next step in chat with a ready-to-use prompt naming the skill and the user's goal. Mention a later step only when it matters now. Advice alone starts no work. If execution is also requested, continue within the authorized scope. Selection determines which guidance to use. The user's request determines what may be changed or shared.
+Recommend the smallest useful next step in the response with a ready-to-use prompt naming the skill and the user's goal. Mention a later step only when it matters now. Advice alone starts no work. If execution is also requested, continue within the authorized scope. Selection determines which guidance to use. The user's request determines what may be changed or shared.
 
 ## Combine without duplicating work
 

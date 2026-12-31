@@ -7,7 +7,7 @@ description: "Measure behavior, performance or reliability against a concrete cl
 
 For state claims distinguish an exhaustive proof of a finite model, sampled scenarios and a run against a real adapter. Record the Blood revision and relevant action or input bounds.
 
-Identify the requested measurement, input and environment. When testing a claim, state the expected result and what would disprove it. Preserve the user's criterion. If a vague term like “faster” needs a consequential choice of workload or target, check the available acceptance criteria, then use the native question tool if needed. Avoid inventing a passing threshold.
+Identify the requested measurement, input and environment. When testing a claim, state the expected result and what would disprove it. Preserve the user's criterion. If a vague term like “faster” needs a consequential choice of workload or target, check the available acceptance criteria, then ask the user if needed. Avoid inventing a passing threshold.
 
 ## Measure the right thing
 
@@ -15,9 +15,9 @@ Identify the requested measurement, input and environment. When testing a claim,
 - For an absolute claim, exercise the stated condition against its explicit expected result. Use a control or counterexample where useful. A current result alone cannot establish that a change caused an improvement.
 - Pick the smallest check that observes the claim directly. A passing unit test cannot settle a rendering claim. Use the available app or browser inspection tools for UI, terminal output for CLI behavior or matched responses for an API. Use authorized test data and avoid live side effects. Keep the project unchanged.
 
-Check that the intended path actually ran. Investigate mismatches, control for confounds and try equivalent measurements if blocked. Do not substitute a weaker claim. For a separate request to explain or repair a failure, pass the reproduction to `$diagnose-bug` and retain the original measurement for the recheck.
+Check that the intended path actually ran. Investigate mismatches, control for confounds and try equivalent measurements if blocked. Do not substitute a weaker claim. For a separate request to explain or repair a failure, pass the reproduction to `diagnose-bug` and retain the original measurement for the recheck.
 
-## Report in chat
+## Report in the response
 
 Report observed values with units, a repeatable command or path and the key limitation. For a failure rate, include the failure count and total attempts. For a comparison, include the baseline and delta. Give an expectation and verdict only when testing a claim.
 

@@ -1,6 +1,6 @@
-# Inline architecture review in Codex Desktop
+# Inline architecture review
 
-Present the review in the Codex Desktop conversation. Use the installed `$visualize` skill for the inline surface and follow its current delivery contract. Keep generated fragments private to the conversation. Do not launch a browser, generate a standalone HTML report, expose a temporary path or write into the reviewed project.
+Present the review in the response. Text diagrams and copyable replies work without interactive controls. Use an interactive view when available and useful. Do not launch a browser, generate a standalone HTML report, expose a temporary path or write into the reviewed project.
 
 ## Make the decision visible
 
@@ -8,7 +8,7 @@ Identify the reviewed scope. Lead with the strongest candidate and why it matter
 
 Show a labeled **Before** and **After** for each candidate. Use the same caller, names and orientation across both. For example, show two callers applying a retry rule, then both using one module that owns the rule. Draw the arrows that actually change. Use the project's domain terms and retain real identifiers.
 
-Use compact, theme-aware inline diagrams with text labels. Keep identifiers readable on narrow screens, wrap or stack comparisons and provide accessible descriptions. Keep diagrams and controls local with no external libraries, network requests or remote assets. Escape repository-derived text. Keep reasoning for the reader in the surrounding response in line with the active visualization contract.
+Use compact diagrams with text labels. Keep identifiers readable on narrow screens, wrap or stack comparisons and provide accessible descriptions. Keep diagrams and controls local with no external libraries, network requests or remote assets. Escape repository-derived text.
 
 ## Offer follow-up actions
 
@@ -18,19 +18,17 @@ When the inline surface supports a confirmed follow-up, use native buttons that 
 
 For example, adapt these two prompts to the actual reviewed set.
 
-- **Explore C1** — “Use $review-architecture to explore C1, centralizing the retry policy in checkout. Start the guided interview.”
-- **Implement all candidates autonomously** — “Use $review-architecture to implement all candidates from the checkout review autonomously. C1 centralizes retry policy in checkout. C2 unifies refund error mapping. Verify each change and report results.”
+- **Explore C1** — “Use the review-architecture workflow to explore C1, centralizing the retry policy in checkout. Start the guided interview.”
+- **Implement all candidates autonomously** — “Use the review-architecture workflow to implement all candidates from the checkout review autonomously. C1 centralizes retry policy in checkout. C2 unifies refund error mapping. Verify each change and report results.”
 
-Use the host confirmation flow. Only a received user instruction starts the next phase. A cancelled or failed send leaves the review unchanged. If the host cannot send a follow-up, display the corresponding short reply text in place of a dead control. No interview questions belong inside a visual. Deliver the review before asking questions about it.
+Require confirmation before sending a suggested reply. Only a received user instruction starts the next phase. A cancelled or failed send leaves the review unchanged. If the host cannot send a follow-up, display the corresponding short reply text in place of a dead control. No interview questions belong inside a visual. Deliver the review before asking questions about it.
 
 ### Prepare actions in Blood
 
-Use [the Blood action builder](actions.blood) from `.agents/skills` with `blood run -- review TITLE CANDIDATES_JSON`. Supply a JSON array of unique `id` and single-line `outcome` pairs in review order. Inspect every generated title and prompt. Render them as escaped text in native controls. Disable duplicate submissions while a request is pending and show the proposed reply on failure. The builder never executes the actions.
+Use [the Blood action builder](actions.blood) from `.agents/skills` with `blood run -- review TITLE CANDIDATES_JSON`. Supply a JSON array of unique `id` and single-line `outcome` pairs in review order. Inspect every generated title and prompt. Show them as copyable text. If using controls, escape the text, disable duplicate submissions while a request is pending and show the proposed reply on failure. The builder never executes the actions.
 
 ## Check the result
 
 Verify every ID, path, claim and diagram edge against the code or the labeled proposal. Check that aggregate actions include every candidate once and that exploration identifies just one. Check layout and controls with local inspection when possible, without submitting a real follow-up. State any material verification limits.
 
-If the visualization skill or rendering surface is unavailable, explain the limitation and deliver the independent findings in chat with linked files. When the presentation is flexible, include labeled before/after text diagrams and short reply instructions for the same actions.
-
-When the user specifically requires an interactive visual, keep that part open. Use the native question tool to agree on an alternative before substituting another format. A text summary does not complete an explicitly interactive request. If the question tool is also unavailable, state what remains blocked. Continue any independently authorized implementation.
+When the user specifically requires an interactive visual, keep that part open. Agree with the user on an alternative before substituting another format. A text summary does not complete an explicitly interactive request. If the user cannot respond, state what remains blocked. Continue any independently authorized implementation.

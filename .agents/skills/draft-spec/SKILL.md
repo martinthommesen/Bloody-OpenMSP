@@ -5,7 +5,7 @@ description: "Turn agreed requirements into a specification with observable acce
 
 # Draft a specification
 
-Synthesize what has already been decided. Read the supplied material, relevant code, glossary and ADRs. For a decision map, follow the links that contain the actual decisions. Resolve factual gaps directly. Flag unresolved requirements and conflicts. If several choices depend on one another, suggest `$map-decisions` and state which choice blocks the spec. Keep known requirements in the draft.
+Synthesize what has already been decided. Read the supplied material, relevant code, glossary and ADRs. For a decision map, follow the links that contain the actual decisions. Resolve factual gaps directly. Flag unresolved requirements and conflicts. If several choices depend on one another, suggest `map-decisions` and state which choice blocks the spec. Keep known requirements in the draft.
 
 ## Draft for the people building and verifying the change
 
@@ -21,8 +21,8 @@ Reconcile the draft with the original request. Remove unsupported promises, unre
 
 ## Deliver
 
-Show the draft in chat unless a file or publication was requested. For an authorized tracker write, read project guidance such as `docs/agents/issue-tracker.md` and `triage-labels.md`. Prefer the relevant connected tracker. With a local tracker use the established path, typically `.scratch/<feature>/spec.md`. Check for an existing spec and preserve unrelated edits.
+Show the draft in the response unless a file or publication was requested. For an authorized tracker write, read project guidance such as `docs/agents/issue-tracker.md` and `triage-labels.md`. Prefer the relevant connected tracker. With a local tracker use the established path, typically `.scratch/<feature>/spec.md`. Check for an existing spec and preserve unrelated edits.
 
-Use the native question tool only for a material unresolved delivery choice. A missing tracker does not block drafting. Do not change the destination silently. Apply a configured readiness label only when authorized and the spec is actionable. Verify the saved body, destination, references and status. Return the link or path with remaining gaps.
+Ask the user only about a material unresolved delivery choice. A missing tracker does not block drafting. Do not change the destination silently. Apply a configured readiness label only when authorized and the spec is actionable. Verify the saved body, destination, references and status. Return the link or path with remaining gaps.
 
-When tickets are also requested, give `$draft-tickets` the settled requirements, acceptance criteria and verified parent link if available. If a required parent could not be saved, keep the ticket drafts in chat until they can be linked.
+When tickets are also requested, give `draft-tickets` the settled requirements, acceptance criteria and verified parent link if available. If a required parent could not be saved, keep the ticket drafts in the response until they can be linked.

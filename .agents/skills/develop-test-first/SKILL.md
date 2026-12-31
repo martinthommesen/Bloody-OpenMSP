@@ -7,7 +7,7 @@ description: "Drive a behavior change or regression through native Blood tests a
 
 Blood is mandatory. Pair a native behavior test with a finite state check tied to production. Run the full package gates in AGENTS.md after the targeted test. Record failures and replay inputs. Link the model from the [verification guide](../../../docs/verification.md#adding-a-state-check) with its invariant, bounds and limits.
 
-Identify the requested behavior and the interface where its success or failure is observable. When supporting an implementation or repair, follow its scope and reuse the verified baseline. Review existing test conventions, the project glossary and relevant ADRs. Honor agreed test points. Choose the most representative existing interface when the choice is clear. Use the Codex question tool only for a material unresolved decision. Consult `$design-module` when interface design itself is at issue.
+Identify the requested behavior and the interface where its success or failure is observable. When supporting an implementation or repair, follow its scope and reuse the verified baseline. Review existing test conventions, the project glossary and relevant ADRs. Honor agreed test points. Choose the most representative existing interface when the choice is clear. Ask the user only about a material unresolved decision. Consult `design-module` when interface design itself is at issue.
 
 Run relevant baseline checks. Distinguish existing failures from those introduced by the change. For test-only work, keep implementation changes out of scope and report observed failures.
 
