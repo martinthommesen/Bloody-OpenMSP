@@ -1,0 +1,350 @@
+namespace openmsp
+
+@derive(Copy)
+priv struct LinkSiteModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkSiteChange { Registration, Rename, Resume, ResumeRollbackRename }
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkSampleInput {
+    Before, SameSecond, After, MissingVersion, NullVersion, TextVersion, ZeroVersion, WrongVersion, MaxVersion
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LinkSiteCase {
+    priv change: LinkSiteChange = .Registration
+    priv sample: LinkSampleInput = .SameSecond
+    priv polled: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkSiteStep { Change(LinkSiteChange), Sample(LinkSampleInput), Poll, Restart }
+
+impl verify.Named<LinkSiteStep> for LinkSiteModel {
+    fn action_name(_m: Self,a: LinkSiteStep) -> str { std.text.show(a) }
+}
+
+priv fn link_refused_unstaged(t: Tx,op: Operation,q: Doc,status: u64) -> bool {
+    let before_data = std.json.encode(t.data)
+    let before_directory = std.json.encode(t.directory)
+    let trial = t.clone()
+    trial.op = op
+    let attempt = try execute(mut trial,q)
+    attempt is .Err(e) && e.status == status &&
+        before_data == std.json.encode(trial.data) && before_directory == std.json.encode(trial.directory)
+}
+
+priv fn link_site_window(s: LinkSiteCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let site = site_fixture(mut t,"","north")?
+    let source = if s.polled { poll_links(mut t,site)? } else { link_observer(mut t,site,"north")? }
+    let version: u64 = match s.change {
+        .Registration => 1
+        .Rename => {
+            t.now += 2
+            let edit = field("site_id",site)
+            edit.number("expected_version",1)
+            edit.set("name","New warehouse")
+            let _ = scoped_call(mut t,"UpdateSite",edit)?
+            2
+        }
+        .Resume => {
+            t.now += 1
+            map_suspend(mut t,site,true)?
+            t.now += 1
+            map_suspend(mut t,site,false)?
+            3
+        }
+        .ResumeRollbackRename => {
+            t.now += 1
+            map_suspend(mut t,site,true)?
+            t.now += 1
+            map_suspend(mut t,site,false)?
+            let resumed = t.now
+            t.now -= 2
+            let edit = field("site_id",site)
+            edit.number("expected_version",3)
+            edit.set("name","Rollback warehouse")
+            let _ = scoped_call(mut t,"UpdateSite",edit)?
+            t.now = resumed
+            4
+        }
+    }
+    let capture = link_capture_context(mut t,source,s.polled)?
+    if capture.read<u64>("site_version")? != version { return false }
+    let q = link_document(source,"south",version)?
+    if s.polled { q.set("lease",capture.require("lease")?) }
+    t.who = Principal { role:.Worker,actor:source.require("source_actor")?,tenant:"acme" }
+    let op = if s.polled { Operation.ReportLinkPoll } else { Operation.RecordLinkSnapshot }
+    let at = t.now+1
+    let status: u64 = match s.sample {
+        .Before => { at = t.now-1; 409 }
+        .SameSecond => { at = t.now; if s.change == .Registration { 0u64 } else { 409u64 } }
+        .After => 0
+        .MissingVersion => { q.remove("site_version"); 400 }
+        .NullVersion => { let _ = q.fields.insert("site_version",.Null); 400 }
+        .TextVersion => { q.set("site_version","$version"); 400 }
+        .ZeroVersion => { q.number("site_version",0); 400 }
+        .WrongVersion => { q.number("site_version",if version == 1 { 2u64 } else { version-1 }); 409 }
+        .MaxVersion => { q.number("site_version",std.u64.MAX); 409 }
+    }
+    q.number("observed_at",at)
+    t.now += 1
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    if status != 0 {
+        if !link_refused_unstaged(t,op,q,status) || !link_refused_unstaged(t,op,q,status) { return false }
+        q.number("site_version",version)
+        q.number("observed_at",t.now)
+    }
+    let reply = commit_test(mut t,op,q)?
+    let snapshot = reply.child("snapshot")
+    if reply.flag("duplicate") || snapshot.num("site_version") != version || snapshot.num("sequence") != 1 ||
+        snapshot.num("observed_at") != (if status == 0 { at } else { t.now }) { return false }
+    if s.polled { return reply.text("outcome") == "COLLECTED" && link_refused_unstaged(t,op,q,403) }
+    let before = std.json.encode(t.data)
+    let repeat = commit_test(mut t,op,q)?
+    repeat.flag("duplicate") && repeat.child("snapshot").ordered() == snapshot.ordered() && before == std.json.encode(t.data)
+}
+
+impl verify.Model<LinkSiteCase,LinkSiteStep> for LinkSiteModel {
+    fn init(_m: Self,mut out: Vec<LinkSiteCase>) { out.push(LinkSiteCase {}) }
+    fn actions(_m: Self,_s: LinkSiteCase,mut out: Vec<LinkSiteStep>) {
+        for edit in LinkSiteChange.values() { out.push(.Change(edit)) }
+        for input in LinkSampleInput.values() { out.push(.Sample(input)) }
+        out.push(.Poll)
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: LinkSiteCase,a: LinkSiteStep) -> Option<LinkSiteCase> {
+        let next = s
+        match a {
+            .Change(edit) => next.change = edit
+            .Sample(input) => next.sample = input
+            .Poll => next.polled = !s.polled
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LinkSiteCase,mut errors: Vec<verify.FailureId>) {
+        if !(link_site_window(s) ?? false) { errors.push(verify.FailureId.invariant("link site revision",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: direct and polled link reports belong to the current site revision" {
+    let spec = verify.spec<LinkSiteModel,LinkSiteCase,LinkSiteStep>(LinkSiteModel {})
+    let run = spec.try_explore(.{ name:"link site revision",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 144 && run.space.generated_edges() == 2160
+}
+
+@derive(Copy)
+priv struct LinkArrivalModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkArrival { OldFirst, NewFirst }
+
+@derive(Copy,Eq,Hash,Show)
+priv struct LinkArrivalCase {
+    priv order: LinkArrival = .OldFirst
+    priv source_paused: bool = false
+    priv restart: bool = false
+}
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkArrivalStep { Order, Source, Restart }
+
+impl verify.Named<LinkArrivalStep> for LinkArrivalModel {
+    fn action_name(_m: Self,a: LinkArrivalStep) -> str { std.text.show(a) }
+}
+
+priv fn link_arrival_holds(s: LinkArrivalCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let plant = connected_plant(mut t)?
+    let site = plant.north.require("site_id")?
+    let admin = t.who.clone()
+    let worker = Principal { role:.Worker,actor:plant.north.require("source_actor")?,tenant:"acme" }
+    let observed = t.now
+    let old = link_document(plant.north,"south",1)?
+    old.number("observed_at",observed+1)
+    t.now += 2
+    let version: u64 = if s.source_paused {
+        let pause = field("source_id",plant.north.require("id")?)
+        pause.number("expected_version",1)
+        pause.number("resource_version",1)
+        pause.toggle("enabled",false)
+        pause.set("reason","Pause")
+        let _ = scoped_call(mut t,"UpdateLinkSource",pause)?
+        t.now += 1
+        let resume = field("source_id",plant.north.require("id")?)
+        resume.number("expected_version",2)
+        resume.number("resource_version",1)
+        resume.toggle("enabled",true)
+        resume.set("reason","Resume")
+        let _ = scoped_call(mut t,"UpdateLinkSource",resume)?
+        t.now += 1
+        1
+    } else {
+        map_suspend(mut t,site,true)?
+        t.now += 1
+        map_suspend(mut t,site,false)?
+        t.now += 1
+        3
+    }
+    let current = scoped_call(mut t,"GetLinkSource",field("source_id",plant.north.require("id")?))?.child("source")
+    if current.read<u64>("site_version")? != version { return false }
+    let source = if s.source_paused { current } else { plant.north.clone() }
+    let fresh = link_document(source,"south",version)?
+    fresh.number("observed_at",t.now)
+    // Keep both revisions current here so time alone decides eligibility.
+    let before = fresh.clone()
+    before.number("observed_at",t.now-2)
+    let boundary = fresh.clone()
+    boundary.number("observed_at",t.now-1)
+    if s.restart { t.data = std.json.decode<Partition>(std.json.encode(t.data)) ?? return false }
+    t.who = worker
+    if s.order == .OldFirst {
+        if !link_refused_unstaged(t,.RecordLinkSnapshot,before,409) ||
+            !link_refused_unstaged(t,.RecordLinkSnapshot,boundary,409) { return false }
+        if !link_refused_unstaged(t,.RecordLinkSnapshot,old,409) { return false }
+        let reply = commit_test(mut t,.RecordLinkSnapshot,fresh)?
+        if reply.flag("duplicate") || reply.child("snapshot").num("sequence") != 2 ||
+            reply.child("snapshot").num("site_version") != version ||
+            reply.child("snapshot").num("source_version") != (if s.source_paused { 3u64 } else { 1u64 }) ||
+            reply.child("snapshot").num("observed_at") != t.now { return false }
+    } else {
+        let reply = commit_test(mut t,.RecordLinkSnapshot,fresh)?
+        if reply.flag("duplicate") || reply.child("snapshot").num("sequence") != 2 ||
+            reply.child("snapshot").num("site_version") != version ||
+            reply.child("snapshot").num("source_version") != (if s.source_paused { 3u64 } else { 1u64 }) ||
+            reply.child("snapshot").num("observed_at") != t.now { return false }
+        if !link_refused_unstaged(t,.RecordLinkSnapshot,old,409) ||
+            !link_refused_unstaged(t,.RecordLinkSnapshot,boundary,409) ||
+            !link_refused_unstaged(t,.RecordLinkSnapshot,before,409) { return false }
+    }
+    t.who = admin
+    let graph = scoped_call(mut t,"GetObservedTopology",Doc {})?
+    let pair = graph.items("links").get(0) ?? return false
+    let history = scoped_call(mut t,"ListLinkHistory",field("source_id",plant.north.require("id")?))?.items("snapshots")
+    graph.child("summary").num("corroborated") == 1 && pair.text("condition") == "CORROBORATED" &&
+        history.len() == 2 && history[0].num("sequence") == 2 && history[0].num("site_version") == version
+}
+
+impl verify.Model<LinkArrivalCase,LinkArrivalStep> for LinkArrivalModel {
+    fn init(_m: Self,mut out: Vec<LinkArrivalCase>) { out.push(LinkArrivalCase {}) }
+    fn actions(_m: Self,_s: LinkArrivalCase,mut out: Vec<LinkArrivalStep>) {
+        out.push(.Order)
+        out.push(.Source)
+        out.push(.Restart)
+    }
+    fn step(_m: Self,s: LinkArrivalCase,a: LinkArrivalStep) -> Option<LinkArrivalCase> {
+        let next = s
+        match a {
+            .Order => if s.order == .OldFirst { next.order = .NewFirst } else { next.order = .OldFirst }
+            .Source => next.source_paused = !s.source_paused
+            .Restart => next.restart = !s.restart
+        }
+        .Some(next)
+    }
+    fn check(_m: Self,s: LinkArrivalCase,mut errors: Vec<verify.FailureId>) {
+        if !(link_arrival_holds(s) ?? false) { errors.push(verify.FailureId.invariant("link arrival order",.Custom(std.text.show(s)))) }
+    }
+}
+
+test "model: before and after resumption reports keep only the eligible capture in both arrival orders" {
+    let spec = verify.spec<LinkArrivalModel,LinkArrivalCase,LinkArrivalStep>(LinkArrivalModel {})
+    let run = spec.try_explore(.{ name:"link arrival order",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 8 && run.space.generated_edges() == 24
+}
+
+@derive(Copy)
+priv struct LinkHistoryModel {}
+
+@derive(Copy,Eq,Hash,Show,std.Enum)
+priv enum LinkHistoryCase { StoredIneligible, ResumedBoundary, EligibleOtherSource }
+
+@derive(Copy,Eq,Hash,Show)
+priv enum LinkHistoryStep { Case(LinkHistoryCase) }
+
+impl verify.Named<LinkHistoryStep> for LinkHistoryModel {
+    fn action_name(_m: Self,a: LinkHistoryStep) -> str { std.text.show(a) }
+}
+
+priv fn link_history_holds(s: LinkHistoryCase) -> bool fails { Fault } {
+    let t = trial_tx()
+    let admin = t.who.clone()
+    let plant = connected_plant(mut t)?
+    let site = plant.north.require("site_id")?
+    let north_id = plant.north.require("id")?
+    let south_id = plant.south.require("id")?
+    t.now += 2
+    map_suspend(mut t,site,true)?
+    t.now += 1
+    map_suspend(mut t,site,false)?
+    let resumed = t.now
+    let sample_at = if s == .ResumedBoundary {
+        t.now -= 2
+        let edit = field("site_id",site)
+        edit.number("expected_version",3)
+        edit.set("name","Rollback warehouse")
+        let _ = scoped_call(mut t,"UpdateSite",edit)?
+        t.now = resumed
+        resumed-1
+    } else { resumed }
+    let version = if s == .ResumedBoundary { 4u64 } else { 3u64 }
+    let latest = t.get("link_latest",north_id)?
+    let slot = link_slot(north_id,latest.num("sequence"))
+    let sample = t.get("link_snapshot",slot)?
+    sample.number("site_version",version)
+    sample.number("observed_at",sample_at)
+    latest.number("site_version",version)
+    latest.number("observed_at",sample_at)
+    let _ = t.save("link_snapshot",slot,sample)
+    let _ = t.save("link_latest",north_id,latest)
+    let graph = scoped_call(mut t,"GetObservedTopology",Doc {})?
+    let pair = graph.items("links").get(0) ?? return false
+    let north_side = if pair.child("a").child("source").text("id") == north_id { pair.child("a") } else { pair.child("b") }
+    let south_side = if pair.child("a").child("source").text("id") == south_id { pair.child("a") } else { pair.child("b") }
+    let south_eligible = south_side.child("source").has("sequence") &&
+        south_side.read<u64>("observed_at")? == t.get("link_latest",south_id)?.read<u64>("observed_at")?
+    let ignored = pair.text("condition") == "ONE_SIDED" && south_eligible &&
+        !north_side.child("source").has("sequence") && north_side.read<u64>("observed_at")? == 0
+    if s != .EligibleOtherSource { return ignored }
+    t.now += 1
+    let capture = link_capture_context(mut t,plant.north,false)?
+    let q = link_document(plant.north,"south",capture.read<u64>("site_version")?)?
+    q.number("observed_at",t.now)
+    t.who = Principal { role:.Worker, actor:plant.north.require("source_actor")?, tenant:"acme" }
+    let _ = commit_test(mut t,.RecordLinkSnapshot,q)?
+    t.who = admin
+    let refreshed = scoped_call(mut t,"GetObservedTopology",Doc {})?
+    ignored && refreshed.child("summary").num("corroborated") == 1 &&
+        refreshed.items("links")[0].text("condition") == "CORROBORATED"
+}
+
+impl verify.Model<LinkHistoryCase,LinkHistoryStep> for LinkHistoryModel {
+    fn init(_m: Self,mut out: Vec<LinkHistoryCase>) {
+        for case in LinkHistoryCase.values() { out.push(case) }
+    }
+    fn actions(_m: Self,_s: LinkHistoryCase,mut out: Vec<LinkHistoryStep>) {
+        for case in LinkHistoryCase.values() { out.push(.Case(case)) }
+    }
+    fn step(_m: Self,_s: LinkHistoryCase,a: LinkHistoryStep) -> Option<LinkHistoryCase> {
+        match a {
+            .Case(case) => .Some(case)
+        }
+    }
+    fn check(_m: Self,s: LinkHistoryCase,mut errors: Vec<verify.FailureId>) {
+        if !(link_history_holds(s) ?? false) {
+            errors.push(verify.FailureId.invariant("LinkHistory",.Custom(std.text.show(s))))
+        }
+    }
+}
+
+test "model: stored ineligible evidence is ignored while another eligible source refreshes the view" {
+    let spec = verify.spec<LinkHistoryModel,LinkHistoryCase,LinkHistoryStep>(LinkHistoryModel {})
+    let run = spec.try_explore(.{ name:"link history view",deadlock:true })
+    run.verdict.assert_proved()
+    assert run.space.states_len() == 3 && run.space.generated_edges() == 9
+}

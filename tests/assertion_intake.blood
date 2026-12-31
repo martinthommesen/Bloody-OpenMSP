@@ -1,0 +1,147 @@
+namespace openmsp
+
+test "assertion intake: a malformed connector retirement cannot withdraw manual evidence or consume the retry key" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-intake-source")?
+        defer dir.close_quiet()
+        let s = transport_fixture(dir.join("evidence.db")?)?
+        let source = evidence_source(s,"Pump monitor")?
+        let pump = evidence_node("sid:pump","RESOURCE")
+        pump.set("attributes_json",field("display_name","Reviewed").ordered())
+        let _ = test_owner(s,.IngestAssertions,field<Vec<Doc>>("assertions",[pump]))?
+        let lookup = field("sid_uri","sid:pump")
+        let history = field("subject_uri","sid:pump")
+        let reviewed = test_owner(s,.GetNode,lookup)?.read<Doc>("node")?
+        assert reviewed.text("display_name") == "Reviewed"
+        let original = test_owner(s,.ListNodeAssertions,history)?
+        let before = inspect_store(s.path,s.secret,"")?
+        let before_bytes = std.sys.Fs.read(s.path)?
+
+        let retire = evidence_node("sid:pump","RESOURCE")
+        retire.set("assertion_kind","NODE_RETIRE")
+        let q = source.clone()
+        q.set("idempotency_key","withdraw-pump")
+        q.put<Vec<Doc>>("assertions",[retire])
+        let _ = q.fields.insert("connector_binding_id",.Null)
+        let rejected = try test_owner(s,.IngestAssertions,q)
+        std.r#test.assert_msg(rejected is .Err(e) && e.status == 400,"A null connector ID must reject the retirement")
+        assert inspect_store(s.path,s.secret,"")? == before && std.sys.Fs.read(s.path)? == before_bytes
+        assert test_owner(s,.ListNodeAssertions,history)?.ordered() == original.ordered()
+        assert test_owner(s,.GetNode,lookup)?.read<Doc>("node")?.ordered() == reviewed.ordered()
+
+        q.set("connector_binding_id",source.require("connector_binding_id")?)
+        let accepted = test_owner(s,.IngestAssertions,q)?
+        assert accepted.read<u64>("accepted_count")? == 1
+        let saved = inspect_store(s.path,s.secret,"")?
+        assert saved.receipts == before.receipts+1 && saved.journal_entries == before.journal_entries+1
+        assert test_owner(s,.IngestAssertions,q)?.ordered() == accepted.ordered()
+        // A manual retirement is valid on its own. Only the committed
+        // key prevents this different source from withdrawing the pump.
+        q.remove("connector_binding_id")
+        q.remove("connector_binding_version")
+        assert (try test_owner(s,.IngestAssertions,q)) is .Err(e) && e.status == 409
+        assert inspect_store(s.path,s.secret,"")? == saved
+        let rows = test_owner(s,.ListNodeAssertions,history)?.read<Vec<Doc>>("assertions")?
+        assert rows.len() == 2
+        assert rows[0].text("assertion_kind") == "NODE_RETIRE" && rows[0].require("source_binding_id")? == source.require("connector_binding_id")?
+        assert rows[1].text("assertion_kind") == "NODE_UPSERT" && rows[1].read<str>("source_binding_id")? == ""
+        assert test_owner(s,.GetNode,lookup)?.read<Doc>("node")?.ordered() == reviewed.ordered()
+    }
+}
+
+test "assertion intake: same-tenant unrelated principal owns a fresh receipt and changed binding refuses replay" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-intake-authority")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("authority.db")?)?
+            let source = evidence_source(s,"Intake authority")?
+            let binding_id = source.require("connector_binding_id")?
+            let binding_version = source.num("connector_binding_version")
+            let admin = Principal { role:.Admin, tenant:"acme", actor:"operator" }
+            let other = Principal { role:.Admin, tenant:"acme", actor:"other" }
+            let q = source.clone()
+            q.set("tenant_id","acme")
+            q.set("idempotency_key","intake-authority")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:intake-authority","RESOURCE")])
+            let original = run_command(s.path,s.secret,admin,.IngestAssertions,q)?
+            let committed = inspect_store(s.path,s.secret,"")?
+            let committed_bytes = std.sys.Fs.read(s.path)?
+            assert original.read<u64>("accepted_count")? == 1 && committed.receipts == 1
+
+            // Same-tenant unrelated principal is a new scoped command, not a replay.
+            let fresh = run_command(s.path,s.secret,other,.IngestAssertions,q)?
+            assert fresh.read<u64>("accepted_count")? == 1 &&
+                fresh.read<u64>("latest_jetstream_seq")? == original.read<u64>("latest_jetstream_seq")?+1 &&
+                fresh.ordered() != original.ordered()
+            let two = inspect_store(s.path,s.secret,"")?
+            assert two.receipts == 2 && two.journal_entries == committed.journal_entries+1
+            let after_fresh = std.sys.Fs.read(s.path)?
+            assert after_fresh != committed_bytes
+            assert run_command(s.path,s.secret,other,.IngestAssertions,q)?.ordered() == fresh.ordered()
+            assert inspect_store(s.path,s.secret,"")? == two && std.sys.Fs.read(s.path)? == after_fresh
+            assert run_command(s.path,s.secret,admin,.IngestAssertions,q)?.ordered() == original.ordered()
+            assert inspect_store(s.path,s.secret,"")? == two && std.sys.Fs.read(s.path)? == after_fresh
+
+            // Changed binding current authority refuses replay without saving or exposing a payload.
+            let change = field("connector_binding_id",binding_id)
+            change.number("expected_version",binding_version)
+            change.set("name","Changed intake source")
+            let _ = test_owner(s,.UpdateConnectorBinding,change)?
+            let changed = inspect_store(s.path,s.secret,"")?
+            let changed_bytes = std.sys.Fs.read(s.path)?
+            let replay = try run_command(s.path,s.secret,admin,.IngestAssertions,q)
+            assert replay is .Err(e) && e.status == 409 && e.message == "disabled or changed connector"
+            assert inspect_store(s.path,s.secret,"")? == changed && std.sys.Fs.read(s.path)? == changed_bytes
+        }
+    }
+}
+
+test "assertion intake: damaged connector type refuses current replay with unchanged stored bytes" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("assertion-intake-damaged")?
+        defer dir.close_quiet()
+        provide { std.sim.SimClockStore,std.sim.SimClock } {
+            std.sim.ClockCtrl.set_wall_base(1800000000000000000)
+            let s = transport_fixture(dir.join("damaged.db")?)?
+            let source = evidence_source(s,"Damaged connector")?
+            let binding_id = source.require("connector_binding_id")?
+            let admin = Principal { role:.Admin, tenant:"acme", actor:"operator" }
+            let q = source.clone()
+            q.set("tenant_id","acme")
+            q.set("idempotency_key","damaged-connector")
+            q.put<Vec<Doc>>("assertions",[evidence_node("sid:damaged","RESOURCE")])
+            let original = run_command(s.path,s.secret,admin,.IngestAssertions,q)?
+            assert original.read<u64>("accepted_count")? == 1
+            {
+                let writer = bsqlite.Database.open_rw(s.path)?
+                defer bsqlite.Database.close(move writer)
+                let _ = writer.exec("BEGIN IMMEDIATE")?
+                let data = read_partition(mut writer,s.secret,"acme",.Complete)?
+                let row = data.get("binding",binding_id.clone())?
+                row.remove("connector_type")
+                put_row(mut data,"binding",binding_id.clone(),row)
+                write_partition(mut writer,s.secret,"acme",data)?
+                let _ = writer.exec("COMMIT")?
+            }
+            let damaged_bytes = std.sys.Fs.read(s.path)?
+            let damaged_state = {
+                let reader = bsqlite.Database.open_rw(s.path)?
+                defer bsqlite.Database.close(move reader)
+                let damaged = read_partition(mut reader,s.secret,"acme",.Complete)?
+                assert !damaged.get("binding",binding_id.clone())?.has("connector_type")
+                std.json.encode(damaged)
+            }
+            let replay = try run_command(s.path,s.secret,admin,.IngestAssertions,q)
+            assert replay is .Err(e) && e.status == 400 && e.message == "missing or invalid connector_type"
+            assert std.sys.Fs.read(s.path)? == damaged_bytes
+            {
+                let reader = bsqlite.Database.open_rw(s.path)?
+                defer bsqlite.Database.close(move reader)
+                let unchanged = read_partition(mut reader,s.secret,"acme",.Complete)?
+                assert std.json.encode(unchanged) == damaged_state
+            }
+        }
+    }
+}
