@@ -25,3 +25,5 @@ A separate supplier agreement permits a proposed £35 claim for the carrier inte
 Each buyer reads only their own list, detail and revision history. The test checks all six ordered site pairs, including attempts to request another site's decision under the buyer's own site ID. Supplier identities, standing and private proof stay out of customer responses.
 
 The [shared-path model](../../tests/state/topology/shared.blood) checks how shared inputs, uncertain readings and redundancy requirements affect the service assessment. The scenario tests application decisions and persistence separately. It exercises no external carrier, billing or payment system.
+
+Compare the results with the [independent carrier decision answer key](decision-carrier-answers.md).
