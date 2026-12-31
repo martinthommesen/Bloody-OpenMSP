@@ -50,4 +50,6 @@ A read never ticks a scheduler, reclaims a delivery, retries an action or create
 
 ## Verify
 
-Run `blood test tests/provider tests/state/provider --engine native`. The [HTTP checks](../tests/provider/metrics.blood) exercise the isolated route and updated access policy. The [queue model](../tests/state/provider/backlog.blood) checks five delivery states before, at and after the deadline, with and without a serialized restart. It covers 40 states and 320 transitions. The [mixed queue test](../tests/provider/backlog.blood) checks page status, journal boundaries and read-only behavior.
+Run `blood test tests/provider tests/state/provider --engine native`.
+
+The [provider operations proofs](verification/organization.md#delegate-support) cover the isolated metrics route, access policy, queue timing and read-only behavior. They exclude simultaneous reads across independent companies and large portfolios.

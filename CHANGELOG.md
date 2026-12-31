@@ -92,6 +92,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 
 ### Changed
 
+- **Release packages.** Packagers must add `BLOOD-WEB-NOTICE.txt` for the bundled Blood Web notice to native releases, OCI build contexts and Windows artifact layouts; staging and verification check it without creating a Windows archive.
+- **Build and recovery checks.** Local checks flag the wrong compiler, missing or changed lockfiles and storage calls outside approved modules. They also verify a restored copy against its checkpoint. CI skips duplicate verification for matching full PR results and caches validated macOS OpenSSL builds from main.
 - **CI.** [The workflow](docs/development.md#what-ci-verifies) checks PR metadata first, verifies native results in one application run and reuses recent full checks for identical merges. Ordinary guide edits run the contributor checks.
 - **Contributor checks.** CI now rejects unexpected effects in policy and page code, missing proof calls and unexpected test skips. The [instruction study](evidence/agent-text/results.md) covers the removal of the repository's 40 Markdown skills. The Blood tools keep their existing paths.
 - **Pull requests.** The Linux job checks the title and non-merge commit subjects on pull requests to `main`. A subject such as `fix(queue): keep filters on retry` passes the format check.
@@ -139,6 +141,8 @@ Notable changes to OpenMSP follow [Keep a Changelog 1.1.0](https://keepachangelo
 ### Fixed
 
 - **Work queues.** `ListWorkItems` rejects malformed text and SLA filters with `400 invalid_argument`, even on an empty queue. Previously a wrong type could silently remove a filter.
+- **Audit inputs.** Audit filters and seal limits now reject malformed numbers and flags with `400 invalid_argument`. `GetMerkleProof` returns 400 if `tenant_seq` is missing and 404 for an explicit zero.
+- **Edge ingestion.** Send `chunk_index` as a nonnegative JSON integer. Callers now get `400 invalid_argument` from `StreamEdgeAssertions` when it is missing or malformed, before the chunk is saved; zero remains valid.
 
 - **PostgreSQL conflicts.** The qualification client preserves the typed cause of a transaction conflict. (2026-12-31: [#618](https://github.com/martinthommesen/Bloody-OpenMSP/pull/618))
 - **Queue reconciliation.** Reordering rows in a migration preview preserves the original source IDs of held incidents. (2026-12-30: [#541](https://github.com/martinthommesen/Bloody-OpenMSP/pull/541))

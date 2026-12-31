@@ -10,7 +10,7 @@ Put Git on `PATH` so the contributor tests can create temporary checkouts. Check
 | [macOS 15+](https://github.com/anomalyco/blood/blob/v0.0.23/docs/targets.md) on Apple Silicon | Xcode Command Line Tools with Clang 16+ and Homebrew’s `openssl@3`. Check the selected version with `openssl version`. | [macOS setup](#macos) |
 | Windows x64 | Windows 10 or 11, PowerShell 7.4+, LLVM 16+, Visual Studio C++ Build Tools, Windows SDK and the x64 static OpenSSL libraries for the dynamic C runtime (MD) | [Windows setup](#windows) |
 
-On Linux and macOS, the [native archive test](../tests/state/native_archives.blood) runs `shasum`. The macOS setup also uses it to verify the download.
+On Linux and macOS, the [native archive test](../tests/state/native_archives.blood) requires `shasum` on `PATH`.
 
 [Blood on Windows](https://github.com/anomalyco/blood/blob/v0.0.23/docs/windows-bootstrap.md) is experimental upstream. Use native x64 tools. Windows builds and tests [target x86-64-v3 by default](https://github.com/anomalyco/blood/blob/v0.0.23/docs/blood-defaults.md#cpu). We have no CI result for Intel Macs or native Windows on Arm.
 
@@ -20,53 +20,102 @@ If you already set up this computer, [reuse the installation](#use-an-existing-i
 
 For the frontend migration, [compare the Blood Web requester views](blood-web.md) on the synthetic demo.
 
-For a new installation, start in a fresh shell. These commands isolate Blood from other installations, verify the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and change only the current shell's search paths. They need space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
+For a new installation, start in a fresh shell. The host setup below installs Blood under a new private directory, verifies the [release](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and changes only the current shell's search paths. The later `blood --version` and `openssl version` checks confirm the selected binaries only; they do not install or isolate anything. Allow space for an archive of at most 160 MiB, an expanded toolchain of at most 288 MiB and several GiB for compilation. Start over in a new directory if verification fails.
 
 ## macOS
 
-Open a native Bash shell. Check that `uname -sm` prints `Darwin arm64`. If it reports `x86_64` on an Apple Silicon Mac, quit the terminal and reopen it without Rosetta. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version`. Keep the Homebrew OpenSSL command and libraries together. The built-in TLS command may point to a different implementation.
+Open a native Bash shell. If `uname -sm` reports `x86_64` on an Apple Silicon Mac, quit the terminal and reopen it without Rosetta. Run `xcode-select --install` if needed and `brew install openssl@3` once. Check `clang --version`. Keep the Homebrew OpenSSL command and libraries together; the built-in TLS command may point to a different implementation.
+
+Install the pinned Blood 0.0.23 archive through the [pinned installer](https://github.com/anomalyco/blood/blob/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh) into a new private directory. The CI [Select Apple Silicon Blood and OpenSSL 3](../.github/workflows/blood.yml) step is the CI reference for the pinned archive and private-tree guards. Local contributors use Homebrew's `openssl@3`; CI builds and caches OpenSSL 3.5.10 from source.
 
 ```bash
 set -euo pipefail
 umask 077
-test "$(uname -sm)" = "Darwin arm64" || { echo 'Use a native arm64 shell on Apple Silicon.' >&2; exit 1; }
 test "$EUID" -ne 0 && test "$UID" = "$EUID" || { echo 'Use an unprivileged account.' >&2; exit 1; }
+test "$(uname -sm)" = "Darwin arm64" || { echo 'Use a native arm64 shell on Apple Silicon.' >&2; exit 1; }
+export BLOOD_VERSION=0.0.23 BLOOD_TOOLCHAIN_AUTO=0
 unset BLOOD_TOOLCHAIN BLOOD_STD_STORE
-export BLOOD_TOOLCHAIN_AUTO=0
 temp=${TMPDIR:-/tmp}
-root=$(mktemp -d "${temp%/}/openmsp.XXXXXXXX")
-archive=blood-0.0.23-macos-arm64.tar.gz
+case "$temp" in /*) ;; *) echo 'Use an absolute TMPDIR.' >&2; exit 1 ;; esac
+parent=$(mktemp -d "${temp%/}/openmsp-blood.XXXXXXXX")
+inputs="$parent/inputs"
+mkdir -m 0700 "$inputs"
 (
-  cd "$root"
-  curl --disable --fail --show-error --silent --location --proto '=https' \
-    --connect-timeout 20 --max-time 240 --retry 2 --max-filesize 167772160 \
-    --output "$archive" "https://github.com/anomalyco/blood/releases/download/v0.0.23/$archive"
-  echo "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  $archive" | shasum -a 256 --check
-  expanded=$(gzip -dc "$archive" | head -c 301989889 | wc -c)
+  set -euo pipefail
+  trap '
+    if test "$inputs" = "$parent/inputs" &&
+       test -d "$parent" && test ! -L "$parent" &&
+       test "$(stat -f %u:%Lp -- "$parent")" = "$EUID:700" &&
+       test -d "$inputs" && test ! -L "$inputs" &&
+       test "$(stat -f %u:%Lp -- "$inputs")" = "$EUID:700"; then
+      rm -rf -- "$inputs"
+    fi
+  ' EXIT
+  trap 'exit 1' HUP INT TERM
+  cd "$inputs"
+  (
+    ulimit -f 64
+    curl --disable --fail --show-error --silent --location --proto '=https' \
+      --connect-timeout 20 --max-time 240 --retry 2 --retry-delay 2 --retry-max-time 300 \
+      --max-filesize 65536 --output install.sh \
+      "https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh"
+  )
+  echo 'efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  install.sh' | shasum -a 256 --check
+  archive="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+  (
+    ulimit -f 163840
+    curl --disable --fail --show-error --silent --location --proto '=https' \
+      --connect-timeout 20 --max-time 240 --retry 2 --retry-delay 2 --retry-max-time 300 \
+      --max-filesize 167772160 --output "$archive" \
+      "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$archive"
+  )
+  echo "f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355  $archive" > SHA256SUMS.txt
+  shasum -a 256 --check SHA256SUMS.txt
+  expanded=$(gzip -dc -- "$archive" | head -c 301989889 | wc -c)
   test "$expanded" -le 301989888
-  mkdir tools
-  tar -xzf "$archive" -C tools
-  bad=$(find -P tools \( ! -user "$(id -un)" -o ! \( -type d -o -type f \) \
-    -o \( -type f ! -links 1 \) -o \( -type d ! -perm 0700 \) \
-    -o \( -type f ! -perm 0600 ! -perm 0700 \) \) -print)
-  test -z "$bad" && test -f tools/std-store/sysroot.k2 || exit 1
-  test -f tools/blood && test -x tools/blood || exit 1
-  test -f tools/blood-dev && test -x tools/blood-dev || exit 1
+  ulimit -f 294912
+  TMPDIR="$inputs" sh install.sh --root "$parent" --version "$BLOOD_VERSION" --no-default \
+    --archive "$PWD/$archive" --checksums "$PWD/SHA256SUMS.txt"
 )
+root="$parent"
+toolchains="$root/toolchains"
+tools="$toolchains/v$BLOOD_VERSION"
+for dir in "$root" "$toolchains"; do
+  test -d "$dir"
+  test ! -L "$dir"
+  test "$(stat -f '%u:%Lp' -- "$dir")" = "$EUID:700"
+done
+test -d "$tools"
+test ! -L "$tools"
+test "$(stat -f '%u' -- "$tools")" = "$EUID"
+chmod 0700 "$tools"
+test -f "$tools/blood"
+test -x "$tools/blood"
+test -f "$tools/blood-dev"
+test -x "$tools/blood-dev"
+test -f "$tools/std-store/sysroot.k2"
+bad=$(cd "$root" && find -P . \( ! -user "$(id -un)" -o ! \( -type d -o -type f \) \
+  -o \( -type d ! -perm 0700 \) -o \( -type f ! -links 1 \) \
+  -o \( -type f ! -path "./toolchains/v$BLOOD_VERSION/blood" ! -path "./toolchains/v$BLOOD_VERSION/blood-dev" ! -perm 0600 \) \
+  -o \( -type f \( -path "./toolchains/v$BLOOD_VERSION/blood" -o -path "./toolchains/v$BLOOD_VERSION/blood-dev" \) ! -perm 0700 \) \) -print)
+test -z "$bad"
 ssl=$(brew --prefix openssl@3)
-export PATH="$root/tools:$ssl/bin:$PATH"
+export PATH="$tools:$ssl/bin:$PATH"
 export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-test "$(command -v blood)" = "$root/tools/blood"
+test "$(command -v blood)" = "$tools/blood"
 test "$(command -v openssl)" = "$ssl/bin/openssl"
-blood --version
+selected=$(blood --version)
+test "${selected%% (*}" = "blood $BLOOD_VERSION"
+if ! dev=$("$tools/blood-dev" --version) || test "$dev" != "blood-dev 0.4.0"; then echo "Expected blood-dev 0.4.0 from $tools/blood-dev." >&2; exit 1; fi
+printf '%s\n' "$selected"
 openssl version
 ```
 
 ### macOS OpenSSL in CI
 
-The [macOS job](../.github/workflows/blood.yml) builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from a pinned release archive using Apple’s system tools. If transport tests fail locally, compare `command -v openssl` and `openssl version` with the installation selected by `LIBRARY_PATH`. `otool -L ./openmsp` shows which libraries the executable links. CI also checks the libraries loaded at runtime.
+The [macOS job](../.github/workflows/blood.yml) builds [OpenSSL 3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5.10) from a pinned release archive with Apple’s system tools. Only main-branch runs save the exact-key cache; a hit is reused only after validation, while a miss or rejected prefix rebuilds. The [macOS OpenSSL fixture](../tests/state/macos_openssl.blood) and [setup verification](verification/setup.md) are the current guard references. If transport tests fail locally, compare `command -v openssl` and `openssl version` with the installation selected by `LIBRARY_PATH`; `otool -L ./openmsp` shows linked libraries.
 
-For a new pin, verify the signature on the [named release tarball](https://openssl-library.org/source/) with a trusted OpenSSL signing key. Compare `shasum -a 256` with both the published checksum and the GitHub release asset digest. The automatically generated source snapshots have different digests. The [fixture](../tests/state/macos_openssl.blood) pins the reviewed setup and runtime checks. Its [simulated cases](verification/setup.md) cannot establish which libraries a real runner loads.
+For a new pin, verify the signature on the [named release tarball](https://openssl-library.org/source/) with a trusted OpenSSL signing key. Compare `shasum -a 256` with both the published checksum and the GitHub release asset digest. The automatically generated source snapshots have different digests. The fixture’s [simulated cases](verification/setup.md) cannot establish which libraries a real runner loads.
 
 ## Windows
 
@@ -76,18 +125,24 @@ Install a full x64 OpenSSL development kit at version 3.5 or newer in the 3.x se
 
 The setup looks for the first complete kit in `OpenSSL`, then `OpenSSL-Win64` under Program Files. It checks `lib\VC\x64\MD`, then `lib`, for both libraries together. For a custom installation, set `$env:OPENSSL_ROOT_DIR` to the folder containing `bin` and `lib`. This selects only that installation. If the path is wrong, correct it or clear the override with `$env:OPENSSL_ROOT_DIR = $null` before retrying.
 
-Use PowerShell 7.4 or newer from the x64 developer environment. Check `clang --version` and `lld-link --version`. The archive includes `bdev.exe` alongside the compiler. Avoid running these steps as Administrator.
+Use PowerShell 7.4 or newer on x64 Windows. The recipe enters the current-process x64 Visual Studio Developer Shell when needed; it does not install Visual Studio or change global settings. Check `clang --version` and `lld-link --version`. The archive includes `bdev.exe` alongside the compiler. Avoid running these steps as Administrator. The commands below install into a private temporary directory and set `$tools`, `$ssl` and `$lib` for the current shell; see the CI [Select x64 Windows Blood and OpenSSL 3](../.github/workflows/blood.yml) step for its reference setup.
 
 ```powershell
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') { throw 'Use an x64 host' }
 if (!$env:VCToolsInstallDir -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
-  $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+  $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+  if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Install the Visual Studio C++ desktop workload and an x64 Windows SDK' }
   $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-  if (!$vs) { throw 'Install the Visual Studio C++ desktop workload and an x64 Windows SDK' }
-  Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+  $devShell = $null
+  if ($vs) { $devShell = Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll' }
+  if (!$devShell -or !(Test-Path -LiteralPath $devShell -PathType Leaf)) { throw 'Install the Visual Studio C++ desktop workload and an x64 Windows SDK' }
+  Import-Module $devShell
   Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation | Out-Null
+}
+if (!$env:VCToolsInstallDir -or $env:VSCMD_ARG_TGT_ARCH -ne 'x64' -or !$env:WindowsSdkDir -or !$env:WindowsSDKVersion -or !$env:LIB) {
+  throw 'Open an x64 Developer PowerShell with the Windows SDK'
 }
 foreach ($name in 'kernel32.lib','ucrt.lib','msvcrt.lib') {
   if (!($env:LIB.Split(';') | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ $name)) })) { throw "Missing x64 SDK or CRT library $name" }
@@ -114,15 +169,17 @@ foreach ($part in 'bin\blood.exe','bin\bdev.exe','share\blood\std-store\sysroot.
   if (!(Test-Path -LiteralPath (Join-Path $tools $part) -PathType Leaf)) { throw "Missing $part" }
 }
 $ssl = $null
+$lib = $null
 $roots = if ($env:OPENSSL_ROOT_DIR) { $env:OPENSSL_ROOT_DIR } else { "$env:ProgramFiles\OpenSSL", "$env:ProgramFiles\OpenSSL-Win64" }
 foreach ($root in $roots) {
   if (!(Test-Path -LiteralPath "$root\bin\openssl.exe" -PathType Leaf)) { continue }
   $base = (Get-Item -LiteralPath $root).FullName
   foreach ($dir in 'lib\VC\x64\MD','lib') {
-    $lib = Join-Path $base $dir
-    if ((Test-Path -LiteralPath "$lib\libssl_static.lib" -PathType Leaf) -and
-        (Test-Path -LiteralPath "$lib\libcrypto_static.lib" -PathType Leaf)) {
+    $candidate = Join-Path $base $dir
+    if ((Test-Path -LiteralPath "$candidate\libssl_static.lib" -PathType Leaf) -and
+        (Test-Path -LiteralPath "$candidate\libcrypto_static.lib" -PathType Leaf)) {
       $ssl = $base
+      $lib = $candidate
       break
     }
   }
@@ -133,7 +190,9 @@ $env:LIB = "$lib;$env:LIB"
 $env:PATH = "$tools\bin;$ssl\bin;$env:PATH"
 if ((Get-Command blood.exe).Source -ne "$tools\bin\blood.exe") { throw 'Unexpected Blood executable' }
 if ((Get-Command openssl.exe).Source -ne (Join-Path $ssl 'bin\openssl.exe')) { throw 'Unexpected OpenSSL executable' }
-blood --version
+$selected = (blood --version | Out-String).Trim()
+if ($selected -notmatch '^blood 0\.0\.23( |$)') { throw "Unexpected Blood version: $selected" }
+$selected
 openssl version
 ```
 
@@ -144,10 +203,10 @@ Keep the paths from a successful setup if you plan to open another terminal. Use
 | Host | Record after setup | In the new shell |
 | --- | --- | --- |
 | Linux | `$tools` and the directory containing `pg_config` | Set `tools` to the Blood directory and run `export PATH="$tools:$PATH"`. If you use private libpq development files, put the trusted `pg_config` directory back on `PATH`. Repeat the [libpq checks](toolchain.md#install-in-a-private-directory) to set `LIBRARY_PATH` for the linker. |
-| macOS | `$root` | Set `root` to that directory. Run `ssl=$(brew --prefix openssl@3)`, then `export PATH="$root/tools:$ssl/bin:$PATH"` and `export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"`. |
+| macOS | `$root`, `$tools` and the Homebrew OpenSSL directory | Set `root` and `tools` to those directories, run `ssl=$(brew --prefix openssl@3)`, then `export PATH="$tools:$ssl/bin:$PATH"` and `export LIBRARY_PATH="$ssl/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"`. |
 | Windows | `$tools`, `$ssl` and `$lib` | Open x64 Developer PowerShell 7.4+ and set the three variables to those paths. Run `$env:PATH = "$tools\bin;$ssl\bin;$env:PATH"` and `$env:LIB = "$lib;$env:LIB"`. |
 
-Clear any `BLOOD_TOOLCHAIN` and `BLOOD_STD_STORE` overrides in this shell. Set `BLOOD_TOOLCHAIN_AUTO` to `0`. Confirm the compiler path with `command -v blood` or `(Get-Command blood).Source` before running it. Then [check the selected tools](#check-the-selected-tools) from the checkout root. The same compiler works across Git worktrees. Each worktree needs its own package check.
+Clear any `BLOOD_TOOLCHAIN` and `BLOOD_STD_STORE` overrides in this shell: in Bash run `unset BLOOD_TOOLCHAIN BLOOD_STD_STORE; export BLOOD_TOOLCHAIN_AUTO=0`; in PowerShell run `$env:BLOOD_TOOLCHAIN = $null; $env:BLOOD_STD_STORE = $null; $env:BLOOD_TOOLCHAIN_AUTO = '0'`. Confirm the compiler path with `command -v blood` or `(Get-Command blood).Source` before running it. Then [check the selected tools](#check-the-selected-tools) from the checkout root. The same compiler works across Git worktrees. Each worktree needs its own package check.
 
 ## Check the selected tools
 
@@ -157,7 +216,7 @@ Once Blood and Clang can compile a script, check your shell from the checkout ro
 blood run .agents/skills/guide-setup/doctor.blood
 ```
 
-The [diagnostic](../.agents/skills/guide-setup/doctor.blood) reads the compiler version required by both packages. It checks the version commands for Blood, Clang and OpenSSL on `PATH`. On Windows it also checks `lld-link` and looks for the x64 SDK, runtime and OpenSSL library filenames on `LIB`. The check never installs tools or edits shell settings.
+The [diagnostic](../.agents/skills/guide-setup/doctor.blood) checks the required compiler versions and the Blood, Clang and OpenSSL version commands on `PATH`; on Windows it also checks `lld-link`, the x64 SDK/runtime and OpenSSL filenames on `LIB`. It never installs tools or edits shell settings.
 
 | Symptom | What to do |
 | --- | --- |
@@ -170,23 +229,23 @@ Then run `blood run .agents/skills/check.blood -- host`. Only the native checks 
 
 ## Build and test
 
-After selecting Blood, run the same [check command](../.agents/skills/check.blood) from the checkout root in Bash or PowerShell. The first fetch needs network access. Stop any running development binary before replacing it on Windows.
+After selecting Blood, run the [check command](../.agents/skills/check.blood) from the checkout root in Bash or PowerShell. The first fetch needs network access. Stop any running development binary before replacing it on Windows.
 
 ```sh
 blood run .agents/skills/check.blood
 ```
 
-The application suite runs once. `required_native` counts the state and host tests whose native results the runner verified in that suite. Generated tests can use the VM. On macOS and Windows only Linux-specific exclusions are allowed. The contributor tests run separately. Follow the last printed package path and command to reproduce a failure.
+The application suite runs once; contributor tests run separately. Follow the last printed package path and command to reproduce a failure. See [verification](verification.md) for proof scope.
 
 | To check | Run from the checkout root |
 | --- | --- |
 | Native TLS, time zones, installation and database behavior | `blood run .agents/skills/check.blood -- host` |
-| Application types, [module boundaries](architecture.md#module-boundaries), lint, state models, full suite, build and CLI store check | `blood run .agents/skills/check.blood -- app` |
-| [Contributor tool](../.agents/skills/package.blood) types, lint, native tests and build | `blood run .agents/skills/check.blood -- skills` |
+| Application checks, state models, full suite and build | `blood run .agents/skills/check.blood -- app` |
+| [Contributor tool](../.agents/skills/package.blood) checks and build | `blood run .agents/skills/check.blood -- skills` |
 
 See [editor setup and debugging](editors.md) for optional VS Code tasks, language support and caller lookup.
 
-The default runs `app` and then `skills`. Use `host` for a shorter installation check. Those tests also run in the full application suite. To inspect the underlying commands and the limits of the proofs, see [verification](verification.md).
+The default runs `app` then `skills`; `host` is the shorter installation check and also runs in the full suite.
 
 The [PostgreSQL client tests](verification/postgres.md) use local fixtures. On Linux you can also [check a private PostgreSQL session](verification/postgres-preflight.md) with a separate executable and [test a real peer](verification/postgres-preflight.md#exercise-a-real-peer) in a disposable cluster. The demo, CLI, listener and workers still use the local encrypted store.
 
@@ -218,11 +277,7 @@ The application check runs [a disposable store exercise](../.agents/skills/guide
 blood run .agents/skills/guide-setup/try_store.blood
 ```
 
-Each command starts a new copy of the local executable. The exercise creates a random key, initializes a new store, checks readiness, registers Acme and submits the same ticket twice. It checks that the receipt matches and that reopening the store yields one `INC-1`, including the quotes and non-ASCII text in the title. It then verifies the company audit chain and the whole store. Look for `CLI store check passed`.
-
-The check then creates a separate store. It links two possible causes to one incident and a corrective change to one of the problems. Each command reopens the store. Look for `CLI problem link check passed` and a report with four work items and three links. The check reads both ends of each link before and after replaying the three writes.
-
-Each exercise uses a fresh working directory. The first database name includes spaces and Unicode characters. The child processes receive their own environment and never use your existing database or application credentials. The check removes the directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
+Look for `CLI store check passed`, `CLI problem link check passed` and `CLI closed-store restore check passed`. Each check uses a fresh temporary store and child processes with an explicit environment; closed-store children launch from the checkout root while their private absolute database files live under the temporary directory. It never opens your existing database or application credentials and removes its temporary directory on normal exit. If a step fails, note its name and check the executable, libraries and temporary directory before rerunning.
 
 ## Try a private store in PowerShell
 
@@ -267,24 +322,25 @@ Other guides use POSIX shell syntax. Translate `export NAME=value` to `$env:NAME
 
 ## Windows storage and clocks
 
-Run from the checkout root. When packaging a binary separately, copy [resources/zoneinfo.zip](../resources/README.md) under `resources` in the working directory. This supplies named time zones without a separate system installation. A missing or changed archive stops operations that need those clocks. UTC needs no archive.
+Run from the checkout root. When packaging a binary separately, copy [resources/zoneinfo.zip](../resources/README.md) under `resources` in the working directory and include the notice and other files listed in [Check a proposed Windows artifact](#check-a-proposed-windows-artifact). This supplies named time zones without a separate system installation. A missing or changed archive stops operations that need those clocks. UTC needs no archive.
 
 Use a local NTFS directory for disposable stores. The [pinned database library](https://github.com/anomalyco/blood/blob/v0.0.23/pkg/bsqlite/README.md) holds an exclusive Windows writer lease until the connection closes. Close other database handles before reopening a store in a different tool. On a busy response, wait and retry the same command with the same key.
 
 ## Check a proposed Windows artifact
 
-From a trusted checkout, run the [layout test](../tests/windows_artifact.ps1) with PowerShell 7.4+ and no compiler. It checks the [clock adapter's pin](../adapters/clock/portable.blood) and the Oslo entry in the source archive, then uses tiny inert files in temporary directories. Only `ready` and `recovered` should be true. A mismatch exits nonzero. The test never runs an executable from the layout.
+From a trusted checkout, run the [layout test](../tests/windows_artifact.ps1) with PowerShell 7.4+ and no compiler. It checks the [clock adapter's pin](../adapters/clock/portable.blood) and the Oslo entry in the source archive without extracting or running an executable from the layout. Only `ready` and `recovered` should be true. A mismatch exits nonzero.
 
 ```powershell
 pwsh -NoProfile -NonInteractive -File tests/windows_artifact.ps1 -SelfTest
 ```
 
-The proposed application directory contains `SHA256SUMS` and exactly the four files below. List them in this order in the manifest. Use one lowercase SHA-256 digest, two spaces, the exact path and LF per line. Use UTF-8 without a byte order mark.
+The proposed application directory contains `SHA256SUMS` and exactly the five files below. List them in this order in the manifest. Use one lowercase SHA-256 digest, two spaces, the exact path and LF per line. Use UTF-8 without a byte order mark.
 
 | Path | Expected bytes |
 | --- | --- |
 | `INSTALL.md` | [Windows setup and calendar exercise](windows-install.md) |
 | `LICENSE` | [Project license](../LICENSE) |
+| `BLOOD-WEB-NOTICE.txt` | [Upstream Blood Web notice](licenses/blood-web.txt) |
 | `openmsp.exe` | Windows binary matching an independently trusted build digest |
 | `resources/zoneinfo.zip` | [Pinned archive](../resources/README.md), unchanged |
 
@@ -294,19 +350,17 @@ For a future candidate, use a private local directory and stop any writers. Supp
 pwsh -NoProfile -NonInteractive -File tests/windows_artifact.ps1 -Root $stage -ExecutableSha256 $sha256
 ```
 
-This verifies layout and bytes only. Before claiming installation support, verify the archive digest independently and run [the release exercise](windows-install.md) on the exact artifact and named Windows version, build and architecture. The [host model](../tests/state/windows_artifact.blood) pins the fixture script. Review changes before updating its digest.
+This verifies layout and bytes only. Before claiming installation support, verify the archive digest independently and run [the release exercise](windows-install.md) on the exact artifact and named Windows version, build and architecture. The [host model](../tests/state/windows_artifact.blood) guards the fixture script's digest; review changes before updating it.
 
 ## What CI verifies
 
-The Linux `plan` job checks contributor sources and, on pull requests, the [title and non-merge subjects](../.agents/skills/subjects.blood) and [Unreleased entry](../CONTRIBUTING.md#update-the-changelog). Its summary identifies the tree and selected checks. New PR revisions supersede earlier runs. Each `main` push has an independent run.
+The [classifier](../.agents/skills/ci.blood) and [selection script](../.github/scripts/ci-selection.sh), with [classifier tests](../.agents/skills/tests/ci.blood) and [selection tests](../.github/scripts/test-ci-selection.sh), define selection. The summary identifies the tested tree and selected checks.
 
-| Selection | Checks |
-| --- | --- |
-| `full` | Application and contributor suites, builds and CLI exercises on Linux, macOS and Windows. Linux also checks the PostgreSQL peer and [source build](toolchain.md#ci-postgresql-source-build). |
-| `guides` | Linux contributor checks, including links, examples, decision numbering and proof index. Only regular-file additions and edits to [eligible Markdown](../.agents/skills/ci.blood) qualify. Guides used by application tests, deletions and unknown paths keep the full run. |
-| `verified` | A `main` merge or PR edit reuses full PR test results. Linux repeats contributor checks, application type, lint and architecture checks, the PostgreSQL peer exercise, application build and disposable store check. PR edits still require valid metadata. |
+- `full` runs application and contributor checks, builds and native exercises on all three hosts, plus the Linux PostgreSQL peer and [source build](toolchain.md#ci-postgresql-source-build).
+- `guides` runs Linux contributor checks, including installer pin and link checks, for eligible Markdown. Deletions, unknown files and deployment inputs used by release or application checks require `full`.
+- `verified` reuses a fresh (at most 24 hours old) full same-repository PR success for the exact tree and base, with intact guard code and final confirmation. Absent, failed, pending or stale former evidence gives no reuse; a failed confirmation forces `full`.
 
-Reuse requires the same repository, PR head, base and tree, and successful results for all five jobs on the first attempt of the latest matching prior PR run within 24 hours. For a push, the first parent must be the previous `main` and the second the tested PR head. The summary links that run. Missing evidence leaves the normal checks in place. To force `full`, rerun **all jobs** or set the Actions repository variable `BLOOD_CI_FULL=true`.
+Reruns, explicit force, first rollout and changed selection inputs also force `full`; force explicitly by rerunning **all jobs** or setting the Actions repository variable `BLOOD_CI_FULL=true`.
 
 ## Verify a guide
 
@@ -318,15 +372,7 @@ blood pkg fetch
 blood test tests/guides --engine native
 ```
 
-The [reader test](../.agents/skills/tests/guides/checkout.blood) follows local Markdown links from [the README](../README.md). `Unlinked` identifies a page under `docs/` with no route from there. Paths are case-sensitive. A failed JSON check names the page and counts its `json` blocks starting at one.
-
-A `MissingTestPath` finding names a path in a `blood test` example. Check spelling, capitalization and the package directory. The [command check](../.agents/skills/tests/guides/selections.blood) recognizes `cd .agents/skills` in the same block. It checks literal paths before the first option.
-
-An `UndocumentedState` finding means the [verification guides](verification.md) lack a link to a file under `tests/state/` or its immediate suite directory.
-
-The check reads Markdown in the working tree, including unstaged edits. It skips symbolic links, `bin` and hidden directories except the top-level `.agents` and `.github`. The [guide model](verification/setup.md) covers moves, broken links, isolated pages and numbering conflicts in `docs/adr/`.
-
-The check skips remote destinations and never runs example commands. Raw HTML and unusual heading punctuation can render differently in a browser.
+The [guide tests](../.agents/skills/tests/guides/checkout.blood) and [selection checks](../.agents/skills/tests/guides/selections.blood) are the current guards for local links, example test paths and documented state files; see the [verification index](verification/setup.md) for model scope. These link and path checks read Markdown in the working tree, including unstaged edits, skip symlinks, remote destinations and hidden directories except top-level `.agents` and `.github`, and do not run examples. The [pinned shared-root Bash check](toolchain.md#when-a-root-has-to-be-shared) is the only example the guide tests execute, and only on Unix. Paths are case-sensitive; raw HTML and unusual heading punctuation can render differently in a browser.
 
 ## Manage the build cache
 
@@ -345,5 +391,5 @@ The preview removes nothing. The size is an example, in GiB. Omitting `--dry-run
 ## Diagnose setup
 
 - If the wrong compiler runs, check `command -v blood` or `(Get-Command blood).Source`. Run `blood --version` in both package directories. The build expects 0.0.23.
-- If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the x64 static libraries and CLI from one installation. Confirm `openssl version -a` selects a threaded OpenSSL 3.5+ in the 3.x series with its default provider.
+- If the linker cannot find OpenSSL, check `LIBRARY_PATH` on macOS and `$env:LIB` on Windows. Keep the CLI and libraries from one installation; on Windows keep the x64 static MD libraries together. Confirm `openssl version -a` satisfies the [native prerequisites](transport.md#dependencies).
 - A failed post-quantum handshake is a failed prerequisite. Keep the [transport policy](transport.md) intact. A local demo can use loopback. Remote endpoints require the configured mutually authenticated profile.

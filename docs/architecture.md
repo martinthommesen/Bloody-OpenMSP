@@ -6,31 +6,27 @@ A requester can send a ticket twice if the first reply never arrives. The server
 
 ## From caller to commit
 
-1. **Identify the caller.** Local `call` runs as the owner with direct access to the database. HTTP uses a configured bearer or workspace session. A [remote request](transport.md) also authenticates both peers. The principal supplies the actor, role and tenant binding. Those fields cannot be selected in a command body.
-2. **Choose the scope.** The [route](../kernel/routes.blood) declares the capability, primary partition and [retry policy](commands.md#retry-a-command). The policy determines whether the command writes. A lease claim needs a write transaction even though the result cannot be replayed. The [scope resolver](../kernel/access.blood) rejects contradictory tenant selectors. A write acquires a SQLite writer transaction before reading records. A read pins one snapshot while loading the company, directory and any incident peers. It releases the snapshot before evaluating the command against those records. Separate commands may see different commits.
-3. **Check the current state.** The [application](../application/authorization.blood) checks authority and consistency before looking up a [retry receipt](commands.md#retry-a-command). [Replay](../application/receipts.blood) can still fail when access to a record has changed. A new request goes to [one domain handler](../application/dispatch.blood).
-4. **Record the changes.** Each entity write advances its partition's journal. The outbox adds deliveries for subscribed events. A keyed command can also save a receipt outside the journal. Read-only calls cannot publish changes.
-5. **Commit once.** The [database adapter](../adapters/database/transactions.blood) encrypts the changed partitions and commits them together. A failed command can leave provisional writes in memory. The transaction and its secondary writes are discarded.
+1. **Identify the caller.** Local `call` runs as owner with direct database access. HTTP uses a bearer or workspace session, and a [remote request](transport.md) authenticates both peers. The principal supplies actor, role and tenant. A command body cannot select them.
+2. **Check scope and current authority.** The [route](../kernel/routes.blood) declares capability, primary partition and [retry policy](commands.md#retry-a-command). The [scope resolver](../kernel/access.blood) rejects contradictory tenant selectors. Writes acquire a SQLite writer transaction before reading. Reads use one snapshot and may see a different commit next time. [Authorization](../application/authorization.blood) and current access checks, including revocation, run before a [retry receipt](commands.md#retry-a-command) can replay in the current context. New work enters [one domain handler](../application/dispatch.blood).
+3. **Record and commit once.** Entity writes advance their partition journal. The outbox adds subscribed deliveries, and a keyed command can save a receipt outside it. The [database adapter](../adapters/database/transactions.blood) encrypts changed partitions and commits them with secondary writes together. Failed work discards provisional writes; read-only calls cannot publish changes.
 
-When another connection holds the store, the [database adapter](../adapters/database/open.blood) closes the refused connection and backs off before loading any company data. The first pause is 4 ms. Pauses double up to 128 ms. An interactive command has a one-second budget. A [local worker](worker.md#wait-for-other-writers) defaults to five seconds per command. Time spent trying to open the store counts toward that budget. An isolated `verify-store` run has separate [verification behavior](../adapters/database/verification.blood). The adapter never repeats command execution or commit. A busy error during either step goes back to the caller.
+When another connection holds the store, the [database adapter](../adapters/database/open.blood) closes the refused connection and backs off before loading company data. Interactive commands and [local workers](worker.md#wait-for-other-writers) have separate bounded budgets, including time opening the store. Isolated `verify-store` has separate [verification behavior](../adapters/database/verification.blood). The adapter never repeats execution or commit. A busy error goes back to the caller.
 
-[Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter reads the clock and the directory. It rejects a missing or expired assignment before opening company data. The [assignment check](../domains/operator_assignments/access.blood) matches that period to the original company approval before loading time zones or retry pages. The same assignment binds the [retry fingerprint](../kernel/receipts.blood). A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
+[Provider operator access](administration.md#assign-a-provider-operator) uses two checks. After opening the transaction, the adapter rejects a missing or expired assignment before company data. The [assignment check](../domains/operator_assignments/access.blood) matches the period to the original approval and binds the [retry fingerprint](../kernel/receipts.blood). A directory entry alone cannot authorize work. Approval or revocation commits the company decision and directory projection together.
 
 ## Workspace commands
 
-The [request handler](../workspace/http.blood) checks the browser session. It binds [WorkspaceQueries](../workspace/commands.blood) to that person and [ReviewSeals](../workspace/form_review.blood) to the server key. The [page renderer](../workspace/layout.blood) can read data and prepare reviews. Each query includes a company. The query layer rejects a write before opening the store. The normal command path still checks the actor, company and current permissions, including on [comparisons across companies](workspace.md#compare-two-companies).
-
-Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. A form chooses the operation and constructs its fields. The [command layer](../workspace/commands.blood) applies the current company and submitted action key and refuses a read. Withdrawal of a shared article goes to the provider. Its company is only the return link.
+The [request handler](../workspace/http.blood) binds browser sessions to [WorkspaceQueries](../workspace/commands.blood) and [ReviewSeals](../workspace/form_review.blood) to the server key. Queries include a company and refuse writes before opening the store. Only the [screen handler](../workspace/http/screens.blood) for a submission or attachment change provides `FormActions`. The [command layer](../workspace/commands.blood) rechecks company, action key and current permissions, including across [companies](workspace.md#compare-two-companies). Shared-article withdrawal goes to the provider.
 
 ## Module boundaries
 
-When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and the [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate a delivery without depending on sockets.
+When an event exceeds the webhook size limit, the command must fail before the ticket commits. Both the [queue](../domains/deliveries/queue.blood) and [sender](../transport/socket.blood) need the limit. Keeping it in [transport policy](../transport/policy/payload.blood) lets the queue validate without depending on sockets.
 
-The [layer check](../.agents/skills/review-architecture/layers.blood) reports dependencies and declared effects during the [build](development.md#build-and-test). For example, `domains/deliveries -> transport (2)` points to two references from the delivery domain to the transport adapter. The [model](verification/setup.md) describes the limits of this check.
+The [layer check](../.agents/skills/review-architecture/layers.blood) checks dependencies, declared effects and resolved boundary calls during the [build](development.md#build-and-test) and reports violations. The [model](verification/setup.md) describes its limits.
 
 ## Which records move together?
 
-Each tenant has a separate active SQLite row and [sealed journal segments](#journal-segments). The reserved `_provider` row holds the tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory. A command can touch more than one partition.
+Each tenant has a separate active SQLite row and [sealed journal segments](#journal-segments). The reserved `_provider` row holds tenant directory, shared catalog, shared knowledge and resource signals. The route selects the primary partition. Tenant transactions also load the directory, so one command can touch more than one partition.
 
 | Operation | Transaction boundary |
 | --- | --- |
@@ -38,44 +34,34 @@ Each tenant has a separate active SQLite row and [sealed journal segments](#jour
 | Publish shared knowledge | Write the provider copy and the source tenant's promotion record together. A later edit to the source leaves the published copy unchanged. |
 | Coordinate a [major incident](work.md#coordinate-a-major-incident) | The owner can load a master ticket's participating tenants. The adapter checks each child tenant before committing membership and affected peer changes. |
 
-A failed local transaction can discard its provisional writes. It cannot undo a request already sent to a provider. The [worker](worker.md) closes the transaction before making a network call, then records the result in a separate command. Uncertain changes need [reconciliation](orders.md).
+A failed local transaction can discard provisional writes, but cannot undo a request already sent to a provider. The [worker](worker.md) closes the transaction before making a network call and records the result in a separate command. Uncertain changes need [reconciliation](orders.md).
 
 ## Read a collection
 
-[Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records. Each read still depends on the current caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot; a later request can see different data and a different order.
+[Secondary indexes](../kernel/lookups.blood) narrow a search to candidate records. Each read still depends on the current caller’s visibility. A [selection](../kernel/selection.blood) belongs to one snapshot. A later request can see different data and a different order.
 
 ## Storage protection
 
-[Encryption](../kernel/encryption.blood) seals the current state, each retry page and each completed journal segment before SQLite receives them. This covers receipts, attachments and private rows. A profile has a second envelope inside the tenant partition.
+[Encryption](../kernel/encryption.blood) seals current state, retry pages and completed journal segments before SQLite receives them. It covers receipts, attachments, private rows and profiles. AES-256-GCM authenticates format, tenant and purpose and binds each object to its subject, slot or offset. Reads authenticate before decoding; derived keys are wiped on ordinary exits.
 
-Each seal uses a 32-byte random salt and a 12-byte nonce. HKDF-SHA-256 derives a 32-byte key from the root, salt and context. AES-256-GCM authenticates the format, tenant and purpose. It binds a profile to its subject, a receipt page to its slot and a journal segment to its absolute offset. Reads authenticate before decoding the contents. Blood's linear secret wrapper and deferred cleanup wipe derived keys on ordinary exits.
-
-Choose a [private database and key](../README.md#try-a-private-local-database) for a new installation. Use the same build for all readers, writers and workers. The [current format](../kernel/encryption.blood) is `openmsp/v25/aes-256-gcm`. It retains the [scoped onboarding decision](readiness.md) and installation evidence introduced in v24. A [service credit](reference/decision-finance.md#authorizedecisionexport) now reserves part of a frozen charge. A v24 process would allow a second correction against the same amount.
+Choose a [private database and key](../README.md#try-a-private-local-database) for a new installation. Use one build for all readers, writers and workers; do not mix v25 with v24. The [current format](../kernel/encryption.blood) is v25, which preserves the [scoped onboarding decision](readiness.md) and installation evidence from v24. A v24 process would allow a second [service credit](reference/decision-finance.md#authorizedecisionexport) correction against the same frozen charge.
 
 A restored database needs its original key. [Verify the copy](store-recovery.md) against a trusted checkpoint before resuming work. If the build rejects the format, preserve the file and follow the [store format guide](store-formats.md). There is no migration command.
 
-The authenticated partition includes [secondary keys](../kernel/lookups.blood) for work references, catalog editions, tenant overrides and inventory subjects. [TM Forum detail requests](protocols.md#integrate-a-service-client) use those keys after authorization.
-
-The [application](../application/details.blood) pairs each collection with its command and result key. For one item the adapter supplies the collection and ID. The lookup rejects writes, a different command or an empty ID before reading a row. The HTTP adapter builds the representation and validator after the read.
-
-The [store audit](../application/store_audit.blood) rebuilds the keys from the live rows and checks that both agree. The store retains [usage evidence](usage.md), ordered retry fingerprints, approved order terms, connector ownership history and revision-bound actions.
+[Secondary keys](../kernel/lookups.blood) support [TM Forum detail requests](protocols.md#integrate-a-service-client). The [application](../application/details.blood) validates reads against their command and result key; the [store audit](../application/store_audit.blood) rebuilds keys from live rows.
 
 ## Journal segments
 
-A company with frequent measurements can have many changes to the same equipment. The [journal](../kernel/journal.blood) keeps the next sequence number independent of how that history is stored.
+Frequent measurements can create many changes to the same equipment. The [journal](../kernel/journal.blood) keeps the next sequence number independent of how history is stored.
 
-- The active row holds the latest records, fewer than 128 recent changes and a checkpoint. The checkpoint records the number of archived entries, the first and last hashes of that prefix and the IDs of deleted directory users. A responder who lost their managed account stays unavailable.
-- On reaching 128 changes, the [database adapter](../adapters/database/segments.blood) validates the sequence, tenant, hashes and links before inserting a new immutable segment. One command can fill several segments. The checkpoint and new segments commit together with the affected records, outbox and retries.
-- Operational commands use the active row. A new change links to the previous entry even when the last segment ended exactly at the checkpoint. A retry, resource notification or cursor still refers to the same absolute sequence.
-- Audit, sync, usage and [service exercise](service-exercises.md) commands read the complete history within a single snapshot. They authenticate each segment and reconstruct the checkpoint before using the history. A missing segment stops these commands. Ordinary operational reads and writes do not check archived pages. Run `VerifyAuditChain` to check a company's whole journal. Restore the entire database from a verified backup if a page is missing.
+- The active row holds recent records, a checkpoint and deleted directory user IDs; a responder who lost their managed account stays unavailable. The [database adapter](../adapters/database/segments.blood) seals immutable segments; checkpoint and segment commit with records, outbox and retries.
+- Operational commands use the active row; retries, notifications and cursors keep the same absolute sequence across boundaries. Audit, sync, usage and [service exercise](service-exercises.md) commands read complete history in one snapshot and authenticate every segment. A missing segment stops them; ordinary operations do not check archived pages. Run [VerifyAuditChain](reference/evidence.md#verifyauditchain) to check the whole journal, and restore the whole database from a [verified backup](store-recovery.md) if a page is missing.
 
 ## Retry receipts
 
-A retry can return the original result even after the record changes. Restore all three SQLite tables from one snapshot. Recover the matching key from separate secure storage.
+A retry can return the original result even after the record changes. Restore the whole database from one snapshot with its original key; keep the key separate. See the [recovery guide](store-recovery.md).
 
-Once [authorization](../application/authorization.blood) succeeds, the [kernel](../kernel/receipts.blood) signs the replay identity. The first byte of that 32-byte identifier selects one of 256 possible [receipt pages](../adapters/database/receipts.blood). The full identifier selects the result within the page. Two commands that land on the same page retain distinct receipts. Each page grows as needed. There is no eviction.
-
-The authenticated partition tracks the exact [encrypted revision](../kernel/receipt_pages.blood) of each occupied slot. A missing, stale or misplaced page fails the matching command before any domain work. A command that needs no receipt opens no page. Unrelated pages remain unchecked until accessed. Changing one page and its partition metadata shares the same transaction as the domain writes. Restoring the entire database to an older snapshot rolls back both the records and those checks. Keep an independent trusted backup and compare the audit head before resuming external work.
+Retained [receipts](../kernel/receipts.blood) use [receipt pages](../adapters/database/receipts.blood) that grow as needed with no eviction. The authenticated partition checks each required page against its stored [revision](../kernel/receipt_pages.blood); a missing, stale or misplaced page fails before domain work, while unrelated pages remain unchecked until accessed. Restoring an older snapshot rolls back both records and checks. Keep an independent trusted backup and compare the audit head before resuming external work.
 
 ## Trade-offs
 

@@ -24,13 +24,8 @@ Compare `brief.work_version` with the ticket. The `evidence_digest` identifies t
 
 ## Verify the behavior
 
-Run both selections from the checkout root.
+Run `blood test tests/analysis tests/state/incident_brief.blood tests/state/incident_delivery.blood tests/state/incident_reading.blood --engine native` from the checkout root.
 
-```sh
-blood test tests/analysis tests/state/incident_brief.blood tests/state/incident_delivery.blood tests/state/incident_reading.blood --engine native
-blood test tests/workspace/analysis.blood tests/workspace/guided.blood tests/state/workspace/incident_citation.blood --engine native
-```
+The [analysis scenarios](../tests/analysis/), [ticket state checks](../tests/state/incident_brief.blood), [delivery state checks](../tests/state/incident_delivery.blood), [reading limits](../tests/state/incident_reading.blood), [workspace analysis scenarios](../tests/workspace/analysis.blood) and [citation model](../tests/state/workspace/incident_citation.blood) are covered by the [incident analysis proofs](verification/service-desk.md#investigate-incidents-and-page-responders). The [proof limits](verification.md#what-the-proofs-cover) record the aggregate scope. A citation identifies the revision shown without granting article access, and an optional or oversized reading never suppresses the rest of the assessment.
 
-The [ticket model](../tests/state/incident_brief.blood) covers 40 states and 320 transitions. The [delivery model](../tests/state/incident_delivery.blood) covers 24 states and 192 transitions across direct reports, related cases, interruption, recovery, closure, invalid links, staff access and serialized restart. The [reading model](../tests/state/incident_reading.blood) checks consistency, visibility and library size.
-
-The [workspace tests](../tests/workspace/analysis.blood) follow a request from **Get help** to a technician’s investigation and open a ranked search result after the article changes. Require exhaustive `Proved` for the [citation model](../tests/state/workspace/incident_citation.blood) across 15 states and 90 transitions. It follows links from all three screens when the article is unchanged, edited, restricted to provider staff, deleted or made public again. Each case checks the initiating reader and an operator against the current audience. These checks exclude simultaneous edits, browser interaction and diagnostic accuracy on real incidents.
+These checks exclude simultaneous edits, browser interaction and diagnostic accuracy on real incidents.

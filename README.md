@@ -5,7 +5,7 @@ OpenMSP is a service management workspace for providers and enterprise teams. Re
 - **See what changed.** Read the [changelog](CHANGELOG.md) for features, fixes, security changes and breaking changes since the first commit.
 - **Explore the product.** Start with the [company overview](docs/overview.md), [service scenarios](docs/service-platform.md) and [glossary](GLOSSARY.md). [Review an accepted service](docs/service-decisions.md) with a customer, compare a change or renewal, rehearse an exit and check an outcome fee.
 - **Run a workspace.** [Choose a process](docs/runtime.md), [identify what to back up or reconnect](docs/dependencies.md) and [monitor a company](docs/operations-metrics.md).
-- **Make a change.** [Follow a transaction](docs/architecture.md) and [make your first contribution](CONTRIBUTING.md). The [instruction study](evidence/agent-text/results.md) compares three levels of project guidance.
+- **Make a change.** [Follow a transaction](docs/architecture.md) and [make your first contribution](CONTRIBUTING.md).
 
 ## Build
 

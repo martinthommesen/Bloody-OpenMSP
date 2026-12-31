@@ -5,7 +5,7 @@ Two collectors agreed that a carrier failed. Did the backup keep the warehouse o
 ## Run a controlled exercise
 
 1. Prepare the expected timeline before injecting faults. Use the service design, agreed responsibilities, customer permissions and an independent observation of the scenario. Keep the original file with the run record. The application cannot establish who wrote it or whether the observation was independent.
-2. Enroll a [delivery](impacts.md#enroll-a-delivery), obtain the required [sign-off](readiness.md) and review [automatic action policy](assurance.md). Start a separate [measurement period](reliability.md) on the current delivery. Use one period per affected service. A period must be nonempty, last at most seven days and use whole UTC intervals.
+2. Enroll a [delivery](impacts.md#enroll-a-delivery), obtain the required [sign-off](readiness.md) and review [automatic action policy](assurance.md). Start a separate [measurement period](reliability.md) on the current delivery. Use one period per affected service. Use whole UTC intervals; the comparison requires an ended, nonempty period of at most seven days.
 3. Assess the healthy baseline, the injected faults and the recovery. Leave time for any recovery hold and a fresh reading from each required path. Include a control where a surviving alternative prevents an outage. Keep [worker timers](worker.md) running and check actual collection times. Repeated assessments can reuse a still-fresh observation.
 4. End the period while inside its final interval. Wait for the exclusive end time. The comparison includes all completed intervals, including quiet ones. It never switches monitoring, edits an incident or issues a notice.
 

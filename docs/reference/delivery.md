@@ -56,7 +56,7 @@ Read a page of active `subscriptions`, optionally filtered by `tmf_api_code`. Th
 
 Write · Access `admin` · Scope `tenant` · Retry `replay`
 
-Pass `subscription_id` and the reviewed `expected_version` to deactivate this destination and retire undeliverable work. Already delivered messages remain at their recipients.
+Pass `subscription_id` to deactivate this destination and retire undeliverable work. Include `expected_version` to reject a stale edit. Already delivered messages remain at their recipients.
 
 ## ListWebhookDeliveries
 

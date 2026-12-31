@@ -8,7 +8,7 @@ Follow [the knowledge guide](../knowledge.md) for working examples. Search and s
 
 Read · Access `any` · Scope `tenant` · Retry `read_only`
 
-Supply `query_text` of up to 1,024 bytes. `top_k` defaults to 20 and is capped at 50. An empty query finds recent articles. Optional `entry_kind` and `retrieval` narrow or tune the search. Returns visible `results` with citations.
+Optionally supply `query_text` of up to 1,024 bytes. `top_k` defaults to 20 and is capped at 50. An omitted or empty query finds recent articles. Optional `entry_kind` and `retrieval` narrow or tune the search. Returns visible `results` with citations.
 
 ## ListKnowledgeEntries
 

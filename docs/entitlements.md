@@ -82,6 +82,6 @@ The decision and effective deadlines exclude the instant itself. A customer requ
 
 ## Verify the boundaries
 
-Run `blood test tests/subscriptions/entitlements tests/state/subscriptions tests/workspace/service_orders/entitlements.blood --engine native`. The [journey](../tests/subscriptions/entitlements/journey.blood) covers a delegated site order and signed service activation. [Usage scenarios](../tests/subscriptions/entitlements/usage.blood) cover UTC month boundaries and reservations. The [verification index](verification.md) records each model’s finite scope.
+Run `blood test tests/subscriptions/entitlements tests/state/subscriptions tests/workspace/service_orders/entitlements.blood --engine native`. The [journey](../tests/subscriptions/entitlements/journey.blood) covers a delegated site order and signed service activation. [Usage scenarios](../tests/subscriptions/entitlements/usage.blood) cover UTC month boundaries and reservations. The [verification index](verification.md) records the finite model scope.
 
 The current implementation rebuilds a subscription’s balance from the company’s local usage journal. Costs grow with retained history. This is a synthetic deployment with whole units, explicit provider entries and a UTC calendar. It has no external meter ingestion or automatic overage billing.

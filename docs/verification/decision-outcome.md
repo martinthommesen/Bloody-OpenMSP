@@ -9,11 +9,11 @@ blood test tests/decisions/outcome tests/state/decisions/outcome
 blood test tests/state/decisions/outcome --engine native
 ```
 
-The model requires a nonempty `Proved` verdict, **600 states and 10,800 generated edges**. It varies five attempt kinds, five evidence sets, three work states, four clock boundaries and two approval conditions. Each state exercises the production proof calculation and transition rules for approval, attempts, verification, acceptance, proposal, authorization eligibility and rework. Only complete, current proof after manual or workflow completion may advance a charge. The two-effect case checks a 10-second rework window and 30-second proof lifetime. A later positive observation cannot override a contradiction in the same attempt.
+The model varies attempt kinds, evidence sets, work states, clock boundaries and approval conditions. Each state exercises the production proof calculation and transition rules for approval, attempts, verification, acceptance, proposal, authorization eligibility and rework. Only complete, current proof after manual or workflow completion may advance a charge. The two-effect case checks a 10-second rework window and 30-second proof lifetime. A later positive observation cannot override a contradiction in the same attempt.
 
 Each state also checks whether the current scope permits acceptance. Replacing that scope removes the actions for a new attempt, proof, acceptance and rework. The model treats authority as a current or revoked input. It excludes directory lookup, cryptographic seals, transport, concurrent database writers, unbounded histories and external accounting.
 
-The same 600 states exercise the customer report. It must label both effects and show the recorded decision revisions or a dash for missing evidence. The synthetic witness and private source references must stay out of that report. The model checks the rendered labels. Screen layout needs a browser check.
+The same states exercise the customer report. It must label both effects and show the recorded decision revisions or a dash for missing evidence. The synthetic witness and private source references must stay out of that report. The model checks the rendered labels. Screen layout needs a browser check.
 
 Open the [phone view](images/outcome-review.png) and compare it with the provider’s **Service outcome** page. At 390 pixels wide the labels sit beside their values. At 1440 pixels each observation occupies a single row. Follow each link under **Private draft from the local assistant** as a provider. Check that it highlights the matching attempt or observation. Sign in as the customer and confirm the observations remain visible without the private links or costs.
 

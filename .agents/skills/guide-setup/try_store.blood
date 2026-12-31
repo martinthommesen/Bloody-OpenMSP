@@ -157,7 +157,9 @@ pub fn main() -> u8 needs { std.sys.Host } {
     }
     if status == 0 { std.sys.Stdio.eprintln("CLI store check passed. Found one INC-1 after replay and reopening the store. Verified the audit chain.") }
     if status != 0 { return status }
-    relay_check(original.binary,original.windows)
+    let relay = relay_check(original.binary,original.windows)
+    if relay != 0 { return relay }
+    restore_check(original.binary,original.windows)
 }
 
 // A second, independent store exercises the reviewed problem links. Every
@@ -408,5 +410,114 @@ priv fn relay_report(move answer: Result<RelayEvidence,RelayStep>,closed: bool) 
             std.sys.Stdio.eprintln(std.json.encode(records))
             0
         }
+    }
+}
+
+@derive(Copy,Eq,Show,std.Enum)
+priv enum RestoreStep { Setup, Initialize, Status, Company, Calendar, Snapshot, Backup, Restore, Checkpoint, Mismatch, RestoredStatus, RestoredCalendar, Original }
+
+@derive(std.Json)
+priv struct NamedCalendar { priv name: str, priv iana_timezone: str }
+
+@derive(std.Json)
+priv struct CalendarReply { priv calendar: NamedCalendar }
+
+@derive(std.Json)
+priv struct CalendarList { priv calendars: Vec<NamedCalendar> }
+
+@derive(std.Json)
+priv struct Snapshot { priv snapshot_id: str }
+
+priv fn oslo_calendar(calendar: NamedCalendar) -> bool {
+    calendar.name == "Oslo" && calendar.iana_timezone == "Europe/Oslo"
+}
+
+priv fn calendar_list_ok(raw: str) -> bool {
+    let list = std.json.decode<CalendarList>(raw) ?? return false
+    list.calendars.len() == 1 && oslo_calendar(list.calendars[0].clone())
+}
+
+priv fn snapshot_ok(raw: str) -> bool {
+    let id = (std.json.decode<Snapshot>(raw) ?? return false).snapshot_id
+    if id.len() != 64 { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+priv fn invoke(paths: Paths,key: str,args: Vec<str>) -> std.sys.Command {
+    let cmd = command(paths,.Verify,key)
+    cmd.args = args.clone()
+    cmd
+}
+
+priv fn run_cli(cmd: std.sys.Command,step: RestoreStep,must_pass: bool)
+    -> std.sys.Output needs { std.sys.Process } fails { RestoreStep } {
+    let result = std.sys.Process.run_status(cmd) ?? fail step
+    if result.timed_out || (must_pass && !(result.status is .Code { code:0 })) { fail step }
+    result
+}
+
+priv fn phase_ok(paths: Paths,phase: Phase,key: str,step: RestoreStep)
+    -> str needs { std.sys.Process } fails { RestoreStep } {
+    let raw = run_cli(command(paths,phase,key),step,true)?.stdout.trim()
+    if !accepts(phase,raw,"") { fail step }
+    raw
+}
+
+priv fn restore_exercise(live: Paths,restored: Paths,live_dir: str,backup_db: str,key: str)
+    needs { std.sys.Fs,std.sys.Process } fails { RestoreStep } {
+    let _ = phase_ok(live,.Initialize,key,.Initialize)?
+    let _ = phase_ok(live,.Status,key,.Status)?
+    let _ = phase_ok(live,.Company,key,.Company)?
+    let upsert = std.json.decode<CalendarReply>(run_cli(invoke(live,key,["call","UpsertBusinessCalendar",r#"{"tenant_id":"acme","name":"Oslo","iana_timezone":"Europe/Oslo"}"#]),.Calendar,true)?.stdout.trim()) ?? fail .Calendar
+    if !oslo_calendar(upsert.calendar) { fail .Calendar }
+    if !calendar_list_ok(run_cli(invoke(live,key,["call","ListBusinessCalendars",r#"{"tenant_id":"acme"}"#]),.Calendar,true)?.stdout.trim()) { fail .Calendar }
+    let snapshot_text = run_cli(command(live,.Verify,key),.Snapshot,true)?.stdout.trim()
+    if !snapshot_ok(snapshot_text) { fail .Snapshot }
+    let checkpoint = (std.json.decode<Snapshot>(snapshot_text) ?? fail .Snapshot).snapshot_id
+    // Every CLI process above has exited; copy only the closed standalone database.
+    if (std.sys.Fs.list(live_dir) ?? fail .Backup).len() != 1 { fail .Backup }
+    let original = std.sys.Fs.read(live.db) ?? fail .Backup
+    std.sys.Fs.write(backup_db,original) ?? fail .Backup
+    let backup_copy = std.sys.Fs.read(backup_db) ?? fail .Backup
+    if backup_copy != original { fail .Backup }
+    std.sys.Fs.write(restored.db,backup_copy) ?? fail .Restore
+    let verified = run_cli(invoke(restored,key,["verify-store","--expect",checkpoint.clone()]),.Checkpoint,true)?
+    if !snapshot_ok(verified.stdout.trim()) || (std.json.decode<Snapshot>(verified.stdout.trim()) ?? fail .Checkpoint).snapshot_id != checkpoint { fail .Checkpoint }
+    let wrong = std.text.repeat("0",64)
+    if wrong == checkpoint { fail .Mismatch }
+    let rejected = run_cli(invoke(restored,key,["verify-store","--expect",wrong]),.Mismatch,false)?
+    if !(rejected.status is .Code { code:1 }) || !rejected.stdout.is_empty() ||
+        !rejected.stderr.contains(r#""status":409"#) || !rejected.stderr.contains(r#""code":"aborted""#) ||
+        !rejected.stderr.contains("expected snapshot") { fail .Mismatch }
+    let _ = phase_ok(restored,.Status,key,.RestoredStatus)?
+    if !calendar_list_ok(run_cli(invoke(restored,key,["call","ListBusinessCalendars",r#"{"tenant_id":"acme"}"#]),.RestoredCalendar,true)?.stdout.trim()) { fail .RestoredCalendar }
+    if (std.sys.Fs.read(live.db) ?? fail .Original) != original { fail .Original }
+}
+
+priv fn restore_check(binary: str,windows: str) -> u8 needs { std.sys.Env,std.sys.Fs,std.sys.Process,std.sys.Stdio } {
+    let dir = std.r#test.TempDir.with_prefix("openmsp-restore") ?? { std.sys.Stdio.eprintln("Cannot create the closed-store check directory."); return 1 }
+    defer dir.close_quiet()
+    let live = dir.join("live") ?? { std.sys.Stdio.eprintln("Cannot select the closed-store directory."); return 1 }
+    let backup = dir.join("backup") ?? { std.sys.Stdio.eprintln("Cannot select the backup directory."); return 1 }
+    let restored = dir.join("restored") ?? { std.sys.Stdio.eprintln("Cannot select the restored directory."); return 1 }
+    let created = (try std.sys.Fs.create_dir_mode(live,448)) is .Ok && (try std.sys.Fs.create_dir_mode(backup,448)) is .Ok && (try std.sys.Fs.create_dir_mode(restored,448)) is .Ok
+    if !created { std.sys.Stdio.eprintln("Cannot prepare private closed-store directories."); return 1 }
+    // Windows reads resources/zoneinfo.zip relative to cwd; keep cwd at the checkout while DB paths stay private and explicit.
+    let checkout = std.sys.Fs.resolve(".") ?? { std.sys.Stdio.eprintln("Cannot select the checkout directory."); return 1 }
+    let live_db = std.path.join_in(std.path.host_flavor(),live,"openmsp.db")
+    let backup_db = std.path.join_in(std.path.host_flavor(),backup,"openmsp.db")
+    let restored_db = std.path.join_in(std.path.host_flavor(),restored,"openmsp.db")
+    let live_paths = Paths { binary:binary.clone(),root:checkout.clone(),db:live_db,windows:windows.clone() }
+    let restored_paths = Paths { binary:binary.clone(),root:checkout.clone(),db:restored_db,windows:windows.clone() }
+    let key = match (try phase_ok(live_paths,.Key,"",.Setup)) {
+        .Ok(value) => value,
+        .Err(_) => { std.sys.Stdio.eprintln("Closed-store check failed at Setup."); return 1 }
+    }
+    defer std.text.zeroize(mut key)
+    let answer = try restore_exercise(live_paths,restored_paths,live,backup_db,key)
+    match answer {
+        .Err(step) => { std.sys.Stdio.eprintln("Closed-store check failed at ${std.text.show(step)}."); 1 }
+        .Ok(_) => { std.sys.Stdio.eprintln("CLI closed-store restore check passed. Verified the same Oslo calendar and snapshot after restoring a closed copy."); 0 }
     }
 }

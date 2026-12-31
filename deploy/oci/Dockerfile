@@ -14,8 +14,13 @@ RUN --network=none --mount=type=bind,target=/inputs \
     while read -r digest package; do set -- "$@" "$package"; done < ubuntu-amd64.sha256 && \
     DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC dpkg --install "$@" && \
     install -d -m 0755 /opt/openmsp && \
+    test -s BLOOD-WEB-NOTICE.txt && \
     install -m 0555 openmsp /opt/openmsp/ && \
-    install -m 0444 LICENSE package.blood package.lock INSTALL.md RELEASE.json SHA256SUMS /opt/openmsp/
+    install -m 0444 LICENSE BLOOD-WEB-NOTICE.txt package.blood package.lock INSTALL.md RELEASE.json SHA256SUMS /opt/openmsp/ && \
+    cd /opt/openmsp && \
+    printf '%s  SHA256SUMS\n' "$MANIFEST_SHA256" | sha256sum --check --strict - && \
+    sha256sum --check --strict SHA256SUMS && \
+    test -s BLOOD-WEB-NOTICE.txt
 
 WORKDIR /opt/openmsp
 USER 10001:10001

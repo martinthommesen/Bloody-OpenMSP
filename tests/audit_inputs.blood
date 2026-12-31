@@ -1,0 +1,131 @@
+namespace openmsp
+
+priv fn malformed(key: str, raw: str) -> Doc fails { Fault } {
+    let q = Doc {}
+    q.fields.insert(key.clone(), std.json.Value.parse(raw) ?? fail conflict("invalid test value"))
+    q
+}
+
+priv fn bad_u64() -> Vec<str> { ["null", "true", "false", "\"false\"", "\"1\"", "\"x\"", "-1", "1.0", "1e0", "1.5", "18446744073709551616", "[]", "{}"] }
+
+priv fn bad_bool() -> Vec<str> { ["null", "0", "1", "-1", "1.0", "1e0", "1.5", "18446744073709551616", "\"false\"", "\"true\"", "\"0\"", "\"1\"", "\"x\"", "[]", "{}"] }
+
+priv fn refused_invalid(mut t: Tx, op: Operation, input: Doc) -> bool {
+    let attempt = try commit_test(mut t, op, input)
+    attempt is .Err(e) && e.status == 400 && e.code == "invalid_argument"
+}
+
+priv fn rejects_all(mut t: Tx, op: Operation, keys: Vec<str>, values: Vec<str>) fails { Fault } {
+    for key in keys {
+        for raw in values {
+            if !refused_invalid(mut t, op, malformed(key, raw)?) { fail conflict("accepted malformed $key=$raw") }
+        }
+    }
+}
+
+priv fn seed(mut t: Tx, count: u64) fails { Fault } {
+    for i in 1..=count { let _ = commit_test(mut t, .CreateWorkItem, audit_incident(i))? }
+}
+
+test "audit inputs reject malformed scalars on empty and populated stores" {
+    for populated in [false, true] {
+        let t = trial_tx()
+        if populated {
+            seed(mut t, 2)?
+            let _ = commit_test(mut t, .SealMerkleAnchor, Doc {})?
+        }
+        rejects_all(mut t, .ListAuditEntries, ["from_seq", "to_seq"], bad_u64())?
+        rejects_all(mut t, .ListAuditEntries, ["descending", "verify"], bad_bool())?
+        rejects_all(mut t, .ListMerkleAnchors, ["verify"], bad_bool())?
+        rejects_all(mut t, .SealMerkleAnchor, ["max_batch_entries", "expected_from_seq"], bad_u64())?
+        assert refused_invalid(mut t, .GetMerkleProof, Doc {})
+        rejects_all(mut t, .GetMerkleProof, ["tenant_seq"], bad_u64())?
+    }
+}
+
+test "audit validation follows authorization" {
+    let t = trial_tx()
+    t.who.role = .Client
+    assert refused_command(mut t, .ListAuditEntries, malformed("descending", "null")?, 403)
+    assert refused_command(mut t, .ListMerkleAnchors, malformed("verify", "null")?, 403)
+    assert refused_command(mut t, .GetMerkleProof, malformed("tenant_seq", "null")?, 403)
+    t.who.role = .Auditor
+    assert refused_command(mut t, .SealMerkleAnchor, malformed("max_batch_entries", "null")?, 403)
+    assert refused_command(mut t, .SealMerkleAnchor, malformed("expected_from_seq", "null")?, 403)
+}
+
+test "audit and seal controls preserve defaults, bounds, booleans and corrupt distinction" {
+    let t = trial_tx()
+    let empty = commit_test(mut t, .ListAuditEntries, Doc {})?
+    assert empty.items("entries").is_empty() && !empty.has("verification")
+    assert commit_test(mut t, .ListAuditEntries, field("verify", true))?.child("verification").flag("chain_intact")
+    let zero = try commit_test(mut t, .GetMerkleProof, field("tenant_seq", 0u64))
+    assert zero is .Err(e) && e.status == 404 && e.code == "not_found"
+    assert commit_test(mut t, .ListMerkleAnchors, field("verify", true))?.child("verification").flag("chain_intact")
+    seed(mut t, 3)?
+    let zero_bounds = commit_test(mut t, .ListAuditEntries, parse(r#"{"from_seq":0,"to_seq":0,"descending":false,"verify":false}"#)?)?
+    assert zero_bounds.items("entries").len() == 3 && zero_bounds.items("entries")[0].child("seal").num("tenant_seq") == 1 &&
+        zero_bounds.items("entries")[2].child("seal").num("tenant_seq") == 3 && !zero_bounds.has("verification")
+    let range = commit_test(mut t, .ListAuditEntries, parse(r#"{"from_seq":1,"to_seq":2,"descending":true,"verify":true}"#)?)?
+    assert range.items("entries").len() == 2 && range.items("entries")[0].child("seal").num("tenant_seq") == 2 &&
+        range.items("entries")[1].child("seal").num("tenant_seq") == 1 && range.child("verification").flag("chain_intact")
+    let one = commit_test(mut t, .SealMerkleAnchor, parse(r#"{"max_batch_entries":1,"expected_from_seq":1}"#)?)?
+    let proof = commit_test(mut t, .GetMerkleProof, field("tenant_seq", 1u64))?
+    assert one.read<Doc>("anchor")?.num("to_seq") == 1 && proof.flag("proof_verified")
+    assert commit_test(mut t, .ListMerkleAnchors, field("verify", true))?.items("anchors").len() == 1
+    assert refused_command(mut t, .SealMerkleAnchor, field("expected_from_seq", 1u64), 409)
+    let zero_batch = commit_test(mut t, .SealMerkleAnchor, field("max_batch_entries", 0u64))?
+    assert zero_batch.read<Doc>("anchor")?.num("from_seq") == 2 && zero_batch.read<Doc>("anchor")?.num("to_seq") == 3
+    assert refused_command(mut t, .SealMerkleAnchor, field("expected_from_seq", 1u64), 409)
+    assert commit_test(mut t, .SealMerkleAnchor, Doc {})?.flag("no_unanchored_entries")
+    let corrupt = trial_tx()
+    seed(mut corrupt, 1)?
+    corrupt.data.journal[0].change.actor = "altered"
+    assert refused_invalid(mut corrupt, .SealMerkleAnchor, malformed("max_batch_entries", "null")?)
+    assert refused_command(mut corrupt, .SealMerkleAnchor, Doc {}, 409)
+}
+
+test "malformed public seal leaves persisted state unchanged then corrected key succeeds once and replays" {
+    provide { std.sys.Host } {
+        for state in ["empty", "pending", "sealed"] {
+            let dir = std.r#test.TempDir.with_prefix("audit-inputs-$state")?
+            defer dir.close_quiet()
+            let s = transport_fixture(dir.join("audit.db")?)?
+            if state != "empty" {
+                let _ = test_owner(s, .CreateWorkItem, audit_incident(1))?
+                let _ = test_owner(s, .CreateWorkItem, audit_incident(2))?
+            }
+            if state == "sealed" {
+                let _ = test_owner(s, .SealMerkleAnchor, field("idempotency_key", "setup"))?
+            }
+            let before = inspect_store(s.path, s.secret, "")?
+            assert before.anchors == (if state == "sealed" { 1 } else { 0 }) &&
+                before.receipts == (if state == "sealed" { 1 } else { 0 }) &&
+                before.journal_entries == (if state == "empty" { 1 } else if state == "pending" { 3 } else { 4 })
+            let bad_batch = parse(r#"{"idempotency_key":"public","max_batch_entries":null}"#)?
+            let bad_expected = parse(r#"{"idempotency_key":"public","expected_from_seq":null}"#)?
+            for bad in [bad_batch, bad_expected] {
+                let attempt = try test_owner(s, .SealMerkleAnchor, bad)
+                assert attempt is .Err(e) && e.status == 400 && e.code == "invalid_argument"
+                assert inspect_store(s.path, s.secret, "")? == before
+            }
+            let good = parse(r#"{"idempotency_key":"public","max_batch_entries":1}"#)?
+            let first = test_owner(s, .SealMerkleAnchor, good)?
+            if state == "pending" {
+                let anchor = first.read<Doc>("anchor")?
+                assert anchor.num("from_seq") == 1 && anchor.num("to_seq") == 1
+            } else {
+                assert first.flag("no_unanchored_entries")
+            }
+            let saved = inspect_store(s.path, s.secret, "")?
+            assert saved.receipts == before.receipts + 1
+            if state == "pending" {
+                assert saved.anchors == before.anchors + 1 && saved.journal_entries == before.journal_entries + 1
+            } else {
+                assert saved.anchors == before.anchors && saved.journal_entries == before.journal_entries
+            }
+            let replay = test_owner(s, .SealMerkleAnchor, good)?
+            assert replay.ordered() == first.ordered() && inspect_store(s.path, s.secret, "")? == saved
+        }
+    }
+}

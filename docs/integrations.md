@@ -51,6 +51,4 @@ The strict `connection_settings` object contains `endpoint_url` and a `catalog_k
 
 ## Trace and verify
 
-- [Workspace routes and forms](../workspace/integrations/) build typed edits and call the ordinary command interface.
-- [Connection rules](../domains/integrations/) validate endpoint, reference, catalog and event choices. [Connector revisions](../domains/connectors.blood), [subscription commands](../domains/hub.blood), [event selection](../domains/deliveries/outbox.blood) and [delivery leases](../domains/deliveries.blood) own the state changes.
-- [HTTP scenarios](../tests/integrations/) and [finite models](../tests/state/integrations/) exercise account boundaries, edits, restart and retry. See [proof limits](verification.md).
+[Workspace routes and forms](../workspace/integrations/) build typed edits and call the ordinary command interface. The [integration proofs](verification/provisioning.md#deliver-events-and-manage-subscriptions) cover connector, subscription and delivery behavior, including retries, restarts and access limits.

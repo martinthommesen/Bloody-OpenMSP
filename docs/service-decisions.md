@@ -56,4 +56,4 @@ Check the warehouse’s backup, a confirmed interruption at the store and missin
 
 ## Verification gates
 
-Follow the [verification guide and acceptance matrix](verification/decision-core.md) and compare the [recorded local results](verification/decision-run.md). Repeat the actions through the command registry and the workspace under separate principals. Confirm tenant, site and party boundaries on list, detail, history, export and replay. Exercise duplicate and stale requests, suspended access, grant revocation, a failed secondary write and restart. Check the audit chain and the original invoice. Run the [Blood package checks](development.md#build-and-test) including exhaustive finite models before relying on the local result.
+The [service decision verification guide](verification/decision-core.md) lists the acceptance matrix, finite bounds and reproduction commands. Run its finite models and the package checks in the [development guide](development.md#build-and-test) before relying on [recorded local results](verification/decision-run.md) or their [remaining gates](verification/decision-run.md#remaining-gates).

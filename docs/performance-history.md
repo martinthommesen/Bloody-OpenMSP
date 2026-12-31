@@ -59,21 +59,12 @@ Pages are newest first. `since` is an inclusive Unix second. The response includ
 
 ## Storage and checks
 
-The [accumulator](../domains/telemetry/summaries/) uses Blood’s `std.bigint.BigInt` temporarily. At most one observation per second enters a segment. A sum of at most 2,678,400 unsigned 64-bit values fits in two limbs. Only the exact quotient, remainder and divisor are persisted for the mean. Chart coordinates are scaled for display. The table preserves the fractions.
+Only the exact mean fraction is persisted; chart coordinates are scaled for display while the table preserves the fractions. The journal, other revisions, database serialization and transport have separate storage and runtime costs, so a profile’s retention limit does not bound the entire store.
 
-The [ring](../domains/monitoring/summaries/) keeps one head per active measurement revision and up to the configured number of reusable slots. Each accepted observation writes one slot and each rollover also writes the head. Updating a segment does constant work relative to the retention count. Listing scans at most 366 retained slots. Resolving an archived monitor may scan older revisions. The journal, other revisions, database serialization and transport have separate storage and runtime costs. A profile’s retention limit does not bound the entire store.
-
-Push, frame and poll receipts all apply summary changes in the transaction that saves the raw reading. A retry that contributes no new measurement leaves both histories unchanged. A rejected write discards provisional updates. The head must match the latest raw observation and the numbered slot it references. Never repair a mismatch by inserting a fabricated reading.
+Push, frame and poll receipts all apply summary changes in the transaction that saves the raw reading. A retry that contributes no new measurement leaves both histories unchanged, and a rejected write discards provisional updates. Never repair a head or slot mismatch by inserting a fabricated reading.
 
 ```console
 blood test tests/performance tests/state/performance tests/telemetry tests/state/telemetry tests/monitoring tests/state/monitoring tests/workspace/monitoring tests/state/monitoring_ui tests/shadow/gateways --engine native
 ```
 
-[Scenarios](../tests/performance/) exercise eviction, exact arithmetic, acquisition versus receipt, source changes, HTTP controls, poll sweeps and retries. [Post-quantum loopback gateways](../tests/shadow/gateways/) exercise both interface formats using synthetic reports. The [state checks](../tests/state/performance/) require exhaustive `Proved` results and exact nonempty counts.
-
-| Model | Finite scope and invariant | States | Edges |
-| --- | --- | ---: | ---: |
-| BucketMath | Both measurement kinds and all triples of eight input classes agree with full-window recomputation after each step | 1,024 | 25,600 |
-| HistoryRetention | Two kinds, three capacities and seven mutations preserve authority over each retained slot, ordering and rollback | 42 | 462 |
-| HistoryOptions | Two monitor sizes and thirteen form variations exercise limits, authorization and HTTP retries | 26 | 364 |
-| HistoryDisplay | Three readers see only the permitted evidence across eleven collection, revision and paging states | 33 | 462 |
+[Scenarios](../tests/performance/) exercise eviction, exact arithmetic, acquisition versus receipt, source changes, HTTP controls, poll sweeps and retries. [Post-quantum loopback gateways](../tests/shadow/gateways/) exercise both interface formats using synthetic reports. The [retained performance proof synopsis](verification/collection.md#measure-and-retain-performance) summarizes the model scope; the [state checks](../tests/state/performance/) are the authority for exact states and edges. They cover both measurement kinds, exact arithmetic across input classes, retention capacities and mutations, monitor sizes and form variations, and reader visibility across collection, revision and paging states.

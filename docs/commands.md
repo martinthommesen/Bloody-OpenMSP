@@ -41,7 +41,7 @@ Check the command's `retry` field before resending a request after a lost respon
 
 For keyed writes, choose a fresh string of 1 to 200 UTF-8 bytes with no surrounding whitespace or ASCII control characters. The scope includes the principal's tenant binding, actor, role and command within the selected partition. Reuse the original request, including explicit tenant selectors, expected versions and consistency requirements. Object member order and whitespace outside strings may vary. Array order and numeric spelling matter. Duplicate members are invalid. The storage adapter checks the depth of the complete encoded result before sealing it.
 
-Authorization and consistency checks still run. Work records must remain visible. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store retains [receipts](architecture.md#retry-receipts) for the life of the partition. If a required page is unavailable, recover a consistent database snapshot. Never change the idempotency key to bypass a storage error.
+Current authorization, visibility and revocation checks still run before replay; a replay uses the current context, not the original one. Expired or completed upload windows cannot be renewed by replaying the original command. A different body under the same key returns 409. The receipt and resulting writes commit together. A failed command leaves no new receipt. The store retains [receipts](architecture.md#retry-receipts) for the life of the partition. If a required page is unavailable, recover a consistent database snapshot. Never change the idempotency key to bypass a storage error.
 
 ## Drain a tenant's audit backlog
 
@@ -65,31 +65,14 @@ With no ID, the slug selects the row. An unknown slug creates a department only 
 
 Suppose a customer retries [CreateWorkItem](reference/workspace.md#createworkitem) after losing the first response. Should the second call reach the code that inserts a ticket? Start with the [ticket in the quick start](../README.md#try-a-private-local-database). Use the same company, identity, body and idempotency key on both calls.
 
-```text
-transact
-  Operation.route → resolve_scope → open writer transaction
-  authorize_command → load zones and the requested receipt page
-  execute_authorized
-    matching receipt → replay_result → check current visibility
-    first submission → handle → operations → create_work → outbox
-  commit
-```
+The [execution stages](architecture.md#from-caller-to-commit) and [retry receipts](architecture.md#retry-receipts) cover the shared path through [authorization](../application/authorization.blood) and [command execution](../application/command.blood). Ticket creation belongs to the [operations handler](../domains/work.blood). A first call commits the ticket, any queued notifications and the saved reply together. A retry checks current access and returns the saved reply without inserting another ticket. Reusing the key with a different body returns 409; a failed command leaves no new receipt and discards provisional writes.
 
-1. Locate `CreateWorkItem` in the [route table](../kernel/routes.blood). The [wire name](../kernel/wire_name.blood) comes from the [typed operation](../kernel/operation.blood). The route selects the company's partition, the operations domain and the replay policy. A valid name alone grants no access.
-2. Follow [transact](../adapters/database/transactions.blood) into [authorize_command](../application/authorization.blood). It checks the caller against the loaded records and returns an `AuthorizedCommand`. [execute_authorized](../application/command.blood) consumes this plan once. Use the caller list below to find both the database path and the in-memory `execute` entry point.
-3. On the first call, [handle](../application/dispatch.blood) dispatches to [operations](../domains/work.blood). Ticket creation, any queued notifications and the saved reply must all commit together. On the retry, a different fingerprint returns a conflict. A matching receipt goes through [check_work_retry](../application/receipts.blood) before it can return the saved reply. Neither retry inserts another ticket.
-
-Run these commands from the checkout root in Bash or PowerShell after [setup](development.md#build-and-test). Use the signature to check ownership and effects, then follow the callers and the domain outline.
+Inspect the typed entry point, check ownership and effects, and use [callers and the domain outline](editors.md#find-a-definition-or-caller) to trace them, or run one focused probe from the checkout root after [setup](development.md#build-and-test):
 
 ```sh
 blood show --sig openmsp.execute_authorized
-blood show --callers openmsp.execute_authorized
-blood map --outline --sig domains/work.blood
 blood test tests/work.blood --list
 blood test tests/work.blood
-blood test tests/state/workspace.blood --engine native
 ```
 
-The list shows a generated priority test that needs the VM. The first test run chooses an engine for each case. The native [workspace model](../tests/state/workspace.blood) then exercises form retries, stale edits and role changes with a real temporary store. Use the [verification guide](verification.md) to reproduce failures.
-
-The [reference check](../tests/state/reference.blood) compares the published command names and route metadata with the registry. The [access](../tests/state/access.blood) and [retry](../tests/state/receipt_modes.blood) models exercise each route across roles, scopes and key choices.
+Do not add `--engine native` to `tests/work.blood`: its generated priority test needs the VM, so Blood refuses that selection. Let the plain test run choose engines, or run the native [workspace model](../tests/state/workspace.blood) directly. The [verification guide](verification.md) lists focused selections; the [reference check](../tests/state/reference.blood) compares command metadata with the registry.

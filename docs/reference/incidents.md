@@ -42,7 +42,7 @@ Supply `alarm_id`, `expected_version` and an optional `clear_reason`. Returns th
 
 Write · Access `staff` · Scope `tenant` · Retry `replay`
 
-A page naming an alarm requires `operations` access and remains private. Pass `escalation_policy_id`, a `summary` and exactly one of `work_item_id` or `alarm_id`. Add `expected_policy_version` and `expected_team_version` to guard the target. The source must still be active. Returns `page` and sets `reused_active_page` when an existing page applies.
+A page naming an alarm requires `operations` access and remains private. Pass `escalation_policy_id` and exactly one of `work_item_id` or `alarm_id`; `summary` is optional. Add `expected_policy_version` and `expected_team_version` to guard the target. The source must still be active. Returns `page` and sets `reused_active_page` when an existing page applies.
 
 ## ListIncidentPages
 

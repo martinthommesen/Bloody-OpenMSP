@@ -105,15 +105,8 @@ A clause can have one `first_response` and one `resolution` clock. Targets range
 
 ## Verify changes
 
-Run `blood test tests/terms/binding.blood tests/terms/paths.blood tests/terms/promises.blood tests/terms/validation.blood tests/state/terms --engine native`. The [examples](../tests/terms/) cover refrigeration and voice service. Run `blood test tests/terms/generated.blood` for generated history permutations and serialization checks.
+```sh
+blood test tests/terms/binding.blood tests/terms/paths.blood tests/terms/promises.blood tests/terms/validation.blood tests/state/terms --engine native
+```
 
-| Native proof | Finite coverage |
-| --- | --- |
-| [Multiple paths](../tests/state/terms/paths.blood) | 68 states and 1,292 edges cover independent action grants, accountable parties, missing coverage, duplicate terms and path ordering. |
-| [Scopes](../tests/state/terms/scopes.blood) | 70 states and 910 edges cover five path dimensions, seven evidence cases and both promise directions. |
-| [Revision windows](../tests/state/terms/history.blood) | 120 states and 1,560 edges cover six instants, five changes including withdrawal and inconsistent history, both input orders and a same-second correction. |
-| [Effects](../tests/state/terms/permissions.blood) | 216 states and 3,672 edges cover all 27 permission triples across eight overlapping agreements. |
-| [Clocks](../tests/state/terms/clocks.blood) | 56 states and 896 edges cover fourteen clock settings, both party directions and both metric orders. |
-| [Validation](../tests/state/terms/validation.blood) | 36 states and 684 edges cover 18 configuration and history cases across two duty codes. |
-
-The proofs cover these finite decision inputs. They do not establish the accuracy of an incoming signal, underlying dependency links, caller authorization, calendar data or external delivery.
+The [terms models](../tests/state/terms/) and examples cover combined paths, scope and exclusion matching, revision windows, overlapping permissions, clock schedules and publication validation. See the [verification index](verification/agreements.md) for finite bounds. They do not establish the accuracy of an incoming signal, underlying dependency links, caller authorization, calendar data or external delivery.

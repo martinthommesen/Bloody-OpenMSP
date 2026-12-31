@@ -40,7 +40,7 @@ The [forecast](../domains/topology/forecast.blood) produces no live evidence. It
 
 A suspended intermediate site breaks a path. A delivery that also uses a selected input through an active detour still appears once. The [reverse lookup](../domains/service_map/queries.blood) collects distinct consumers of all selected inputs from the same evaluation. It checks active dependencies at most once per candidate when a site is unavailable. The [path model](../tests/state/service_map/forecast_paths.blood) covers explicit selections and suspended endpoints.
 
-To repeat a larger check in a disposable company, connect 60 deliveries directly to the same 32 inputs. At another site add a bridge resource using those inputs. Connect one more delivery only to the bridge, and another to the bridge and the final input. Select all 32 inputs for loss. Expect 62 deliveries. Suspend the bridge site and repeat. Expect 61. Selecting only the first input now returns 60. Compare the returned IDs and check that forecast reads leave the audit sequence unchanged.
+The [large shared-input forecast test](../tests/service_map/forecast.blood) covers 60 direct deliveries across 32 inputs, a bridge at another site, the suspended-site and single-input counts, and an unchanged audit sequence.
 
 ## Review a definition before applying it
 

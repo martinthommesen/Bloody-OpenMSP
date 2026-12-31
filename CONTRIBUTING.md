@@ -36,11 +36,9 @@ The [proof index](docs/verification.md#what-the-proofs-cover) lists each model�
 
 ## Update the changelog
 
-Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Under `## [Unreleased]`, use the appropriate `###` heading: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Add a heading only when needed.
+Every pull request to `main` needs a new or revised entry in [CHANGELOG.md](CHANGELOG.md), including changes to guides, tests and CI. Add one `- ` bullet per outcome on a single line under the matching heading in `## [Unreleased]`: `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`. Name who is affected and what changes. For example: “Cancelling an order now stops queued work before the next supplier call.” Explain any action needed for a breaking change, link a public issue or PR when available, keep the `## [Unreleased]` heading undated and keep sensitive details private.
 
-Write one `- ` bullet per outcome on a single line. Name who is affected and what changes. For example: “Cancelling an order now stops queued work before the next supplier call.” Explain any action needed for a breaking change. Link a public issue or PR when available. Leave dates to releases; the dates on the initial entries record repository history. Keep sensitive details private.
-
-The Linux `plan` job compares the proposed merge with the PR base. Moving or copying a bullet, changing only whitespace or editing only an older release fails the check. Reviewers check accuracy and preservation of earlier entries. To compare a checkout with an up-to-date `origin/main` in Bash or Zsh, run from the repository root:
+CI runs [the changelog check](.agents/skills/changelog.blood) against the PR base; reviewers still check accuracy and preservation of earlier entries. Verify your entry locally from the repository root in Bash or Zsh against a freshly fetched `origin/main` (or replace `origin/main` with the PR base commit):
 
 ```sh
 (set -o pipefail; git show origin/main:CHANGELOG.md | blood run .agents/skills/changelog.blood)
@@ -54,4 +52,4 @@ Run the [full checks](docs/development.md#build-and-test) from the new worktree.
 blood run .agents/skills/check.blood
 ```
 
-Open a pull request against `main` with the [PR template](.github/pull_request_template.md). A title such as `fix(orders): reverse only changed services on cancellation` tells reviewers who is affected. [CI](docs/development.md#what-ci-verifies) reports which checks ran for the proposed merge.
+Open a pull request against `main` with the [PR template](.github/pull_request_template.md). A title such as `fix(orders): reverse only changed services on cancellation` tells reviewers who is affected.
