@@ -19,6 +19,7 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 
 | Area | Behavior |
 | --- | --- |
+| Time zone | Rotations and calendars accept `UTC` or an available IANA name such as `Europe/Oslo`. Saving removes surrounding ASCII whitespace from the zone before validation, including workspace forms, and stores the validated name. Existing stored padded names still load for clock calculations without rewriting the records. Publishing an agreement snapshots the trimmed calendar zone. |
 | Rotation | Enter one responder ID per line in shift order. Additional layers provide parallel coverage. Handoff hours use the rotation's IANA zone. Daily boundaries follow local clock changes. One-off date and time fields use UTC. |
 | Override | An override starts at the selected instant and excludes the end. The latest applicable entry wins. The schedule revision changes on addition or removal. |
 | Escalation | The first remaining step runs immediately. Later steps wait up to a day. Choose a named responder, the team lead or a rotation on the same team. Active pages pin the policy they used. |
@@ -27,6 +28,10 @@ Start the [demo workspace](workspace.md). Use **Alex Kim**. No external responde
 | SLA | Enter exact targets in seconds, minutes, hours or days. Zero omits one target. Choose paused work states, optional validity bounds and a paging threshold. Defaults need an unrestricted rule. More specific rules win by work type, then priority. |
 
 **Add** on a repeating row previews the expanded form. Only **Save** commits the whole edit. Mark unwanted rows for removal and save. The editor supports up to 100 rows and a 256 KiB request. Larger rotations require the command API. The command validates duplicates, inactive responders, invalid windows and in-use deletions. Reload after a stale revision and reapply the change.
+
+## Recover an unreadable time zone
+
+A stored calendar or rotation with a blank or unavailable `iana_timezone` stops zone loading before every normal company command, including list commands, ordinary single-entity reads such as `GetAlarm`, writes and deletion. A single-entity detail lookup that uses the direct detail path can still return its record without loading zones. OpenMSP does not rewrite or discard the record. Stop writers and workers, preserve the original store, key and executable, and record its checkpoint as described in [Check a restored database](store-recovery.md#record-a-checkpoint). `verify-store` checks the store but does not repair the zone. Restore a verified backup whose stored zones load, or choose an unused path for a [fresh store](store-formats.md#choose-the-right-store-for-a-build) and re-enter configuration there. Never initialize over the unreadable file or replace it silently at the same path. Historical agreement snapshots with an unavailable zone stop that clock only; withdrawal remains available.
 
 ## Verify or extend
 
